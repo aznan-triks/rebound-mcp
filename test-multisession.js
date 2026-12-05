@@ -65,10 +65,14 @@ async function rpc(method, params, sessionId = '') {
   const shut = await fetch(`http://127.0.0.1:${PORT}/api/shutdown`, { method: 'POST', headers: hdr }).then(r => r.json());
   ok('POST /api/shutdown returns success', shut.success === true, JSON.stringify(shut));
 
-  await new Promise(r => setTimeout(r, 100));
+  await new Promise(resolve => {
+    if (srv.exitCode !== null) return resolve();
+    srv.once('exit', resolve);
+    setTimeout(() => { try { srv.kill('SIGKILL'); } catch {} resolve(); }, 1500);
+  });
   console.log(res.join('\n'));
-  fs.rmSync(proj, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  try { fs.rmSync(proj, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+  try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(e => {
   console.log(res.join('\n'));

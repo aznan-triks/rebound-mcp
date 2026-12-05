@@ -1805,7 +1805,14 @@ mod tests {
         assert!(uri.starts_with("file:///"));
         let rel = file_uri_to_rel(&uri, &tmp);
         assert_eq!(rel, "src/lib.rs");
+        #[cfg(windows)]
         assert_eq!(normalize_uri_key(&uri), normalize_uri_key(&uri.to_ascii_lowercase()));
+        #[cfg(not(windows))]
+        {
+            assert_eq!(normalize_uri_key(&uri), display_path(&file).replace('\\', "/"));
+            let encoded = uri.replace("lib.rs", "lib%2Ers");
+            assert_eq!(normalize_uri_key(&uri), normalize_uri_key(&encoded));
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

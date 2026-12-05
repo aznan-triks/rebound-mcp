@@ -1,6 +1,6 @@
 # LLM Guide — Installing, Configuring, and Operating `rebound-mcp`
 
-This guide is written for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) when a user—referred to below as **the owner**—delegates installing, configuring, troubleshooting, or working through **`rebound-mcp`** (v3.11.0, hardened MIT fork of `mrkaylabs/easy-mcp`). See [llms.txt](llms.txt) for a compact index.
+This guide is written for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) when a user—referred to below as **the owner**—delegates installing, configuring, troubleshooting, or working through **`rebound-mcp`** (v3.12.0, hardened MIT fork of `mrkaylabs/easy-mcp`). See [llms.txt](llms.txt) for a compact index.
 
 Follow setup steps in order. Verify every **Done when** check by reading real command output, never by assumption.
 
@@ -20,10 +20,11 @@ Follow setup steps in order. Verify every **Done when** check by reading real co
 
 | Owner's Goal | Recommended Mode | Requirements | Entry Point |
 | :--- | :--- | :--- | :--- |
-| Connect a web AI quickly with no tunnel account | **Rust binary + Cloudflare Quick Tunnel** | None (Windows/macOS/Linux) | `easy-mcp` (UI) or `easy-mcp serve <folder> --cloudflare` |
-| Permanent URL + multiple concurrent project folders | **Rust binary + Tailscale Funnel** | Free Tailscale account (Funnel enabled) | `easy-mcp` (UI) or `easy-mcp serve <folder> --funnel --path-slug <slug>` |
-| Let a web AI freely run Linux shell commands safely | **Native `bwrap` (Linux) / Docker Sandbox (Linux, macOS, Windows) / WSL2+bwrap (Windows)** | Linux: `bubblewrap` or Docker; macOS: Docker Desktop/OrbStack/Colima; Windows: Docker Desktop or WSL2+`bwrap` | `rebound-mcp serve <folder> --sandbox-bwrap` (Linux) or `rebound-mcp sandbox start` |
-| Connect a local MCP client (Cursor, VS Code, tests) | **Local server without tunnel** | Rust binary or Node.js 18+ | `easy-mcp serve <folder> --no-tunnel` |
+| Use MCP **without Docker** (zero-account web AI) | **Direct mode (`moteur: "none"`) + Cloudflare Quick Tunnel** | None (Windows/macOS/Linux) | `rebound-mcp` (UI + built-in Guide) or `rebound-mcp serve <folder> --cloudflare` |
+| Permanent URL + multiple concurrent project folders | **Direct or Sandbox + Tailscale Funnel** | Free Tailscale account (Funnel enabled) | `rebound-mcp` (UI) or `rebound-mcp serve <folder> --funnel --path-slug <slug>` |
+| Free Linux shell inside a lightweight sandbox (no Docker) | **Native `bwrap` (Linux) / WSL2+`bwrap` (Windows)** | Linux: `bubblewrap`; Windows: WSL2 (`rebound-mcp sandbox setup-wsl`) | `rebound-mcp serve <folder> --sandbox-bwrap` or `rebound-mcp sandbox start` |
+| Full container + firewall guard (Docker or alternative) | **Docker / Podman / nerdctl / Custom CLI** | Docker Desktop, OrbStack, Colima, Podman, Rancher Desktop (`nerdctl`), or custom CLI (`binaireConteneur`) | `rebound-mcp sandbox start` (set `moteur` in Settings or `bac-a-sable/config.json`) |
+| Connect a local MCP client (Cursor, VS Code, tests) | **Local server without tunnel** | Native binary or Node.js 18+ | `rebound-mcp serve <folder> --no-tunnel` |
 | No prebuilt binary or Rust toolchain | **Node.js launcher** | Node.js 18+ | `node easy-mcp.js <folder>` |
 
 ---
@@ -152,17 +153,25 @@ Key options to clarify with the owner before changing:
 
 ---
 
-### Step 4 — Docker Sandbox Setup (Windows Only, Optional)
+### Step 4 — Sandbox Setup (Optional — Docker, Podman, nerdctl, bubblewrap, Custom CLI, or None)
 
-- **Shortest path:** run `INSTALLER.cmd` in a console visible to the owner (guided, resumable; `INSTALLER.cmd -Verifier` checks everything read-only). For detailed troubleshooting and Google Drive (`rclone`) setup, see `GUIDE-AGENT-bac-a-sable.md`.
-- **Manual config:** copy `bac-a-sable/config.exemple.json` to `bac-a-sable/config.json` (`dossierTravail`, `image`: `node:22-bookworm`, `cpus`: 4, `memoire`: `"6g"`, `port`: 9494, `outils`, `drive`).
-- **Mandatory isolation check:**
+- **No Docker needed:** if the owner does not want Docker or does not have virtualization, keep `moteur: "none"` (Direct mode) and skip straight to Step 5. All file, Git, undo, LSP, external MCP, and allowlisted `run_task` tools work without Docker.
+- **Alternative engines:** set `moteur` in `bac-a-sable/config.json` (or `~/.easy-mcp/sandbox.json` for standalone binaries, or in **Settings -> Sandbox & engines** / the built-in **Guide**) to:
+  - `"auto"` (auto-detects the best available engine on the machine),
+  - `"docker"` (Docker Desktop / OrbStack / Colima / Linux `dockerd`),
+  - `"podman"` (auto-starts `podman machine` and qualifies short image names),
+  - `"nerdctl"` (Rancher Desktop / Lima / containerd),
+  - `"wsl-bwrap"` (Windows lightweight WSL2 + bubblewrap; run `rebound-mcp sandbox setup-wsl` or click **Install WSL2+bwrap** in the UI),
+  - `"bwrap"` (native Linux bubblewrap),
+  - `"custom"` (any Docker-compatible CLI via `binaireConteneur`, e.g. `finch`).
+- **Windows guided installer:** run `INSTALLER.cmd` (bilingual English/French, detects Docker across PATH/Rancher Desktop/Registry, supports Direct mode & alternatives, and allows continuing at own risk on non-fatal warnings; `INSTALLER.cmd -Verifier` checks read-only). See `GUIDE-AGENT-bac-a-sable.md` for Drive sync (`rclone`) and deep troubleshooting.
+- **Mandatory isolation check (Docker):**
   ```powershell
   pwsh -NoProfile -File bac-a-sable\tester.ps1
   ```
-- **Project tools:** if `rokit.toml` exists in the shared folder (or a direct subfolder), Linux binaries + `pwsh` are downloaded on the host and mounted read-only at `/outils/bin` inside the container.
+- **Project tools:** if `rokit.toml` exists in the shared folder (or a direct subfolder), Linux binaries + `pwsh` are downloaded on the host and mounted read-only at `/outils/bin` inside the sandbox.
 
-**Done when:** `tester.ps1` prints `OPEN google.com:443`, `closed` for every internal target (gateway, DNS, host, Tailscale peers), and 13 `OK` lines with zero `FAIL`.
+**Done when:** for Direct mode, `rebound-mcp` starts cleanly; for Docker/WSL/bwrap sandbox mode, startup isolation probes pass with zero leaks.
 
 ---
 
@@ -235,7 +244,7 @@ When a user delegates work inside a project exposed through `rebound-mcp`, follo
 - **Always pass `idempotency_key`** (unique per logical operation, e.g., `"refactor-auth-1"`) on `write_file`, `write_files`, `edit_file`, `apply_patch`, `move_path`, `delete_path`, `git_commit`, `run_task`, and `ext_call`. Replaying with the same key and arguments returns the cached result without duplicating side effects.
 - **After a client-side timeout:** inspect actual server state with `get_recent_calls`, `list_changes`, `git_status`, or `list_jobs` before retrying.
 
-### 4. Agent Harness Tools (v3.11.0)
+### 4. Agent Harness Tools (v3.12.0)
 - **Persistent plans:** track multi-step work across reconnects with `plan_manage` (`get`, `set`, `update`, `clear`).
 - **Shell-free host tasks:** call `list_tasks` and `run_task` with typed `params` instead of asking to enable the host shell.
 - **Interactive background jobs (shell/sandbox active):** use `start_job`, `interact_job` (`input` / `close_stdin: true`), and `stop_job`.
@@ -265,4 +274,6 @@ When a user delegates work inside a project exposed through `rebound-mcp`, follo
 | Computer Use / Browser MCP screenshots not visible to web AI | Web AI strips MCP `image` content blocks | Keep `rules.ocrExternalImages: true` (default) to get saved capture paths + clickable `[x,y]` local OCR lines in the text block; prefer accessibility-tree / DOM snapshots (`cua-driver`, `playwright`, `chrome-devtools`). |
 | GUI/browser window opens invisibly | Server running in Windows Session 0 or headless Linux | Check the interactive desktop badge in **Settings -> External MCP servers** and launch `rebound-mcp` inside the active desktop user session. |
 | Suspected MCP token leak | Link pasted outside connector or exposed in logs | Stop server, rotate key (`easy-mcp sandbox rotate-key`, `--rotate-token`, or **Rotate key** in UI), restart, and replace the URL in the connector. |
-| Windows sandbox installer failure | Missing prerequisite or Docker Desktop not running | Run `INSTALLER.cmd -Verifier` and inspect `%LOCALAPPDATA%\BacASable\installation.log`. |
+| Copy MCP link button disabled or refused | Project is stopped or tunnel (Funnel/Cloudflare) is not active | Start the project, wait for the green tunnel pill, click **Repair tunnel** (Tailscale), or switch to Cloudflare / Local in **Settings -> Connection & tunnel**. |
+| Windows installer did not see Docker / no Docker available | Docker installed outside default path, or user has Podman / nerdctl / no Docker | Use updated `INSTALLER.cmd` (scans PATH, Rancher Desktop, Registry) or pick **Direct mode (no Docker)** / **Podman** / **nerdctl** / **WSL2+bwrap** in the built-in **Guide**. |
+| Windows sandbox installer failure | Missing prerequisite or engine not running | Run `INSTALLER.cmd -Verifier` and inspect `%LOCALAPPDATA%\BacASable\installation.log`. |

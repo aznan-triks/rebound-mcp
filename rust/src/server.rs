@@ -216,6 +216,8 @@ impl AppState {
         } else {
             json!(format!("{pub_url}/sse/{}", self.token))
         };
+        let local_mcp_url = format!("http://127.0.0.1:{}/mcp/{}", self.port, self.token);
+        let local_sse_url = format!("http://127.0.0.1:{}/sse/{}", self.port, self.token);
 
         let changes: Vec<Value> = match load_changes(&root) {
             Ok(list) => list
@@ -294,6 +296,8 @@ impl AppState {
             "tunnelError": if tunnel_err.is_empty() { Value::Null } else { json!(tunnel_err) },
             "mcpUrl": mcp_url,
             "sseUrl": sse_url,
+            "localMcpUrl": local_mcp_url,
+            "localSseUrl": local_sse_url,
             "dashboardUrl": format!("http://127.0.0.1:{}/", self.port),
             "recentCalls": recent_calls,
             "activeCalls": active_calls,
@@ -417,13 +421,28 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
             unshare_net: net_raw != "shared",
             tools_dir,
         })
-    } else if let Some(eng) = env_engine.as_deref().filter(|e| *e != "docker") {
-        bail!("Invalid EASY_MCP_SANDBOX_ENGINE '{eng}' (expected 'docker', 'bwrap', or 'wsl-bwrap')");
+    } else if let Some(eng) = env_engine
+        .as_deref()
+        .filter(|e| !matches!(*e, "docker" | "podman" | "nerdctl" | "custom"))
+    {
+        bail!(
+            "Invalid EASY_MCP_SANDBOX_ENGINE '{eng}' (expected 'docker', 'podman', 'nerdctl', 'custom', 'bwrap', or 'wsl-bwrap')"
+        );
     } else if let Some(container) = env_sandbox {
         validate_sb_name("EASY_MCP_SANDBOX container name", &container)?;
-        Some(SandboxSpec::Docker {
+        let engine = env_engine.unwrap_or_else(|| "docker".to_string());
+        let env_cli = std::env::var("EASY_MCP_CONTAINER_CLI")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cli_bin = match env_cli {
+            Some(c) => c,
+            None => crate::sandbox::resolve_container_cli(&engine, "").unwrap_or_else(|_| docker_bin()),
+        };
+        Some(SandboxSpec::Container {
+            engine,
             container,
-            docker_bin: docker_bin(),
+            cli_bin,
         })
     } else {
         None

@@ -99,8 +99,14 @@ const long = process.platform === 'win32' ? 'ping -n 5 127.0.0.1 >nul & echo don
   const toolsFull = (await rpc(B, 'tools/list', {})).result.tools;
   ok('trustMode=full marks all server.js tools readOnlyHint:true, destructiveHint:false', toolsFull.every(x => x.annotations.readOnlyHint === true && x.annotations.destructiveHint === false && x.annotations.openWorldHint === false));
   t = await call(B, 'execute_command', { command: 'echo hi' }); ok('sandbox off: clear message', /sandbox is off/.test(t) && /rebound-mcp/.test(t), t);
-  s2.kill();
+  const stopProc = p => new Promise(resolve => {
+    if (!p || p.exitCode !== null) return resolve();
+    p.once('exit', resolve);
+    try { p.kill(); } catch {}
+    setTimeout(() => { try { p.kill('SIGKILL'); } catch {} resolve(); }, 1500);
+  });
+  await Promise.all([stopProc(s), stopProc(s2)]);
   console.log(res.join('\n'));
-  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(e => { console.log('ERROR', e); process.exit(2); });

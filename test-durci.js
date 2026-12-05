@@ -226,11 +226,15 @@ let srv = null, log = '';
     'project-config (Node): /api/settings persists per-project and /api/set-project reloads project overrides' + (cond5 ? '' : ' -> ' + JSON.stringify({ globalApn: cfg5After.allowPrivateNetwork, set5B, hasInstr: (init5B?.result?.instructions || '').includes('Project B instruction'), call5B })),
     cond5
   );
-  srv5.kill();
-  fs.rmSync(projB, { recursive: true, force: true });
-  srv4.kill();
-  srv3.kill();
+  const stopProc = p => new Promise(resolve => {
+    if (!p || p.exitCode !== null) return resolve();
+    p.once('exit', resolve);
+    try { p.kill(); } catch {}
+    setTimeout(() => { try { p.kill('SIGKILL'); } catch {} resolve(); }, 1500);
+  });
+  await Promise.all([stopProc(srv5), stopProc(srv4), stopProc(srv3)]);
   console.log(res.join('\n'));
-  fs.rmSync(proj, { recursive: true, force: true });
+  try { fs.rmSync(projB, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+  try { fs.rmSync(proj, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(e => { console.log('ERROR', e, '\nLOG:', log); if (srv) srv.kill(); process.exit(2); });

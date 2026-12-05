@@ -141,8 +141,13 @@ pub struct TunnelState {
     pub funnel_path: Option<String>,
 }
 
-/// Tailscale CLI: checks standard OS install paths when present (GUI launchers often have a minimal PATH), else PATH.
+/// Tailscale CLI: checks `EASY_MCP_TAILSCALE`, then standard OS install paths (GUI launchers often have a minimal PATH), else PATH.
 pub fn tailscale_bin() -> String {
+    if let Ok(env_ts) = std::env::var("EASY_MCP_TAILSCALE") {
+        if !env_ts.trim().is_empty() {
+            return env_ts;
+        }
+    }
     #[cfg(target_os = "windows")]
     let extra: &[&str] = &[r"C:\Program Files\Tailscale\tailscale.exe"];
     #[cfg(target_os = "macos")]

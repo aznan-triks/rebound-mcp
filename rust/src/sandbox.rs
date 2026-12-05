@@ -1,6 +1,7 @@
-//! Sandbox controller (Docker + lightweight WSL2/bubblewrap without Docker Desktop):
-//! Drive sync, project tools, Docker engine or WSL2+bwrap check, isolation proof,
-//! Easy MCP + Funnel; stop undoes everything and verifies. Progress goes to stdout and the supervisor log.
+//! Sandbox controller (Docker, Podman, nerdctl, custom OCI CLI, native Linux bubblewrap,
+//! WSL2+bubblewrap, Auto detection, or Direct mode without Docker):
+//! Drive sync, project tools, engine check, isolation proof, rebound-mcp + Tunnel;
+//! stop undoes everything and verifies. Progress goes to stdout and the supervisor log.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,8 @@ const EMBEDDED_GUARD_REGLES: &str = include_str!("../../bac-a-sable/garde/regles
 pub struct SandboxConfig {
     #[serde(default = "default_engine")]
     pub moteur: String,
+    #[serde(rename = "binaireConteneur", default)]
+    pub custom_cli: String,
     #[serde(rename = "wslDistro", default = "default_wsl_distro")]
     pub wsl_distro: String,
     #[serde(rename = "wslReseau", default = "default_wsl_net")]
@@ -61,13 +64,43 @@ pub struct SandboxConfig {
     pub drive: DriveConfig,
 }
 
+pub const VALID_SANDBOX_ENGINES: &[&str] = &[
+    "auto",
+    "none",
+    "docker",
+    "podman",
+    "nerdctl",
+    "wsl-bwrap",
+    "bwrap",
+    "custom",
+];
+
+pub fn normalize_sandbox_engine(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => "auto",
+        "none" | "direct" | "off" => "none",
+        "podman" => "podman",
+        "nerdctl" => "nerdctl",
+        "wsl-bwrap" => "wsl-bwrap",
+        "bwrap" => "bwrap",
+        "custom" => "custom",
+        _ => "docker",
+    }
+}
+
 impl SandboxConfig {
-    pub fn is_wsl_bwrap(&self) -> bool {
-        self.moteur.trim().eq_ignore_ascii_case("wsl-bwrap")
+    pub fn normalized_engine(&self) -> &'static str {
+        normalize_sandbox_engine(&self.moteur)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_wsl_bwrap(&self) -> bool {
+        self.normalized_engine() == "wsl-bwrap"
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_linux_bwrap(&self) -> bool {
-        self.moteur.trim().eq_ignore_ascii_case("bwrap")
+        self.normalized_engine() == "bwrap"
     }
 
     /// Effective network mode for bubblewrap (`"none"` = `--unshare-net`, `"shared"` = host/WSL network).
@@ -127,6 +160,7 @@ fn default_max_deletes() -> u32 {
 
 pub const PER_PROJECT_SANDBOX_KEYS: &[&str] = &[
     "moteur",
+    "binaireConteneur",
     "wslDistro",
     "wslReseau",
     "image",
@@ -198,10 +232,10 @@ fn step(msg: &str) {
     append_supervisor_log(&format!("sandbox: {msg}"));
 }
 
-pub fn docker_bin() -> String {
+pub fn docker_bin_detected() -> Option<String> {
     if let Ok(env_d) = std::env::var("EASY_MCP_DOCKER") {
         if !env_d.trim().is_empty() {
-            return env_d;
+            return Some(env_d);
         }
     }
     #[cfg(target_os = "windows")]
@@ -211,6 +245,7 @@ pub fn docker_bin() -> String {
         "/usr/local/bin/docker",
         "/opt/homebrew/bin/docker",
         "/Applications/Docker.app/Contents/Resources/bin/docker",
+        "/Applications/OrbStack.app/Contents/MacOS/xbin/docker",
     ];
     #[cfg(target_os = "linux")]
     let extra: &[&str] = &["/usr/bin/docker", "/usr/local/bin/docker", "/snap/bin/docker"];
@@ -219,22 +254,147 @@ pub fn docker_bin() -> String {
 
     for p in extra {
         if Path::new(p).is_file() {
-            return (*p).to_string();
+            return Some((*p).to_string());
         }
     }
-    crate::platform::resolve_command("docker", extra).unwrap_or_else(|| "docker".to_string())
+    crate::platform::resolve_command("docker", extra)
 }
 
-async fn run_docker(args: &[&str]) -> Result<String> {
-    let bin = docker_bin();
-    let out = Command::new(&bin)
-        .args(args)
+pub fn docker_bin() -> String {
+    docker_bin_detected().unwrap_or_else(|| "docker".to_string())
+}
+
+pub fn podman_bin_detected() -> Option<String> {
+    if let Ok(env_p) = std::env::var("EASY_MCP_PODMAN") {
+        if !env_p.trim().is_empty() {
+            return Some(env_p);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let extra: &[&str] = &[
+        r"C:\Program Files\RedHat\Podman\podman.exe",
+        r"C:\Program Files\Podman\podman.exe",
+    ];
+    #[cfg(target_os = "macos")]
+    let extra: &[&str] = &[
+        "/opt/podman/bin/podman",
+        "/opt/homebrew/bin/podman",
+        "/usr/local/bin/podman",
+    ];
+    #[cfg(target_os = "linux")]
+    let extra: &[&str] = &["/usr/bin/podman", "/usr/local/bin/podman"];
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let extra: &[&str] = &[];
+
+    crate::platform::resolve_command("podman", extra)
+}
+
+pub fn nerdctl_bin_detected() -> Option<String> {
+    if let Ok(env_n) = std::env::var("EASY_MCP_NERDCTL") {
+        if !env_n.trim().is_empty() {
+            return Some(env_n);
+        }
+    }
+    let mut owned: Vec<String> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            owned.push(format!(
+                r"{local}\Programs\Rancher Desktop\resources\resources\win32\bin\nerdctl.exe"
+            ));
+        }
+        owned.push(r"C:\Program Files\Rancher Desktop\resources\resources\win32\bin\nerdctl.exe".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        owned.push("/Applications/Rancher Desktop.app/Contents/Resources/resources/darwin/bin/nerdctl".to_string());
+        owned.push("/opt/homebrew/bin/nerdctl".to_string());
+        owned.push("/usr/local/bin/nerdctl".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        owned.push("/usr/local/bin/nerdctl".to_string());
+        owned.push("/usr/bin/nerdctl".to_string());
+    }
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    crate::platform::resolve_command("nerdctl", &refs)
+}
+
+pub fn resolve_container_cli(engine: &str, custom_cli: &str) -> Result<String> {
+    match normalize_sandbox_engine(engine) {
+        "docker" => Ok(docker_bin()),
+        "podman" => podman_bin_detected().ok_or_else(|| {
+            anyhow::anyhow!("Podman CLI not found: install Podman (https://podman.io) or switch engine.")
+        }),
+        "nerdctl" => nerdctl_bin_detected().ok_or_else(|| {
+            anyhow::anyhow!("nerdctl CLI not found: install Rancher Desktop / containerd or switch engine.")
+        }),
+        "custom" => {
+            let trimmed = if !custom_cli.trim().is_empty() {
+                custom_cli.trim().to_string()
+            } else {
+                std::env::var("EASY_MCP_CONTAINER_CLI").unwrap_or_default().trim().to_string()
+            };
+            if trimmed.is_empty() {
+                bail!("Custom container engine selected, but 'Custom container CLI' (binaireConteneur) is empty.");
+            }
+            let expanded = expand_env_vars(&trimmed);
+            Ok(crate::platform::resolve_command(&expanded, &[]).unwrap_or(expanded))
+        }
+        other => bail!("Engine '{other}' is not a container CLI engine."),
+    }
+}
+
+/// Qualifies short image names (e.g. `node:22-bookworm` -> `docker.io/library/node:22-bookworm`)
+/// for Podman / nerdctl so unqualified short-name resolution never fails.
+pub fn qualify_image_for_engine(engine: &str, image: &str) -> String {
+    let trimmed = image.trim();
+    if trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let eng = normalize_sandbox_engine(engine);
+    if eng != "podman" && eng != "nerdctl" {
+        return trimmed.to_string();
+    }
+    match trimmed.split_once('/') {
+        None => format!("docker.io/library/{trimmed}"),
+        Some((first, _)) => {
+            if first.contains('.') || first.contains(':') || first == "localhost" {
+                trimmed.to_string()
+            } else {
+                format!("docker.io/{trimmed}")
+            }
+        }
+    }
+}
+
+async fn run_cli_with_timeout(bin: &str, args: &[&str], timeout: Duration) -> Option<std::process::Output> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    tokio::time::timeout(timeout, cmd.output()).await.ok().and_then(Result::ok)
+}
+
+async fn run_container_cli(bin: &str, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
         .output()
         .await
         .with_context(|| format!("failed to run `{bin} {}`", args.join(" ")))?;
     if !out.status.success() {
         bail!(
-            "docker {} failed: {}{}",
+            "{bin} {} failed: {}{}",
             args.join(" "),
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
@@ -243,8 +403,267 @@ async fn run_docker(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-async fn docker_ok() -> bool {
-    run_docker(&["info", "--format", "{{.ServerVersion}}"]).await.is_ok()
+async fn container_cli_ok(bin: &str) -> bool {
+    run_cli_with_timeout(bin, &["info", "--format", "{{.ServerVersion}}"], Duration::from_secs(3))
+        .await
+        .is_some_and(|o| o.status.success())
+        || run_cli_with_timeout(bin, &["info"], Duration::from_secs(3))
+            .await
+            .is_some_and(|o| o.status.success())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvDetection {
+    pub os: String,
+    pub docker_installed: bool,
+    pub docker_running: bool,
+    pub docker_variant: String,
+    pub podman_installed: bool,
+    pub podman_running: bool,
+    pub nerdctl_installed: bool,
+    pub nerdctl_running: bool,
+    pub wsl_available: bool,
+    pub wsl_distro_ready: bool,
+    pub wsl_distro_name: String,
+    pub wsl_distros: Vec<String>,
+    pub bwrap_installed: bool,
+    pub bwrap_ready: bool,
+    pub tailscale_installed: bool,
+    pub tailscale_signed_in: bool,
+    pub tailscale_host: String,
+    pub cloudflared_installed: bool,
+    pub recommended_engine: String,
+    pub recommended_tunnel: String,
+    pub any_sandbox_ready: bool,
+}
+
+pub fn pick_auto_engine(env: &EnvDetection) -> &'static str {
+    if env.os == "linux" {
+        if env.bwrap_ready {
+            return "bwrap";
+        }
+        if env.docker_running {
+            return "docker";
+        }
+        if env.podman_running || env.podman_installed {
+            return "podman";
+        }
+        if env.nerdctl_running || env.nerdctl_installed {
+            return "nerdctl";
+        }
+        if env.docker_installed {
+            return "docker";
+        }
+        return "none";
+    }
+    if env.docker_running {
+        return "docker";
+    }
+    if env.podman_running {
+        return "podman";
+    }
+    if env.nerdctl_running {
+        return "nerdctl";
+    }
+    if env.os == "windows" && env.wsl_distro_ready {
+        return "wsl-bwrap";
+    }
+    if env.docker_installed {
+        return "docker";
+    }
+    if env.podman_installed {
+        return "podman";
+    }
+    if env.nerdctl_installed {
+        return "nerdctl";
+    }
+    "none"
+}
+
+/// Fast parallel probe of container runtimes, bubblewrap/WSL2, and tunnels on this machine.
+/// Never auto-starts Docker Desktop or Podman machines.
+pub async fn detect_environment() -> EnvDetection {
+    let os = std::env::consts::OS.to_string();
+    let cfg = load_sandbox_config().unwrap_or_else(|_| serde_json::from_str("{}").unwrap());
+    let target_wsl_distro = cfg.wsl_distro.clone();
+
+    if std::env::var("EASY_MCP_SKIP_ENV_PROBES").ok().as_deref() == Some("1") {
+        let mut env = EnvDetection {
+            os,
+            docker_installed: false,
+            docker_running: false,
+            docker_variant: String::new(),
+            podman_installed: false,
+            podman_running: false,
+            nerdctl_installed: false,
+            nerdctl_running: false,
+            wsl_available: false,
+            wsl_distro_ready: false,
+            wsl_distro_name: target_wsl_distro,
+            wsl_distros: Vec::new(),
+            bwrap_installed: false,
+            bwrap_ready: false,
+            tailscale_installed: false,
+            tailscale_signed_in: false,
+            tailscale_host: String::new(),
+            cloudflared_installed: crate::tunnel::cloudflared_path().is_file(),
+            recommended_engine: "none".to_string(),
+            recommended_tunnel: "cloudflare".to_string(),
+            any_sandbox_ready: false,
+        };
+        env.recommended_engine = pick_auto_engine(&env).to_string();
+        return env;
+    }
+
+    let docker_path = docker_bin_detected();
+    let podman_path = podman_bin_detected();
+    let nerdctl_path = nerdctl_bin_detected();
+    let ts_path = {
+        let b = tailscale_bin();
+        if Path::new(&b).is_file() || crate::platform::command_exists(&b) {
+            Some(b)
+        } else {
+            None
+        }
+    };
+    let cloudflared_installed = crate::tunnel::cloudflared_path().is_file()
+        || crate::platform::command_exists("cloudflared");
+
+    let docker_fut = async {
+        let Some(ref bin) = docker_path else {
+            return (false, false, String::new());
+        };
+        let out = run_cli_with_timeout(
+            bin,
+            &["info", "--format", "{{.OperatingSystem}}|{{.Name}}"],
+            Duration::from_millis(2200),
+        )
+        .await;
+        let Some(o) = out else {
+            return (true, false, String::new());
+        };
+        if !o.status.success() {
+            return (true, false, String::new());
+        }
+        let txt = String::from_utf8_lossy(&o.stdout).to_lowercase();
+        let variant = if txt.contains("orbstack") {
+            "OrbStack"
+        } else if txt.contains("colima") {
+            "Colima"
+        } else if txt.contains("rancher") {
+            "Rancher Desktop"
+        } else if txt.contains("docker desktop") {
+            "Docker Desktop"
+        } else {
+            "Docker"
+        };
+        (true, true, variant.to_string())
+    };
+
+    let podman_fut = async {
+        let Some(ref bin) = podman_path else {
+            return (false, false);
+        };
+        let ok = run_cli_with_timeout(bin, &["info", "--format", "{{.Host.Arch}}"], Duration::from_millis(2200))
+            .await
+            .is_some_and(|o| o.status.success());
+        (true, ok)
+    };
+
+    let nerdctl_fut = async {
+        let Some(ref bin) = nerdctl_path else {
+            return (false, false);
+        };
+        let ok = run_cli_with_timeout(bin, &["info"], Duration::from_millis(2200))
+            .await
+            .is_some_and(|o| o.status.success());
+        (true, ok)
+    };
+
+    let wsl_fut = async {
+        if !cfg!(target_os = "windows") && std::env::var("EASY_MCP_WSL").is_err() {
+            return (false, false, Vec::new());
+        }
+        let Ok(Ok(distros)) = tokio::time::timeout(Duration::from_millis(2200), list_wsl_distros()).await else {
+            return (false, false, Vec::new());
+        };
+        let names: Vec<String> = distros.iter().map(|d| d.name.clone()).collect();
+        let ready = if distros.iter().any(|d| d.name.eq_ignore_ascii_case(&target_wsl_distro)) {
+            tokio::time::timeout(Duration::from_millis(2500), check_wsl_sandbox(&target_wsl_distro))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|r| r.ready)
+        } else {
+            false
+        };
+        (true, ready, names)
+    };
+
+    let bwrap_fut = async {
+        if !cfg!(target_os = "linux") && std::env::var("EASY_MCP_BWRAP").is_err() {
+            return (false, false);
+        }
+        match tokio::time::timeout(Duration::from_millis(2000), check_linux_bwrap_sandbox()).await {
+            Ok(Ok(r)) => (r.bwrap_installed, r.ready),
+            _ => (false, false),
+        }
+    };
+
+    let ts_fut = async {
+        let Some(_) = ts_path else {
+            return (false, false, String::new());
+        };
+        match tokio::time::timeout(Duration::from_millis(2200), crate::tunnel::tailscale_dns_name()).await {
+            Ok(Some(host)) if !host.is_empty() => (true, true, host),
+            _ => (true, false, String::new()),
+        }
+    };
+
+    let (
+        (docker_installed, docker_running, docker_variant),
+        (podman_installed, podman_running),
+        (nerdctl_installed, nerdctl_running),
+        (wsl_available, wsl_distro_ready, wsl_distros),
+        (bwrap_installed, bwrap_ready),
+        (tailscale_installed, tailscale_signed_in, tailscale_host),
+    ) = tokio::join!(docker_fut, podman_fut, nerdctl_fut, wsl_fut, bwrap_fut, ts_fut);
+
+    let any_sandbox_ready =
+        docker_running || podman_running || nerdctl_running || wsl_distro_ready || bwrap_ready
+        || docker_installed || podman_installed || nerdctl_installed;
+    let recommended_tunnel = if tailscale_signed_in {
+        "funnel".to_string()
+    } else {
+        "cloudflare".to_string()
+    };
+
+    let mut env = EnvDetection {
+        os,
+        docker_installed,
+        docker_running,
+        docker_variant,
+        podman_installed,
+        podman_running,
+        nerdctl_installed,
+        nerdctl_running,
+        wsl_available,
+        wsl_distro_ready,
+        wsl_distro_name: target_wsl_distro,
+        wsl_distros,
+        bwrap_installed,
+        bwrap_ready,
+        tailscale_installed,
+        tailscale_signed_in,
+        tailscale_host,
+        cloudflared_installed,
+        recommended_engine: String::new(),
+        recommended_tunnel,
+        any_sandbox_ready,
+    };
+    env.recommended_engine = pick_auto_engine(&env).to_string();
+    env
 }
 
 fn port_listening(port: u16) -> bool {
@@ -261,71 +680,106 @@ fn same_dir(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-async fn ensure_docker_engine() -> Result<()> {
-    if docker_ok().await {
+async fn ensure_container_engine(engine: &str, bin: &str) -> Result<()> {
+    if container_cli_ok(bin).await {
         return Ok(());
     }
-    #[cfg(target_os = "windows")]
-    {
-        // Headless launch: disable the Docker dashboard on startup.
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let st = Path::new(&appdata).join("Docker").join("settings-store.json");
-            if let Some(mut j) = fs::read_to_string(&st).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
-                if let Some(o) = j.as_object_mut() {
-                    o.insert("OpenUIOnStartupDisabled".into(), Value::Bool(true));
-                    fs::write(&st, serde_json::to_string_pretty(&j)?)?;
+    match normalize_sandbox_engine(engine) {
+        "podman" => {
+            step("Starting Podman machine...");
+            let started = Command::new(bin)
+                .args(["machine", "start"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+            if started {
+                for _ in 0..30 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if container_cli_ok(bin).await {
+                        return Ok(());
+                    }
                 }
             }
+            bail!("Podman engine is not responding. Run `podman machine init && podman machine start` (or switch to Direct mode / another engine in Settings).");
         }
-    }
-    let started = Command::new(docker_bin())
-        .args(["desktop", "start", "--detach"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .is_ok_and(|s| s.success());
-    if !started {
-        #[cfg(target_os = "windows")]
-        {
-            let exe = r"C:\Program Files\Docker\Docker\Docker Desktop.exe";
-            if !Path::new(exe).is_file() {
-                bail!("Docker Desktop not found: install it first.");
+        "nerdctl" => {
+            bail!("nerdctl / containerd engine is not responding. Start Rancher Desktop, Lima, or containerd first (or switch to Direct mode / another engine in Settings).");
+        }
+        "custom" => {
+            bail!("Custom container engine `{bin}` is not responding (`{bin} info` failed). Start its daemon/VM first or switch engine in Settings.");
+        }
+        _ => {
+            // Docker (Docker Desktop / OrbStack / Colima / Linux dockerd)
+            #[cfg(target_os = "windows")]
+            {
+                // Headless launch: disable the Docker dashboard on startup.
+                if let Ok(appdata) = std::env::var("APPDATA") {
+                    let st = Path::new(&appdata).join("Docker").join("settings-store.json");
+                    if let Some(mut j) = fs::read_to_string(&st).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+                        if let Some(o) = j.as_object_mut() {
+                            o.insert("OpenUIOnStartupDisabled".into(), Value::Bool(true));
+                            fs::write(&st, serde_json::to_string_pretty(&j)?)?;
+                        }
+                    }
+                }
             }
-            std::process::Command::new(exe).spawn().context("cannot start Docker Desktop")?;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if Path::new("/Applications/Docker.app").exists() {
-                std::process::Command::new("open")
-                    .args(["-a", "Docker"])
-                    .spawn()
-                    .context("cannot start Docker Desktop")?;
-            } else {
-                bail!("Docker is not running: start Docker Desktop (or OrbStack/Colima) first.");
+            let started = Command::new(bin)
+                .args(["desktop", "start", "--detach"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+            if !started {
+                #[cfg(target_os = "windows")]
+                {
+                    let exe = r"C:\Program Files\Docker\Docker\Docker Desktop.exe";
+                    if !Path::new(exe).is_file() {
+                        bail!("Docker Desktop not found. You can run rebound-mcp without Docker using Direct mode, Podman, nerdctl, or WSL2 + bubblewrap (see Settings or the Setup Guide).");
+                    }
+                    std::process::Command::new(exe).spawn().context("cannot start Docker Desktop")?;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    if Path::new("/Applications/Docker.app").exists() {
+                        std::process::Command::new("open")
+                            .args(["-a", "Docker"])
+                            .spawn()
+                            .context("cannot start Docker Desktop")?;
+                    } else if Path::new("/Applications/OrbStack.app").exists() {
+                        std::process::Command::new("open")
+                            .args(["-a", "OrbStack"])
+                            .spawn()
+                            .context("cannot start OrbStack")?;
+                    } else {
+                        bail!("Docker is not running. Start Docker Desktop / OrbStack / Colima, or switch to Podman, nerdctl, or Direct mode (no Docker) in Settings.");
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                bail!("Docker daemon is not running: start it (`sudo systemctl start docker`), or switch engine to native `bwrap`, `podman`, or Direct mode (`none`).");
+                #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+                bail!("Docker is not running: start the Docker engine or switch engine in Settings.");
             }
-        }
-        #[cfg(target_os = "linux")]
-        bail!("Docker daemon is not running: start it first (e.g. `sudo systemctl start docker`, or switch sandbox engine to native `bwrap`).");
-        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-        bail!("Docker is not running: start the Docker engine first.");
-    }
-    step("Starting Docker Desktop (up to 2 minutes; if it asks for an update, respond to it)...");
-    for _ in 0..60 {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        if docker_ok().await {
-            return Ok(());
+            step("Starting Docker engine (up to 2 minutes; if it asks for an update, respond to it)...");
+            for _ in 0..60 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if container_cli_ok(bin).await {
+                    return Ok(());
+                }
+            }
+            bail!("Docker engine did not respond after 2 minutes.")
         }
     }
-    bail!("Docker Desktop did not respond after 2 minutes.")
 }
 
-async fn remove_containers(cfg: &SandboxConfig) {
-    let _ = run_docker(&["rm", "-f", &cfg.work_container, &cfg.guard_container]).await;
+async fn remove_containers(cfg: &SandboxConfig, bin: &str) {
+    let _ = run_container_cli(bin, &["rm", "-f", &cfg.work_container, &cfg.guard_container]).await;
 }
 
-async fn start_containers(cfg: &SandboxConfig) -> Result<()> {
-    remove_containers(cfg).await;
+async fn start_containers(cfg: &SandboxConfig, engine: &str, bin: &str) -> Result<()> {
+    remove_containers(cfg, bin).await;
     fs::create_dir_all(&cfg.work_dir)?;
     fs::create_dir_all(Path::new(&cfg.outils).join("bin"))?;
 
@@ -333,12 +787,12 @@ async fn start_containers(cfg: &SandboxConfig) -> Result<()> {
     let m_work = format!("{}:/travail", cfg.work_dir);
     let m_caches = format!("{}:/caches", cfg.caches_volume);
     let m_tools = format!("{}:/outils:ro", cfg.outils);
+    let work_image = qualify_image_for_engine(engine, &cfg.image);
 
     if cfg.allow_local_network {
         step("  Local network mode ON (autoriserReseauLocal): skipping network guard container.");
-        run_docker(&[
+        let mut args = vec![
             "run", "-d", "--name", &cfg.work_container, "--init",
-            "--add-host=host.docker.internal:host-gateway",
             "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER",
             "--cap-add", "FSETID", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
             "--security-opt", "no-new-privileges", "--cpus", &cpus, "--memory", &cfg.memory,
@@ -348,28 +802,40 @@ async fn start_containers(cfg: &SandboxConfig) -> Result<()> {
             "-e", "DEBIAN_FRONTEND=noninteractive",
             "-e", "PATH=/outils/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "-e", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
-            &cfg.image, "sleep", "infinity",
-        ])
-        .await?;
+        ];
+        if normalize_sandbox_engine(engine) == "docker" {
+            args.push("--add-host=host.docker.internal:host-gateway");
+        }
+        args.extend([work_image.as_str(), "sleep", "infinity"]);
+        run_container_cli(bin, &args).await?;
         return Ok(());
     }
 
-    // Built every time: Docker's cache makes it instant, and a changed regles.sh is never left stale.
-    // Falls back to embedded guard files when running from a standalone binary outside the git repo.
+    // Built every time: build cache makes it instant, and a changed regles.sh is never left stale.
+    // For Podman/nerdctl, qualify `FROM alpine:3.20` to `docker.io/library/alpine:3.20` so short-name policy never blocks build.
     let repo_guard_dir = find_repo_root().join("bac-a-sable").join("garde");
-    let guard_dir = if repo_guard_dir.join("Dockerfile").is_file() && repo_guard_dir.join("regles.sh").is_file() {
+    let needs_qualified_base = matches!(normalize_sandbox_engine(engine), "podman" | "nerdctl");
+    let guard_dir = if !needs_qualified_base
+        && repo_guard_dir.join("Dockerfile").is_file()
+        && repo_guard_dir.join("regles.sh").is_file()
+    {
         repo_guard_dir
     } else {
         let embedded_dir = crate::config::easy_mcp_home().join("guard-build");
         fs::create_dir_all(&embedded_dir)?;
-        fs::write(embedded_dir.join("Dockerfile"), EMBEDDED_GUARD_DOCKERFILE)?;
+        let dockerfile = if needs_qualified_base {
+            EMBEDDED_GUARD_DOCKERFILE.replace("FROM alpine:", "FROM docker.io/library/alpine:")
+        } else {
+            EMBEDDED_GUARD_DOCKERFILE.to_string()
+        };
+        fs::write(embedded_dir.join("Dockerfile"), dockerfile)?;
         fs::write(embedded_dir.join("regles.sh"), EMBEDDED_GUARD_REGLES)?;
         embedded_dir
     };
-    run_docker(&["build", "-q", "-t", GUARD_IMAGE, &guard_dir.to_string_lossy()])
+    run_container_cli(bin, &["build", "-q", "-t", GUARD_IMAGE, &guard_dir.to_string_lossy()])
         .await
         .context("network guard image build failed")?;
-    run_docker(&[
+    run_container_cli(bin, &[
         "run", "-d", "--name", &cfg.guard_container,
         "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW",
         GUARD_IMAGE,
@@ -377,14 +843,14 @@ async fn start_containers(cfg: &SandboxConfig) -> Result<()> {
     .await?;
     let mut ready = false;
     for _ in 0..20 {
-        if run_docker(&["exec", &cfg.guard_container, "test", "-f", "/tmp/pret"]).await.is_ok() {
+        if run_container_cli(bin, &["exec", &cfg.guard_container, "test", "-f", "/tmp/pret"]).await.is_ok() {
             ready = true;
             break;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     if !ready {
-        let logs = Command::new(docker_bin()).args(["logs", &cfg.guard_container]).output().await;
+        let logs = Command::new(bin).args(["logs", &cfg.guard_container]).output().await;
         let logs = logs
             .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
             .unwrap_or_default();
@@ -393,7 +859,7 @@ async fn start_containers(cfg: &SandboxConfig) -> Result<()> {
 
     let net = format!("container:{}", cfg.guard_container);
     // Capabilities: only what apt/npm need as root; never docker.sock; --init reaps finished processes.
-    run_docker(&[
+    run_container_cli(bin, &[
         "run", "-d", "--name", &cfg.work_container, "--init", "--network", &net,
         "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER",
         "--cap-add", "FSETID", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
@@ -404,7 +870,7 @@ async fn start_containers(cfg: &SandboxConfig) -> Result<()> {
         "-e", "DEBIAN_FRONTEND=noninteractive",
         "-e", "PATH=/outils/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "-e", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
-        &cfg.image, "sleep", "infinity",
+        &work_image, "sleep", "infinity",
     ])
     .await?;
     Ok(())
@@ -989,7 +1455,7 @@ async fn test_linux_bwrap_isolation(cfg: &SandboxConfig) -> Result<()> {
 }
 
 /// Proof on every startup: Internet works, no forbidden target responds (unless local network is explicitly allowed).
-async fn test_isolation(cfg: &SandboxConfig) -> Result<()> {
+async fn test_isolation(cfg: &SandboxConfig, bin: &str) -> Result<()> {
     let mut script = String::from(
         r#"probe(){ timeout 5 bash -c "</dev/tcp/$1/$2" 2>/dev/null && echo "OPEN $1:$2" || echo "closed $1:$2"; }; probe google.com 443; "#,
     );
@@ -1000,7 +1466,7 @@ async fn test_isolation(cfg: &SandboxConfig) -> Result<()> {
             }
         }
     }
-    let res = run_docker(&["exec", &cfg.work_container, "bash", "-c", &script]).await?;
+    let res = run_container_cli(bin, &["exec", &cfg.work_container, "bash", "-c", &script]).await?;
     for l in res.lines() {
         step(&format!("  {l}"));
     }
@@ -1013,7 +1479,7 @@ async fn test_isolation(cfg: &SandboxConfig) -> Result<()> {
     }
     let leaks: Vec<&str> = res.lines().filter(|l| l.starts_with("OPEN") && !l.contains("google.com")).collect();
     if !leaks.is_empty() {
-        remove_containers(cfg).await;
+        remove_containers(cfg, bin).await;
         bail!("the sandbox can reach the host network ({}): aborting for safety.", leaks.join(", "));
     }
     Ok(())
@@ -1121,64 +1587,104 @@ async fn start_inner(folder_override: Option<&str>) -> Result<String> {
         Ok(lines) => lines.iter().for_each(|l| step(&format!("  {l}"))),
         Err(e) => step(&format!("  Project tools not prepared: {e:#}")),
     }
-    let wsl_mode = cfg.is_wsl_bwrap();
-    let linux_bwrap_mode = cfg.is_linux_bwrap();
-    if linux_bwrap_mode {
-        step("== 2/5 Native Linux bubblewrap");
-        ensure_linux_bwrap_ready().await?;
-        step("== 3/5 Workspace & tools check");
-        fs::create_dir_all(&cfg.work_dir)?;
-        fs::create_dir_all(Path::new(&cfg.outils).join("bin"))?;
-        step(&format!(
-            "  Native Linux bubblewrap mode (no Docker, network={}).",
-            cfg.effective_wsl_net()
-        ));
-        step("== 4/5 Isolation proof (bubblewrap)");
-        test_linux_bwrap_isolation(&cfg).await?;
-    } else if wsl_mode {
-        step(&format!("== 2/5 WSL2 + bubblewrap ({})", cfg.wsl_distro));
-        ensure_wsl_ready(&cfg).await?;
-        step("== 3/5 Workspace & tools check");
-        fs::create_dir_all(&cfg.work_dir)?;
-        fs::create_dir_all(Path::new(&cfg.outils).join("bin"))?;
-        step(&format!(
-            "  Lightweight WSL2+bwrap mode (no Docker Desktop, network={}).",
-            cfg.effective_wsl_net()
-        ));
-        step("== 4/5 Isolation proof (bubblewrap)");
-        test_wsl_isolation(&cfg).await?;
+    let requested_engine = cfg.normalized_engine();
+    let effective_engine = if requested_engine == "auto" {
+        let env = detect_environment().await;
+        let picked = pick_auto_engine(&env);
+        step(&format!("  Auto-detected sandbox engine: {picked}"));
+        picked
     } else {
-        step("== 2/5 Docker");
-        ensure_docker_engine().await?;
-        step("== 3/5 Sandbox and network guard");
-        start_containers(&cfg).await?;
-        step("== 4/5 Isolation proof");
-        test_isolation(&cfg).await?;
+        requested_engine
+    };
+    if effective_engine == "none" {
+        bail!("Direct mode (no sandbox) is active, or no container/bubblewrap engine was detected on this machine. Launch your project in Direct mode (no Docker required), or choose/install an engine in Settings or the Setup Guide.");
     }
-    step("== 5/5 rebound-mcp + Funnel");
+
+    let mut container_cli_bin = String::new();
+    match effective_engine {
+        "bwrap" => {
+            step("== 2/5 Native Linux bubblewrap");
+            ensure_linux_bwrap_ready().await?;
+            step("== 3/5 Workspace & tools check");
+            fs::create_dir_all(&cfg.work_dir)?;
+            fs::create_dir_all(Path::new(&cfg.outils).join("bin"))?;
+            step(&format!(
+                "  Native Linux bubblewrap mode (no Docker, network={}).",
+                cfg.effective_wsl_net()
+            ));
+            step("== 4/5 Isolation proof (bubblewrap)");
+            test_linux_bwrap_isolation(&cfg).await?;
+        }
+        "wsl-bwrap" => {
+            step(&format!("== 2/5 WSL2 + bubblewrap ({})", cfg.wsl_distro));
+            ensure_wsl_ready(&cfg).await?;
+            step("== 3/5 Workspace & tools check");
+            fs::create_dir_all(&cfg.work_dir)?;
+            fs::create_dir_all(Path::new(&cfg.outils).join("bin"))?;
+            step(&format!(
+                "  Lightweight WSL2+bwrap mode (no Docker Desktop, network={}).",
+                cfg.effective_wsl_net()
+            ));
+            step("== 4/5 Isolation proof (bubblewrap)");
+            test_wsl_isolation(&cfg).await?;
+        }
+        container_eng => {
+            container_cli_bin = resolve_container_cli(container_eng, &cfg.custom_cli)?;
+            step(&format!("== 2/5 Container engine ({container_eng})"));
+            ensure_container_engine(container_eng, &container_cli_bin).await?;
+            step("== 3/5 Sandbox and network guard");
+            start_containers(&cfg, container_eng, &container_cli_bin).await?;
+            step("== 4/5 Isolation proof");
+            test_isolation(&cfg, &container_cli_bin).await?;
+        }
+    }
+
+    let easy_cfg = crate::config::effective_config_for_project(Path::new(&cfg.work_dir));
+    let tunnel_mode = easy_cfg
+        .get("tunnel")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "funnel" | "cloudflare" | "none"))
+        .unwrap_or_else(|| "funnel".to_string());
+    step(&format!("== 5/5 rebound-mcp + tunnel ({tunnel_mode})"));
 
     let tmp = std::env::temp_dir();
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(&exe);
-    cmd.args([
-        "serve", &cfg.work_dir, "--port", &cfg.port.to_string(),
-        "--funnel", "--enable-shell", "--no-open",
-    ])
-    .stdin(Stdio::null())
-    .stdout(fs::File::create(tmp.join("easy-mcp-bac.log"))?)
-    .stderr(fs::File::create(tmp.join("easy-mcp-bac.err"))?);
-    if linux_bwrap_mode {
-        cmd.env("EASY_MCP_SANDBOX_ENGINE", "bwrap")
-            .env("EASY_MCP_SANDBOX_WSL_NET", cfg.effective_wsl_net())
-            .env("EASY_MCP_SANDBOX_TOOLS_DIR", &cfg.outils);
-    } else if wsl_mode {
-        cmd.env("EASY_MCP_SANDBOX_ENGINE", "wsl-bwrap")
-            .env("EASY_MCP_SANDBOX", &cfg.wsl_distro)
-            .env("EASY_MCP_SANDBOX_WSL_NET", cfg.effective_wsl_net())
-            .env("EASY_MCP_SANDBOX_TOOLS_DIR", &cfg.outils);
-    } else {
-        cmd.env("EASY_MCP_SANDBOX_ENGINE", "docker")
-            .env("EASY_MCP_SANDBOX", &cfg.work_container);
+    let mut serve_args = vec![
+        "serve".to_string(),
+        cfg.work_dir.clone(),
+        "--port".to_string(),
+        cfg.port.to_string(),
+        "--enable-shell".to_string(),
+        "--no-open".to_string(),
+    ];
+    match tunnel_mode.as_str() {
+        "none" => serve_args.push("--no-tunnel".to_string()),
+        "cloudflare" => serve_args.push("--cloudflare".to_string()),
+        _ => serve_args.push("--funnel".to_string()),
+    }
+    cmd.args(&serve_args)
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(tmp.join("easy-mcp-bac.log"))?)
+        .stderr(fs::File::create(tmp.join("easy-mcp-bac.err"))?);
+    match effective_engine {
+        "bwrap" => {
+            cmd.env("EASY_MCP_SANDBOX_ENGINE", "bwrap")
+                .env("EASY_MCP_SANDBOX_WSL_NET", cfg.effective_wsl_net())
+                .env("EASY_MCP_SANDBOX_TOOLS_DIR", &cfg.outils);
+        }
+        "wsl-bwrap" => {
+            cmd.env("EASY_MCP_SANDBOX_ENGINE", "wsl-bwrap")
+                .env("EASY_MCP_SANDBOX", &cfg.wsl_distro)
+                .env("EASY_MCP_SANDBOX_WSL_NET", cfg.effective_wsl_net())
+                .env("EASY_MCP_SANDBOX_TOOLS_DIR", &cfg.outils);
+        }
+        container_eng => {
+            cmd.env("EASY_MCP_SANDBOX_ENGINE", container_eng)
+                .env("EASY_MCP_SANDBOX", &cfg.work_container)
+                .env("EASY_MCP_CONTAINER_CLI", &container_cli_bin);
+        }
     }
     if cfg.allow_local_network {
         cmd.env("EASY_MCP_ALLOW_PRIVATE_NET", "1");
@@ -1194,8 +1700,9 @@ async fn start_inner(folder_override: Option<&str>) -> Result<String> {
         "allumeLe": Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
         "dossier": cfg.work_dir,
         "synchro": synchro,
-        "moteur": if linux_bwrap_mode { "bwrap" } else if wsl_mode { "wsl-bwrap" } else { "docker" },
-        "wslDistro": if wsl_mode { cfg.wsl_distro.clone() } else { String::new() },
+        "moteur": effective_engine,
+        "binaireConteneur": container_cli_bin,
+        "wslDistro": if effective_engine == "wsl-bwrap" { cfg.wsl_distro.clone() } else { String::new() },
     });
     write_atomic(
         &sandbox_state_file(),
@@ -1203,9 +1710,42 @@ async fn start_inner(folder_override: Option<&str>) -> Result<String> {
         false,
     )?;
 
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_secs(1)).await;
         if port_listening(cfg.port) {
+            if tunnel_mode == "none" {
+                let tok = load_or_create_token(None, false);
+                let link = format!("http://127.0.0.1:{}/mcp/{tok}", cfg.port);
+                copy_to_clipboard(&link);
+                step("Sandbox running (local only). MCP link copied to clipboard.");
+                return Ok(link);
+            }
+            if tunnel_mode == "cloudflare" {
+                if let Ok(raw) = fs::read_to_string(crate::config::admin_file(cfg.port)) {
+                    if let Ok(rec) = serde_json::from_str::<crate::config::AdminRecord>(&raw) {
+                        let url = format!("http://127.0.0.1:{}/api/dashboard", cfg.port);
+                        if let Ok(resp) = client
+                            .get(&url)
+                            .header("X-Easy-Mcp-Admin", &rec.admin)
+                            .send()
+                            .await
+                        {
+                            if let Ok(v) = resp.json::<Value>().await {
+                                if let Some(link) = v["mcpUrl"].as_str().filter(|s| !s.is_empty()) {
+                                    copy_to_clipboard(link);
+                                    step("Sandbox running (Cloudflare). MCP link copied to clipboard.");
+                                    return Ok(link.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if let Some(link) = get_funnel_mcp_link_for_port(Some(cfg.port)) {
                 copy_to_clipboard(&link);
                 step("Sandbox running. MCP link copied to clipboard.");
@@ -1214,7 +1754,7 @@ async fn start_inner(folder_override: Option<&str>) -> Result<String> {
         }
     }
     bail!(
-        "Funnel or rebound-mcp did not start (run \"tailscale funnel status\" to inspect; server log: {}).",
+        "Tunnel ({tunnel_mode}) or rebound-mcp did not start (server log: {}).",
         tmp.join("easy-mcp-bac.err").display()
     )
 }
@@ -1233,19 +1773,27 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
         kill_process_tree(pid);
     }
 
-    let running_linux_bwrap = state
+    let running_engine = state
         .as_ref()
-        .map(|s| s.moteur.eq_ignore_ascii_case("bwrap"))
-        .unwrap_or_else(|| cfg.is_linux_bwrap());
-    let running_wsl = state
-        .as_ref()
-        .map(|s| s.moteur.eq_ignore_ascii_case("wsl-bwrap"))
-        .unwrap_or_else(|| cfg.is_wsl_bwrap());
+        .map(|s| s.moteur.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(normalize_sandbox_engine)
+        .unwrap_or_else(|| cfg.normalized_engine());
+    let running_linux_bwrap = running_engine == "bwrap";
+    let running_wsl = running_engine == "wsl-bwrap";
+    let running_docker = running_engine == "docker";
     let target_wsl_distro = state
         .as_ref()
         .map(|s| s.wsl_distro.as_str())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&cfg.wsl_distro);
+    let container_cli_bin = state
+        .as_ref()
+        .map(|s| s.custom_cli.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| resolve_container_cli(running_engine, &cfg.custom_cli).ok())
+        .unwrap_or_else(docker_bin);
 
     let mut engine_up = false;
     if running_linux_bwrap {
@@ -1253,11 +1801,13 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
     } else if running_wsl {
         step(&format!("== 3/5 Terminate WSL2 sandbox distro ({target_wsl_distro})"));
         let _ = run_wsl(&["--terminate", target_wsl_distro]).await;
+    } else if running_engine == "none" {
+        step("== 3/5 Direct mode (no container to remove)");
     } else {
-        step("== 3/5 Sandbox and guard");
-        engine_up = docker_ok().await;
+        step(&format!("== 3/5 Sandbox and guard ({running_engine})"));
+        engine_up = container_cli_ok(&container_cli_bin).await;
         if engine_up {
-            remove_containers(&cfg).await;
+            remove_containers(&cfg, &container_cli_bin).await;
         }
     }
 
@@ -1274,16 +1824,18 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
         }
     }
 
-    let mut keep = keep_docker || running_wsl || running_linux_bwrap;
+    let mut keep = keep_docker || !running_docker;
     if running_linux_bwrap {
         step("== 5/5 Native bubblewrap cleanup (Docker untouched)");
     } else if running_wsl {
         step("== 5/5 WSL2 cleanup (Docker untouched)");
         step(&format!("  WSL2 distro '{target_wsl_distro}' terminated without touching Docker Desktop."));
+    } else if !running_docker {
+        step(&format!("== 5/5 {running_engine} cleanup (containers removed, host daemon untouched)"));
     } else {
         step("== 5/5 Docker cleanup");
         if !keep && engine_up {
-            let names = run_docker(&["ps", "--format", "{{.Names}}"]).await.unwrap_or_default();
+            let names = run_container_cli(&container_cli_bin, &["ps", "--format", "{{.Names}}"]).await.unwrap_or_default();
             let others: Vec<&str> = names
                 .lines()
                 .map(str::trim)
@@ -1308,7 +1860,7 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
             }
             #[cfg(target_os = "macos")]
             {
-                let _ = Command::new(docker_bin()).args(["desktop", "stop"]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+                let _ = Command::new(&container_cli_bin).args(["desktop", "stop"]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
             }
             #[cfg(target_os = "linux")]
             {
@@ -1351,10 +1903,6 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
     }
     step("Everything is stopped.");
     Ok(())
-}
-
-pub fn get_funnel_mcp_link() -> Option<String> {
-    get_funnel_mcp_link_for_port(None)
 }
 
 pub fn get_funnel_mcp_link_for_port(target_port: Option<u16>) -> Option<String> {
@@ -1499,5 +2047,77 @@ mod tests {
         assert_eq!(cfg.cpus, 2);
         assert!(cfg.worktree_per_session);
         assert_eq!(cfg.port, 9494);
+    }
+
+    #[test]
+    fn qualify_image_and_engine_normalization_work_for_alternatives() {
+        assert_eq!(normalize_sandbox_engine("PODMAN"), "podman");
+        assert_eq!(normalize_sandbox_engine("nerdctl"), "nerdctl");
+        assert_eq!(normalize_sandbox_engine("custom"), "custom");
+        assert_eq!(normalize_sandbox_engine("none"), "none");
+        assert_eq!(normalize_sandbox_engine("auto"), "auto");
+        assert_eq!(normalize_sandbox_engine("unknown"), "docker");
+
+        assert_eq!(qualify_image_for_engine("docker", "node:22-bookworm"), "node:22-bookworm");
+        assert_eq!(
+            qualify_image_for_engine("podman", "node:22-bookworm"),
+            "docker.io/library/node:22-bookworm"
+        );
+        assert_eq!(
+            qualify_image_for_engine("podman", "myorg/myimg:1"),
+            "docker.io/myorg/myimg:1"
+        );
+        assert_eq!(
+            qualify_image_for_engine("podman", "ghcr.io/org/img:latest"),
+            "ghcr.io/org/img:latest"
+        );
+        assert_eq!(
+            qualify_image_for_engine("nerdctl", "alpine:3.20"),
+            "docker.io/library/alpine:3.20"
+        );
+    }
+
+    #[test]
+    fn pick_auto_engine_prefers_running_alternatives_and_falls_back_to_none() {
+        let base = EnvDetection {
+            os: "windows".into(),
+            docker_installed: false,
+            docker_running: false,
+            docker_variant: String::new(),
+            podman_installed: false,
+            podman_running: false,
+            nerdctl_installed: false,
+            nerdctl_running: false,
+            wsl_available: true,
+            wsl_distro_ready: false,
+            wsl_distro_name: "rebound-sandbox".into(),
+            wsl_distros: vec![],
+            bwrap_installed: false,
+            bwrap_ready: false,
+            tailscale_installed: false,
+            tailscale_signed_in: false,
+            tailscale_host: String::new(),
+            cloudflared_installed: false,
+            recommended_engine: String::new(),
+            recommended_tunnel: "cloudflare".into(),
+            any_sandbox_ready: false,
+        };
+        assert_eq!(pick_auto_engine(&base), "none");
+
+        let mut with_wsl = base.clone();
+        with_wsl.wsl_distro_ready = true;
+        assert_eq!(pick_auto_engine(&with_wsl), "wsl-bwrap");
+
+        let mut with_podman = with_wsl.clone();
+        with_podman.podman_installed = true;
+        with_podman.podman_running = true;
+        assert_eq!(pick_auto_engine(&with_podman), "podman");
+
+        let mut linux_bwrap = base.clone();
+        linux_bwrap.os = "linux".into();
+        linux_bwrap.bwrap_installed = true;
+        linux_bwrap.bwrap_ready = true;
+        linux_bwrap.docker_running = true;
+        assert_eq!(pick_auto_engine(&linux_bwrap), "bwrap");
     }
 }

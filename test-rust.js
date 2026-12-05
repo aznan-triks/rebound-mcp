@@ -1,5 +1,5 @@
 // End-to-end integration & multi-agent stress test for the Rust `easy-mcp` binary.
-const { spawn, execFileSync } = require('child_process');
+const { spawn, spawnSync, execFileSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -173,18 +173,63 @@ async function call(name, args, sessionId = '') {
   const htmlTxt = await htmlResp.text();
   ok('UI server serves embedded/live index.html', htmlResp.status === 200 && /<!doctype html>/i.test(htmlTxt) && htmlTxt.includes('<title>rebound-mcp</title>'), `${htmlResp.status} ${htmlTxt.slice(0, 80)}`);
   ok('UI /api/etat rejects missing X-Token (401)', (await fetch(`${uiBase}/api/etat`)).status === 401);
+  ok('UI /api/show-window rejects missing X-Token (401)', (await fetch(`${uiBase}/api/show-window`, { method: 'POST' })).status === 401);
+  const showWinResp = await fetch(`${uiBase}/api/show-window`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: '{}',
+  }).then(r => r.json());
+  ok('UI /api/show-window responds ok (native=false in headless mode)', showWinResp.ok === true && showWinResp.native === false, JSON.stringify(showWinResp));
+  const trayOff = await fetch(`${uiBase}/api/reglages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ 'easy:ui.trayIcon': 'False' }),
+  }).then(r => r.json());
+  const cfgTrayOff = await fetch(`${uiBase}/api/config`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const trayOffVal = (cfgTrayOff.champs || []).find(c => c.k === 'easy:ui.trayIcon')?.valeur;
+  const trayOn = await fetch(`${uiBase}/api/reglages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ 'easy:ui.trayIcon': 'True' }),
+  }).then(r => r.json());
+  const cfgTrayOn = await fetch(`${uiBase}/api/config`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const trayOnVal = (cfgTrayOn.champs || []).find(c => c.k === 'easy:ui.trayIcon')?.valeur;
+  ok(
+    'UI /api/reglages toggles easy:ui.trayIcon False -> True cleanly',
+    trayOff.ok === true && trayOffVal === 'False' && trayOn.ok === true && trayOnVal === 'True',
+    JSON.stringify({ trayOff, trayOffVal, trayOn, trayOnVal })
+  );
+  // Single-instance check: a second `ui --no-browser` with the same LOCALAPPDATA reuses the existing UI server
+  const uiSecond = spawnSync(BIN, ['ui', '--no-browser'], {
+    env: { ...process.env, HOME: home, USERPROFILE: home, XDG_DATA_HOME: home, LOCALAPPDATA: home },
+    encoding: 'utf8',
+    timeout: 8000,
+  });
+  ok(
+    'UI single-instance reuses existing server instead of spawning a second one',
+    uiSecond.status === 0 && (uiSecond.stdout || '').trim() === uiUrl,
+    `status=${uiSecond.status} out=${(uiSecond.stdout || '').trim()} expected=${uiUrl}`
+  );
   const cfgResp = await fetch(`${uiBase}/api/config`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
   const keys = Array.isArray(cfgResp.champs) ? cfgResp.champs.map(c => c.k) : [];
   const lectureField = (cfgResp.champs || []).find(c => c.k === 'easy:lecture');
   const uniqueKeys = new Set(keys);
   const allTranslated = (cfgResp.champs || []).every(c => c.k && c.libelle && !String(c.libelle).startsWith('cfg.'));
+  const hasEssentialAndGroups = (cfgResp.champs || []).some(c => c.niveau === 'essentiel') &&
+    (cfgResp.champs || []).some(c => c.niveau === 'avance') &&
+    (cfgResp.champs || []).every(c => !!c.groupeCle);
+  const engineField = (cfgResp.champs || []).find(c => c.k === 'bac:moteur');
+  const engineChoices = (engineField?.choix || []).map(x => x.v);
   ok(
-    'UI /api/config returns unique, translated settings fields (incl. security, OCR/images & sandbox) & themes',
+    'UI /api/config returns unique, translated settings fields (incl. security, OCR/images & sandbox alternatives) & themes',
     keys.length >= 40 &&
       uniqueKeys.size === keys.length &&
       allTranslated &&
+      hasEssentialAndGroups &&
       lectureField &&
       lectureField.type === 'dossiers-map' &&
+      keys.includes('bac:binaireConteneur') &&
+      ['auto', 'none', 'docker', 'podman', 'nerdctl', 'custom'].every(e => engineChoices.includes(e)) &&
       keys.includes('easy:portFunnel') &&
       keys.includes('easy:ui.trayIcon') &&
       keys.includes('easy:budgetAppelMs') &&
@@ -284,10 +329,21 @@ async function call(name, args, sessionId = '') {
   const permItem = (mcpAfterAdd.permanentes || []).find(p => p.slug === 'mon-dossier');
   ok(
     'UI permanent folders: add creates slugged entry without exposing token',
-    permAdd.ok === true && !!permItem && permItem.port >= 9501 && !('token' in permItem) && (permItem.lienApercu || '').includes('/mon-dossier/mcp/'),
+    permAdd.ok === true && !!permItem && permItem.port >= 9501 && !('token' in permItem) && permItem.linkReady === false && (permItem.lienApercu || '').includes('/mon-dossier/mcp/'),
     JSON.stringify({ permAdd, permItem })
   );
   if (permItem) {
+    // Link safety: copying a stopped permanent project's MCP link must be refused
+    const copyStopped = await fetch(`${uiBase}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+      body: JSON.stringify({ nom: 'lien-permanente', id: permItem.id }),
+    }).then(r => r.json());
+    ok(
+      'UI link safety: refuses copying MCP link of a stopped permanent project',
+      copyStopped.ok === false,
+      JSON.stringify(copyStopped)
+    );
     const permToggle = await fetch(`${uiBase}/api/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
@@ -306,6 +362,91 @@ async function call(name, args, sessionId = '') {
     );
   }
   fs.rmSync(permDir, { recursive: true, force: true });
+
+  // Environment detection (/api/env), onboarding & settingsView prefs, alternative engines, and live link verification
+  const envResp = await fetch(`${uiBase}/api/env`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  ok(
+    'UI /api/env detects OS, sandbox runtimes, tunnels, and recommended engine/tunnel',
+    typeof envResp.os === 'string' &&
+      typeof envResp.dockerInstalled === 'boolean' &&
+      typeof envResp.podmanInstalled === 'boolean' &&
+      typeof envResp.nerdctlInstalled === 'boolean' &&
+      typeof envResp.recommendedEngine === 'string' &&
+      ['cloudflare', 'funnel'].includes(envResp.recommendedTunnel),
+    JSON.stringify(envResp)
+  );
+  const prefsSave = await fetch(`${uiBase}/api/prefs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ onboardingDone: true, settingsView: 'all' }),
+  }).then(r => r.json());
+  ok(
+    'UI /api/prefs persists onboardingDone and settingsView',
+    prefsSave.ok === true && prefsSave.prefs?.onboardingDone === true && prefsSave.prefs?.settingsView === 'all',
+    JSON.stringify(prefsSave)
+  );
+  const saveAltEngines = await fetch(`${uiBase}/api/reglages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ _project: proj, 'bac:moteur': 'custom', 'bac:binaireConteneur': 'finch' }),
+  }).then(r => r.json());
+  const cfgAltProj = await fetch(`${uiBase}/api/config?project=${encodeURIComponent(proj)}`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const altEngVal = cfgAltProj.champs.find(c => c.k === 'bac:moteur')?.valeur;
+  const altCliVal = cfgAltProj.champs.find(c => c.k === 'bac:binaireConteneur')?.valeur;
+  await fetch(`${uiBase}/api/reglages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ _project: proj, _resetAll: true }),
+  });
+  ok(
+    'UI /api/reglages accepts custom/alternative container engine and CLI binary per project',
+    saveAltEngines.ok === true && altEngVal === 'custom' && altCliVal === 'finch',
+    JSON.stringify({ saveAltEngines, altEngVal, altCliVal })
+  );
+  // Running local (--no-tunnel) instance exposes a verified local MCP link
+  const mcpLocalCheck = await fetch(`${uiBase}/api/mcp?port=${PORT}`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const snipsLocal = await fetch(`${uiBase}/api/snippets?port=${PORT}`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  ok(
+    'UI link safety: running local (--no-tunnel) instance has lienValide=true and valid local snippet',
+    mcpLocalCheck.lienValide === true &&
+      typeof mcpLocalCheck.lien === 'string' &&
+      mcpLocalCheck.lien.includes(`127.0.0.1:${PORT}/mcp/`) &&
+      snipsLocal.linkValid === true &&
+      snipsLocal.mcpUrl === mcpLocalCheck.lien,
+    JSON.stringify({ lienValide: mcpLocalCheck.lienValide, lien: mcpLocalCheck.lien, snipsLocal })
+  );
+  // Running Funnel instance with no live Funnel route must refuse copy and report lienValide=false
+  // (EASY_MCP_TAILSCALE points to a nonexistent binary so host Tailscale Funnel is never touched)
+  const deadFunnelPort = await freePort();
+  const deadFunnelSrv = spawn(
+    BIN,
+    ['serve', proj, '--port', String(deadFunnelPort), '--funnel', '--no-open'],
+    { env: { ...process.env, HOME: home, USERPROFILE: home, XDG_DATA_HOME: home, LOCALAPPDATA: home, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TAILSCALE: 'rebound-nonexistent-tailscale-bin' }, stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+  let dfLog = '';
+  deadFunnelSrv.stdout.on('data', d => (dfLog += d));
+  deadFunnelSrv.stderr.on('data', d => (dfLog += d));
+  for (let i = 0; i < 40 && !dfLog.includes(String(deadFunnelPort)); i++) await new Promise(r => setTimeout(r, 100));
+  const mcpDeadFunnel = await fetch(`${uiBase}/api/mcp?port=${deadFunnelPort}`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const copyDeadFunnel = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'lien', port: deadFunnelPort }),
+  }).then(r => r.json());
+  const snipsDeadFunnel = await fetch(`${uiBase}/api/snippets?port=${deadFunnelPort}`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  try {
+    const dfAdm = JSON.parse(fs.readFileSync(path.join(home, '.easy-mcp', `admin-${deadFunnelPort}.json`), 'utf8'));
+    await fetch(`http://127.0.0.1:${deadFunnelPort}/api/shutdown`, { method: 'POST', headers: { 'X-Easy-Mcp-Admin': dfAdm.admin } });
+  } catch {}
+  deadFunnelSrv.kill();
+  ok(
+    'UI link safety: refuses copying MCP link when Funnel route is down (action + /api/mcp + /api/snippets)',
+    mcpDeadFunnel.lienValide === false &&
+      copyDeadFunnel.ok === false &&
+      snipsDeadFunnel.linkValid === false &&
+      snipsDeadFunnel.mcpUrl === '',
+    JSON.stringify({ lienValide: mcpDeadFunnel.lienValide, copyDeadFunnel, snipsDeadFunnel })
+  );
 
   // Rules & PreToolUse-compatible hook (hot-reloaded via config.json)
   fs.writeFileSync(path.join(proj, '.env.example'), 'PUBLIC_SAMPLE=1\n');

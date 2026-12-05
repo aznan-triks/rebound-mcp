@@ -1,8 +1,8 @@
 # rebound-mcp
 
-Let a web AI (Gemini Web, Claude.ai, ChatGPT, Mistral Le Chat, Perplexity, Cursor, VS Code) work on a folder of your PC through the official custom MCP connector, with security hardening, an undo safety net, an isolated Linux Docker sandbox, a live multi-agent Studio, and a native cross-platform Rust binary.
+Let a web AI (Gemini Web, Claude.ai, ChatGPT, Mistral Le Chat, Perplexity, Cursor, VS Code) work on a folder of your PC through the official custom MCP connector, **with or without Docker**, with security hardening, an undo safety net, multiple sandbox engines (Direct mode, Docker, Podman, nerdctl, bubblewrap, or any Docker-compatible CLI), a built-in 4-step Setup Guide, a live multi-agent Studio, and a native cross-platform Rust binary.
 
-Hardened fork of [mrkaylabs/easy-mcp](https://github.com/mrkaylabs/easy-mcp) (MIT), originally created by **Anh Phong**. The window, tray icon, settings, and installer are bilingual (French / English, auto-detected from system locale with a language selector in the top bar).
+Hardened fork of [mrkaylabs/easy-mcp](https://github.com/mrkaylabs/easy-mcp) (MIT), originally created by **Anh Phong**. The window, Setup Guide, tray icon, settings, and installers are bilingual (French / English, auto-detected from system locale with a 1-click language switch).
 
 ## Credits & Origin
 
@@ -32,15 +32,18 @@ Hardened fork of [mrkaylabs/easy-mcp](https://github.com/mrkaylabs/easy-mcp) (MI
 - External read-only folders (`@name/path`) configurable dynamically in Settings without restarting.
 - On connect, the AI receives instructions (read `AGENTS.md`, optional tool registry).
 
-**Sandbox mode** (Linux, macOS, Windows)
-- The AI gets a free Linux shell inside an isolated environment: no access to the PC, the local network, or Tailscale.
-- **Linux**: native lightweight `bubblewrap` (`--sandbox-bwrap` / `moteur: "bwrap"`, zero Docker needed) or Docker + `bas-garde` firewall container.
-- **macOS**: Docker (Docker Desktop / OrbStack / Colima) + `bas-garde` firewall container.
-- **Windows**: Docker Desktop + `bas-garde` firewall container, or lightweight WSL2 + `bubblewrap` (`--sandbox-wsl`, no Docker Desktop).
+**Works with or without Docker — flexible execution & sandbox engines** (Linux, macOS, Windows)
+- **No Docker needed (`moteur: "none"` — Direct mode):** works immediately on any PC. The AI can read, search, write, edit, patch, undo changes in 1 click, use Git, call external MCPs / LSPs, and run allowlisted host tasks (`run_task`). The local shell stays disabled by default.
+- **Auto-detect (`moteur: "auto"`):** automatically picks the best available engine on your machine (Docker, Podman, nerdctl, native `bwrap`, or WSL2+`bwrap`), or runs in Direct mode if none is installed.
+- **Alternative container engines:** full support for **Docker** (Docker Desktop, OrbStack, Colima, Linux `dockerd`), **Podman** (auto-starts `podman machine` and qualifies short image names), **nerdctl** (Rancher Desktop / Lima / containerd), and **any other Docker-compatible CLI** (`moteur: "custom"` + `binaireConteneur`, e.g. `finch`).
+- **Lightweight zero-Docker sandboxes:** native Linux `bubblewrap` (`--sandbox-bwrap` / `moteur: "bwrap"`) and Windows WSL2 + `bubblewrap` (`--sandbox-wsl` / `moteur: "wsl-bwrap"`, with 1-click setup in the UI).
+- **Verified MCP links only:** every Copy button and snippet verifies that the project is running and its tunnel (Tailscale Funnel route, Cloudflare URL, or local `127.0.0.1` endpoint) is actually live — broken or stopped links are never copied silently.
 - Tray icon, auto-shutdown after 15 min idle, optional Drive sync with `rclone`. Design notes: `GUIDE-AGENT-bac-a-sable.md`.
 
-**rebound-mcp Studio & Dashboard** (`rust/src/ui.rs` / `interface/serveur.ps1`)
-- Top bar (sandbox state, active folder instances, copy MCP link, stop, theme & language selectors) and tabs: **Launch**, **Studio**, **Session**, **Settings**, and **Credits**.
+**rebound-mcp Studio, Guided Setup & Clear Settings** (`rust/src/ui.rs` / `interface/serveur.ps1`)
+- **Built-in 4-step Setup Guide:** opens automatically on first launch (and replayable anytime via the **Guide** button in the top bar or Settings): scans your machine's engines & tunnels, lets you pick Direct mode or your sandbox engine, sets up Cloudflare / Tailscale / Local tunnel + confirmation comfort, and launches your first folder.
+- **Clarified Settings:** **Essential / All settings** toggle (clean 5-group layout: *Connection & tunnel*, *Security & permissions*, *Sandbox & engines*, *AI rules & integrations*, *Automation & Drive*), live engine diagnostic cards with 1-click switch, and automatic hiding of irrelevant fields for your chosen engine/tunnel.
+- Top bar (active project selector, live tunnel status, verified Copy MCP link, Integrate snippets, Guide button) and tabs: **Projects**, **Studio**, **Session**, and **Settings**.
 - **Studio**: live file tree (read in blue, written in green, created files slide in, deleted ones are struck out), multi-file editor with diff/code views, change markers in the scrollbar, a live terminal for commands, contextual multi-agent cursor presence, timeline replay, and a **Multi-Project Studio** (`Solo` / `Multi`, `Ctrl+M`) with adaptive grid layouts (`Auto`, `Columns`, `Rows`) to monitor multiple active folders simultaneously.
 - **Site preview**: the project's HTML page in an isolated frame, reloaded on every write. Served by a separate local-only server (secret URL, never behind the tunnel, jailed to the folder, no `.git`, no secret files, Host header checked).
 - **In-window fullscreen** (`Esc` to leave) and a **Record** button that captures and compresses a video of the Studio.
@@ -89,7 +92,7 @@ Clone this repository (or download it as a ZIP), then run the Node.js headless/f
 node easy-mcp.js /path/to/your/project
 ```
 
-Launched without a folder it refuses (upstream shared its own code). On Windows, `INSTALLER.cmd` sets up the **rebound-mcp** window, desktop shortcut, and optional sandbox; `README-WINDOWS.txt` (English) and `LISEZ-MOI.txt` (French) are the step-by-step guides.
+Launched without a folder it refuses (upstream shared its own code). On Windows, `INSTALLER.cmd` runs a bilingual (English / French) guided installer that auto-detects Docker (across PATH, Rancher Desktop, and Registry), Podman, nerdctl, WSL2, and Tailscale, supports installing **without Docker**, and lets you continue at your own risk on non-fatal warnings; `README-WINDOWS.txt` (English) and `LISEZ-MOI.txt` (French) are the step-by-step guides.
 
 Paste the MCP link into your client: Gemini Web -> `gemini.google.com/customize/connectors` -> add a custom connector. Both Cloudflare quick tunnels and Tailscale Funnel (fixed URL) are supported.
 

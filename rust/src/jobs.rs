@@ -19,10 +19,11 @@ const MAX_JOBS_HISTORY: usize = 200;
 /// Active sandbox execution backend for shell commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxSpec {
-    /// Docker container (existing backend: `docker exec -i -w <dir> <container> sh -c <cmd>`).
-    Docker {
+    /// OCI container CLI backend (`docker`, `podman`, `nerdctl`, or custom Docker-compatible CLI).
+    Container {
+        engine: String,
         container: String,
-        docker_bin: String,
+        cli_bin: String,
     },
     /// Native Linux bubblewrap backend without Docker or WSL (Linux only, lightweight namespaces).
     LinuxBwrap {
@@ -40,9 +41,9 @@ pub enum SandboxSpec {
 }
 
 impl SandboxSpec {
-    pub fn engine_name(&self) -> &'static str {
+    pub fn engine_name(&self) -> &str {
         match self {
-            SandboxSpec::Docker { .. } => "docker",
+            SandboxSpec::Container { engine, .. } => engine.as_str(),
             SandboxSpec::LinuxBwrap { .. } => "bwrap",
             SandboxSpec::WslBwrap { .. } => "wsl-bwrap",
         }
@@ -50,7 +51,9 @@ impl SandboxSpec {
 
     pub fn summary(&self) -> String {
         match self {
-            SandboxSpec::Docker { container, .. } => format!("docker:{container}"),
+            SandboxSpec::Container {
+                engine, container, ..
+            } => format!("{engine}:{container}"),
             SandboxSpec::LinuxBwrap { unshare_net, .. } => format!(
                 "bwrap:linux (net={})",
                 if *unshare_net { "none" } else { "shared" }
@@ -316,11 +319,10 @@ pub fn build_shell_command(
 ) -> Command {
     if let Some(spec) = sandbox {
         match spec {
-            SandboxSpec::Docker {
-                container,
-                docker_bin,
+            SandboxSpec::Container {
+                container, cli_bin, ..
             } => {
-                let mut cmd = Command::new(docker_bin);
+                let mut cmd = Command::new(cli_bin);
                 cmd.args(["exec", "-i", "-w", sandbox_dir, container, "sh", "-c", command]);
                 #[cfg(target_os = "windows")]
                 {

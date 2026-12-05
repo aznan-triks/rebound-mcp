@@ -4,6 +4,7 @@
 . (Join-Path $PSScriptRoot 'logique.ps1')
 . (Join-Path $SupRacine 'reglages\donnees.ps1')
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -Namespace ReboundTray -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError=true)] public static extern bool DestroyIcon(System.IntPtr hIcon);' -ErrorAction SilentlyContinue
 $mutex = [Threading.Mutex]::new($false, 'Local\EasyMcpBacASableSuperviseur')
 if (-not $mutex.WaitOne(0)) { exit 0 }
 
@@ -13,10 +14,23 @@ $DelaisOperation = @{ allumage = 10; extinction = 5 }   # minutes before abortin
 $Sup = @{ operation = ''; processus = $null; debut = $null; journalOp = $null; avertiLe = $null; memAvant = $null; erreur = '' }
 
 function New-Rond([Drawing.Color]$Couleur) {
-  $b = [Drawing.Bitmap]::new(16, 16); $g = [Drawing.Graphics]::FromImage($b)
-  $g.SmoothingMode = 'AntiAlias'; $g.FillEllipse([Drawing.SolidBrush]::new($Couleur), 1, 1, 14, 14)
-  $g.DrawEllipse([Drawing.Pens]::Black, 1, 1, 14, 14); $g.Dispose()
-  [Drawing.Icon]::FromHandle($b.GetHicon())
+  $b = [Drawing.Bitmap]::new(16, 16)
+  $g = [Drawing.Graphics]::FromImage($b)
+  $brush = [Drawing.SolidBrush]::new($Couleur)
+  try {
+    $g.SmoothingMode = 'AntiAlias'
+    $g.FillEllipse($brush, 1, 1, 14, 14)
+    $g.DrawEllipse([Drawing.Pens]::Black, 1, 1, 14, 14)
+    $hIcon = $b.GetHicon()
+    try {
+      $tmpIcon = [Drawing.Icon]::FromHandle($hIcon)
+      try { return $tmpIcon.Clone() } finally { $tmpIcon.Dispose() }
+    } finally {
+      [void][ReboundTray.Native]::DestroyIcon($hIcon)
+    }
+  } finally {
+    $brush.Dispose(); $g.Dispose(); $b.Dispose()
+  }
 }
 $Icones = @{ eteint = New-Rond ([Drawing.Color]::Gray); allume = New-Rond ([Drawing.Color]::LimeGreen)
   allumage = New-Rond ([Drawing.Color]::Orange); extinction = New-Rond ([Drawing.Color]::Orange)
@@ -145,7 +159,11 @@ $MenuLien = $Menu.Items.Add((Get-Texte 'tray.menu.copy_link'))
 $MenuLien.Add_Click({ $l = Get-LienMcp; if ($l) { Set-Clipboard $l; Show-Bulle (Get-Texte 'tray.menu.link_copied') } else { Show-Bulle (Get-Texte 'tray.menu.link_missing') 'Warning' } })
 [void]$Menu.Items.Add('-')
 $MenuCle = $Menu.Items.Add((Get-Texte 'tray.menu.rotate_key')); $MenuCle.Add_Click({ Start-Process $Pwsh -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $Bac 'changer-cle.ps1')`"" })
-$MenuReglages = $Menu.Items.Add((Get-Texte 'tray.menu.settings')); $MenuReglages.Add_Click({ Start-Process $Pwsh -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $SupRacine 'interface\serveur.ps1')`"" })
+$MenuReglages = $Menu.Items.Add((Get-Texte 'tray.menu.settings')); $MenuReglages.Add_Click({
+  $rustExe = Join-Path $SupRacine 'rust\target\release\easy-mcp.exe'
+  if (Test-Path -LiteralPath $rustExe) { Start-Process $rustExe -ArgumentList 'ui' }
+  else { Start-Process $Pwsh -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $SupRacine 'interface\serveur.ps1')`"" }
+})
 $MenuJournal = $Menu.Items.Add((Get-Texte 'tray.menu.log')); $MenuJournal.Add_Click({ if (Test-Path $SupFichiers.journal) { Start-Process notepad.exe $SupFichiers.journal } })
 [void]$Menu.Items.Add('-')
 $MenuQuitter = $Menu.Items.Add((Get-Texte 'tray.menu.quit')); $MenuQuitter.Add_Click({ $Icone.Visible = $false; [Windows.Forms.Application]::Exit() })
@@ -160,4 +178,7 @@ $Minuterie.Add_Tick({ Update-Superviseur })
 $Minuterie.Start()
 Update-Superviseur
 [Windows.Forms.Application]::Run()
-$Icone.Dispose(); $mutex.ReleaseMutex()
+$Minuterie.Stop(); $Minuterie.Dispose()
+$Icone.Visible = $false; $Icone.Dispose()
+foreach ($ic in $Icones.Values) { $ic.Dispose() }
+$mutex.ReleaseMutex(); $mutex.Dispose()

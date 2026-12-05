@@ -1,27 +1,76 @@
 use std::fs;
 
 use anyhow::Result;
+use image::imageops::FilterType;
 use serde_json::{json, Map};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Icon as WindowIcon, Window, WindowBuilder};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon as TrayIconImg, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{
+    Icon as TrayIconImg, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
 use wry::{WebContext, WebView, WebViewBuilder};
 #[cfg(target_os = "windows")]
 use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
-use crate::config::{easy_mcp_home, load_config, load_json_object, local_state_dir, save_config_patch, ui_server_file};
+use crate::config::{
+    easy_mcp_home, load_config, load_json_object, local_state_dir, save_config_patch,
+    ui_server_file,
+};
 use crate::platform::{confirm_yes_no, detect_system_language};
 use crate::supervisor::read_box_state;
-use crate::ui::{list_running_instances, shutdown_all_services, translate_ui_text};
+use crate::ui::{
+    clear_native_ui_handler, copy_active_mcp_link, list_running_instances, set_native_ui_handler,
+    shutdown_all_services, translate_ui_text, NativeUiCommand,
+};
+
+const TRAY_ICON_SIZE: u32 = 32;
+const MENU_ID_SHOW: &str = "tray_show";
+const MENU_ID_BROWSER: &str = "tray_browser";
+const MENU_ID_COPY: &str = "tray_copy";
+const MENU_ID_STOP: &str = "tray_stop";
+const MENU_ID_QUIT: &str = "tray_quit";
 
 #[derive(Debug)]
 enum UserEvent {
     ShowWindow,
     OpenBrowser,
+    CopyLink,
+    StopSandbox,
+    SyncTray,
+    RefreshLang,
     QuitApp,
+    QuitForUpdate,
+}
+
+struct TrayMenuHandles {
+    item_show: MenuItem,
+    item_browser: MenuItem,
+    item_copy: MenuItem,
+    item_stop: MenuItem,
+    item_quit: MenuItem,
+}
+
+impl TrayMenuHandles {
+    fn refresh_lang(&self, lang: &str) {
+        self.item_show
+            .set_text(translate_ui_text(lang, "nat.rs.tray_open", &[]));
+        self.item_browser
+            .set_text(translate_ui_text(lang, "nat.rs.tray_browser", &[]));
+        self.item_copy
+            .set_text(translate_ui_text(lang, "nat.rs.tray_copy", &[]));
+        self.item_stop
+            .set_text(translate_ui_text(lang, "nat.rs.tray_stop", &[]));
+        self.item_quit
+            .set_text(translate_ui_text(lang, "nat.rs.tray_quit", &[]));
+    }
+}
+
+struct TrayHolder {
+    _icon: TrayIcon,
+    handles: TrayMenuHandles,
 }
 
 fn decode_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
@@ -31,14 +80,104 @@ fn decode_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
     Some((img.into_raw(), w, h))
 }
 
+fn decode_tray_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let bytes = include_bytes!("../../interface/icone.png");
+    let img = image::load_from_memory(bytes).ok()?;
+    let resized = img
+        .resize_exact(TRAY_ICON_SIZE, TRAY_ICON_SIZE, FilterType::Lanczos3)
+        .into_rgba8();
+    let (w, h) = resized.dimensions();
+    Some((resized.into_raw(), w, h))
+}
+
+fn build_tray(lang: &str) -> Option<TrayHolder> {
+    let (rgba, w, h) = decode_tray_icon_rgba()?;
+    let icon = TrayIconImg::from_rgba(rgba, w, h).ok()?;
+
+    let menu = Menu::new();
+    let item_show = MenuItem::with_id(
+        MENU_ID_SHOW,
+        translate_ui_text(lang, "nat.rs.tray_open", &[]),
+        true,
+        None,
+    );
+    let item_browser = MenuItem::with_id(
+        MENU_ID_BROWSER,
+        translate_ui_text(lang, "nat.rs.tray_browser", &[]),
+        true,
+        None,
+    );
+    let item_copy = MenuItem::with_id(
+        MENU_ID_COPY,
+        translate_ui_text(lang, "nat.rs.tray_copy", &[]),
+        true,
+        None,
+    );
+    let item_stop = MenuItem::with_id(
+        MENU_ID_STOP,
+        translate_ui_text(lang, "nat.rs.tray_stop", &[]),
+        true,
+        None,
+    );
+    let item_quit = MenuItem::with_id(
+        MENU_ID_QUIT,
+        translate_ui_text(lang, "nat.rs.tray_quit", &[]),
+        true,
+        None,
+    );
+    let _ = menu.append(&item_show);
+    let _ = menu.append(&item_browser);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&item_copy);
+    let _ = menu.append(&item_stop);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&item_quit);
+
+    let tray = TrayIconBuilder::new()
+        .with_tooltip("rebound-mcp")
+        .with_icon(icon)
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .build()
+        .ok()?;
+
+    Some(TrayHolder {
+        _icon: tray,
+        handles: TrayMenuHandles {
+            item_show,
+            item_browser,
+            item_copy,
+            item_stop,
+            item_quit,
+        },
+    })
+}
+
 fn is_local_ui_url(url: &str, port: u16) -> bool {
     let local_ip = format!("http://127.0.0.1:{port}");
     let local_host = format!("http://localhost:{port}");
-    url.starts_with(&local_ip) || url.starts_with(&local_host) || url.starts_with("about:") || url.starts_with("blob:")
+    url.starts_with(&local_ip)
+        || url.starts_with(&local_host)
+        || url.starts_with("about:")
+        || url.starts_with("blob:")
+}
+
+fn is_valid_window_size(width: u32, height: u32) -> bool {
+    (360..=7680).contains(&width) && (320..=4320).contains(&height)
+}
+
+fn is_valid_window_position(x: i32, y: i32) -> bool {
+    // Reject Windows minimized sentinel (-32000, -32000) and absurd off-screen values
+    // while still allowing multi-monitor setups with negative coordinates.
+    (-3840..=7680).contains(&x) && (-2160..=4320).contains(&y)
+}
+
+fn is_valid_window_geometry(width: u32, height: u32, x: i32, y: i32) -> bool {
+    is_valid_window_size(width, height) && is_valid_window_position(x, y)
 }
 
 fn save_window_geometry(width: u32, height: u32, x: i32, y: i32) {
-    if width < 320 || height < 240 {
+    if !is_valid_window_geometry(width, height, x, y) {
         return;
     }
     let mut cfg = load_config();
@@ -56,7 +195,12 @@ fn save_window_geometry(width: u32, height: u32, x: i32, y: i32) {
     let _ = save_config_patch(patch);
 }
 
-fn create_webview<'a>(window: &'a Window, web_context: &'a mut WebContext, url: &str, port: u16) -> Result<WebView> {
+fn create_webview<'a>(
+    window: &'a Window,
+    web_context: &'a mut WebContext,
+    url: &str,
+    port: u16,
+) -> Result<WebView> {
     let builder = WebViewBuilder::new_with_web_context(web_context)
         .with_url(url)
         .with_clipboard(true)
@@ -115,19 +259,49 @@ fn create_webview<'a>(window: &'a Window, web_context: &'a mut WebContext, url: 
     Ok(wv)
 }
 
+fn restore_window_and_webview(
+    window: &Window,
+    webview: &mut Option<WebView>,
+    web_context: &mut WebContext,
+    native_url: &str,
+    port: u16,
+) {
+    // Show and unminimize BEFORE recreating WebView so the host HWND has valid non-zero bounds.
+    window.set_visible(true);
+    window.set_minimized(false);
+    window.set_focus();
+    if webview.is_none() {
+        if let Ok(wv) = create_webview(window, web_context, native_url, port) {
+            *webview = Some(wv);
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn init_macos_app_menu(is_fr: bool) -> Menu {
-    use tray_icon::menu::{PredefinedMenuItem, Submenu};
+    use tray_icon::menu::Submenu;
     let app_menu = Menu::new();
     let app_sub = Submenu::with_items(
         "rebound-mcp",
         true,
         &[
-            &PredefinedMenuItem::hide(Some(if is_fr { "Masquer rebound-mcp" } else { "Hide rebound-mcp" })),
+            &PredefinedMenuItem::hide(Some(if is_fr {
+                "Masquer rebound-mcp"
+            } else {
+                "Hide rebound-mcp"
+            })),
             &PredefinedMenuItem::hide_others(None),
             &PredefinedMenuItem::separator(),
-            &PredefinedMenuItem::close_window(Some(if is_fr { "Fermer la fenetre" } else { "Close Window" })),
-            &PredefinedMenuItem::quit(Some(if is_fr { "Quitter rebound-mcp" } else { "Quit rebound-mcp" })),
+            &PredefinedMenuItem::close_window(Some(if is_fr {
+                "Fermer la fenetre"
+            } else {
+                "Close Window"
+            })),
+            &PredefinedMenuItem::quit(Some(if is_fr {
+                "Quitter rebound-mcp"
+            } else {
+                "Quit rebound-mcp"
+            })),
         ],
     );
     let edit_sub = Submenu::with_items(
@@ -177,19 +351,19 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
     let cfg = load_config();
     let ui = cfg.get("ui").and_then(|v| v.as_object());
     let saved_size = ui.and_then(|m| {
-        let w = m.get("width").and_then(|v| v.as_u64())?;
-        let h = m.get("height").and_then(|v| v.as_u64())?;
-        if (360..=7680).contains(&w) && (320..=4320).contains(&h) {
-            Some(PhysicalSize::new(w as u32, h as u32))
+        let w = m.get("width").and_then(|v| v.as_u64())? as u32;
+        let h = m.get("height").and_then(|v| v.as_u64())? as u32;
+        if is_valid_window_size(w, h) {
+            Some(PhysicalSize::new(w, h))
         } else {
             None
         }
     });
     let init_pos = ui.and_then(|m| {
-        let x = m.get("x").and_then(|v| v.as_i64())?;
-        let y = m.get("y").and_then(|v| v.as_i64())?;
-        if (-3840..=7680).contains(&x) && (-2160..=4320).contains(&y) {
-            Some(PhysicalPosition::new(x as i32, y as i32))
+        let x = m.get("x").and_then(|v| v.as_i64())? as i32;
+        let y = m.get("y").and_then(|v| v.as_i64())? as i32;
+        if is_valid_window_position(x, y) {
+            Some(PhysicalPosition::new(x, y))
         } else {
             None
         }
@@ -197,6 +371,19 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+
+    {
+        let proxy_cmd = proxy.clone();
+        set_native_ui_handler(move |cmd| {
+            let ev = match cmd {
+                NativeUiCommand::ShowWindow => UserEvent::ShowWindow,
+                NativeUiCommand::SyncTray => UserEvent::SyncTray,
+                NativeUiCommand::RefreshLang => UserEvent::RefreshLang,
+                NativeUiCommand::QuitForUpdate => UserEvent::QuitForUpdate,
+            };
+            let _ = proxy_cmd.send_event(ev);
+        });
+    }
 
     let icon_rgba = decode_app_icon_rgba();
     let win_icon = icon_rgba
@@ -221,69 +408,70 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
         .map_err(|e| anyhow::anyhow!("Native window error: {e}"))?;
 
     // Keep WebView user data under local_state_dir() ("webview2" on Windows for existing state, "webview" elsewhere)
-    let wv_dir = local_state_dir().join(if cfg!(target_os = "windows") { "webview2" } else { "webview" });
+    let wv_dir = local_state_dir().join(if cfg!(target_os = "windows") {
+        "webview2"
+    } else {
+        "webview"
+    });
     let _ = fs::create_dir_all(&wv_dir);
     let mut web_context = WebContext::new(Some(wv_dir));
 
     let mut webview: Option<WebView> = Some(create_webview(&window, &mut web_context, &url, port)?);
 
     // System Tray (close hides to tray and unloads WebView -> 0 MB browser RAM in background)
-    let is_fr = detect_ui_lang() == "fr";
+    let init_lang = detect_ui_lang();
     #[cfg(target_os = "macos")]
-    let _macos_menu = init_macos_app_menu(is_fr);
+    let _macos_menu = init_macos_app_menu(init_lang == "fr");
 
-    let menu = Menu::new();
-    let item_show = MenuItem::new(if is_fr { "Ouvrir rebound-mcp" } else { "Open rebound-mcp" }, true, None);
-    let item_browser = MenuItem::new(if is_fr { "Ouvrir dans le navigateur" } else { "Open in browser" }, true, None);
-    let item_quit = MenuItem::new(if is_fr { "Quitter" } else { "Quit" }, true, None);
-    let show_id = item_show.id().clone();
-    let browser_id = item_browser.id().clone();
-    let quit_id = item_quit.id().clone();
-    let _ = menu.append(&item_show);
-    let _ = menu.append(&item_browser);
-    let _ = menu.append(&item_quit);
-
-    let mut tray_icon = if is_tray_enabled() {
-        icon_rgba
-            .and_then(|(rgba, w, h)| TrayIconImg::from_rgba(rgba, w, h).ok())
-            .and_then(|ic| {
-                TrayIconBuilder::new()
-                    .with_tooltip("rebound-mcp")
-                    .with_icon(ic)
-                    .with_menu(Box::new(menu))
-                    .build()
-                    .ok()
-            })
+    let mut tray_holder: Option<TrayHolder> = if is_tray_enabled() {
+        build_tray(&init_lang)
     } else {
         None
     };
 
     let proxy_tray = proxy.clone();
-    TrayIconEvent::set_event_handler(Some(move |ev| {
-        if let TrayIconEvent::Click {
+    TrayIconEvent::set_event_handler(Some(move |ev| match ev {
+        TrayIconEvent::Click {
             button: MouseButton::Left,
             button_state: MouseButtonState::Up,
             ..
-        } = ev
-        {
+        }
+        | TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        } => {
             let _ = proxy_tray.send_event(UserEvent::ShowWindow);
         }
+        _ => {}
     }));
 
     let proxy_menu = proxy.clone();
-    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
-        if ev.id == show_id {
+    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| match ev.id.as_ref() {
+        MENU_ID_SHOW => {
             let _ = proxy_menu.send_event(UserEvent::ShowWindow);
-        } else if ev.id == browser_id {
+        }
+        MENU_ID_BROWSER => {
             let _ = proxy_menu.send_event(UserEvent::OpenBrowser);
-        } else if ev.id == quit_id {
+        }
+        MENU_ID_COPY => {
+            let _ = proxy_menu.send_event(UserEvent::CopyLink);
+        }
+        MENU_ID_STOP => {
+            let _ = proxy_menu.send_event(UserEvent::StopSandbox);
+        }
+        MENU_ID_QUIT => {
             let _ = proxy_menu.send_event(UserEvent::QuitApp);
         }
+        _ => {}
     }));
 
     let native_url = url.clone();
     let mut last_size = window.inner_size();
-    let mut last_pos = window.outer_position().unwrap_or(PhysicalPosition::new(80, 60));
+    let mut last_pos = window
+        .outer_position()
+        .ok()
+        .filter(|p| is_valid_window_position(p.x, p.y))
+        .unwrap_or(PhysicalPosition::new(80, 60));
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -292,54 +480,116 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
             Event::Reopen {
                 has_visible_windows: false,
                 ..
-            } => {
-                if webview.is_none() {
-                    if let Ok(wv) = create_webview(&window, &mut web_context, &native_url, port) {
-                        webview = Some(wv);
-                    }
-                }
-                window.set_visible(true);
-                window.set_minimized(false);
-                window.set_focus();
             }
-            Event::UserEvent(UserEvent::ShowWindow) => {
-                if webview.is_none() {
-                    if let Ok(wv) = create_webview(&window, &mut web_context, &native_url, port) {
-                        webview = Some(wv);
-                    }
-                }
-                window.set_visible(true);
-                window.set_minimized(false);
-                window.set_focus();
+            | Event::UserEvent(UserEvent::ShowWindow) => {
+                restore_window_and_webview(&window, &mut webview, &mut web_context, &native_url, port);
             }
             Event::UserEvent(UserEvent::OpenBrowser) => {
                 let _ = webbrowser::open(&browser_url);
             }
-            Event::UserEvent(UserEvent::QuitApp) => {
+            Event::UserEvent(UserEvent::CopyLink) => {
+                rt.spawn(async {
+                    let _ = copy_active_mcp_link().await;
+                });
+            }
+            Event::UserEvent(UserEvent::StopSandbox) => {
+                rt.spawn(async {
+                    if read_box_state().is_some() {
+                        let _ = crate::sandbox::stop_sandbox(false).await;
+                    }
+                });
+            }
+            Event::UserEvent(UserEvent::SyncTray) => {
+                let enabled = is_tray_enabled();
+                if enabled && tray_holder.is_none() {
+                    let lang = detect_ui_lang();
+                    tray_holder = build_tray(&lang);
+                } else if !enabled && tray_holder.is_some() {
+                    tray_holder = None;
+                    // Never leave the app stranded invisibly if hidden in tray when tray is disabled.
+                    if !window.is_visible() {
+                        restore_window_and_webview(
+                            &window,
+                            &mut webview,
+                            &mut web_context,
+                            &native_url,
+                            port,
+                        );
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::RefreshLang) => {
+                if let Some(ref holder) = tray_holder {
+                    let lang = detect_ui_lang();
+                    holder.handles.refresh_lang(&lang);
+                }
+            }
+            Event::UserEvent(UserEvent::QuitForUpdate) => {
                 save_window_geometry(last_size.width, last_size.height, last_pos.x, last_pos.y);
-                let _ = fs::remove_file(ui_server_file());
+                clear_native_ui_handler();
+                tray_holder = None;
                 webview = None;
+                window.set_visible(false);
+                let _ = fs::remove_file(ui_server_file());
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::QuitApp) => {
+                let instances = list_running_instances();
+                let has_sandbox =
+                    read_box_state().is_some() || instances.iter().any(|i| i.sandbox);
+                if has_sandbox || !instances.is_empty() {
+                    let lang = detect_ui_lang();
+                    let title = translate_ui_text(&lang, "nat.rs.close_all_title", &[]);
+                    let msg = if has_sandbox {
+                        translate_ui_text(
+                            &lang,
+                            "nat.rs.tray_quit_msg",
+                            &[("instances", instances.len().to_string())],
+                        )
+                    } else {
+                        translate_ui_text(
+                            &lang,
+                            "nat.rs.tray_quit_msg_nosandbox",
+                            &[("instances", instances.len().to_string())],
+                        )
+                    };
+                    if !confirm_yes_no(&title, &msg) {
+                        return;
+                    }
+                }
+                save_window_geometry(last_size.width, last_size.height, last_pos.x, last_pos.y);
+                clear_native_ui_handler();
+                tray_holder = None;
+                webview = None;
+                window.set_visible(false);
+                if has_sandbox || !instances.is_empty() {
+                    rt.block_on(shutdown_all_services());
+                }
+                let _ = fs::remove_file(ui_server_file());
                 *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::Resized(sz) => {
-                    if sz.width >= 320 && sz.height >= 240 {
+                    if !window.is_minimized() && is_valid_window_size(sz.width, sz.height) {
                         last_size = sz;
                     }
                 }
                 WindowEvent::Moved(pos) => {
-                    last_pos = pos;
+                    if !window.is_minimized() && is_valid_window_position(pos.x, pos.y) {
+                        last_pos = pos;
+                    }
                 }
                 WindowEvent::CloseRequested => {
                     save_window_geometry(last_size.width, last_size.height, last_pos.x, last_pos.y);
-                    if is_tray_enabled() && tray_icon.is_some() {
+                    if is_tray_enabled() && tray_holder.is_some() {
                         // Drop WebView2 processes completely while minimized to tray (0 MB browser RAM)
                         webview = None;
                         window.set_visible(false);
                     } else {
                         let lang = detect_ui_lang();
                         let instances = list_running_instances();
-                        let has_sandbox = read_box_state().is_some() || instances.iter().any(|i| i.sandbox);
+                        let has_sandbox =
+                            read_box_state().is_some() || instances.iter().any(|i| i.sandbox);
                         let title = translate_ui_text(&lang, "nat.rs.close_all_title", &[]);
                         let msg = if has_sandbox {
                             translate_ui_text(
@@ -359,7 +609,8 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                         if !confirm_yes_no(&title, &msg) {
                             return;
                         }
-                        tray_icon = None;
+                        clear_native_ui_handler();
+                        tray_holder = None;
                         webview = None;
                         window.set_visible(false);
                         rt.block_on(shutdown_all_services());
@@ -372,4 +623,33 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_icon_rgba_is_resized_to_32x32() {
+        let (rgba, w, h) = decode_tray_icon_rgba().expect("embedded icon should decode");
+        assert_eq!((w, h), (TRAY_ICON_SIZE, TRAY_ICON_SIZE));
+        assert_eq!(rgba.len(), (TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4) as usize);
+    }
+
+    #[test]
+    fn window_geometry_rejects_windows_minimized_sentinel() {
+        assert!(!is_valid_window_position(-32000, -32000));
+        assert!(!is_valid_window_geometry(1320, 840, -32000, -32000));
+        assert!(!is_valid_window_geometry(160, 28, 100, 100));
+        assert!(is_valid_window_geometry(1320, 840, -1920, 100));
+        assert!(is_valid_window_geometry(1320, 840, 80, 60));
+    }
+
+    #[test]
+    fn local_ui_url_check_matches_only_local_origin() {
+        assert!(is_local_ui_url("http://127.0.0.1:9494/?t=abc", 9494));
+        assert!(is_local_ui_url("http://localhost:9494/studio", 9494));
+        assert!(!is_local_ui_url("https://example.com", 9494));
+        assert!(!is_local_ui_url("http://127.0.0.1:9999/", 9494));
+    }
 }

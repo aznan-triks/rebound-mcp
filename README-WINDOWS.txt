@@ -1,157 +1,116 @@
-GEMINI SANDBOX -- rebound-mcp
-==============================
+rebound-mcp -- WINDOWS GUIDE (WITH OR WITHOUT DOCKER)
+======================================================
 
 What it is
 ----------
-rebound-mcp (hardened fork of Easy MCP by Anh Phong, MIT License) gives Gemini (gemini.google.com)
-a Linux "box" on your PC where it works on its own: it runs commands, installs tools,
-writes and tests code while you chat with it.
-The box can reach the Internet, but NOT your PC, your local network, or your other devices
-(this is verified on every startup; otherwise it refuses to start).
+rebound-mcp (hardened fork of Easy MCP by Anh Phong, MIT License) connects your local folders
+to web or desktop AIs (Gemini Web, Claude.ai, ChatGPT, Mistral Le Chat, Cursor, VS Code...)
+through the official custom MCP connector, with a live multi-agent Studio and 1-click Undo.
+
+Two ways to run it (you choose in the installer or the built-in 4-step Guide):
+1. DIRECT MODE (no Docker required -- works on any PC):
+   The AI reads, searches, writes, edits, uses Git, runs allowlisted host tasks, and calls
+   external MCPs. Every file change is undoable in 1 click. The local shell stays off by default.
+2. SANDBOX MODE (optional -- Docker, Podman, nerdctl, WSL2+bubblewrap, or custom CLI):
+   Gives the AI a free Linux shell isolated from your PC and local network (verified on startup).
+   Works with Docker Desktop, Rancher Desktop (docker/nerdctl), Podman, lightweight WSL2+bubblewrap
+   (no Docker Desktop), or any other Docker-compatible CLI.
 
 What you need
 -------------
-- Windows 10 (version 22H2) or Windows 11, 64-bit, 12 GB RAM or more, 15 GB free on C:
-- Virtualization enabled (the case on almost all recent PCs)
-- A personal Google account for Gemini (preferably a secondary account) that is allowed
-  to add a custom connector: see "First" below
-- A free Tailscale account (created during setup, with Google or Microsoft)
-No paid subscription is required (free Gemini, free Tailscale, free Docker for personal use).
+- Direct mode (no Docker): Windows 10 or 11 (64-bit). That's it!
+  - Download rebound-mcp-windows-x64.exe (standalone app, no Node/Docker/Tailscale required), OR
+  - Run INSTALLER.cmd (bilingual English/French, lets you skip optional steps or continue at your own risk).
+- Sandbox mode (optional): Windows 10 22H2+ or Windows 11 (64-bit), virtualization enabled,
+  and one engine of your choice: Docker, Podman, nerdctl (Rancher Desktop), WSL2+bubblewrap, or custom CLI.
+- Tunnel (for web AIs):
+  - Cloudflare Quick Tunnel: zero account needed, works right away (URL changes on restart).
+  - Tailscale Funnel: free account, permanent fixed URL per project (.../my-project/mcp/...).
+  - Local only (127.0.0.1): no tunnel needed for Claude Desktop, Cursor, VS Code, or local clients.
+No paid subscription is required.
 
-First: verify that Gemini supports custom connectors (5 minutes)
+First: if you use Gemini Web, check custom connector eligibility
 ----------------------------------------------------------------
-Google only offers "Add custom app" (the connector) to an account that is:
-personal (not a school or work account), 18+, set to English, with
-Gemini activity enabled. Per Google's help (November 2026), it is also limited to the
-United States: in Europe the option may not appear. Check BEFORE installing:
+(Skip this if you use Claude.ai, ChatGPT, Cursor, VS Code, or another MCP client.)
+Google only offers "Add custom app" (custom MCP connector) on eligible personal accounts:
 1. Account language set to English: https://myaccount.google.com/language -> "English".
 2. Gemini activity enabled: https://myactivity.google.com/product/gemini -> "Turn on" if off.
-3. Open https://gemini.google.com, signed in with THAT account -> gear "Settings" (bottom left)
-   -> "Connected apps" (or "Apps"). You should see a button like "Add custom app" /
-   "Add connector". Possible direct link: https://gemini.google.com/customize/connectors
-If this button does not exist on your account, stop here: the rest would not work.
-The installer asks this question at the start.
+3. Open https://gemini.google.com -> Settings -> Connected apps (or https://gemini.google.com/customize/connectors)
+   and check for an "Add custom app" / "Add connector" button.
 
 Install
 -------
-1. Extract this folder anywhere you like (right-click the .zip -> Extract All).
+Option A -- Standalone native app (fastest, recommended):
+1. Download rebound-mcp-windows-x64.exe from GitHub Releases and double-click it.
+2. On first launch, the built-in 4-step Setup Guide opens automatically:
+   - Step 1: Scans your machine (Docker, Podman, nerdctl, WSL2, Tailscale, Cloudflare) & language.
+   - Step 2: Pick Direct mode (no Docker), Auto, Lightweight WSL2+bubblewrap, or Docker/Podman/nerdctl/Custom.
+   - Step 3: Pick your tunnel (Cloudflare / Tailscale Funnel / Local) & confirmation comfort.
+   - Step 4: Pick your first folder and start immediately!
+   You can replay this guide anytime from the "Guide" button in the top bar (or in Settings).
+
+Option B -- Guided source/package installer (INSTALLER.cmd):
+1. Extract this folder anywhere (right-click the .zip -> Extract All).
 2. Double-click INSTALLER.cmd.
    If Windows shows "Windows protected your PC": "More info" -> "Run anyway".
-3. Follow the on-screen instructions. Steps where you must act are in magenta: ">>> YOUR TURN".
-   You can stop at any time: re-run INSTALLER.cmd and it resumes where it left off.
+3. Choose your language (English / French), your mode (Direct / WSL2+bwrap / Docker / Podman /
+   nerdctl / Custom), and your tunnel (Cloudflare / Tailscale / Local).
+   - Steps where you must act are in magenta: ">>> YOUR TURN".
+   - The installer detects Docker across PATH, Rancher Desktop, standard folders, and Registry.
+   - If any check or optional tool fails, you can stop & resume later OR continue at your own risk.
+   - Run "INSTALLER.cmd -Verifier" to inspect your PC read-only without changing anything.
 
-Accounts and external sites, step by step
------------------------------------------
-The installer opens each page at the right moment; here is what to do on each.
+Accounts and external sites, step by step (optional)
+----------------------------------------------------
+A. Container engine (only if using Sandbox mode)
+   - Docker Desktop: click "Accept", then "Skip" on sign-in (no Docker account needed).
+   - Podman: install Podman and run `podman machine init && podman machine start` once.
+   - Rancher Desktop: exposes both `docker` and `nerdctl` -- rebound-mcp detects both automatically.
+   - WSL2 + bubblewrap: zero Docker Desktop; click "Install WSL2+bwrap" in Settings or the Guide.
 
-A. Docker Desktop (step 5)
-   - "Docker Subscription Service Agreement" window: click "Accept".
-   - Sign-in prompt: click "Skip" (or "Continue without signing in"). No Docker account is needed.
-   - "role / usage" survey: click "Skip".
-   - If it asks to reboot or sign out of Windows: do so, then re-run INSTALLER.cmd.
+B. Tailscale Funnel (only if you want permanent fixed URLs instead of Cloudflare)
+   1. Sign in to Tailscale (free "Personal" plan with Google, Microsoft, GitHub, or Apple).
+   2. Authorize this PC ("Connect").
+   3. Enable "Funnel" (+ HTTPS certificates) when prompted the first time.
+   ! The very first time, a brand-new ".ts.net" URL can take up to 10 minutes to propagate.
+   ! The MCP link contains a secret key: never share it, paste it only into your AI connector.
 
-B. Tailscale (step 7) -- the secure Internet URL that Gemini calls
-   1. A "Log in to Tailscale" page opens: choose "Sign in with Google" (or Microsoft, GitHub, Apple).
-      This creates your free account ("Personal" plan). A short survey may follow: answer
-      whatever you like or skip it.
-   2. "Connect device" / "Authorize" page: click "Connect" to authorize this PC.
-   3. Next, the installer enables "Funnel" (making the link reachable from the Internet). The first
-      time, a second Tailscale page opens: click the button that enables Funnel (it also enables
-      "HTTPS certificates" if needed), then return to the installer and press Enter.
-   ! The very first time, the ".ts.net" URL can take up to 10 minutes to respond
-     (while its DNS name propagates): if Gemini says it cannot reach the server, wait and retry.
-   ! The link contains a secret key: share it with nobody, paste it only in Gemini.
+C. Connecting your AI client
+   1. Start a project in the "Projects" tab (Direct mode or Sandbox).
+   2. Wait for the tunnel badge to turn green, then click "Copy MCP link" (or "Integrate" for
+      ready-made Claude Desktop / Cursor / VS Code JSON snippets).
+      Note: rebound-mcp refuses to copy a broken or inactive link so you never paste a dead URL.
+   3. In Gemini / Claude / ChatGPT: add a custom MCP connector, paste the URL, leave Auth = None.
 
-C. Gemini (step 10) -- attach the connector
-   1. The connectors page opens (check top right that you are on the right Google account).
-      Otherwise: gemini.google.com -> "Settings" -> "Connected apps".
-   2. "Add custom app" (or "Add connector"):
-      - Name: rebound-mcp
-      - URL (or "Server URL"): Ctrl+V (the link is already copied; it ends with /mcp/ followed by a long key)
-      - Authentication / OAuth: leave empty ("None"); the key is already in the link.
-      Then "Save" / "Add".
-   3. In a chat, type the sentence shown by the installer. Gemini asks permission
-      to use the tools: choose "Always allow".
-
-D. Google Drive sync (step 11, optional) -- your own Google key for rclone (about 15 minutes)
-   rclone is the tool that mirrors the folder to your Drive. It needs a "key" (Client ID +
-   Client secret) that you create for free on Google Cloud:
-   1. https://console.cloud.google.com -- sign in with the Google account whose Drive you want to use,
-      accept the terms if it is your first visit.
-   2. At the top, project dropdown -> "New project" -> name: rclone -> "Create". Make sure it is
-      selected at the top.
-   3. Menu = -> "APIs & Services" -> "Library" -> search "Google Drive API" -> "Enable".
-   4. Menu = -> "Google Auth Platform" (or "APIs & Services" -> "OAuth consent screen") -> "Get started":
-      - App name: rclone; User support email: your address;
-      - Audience: "External";
-      - Contact information: your address; check agreement; "Create".
-   5. "Audience" -> "Test users" -> "Add users" -> your Gmail address -> "Save".
-      Then, on the same page, "Publish app" -> "Confirm" (otherwise Google forces re-login
-      every 7 days). You do NOT need to submit for "verification".
-   6. "Clients" (or "APIs & Services" -> "Credentials" -> "Create credentials" -> "OAuth client ID"):
-      "Create client" -> Application type: "Desktop app" -> name: rclone -> "Create".
-      A popup shows "Client ID" and "Client secret": copy both right away (the secret is not
-      shown again; click "Download JSON" to keep a copy).
-   7. Paste them into the installer when asked. A Google page opens: pick the account,
-      then "Google hasn't verified this app" -> "Continue" (it is your own app),
-      check Drive access -> "Continue". The page shows "Success": return to the installer.
-   The "bac-a-sable" folder appears in your Drive. Never give your Client secret to anyone.
+D. Google Drive sync (optional, rclone)
+   1. Create a free OAuth Desktop Client ID + Secret on https://console.cloud.google.com
+      (enable Google Drive API, set OAuth consent screen to External + Publish app).
+   2. Run `rclone config create bac drive scope=drive config_is_local=true` with your ID & secret.
+   3. Set `drive.distant` to `bac:bac-a-sable` in Settings -> Automation & Drive.
 
 Using it
 --------
-- The "Sandbox" tray icon near the clock (grey dot = off, orange = busy, green = running,
-  red = error): right-click -> "Start on..." and pick the folder to share with Gemini.
-  It starts with Windows. If you don't see it, click the small ^ arrow near the clock and
-  drag it onto the taskbar.
-- In Gemini: "@rebound-mcp" followed by your request.
-- You don't have to stop it manually: after 15 minutes with no request from Gemini, the icon warns
-  and shuts everything down (RAM returns to your games). Use "Keep running 1 h" in the menu to prevent this.
-- The "rebound-mcp" desktop shortcut opens a local web window (theme & language selectable at the top): status,
-  Start / Stop, copy link, rotate key, log, and settings to change locations (shared folder, Drive sync, backups),
-  memory or CPUs lent to the box. Applied on next startup.
-  Each setting saves as soon as you change it (invalid input = red error under the field);
-  "Restore initial settings" reverts the session. The window also remembers the last selected folder,
-  theme, language, window size and position.
-- The rebound-mcp session panel (shown when the server is running) remembers "read-only" and "shell"
-  across launches; "leave folder" applies to the current session only.
-- Safety net: every file written, edited, moved or deleted by Gemini keeps its previous state.
-  The "rebound-mcp" window lists recent changes with an "Undo" button; Gemini can also undo
-  itself ("undo your last change").
-- Read-only folders: in settings, "Read-only folder" (@competences, @partage, @autre)
-  lets Gemini read an extra folder without ever writing to it (e.g. your notes or AI skills).
-  Secret files (.env, keys, passwords) are never read there. Empty = nothing shared.
-- Git: Gemini can commit and push the shared folder, even when the sandbox is off (using your saved
-  git credentials; repository hooks never run on your PC, so a repo with its own commit checks
-  is committed from inside the sandbox, where they do run). A repo in a subfolder of the shared
-  folder is found automatically.
-- Project tools: on every startup, the PC downloads the tools listed in the folder's rokit.toml
-  (for example rojo, selene, stylua, lune) and PowerShell, and lends them to the box (automatic).
-- Gemini waits at most 20 seconds for a response: a longer command continues in the background and
-  Gemini polls its completion; an oversized batch stops and returns what remains.
-- Gemini always asks your approval before writing a file (Google policy for connectors),
-  even with "Always allow"; reads pass without asking.
+- Built-in Guide: click "Guide" in the top bar anytime to re-scan your PC or switch modes.
+- Clear Settings: Settings open on "Essential" by default (~12 key options); switch to "All settings"
+  or use the search bar to see everything. Irrelevant fields hide automatically based on your engine/tunnel.
+- Safety net: every write, edit, patch, move, or delete is reversible via "Undo" in Studio or Session.
+- Read-only folders: lend extra folders (@name/path) in Settings -> Security & permissions (secrets filtered).
+- Allowlisted host tasks & external MCPs: run safe build/test commands without opening a host shell,
+  and proxy local MCP servers (Playwright, Blender, Obsidian, etc.) with live approval.
+- Auto-shutdown: in Sandbox mode, 15 minutes of inactivity automatically shuts down the sandbox to free RAM.
 
 Troubleshooting
 ---------------
-- Re-run INSTALLER.cmd: it re-checks everything and reports what is missing.
-- "Sites blocked by your network": your filter (Pi-hole, AdGuard, parental controls) blocks required
-  sites; allow the listed domains.
-- "Virtualization is disabled": enable SVM (AMD) or VT-x (Intel) in BIOS.
-- Docker won't start: open Docker Desktop and read its message (often: reboot your PC).
-- Gemini cannot reach rebound-mcp: restart the sandbox, then re-paste the link (Ctrl+V) in
-  gemini.google.com/customize/connectors.
-- Detailed log: %LOCALAPPDATA%\BacASable\installation.log
+- Re-run INSTALLER.cmd -Verifier (or click "Rescan" in Settings -> Sandbox & engines).
+- Copy MCP link is disabled: the project is stopped or the tunnel (Funnel/Cloudflare) is down;
+  check the tunnel pill in the top bar, click "Repair tunnel", or switch to Cloudflare in Settings.
+- No Docker installed: pick Direct mode (no Docker), Podman, nerdctl, or WSL2+bubblewrap in the Guide.
+- Sites blocked by DNS filter (Pi-hole, AdGuard): allow tailscale.com / docker.io / github.com.
+- Detailed installer log: %LOCALAPPDATA%\BacASable\installation.log
 
-For an AI agent (Claude Code, Codex...): GUIDE-AGENT-bac-a-sable.md describes the entire setup step by step.
+For an AI agent (Claude Code, Codex...): see LLM-GUIDE.md and GUIDE-AGENT-bac-a-sable.md.
 
 Credits & Origin
 ----------------
 - rebound-mcp is a hardened fork of Easy MCP (https://github.com/mrkaylabs/easy-mcp), created by Anh Phong (MIT License).
-- Thanks to Anh Phong (mrkaylabs) and the open-source projects Rust, Node.js, Docker, Tailscale, Cloudflare, and rclone.
-
-Limitations
------------
-- Gemini only acts during a conversation.
-- Google Drive sync (optional) is a mirror, not a backup: what Gemini deletes is deleted
-  from Drive on shutdown (a dated copy is kept in "bac-a-sable-sauvegardes").
-- Gemini custom connectors are a grey area in Google's terms: use a secondary account.
+- Thanks to Anh Phong (mrkaylabs) and the open-source projects Rust, Node.js, Docker, Podman, bubblewrap, Tailscale, Cloudflare, and rclone.

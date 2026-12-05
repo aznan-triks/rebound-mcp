@@ -45,6 +45,8 @@ pub struct BoxState {
     pub synchro: bool,
     #[serde(default)]
     pub moteur: String,
+    #[serde(rename = "binaireConteneur", default)]
+    pub custom_cli: String,
     #[serde(rename = "wslDistro", default)]
     pub wsl_distro: String,
 }
@@ -305,17 +307,21 @@ pub fn ensure_startup_entry(enabled: bool) -> &'static str {
                 .join("Startup");
             let startup = startup_dir.join("rebound-mcp Supervisor.cmd");
             let legacy_startup = startup_dir.join("Easy MCP Supervisor.cmd");
+            let ps_lnk = startup_dir.join("rebound-mcp - Supervisor.lnk");
+            let legacy_ps_lnk = startup_dir.join("Easy MCP - Supervisor.lnk");
             if !enabled {
                 let mut removed = false;
-                for p in [&startup, &legacy_startup] {
+                for p in [&startup, &legacy_startup, &ps_lnk, &legacy_ps_lnk] {
                     if p.exists() && fs::remove_file(p).is_ok() {
                         removed = true;
                     }
                 }
                 return if removed { "removed" } else { "absent" };
             }
-            if legacy_startup.exists() {
-                let _ = fs::remove_file(&legacy_startup);
+            for old in [&legacy_startup, &ps_lnk, &legacy_ps_lnk] {
+                if old.exists() {
+                    let _ = fs::remove_file(old);
+                }
             }
             if let Ok(exe) = std::env::current_exe() {
                 let raw = exe.to_string_lossy();

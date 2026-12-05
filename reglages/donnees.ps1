@@ -107,8 +107,10 @@ $Champs = @(
   @{ Fichier = 'bac'; Cle = 'dossierTravail'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.work_dir.label'; Type = 'dossier'; Requis = $true
      Aide = 'cfg.work_dir.help' }
   @{ Fichier = 'bac'; Cle = 'moteur'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.sandbox_engine.label'; Type = 'choix'; Requis = $true; Defaut = 'docker'
-     Choix = [ordered]@{ docker = 'cfg.sandbox_engine.docker'; 'wsl-bwrap' = 'cfg.sandbox_engine.wsl_bwrap' }
+     Choix = [ordered]@{ auto = 'cfg.sandbox_engine.auto'; none = 'cfg.sandbox_engine.none'; docker = 'cfg.sandbox_engine.docker'; podman = 'cfg.sandbox_engine.podman'; nerdctl = 'cfg.sandbox_engine.nerdctl'; 'wsl-bwrap' = 'cfg.sandbox_engine.wsl_bwrap'; bwrap = 'cfg.sandbox_engine.bwrap'; custom = 'cfg.sandbox_engine.custom' }
      Aide = 'cfg.sandbox_engine.help' }
+  @{ Fichier = 'bac'; Cle = 'binaireConteneur'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.sandbox_custom_cli.label'; Type = 'texte'; Requis = $false
+     Aide = 'cfg.sandbox_custom_cli.help' }
   @{ Fichier = 'bac'; Cle = 'wslDistro'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.sandbox_wsl_distro.label'; Type = 'texte'; Requis = $true; Defaut = 'rebound-sandbox'; Motif = '^[a-zA-Z0-9][a-zA-Z0-9_.-]*$'
      Aide = 'cfg.sandbox_wsl_distro.help' }
   @{ Fichier = 'bac'; Cle = 'wslReseau'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.sandbox_wsl_net.label'; Type = 'choix'; Requis = $true; Defaut = 'none'

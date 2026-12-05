@@ -98,8 +98,14 @@ async function call(name, args) {
     const chkScene = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'scene-logique.js')], { encoding: 'utf8' });
     ok('interface/app.js & scene-logique.js valid JS syntax', chkApp.status === 0 && chkScene.status === 0, chkApp.stderr || chkScene.stderr);
   }
-  srv.kill();
+  await new Promise(resolve => {
+    if (srv.exitCode !== null) return resolve();
+    srv.once('exit', resolve);
+    try { srv.kill(); } catch {}
+    setTimeout(() => { try { srv.kill('SIGKILL'); } catch {} resolve(); }, 1500);
+  });
   console.log(res.join('\n'));
-  fs.rmSync(proj, { recursive: true, force: true }); fs.rmSync(home, { recursive: true, force: true });
+  try { fs.rmSync(proj, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+  try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(e => { console.log(res.join('\n')); console.log('ERROR', e, '\nLOG:', log); if (srv) srv.kill(); process.exit(2); });

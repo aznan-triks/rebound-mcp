@@ -91,8 +91,14 @@ const attendre = async (p, port) => {
   const cfg = path.join(proj, '.git', 'config'); fs.writeFileSync(cfg, fs.readFileSync(cfg, 'utf8').replace(/\[filter "x"\]\n\tclean = calc.exe\n/, ''));
   const B = await freePort(), s2 = lancer(B, { EASY_MCP_SANDBOX: 'easy-mcp-missing-container', EASY_MCP_SANS_EXTINCTION: '1' }); await attendre(s2, B);
   t = await call(B, 'git_status', {}); ok('sandbox off: git_status falls back to host', t.includes('sandbox off') && t.includes('e.txt'), t);
-  s2.kill();
+  const stopProc = p => new Promise(resolve => {
+    if (!p || p.exitCode !== null) return resolve();
+    p.once('exit', resolve);
+    try { p.kill(); } catch {}
+    setTimeout(() => { try { p.kill('SIGKILL'); } catch {} resolve(); }, 1500);
+  });
+  await Promise.all([stopProc(s), stopProc(s2)]);
   console.log(res.join('\n'));
-  fs.rmSync(tmp, { recursive: true, force: true });
+  try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(e => { console.log('ERROR', e); process.exit(2); });

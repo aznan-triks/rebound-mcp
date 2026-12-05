@@ -13,6 +13,12 @@
   --pri-fond: linear-gradient(135deg, #00f0ff, #38bdf8); --pri-bord: #67e8f9; --pri-texte: #030712; --pri-ombre: 0 0 18px rgba(0,240,255,.4);
   --off: #64748b; --ok: #00f0ff; --attente: #f59e0b; --erreur: #a855f7;
   --pastille-ombre: 0 0 14px currentColor;
+  --sb-taille: 10px; --sb-rayon: 999px; --sb-piste: rgba(3,7,18,.82); --sb-piste-bord: rgba(0,240,255,.1);
+  --sb-pouce: linear-gradient(180deg, rgba(0,240,255,.32), rgba(56,189,248,.28));
+  --sb-pouce-survol: linear-gradient(180deg, rgba(0,240,255,.65), rgba(56,189,248,.58));
+  --sb-pouce-actif: linear-gradient(180deg, #00f0ff, #38bdf8);
+  --sb-pouce-bord: rgba(0,240,255,.32); --sb-coin: #030712;
+  --sb-ff-pouce: #0ea5b7; --sb-ff-piste: #030712;
 }
 [data-theme="neon-planetaire"] .deco i:nth-child(1) { display: block; top: -110px; right: -90px; width: 340px; height: 340px; border-radius: 50%;
   background: radial-gradient(circle at 30% 30%, rgba(0,240,255,.28), rgba(14,116,144,.08) 58%, transparent 72%); box-shadow: 0 0 80px rgba(0,240,255,.15), inset 0 0 40px rgba(0,240,255,.25); }
@@ -28,6 +34,10 @@
   --pri-fond: #2563eb; --pri-bord: #3b82f6; --pri-texte: #fff;
   --off: #64748b; --ok: #10b981; --attente: #f59e0b; --erreur: #ef4444;
   --pastille-rayon: 3px; --pastille-taille: 12px;
+  --sb-taille: 9px; --sb-rayon: 4px; --sb-piste: #0b0e14; --sb-piste-bord: #1a2130;
+  --sb-pouce: #2a3447; --sb-pouce-survol: #3b82f6; --sb-pouce-actif: #60a5fa;
+  --sb-pouce-bord: rgba(255,255,255,.06); --sb-coin: #0b0e14;
+  --sb-ff-pouce: #334155; --sb-ff-piste: #0b0e14;
 }
 
 /* 3. Unity Editor */
@@ -40,6 +50,10 @@
   --pri-fond: linear-gradient(180deg, #4a89cf, #3568a3); --pri-bord: #1e3b5c; --pri-texte: #fff;
   --off: #9c9c9c; --ok: #4ec970; --attente: #eaa432; --erreur: #eb5b5b;
   --pastille-taille: 11px;
+  --sb-taille: 11px; --sb-rayon: 2px; --sb-piste: #222; --sb-piste-bord: #1a1a1a;
+  --sb-pouce: #565656; --sb-pouce-survol: #707070; --sb-pouce-actif: #4f92d9;
+  --sb-pouce-bord: rgba(255,255,255,.08); --sb-coin: #222;
+  --sb-ff-pouce: #565656; --sb-ff-piste: #222222;
 }
 [data-theme="unity-editor"] h1 { font-size: 20px; }
 [data-theme="unity-editor"] .carte, [data-theme="unity-editor"] .instance-card, [data-theme="unity-editor"] .perm-card {
@@ -71,6 +85,12 @@
   --btn-fond: #000; --btn-bord: rgba(255,255,255,.75); --btn-rayon: 999px; --btn-survol-bord: #fff;
   --pri-fond: linear-gradient(#000, #000) padding-box, linear-gradient(90deg, #ff2df7, #5b4bff) border-box; --pri-bord: transparent; --pri-texte: #fff; --pri-ombre: 0 0 18px rgba(255,45,247,.25);
   --off: #6b7280; --ok: #34d399; --attente: #fbbf24; --erreur: #f87171; --pastille-ombre: 0 0 12px currentColor;
+  --sb-taille: 9px; --sb-rayon: 999px; --sb-piste: #050508; --sb-piste-bord: rgba(255,255,255,.08);
+  --sb-pouce: linear-gradient(180deg, rgba(255,45,247,.38), rgba(91,75,255,.45));
+  --sb-pouce-survol: linear-gradient(180deg, rgba(255,45,247,.75), rgba(91,75,255,.82));
+  --sb-pouce-actif: linear-gradient(180deg, #ff2df7, #5b4bff);
+  --sb-pouce-bord: rgba(255,255,255,.16); --sb-coin: #000;
+  --sb-ff-pouce: #b833d6; --sb-ff-piste: #050508;
 }
 [data-theme="serendale"] button.principal { border: 1.5px solid transparent; }
 [data-theme="serendale"] .seg-group button { border-radius: 0; }
@@ -86,6 +106,10 @@
   --btn-fond: #0a1330; --btn-bord: #25386e; --btn-rayon: 8px; --btn-survol-bord: #cb3cff;
   --pri-fond: linear-gradient(135deg, #cb3cff 0%, #7f25fb 100%); --pri-bord: #cb3cff; --pri-texte: #fff;
   --off: #aeb9e1; --ok: #05c168; --attente: #fdb52a; --erreur: #ff5a65; --pastille-taille: 12px;
+  --sb-taille: 10px; --sb-rayon: 999px; --sb-piste: #070e24; --sb-piste-bord: #17254d;
+  --sb-pouce: #243568; --sb-pouce-survol: linear-gradient(180deg, #cb3cff, #7f25fb); --sb-pouce-actif: #cb3cff;
+  --sb-pouce-bord: rgba(203,60,255,.22); --sb-coin: #070e24;
+  --sb-ff-pouce: #3b4f8c; --sb-ff-piste: #070e24;
 }
 
 /* 6. BankDash (light) */
@@ -100,6 +124,10 @@
   --code-mot: #7c3aed; --code-texte: #047857; --code-nombre: #b45309; --code-commentaire: #64748b;
   --modal-fond: rgba(30, 41, 59, .45); --apercu-fond: #e9eff7;
   --rate-ms-fg: #9f1239; --rate-ms-bg: rgba(225, 29, 72, .14);
+  --sb-taille: 10px; --sb-rayon: 999px; --sb-piste: #eef2f7; --sb-piste-bord: #dce7f0;
+  --sb-pouce: #bdd0e5; --sb-pouce-survol: #5a7ff0; --sb-pouce-actif: #2d60ff;
+  --sb-pouce-bord: rgba(35,43,82,.08); --sb-coin: #eef2f7;
+  --sb-ff-pouce: #9eb6d4; --sb-ff-piste: #eef2f7;
 }
 [data-theme="bankdash"] .interrupteur:checked { background: #16dbcc; border-color: #16dbcc; }
 [data-theme="bankdash"] #toast { box-shadow: 0 8px 28px rgba(52,60,106,.2); }

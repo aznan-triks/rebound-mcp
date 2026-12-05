@@ -162,8 +162,12 @@ fn main() -> Result<()> {
     }
     if run_native {
         platform::hide_own_console();
-        let (port, token) = rt.block_on(ui::start_ui_backend_bg())?;
-        return native_ui::run_native_window(rt.handle().clone(), port, token);
+        return match rt.block_on(ui::start_ui_backend_bg())? {
+            ui::UiBackendStart::AlreadyRunning => Ok(()),
+            ui::UiBackendStart::Started { port, token } => {
+                native_ui::run_native_window(rt.handle().clone(), port, token)
+            }
+        };
     }
 
     rt.block_on(async move {

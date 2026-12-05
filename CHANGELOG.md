@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.12.0] - 2026-12-05
+
+### Added
+
+**Plain words**:
+- **Works with or without Docker**: added a dedicated Direct mode (`moteur: "none"`) and automatic engine detection (`moteur: "auto"`), plus a helpful fallback dialog if you click Sandbox when no container engine is ready (launch in Direct mode, switch to a detected alternative, or open the Guide).
+- **Alternative container engines**: full support for **Podman** (auto-starts `podman machine` and qualifies short image names), **nerdctl** (Rancher Desktop / Lima / containerd), and **any Docker-compatible custom CLI** (`moteur: "custom"` + `binaireConteneur`, e.g. `finch`), alongside Docker (Docker Desktop / OrbStack / Colima), native Linux `bubblewrap`, and Windows WSL2 + `bubblewrap` (with 1-click setup in the UI).
+- **Built-in 4-step Setup Guide (replayable anytime)**: opens automatically on first launch (`onboardingDone`) and can be replayed anytime via the **Guide** button in the top bar or Settings: scans your machine's engines & tunnels, lets you pick Direct mode or your sandbox engine, configures Cloudflare / Tailscale Funnel / Local tunnel + confirmation comfort, and launches your first folder.
+- **Clearer Settings**: added an **Essential / All settings** toggle, reorganized into 5 plain-language groups (*Connection & tunnel*, *Security & permissions*, *Sandbox & engines*, *AI rules, Skills & integrations*, *Automation & Drive*) with group descriptions, a live machine engine diagnostic panel with 1-click switching, and automatic hiding of fields irrelevant to the selected engine or tunnel.
+- **Bilingual Windows & Unix installers + refreshed docs**: `INSTALLER.cmd` / `installer/installer.ps1` now prompts for English / French at startup, detects Docker reliably across PATH, Rancher Desktop, Scoop, Chocolatey, and the Windows Registry (plus Podman, nerdctl, WSL2, and Tailscale), supports Direct mode without Docker, and lets users continue at their own risk on non-fatal warnings. `install.sh` now detects runtimes and supports English/French output. Updated `README.md`, `README-WINDOWS.txt`, `LISEZ-MOI.txt`, `LLM-GUIDE.md`, `llms.txt`, `GUIDE-AGENT-bac-a-sable.md`, and `bac-a-sable/config.exemple.json`.
+
+**Technical**:
+- Generalized `SandboxSpec::Docker` to `SandboxSpec::Container { engine, container, cli_bin }` across `rust/src/jobs.rs`, `rust/src/sandbox.rs`, `rust/src/server.rs`, and `rust/src/supervisor.rs`; added `normalize_sandbox_engine`, `resolve_container_cli`, `qualify_image_for_engine`, `detect_environment` (`GET /api/env`), `pick_auto_engine`, and UI actions `verifier-bac` and `installer-wsl`.
+- Updated `spawn_permanent_instance` and `start_sandbox` to honor the effective project/global `tunnel` setting (`cloudflare`, `funnel`, or `none`) instead of unconditionally forcing Tailscale Funnel.
+- Added `onboardingDone` and `settingsView` to `ALLOWED_UI_PREFS` in `rust/src/ui.rs`, added `niveau`/`groupeCle`/`groupeAide` metadata to `/api/config`, and updated `reglages/donnees.ps1` and `interface/textes.json` (1,269 balanced FR/EN keys).
+
+### Fixed
+
+**Plain words**:
+- **Never copy a broken MCP link**: every Copy MCP link button (top bar, project card, clickable preview, Session KPI, Integrate modal, and tray) now refuses to copy when a project is stopped or when its tunnel (Tailscale Funnel route or Cloudflare URL) is down or still starting, and disables itself with a clear reason.
+- **Themed scrollbars & live Studio animations**: styled scrollbars match every UI theme, live multi-project tool pills and running terminal blocks keep ticking smoothly without resetting CSS animations, and read-line highlights reveal progressively as the reading beam passes.
+
+**Technical**:
+- Added `resolve_verified_mcp_link` and `pick_exact_or_first` in `rust/src/ui.rs`, returning `lienValide` / `linkReady` / `linkValid` across `/api/mcp`, `/api/snippets`, `lien`, `lien-permanente`, and `copy_active_mcp_link` (plus `localMcpUrl`/`localSseUrl` in `rust/src/server.rs` and `EASY_MCP_TAILSCALE` override in `rust/src/tunnel.rs`).
+- Added unit tests in `rust/src/sandbox.rs` and `rust/src/ui.rs` (64 total) and E2E checks in `test-rust.js` (90 total) covering `/api/env`, `onboardingDone`/`settingsView`, custom container CLI overrides, local link verification, and link copy refusal for stopped projects and dead Funnel routes.
+
 ## [3.11.0] - 2026-12-05
 
 ### Added

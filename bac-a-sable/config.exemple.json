@@ -1,5 +1,6 @@
 {
-  "moteur": "docker",
+  "moteur": "auto",
+  "binaireConteneur": "",
   "wslDistro": "rebound-sandbox",
   "wslReseau": "none",
   "dossierTravail": "%USERPROFILE%\\BacASable\\travail",

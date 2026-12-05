@@ -1,17 +1,33 @@
 #!/usr/bin/env sh
 # Cross-platform installer for rebound-mcp on Linux (x64/arm64) and macOS (arm64/x64).
 # Downloads the matching prebuilt binary from GitHub Releases, verifies SHA-256,
-# installs to ~/.local/bin/rebound-mcp (override with INSTALL_DIR), and creates
-# a Linux desktop launcher when a GUI session is present.
+# installs to ~/.local/bin/rebound-mcp (override with INSTALL_DIR), creates a Linux
+# desktop launcher, and prints a quick runtime/tunnel detection report.
+# Language: English by default; set REBOUND_LANG=fr (or French LANG/LC_ALL) for French messages (ASCII-safe).
 set -eu
 
 REPO="${REBOUND_MCP_REPO:-aznan-triks/rebound-mcp}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${VERSION:-latest}"
+ALLOW_UNVERIFIED="${ALLOW_UNVERIFIED:-0}"
+
+LOCALE_RAW="${REBOUND_LANG:-${LC_ALL:-${LC_MESSAGES:-${LANG:-en}}}}"
+case "$LOCALE_RAW" in
+  fr*|FR*) IS_FR=1 ;;
+  *) IS_FR=0 ;;
+esac
+
+msg() {
+  if [ "$IS_FR" = "1" ]; then
+    printf '%s\n' "$2"
+  else
+    printf '%s\n' "$1"
+  fi
+}
 
 need_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
-    echo "Error: required command '$1' is not installed." >&2
+    msg "Error: required command '$1' is not installed." "Erreur : commande requise '$1' introuvable." >&2
     exit 1
   fi
 }
@@ -26,7 +42,9 @@ case "$OS_RAW" in
   Linux)  OS="linux" ;;
   Darwin) OS="macos" ;;
   *)
-    echo "Error: unsupported OS '$OS_RAW'. On Windows, download rebound-mcp-windows-x64.exe or run INSTALLER.cmd." >&2
+    msg \
+      "Error: unsupported OS '$OS_RAW'. On Windows, download rebound-mcp-windows-x64.exe or run INSTALLER.cmd." \
+      "Erreur : OS non pris en charge '$OS_RAW'. Sous Windows, telecharge rebound-mcp-windows-x64.exe ou lance INSTALLER.cmd." >&2
     exit 1
     ;;
 esac
@@ -35,7 +53,7 @@ case "$ARCH_RAW" in
   x86_64|amd64)  ARCH="x64" ;;
   aarch64|arm64) ARCH="arm64" ;;
   *)
-    echo "Error: unsupported architecture '$ARCH_RAW'." >&2
+    msg "Error: unsupported architecture '$ARCH_RAW'." "Erreur : architecture non prise en charge '$ARCH_RAW'." >&2
     exit 1
     ;;
 esac
@@ -50,37 +68,47 @@ fi
 TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t rebound-mcp)"
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
-echo "Downloading ${ASSET} from ${REPO} (${VERSION})..."
+msg "Downloading ${ASSET} from ${REPO} (${VERSION})..." "Telechargement de ${ASSET} depuis ${REPO} (${VERSION})..."
 if ! curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"; then
-  echo "Error: failed to download ${BASE_URL}/${ASSET}." >&2
-  echo "You can also build from source: cd rust && cargo build --release" >&2
+  msg "Error: failed to download ${BASE_URL}/${ASSET}." "Erreur : echec du telechargement de ${BASE_URL}/${ASSET}." >&2
+  msg "You can also build from source: cd rust && cargo build --release" "Tu peux aussi compiler depuis les sources : cd rust && cargo build --release" >&2
   exit 1
 fi
 
-echo "Verifying SHA-256 checksum..."
+msg "Verifying SHA-256 checksum..." "Verification de la somme SHA-256..."
 if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"; then
   EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == "*" f { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
   if [ -z "$EXPECTED" ]; then
-    echo "Error: checksum entry for ${ASSET} not found in SHA256SUMS.txt." >&2
-    exit 1
-  fi
-  if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
-  elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+    msg "Warning: checksum entry for ${ASSET} not found in SHA256SUMS.txt." "Attention : empreinte introuvable pour ${ASSET} dans SHA256SUMS.txt." >&2
+    if [ "$ALLOW_UNVERIFIED" != "1" ]; then
+      msg "Re-run with ALLOW_UNVERIFIED=1 to continue at your own risk." "Relance avec ALLOW_UNVERIFIED=1 pour continuer a tes risques et perils." >&2
+      exit 1
+    fi
   else
-    echo "Error: neither sha256sum nor shasum found to verify download integrity." >&2
-    exit 1
+    if command -v sha256sum >/dev/null 2>&1; then
+      ACTUAL="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+    elif command -v shasum >/dev/null 2>&1; then
+      ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+    else
+      ACTUAL=""
+    fi
+    if [ -z "$ACTUAL" ]; then
+      msg "Warning: neither sha256sum nor shasum found." "Attention : ni sha256sum ni shasum trouve." >&2
+      if [ "$ALLOW_UNVERIFIED" != "1" ]; then
+        msg "Re-run with ALLOW_UNVERIFIED=1 to continue at your own risk." "Relance avec ALLOW_UNVERIFIED=1 pour continuer a tes risques et perils." >&2
+        exit 1
+      fi
+    elif [ "$ACTUAL" != "$EXPECTED" ]; then
+      msg "Error: SHA-256 mismatch for ${ASSET}!" "Erreur : empreinte SHA-256 invalide pour ${ASSET} !" >&2
+      echo "  expected: ${EXPECTED}" >&2
+      echo "  actual:   ${ACTUAL}" >&2
+      exit 1
+    else
+      msg "SHA-256 verified (${ACTUAL})." "SHA-256 verifie (${ACTUAL})."
+    fi
   fi
-  if [ "$ACTUAL" != "$EXPECTED" ]; then
-    echo "Error: SHA-256 mismatch for ${ASSET}!" >&2
-    echo "  expected: ${EXPECTED}" >&2
-    echo "  actual:   ${ACTUAL}" >&2
-    exit 1
-  fi
-  echo "SHA-256 verified (${ACTUAL})."
 else
-  echo "Warning: SHA256SUMS.txt unavailable; skipping checksum verification." >&2
+  msg "Warning: SHA256SUMS.txt unavailable; continuing without checksum verification." "Attention : SHA256SUMS.txt indisponible ; poursuite sans verification SHA-256." >&2
 fi
 
 mkdir -p "$INSTALL_DIR"
@@ -93,7 +121,7 @@ for cand in "${TMP_DIR}/rebound-mcp" "${TMP_DIR}/easy-mcp"; do
   fi
 done
 if [ -z "$BIN_SRC" ]; then
-  echo "Error: executable not found inside ${ASSET}." >&2
+  msg "Error: executable not found inside ${ASSET}." "Erreur : executable introuvable dans ${ASSET}." >&2
   exit 1
 fi
 
@@ -115,18 +143,46 @@ Exec="${INSTALL_DIR}/rebound-mcp"
 Terminal=false
 Categories=Development;Utility;
 EOF
-  if ! command -v bwrap >/dev/null 2>&1; then
-    echo "Tip (Linux lightweight sandbox): install bubblewrap for zero-Docker isolation (e.g. sudo apt install bubblewrap)."
+fi
+
+# Environment detection report (works with or without Docker)
+HAS_DOCKER=0
+HAS_PODMAN=0
+HAS_NERDCTL=0
+HAS_BWRAP=0
+HAS_TAILSCALE=0
+command -v docker >/dev/null 2>&1 && HAS_DOCKER=1
+command -v podman >/dev/null 2>&1 && HAS_PODMAN=1
+command -v nerdctl >/dev/null 2>&1 && HAS_NERDCTL=1
+command -v bwrap >/dev/null 2>&1 && HAS_BWRAP=1
+command -v tailscale >/dev/null 2>&1 && HAS_TAILSCALE=1
+
+echo ""
+msg "Installed rebound-mcp to ${INSTALL_DIR}/rebound-mcp" "rebound-mcp installe dans ${INSTALL_DIR}/rebound-mcp"
+msg "Detected runtimes on this machine:" "Moteurs detectes sur cette machine :"
+[ "$HAS_DOCKER" = "1" ]    && echo "  [OK] Docker (Docker / OrbStack / Colima)"
+[ "$HAS_PODMAN" = "1" ]    && echo "  [OK] Podman"
+[ "$HAS_NERDCTL" = "1" ]   && echo "  [OK] nerdctl (Rancher Desktop / Lima)"
+[ "$HAS_BWRAP" = "1" ]     && echo "  [OK] bubblewrap (lightweight Linux sandbox, no Docker)"
+[ "$HAS_TAILSCALE" = "1" ] && echo "  [OK] Tailscale Funnel"
+if [ "$HAS_DOCKER" = "0" ] && [ "$HAS_PODMAN" = "0" ] && [ "$HAS_NERDCTL" = "0" ] && [ "$HAS_BWRAP" = "0" ]; then
+  msg \
+    "  [INFO] No container/sandbox engine detected: Direct mode (no Docker required) works out of the box." \
+    "  [INFO] Aucun moteur de conteneur detecte : le mode direct (sans Docker) fonctionne tout de suite."
+  if [ "$OS" = "linux" ]; then
+    msg \
+      "  Tip: install bubblewrap (sudo apt install bubblewrap) or Podman for lightweight zero-Docker isolation." \
+      "  Astuce : installe bubblewrap (sudo apt install bubblewrap) ou Podman pour une isolation legere sans Docker."
   fi
 fi
 
-echo ""
-echo "Installed rebound-mcp to ${INSTALL_DIR}/rebound-mcp"
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)
-    echo "Add ${INSTALL_DIR} to your PATH:"
+    msg "Add ${INSTALL_DIR} to your PATH:" "Ajoute ${INSTALL_DIR} a ton PATH :"
     echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
     ;;
 esac
-echo "Run 'rebound-mcp' to launch the Studio UI, or 'rebound-mcp serve /path/to/project' for headless MCP."
+msg \
+  "Run 'rebound-mcp' to open the Studio UI (with the 4-step Setup Guide), or 'rebound-mcp serve /path/to/project' for headless MCP." \
+  "Lance 'rebound-mcp' pour ouvrir le Studio (avec le Guide en 4 etapes), ou 'rebound-mcp serve /chemin/projet' en ligne de commande."

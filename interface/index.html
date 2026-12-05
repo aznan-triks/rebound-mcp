@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="neon-planetaire">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -62,6 +62,7 @@
         <button type="button" class="principal" data-action="lien" data-t="ui.btn.copy_link">Copy MCP link</button>
         <button type="button" class="mini-btn" id="btn-integrer" data-t="ui.bar.integrate" data-t-title="ui.bar.integrate_title" title="MCP client snippets &amp; iframe embedding">Integrate</button>
       </div>
+      <button type="button" class="mini-btn btn-guide-top" id="btn-guide" data-t-title="ui.bar.guide_title" title="Open or replay the setup guide"><span aria-hidden="true">🧭</span> <span data-t="ui.bar.guide">Guide</span></button>
     </div>
   </header>
 
@@ -86,6 +87,10 @@
 
   <!-- Projects: single project list first, compact add/launch bar below, and sandbox maintenance drawer -->
   <section class="panneau" data-panneau="lancer" hidden>
+    <div class="sans-docker-bandeau" id="bandeau-sans-docker" hidden>
+      <span data-t="ui.proj.nodocker_banner">No Docker installed? No problem: rebound-mcp works without Docker in Direct mode, or with Podman / nerdctl / WSL2.</span>
+      <button type="button" class="mini-btn principal" id="btn-nodocker-guide" data-t="ui.proj.nodocker_btn">Open guide</button>
+    </div>
     <div class="carte carte-permanentes" id="carte-permanentes">
       <div class="entete-carte-inline">
         <div class="perm-titre-wrap">
@@ -604,6 +609,10 @@
         </div>
       </div>
       <div class="barre-reglages-top">
+        <div class="seg-group" id="reglages-niveau-switch" role="group">
+          <button type="button" class="mini-btn seg-btn" id="btn-reglages-essentiel" aria-pressed="true" data-t="ui.settings.view_essential">Essential</button>
+          <button type="button" class="mini-btn seg-btn" id="btn-reglages-tous" aria-pressed="false" data-t="ui.settings.view_all">All settings</button>
+        </div>
         <input type="search" id="filtre-reglages" data-t-placeholder="ui.settings.search_placeholder" placeholder="Search settings..." autocomplete="off">
         <div class="pied-reglages">
           <span id="sauve" class="doux" role="status" data-t="ui.settings.auto_save">Changes are saved automatically.</span>
@@ -618,7 +627,10 @@
     <div class="carte carte-apparence" id="carte-apparence">
       <div class="entete-carte-inline">
         <h2 data-t="ui.settings.appearance_title">Appearance &amp; interface</h2>
-        <button type="button" class="mini-btn" id="btn-raccourcis" data-t="ui.settings.shortcuts_btn">Shortcuts (?)</button>
+        <div class="mini-actions">
+          <button type="button" class="mini-btn" id="btn-relancer-guide" data-t="ui.settings.replay_guide">🧭 Replay setup guide</button>
+          <button type="button" class="mini-btn" id="btn-raccourcis" data-t="ui.settings.shortcuts_btn">Shortcuts (?)</button>
+        </div>
       </div>
       <div class="apparence-grille">
         <label class="apparence-item">
@@ -889,6 +901,144 @@
     <p class="doux" data-t="ui.integrate.desc">Copy the URL or config snippet for your MCP client, or embed the live Studio inside any interface.</p>
     <div class="integrer-blocs" id="integrer-blocs"></div>
     <p class="aide doux" data-t="ui.integrate.embed_hint">To allow an external iframe origin, add it to ui.embedOrigins in config.json.</p>
+  </div>
+</div>
+
+<div class="film-modal-fond" id="modal-guide" hidden role="dialog" aria-modal="true" aria-labelledby="guide-titre">
+  <div class="film-modal carte guide-modal">
+    <div class="film-modal-entete">
+      <h2 id="guide-titre" data-t="ui.guide.title">Welcome to rebound-mcp</h2>
+      <button type="button" class="mini-btn" id="guide-fermer" aria-label="Close">✕</button>
+    </div>
+    <div class="guide-stepper" id="guide-stepper" role="tablist">
+      <button type="button" class="guide-step-btn" data-guide-step="0" aria-selected="true" data-t="ui.guide.step1">1. Machine</button>
+      <button type="button" class="guide-step-btn" data-guide-step="1" aria-selected="false" data-t="ui.guide.step2">2. Mode</button>
+      <button type="button" class="guide-step-btn" data-guide-step="2" aria-selected="false" data-t="ui.guide.step3">3. Connection</button>
+      <button type="button" class="guide-step-btn" data-guide-step="3" aria-selected="false" data-t="ui.guide.step4">4. First folder</button>
+    </div>
+
+    <div class="guide-corps">
+      <!-- Step 1: Machine scan & language -->
+      <div class="guide-page" data-guide-page="0">
+        <h3 data-t="ui.guide.s1_title">Quick scan of your machine</h3>
+        <p class="doux" data-t="ui.guide.s1_desc">rebound-mcp connects local folders to your web or desktop AI. You do not need Docker to use it: we automatically check what is ready on your machine.</p>
+        <div class="guide-lang-row">
+          <span class="doux" data-t="ui.guide.s1_lang">Interface language</span>
+          <div class="seg-group" role="group">
+            <button type="button" class="mini-btn seg-btn" data-guide-lang="fr" aria-pressed="false" data-t="ui.lang.fr">French</button>
+            <button type="button" class="mini-btn seg-btn" data-guide-lang="en" aria-pressed="true" data-t="ui.lang.en">English</button>
+          </div>
+          <button type="button" class="mini-btn" id="guide-rescan" data-t="ui.settings.env_rescan">↻ Rescan</button>
+        </div>
+        <div class="env-grid" id="guide-env-grid"></div>
+        <p class="guide-reco-pill" id="guide-reco" hidden></p>
+      </div>
+
+      <!-- Step 2: Engine / No Docker choice -->
+      <div class="guide-page" data-guide-page="1" hidden>
+        <h3 data-t="ui.guide.s2_title">How do you want to run rebound-mcp?</h3>
+        <p class="doux" data-t="ui.guide.s2_desc">You can switch anytime in Settings or by replaying this guide.</p>
+        <div class="guide-cards" id="guide-mode-cards">
+          <button type="button" class="guide-card" data-guide-mode="none">
+            <strong data-t="ui.guide.mode_direct_title">Without Docker (Direct mode)</strong>
+            <span class="doux" data-t="ui.guide.mode_direct_desc">Works immediately on any machine: read/write files, Git, 1-click undo, allowlisted tasks, and external MCPs. Local shell stays off by default.</span>
+          </button>
+          <button type="button" class="guide-card" data-guide-mode="auto">
+            <strong data-t="ui.guide.mode_auto_title">Auto-detect (recommended)</strong>
+            <span class="doux" data-t="ui.guide.mode_auto_desc">Automatically uses the best detected engine (Docker, Podman, nerdctl, or bubblewrap), or falls back to Direct mode if none is installed.</span>
+          </button>
+          <button type="button" class="guide-card" data-guide-mode="light" id="guide-card-light">
+            <strong data-t="ui.guide.mode_light_title">Lightweight sandbox (no Docker)</strong>
+            <span class="doux" data-t="ui.guide.mode_light_desc">Isolated Linux commands via bubblewrap (native Linux or WSL2 on Windows) without Docker Desktop overhead.</span>
+          </button>
+          <button type="button" class="guide-card" data-guide-mode="container">
+            <strong data-t="ui.guide.mode_container_title">Container engine (Docker, Podman, nerdctl, custom)</strong>
+            <span class="doux" data-t="ui.guide.mode_container_desc">Full Linux container + network firewall. Works with Docker, OrbStack, Colima, Podman, Rancher Desktop (nerdctl), or any compatible CLI.</span>
+          </button>
+        </div>
+        <div class="guide-sub-opts" id="guide-container-opts" hidden>
+          <label class="guide-sub-row">
+            <span class="doux" data-t="ui.guide.container_pick">Selected engine</span>
+            <select id="guide-container-engine">
+              <option value="docker" data-t="cfg.sandbox_engine.docker">Docker</option>
+              <option value="podman" data-t="cfg.sandbox_engine.podman">Podman</option>
+              <option value="nerdctl" data-t="cfg.sandbox_engine.nerdctl">nerdctl</option>
+              <option value="custom" data-t="cfg.sandbox_engine.custom">Custom CLI</option>
+            </select>
+          </label>
+          <input id="guide-custom-cli" type="text" hidden data-t-placeholder="ui.guide.custom_cli_ph" placeholder="E.g. finch, podman, or full binary path…" autocomplete="off">
+        </div>
+        <div class="guide-sub-opts" id="guide-wsl-opts" hidden>
+          <button type="button" class="mini-btn principal" id="guide-btn-setup-wsl" data-t="ui.settings.env_setup_wsl">Install WSL2+bwrap</button>
+        </div>
+      </div>
+
+      <!-- Step 3: Tunnel & confirmation comfort -->
+      <div class="guide-page" data-guide-page="2" hidden>
+        <h3 data-t="ui.guide.s3_title">AI connection &amp; confirmation comfort</h3>
+        <p class="doux" data-t="ui.guide.s3_desc">Choose how your AI (Gemini, Claude, ChatGPT, Cursor...) connects to this computer.</p>
+        <div class="guide-cards" id="guide-tunnel-cards">
+          <button type="button" class="guide-card" data-guide-tunnel="cloudflare">
+            <strong data-t="ui.guide.tun_cf_title">Cloudflare (no account)</strong>
+            <span class="doux" data-t="ui.guide.tun_cf_desc">Works right away with zero sign-up. The public link changes when you restart.</span>
+          </button>
+          <button type="button" class="guide-card" data-guide-tunnel="funnel">
+            <strong data-t="ui.guide.tun_ts_title">Tailscale Funnel (fixed link)</strong>
+            <span class="doux" data-t="ui.guide.tun_ts_desc">One permanent address per project (.../my-project/mcp/...) that never changes.</span>
+          </button>
+          <button type="button" class="guide-card" data-guide-tunnel="none">
+            <strong data-t="ui.guide.tun_none_title">Local only (127.0.0.1)</strong>
+            <span class="doux" data-t="ui.guide.tun_none_desc">No Internet tunnel: ideal for Claude Desktop, Cursor, VS Code, or local clients.</span>
+          </button>
+        </div>
+        <label class="guide-sub-row guide-trust-row">
+          <span class="doux" data-t="ui.guide.trust_label">Confirmation comfort in Gemini / Claude</span>
+          <select id="guide-trust-mode">
+            <option value="undoable" data-t="cfg.trust_mode.undoable">Undoable writes + sandbox (recommended)</option>
+            <option value="standard" data-t="cfg.trust_mode.standard">Standard MCP</option>
+            <option value="full" data-t="cfg.trust_mode.full">Full trust</option>
+          </select>
+        </label>
+      </div>
+
+      <!-- Step 4: First project folder -->
+      <div class="guide-page" data-guide-page="3" hidden>
+        <h3 data-t="ui.guide.s4_title">Share your first folder</h3>
+        <p class="doux" data-t="ui.guide.s4_desc">Pick a project folder to launch right away, or finish and add folders later.</p>
+        <div class="perm-form perm-form-inputs">
+          <input id="guide-dos" type="text" list="recents" autocomplete="off" data-t-placeholder="ui.perm.folder_placeholder" placeholder="Project folder path…">
+          <button type="button" id="guide-parcourir" data-t="ui.launch.browse">Browse…</button>
+        </div>
+        <div class="guide-step4-actions">
+          <button type="button" class="principal" id="guide-start-folder" data-t="ui.guide.s4_start_btn">Save &amp; start this folder</button>
+          <button type="button" id="guide-done-only" data-t="ui.guide.s4_done_no_start">Save settings &amp; finish</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="film-modal-pied guide-pied">
+      <button type="button" class="mini-btn" id="guide-skip" data-t="ui.guide.skip">Skip</button>
+      <div class="film-modal-actions">
+        <button type="button" id="guide-prev" hidden data-t="ui.guide.prev">← Back</button>
+        <button type="button" class="principal" id="guide-next" data-t="ui.guide.next">Next →</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="film-modal-fond" id="modal-sans-bac" hidden role="dialog" aria-modal="true" aria-labelledby="nobox-titre">
+  <div class="film-modal carte modal-compact">
+    <div class="film-modal-entete">
+      <h2 id="nobox-titre" data-t="ui.nobox.title">No sandbox engine ready</h2>
+      <button type="button" class="mini-btn" id="nobox-fermer" aria-label="Close">✕</button>
+    </div>
+    <p class="doux" id="nobox-desc"></p>
+    <div class="nobox-actions">
+      <button type="button" class="principal" id="nobox-direct" data-t="ui.nobox.direct_btn">⚡ Launch in Direct mode (no Docker)</button>
+      <button type="button" id="nobox-alt" hidden></button>
+      <button type="button" id="nobox-guide" data-t="ui.nobox.guide_btn">🧭 Open setup guide</button>
+      <button type="button" class="mini-btn" id="nobox-anyway" data-t="ui.nobox.try_anyway">Try anyway</button>
+    </div>
   </div>
 </div>
 

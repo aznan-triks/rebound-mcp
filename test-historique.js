@@ -67,8 +67,14 @@ const has = p => fs.existsSync(path.join(proj, p));
     const refus = await fetch(`http://127.0.0.1:${PORT}/api/undo`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
     ok(`api/undo refused without secret (HTTP ${refus.status})`, refus.status === 401 || refus.status === 403 || refus.status === 404);
   }
-  srv.kill();
+  await new Promise(resolve => {
+    if (srv.exitCode !== null) return resolve();
+    srv.once('exit', resolve);
+    try { srv.kill(); } catch {}
+    setTimeout(() => { try { srv.kill('SIGKILL'); } catch {} resolve(); }, 1500);
+  });
   console.log(res.join('\n'));
-  fs.rmSync(proj, { recursive: true, force: true }); fs.rmSync(home, { recursive: true, force: true });
+  try { fs.rmSync(proj, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+  try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(e => { console.log('ERROR', e, '\nLOG:', log); if (srv) srv.kill(); process.exit(2); });

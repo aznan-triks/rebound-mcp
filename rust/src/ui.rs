@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
@@ -29,7 +29,7 @@ use crate::platform::{
     command_exists, copy_to_clipboard, detect_system_language, free_memory_gb, is_process_alive,
     open_app_window, open_file_in_editor, open_folder_in_explorer, pick_path_native,
 };
-use crate::sandbox::{get_funnel_mcp_link, start_sandbox, stop_sandbox};
+use crate::sandbox::{start_sandbox, stop_sandbox};
 use crate::security::safe_equal;
 use crate::supervisor::{
     append_supervisor_log, decide_supervisor, ensure_startup_entry, load_supervisor_settings,
@@ -111,6 +111,7 @@ struct UiState {
     perm_started_at: Arc<Mutex<HashMap<u16, Instant>>>,
     update_info: Arc<RwLock<UpdateInfo>>,
     instances_cache: Arc<Mutex<Option<(Instant, Vec<AdminRecord>)>>>,
+    env_cache: Arc<tokio::sync::RwLock<Option<(Instant, crate::sandbox::EnvDetection)>>>,
     has_ffmpeg: bool,
     shutdown_notify: Arc<tokio::sync::Notify>,
     http_client: reqwest::Client,
@@ -229,13 +230,30 @@ impl UiState {
     }
 
     fn pick_instance(&self, target_port: u16) -> Option<AdminRecord> {
-        let all = self.list_instances();
+        let mut all = self.list_instances();
         if target_port > 0 {
+            if let Some(found) = all.iter().find(|r| r.port == target_port) {
+                return Some(found.clone());
+            }
+            self.invalidate_instances_cache();
+            all = self.list_instances();
             if let Some(found) = all.iter().find(|r| r.port == target_port) {
                 return Some(found.clone());
             }
         }
         all.into_iter().next()
+    }
+
+    fn pick_exact_or_first(&self, target_port: u16) -> Option<AdminRecord> {
+        if target_port == 0 {
+            return self.pick_instance(0);
+        }
+        let all = self.list_instances();
+        if let Some(found) = all.iter().find(|r| r.port == target_port) {
+            return Some(found.clone());
+        }
+        self.invalidate_instances_cache();
+        self.list_instances().into_iter().find(|r| r.port == target_port)
     }
 
     async fn call_mcp_admin(
@@ -356,11 +374,101 @@ fn page_title() -> String {
         .unwrap_or_else(|| "rebound-mcp".to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeUiCommand {
+    ShowWindow,
+    SyncTray,
+    RefreshLang,
+    QuitForUpdate,
+}
+
+pub enum UiBackendStart {
+    Started { port: u16, token: String },
+    AlreadyRunning,
+}
+
+type NativeUiHandler = Arc<dyn Fn(NativeUiCommand) + Send + Sync>;
+
+fn native_ui_slot() -> &'static Mutex<Option<NativeUiHandler>> {
+    static SLOT: OnceLock<Mutex<Option<NativeUiHandler>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_native_ui_handler<F>(handler: F)
+where
+    F: Fn(NativeUiCommand) + Send + Sync + 'static,
+{
+    *native_ui_slot().lock().unwrap() = Some(Arc::new(handler));
+}
+
+pub fn clear_native_ui_handler() {
+    *native_ui_slot().lock().unwrap() = None;
+}
+
+pub fn notify_native_ui(cmd: NativeUiCommand) -> bool {
+    let handler = native_ui_slot().lock().unwrap().clone();
+    if let Some(h) = handler {
+        h(cmd);
+        true
+    } else {
+        false
+    }
+}
+
+pub async fn copy_active_mcp_link() -> bool {
+    let instances = list_running_instances();
+    if let Some(inst) = instances.first() {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let url = format!("http://127.0.0.1:{}/api/dashboard", inst.port);
+        if let Ok(resp) = client
+            .get(&url)
+            .header("X-Easy-Mcp-Admin", &inst.admin)
+            .send()
+            .await
+        {
+            if let Ok(val) = resp.json::<Value>().await {
+                let mode = val["tunnelMode"].as_str().unwrap_or("none");
+                let err = val["tunnelError"].as_str().unwrap_or("").trim();
+                if mode == "none" {
+                    if let Some(local) = val["localMcpUrl"].as_str().filter(|s| !s.is_empty()) {
+                        return copy_to_clipboard(local);
+                    }
+                    return false;
+                }
+                if !err.is_empty() {
+                    return false;
+                }
+                let Some(link) = val["mcpUrl"].as_str().filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                if mode == "funnel" {
+                    let status = Command::new(tailscale_bin())
+                        .args(["funnel", "status"])
+                        .output()
+                        .await
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+                    let routes = parse_funnel_routes(&status);
+                    if !routes.iter().any(|(_, _, lp)| *lp == inst.port) {
+                        return false;
+                    }
+                }
+                return copy_to_clipboard(link);
+            }
+        }
+    }
+    false
+}
+
 pub async fn run_ui_server(no_browser: bool) -> Result<()> {
     run_ui_server_inner(no_browser, None).await
 }
 
-pub async fn start_ui_backend_bg() -> Result<(u16, String)> {
+pub async fn start_ui_backend_bg() -> Result<UiBackendStart> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let _ = run_ui_server_inner(true, Some(tx)).await;
@@ -371,9 +479,10 @@ pub async fn start_ui_backend_bg() -> Result<(u16, String)> {
 
 async fn run_ui_server_inner(
     no_browser: bool,
-    ready_tx: Option<tokio::sync::oneshot::Sender<(u16, String)>>,
+    ready_tx: Option<tokio::sync::oneshot::Sender<UiBackendStart>>,
 ) -> Result<()> {
-    // Single-instance check
+    // Single-instance check: wake an already-running native window (even if hidden in tray)
+    // instead of spawning a duplicate window or second tray icon.
     let srv_file = ui_server_file();
     if let Ok(raw) = fs::read_to_string(&srv_file) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
@@ -381,17 +490,42 @@ async fn run_ui_server_inner(
             let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
             let tok = v.get("token").and_then(|x| x.as_str()).unwrap_or("");
             if port > 0 && !tok.is_empty() && is_process_alive(pid) {
-                if let Some(tx) = ready_tx {
-                    let _ = tx.send((port, tok.to_string()));
-                    return Ok(());
+                let wake_url = format!("http://127.0.0.1:{port}/api/show-window");
+                let probe = reqwest::Client::builder()
+                    .timeout(Duration::from_millis(1500))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+                    .post(&wake_url)
+                    .header("X-Token", tok)
+                    .json(&json!({}))
+                    .send()
+                    .await;
+                if let Ok(resp) = probe {
+                    if resp.status().is_success() {
+                        let native = resp
+                            .json::<Value>()
+                            .await
+                            .ok()
+                            .and_then(|j| j.get("native").and_then(|b| b.as_bool()))
+                            .unwrap_or(false);
+                        let url = format!("http://127.0.0.1:{port}/?t={tok}");
+                        if let Some(tx) = ready_tx {
+                            if !native {
+                                open_app_window(&url, None, None);
+                            }
+                            let _ = tx.send(UiBackendStart::AlreadyRunning);
+                            return Ok(());
+                        }
+                        if no_browser {
+                            println!("{url}");
+                        } else if !native {
+                            open_app_window(&url, None, None);
+                        }
+                        return Ok(());
+                    }
                 }
-                let url = format!("http://127.0.0.1:{port}/?t={tok}");
-                if no_browser {
-                    println!("{url}");
-                } else {
-                    open_app_window(&url, None, None);
-                }
-                return Ok(());
+                // Stale state file (PID reused or unresponsive server): clean up and start fresh.
+                let _ = fs::remove_file(&srv_file);
             }
         }
     }
@@ -444,6 +578,7 @@ async fn run_ui_server_inner(
         perm_started_at: Arc::new(Mutex::new(HashMap::new())),
         update_info: Arc::new(RwLock::new(initial_update)),
         instances_cache: Arc::new(Mutex::new(None)),
+        env_cache: Arc::new(tokio::sync::RwLock::new(None)),
         has_ffmpeg: command_exists("ffmpeg") && command_exists("ffprobe"),
         shutdown_notify: stop.clone(),
         http_client,
@@ -471,15 +606,18 @@ async fn run_ui_server_inner(
                 st.list_instances().into_iter().map(|r| r.port).collect();
             let mut spawned_any = false;
             for inst in load_permanent_instances() {
+                let uses_funnel = effective_tunnel_mode_for_folder(&inst.folder) == "funnel";
                 if running_ports.contains(&inst.port) {
-                    let has_route = {
-                        let routes = st.funnel_routes.read().unwrap();
-                        routes.iter().any(|(_, mount, lp)| {
-                            *lp == inst.port && mount == &format!("/{}", inst.slug)
-                        })
-                    };
-                    if !has_route {
-                        let _ = ensure_funnel_path(inst.port, &inst.slug).await;
+                    if uses_funnel {
+                        let has_route = {
+                            let routes = st.funnel_routes.read().unwrap();
+                            routes.iter().any(|(_, mount, lp)| {
+                                *lp == inst.port && mount == &format!("/{}", inst.slug)
+                            })
+                        };
+                        if !has_route {
+                            let _ = ensure_funnel_path(inst.port, &inst.slug).await;
+                        }
                     }
                 } else if inst.autostart && Path::new(&inst.folder).is_dir() {
                     if spawn_permanent_instance(&inst) {
@@ -508,7 +646,10 @@ async fn run_ui_server_inner(
 
     let url = format!("http://127.0.0.1:{port}/?t={token}");
     if let Some(tx) = ready_tx {
-        let _ = tx.send((port, token.clone()));
+        let _ = tx.send(UiBackendStart::Started {
+            port,
+            token: token.clone(),
+        });
     } else if no_browser {
         println!("{url}");
     } else {
@@ -593,7 +734,11 @@ fn schedule_funnel_refresh(state: &UiState) {
             let routes = st.funnel_routes.read().unwrap();
             load_permanent_instances()
                 .into_iter()
-                .filter(|inst| running_ports.contains(&inst.port) && !has_funnel_route(&routes, inst.port, &inst.slug))
+                .filter(|inst| {
+                    running_ports.contains(&inst.port)
+                        && effective_tunnel_mode_for_folder(&inst.folder) == "funnel"
+                        && !has_funnel_route(&routes, inst.port, &inst.slug)
+                })
                 .map(|inst| (inst.port, inst.slug))
                 .collect()
         };
@@ -652,8 +797,31 @@ fn has_funnel_route(routes: &[(u16, String, u16)], port: u16, slug: &str) -> boo
         .any(|(_, mount, lp)| *lp == port && mount == &expected)
 }
 
+fn has_funnel_route_for(routes: &[(u16, String, u16)], port: u16, expected_slug: Option<&str>) -> bool {
+    match expected_slug.filter(|s| !s.trim().is_empty()) {
+        Some(slug) => has_funnel_route(routes, port, slug),
+        None => routes.iter().any(|(_, _, lp)| *lp == port),
+    }
+}
+
+fn effective_tunnel_mode_for_folder(folder: &str) -> String {
+    let cfg = if folder.trim().is_empty() {
+        load_config()
+    } else {
+        crate::config::effective_config_for_project(Path::new(folder))
+    };
+    cfg.get("tunnel")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "funnel" | "cloudflare" | "none"))
+        .unwrap_or_else(|| "funnel".to_string())
+}
+
 async fn auto_repair_permanent_funnel_routes(state: &UiState, tracker: &mut FunnelRepairTracker) {
-    let perms = load_permanent_instances();
+    let perms: Vec<PermanentInstance> = load_permanent_instances()
+        .into_iter()
+        .filter(|inst| effective_tunnel_mode_for_folder(&inst.folder) == "funnel")
+        .collect();
     if perms.is_empty() {
         tracker.entries.clear();
         state.funnel_repair_failures.write().unwrap().clear();
@@ -867,6 +1035,7 @@ async fn handle_ui_request(
 
     let mut resp = match path {
         "/api/etat" => handle_ui_etat(&state),
+        "/api/env" => handle_ui_env(&state, &query).await,
         "/api/config" => handle_ui_config(&state, &query),
         "/api/reglages" => handle_ui_save_settings(&state, &body).await,
         "/api/mcp" => handle_ui_mcp(&state, &query).await,
@@ -890,10 +1059,145 @@ async fn handle_ui_request(
         "/api/parcourir-resultat" => handle_ui_pick_result(&state, &body),
         "/api/theme" => handle_ui_theme(&state, &body),
         "/api/langue" => handle_ui_lang(&state, &body),
+        "/api/show-window" => {
+            let native = notify_native_ui(NativeUiCommand::ShowWindow);
+            Json(json!({ "ok": true, "native": native })).into_response()
+        }
         _ => (StatusCode::NOT_FOUND, Json(json!({ "erreur": "not found" }))).into_response(),
     };
     ui_security_headers(&mut resp, &embed_origins);
     resp
+}
+
+async fn get_env_detection(state: &UiState, force: bool) -> crate::sandbox::EnvDetection {
+    if !force {
+        let guard = state.env_cache.read().await;
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_secs(30) {
+                return cached.clone();
+            }
+        }
+    }
+    let fresh = crate::sandbox::detect_environment().await;
+    *state.env_cache.write().await = Some((Instant::now(), fresh.clone()));
+    fresh
+}
+
+async fn handle_ui_env(state: &UiState, query: &HashMap<String, String>) -> Response {
+    let force = query
+        .get("refresh")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let env = get_env_detection(state, force).await;
+    Json(env).into_response()
+}
+
+/// Verifies that an instance is genuinely reachable and that its MCP link actually works
+/// before letting any copy button or snippet expose it.
+async fn resolve_verified_mcp_link(
+    state: &UiState,
+    inst: &AdminRecord,
+    expected_slug: Option<&str>,
+    fallback_token: Option<&str>,
+) -> std::result::Result<(String, String), String> {
+    let d = state
+        .call_mcp_admin("dashboard", None, inst.port)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| state.t("srv.err.mcp_not_running", &[]))?;
+
+    let mode = d["tunnelMode"]
+        .as_str()
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase();
+    let tunnel_err = d["tunnelError"].as_str().unwrap_or("").trim();
+    let mcp_url = d["mcpUrl"].as_str().unwrap_or("").trim();
+    let sse_url = d["sseUrl"].as_str().unwrap_or("").trim();
+    let local_mcp = d["localMcpUrl"].as_str().unwrap_or("").trim();
+    let local_sse = d["localSseUrl"].as_str().unwrap_or("").trim();
+
+    if mode == "none" {
+        if !local_mcp.is_empty() {
+            return Ok((local_mcp.to_string(), local_sse.to_string()));
+        }
+        return Err(state.t("srv.err.link_missing", &[]));
+    }
+
+    if mode == "funnel" {
+        // Verify the live Tailscale Funnel route — never trust a stale or failed Funnel URL.
+        let mut route_ok = {
+            let routes = state.funnel_routes.read().unwrap();
+            has_funnel_route_for(&routes, inst.port, expected_slug)
+        };
+        if !route_ok {
+            refresh_funnel_routes(state).await;
+            let routes = state.funnel_routes.read().unwrap();
+            route_ok = has_funnel_route_for(&routes, inst.port, expected_slug);
+        }
+        if !route_ok {
+            if !tunnel_err.is_empty() {
+                return Err(state.t("srv.err.link_tunnel_error", &[("err", tunnel_err.to_string())]));
+            }
+            return Err(state.t("srv.err.link_funnel_down", &[]));
+        }
+        if !mcp_url.is_empty() {
+            return Ok((mcp_url.to_string(), sse_url.to_string()));
+        }
+        // Route was repaired live after startup: reconstruct ONLY from the verified live route.
+        let mut host = state.funnel_host.read().unwrap().clone();
+        if host.is_empty() {
+            if let Some(dns) = tailscale_dns_name().await {
+                *state.funnel_host.write().unwrap() = dns.clone();
+                host = dns;
+            }
+        }
+        if !host.is_empty() {
+            let matched = {
+                let routes = state.funnel_routes.read().unwrap();
+                routes
+                    .iter()
+                    .find(|(_, mount, lp)| {
+                        *lp == inst.port
+                            && expected_slug
+                                .map(|s| mount == &format!("/{s}"))
+                                .unwrap_or(true)
+                    })
+                    .cloned()
+            };
+            let tok = fallback_token
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    local_mcp
+                        .rsplit_once("/mcp/")
+                        .map(|(_, t)| t.to_string())
+                });
+            if let (Some((pub_p, mount, _)), Some(token)) = (matched, tok) {
+                let port_part = if pub_p == 443 {
+                    String::new()
+                } else {
+                    format!(":{pub_p}")
+                };
+                let mount_part = if mount.is_empty() || mount == "/" {
+                    String::new()
+                } else {
+                    mount.trim_end_matches('/').to_string()
+                };
+                let base = format!("https://{host}{port_part}{mount_part}");
+                return Ok((format!("{base}/mcp/{token}"), format!("{base}/sse/{token}")));
+            }
+        }
+        return Err(state.t("srv.err.link_funnel_down", &[]));
+    }
+
+    if !tunnel_err.is_empty() {
+        return Err(state.t("srv.err.link_tunnel_error", &[("err", tunnel_err.to_string())]));
+    }
+    if !mcp_url.is_empty() {
+        return Ok((mcp_url.to_string(), sse_url.to_string()));
+    }
+    Err(state.t("srv.err.link_pending", &[]))
 }
 
 fn handle_ui_etat(state: &UiState) -> Response {
@@ -1103,10 +1407,26 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let field = |k: &str, grp: &str, lbl: &str, help: &str, ty: &str, val: String, def_global: Option<String>, extra: Value| {
+    let group_help_key = |grp: &str| -> &'static str {
+        match grp {
+            "cfg.group.connection" => "cfg.group.connection_help",
+            "cfg.group.security" => "cfg.group.security_help",
+            "cfg.group.sandbox" => "cfg.group.sandbox_help",
+            "cfg.group.rules" => "cfg.group.rules_help",
+            "cfg.group.auto" => "cfg.group.auto_help",
+            _ => "",
+        }
+    };
+    let field = |k: &str, grp: &str, lbl: &str, help: &str, ty: &str, val: String, def_global: Option<String>, niveau: &str, extra: Value| {
         let mut m = Map::new();
         m.insert("k".into(), json!(k));
         m.insert("groupe".into(), json!(state.t(grp, &[])));
+        m.insert("groupeCle".into(), json!(grp));
+        let gh = group_help_key(grp);
+        if !gh.is_empty() {
+            m.insert("groupeAide".into(), json!(state.t(gh, &[])));
+        }
+        m.insert("niveau".into(), json!(niveau));
         m.insert("libelle".into(), json!(state.t(lbl, &[])));
         m.insert("aide".into(), json!(help));
         m.insert("type".into(), json!(ty));
@@ -1135,17 +1455,15 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
     };
 
     let mut champs = vec![
-        field("easy:registre", "cfg.group.easy", "cfg.registry.label", &state.t("cfg.registry.help", &[]), "fichier", get_val(&easy, "registre"), Some(get_val(&global_easy, "registre")), json!({})),
-        field("easy:driveGemini", "cfg.group.easy", "cfg.drive_gemini.label", &state.t("cfg.drive_gemini.help", &[]), "texte", get_val(&easy, "driveGemini"), Some(get_val(&global_easy, "driveGemini")), json!({})),
-        field("easy:lecture", "cfg.group.easy", "cfg.read_folders.label", &state.t("cfg.read_folders.help", &[]), "dossiers-map", get_lecture_json(&easy), Some(get_lecture_json(&global_easy)), json!({})),
-        field("easy:tunnel", "cfg.group.easy", "cfg.tunnel.label", &state.t("cfg.tunnel.help", &[]), "choix", with_default(get_val(&easy, "tunnel"), "cloudflare"), Some(with_default(get_val(&global_easy, "tunnel"), "cloudflare")), json!({
+        // 1. Connection & Tunnel
+        field("easy:tunnel", "cfg.group.connection", "cfg.tunnel.label", &state.t("cfg.tunnel.help", &[]), "choix", with_default(get_val(&easy, "tunnel"), "cloudflare"), Some(with_default(get_val(&global_easy, "tunnel"), "cloudflare")), "essentiel", json!({
             "choix": [
-                { "v": "funnel", "l": state.t("cfg.tunnel.funnel", &[]) },
                 { "v": "cloudflare", "l": state.t("cfg.tunnel.cloudflare", &[]) },
+                { "v": "funnel", "l": state.t("cfg.tunnel.funnel", &[]) },
                 { "v": "none", "l": state.t("cfg.tunnel.none", &[]) }
             ]
         })),
-        field("easy:portFunnel", "cfg.group.easy", "cfg.funnel_port.label", &state.t("cfg.funnel_port.help", &[]), "choix", with_default(get_val(&easy, "portFunnel"), "auto"), Some(with_default(get_val(&global_easy, "portFunnel"), "auto")), json!({
+        field("easy:portFunnel", "cfg.group.connection", "cfg.funnel_port.label", &state.t("cfg.funnel_port.help", &[]), "choix", with_default(get_val(&easy, "portFunnel"), "auto"), Some(with_default(get_val(&global_easy, "portFunnel"), "auto")), "essentiel", json!({
             "choix": [
                 { "v": "auto", "l": state.t("cfg.funnel_port.auto", &[]) },
                 { "v": "443", "l": state.t("cfg.funnel_port.443", &[]) },
@@ -1153,105 +1471,118 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
                 { "v": "10000", "l": state.t("cfg.funnel_port.10000", &[]) }
             ]
         })),
-        field("easy:budgetAppelMs", "cfg.group.easy", "cfg.budget_ms.label", &state.t("cfg.budget_ms.help", &[]), "nombre", with_default(get_val(&easy, "budgetAppelMs"), "15000"), Some(with_default(get_val(&global_easy, "budgetAppelMs"), "15000")), json!({ "min": 3000, "max": 60000 })),
-        field("easy:historyMaxChanges", "cfg.group.easy", "cfg.history_max.label", &state.t("cfg.history_max.help", &[]), "nombre", with_default(get_val(&easy, "historyMaxChanges"), "1000"), Some(with_default(get_val(&global_easy, "historyMaxChanges"), "1000")), json!({ "min": 10, "max": 10000 })),
-        field("easy:disableShell", "cfg.group.easy", "cfg.disable_shell.label", &state.t("cfg.disable_shell.help", &[]), "oui-non", with_default(get_val(&easy, "disableShell"), "True"), Some(with_default(get_val(&global_easy, "disableShell"), "True")), json!({})),
-        field("easy:readOnly", "cfg.group.easy", "cfg.read_only.label", &state.t("cfg.read_only.help", &[]), "oui-non", with_default(get_val(&easy, "readOnly"), "False"), Some(with_default(get_val(&global_easy, "readOnly"), "False")), json!({})),
-        field("easy:trustMode", "cfg.group.easy", "cfg.trust_mode.label", &state.t("cfg.trust_mode.help", &[]), "choix", with_default(get_val(&easy, "trustMode"), "standard"), Some(with_default(get_val(&global_easy, "trustMode"), "standard")), json!({
+        field("easy:budgetAppelMs", "cfg.group.connection", "cfg.budget_ms.label", &state.t("cfg.budget_ms.help", &[]), "nombre", with_default(get_val(&easy, "budgetAppelMs"), "15000"), Some(with_default(get_val(&global_easy, "budgetAppelMs"), "15000")), "avance", json!({ "min": 3000, "max": 60000 })),
+        field("easy:allowOauth", "cfg.group.connection", "cfg.allow_oauth.label", &state.t("cfg.allow_oauth.help", &[]), "oui-non", with_default(get_val(&easy, "allowOauth"), "False"), Some(with_default(get_val(&global_easy, "allowOauth"), "False")), "avance", json!({})),
+
+        // 2. Security & Permissions
+        field("easy:trustMode", "cfg.group.security", "cfg.trust_mode.label", &state.t("cfg.trust_mode.help", &[]), "choix", with_default(get_val(&easy, "trustMode"), "standard"), Some(with_default(get_val(&global_easy, "trustMode"), "standard")), "essentiel", json!({
             "choix": [
                 { "v": "standard", "l": state.t("cfg.trust_mode.standard", &[]) },
                 { "v": "undoable", "l": state.t("cfg.trust_mode.undoable", &[]) },
                 { "v": "full", "l": state.t("cfg.trust_mode.full", &[]) }
             ]
         })),
-        field("easy:allowOauth", "cfg.group.easy", "cfg.allow_oauth.label", &state.t("cfg.allow_oauth.help", &[]), "oui-non", with_default(get_val(&easy, "allowOauth"), "False"), Some(with_default(get_val(&global_easy, "allowOauth"), "False")), json!({})),
-        field("easy:allowPrivateNetwork", "cfg.group.easy", "cfg.allow_private_net.label", &state.t("cfg.allow_private_net.help", &[]), "oui-non", with_default(get_val(&easy, "allowPrivateNetwork"), "False"), Some(with_default(get_val(&global_easy, "allowPrivateNetwork"), "False")), json!({})),
-        field("easy:skipJail", "cfg.group.easy", "cfg.skip_jail.label", &state.t("cfg.skip_jail.help", &[]), "oui-non", with_default(get_val(&easy, "skipJail"), "False"), Some(with_default(get_val(&global_easy, "skipJail"), "False")), json!({})),
-        field("easy:rules.autoDiscoverSkills", "cfg.group.rules", "cfg.auto_skills.label", &state.t("cfg.auto_skills.help", &[]), "oui-non", with_default(get_val(&easy, "rules.autoDiscoverSkills"), "True"), Some(with_default(get_val(&global_easy, "rules.autoDiscoverSkills"), "True")), json!({})),
-        field("easy:rules.blockUnsafeGit", "cfg.group.rules", "cfg.unsafe_git.label", &state.t("cfg.unsafe_git.help", &[]), "oui-non", with_default(get_val(&easy, "rules.blockUnsafeGit"), "True"), Some(with_default(get_val(&global_easy, "rules.blockUnsafeGit"), "True")), json!({})),
-        field("easy:rules.allowSecretFiles", "cfg.group.rules", "cfg.allow_secret_files.label", &state.t("cfg.allow_secret_files.help", &[]), "oui-non", with_default(get_val(&easy, "rules.allowSecretFiles"), "False"), Some(with_default(get_val(&global_easy, "rules.allowSecretFiles"), "False")), json!({})),
-        field("easy:rules.allowUnsafeHostGit", "cfg.group.rules", "cfg.allow_unsafe_host_git.label", &state.t("cfg.allow_unsafe_host_git.help", &[]), "oui-non", with_default(get_val(&easy, "rules.allowUnsafeHostGit"), "False"), Some(with_default(get_val(&global_easy, "rules.allowUnsafeHostGit"), "False")), json!({})),
-        field("easy:rules.skillDirs", "cfg.group.rules", "cfg.skill_dirs.label", &state.t("cfg.skill_dirs.help", &[]), "liste", get_val(&easy, "rules.skillDirs"), Some(get_val(&global_easy, "rules.skillDirs")), json!({})),
-        field("easy:rules.autoDiscoverMcp", "cfg.group.rules", "cfg.auto_mcp.label", &state.t("cfg.auto_mcp.help", &[]), "oui-non", with_default(get_val(&easy, "rules.autoDiscoverMcp"), "True"), Some(with_default(get_val(&global_easy, "rules.autoDiscoverMcp"), "True")), json!({})),
-        field("easy:rules.mcpConfigFiles", "cfg.group.rules", "cfg.mcp_config_files.label", &state.t("cfg.mcp_config_files.help", &[]), "liste", get_val(&easy, "rules.mcpConfigFiles"), Some(get_val(&global_easy, "rules.mcpConfigFiles")), json!({})),
-        field("easy:rules.ocrExternalImages", "cfg.group.rules", "cfg.ocr_ext_images.label", &state.t("cfg.ocr_ext_images.help", &[]), "oui-non", with_default(get_val(&easy, "rules.ocrExternalImages"), "True"), Some(with_default(get_val(&global_easy, "rules.ocrExternalImages"), "True")), json!({})),
-        field("easy:rules.passExternalImages", "cfg.group.rules", "cfg.pass_ext_images.label", &state.t("cfg.pass_ext_images.help", &[]), "oui-non", with_default(get_val(&easy, "rules.passExternalImages"), "False"), Some(with_default(get_val(&global_easy, "rules.passExternalImages"), "False")), json!({})),
-        field("easy:rules.blockedPaths", "cfg.group.rules", "cfg.blocked_paths.label", &state.t("cfg.blocked_paths.help", &[]), "liste", get_val(&easy, "rules.blockedPaths"), Some(get_val(&global_easy, "rules.blockedPaths")), json!({})),
-        field("easy:rules.readOnlyFiles", "cfg.group.rules", "cfg.readonly_files.label", &state.t("cfg.readonly_files.help", &[]), "liste", get_val(&easy, "rules.readOnlyFiles"), Some(get_val(&global_easy, "rules.readOnlyFiles")), json!({})),
-        field("easy:rules.warnOnRead", "cfg.group.rules", "cfg.warn_on_read.label", &state.t("cfg.warn_on_read.help", &[]), "liste", get_val(&easy, "rules.warnOnRead"), Some(get_val(&global_easy, "rules.warnOnRead")), json!({})),
-        field("easy:rules.blockedCommands", "cfg.group.rules", "cfg.blocked_commands.label", &state.t("cfg.blocked_commands.help", &[]), "liste", get_val(&easy, "rules.blockedCommands"), Some(get_val(&global_easy, "rules.blockedCommands")), json!({})),
-        field("easy:rules.preToolHook", "cfg.group.rules", "cfg.pre_hook.label", &state.t("cfg.pre_hook.help", &[]), "texte", get_val(&easy, "rules.preToolHook"), Some(get_val(&global_easy, "rules.preToolHook")), json!({})),
-        field("easy:rules.postToolHook", "cfg.group.rules", "cfg.post_hook.label", &state.t("cfg.post_hook.help", &[]), "texte", get_val(&easy, "rules.postToolHook"), Some(get_val(&global_easy, "rules.postToolHook")), json!({})),
-        field("easy:rules.instructionsFile", "cfg.group.rules", "cfg.instructions_file.label", &state.t("cfg.instructions_file.help", &[]), "fichier", get_val(&easy, "rules.instructionsFile"), Some(get_val(&global_easy, "rules.instructionsFile")), json!({})),
-        field("easy:rules.extraInstructions", "cfg.group.rules", "cfg.extra_instructions.label", &state.t("cfg.extra_instructions.help", &[]), "texte-long", get_val(&easy, "rules.extraInstructions"), Some(get_val(&global_easy, "rules.extraInstructions")), json!({})),
+        field("easy:readOnly", "cfg.group.security", "cfg.read_only.label", &state.t("cfg.read_only.help", &[]), "oui-non", with_default(get_val(&easy, "readOnly"), "False"), Some(with_default(get_val(&global_easy, "readOnly"), "False")), "essentiel", json!({})),
+        field("easy:disableShell", "cfg.group.security", "cfg.disable_shell.label", &state.t("cfg.disable_shell.help", &[]), "oui-non", with_default(get_val(&easy, "disableShell"), "True"), Some(with_default(get_val(&global_easy, "disableShell"), "True")), "essentiel", json!({})),
+        field("easy:lecture", "cfg.group.security", "cfg.read_folders.label", &state.t("cfg.read_folders.help", &[]), "dossiers-map", get_lecture_json(&easy), Some(get_lecture_json(&global_easy)), "essentiel", json!({})),
+        field("easy:rules.blockUnsafeGit", "cfg.group.security", "cfg.unsafe_git.label", &state.t("cfg.unsafe_git.help", &[]), "oui-non", with_default(get_val(&easy, "rules.blockUnsafeGit"), "True"), Some(with_default(get_val(&global_easy, "rules.blockUnsafeGit"), "True")), "avance", json!({})),
+        field("easy:allowPrivateNetwork", "cfg.group.security", "cfg.allow_private_net.label", &state.t("cfg.allow_private_net.help", &[]), "oui-non", with_default(get_val(&easy, "allowPrivateNetwork"), "False"), Some(with_default(get_val(&global_easy, "allowPrivateNetwork"), "False")), "avance", json!({})),
+        field("easy:skipJail", "cfg.group.security", "cfg.skip_jail.label", &state.t("cfg.skip_jail.help", &[]), "oui-non", with_default(get_val(&easy, "skipJail"), "False"), Some(with_default(get_val(&global_easy, "skipJail"), "False")), "avance", json!({})),
+        field("easy:rules.allowSecretFiles", "cfg.group.security", "cfg.allow_secret_files.label", &state.t("cfg.allow_secret_files.help", &[]), "oui-non", with_default(get_val(&easy, "rules.allowSecretFiles"), "False"), Some(with_default(get_val(&global_easy, "rules.allowSecretFiles"), "False")), "avance", json!({})),
+        field("easy:rules.allowUnsafeHostGit", "cfg.group.security", "cfg.allow_unsafe_host_git.label", &state.t("cfg.allow_unsafe_host_git.help", &[]), "oui-non", with_default(get_val(&easy, "rules.allowUnsafeHostGit"), "False"), Some(with_default(get_val(&global_easy, "rules.allowUnsafeHostGit"), "False")), "avance", json!({})),
+        field("easy:historyMaxChanges", "cfg.group.security", "cfg.history_max.label", &state.t("cfg.history_max.help", &[]), "nombre", with_default(get_val(&easy, "historyMaxChanges"), "1000"), Some(with_default(get_val(&global_easy, "historyMaxChanges"), "1000")), "avance", json!({ "min": 10, "max": 10000 })),
     ];
-    let engine_choices = if cfg!(target_os = "linux") {
-        json!({
-            "choix": [
-                { "v": "docker", "l": state.t("cfg.sandbox_engine.docker", &[]) },
-                { "v": "bwrap", "l": state.t("cfg.sandbox_engine.bwrap", &[]) },
-                { "v": "wsl-bwrap", "l": state.t("cfg.sandbox_engine.wsl_bwrap", &[]) }
-            ]
-        })
-    } else if cfg!(target_os = "windows") {
-        json!({
-            "choix": [
-                { "v": "docker", "l": state.t("cfg.sandbox_engine.docker", &[]) },
-                { "v": "wsl-bwrap", "l": state.t("cfg.sandbox_engine.wsl_bwrap", &[]) }
-            ]
-        })
-    } else {
-        json!({
-            "choix": [
-                { "v": "docker", "l": state.t("cfg.sandbox_engine.docker", &[]) }
-            ]
-        })
-    };
+
+    // 3. Sandbox & Isolation Engines
+    let mut engine_opts = vec![
+        json!({ "v": "auto", "l": state.t("cfg.sandbox_engine.auto", &[]) }),
+        json!({ "v": "none", "l": state.t("cfg.sandbox_engine.none", &[]) }),
+        json!({ "v": "docker", "l": state.t("cfg.sandbox_engine.docker", &[]) }),
+        json!({ "v": "podman", "l": state.t("cfg.sandbox_engine.podman", &[]) }),
+        json!({ "v": "nerdctl", "l": state.t("cfg.sandbox_engine.nerdctl", &[]) }),
+    ];
+    if cfg!(target_os = "linux") {
+        engine_opts.push(json!({ "v": "bwrap", "l": state.t("cfg.sandbox_engine.bwrap", &[]) }));
+    }
+    if cfg!(target_os = "windows") || cfg!(target_os = "linux") {
+        engine_opts.push(json!({ "v": "wsl-bwrap", "l": state.t("cfg.sandbox_engine.wsl_bwrap", &[]) }));
+    }
+    engine_opts.push(json!({ "v": "custom", "l": state.t("cfg.sandbox_engine.custom", &[]) }));
+    let engine_choices = json!({ "choix": engine_opts });
+
     if is_project_scope {
         champs.extend([
-            field("bac:moteur", "cfg.group.sandbox", "cfg.sandbox_engine.label", &state.t("cfg.sandbox_engine.help", &[]), "choix", with_default(get_val(&bac, "moteur"), "docker"), Some(with_default(get_val(&bac_global, "moteur"), "docker")), engine_choices),
-            field("bac:wslDistro", "cfg.group.sandbox", "cfg.sandbox_wsl_distro.label", &state.t("cfg.sandbox_wsl_distro.help", &[]), "texte", with_default(get_val(&bac, "wslDistro"), "rebound-sandbox"), Some(with_default(get_val(&bac_global, "wslDistro"), "rebound-sandbox")), json!({})),
-            field("bac:wslReseau", "cfg.group.sandbox", "cfg.sandbox_wsl_net.label", &state.t("cfg.sandbox_wsl_net.help", &[]), "choix", with_default(get_val(&bac, "wslReseau"), "none"), Some(with_default(get_val(&bac_global, "wslReseau"), "none")), json!({
+            field("bac:moteur", "cfg.group.sandbox", "cfg.sandbox_engine.label", &state.t("cfg.sandbox_engine.help", &[]), "choix", with_default(get_val(&bac, "moteur"), "docker"), Some(with_default(get_val(&bac_global, "moteur"), "docker")), "essentiel", engine_choices),
+            field("bac:binaireConteneur", "cfg.group.sandbox", "cfg.sandbox_custom_cli.label", &state.t("cfg.sandbox_custom_cli.help", &[]), "texte", get_val(&bac, "binaireConteneur"), Some(get_val(&bac_global, "binaireConteneur")), "essentiel", json!({})),
+            field("bac:wslDistro", "cfg.group.sandbox", "cfg.sandbox_wsl_distro.label", &state.t("cfg.sandbox_wsl_distro.help", &[]), "texte", with_default(get_val(&bac, "wslDistro"), "rebound-sandbox"), Some(with_default(get_val(&bac_global, "wslDistro"), "rebound-sandbox")), "essentiel", json!({})),
+            field("bac:wslReseau", "cfg.group.sandbox", "cfg.sandbox_wsl_net.label", &state.t("cfg.sandbox_wsl_net.help", &[]), "choix", with_default(get_val(&bac, "wslReseau"), "none"), Some(with_default(get_val(&bac_global, "wslReseau"), "none")), "essentiel", json!({
                 "choix": [
                     { "v": "none", "l": state.t("cfg.sandbox_wsl_net.none", &[]) },
                     { "v": "shared", "l": state.t("cfg.sandbox_wsl_net.shared", &[]) }
                 ]
             })),
-            field("bac:outils", "cfg.group.sandbox", "cfg.tools_dir.label", &state.t("cfg.tools_dir.help", &[]), "dossier", get_val(&bac, "outils"), Some(get_val(&bac_global, "outils")), json!({})),
-            field("bac:cpus", "cfg.group.sandbox", "cfg.cpus.label", &state.t("cfg.cpus.help", &[("cpus", cpus.to_string())]), "nombre", with_default(get_val(&bac, "cpus"), "4"), Some(with_default(get_val(&bac_global, "cpus"), "4")), json!({ "min": 1, "max": cpus })),
-            field("bac:memoire", "cfg.group.sandbox", "cfg.memory.label", &state.t("cfg.memory.help", &[]), "texte", with_default(get_val(&bac, "memoire"), "6g"), Some(with_default(get_val(&bac_global, "memoire"), "6g")), json!({})),
-            field("bac:image", "cfg.group.sandbox", "cfg.image.label", &state.t("cfg.image.help", &[]), "texte", with_default(get_val(&bac, "image"), "node:22-bookworm"), Some(with_default(get_val(&bac_global, "image"), "node:22-bookworm")), json!({})),
-            field("bac:autoriserReseauLocal", "cfg.group.sandbox", "cfg.sandbox_allow_lan.label", &state.t("cfg.sandbox_allow_lan.help", &[]), "oui-non", with_default(get_val(&bac, "autoriserReseauLocal"), "False"), Some(with_default(get_val(&bac_global, "autoriserReseauLocal"), "False")), json!({})),
-            field("bac:worktreeParSeance", "cfg.group.sandbox", "cfg.sandbox_worktree.label", &state.t("cfg.sandbox_worktree.help", &[]), "oui-non", with_default(get_val(&bac, "worktreeParSeance"), "False"), Some(with_default(get_val(&bac_global, "worktreeParSeance"), "False")), json!({})),
+            field("bac:worktreeParSeance", "cfg.group.sandbox", "cfg.sandbox_worktree.label", &state.t("cfg.sandbox_worktree.help", &[]), "oui-non", with_default(get_val(&bac, "worktreeParSeance"), "False"), Some(with_default(get_val(&bac_global, "worktreeParSeance"), "False")), "essentiel", json!({})),
+            field("bac:autoriserReseauLocal", "cfg.group.sandbox", "cfg.sandbox_allow_lan.label", &state.t("cfg.sandbox_allow_lan.help", &[]), "oui-non", with_default(get_val(&bac, "autoriserReseauLocal"), "False"), Some(with_default(get_val(&bac_global, "autoriserReseauLocal"), "False")), "avance", json!({})),
+            field("bac:image", "cfg.group.sandbox", "cfg.image.label", &state.t("cfg.image.help", &[]), "texte", with_default(get_val(&bac, "image"), "node:22-bookworm"), Some(with_default(get_val(&bac_global, "image"), "node:22-bookworm")), "avance", json!({})),
+            field("bac:cpus", "cfg.group.sandbox", "cfg.cpus.label", &state.t("cfg.cpus.help", &[("cpus", cpus.to_string())]), "nombre", with_default(get_val(&bac, "cpus"), "4"), Some(with_default(get_val(&bac_global, "cpus"), "4")), "avance", json!({ "min": 1, "max": cpus })),
+            field("bac:memoire", "cfg.group.sandbox", "cfg.memory.label", &state.t("cfg.memory.help", &[]), "texte", with_default(get_val(&bac, "memoire"), "6g"), Some(with_default(get_val(&bac_global, "memoire"), "6g")), "avance", json!({})),
+            field("bac:outils", "cfg.group.sandbox", "cfg.tools_dir.label", &state.t("cfg.tools_dir.help", &[]), "dossier", get_val(&bac, "outils"), Some(get_val(&bac_global, "outils")), "avance", json!({})),
         ]);
     } else {
         champs.extend([
-            field("bac:superviseur.extinctionAuto", "cfg.group.auto", "cfg.auto_off.label", &state.t("cfg.auto_off.help", &[]), "oui-non", with_default(get_val(&bac, "superviseur.extinctionAuto"), "True"), None, json!({})),
-            field("bac:superviseur.delaiMinutes", "cfg.group.auto", "cfg.idle_min.label", &state.t("cfg.idle_min.help", &[]), "nombre", with_default(get_val(&bac, "superviseur.delaiMinutes"), "15"), None, json!({ "min": 2, "max": 240 })),
-            field("bac:superviseur.demarrageWindows", "cfg.group.auto", "cfg.win_startup.label", &state.t("cfg.win_startup.help", &[]), "oui-non", with_default(get_val(&bac, "superviseur.demarrageWindows"), "True"), None, json!({})),
-            field("easy:ui.trayIcon", "cfg.group.auto", "cfg.tray_icon.label", &state.t("cfg.tray_icon.help", &[]), "oui-non", with_default(get_val(&easy, "ui.trayIcon"), "True"), None, json!({})),
-            field("bac:dossierTravail", "cfg.group.sandbox", "cfg.work_dir.label", &state.t("cfg.work_dir.help", &[]), "dossier", get_val(&bac, "dossierTravail"), None, json!({})),
-            field("bac:moteur", "cfg.group.sandbox", "cfg.sandbox_engine.label", &state.t("cfg.sandbox_engine.help", &[]), "choix", with_default(get_val(&bac, "moteur"), "docker"), None, engine_choices),
-            field("bac:wslDistro", "cfg.group.sandbox", "cfg.sandbox_wsl_distro.label", &state.t("cfg.sandbox_wsl_distro.help", &[]), "texte", with_default(get_val(&bac, "wslDistro"), "rebound-sandbox"), None, json!({})),
-            field("bac:wslReseau", "cfg.group.sandbox", "cfg.sandbox_wsl_net.label", &state.t("cfg.sandbox_wsl_net.help", &[]), "choix", with_default(get_val(&bac, "wslReseau"), "none"), None, json!({
+            field("bac:moteur", "cfg.group.sandbox", "cfg.sandbox_engine.label", &state.t("cfg.sandbox_engine.help", &[]), "choix", with_default(get_val(&bac, "moteur"), "docker"), None, "essentiel", engine_choices),
+            field("bac:binaireConteneur", "cfg.group.sandbox", "cfg.sandbox_custom_cli.label", &state.t("cfg.sandbox_custom_cli.help", &[]), "texte", get_val(&bac, "binaireConteneur"), None, "essentiel", json!({})),
+            field("bac:wslDistro", "cfg.group.sandbox", "cfg.sandbox_wsl_distro.label", &state.t("cfg.sandbox_wsl_distro.help", &[]), "texte", with_default(get_val(&bac, "wslDistro"), "rebound-sandbox"), None, "essentiel", json!({})),
+            field("bac:wslReseau", "cfg.group.sandbox", "cfg.sandbox_wsl_net.label", &state.t("cfg.sandbox_wsl_net.help", &[]), "choix", with_default(get_val(&bac, "wslReseau"), "none"), None, "essentiel", json!({
                 "choix": [
                     { "v": "none", "l": state.t("cfg.sandbox_wsl_net.none", &[]) },
                     { "v": "shared", "l": state.t("cfg.sandbox_wsl_net.shared", &[]) }
                 ]
             })),
-            field("bac:outils", "cfg.group.sandbox", "cfg.tools_dir.label", &state.t("cfg.tools_dir.help", &[]), "dossier", get_val(&bac, "outils"), None, json!({})),
-            field("bac:drive.distant", "cfg.group.sandbox", "cfg.rclone_remote.label", &state.t("cfg.rclone_remote.help", &[]), "texte", get_val(&bac, "drive.distant"), None, json!({})),
-            field("bac:drive.sauvegardes", "cfg.group.sandbox", "cfg.backups_dir.label", &state.t("cfg.backups_dir.help", &[]), "dossier", get_val(&bac, "drive.sauvegardes"), None, json!({})),
-            field("bac:drive.maxSuppressions", "cfg.group.sandbox", "cfg.max_deletes.label", &state.t("cfg.max_deletes.help", &[]), "nombre", with_default(get_val(&bac, "drive.maxSuppressions"), "50"), None, json!({ "min": 0, "max": 100000 })),
-            field("bac:cpus", "cfg.group.sandbox", "cfg.cpus.label", &state.t("cfg.cpus.help", &[("cpus", cpus.to_string())]), "nombre", with_default(get_val(&bac, "cpus"), "4"), None, json!({ "min": 1, "max": cpus })),
-            field("bac:memoire", "cfg.group.sandbox", "cfg.memory.label", &state.t("cfg.memory.help", &[]), "texte", with_default(get_val(&bac, "memoire"), "6g"), None, json!({})),
-            field("bac:port", "cfg.group.sandbox", "cfg.port.label", &state.t("cfg.port.help", &[]), "nombre", with_default(get_val(&bac, "port"), "9494"), None, json!({ "min": 1024, "max": 65535 })),
-            field("bac:image", "cfg.group.sandbox", "cfg.image.label", &state.t("cfg.image.help", &[]), "texte", with_default(get_val(&bac, "image"), "node:22-bookworm"), None, json!({})),
-            field("bac:conteneurTravail", "cfg.group.sandbox", "cfg.work_container.label", &state.t("cfg.work_container.help", &[]), "texte", with_default(get_val(&bac, "conteneurTravail"), "bas-travail"), None, json!({})),
-            field("bac:conteneurGarde", "cfg.group.sandbox", "cfg.guard_container.label", &state.t("cfg.guard_container.help", &[]), "texte", with_default(get_val(&bac, "conteneurGarde"), "bas-garde"), None, json!({})),
-            field("bac:volumeCaches", "cfg.group.sandbox", "cfg.caches_volume.label", &state.t("cfg.caches_volume.help", &[]), "texte", with_default(get_val(&bac, "volumeCaches"), "bas-caches"), None, json!({})),
-            field("bac:autoriserReseauLocal", "cfg.group.sandbox", "cfg.sandbox_allow_lan.label", &state.t("cfg.sandbox_allow_lan.help", &[]), "oui-non", with_default(get_val(&bac, "autoriserReseauLocal"), "False"), None, json!({})),
-            field("bac:worktreeParSeance", "cfg.group.sandbox", "cfg.sandbox_worktree.label", &state.t("cfg.sandbox_worktree.help", &[]), "oui-non", with_default(get_val(&bac, "worktreeParSeance"), "False"), None, json!({})),
+            field("bac:worktreeParSeance", "cfg.group.sandbox", "cfg.sandbox_worktree.label", &state.t("cfg.sandbox_worktree.help", &[]), "oui-non", with_default(get_val(&bac, "worktreeParSeance"), "False"), None, "essentiel", json!({})),
+            field("bac:autoriserReseauLocal", "cfg.group.sandbox", "cfg.sandbox_allow_lan.label", &state.t("cfg.sandbox_allow_lan.help", &[]), "oui-non", with_default(get_val(&bac, "autoriserReseauLocal"), "False"), None, "avance", json!({})),
+            field("bac:image", "cfg.group.sandbox", "cfg.image.label", &state.t("cfg.image.help", &[]), "texte", with_default(get_val(&bac, "image"), "node:22-bookworm"), None, "avance", json!({})),
+            field("bac:cpus", "cfg.group.sandbox", "cfg.cpus.label", &state.t("cfg.cpus.help", &[("cpus", cpus.to_string())]), "nombre", with_default(get_val(&bac, "cpus"), "4"), None, "avance", json!({ "min": 1, "max": cpus })),
+            field("bac:memoire", "cfg.group.sandbox", "cfg.memory.label", &state.t("cfg.memory.help", &[]), "texte", with_default(get_val(&bac, "memoire"), "6g"), None, "avance", json!({})),
+            field("bac:port", "cfg.group.sandbox", "cfg.port.label", &state.t("cfg.port.help", &[]), "nombre", with_default(get_val(&bac, "port"), "9494"), None, "avance", json!({ "min": 1024, "max": 65535 })),
+            field("bac:dossierTravail", "cfg.group.sandbox", "cfg.work_dir.label", &state.t("cfg.work_dir.help", &[]), "dossier", get_val(&bac, "dossierTravail"), None, "avance", json!({})),
+            field("bac:outils", "cfg.group.sandbox", "cfg.tools_dir.label", &state.t("cfg.tools_dir.help", &[]), "dossier", get_val(&bac, "outils"), None, "avance", json!({})),
+            field("bac:conteneurTravail", "cfg.group.sandbox", "cfg.work_container.label", &state.t("cfg.work_container.help", &[]), "texte", with_default(get_val(&bac, "conteneurTravail"), "bas-travail"), None, "avance", json!({})),
+            field("bac:conteneurGarde", "cfg.group.sandbox", "cfg.guard_container.label", &state.t("cfg.guard_container.help", &[]), "texte", with_default(get_val(&bac, "conteneurGarde"), "bas-garde"), None, "avance", json!({})),
+            field("bac:volumeCaches", "cfg.group.sandbox", "cfg.caches_volume.label", &state.t("cfg.caches_volume.help", &[]), "texte", with_default(get_val(&bac, "volumeCaches"), "bas-caches"), None, "avance", json!({})),
+        ]);
+    }
+
+    // 4. AI Rules, Skills & Integrations
+    champs.extend([
+        field("easy:rules.autoDiscoverSkills", "cfg.group.rules", "cfg.auto_skills.label", &state.t("cfg.auto_skills.help", &[]), "oui-non", with_default(get_val(&easy, "rules.autoDiscoverSkills"), "True"), Some(with_default(get_val(&global_easy, "rules.autoDiscoverSkills"), "True")), "essentiel", json!({})),
+        field("easy:rules.autoDiscoverMcp", "cfg.group.rules", "cfg.auto_mcp.label", &state.t("cfg.auto_mcp.help", &[]), "oui-non", with_default(get_val(&easy, "rules.autoDiscoverMcp"), "True"), Some(with_default(get_val(&global_easy, "rules.autoDiscoverMcp"), "True")), "essentiel", json!({})),
+        field("easy:rules.ocrExternalImages", "cfg.group.rules", "cfg.ocr_ext_images.label", &state.t("cfg.ocr_ext_images.help", &[]), "oui-non", with_default(get_val(&easy, "rules.ocrExternalImages"), "True"), Some(with_default(get_val(&global_easy, "rules.ocrExternalImages"), "True")), "essentiel", json!({})),
+        field("easy:rules.passExternalImages", "cfg.group.rules", "cfg.pass_ext_images.label", &state.t("cfg.pass_ext_images.help", &[]), "oui-non", with_default(get_val(&easy, "rules.passExternalImages"), "False"), Some(with_default(get_val(&global_easy, "rules.passExternalImages"), "False")), "avance", json!({})),
+        field("easy:rules.blockedPaths", "cfg.group.rules", "cfg.blocked_paths.label", &state.t("cfg.blocked_paths.help", &[]), "liste", get_val(&easy, "rules.blockedPaths"), Some(get_val(&global_easy, "rules.blockedPaths")), "avance", json!({})),
+        field("easy:rules.readOnlyFiles", "cfg.group.rules", "cfg.readonly_files.label", &state.t("cfg.readonly_files.help", &[]), "liste", get_val(&easy, "rules.readOnlyFiles"), Some(get_val(&global_easy, "rules.readOnlyFiles")), "avance", json!({})),
+        field("easy:rules.warnOnRead", "cfg.group.rules", "cfg.warn_on_read.label", &state.t("cfg.warn_on_read.help", &[]), "liste", get_val(&easy, "rules.warnOnRead"), Some(get_val(&global_easy, "rules.warnOnRead")), "avance", json!({})),
+        field("easy:rules.blockedCommands", "cfg.group.rules", "cfg.blocked_commands.label", &state.t("cfg.blocked_commands.help", &[]), "liste", get_val(&easy, "rules.blockedCommands"), Some(get_val(&global_easy, "rules.blockedCommands")), "avance", json!({})),
+        field("easy:rules.skillDirs", "cfg.group.rules", "cfg.skill_dirs.label", &state.t("cfg.skill_dirs.help", &[]), "liste", get_val(&easy, "rules.skillDirs"), Some(get_val(&global_easy, "rules.skillDirs")), "avance", json!({})),
+        field("easy:rules.mcpConfigFiles", "cfg.group.rules", "cfg.mcp_config_files.label", &state.t("cfg.mcp_config_files.help", &[]), "liste", get_val(&easy, "rules.mcpConfigFiles"), Some(get_val(&global_easy, "rules.mcpConfigFiles")), "avance", json!({})),
+        field("easy:rules.preToolHook", "cfg.group.rules", "cfg.pre_hook.label", &state.t("cfg.pre_hook.help", &[]), "texte", get_val(&easy, "rules.preToolHook"), Some(get_val(&global_easy, "rules.preToolHook")), "avance", json!({})),
+        field("easy:rules.postToolHook", "cfg.group.rules", "cfg.post_hook.label", &state.t("cfg.post_hook.help", &[]), "texte", get_val(&easy, "rules.postToolHook"), Some(get_val(&global_easy, "rules.postToolHook")), "avance", json!({})),
+        field("easy:rules.instructionsFile", "cfg.group.rules", "cfg.instructions_file.label", &state.t("cfg.instructions_file.help", &[]), "fichier", get_val(&easy, "rules.instructionsFile"), Some(get_val(&global_easy, "rules.instructionsFile")), "avance", json!({})),
+        field("easy:rules.extraInstructions", "cfg.group.rules", "cfg.extra_instructions.label", &state.t("cfg.extra_instructions.help", &[]), "texte-long", get_val(&easy, "rules.extraInstructions"), Some(get_val(&global_easy, "rules.extraInstructions")), "avance", json!({})),
+        field("easy:registre", "cfg.group.rules", "cfg.registry.label", &state.t("cfg.registry.help", &[]), "fichier", get_val(&easy, "registre"), Some(get_val(&global_easy, "registre")), "avance", json!({})),
+        field("easy:driveGemini", "cfg.group.rules", "cfg.drive_gemini.label", &state.t("cfg.drive_gemini.help", &[]), "texte", get_val(&easy, "driveGemini"), Some(get_val(&global_easy, "driveGemini")), "avance", json!({})),
+    ]);
+
+    // 5. Automation & Drive Sync (global only)
+    if !is_project_scope {
+        champs.extend([
+            field("easy:ui.trayIcon", "cfg.group.auto", "cfg.tray_icon.label", &state.t("cfg.tray_icon.help", &[]), "oui-non", with_default(get_val(&easy, "ui.trayIcon"), "True"), None, "essentiel", json!({})),
+            field("bac:superviseur.extinctionAuto", "cfg.group.auto", "cfg.auto_off.label", &state.t("cfg.auto_off.help", &[]), "oui-non", with_default(get_val(&bac, "superviseur.extinctionAuto"), "True"), None, "essentiel", json!({})),
+            field("bac:superviseur.delaiMinutes", "cfg.group.auto", "cfg.idle_min.label", &state.t("cfg.idle_min.help", &[]), "nombre", with_default(get_val(&bac, "superviseur.delaiMinutes"), "15"), None, "essentiel", json!({ "min": 2, "max": 240 })),
+            field("bac:superviseur.demarrageWindows", "cfg.group.auto", "cfg.win_startup.label", &state.t("cfg.win_startup.help", &[]), "oui-non", with_default(get_val(&bac, "superviseur.demarrageWindows"), "True"), None, "avance", json!({})),
+            field("bac:drive.distant", "cfg.group.auto", "cfg.rclone_remote.label", &state.t("cfg.rclone_remote.help", &[]), "texte", get_val(&bac, "drive.distant"), None, "avance", json!({})),
+            field("bac:drive.sauvegardes", "cfg.group.auto", "cfg.backups_dir.label", &state.t("cfg.backups_dir.help", &[]), "dossier", get_val(&bac, "drive.sauvegardes"), None, "avance", json!({})),
+            field("bac:drive.maxSuppressions", "cfg.group.auto", "cfg.max_deletes.label", &state.t("cfg.max_deletes.help", &[]), "nombre", with_default(get_val(&bac, "drive.maxSuppressions"), "50"), None, "avance", json!({ "min": 0, "max": 100000 })),
         ]);
     }
 
@@ -1729,6 +2060,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
     let mut touched_easy = false;
     let mut touched_bac = false;
     let mut live_sync_needed = false;
+    let mut tray_setting_touched = false;
     let mut startup_extra = String::new();
 
     let mut errors: Vec<String> = Vec::new();
@@ -1870,6 +2202,9 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             if project_path.is_some() {
                 proj_patch_entries.push((rest.to_string(), val_to_write));
             } else {
+                if rest == "ui.trayIcon" {
+                    tray_setting_touched = true;
+                }
                 set_nested(&mut easy, rest, val_to_write);
             }
             touched_easy = true;
@@ -1891,9 +2226,19 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                 Some(Value::String(raw.to_string()))
             } else if rest == "moteur" {
                 let raw = s.trim();
-                if !matches!(raw, "docker" | "bwrap" | "wsl-bwrap") {
+                if !crate::sandbox::VALID_SANDBOX_ENGINES.contains(&raw) {
                     let lbl = state.t("cfg.sandbox_engine.label", &[]);
                     errors.push(state.t("err.field_unknown_choice", &[("label", lbl), ("val", raw.to_string())]));
+                    continue;
+                }
+                Some(Value::String(raw.to_string()))
+            } else if rest == "binaireConteneur" {
+                let raw = s.trim();
+                if raw.contains('\n') || raw.contains('\r') || raw.contains('\0') {
+                    errors.push(state.t("err.field_pattern", &[
+                        ("label", state.t("cfg.sandbox_custom_cli.label", &[])),
+                        ("help", state.t("cfg.sandbox_custom_cli.help", &[])),
+                    ]));
                     continue;
                 }
                 Some(Value::String(raw.to_string()))
@@ -1992,6 +2337,9 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                 let _ = write_atomic(&cfg_p, &bytes, false);
                 crate::config::invalidate_config_caches();
             }
+            if tray_setting_touched {
+                notify_native_ui(NativeUiCommand::SyncTray);
+            }
         }
     }
     if touched_bac {
@@ -2024,6 +2372,10 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>) -> Resp
         .unwrap_or(0);
     let sess = query.get("session").map(|s| s.as_str()).unwrap_or("");
     let mut all = state.list_instances();
+    if target_port > 0 && !all.iter().any(|r| r.port == target_port) {
+        state.invalidate_instances_cache();
+        all = state.list_instances();
+    }
     let permanentes = build_permanentes_json(state, &all);
     if all.is_empty() {
         return Json(json!({ "enMarche": false, "instances": [], "permanentes": permanentes })).into_response();
@@ -2167,18 +2519,105 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>) -> Resp
         .map(|j| json!({ "id": j["id"], "commande": j["command"] }))
         .collect();
 
+    let tun_mode = d["tunnelMode"]
+        .as_str()
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase();
+    let raw_tun_err = d["tunnelError"].as_str().unwrap_or("").trim().to_string();
+    let raw_mcp_url = d["mcpUrl"].as_str().unwrap_or("").trim().to_string();
+    let raw_sse_url = d["sseUrl"].as_str().unwrap_or("").trim().to_string();
+    let raw_local_mcp = d["localMcpUrl"].as_str().unwrap_or("").trim().to_string();
+    let raw_local_sse = d["localSseUrl"].as_str().unwrap_or("").trim().to_string();
+
+    let matching_perm = load_permanent_instances()
+        .into_iter()
+        .find(|p| p.port == target.port);
+    let expected_slug = matching_perm.as_ref().map(|p| p.slug.as_str());
+    let in_grace = {
+        let map = state.perm_started_at.lock().unwrap();
+        is_in_tunnel_grace(map.get(&target.port).copied(), Instant::now())
+    };
+    let (effective_lien, effective_sse, effective_tun_err, lien_valide) = if tun_mode == "none" {
+        let ok = !raw_local_mcp.is_empty();
+        (
+            if ok { json!(raw_local_mcp) } else { Value::Null },
+            if !raw_local_sse.is_empty() { json!(raw_local_sse) } else { Value::Null },
+            Value::Null,
+            ok,
+        )
+    } else if tun_mode == "funnel" {
+        let route_live = {
+            let routes = state.funnel_routes.read().unwrap();
+            has_funnel_route_for(&routes, target.port, expected_slug)
+        };
+        if route_live && !raw_mcp_url.is_empty() {
+            (json!(raw_mcp_url), json!(raw_sse_url), Value::Null, true)
+        } else if route_live && raw_mcp_url.is_empty() {
+            let host = state.funnel_host.read().unwrap().clone();
+            let repaired_url = if !host.is_empty() {
+                let tok = matching_perm
+                    .as_ref()
+                    .map(|p| p.token.clone())
+                    .or_else(|| raw_local_mcp.rsplit_once("/mcp/").map(|(_, t)| t.to_string()));
+                let routes = state.funnel_routes.read().unwrap();
+                routes
+                    .iter()
+                    .find(|(_, m, lp)| *lp == target.port && expected_slug.map(|s| m == &format!("/{s}")).unwrap_or(true))
+                    .and_then(|(pub_p, mount, _)| {
+                        tok.map(|t| {
+                            let pp = if *pub_p == 443 { String::new() } else { format!(":{pub_p}") };
+                            let mp = if mount.is_empty() || mount == "/" { String::new() } else { mount.trim_end_matches('/').to_string() };
+                            (format!("https://{host}{pp}{mp}/mcp/{t}"), format!("https://{host}{pp}{mp}/sse/{t}"))
+                        })
+                    })
+            } else {
+                None
+            };
+            if let Some((u, s)) = repaired_url {
+                (json!(u), json!(s), Value::Null, true)
+            } else {
+                (
+                    Value::Null,
+                    Value::Null,
+                    if raw_tun_err.is_empty() { json!(state.t("srv.err.link_funnel_down", &[])) } else { json!(raw_tun_err) },
+                    false,
+                )
+            }
+        } else {
+            let err_val = if !raw_tun_err.is_empty() {
+                json!(raw_tun_err)
+            } else if !in_grace {
+                json!(state.t("srv.err.link_funnel_down", &[]))
+            } else {
+                Value::Null
+            };
+            (Value::Null, Value::Null, err_val, false)
+        }
+    } else {
+        let ok = raw_tun_err.is_empty() && !raw_mcp_url.is_empty();
+        (
+            if ok { json!(raw_mcp_url) } else { Value::Null },
+            if ok && !raw_sse_url.is_empty() { json!(raw_sse_url) } else { Value::Null },
+            if raw_tun_err.is_empty() { Value::Null } else { json!(raw_tun_err) },
+            ok,
+        )
+    };
+
     Json(json!({
         "enMarche": true,
         "port": target.port,
         "sandbox": d["sandbox"],
+        "sandboxEngine": d["sandboxEngine"],
         "instances": inst,
         "permanentes": permanentes,
         "sessions": d["sessions"],
         "dossier": d["project"],
-        "lien": d["mcpUrl"],
-        "lienSse": d["sseUrl"],
+        "lien": effective_lien,
+        "lienSse": effective_sse,
+        "lienValide": lien_valide,
         "tunnel": d["tunnelMode"],
-        "tunnelErreur": d["tunnelError"],
+        "tunnelErreur": effective_tun_err,
         "minutes": d["uptimeSec"].as_u64().unwrap_or(0) / 60,
         "appels": d["totalCalls"],
         "erreurs": d["totalErrors"],
@@ -2681,20 +3120,20 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
         }
         "lien" => {
             let port = b.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-            let mut link = state
-                .call_mcp_admin("dashboard", None, port)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|d| d["mcpUrl"].as_str().map(|s| s.to_string()));
-            if link.is_none() {
-                link = get_funnel_mcp_link();
-            }
-            if let Some(l) = link {
-                copy_to_clipboard(&l);
-                Json(json!({ "ok": true, "message": state.t("srv.act.link_copied", &[]) })).into_response()
-            } else {
-                Json(json!({ "ok": false, "message": state.t("srv.err.link_missing", &[]) })).into_response()
+            let Some(inst) = state.pick_exact_or_first(port) else {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.mcp_not_running", &[]) })).into_response();
+            };
+            let matching_perm = load_permanent_instances()
+                .into_iter()
+                .find(|p| p.port == inst.port);
+            let slug = matching_perm.as_ref().map(|p| p.slug.as_str());
+            let tok = matching_perm.as_ref().map(|p| p.token.as_str());
+            match resolve_verified_mcp_link(state, &inst, slug, tok).await {
+                Ok((link, _)) => {
+                    copy_to_clipboard(&link);
+                    Json(json!({ "ok": true, "message": state.t("srv.act.link_copied", &[]) })).into_response()
+                }
+                Err(reason) => Json(json!({ "ok": false, "message": reason })).into_response(),
             }
         }
         "arreter-instance" => {
@@ -2891,29 +3330,51 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             let Some(inst) = list.into_iter().find(|i| i.id == id) else {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.perm_not_found", &[]) })).into_response();
             };
-            let mut link = state
-                .call_mcp_admin("dashboard", None, inst.port)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|d| d["mcpUrl"].as_str().map(|s| s.to_string()));
-            if link.is_none() {
-                let mut host = state.funnel_host.read().unwrap().clone();
-                if host.is_empty() {
-                    if let Some(dns) = tailscale_dns_name().await {
-                        *state.funnel_host.write().unwrap() = dns.clone();
-                        host = dns;
-                    }
+            let Some(running_rec) = state.list_instances().into_iter().find(|r| r.port == inst.port) else {
+                return Json(json!({
+                    "ok": false,
+                    "message": state.t("srv.err.link_project_stopped", &[("slug", inst.slug)])
+                }))
+                .into_response();
+            };
+            match resolve_verified_mcp_link(state, &running_rec, Some(&inst.slug), Some(&inst.token)).await {
+                Ok((link, _)) => {
+                    copy_to_clipboard(&link);
+                    Json(json!({ "ok": true, "message": state.t("srv.act.perm_link_copied", &[("slug", inst.slug)]) })).into_response()
                 }
-                if !host.is_empty() {
-                    link = Some(format!("https://{host}/{}/mcp/{}", inst.slug, inst.token));
-                }
+                Err(reason) => Json(json!({ "ok": false, "message": reason })).into_response(),
             }
-            if let Some(l) = link {
-                copy_to_clipboard(&l);
-                Json(json!({ "ok": true, "message": state.t("srv.act.perm_link_copied", &[("slug", inst.slug)]) })).into_response()
-            } else {
-                Json(json!({ "ok": false, "message": state.t("srv.err.link_missing", &[]) })).into_response()
+        }
+        "verifier-bac" => {
+            let env = get_env_detection(state, true).await;
+            Json(json!({ "ok": true, "env": env })).into_response()
+        }
+        "installer-wsl" => {
+            let distro = b
+                .get("distro")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| crate::sandbox::load_sandbox_config().ok().map(|c| c.wsl_distro))
+                .unwrap_or_else(|| "rebound-sandbox".to_string());
+            let base = b
+                .get("base")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match crate::sandbox::setup_wsl_sandbox(&distro, base).await {
+                Ok(report) => {
+                    let env = get_env_detection(state, true).await;
+                    Json(json!({
+                        "ok": true,
+                        "report": report,
+                        "env": env,
+                        "message": state.t("srv.act.wsl_ready", &[("distro", report.distro)])
+                    }))
+                    .into_response()
+                }
+                Err(e) => Json(json!({ "ok": false, "message": e.to_string() })).into_response(),
             }
         }
         "journal" => {
@@ -3833,6 +4294,8 @@ const ALLOWED_UI_PREFS: &[&str] = &[
     "reducedMotion",
     "collapsedSections",
     "dismissedUpdate",
+    "onboardingDone",
+    "settingsView",
 ];
 
 fn filter_ui_prefs(raw: Map<String, Value>) -> Map<String, Value> {
@@ -3896,13 +4359,25 @@ async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, String>) ->
     let mut mcp_url = String::new();
     let mut sse_url = String::new();
     let mut folder = String::new();
-    if let Ok(Some(d)) = state.call_mcp_admin("dashboard", None, target_port).await {
-        mcp_url = d["mcpUrl"].as_str().unwrap_or("").to_string();
-        sse_url = d["sseUrl"].as_str().unwrap_or("").to_string();
-        folder = d["project"].as_str().unwrap_or("").to_string();
-    }
-    if mcp_url.is_empty() {
-        mcp_url = get_funnel_mcp_link().unwrap_or_default();
+    let mut link_error = String::new();
+    if let Some(inst) = state.pick_exact_or_first(target_port) {
+        folder = inst.project.clone();
+        let matching_perm = load_permanent_instances()
+            .into_iter()
+            .find(|p| p.port == inst.port);
+        let slug = matching_perm.as_ref().map(|p| p.slug.as_str());
+        let tok = matching_perm.as_ref().map(|p| p.token.as_str());
+        match resolve_verified_mcp_link(state, &inst, slug, tok).await {
+            Ok((u, s)) => {
+                mcp_url = u;
+                sse_url = s;
+            }
+            Err(err) => {
+                link_error = err;
+            }
+        }
+    } else {
+        link_error = state.t("srv.err.mcp_not_running", &[]);
     }
     let ui_embed_url = format!("http://127.0.0.1:{}/?embed=1&tab=studio", state.port);
     let iframe_html = format!(
@@ -3946,6 +4421,8 @@ async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, String>) ->
         "folder": folder,
         "mcpUrl": mcp_url,
         "sseUrl": sse_url,
+        "linkValid": !mcp_url.is_empty(),
+        "linkError": link_error,
         "claudeDesktop": claude_json,
         "cursor": claude_json,
         "vscode": vscode_json,
@@ -3976,8 +4453,9 @@ async fn handle_ui_update_install(state: &UiState) -> Response {
             let notify = state.shutdown_notify.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(600)).await;
+                notify_native_ui(NativeUiCommand::QuitForUpdate);
                 notify.notify_one();
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
                 std::process::exit(0);
             });
             Json(json!({ "ok": true, "version": ver, "message": state.t("srv.upd.installed", &[("ver", ver)]) })).into_response()
@@ -3999,22 +4477,28 @@ fn spawn_permanent_instance(inst: &PermanentInstance) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
+    let tunnel_mode = effective_tunnel_mode_for_folder(&inst.folder);
+    let mut args = vec![
+        "serve".to_string(),
+        inst.folder.clone(),
+        "--port".to_string(),
+        inst.port.to_string(),
+        "--token".to_string(),
+        inst.token.clone(),
+        "--path-slug".to_string(),
+        inst.slug.clone(),
+        "--no-open".to_string(),
+    ];
+    match tunnel_mode.as_str() {
+        "none" => args.push("--no-tunnel".to_string()),
+        "cloudflare" => args.push("--cloudflare".to_string()),
+        _ => args.push("--funnel".to_string()),
+    }
     let mut cmd = std::process::Command::new(exe);
-    cmd.args([
-        "serve",
-        &inst.folder,
-        "--port",
-        &inst.port.to_string(),
-        "--token",
-        &inst.token,
-        "--path-slug",
-        &inst.slug,
-        "--funnel",
-        "--no-open",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -4039,13 +4523,32 @@ fn build_permanentes_json(state: &UiState, running: &[AdminRecord]) -> Vec<Value
         .map(|inst| {
             let actif = running.iter().any(|r| r.port == inst.port);
             let in_grace = is_in_tunnel_grace(started_snapshot.get(&inst.port).copied(), now);
-            let tunnel_ok = has_funnel_route(&routes, inst.port, &inst.slug) || in_grace;
-            let failures = repair_failures.get(&inst.id).copied().unwrap_or(0);
-            let tunnel_repairing = actif && !tunnel_ok && failures < 2;
-            let apercu = if host.is_empty() {
-                format!("/{}/mcp/•••", inst.slug)
+            let tunnel_mode = effective_tunnel_mode_for_folder(&inst.folder);
+            let (tunnel_ok, tunnel_repairing, link_ready, apercu) = if tunnel_mode == "none" {
+                (
+                    true,
+                    false,
+                    actif,
+                    format!("http://127.0.0.1:{}/mcp/•••", inst.port),
+                )
+            } else if tunnel_mode == "cloudflare" {
+                (
+                    true,
+                    false,
+                    actif,
+                    format!("/{}/mcp/••• (Cloudflare)", inst.slug),
+                )
             } else {
-                format!("https://{host}/{}/mcp/•••", inst.slug)
+                let route_live = has_funnel_route(&routes, inst.port, &inst.slug);
+                let ok = !actif || route_live || in_grace;
+                let failures = repair_failures.get(&inst.id).copied().unwrap_or(0);
+                let repairing = actif && !route_live && !in_grace && failures < 2;
+                let preview = if host.is_empty() {
+                    format!("/{}/mcp/•••", inst.slug)
+                } else {
+                    format!("https://{host}/{}/mcp/•••", inst.slug)
+                };
+                (ok, repairing, actif && route_live, preview)
             };
             let ov = crate::config::load_project_overrides_from(&global_cfg, Path::new(&inst.folder));
             let ov_count = crate::config::count_project_overrides(&ov);
@@ -4057,8 +4560,10 @@ fn build_permanentes_json(state: &UiState, running: &[AdminRecord]) -> Vec<Value
                 "port": inst.port,
                 "autostart": inst.autostart,
                 "actif": actif,
-                "tunnelOk": !actif || tunnel_ok,
+                "tunnelMode": tunnel_mode,
+                "tunnelOk": tunnel_ok,
                 "tunnelRepairing": tunnel_repairing,
+                "linkReady": link_ready,
                 "lienApercu": apercu,
                 "overrideCount": ov_count,
                 "overrideBadges": ov_badges,
@@ -4129,6 +4634,7 @@ fn handle_ui_lang(state: &UiState, body: &Bytes) -> Response {
         return (StatusCode::BAD_REQUEST, Json(json!({ "erreur": "unknown language" }))).into_response();
     }
     state.set_ui_pref("langue", json!(lang));
+    notify_native_ui(NativeUiCommand::RefreshLang);
     Json(json!({ "ok": true, "langue": lang })).into_response()
 }
 
@@ -4201,6 +4707,13 @@ mod tests {
         assert_eq!(out.get("callsFilter"), Some(&json!("errors")));
         assert!(!out.contains_key("unknownKey"));
         assert!(!out.contains_key("theme"));
+
+        let mut onb = Map::new();
+        onb.insert("onboardingDone".into(), json!(true));
+        onb.insert("settingsView".into(), json!("essential"));
+        let out2 = filter_ui_prefs(onb);
+        assert_eq!(out2.get("onboardingDone"), Some(&json!(true)));
+        assert_eq!(out2.get("settingsView"), Some(&json!("essential")));
     }
 
     #[test]
@@ -4258,5 +4771,35 @@ mod tests {
             Some(t0),
             t0 + Duration::from_secs(PERM_TUNNEL_GRACE_SECS)
         ));
+    }
+
+    #[test]
+    fn native_ui_handler_dispatches_and_clears() {
+        clear_native_ui_handler();
+        assert!(!notify_native_ui(NativeUiCommand::SyncTray));
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = received.clone();
+        set_native_ui_handler(move |cmd| {
+            rec_clone.lock().unwrap().push(cmd);
+        });
+
+        assert!(notify_native_ui(NativeUiCommand::ShowWindow));
+        assert!(notify_native_ui(NativeUiCommand::SyncTray));
+        assert!(notify_native_ui(NativeUiCommand::RefreshLang));
+        assert!(notify_native_ui(NativeUiCommand::QuitForUpdate));
+
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![
+                NativeUiCommand::ShowWindow,
+                NativeUiCommand::SyncTray,
+                NativeUiCommand::RefreshLang,
+                NativeUiCommand::QuitForUpdate,
+            ]
+        );
+
+        clear_native_ui_handler();
+        assert!(!notify_native_ui(NativeUiCommand::ShowWindow));
     }
 }

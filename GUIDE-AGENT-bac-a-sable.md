@@ -1,12 +1,16 @@
-# AI Agent Guide — installing the "Gemini Sandbox" on a Windows PC
+# AI Agent Guide — Installing `rebound-mcp` on Windows (Direct Mode or Sandbox)
 
-You are an AI agent (Claude Code, Codex, Gemini CLI...) installing this setup on your user's PC, referred to here as **the owner**. Follow the steps in order; each ends with a **Done when** verified by reading the full output of a command, never by assumption.
+You are an AI agent (Claude Code, Codex, Gemini CLI...) installing `rebound-mcp` on your user's PC, referred to here as **the owner**. Follow the steps in order; each ends with a **Done when** verified by reading the full output of a command, never by assumption.
 
-**Shortest path**: `INSTALLER.cmd` (at the package root) runs steps 0 through 9 (step 8 is optional), with checks and resume support; run it in a console visible to the owner (it asks for manual actions). `INSTALLER.cmd -Verifier` checks everything without modifying anything. The steps below are for troubleshooting when the installer stops on an issue, or for understanding how it works.
+**Shortest path**:
+- **Standalone native app (zero Docker needed):** download `rebound-mcp-windows-x64.exe` from GitHub Releases and launch it — the built-in 4-step Setup Guide scans the PC, lets the owner choose Direct mode (no Docker) or a sandbox engine (Docker, Podman, nerdctl, WSL2+bubblewrap, custom CLI), and configures the tunnel (Cloudflare, Tailscale Funnel, or Local).
+- **Package installer:** `INSTALLER.cmd` (at the package root) is bilingual (English / French), auto-detects Docker (PATH, Rancher Desktop, standard paths, Registry), Podman, nerdctl, WSL2, and Tailscale, supports installing **without Docker**, and lets the owner continue at their own risk on any non-fatal warning. `INSTALLER.cmd -Verifier` checks everything read-only. The steps below are for manual setup or deep troubleshooting.
 
 ## What this setup does
 
-Gemini web (`gemini.google.com`, custom connectors) gets a **sandbox**: a Linux box (Docker container) where it can freely run commands, install packages, and write files during a conversation. The box can reach the Internet, but **not the PC, the local network, or the Tailscale network**: a "network guard" container sets the firewall rules, and the box cannot clear them. The MCP server (Easy MCP, hardened fork) stays on Windows with its token; it relays commands into the box. The working folder can be mirrored to a Google Drive folder (`rclone`) on startup and shutdown. One window: start, stop, rotate key.
+Web or desktop AIs (Gemini Web, Claude.ai, ChatGPT, Cursor, VS Code) connect to a local folder through `rebound-mcp`:
+- **Direct mode (`moteur: "none"`):** zero Docker required. File tools, search, Git, 1-click Undo, allowlisted host tasks (`run_task`), LSP `code_intel`, and external MCP hub work out of the box while keeping the host shell off by default.
+- **Sandbox mode (`auto` | `docker` | `podman` | `nerdctl` | `wsl-bwrap` | `custom`):** gives the AI an isolated Linux shell where it can freely run commands and install packages without reaching the PC, local network, or Tailscale peers (firewall guard container for OCI engines, `--unshare-net` + disabled Windows interop for WSL2+bubblewrap). The working folder can optionally mirror to Google Drive (`rclone`).
 
 ## Rules for you
 
@@ -23,10 +27,11 @@ Per Google's Gemini help (reviewed 2026-11-24), "Add custom app" only exists for
 
 ## Step 1 — Prerequisites
 
-Check: Windows 10 22H2 or Windows 11, 64-bit; virtualization enabled (`systeminfo` or Task Manager > Performance > CPU); at least 16 GB RAM; `pwsh`, `node` (version 18+), Docker Desktop, Tailscale, and `winget`. Docker Desktop's built-in Docker Sandboxes **do not work on Windows 10**: this setup does not need them.
-Install what is missing, with the owner's approval for each tool: `winget install -e --id Docker.DockerDesktop`, `OpenJS.NodeJS.LTS`, `Tailscale.Tailscale`, `Microsoft.PowerShell`; `Rclone.Rclone` only if the owner wants Drive sync. `winget` may be missing from PATH: it lives in `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe`. After an install, refresh PATH (`$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')`).
+- **Direct mode (no Docker):** Windows 10/11 64-bit + `rebound-mcp` binary (or Node.js 18+). No virtualization, WSL2, Docker, or Tailscale required (Cloudflare Quick Tunnel works out of the box).
+- **Sandbox mode:** Windows 10 22H2+ or Windows 11 64-bit, virtualization enabled (`systeminfo` or Task Manager > Performance > CPU), and one engine: Docker (Docker Desktop or Rancher Desktop — check PATH via `Get-Command docker`, not only `C:\Program Files\Docker\...`), Podman (`podman`), nerdctl (`nerdctl`), WSL2 + `bubblewrap` (`rebound-mcp sandbox setup-wsl`), or a custom Docker-compatible CLI (`binaireConteneur`).
+Install only what is missing, with the owner's approval: `winget install -e --id Docker.DockerDesktop` (or `RedHat.Podman`), `OpenJS.NodeJS.LTS`, `Tailscale.Tailscale` (only if Funnel is chosen), `Microsoft.PowerShell`, `Rclone.Rclone` (only if Drive sync is wanted). Refresh PATH after installs (`$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')`).
 
-**Done when**: `node --version`, `pwsh --version`, `& 'C:\Program Files\Docker\Docker\resources\bin\docker.exe' --version`, and `& 'C:\Program Files\Tailscale\tailscale.exe' version` all respond.
+**Done when**: the chosen runtime(s) and tunnel tool respond cleanly (`rebound-mcp --version`, or `node --version`, plus `docker --version` / `podman --version` / `wsl --status` if sandbox mode is chosen).
 
 ## Step 2 — Package and configuration
 

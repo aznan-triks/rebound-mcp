@@ -46,7 +46,13 @@ async function call(name, args) {
   t = await call('list_changes', {});
   ok('batch write recorded in history', t.includes('b.txt'), t);
   console.log(res.join('\n'));
-  srv.kill();
-  fs.rmSync(proj, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  await new Promise(resolve => {
+    if (srv.exitCode !== null) return resolve();
+    srv.once('exit', resolve);
+    try { srv.kill(); } catch {}
+    setTimeout(() => { try { srv.kill('SIGKILL'); } catch {} resolve(); }, 1500);
+  });
+  try { fs.rmSync(proj, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+  try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(e => { console.log('ERROR', e.message, log); if (srv) srv.kill(); process.exit(2); });
