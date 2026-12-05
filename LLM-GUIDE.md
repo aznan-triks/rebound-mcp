@@ -56,7 +56,39 @@ Pick one:
    The single binary bundles the MCP server, native Studio UI (WebKitGTK on Linux Wayland/X11 with headless fallback when no display is set, WKWebView on macOS, WebView2 on Windows), local HTML preview server, idle supervisor, and Docker / bubblewrap sandbox controller.
 3. **Node.js fallback:** requires Node.js 18+ (`node --version`).
 
-**Done when:** `easy-mcp --version` (or `node --version`) responds cleanly.
+**Done when:** `rebound-mcp --version` (or `node --version`) responds cleanly.
+
+---
+
+### Step 1b — Run `doctor` & Golden One-Shot `init` (Fastest Agent Path)
+
+Instead of manually probing tools or hand-editing JSON files, run `doctor --json` first to inspect every engine, tunnel, shortcut, OCR engine, and existing project:
+
+```bash
+rebound-mcp doctor --json
+```
+
+Then apply the owner's chosen setup in one idempotent command (never prints tokens or secrets):
+
+```bash
+rebound-mcp init \
+  --engine auto \
+  --tunnel cloudflare \
+  --trust undoable \
+  --lang en \
+  --tray true \
+  --shortcut \
+  --add-project "/path/to/project" \
+  --read-only-folder "docs=/path/to/shared-notes" \
+  --mark-onboarded \
+  --json
+```
+
+Supported `--engine` values: `auto`, `none` (Direct mode without Docker), `docker`, `podman`, `nerdctl`, `wsl-bwrap`, `bwrap`, `custom` (pair with `--custom-cli <path>`).
+Supported `--tunnel` values: `cloudflare` (no account), `funnel` (permanent Tailscale URL), `none` (local `127.0.0.1` only).
+Supported `--trust` values: `undoable` (recommended: sticky *Always allow* on reversible writes & sandbox while keeping all server guards), `standard`, `full`.
+
+**Done when:** `rebound-mcp doctor --json` shows the desired `configured.engine`, `configured.tunnel`, `configured.trustMode`, `environment.shortcutExists: true`, and the owner's project in `permanentProjects`.
 
 ---
 

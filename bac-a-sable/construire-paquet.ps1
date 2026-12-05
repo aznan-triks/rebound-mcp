@@ -10,12 +10,12 @@ if (-not $MotifsInterdits) {
 }
 $src = Split-Path $PSScriptRoot
 $tmp = Join-Path $env:TEMP "paquet-bac-a-sable-$(Get-Random)"
-$fichiers = 'LISEZ-MOI.txt', 'README-WINDOWS.txt', 'INSTALLER.cmd', 'installer\installer.ps1', 'LICENSE', 'README.md', 'CHANGELOG.md', 'server.js', 'easy-mcp.js', 'easy-mcp.bat', 'package.json',
-  'test-durci.js', 'test-historique.js', 'test-git-lecture.js', 'test-fermeture.ps1', 'test-multi.js', 'test-bac-a-sable.js', 'test-batch.js', 'test-correctifs.js', 'test-scene.js', 'test-langue.js', 'test-compat-agents.js', 'test-multisession.js', 'test-rust.js', 'GUIDE-AGENT-bac-a-sable.md',
-  'bac-a-sable\boite.ps1', 'bac-a-sable\outils-projet.ps1', 'bac-a-sable\allumer.ps1', 'bac-a-sable\eteindre.ps1', 'bac-a-sable\changer-cle.ps1', 'bac-a-sable\tester.ps1', 'bac-a-sable\mesurer-charge.ps1',
+$fichiers = 'LISEZ-MOI.txt', 'README-WINDOWS.txt', 'INSTALLER.cmd', 'install.sh', 'installer\installer.ps1', 'LICENSE', 'README.md', 'CHANGELOG.md', 'LLM-GUIDE.md', 'llms.txt', 'server.js', 'easy-mcp.js', 'easy-mcp.bat', 'package.json',
+  'test-couches.js', 'test-durci.js', 'test-historique.js', 'test-git-lecture.js', 'test-fermeture.ps1', 'test-multi.js', 'test-bac-a-sable.js', 'test-batch.js', 'test-correctifs.js', 'test-scene.js', 'test-langue.js', 'test-compat-agents.js', 'test-multisession.js', 'test-rust.js', 'GUIDE-AGENT-bac-a-sable.md',
+  'bac-a-sable\boite.ps1', 'bac-a-sable\outils-projet.ps1', 'bac-a-sable\allumer.ps1', 'bac-a-sable\eteindre.ps1', 'bac-a-sable\changer-cle.ps1', 'bac-a-sable\installer-wsl.ps1', 'bac-a-sable\tester.ps1', 'bac-a-sable\mesurer-charge.ps1',
   'bac-a-sable\config.exemple.json', 'bac-a-sable\garde\Dockerfile', 'bac-a-sable\garde\regles.sh',
   'reglages\donnees.ps1', 'reglages\themes.json', 'reglages\test-donnees.ps1',
-  'interface\serveur.ps1', 'interface\index.html', 'interface\app.js', 'interface\scene-logique.js', 'interface\app.css', 'interface\themes.css', 'interface\textes.json', 'interface\film.ps1', 'interface\test-serveur.ps1',
+  'interface\serveur.ps1', 'interface\index.html', 'interface\app.js', 'interface\scene-logique.js', 'interface\app.css', 'interface\themes.css', 'interface\textes.json', 'interface\film.ps1', 'interface\test-serveur.ps1', 'rust\icone.ico',
   'superviseur\logique.ps1', 'superviseur\superviseur.ps1', 'superviseur\test-logique.ps1'
 foreach ($f in $fichiers) { $d = Join-Path $tmp $f; New-Item -ItemType Directory -Force (Split-Path $d) | Out-Null; Copy-Item (Join-Path $src $f) $d }
 $fuites = foreach ($m in $MotifsInterdits) { Get-ChildItem $tmp -Recurse -File | Select-String -SimpleMatch -Pattern $m | ForEach-Object { "$($_.Path.Substring($tmp.Length + 1)):$($_.LineNumber) contains a forbidden pattern" } }

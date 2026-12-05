@@ -98,10 +98,58 @@ enum Commands {
     },
     /// Run the background sandbox idle supervisor
     Supervisor,
-    /// Manage the isolated sandbox (Docker or WSL2 + bubblewrap)
+    /// Manage the isolated sandbox (Docker, Podman, nerdctl, custom CLI, or bubblewrap)
     Sandbox {
         #[command(subcommand)]
         action: SandboxAction,
+    },
+    /// Inspect machine runtimes, tunnels, shortcuts, and configuration (human-readable or --json for AI agents)
+    Doctor {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// One-shot idempotent configuration for humans and AI agents (engine, tunnel, trust, projects, desktop shortcut)
+    Init {
+        /// Sandbox engine (auto | none | docker | podman | nerdctl | wsl-bwrap | bwrap | custom)
+        #[arg(long)]
+        engine: Option<String>,
+        /// Custom Docker-compatible CLI path/name when --engine custom
+        #[arg(long)]
+        custom_cli: Option<String>,
+        /// Internet tunnel (cloudflare | funnel | none)
+        #[arg(long)]
+        tunnel: Option<String>,
+        /// Confirmation comfort mode (standard | undoable | full)
+        #[arg(long)]
+        trust: Option<String>,
+        /// UI language (en | fr)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Enable or disable system tray icon (true | false)
+        #[arg(long)]
+        tray: Option<bool>,
+        /// Add one or more permanent project folders (can be passed multiple times)
+        #[arg(long = "add-project")]
+        add_projects: Vec<String>,
+        /// Optional custom URL slug for the first --add-project folder
+        #[arg(long)]
+        slug: Option<String>,
+        /// Add a read-only external folder in alias=path form (can be passed multiple times)
+        #[arg(long = "read-only-folder")]
+        read_only_folders: Vec<String>,
+        /// Create a Desktop / application launcher shortcut pointing to rebound-mcp
+        #[arg(long)]
+        shortcut: bool,
+        /// Enable or disable background supervisor startup at login (true | false)
+        #[arg(long)]
+        autostart: Option<bool>,
+        /// Mark the 4-step in-app Setup Guide as already completed
+        #[arg(long)]
+        mark_onboarded: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -140,7 +188,11 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     // Bounded Tokio runtime: keeps memory & thread footprint minimal on high-core machines.
     let workers = match &cli.command {
-        None | Some(Commands::Ui { .. }) | Some(Commands::Supervisor) => 2,
+        None
+        | Some(Commands::Ui { .. })
+        | Some(Commands::Supervisor)
+        | Some(Commands::Doctor { .. })
+        | Some(Commands::Init { .. }) => 2,
         Some(Commands::Serve { .. }) | Some(Commands::Sandbox { .. }) => 4,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -187,6 +239,128 @@ fn main() -> Result<()> {
                     platform::hide_own_console();
                 });
                 supervisor::run_supervisor_loop().await
+            }
+            Some(Commands::Doctor { json: as_json }) => {
+                let report = sandbox::build_doctor_report().await;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    let env = &report["environment"];
+                    let cfg = &report["configured"];
+                    println!("rebound-mcp {} — Doctor Report", report["version"].as_str().unwrap_or(""));
+                    println!("  Executable : {}", report["executable"].as_str().unwrap_or(""));
+                    println!("  Config     : {}", report["configPath"].as_str().unwrap_or(""));
+                    println!("  Sandbox cfg: {}", report["sandboxConfigPath"].as_str().unwrap_or(""));
+                    println!(
+                        "  Configured : engine={}, tunnel={}, trustMode={}, tray={}",
+                        cfg["engine"].as_str().unwrap_or("?"),
+                        cfg["tunnel"].as_str().unwrap_or("?"),
+                        cfg["trustMode"].as_str().unwrap_or("?"),
+                        cfg["trayIcon"].as_bool().unwrap_or(true)
+                    );
+                    println!("  Runtimes   :");
+                    println!(
+                        "    - Docker     : installed={}, running={} {}",
+                        env["dockerInstalled"].as_bool().unwrap_or(false),
+                        env["dockerRunning"].as_bool().unwrap_or(false),
+                        env["dockerVariant"].as_str().unwrap_or("")
+                    );
+                    println!(
+                        "    - Podman     : installed={}, running={}",
+                        env["podmanInstalled"].as_bool().unwrap_or(false),
+                        env["podmanRunning"].as_bool().unwrap_or(false)
+                    );
+                    println!(
+                        "    - nerdctl    : installed={}, running={}",
+                        env["nerdctlInstalled"].as_bool().unwrap_or(false),
+                        env["nerdctlRunning"].as_bool().unwrap_or(false)
+                    );
+                    println!(
+                        "    - WSL2+bwrap : wsl={}, ready={} ({})",
+                        env["wslAvailable"].as_bool().unwrap_or(false),
+                        env["wslDistroReady"].as_bool().unwrap_or(false),
+                        env["wslDistroName"].as_str().unwrap_or("")
+                    );
+                    println!(
+                        "    - Linux bwrap: installed={}, ready={}",
+                        env["bwrapInstalled"].as_bool().unwrap_or(false),
+                        env["bwrapReady"].as_bool().unwrap_or(false)
+                    );
+                    println!(
+                        "  Tunnels    : Tailscale(installed={}, signedIn={}, funnel={}, host={}) | Cloudflare(ready={})",
+                        env["tailscaleInstalled"].as_bool().unwrap_or(false),
+                        env["tailscaleSignedIn"].as_bool().unwrap_or(false),
+                        env["tailscaleFunnelEnabled"].as_bool().unwrap_or(false),
+                        env["tailscaleHost"].as_str().unwrap_or("-"),
+                        env["cloudflaredInstalled"].as_bool().unwrap_or(false)
+                    );
+                    println!(
+                        "  Desktop    : interactive={}, shortcut={}, ocr={}, ffmpeg={}",
+                        env["interactiveDesktop"].as_bool().unwrap_or(false),
+                        env["shortcutExists"].as_bool().unwrap_or(false),
+                        env["ocrEngine"].as_str().unwrap_or("none"),
+                        env["hasFfmpeg"].as_bool().unwrap_or(false)
+                    );
+                    println!(
+                        "  Recommended: engine={}, tunnel={}",
+                        env["recommendedEngine"].as_str().unwrap_or("none"),
+                        env["recommendedTunnel"].as_str().unwrap_or("cloudflare")
+                    );
+                    if let Some(steps) = report["nextSteps"].as_array() {
+                        if !steps.is_empty() {
+                            println!("  Next steps :");
+                            for s in steps {
+                                if let Some(line) = s.as_str() {
+                                    println!("    * {line}");
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Some(Commands::Init {
+                engine,
+                custom_cli,
+                tunnel,
+                trust,
+                lang,
+                tray,
+                add_projects,
+                slug,
+                read_only_folders,
+                shortcut,
+                autostart,
+                mark_onboarded,
+                json: as_json,
+            }) => {
+                let res = sandbox::run_init(sandbox::InitOptions {
+                    engine,
+                    custom_cli,
+                    tunnel,
+                    trust_mode: trust,
+                    lang,
+                    tray_icon: tray,
+                    add_projects,
+                    slug,
+                    read_only_folders,
+                    shortcut,
+                    autostart,
+                    mark_onboarded,
+                })?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("rebound-mcp init complete:");
+                    if let Some(acts) = res["actions"].as_array() {
+                        for a in acts {
+                            if let Some(s) = a.as_str() {
+                                println!("  - {s}");
+                            }
+                        }
+                    }
+                }
+                Ok(())
             }
             Some(Commands::Sandbox { action }) => match action {
                 SandboxAction::Start { folder } => {

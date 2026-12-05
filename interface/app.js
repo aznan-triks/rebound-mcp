@@ -6904,12 +6904,53 @@ async function chargerEnv(force = false) {
     envInfo = envInfo || null;
   }
   majBandeauSansDocker();
+  majBoutonsRaccourci();
   rendreDiagnosticMoteurs('#sandbox-env-box', false);
   if ($('#modal-guide') && !$('#modal-guide').hidden) {
     rendreDiagnosticMoteurs('#guide-env-grid', true);
     majRecoGuide();
+    majSelectionGuideUI();
   }
   return envInfo;
+}
+
+function majBoutonsRaccourci() {
+  const exists = !!(envInfo && envInfo.shortcutExists);
+  const bSet = $('#btn-creer-raccourci');
+  if (bSet) {
+    bSet.textContent = exists ? t('ui.settings.shortcut_ready') : t('ui.settings.create_shortcut');
+  }
+  const bGuide = $('#guide-btn-shortcut');
+  if (bGuide) {
+    bGuide.textContent = exists ? t('ui.settings.shortcut_ready') : t('ui.guide.s4_shortcut_btn');
+  }
+}
+
+async function creerRaccourciBureau(btn) {
+  await avecChargement(btn, async () => {
+    const r = await api('action', { nom: 'creer-raccourci' }).catch(e => ({ ok: false, message: e.message }));
+    toast(r.message, !r.ok);
+    if (r.env) envInfo = r.env;
+    majBoutonsRaccourci();
+  });
+}
+
+async function verifierTunnelDepuisGuide(btn) {
+  await avecChargement(btn, async () => {
+    const r = await api('action', { nom: 'verifier-tunnel', open: false }).catch(e => ({ ok: false, message: e.message }));
+    if (r.env) envInfo = r.env;
+    const st = $('#guide-ts-status');
+    const lk = $('#guide-ts-link');
+    if (st) st.textContent = r.message || '';
+    const actionUrl = r.health && r.health.actionUrl ? r.health.actionUrl : '';
+    if (lk) {
+      lk.hidden = !actionUrl;
+      if (actionUrl) lk.href = actionUrl;
+    }
+    toast(r.message, !r.ok);
+    rendreDiagnosticMoteurs('#guide-env-grid', true);
+    majRecoGuide();
+  });
 }
 
 function majBandeauSansDocker() {
@@ -7173,7 +7214,29 @@ function majSelectionGuideUI() {
   for (const c of document.querySelectorAll('[data-guide-tunnel]')) {
     c.classList.toggle('choisi', c.dataset.guideTunnel === guideSelectedTunnel);
   }
+  const tsOpts = $('#guide-ts-opts');
+  if (tsOpts) {
+    tsOpts.hidden = guideSelectedTunnel !== 'funnel';
+    if (!tsOpts.hidden && envInfo) {
+      const st = $('#guide-ts-status');
+      const lk = $('#guide-ts-link');
+      if (envInfo.tailscaleSignedIn && envInfo.tailscaleFunnelEnabled) {
+        if (st) st.textContent = t('srv.act.funnel_ready', { host: envInfo.tailscaleHost || 'ts.net' });
+        if (lk) lk.hidden = true;
+      } else if (!envInfo.tailscaleInstalled) {
+        if (st) st.textContent = t('srv.err.ts_not_installed');
+        if (lk) { lk.hidden = false; lk.href = 'https://tailscale.com/download'; }
+      } else if (!envInfo.tailscaleSignedIn) {
+        if (st) st.textContent = t('srv.err.ts_not_signed_in');
+        if (lk) { lk.hidden = false; lk.href = 'https://login.tailscale.com/start'; }
+      } else {
+        if (st) st.textContent = t('srv.err.ts_funnel_disabled');
+        if (lk) { lk.hidden = false; lk.href = 'https://login.tailscale.com/admin/dns'; }
+      }
+    }
+  }
   if ($('#guide-trust-mode')) $('#guide-trust-mode').value = guideSelectedTrust;
+  majBoutonsRaccourci();
 }
 
 function afficherEtapeGuide(idx) {
@@ -7704,6 +7767,9 @@ async function chargerConfig() {
     $('#guide-parcourir')?.addEventListener('click', ev => parcourirVers(ev.currentTarget, $('#guide-dos'), 'dossier'));
     $('#guide-start-folder')?.addEventListener('click', ev => appliquerChoixGuide(true, ev.currentTarget));
     $('#guide-done-only')?.addEventListener('click', ev => appliquerChoixGuide(false, ev.currentTarget));
+    $('#guide-btn-check-ts')?.addEventListener('click', ev => verifierTunnelDepuisGuide(ev.currentTarget));
+    $('#guide-btn-shortcut')?.addEventListener('click', ev => creerRaccourciBureau(ev.currentTarget));
+    $('#btn-creer-raccourci')?.addEventListener('click', ev => creerRaccourciBureau(ev.currentTarget));
 
     $('#nobox-fermer')?.addEventListener('click', () => { if ($('#modal-sans-bac')) $('#modal-sans-bac').hidden = true; });
     $('#modal-sans-bac')?.addEventListener('click', ev => { if (ev.target === $('#modal-sans-bac')) $('#modal-sans-bac').hidden = true; });

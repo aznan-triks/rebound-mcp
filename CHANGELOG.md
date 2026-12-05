@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.12.1] - 2026-12-05
+
+### Added
+
+**Plain words**:
+- **Zero-friction AI setup (`doctor` & `init`)**: added `rebound-mcp doctor [--json]` to inspect the machine and current config (engines, real Tailscale Funnel status, Cloudflare, `ffmpeg`, OCR, interactive desktop, desktop shortcut, permanent projects, and suggested `nextSteps`), plus a single idempotent `rebound-mcp init` command to configure engine, tunnel, trust mode, language, tray icon, project folders, read-only rules, desktop shortcut, and autostart in one shot.
+- **1-click desktop shortcut & Tailscale Funnel check in the Guide**: added a **Create desktop shortcut** button (Windows `.lnk`, Linux `.desktop`, macOS `.command`) in Setup Guide step 4 and *Settings -> Appearance*, a non-destructive Tailscale Funnel readiness check (`verifier-tunnel`) with direct login/activation link in step 3, and quick links to Gemini / *Integrate* in step 4.
+- **Native Windows binary download & smoother defaults**: `installer/installer.ps1` now offers an optional SHA-256 verified download of `rebound-mcp-windows-x64.exe` from GitHub Releases and sets comfortable defaults (`trustMode: "undoable"`, `ui.trayIcon: true`). Updated `README.md`, `LLM-GUIDE.md`, `llms.txt`, `README-WINDOWS.txt`, `LISEZ-MOI.txt`, and `GUIDE-AGENT-bac-a-sable.md` with clear *No-AI (3 min)* and *With AI (`doctor --json` + `init`)* paths.
+
+**Technical**:
+- Added `Command::Doctor` and `Command::Init` in `rust/src/main.rs` backed by `build_doctor_report` in `rust/src/sandbox.rs`, `check_tailscale_funnel_status` in `rust/src/tunnel.rs`, and `create_desktop_shortcut` / `desktop_shortcut_path` in `rust/src/platform.rs`.
+- Wired UI actions `creer-raccourci` and `verifier-tunnel` in `rust/src/ui.rs` and `interface/` (`index.html`, `app.js`, `app.css`, `textes.json`), extended `installer/installer.ps1` and `bac-a-sable/construire-paquet.ps1`, and added E2E coverage in `test-rust.js`.
+
 ## [3.12.0] - 2026-12-05
 
 ### Added

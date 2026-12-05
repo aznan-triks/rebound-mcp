@@ -4238,7 +4238,29 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+  align-items: center;
   margin-top: 12px;
+}
+.guide-connect-box {
+  margin-top: 12px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--carte-bord);
+  background: color-mix(in srgb, var(--champ-fond) 55%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+.guide-connect-box p {
+  margin: 0;
+  line-height: 1.4;
+}
+.guide-connect-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .nobox-actions {
   display: flex;

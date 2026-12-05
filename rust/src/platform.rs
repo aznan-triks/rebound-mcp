@@ -154,6 +154,114 @@ pub fn open_folder_in_explorer(dir: &Path) {
     }
 }
 
+/// Returns the platform-appropriate Desktop/Application launcher path for rebound-mcp.
+/// Respects `USERPROFILE`/`HOME` overrides (via `crate::config::user_home()`) so tests stay isolated.
+pub fn desktop_shortcut_path() -> std::path::PathBuf {
+    let home = crate::config::user_home();
+    #[cfg(target_os = "windows")]
+    {
+        let desk = home.join("Desktop");
+        if desk.is_dir() {
+            desk.join("rebound-mcp.lnk")
+        } else {
+            dirs::desktop_dir()
+                .unwrap_or(desk)
+                .join("rebound-mcp.lnk")
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Desktop").join("rebound-mcp.command")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let app_dir = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("share"))
+            .join("applications");
+        app_dir.join("rebound-mcp.desktop")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        home.join("rebound-mcp")
+    }
+}
+
+pub fn desktop_shortcut_exists() -> bool {
+    desktop_shortcut_path().is_file()
+}
+
+/// Creates a desktop shortcut / application launcher pointing to the current native binary.
+pub fn create_desktop_shortcut() -> anyhow::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    let target = desktop_shortcut_path();
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let clean_exe = crate::config::display_path(&exe);
+        let work_dir = exe
+            .parent()
+            .map(crate::config::display_path)
+            .unwrap_or_else(|| ".".to_string());
+        let target_str = crate::config::display_path(&target);
+        let esc = |s: &str| s.replace('\'', "''");
+        let ps = format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             $s = $ws.CreateShortcut('{t}'); \
+             $s.TargetPath = '{e}'; \
+             $s.WorkingDirectory = '{w}'; \
+             $s.IconLocation = '{e},0'; \
+             $s.Description = 'rebound-mcp Studio'; \
+             $s.Save()",
+            t = esc(&target_str),
+            e = esc(&clean_exe),
+            w = esc(&work_dir),
+        );
+        let status = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if !status.success() || !target.is_file() {
+            anyhow::bail!("Failed to create Windows desktop shortcut at {}", target.display());
+        }
+        Ok(target)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let exe_esc = exe.display().to_string().replace('\'', "'\\''");
+        let script = format!("#!/bin/sh\nnohup '{}' >/dev/null 2>&1 &\n", exe_esc);
+        std::fs::write(&target, script)?;
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+        Ok(target)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let exe_esc = exe.display().to_string().replace('"', "\\\"");
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=rebound-mcp\nComment=Connect local project folders to web AI clients via MCP\nExec=\"{exe_esc}\"\nTerminal=false\nCategories=Development;Utility;\n"
+        );
+        std::fs::write(&target, content)?;
+        Ok(target)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = exe;
+        anyhow::bail!("Desktop shortcuts are not supported on this OS")
+    }
+}
+
 /// Copies UTF-8 text to the OS clipboard natively (Win32 Unicode clipboard on Windows, no subprocess).
 pub fn copy_to_clipboard(text: &str) -> bool {
     #[cfg(target_os = "windows")]

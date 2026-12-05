@@ -3,8 +3,9 @@
 You are an AI agent (Claude Code, Codex, Gemini CLI...) installing `rebound-mcp` on your user's PC, referred to here as **the owner**. Follow the steps in order; each ends with a **Done when** verified by reading the full output of a command, never by assumption.
 
 **Shortest path**:
-- **Standalone native app (zero Docker needed):** download `rebound-mcp-windows-x64.exe` from GitHub Releases and launch it — the built-in 4-step Setup Guide scans the PC, lets the owner choose Direct mode (no Docker) or a sandbox engine (Docker, Podman, nerdctl, WSL2+bubblewrap, custom CLI), and configures the tunnel (Cloudflare, Tailscale Funnel, or Local).
-- **Package installer:** `INSTALLER.cmd` (at the package root) is bilingual (English / French), auto-detects Docker (PATH, Rancher Desktop, standard paths, Registry), Podman, nerdctl, WSL2, and Tailscale, supports installing **without Docker**, and lets the owner continue at their own risk on any non-fatal warning. `INSTALLER.cmd -Verifier` checks everything read-only. The steps below are for manual setup or deep troubleshooting.
+- **AI-assisted one-shot CLI (recommended for agents):** run `rebound-mcp doctor --json` to inspect the machine, then `rebound-mcp init --engine <auto|none|docker|podman|nerdctl|wsl-bwrap|custom> --tunnel <cloudflare|funnel|none> --trust undoable --tray true --shortcut --add-project "<folder>" --mark-onboarded --json`.
+- **Standalone native app (zero Docker needed, human click-through):** download `rebound-mcp-windows-x64.exe` from GitHub Releases and launch it — the built-in 4-step Setup Guide scans the PC, lets the owner choose Direct mode (no Docker) or a sandbox engine, checks Tailscale Funnel in 1 click, creates the Desktop shortcut, and starts their first folder.
+- **Package installer:** `INSTALLER.cmd` (at the package root) is bilingual (English / French), can download the verified native `.exe` automatically, auto-detects Docker (PATH, Rancher Desktop, Scoop, Chocolatey, standard paths, Registry), Podman, nerdctl, WSL2, and Tailscale, supports installing **without Docker**, and lets the owner continue at their own risk on any non-fatal warning. `INSTALLER.cmd -Verifier` checks everything read-only. The steps below are for manual setup or deep troubleshooting.
 
 ## What this setup does
 

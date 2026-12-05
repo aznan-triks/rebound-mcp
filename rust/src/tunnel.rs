@@ -467,6 +467,149 @@ pub async fn ensure_funnel_path(local_port: u16, slug: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleHealth {
+    pub installed: bool,
+    pub signed_in: bool,
+    pub host: String,
+    pub funnel_enabled: bool,
+    pub action_url: String,
+    pub detail: String,
+}
+
+/// Non-destructive check of Tailscale installation, login state, DNS host, and Funnel capability.
+/// Never alters active Funnel routes; returns a login or Funnel-enable URL when user action is needed.
+pub async fn check_tailscale_funnel_health() -> TailscaleHealth {
+    let bin = tailscale_bin();
+    let installed = Path::new(&bin).is_file() || crate::platform::command_exists(&bin);
+    if !installed {
+        return TailscaleHealth {
+            installed: false,
+            signed_in: false,
+            host: String::new(),
+            funnel_enabled: false,
+            action_url: "https://tailscale.com/download".to_string(),
+            detail: "Tailscale is not installed.".to_string(),
+        };
+    }
+
+    let status_out = tokio::time::timeout(
+        Duration::from_secs(4),
+        tailscale_cmd_async().args(["status", "--json"]).output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+
+    let Some(out) = status_out else {
+        return TailscaleHealth {
+            installed: true,
+            signed_in: false,
+            host: String::new(),
+            funnel_enabled: false,
+            action_url: "https://login.tailscale.com/start".to_string(),
+            detail: "Tailscale daemon did not respond.".to_string(),
+        };
+    };
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+    let backend = parsed
+        .get("BackendState")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let auth_url = parsed
+        .get("AuthURL")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let host = parsed
+        .pointer("/Self/DNSName")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_end_matches('.').to_string())
+        .unwrap_or_default();
+
+    if backend != "Running" || host.is_empty() {
+        return TailscaleHealth {
+            installed: true,
+            signed_in: false,
+            host,
+            funnel_enabled: false,
+            action_url: if !auth_url.is_empty() {
+                auth_url
+            } else {
+                "https://login.tailscale.com/start".to_string()
+            },
+            detail: if backend.is_empty() {
+                "Tailscale is not signed in.".to_string()
+            } else {
+                format!("Tailscale state: {backend} (sign in to continue).")
+            },
+        };
+    }
+
+    let cap_funnel = parsed
+        .pointer("/Self/Capabilities")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .any(|c| c.eq_ignore_ascii_case("funnel") || c.ends_with("/cap/funnel"))
+        });
+
+    let funnel_status_out = tokio::time::timeout(
+        Duration::from_secs(3),
+        tailscale_cmd_async().args(["funnel", "status"]).output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+
+    let combined = funnel_status_out
+        .as_ref()
+        .map(|o| {
+            format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        })
+        .unwrap_or_default();
+    let url_re = Regex::new(r"https://login\.tailscale\.com/\S+").unwrap();
+    let found_url = url_re
+        .find(&combined)
+        .map(|m| m.as_str().trim_end_matches(['.', ',', ')']).to_string())
+        .unwrap_or_default();
+
+    let status_ok = funnel_status_out.as_ref().is_some_and(|o| o.status.success())
+        && !combined.to_ascii_lowercase().contains("not enabled");
+    let funnel_enabled = cap_funnel || (status_ok && found_url.is_empty());
+
+    let detail = if funnel_enabled {
+        format!("Tailscale Funnel ready on https://{host}")
+    } else {
+        "Tailscale is connected, but Funnel is not enabled on your tailnet yet.".to_string()
+    };
+    let action_url = if funnel_enabled {
+        String::new()
+    } else if !found_url.is_empty() {
+        found_url
+    } else {
+        "https://login.tailscale.com/admin/dns".to_string()
+    };
+
+    TailscaleHealth {
+        installed: true,
+        signed_in: true,
+        host,
+        funnel_enabled,
+        action_url,
+        detail,
+    }
+}
+
 pub async fn tailscale_dns_name() -> Option<String> {
     tailscale_cmd_async()
         .args(["status", "--json"])

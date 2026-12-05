@@ -448,6 +448,85 @@ async function call(name, args, sessionId = '') {
     JSON.stringify({ lienValide: mcpDeadFunnel.lienValide, copyDeadFunnel, snipsDeadFunnel })
   );
 
+  // CLI doctor --json + CLI init --json (golden setup for humans & AI agents, fully isolated in temp HOME)
+  const cliTmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'rebound-cli-init-'));
+  const cliProj = path.join(cliTmpHome, 'my-app');
+  const cliDocs = path.join(cliTmpHome, 'shared-docs');
+  fs.mkdirSync(path.join(cliTmpHome, 'Desktop'), { recursive: true });
+  fs.mkdirSync(cliProj, { recursive: true });
+  fs.mkdirSync(cliDocs, { recursive: true });
+  const cliEnv = {
+    ...process.env,
+    HOME: cliTmpHome,
+    USERPROFILE: cliTmpHome,
+    XDG_DATA_HOME: cliTmpHome,
+    LOCALAPPDATA: cliTmpHome,
+    EASY_MCP_SKIP_ENV_PROBES: '1',
+  };
+  const initResRaw = execFileSync(
+    BIN,
+    [
+      'init',
+      '--engine', 'none',
+      '--tunnel', 'cloudflare',
+      '--trust', 'undoable',
+      '--lang', 'fr',
+      '--tray', 'true',
+      '--add-project', cliProj,
+      '--slug', 'mon-app',
+      '--read-only-folder', `docs=${cliDocs}`,
+      '--shortcut',
+      '--mark-onboarded',
+      '--json',
+    ],
+    { env: cliEnv, encoding: 'utf8', cwd: cliTmpHome }
+  );
+  const initJson = JSON.parse(initResRaw);
+  const docResRaw = execFileSync(BIN, ['doctor', '--json'], { env: cliEnv, encoding: 'utf8', cwd: cliTmpHome });
+  const docJson = JSON.parse(docResRaw);
+  // Idempotency: running init a second time does not duplicate the permanent project
+  const initSecond = JSON.parse(
+    execFileSync(BIN, ['init', '--add-project', cliProj, '--json'], { env: cliEnv, encoding: 'utf8', cwd: cliTmpHome })
+  );
+  ok(
+    'CLI init + doctor --json configure golden no-Docker setup, permanent project, @docs, shortcut & idempotency',
+    initJson.ok === true &&
+      initJson.projects?.[0]?.slug === 'mon-app' &&
+      initJson.projects?.[0]?.created === true &&
+      initSecond.projects?.[0]?.created === false &&
+      fs.existsSync(initJson.shortcutPath) &&
+      docJson.configured?.tunnel === 'cloudflare' &&
+      docJson.configured?.trustMode === 'undoable' &&
+      docJson.environment?.shortcutExists === true &&
+      Array.isArray(docJson.permanentProjects) &&
+      docJson.permanentProjects.length === 1,
+    JSON.stringify({ initJson, docCfg: docJson.configured, envShort: docJson.environment?.shortcutExists, perms: docJson.permanentProjects })
+  );
+  fs.rmSync(cliTmpHome, { recursive: true, force: true });
+
+  // UI actions: verifier-tunnel & creer-raccourci
+  fs.mkdirSync(path.join(home, 'Desktop'), { recursive: true });
+  const scResp = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'creer-raccourci' }),
+  }).then(r => r.json());
+  const tunResp = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'verifier-tunnel', open: false }),
+  }).then(r => r.json());
+  ok(
+    'UI actions creer-raccourci & verifier-tunnel create desktop launcher and return Tailscale Funnel health',
+    scResp.ok === true &&
+      typeof scResp.path === 'string' &&
+      fs.existsSync(scResp.path) &&
+      scResp.env?.shortcutExists === true &&
+      typeof tunResp.health?.installed === 'boolean' &&
+      typeof tunResp.health?.funnelEnabled === 'boolean',
+    JSON.stringify({ scResp, tunHealth: tunResp.health })
+  );
+
   // Rules & PreToolUse-compatible hook (hot-reloaded via config.json)
   fs.writeFileSync(path.join(proj, '.env.example'), 'PUBLIC_SAMPLE=1\n');
   fs.writeFileSync(path.join(proj, 'KANBAN.md'), 'generated-kanban\n');

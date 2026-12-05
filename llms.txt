@@ -16,11 +16,13 @@
 
 ## Key CLI Commands
 
-- `easy-mcp` / `easy-mcp ui`: Launch native Studio desktop window (or `easy-mcp ui --web` for browser mode).
-- `easy-mcp serve <folder> --funnel [--path-slug <slug>]`: Expose a project folder via Tailscale Funnel.
-- `easy-mcp serve <folder> --cloudflare`: Expose a project folder via Cloudflare Quick Tunnel.
-- `easy-mcp serve <folder> --no-tunnel`: Run local-only MCP server.
-- `easy-mcp sandbox start|stop|rotate-key|check-wsl|setup-wsl|check-bwrap`: Manage the isolated sandbox (Docker, Podman, nerdctl, custom CLI, WSL2+bwrap, or native Linux bwrap).
+- `rebound-mcp` / `rebound-mcp ui`: Launch native Studio desktop window with built-in 4-step Setup Guide (or `rebound-mcp ui --web` for browser mode).
+- `rebound-mcp doctor [--json]`: Inspect OS, runtimes (Docker, Podman, nerdctl, WSL2+bwrap, bwrap), tunnels (Tailscale Funnel health, Cloudflare), desktop shortcut, OCR/ffmpeg, and config.
+- `rebound-mcp init --engine <auto|none|docker|podman|nerdctl|wsl-bwrap|bwrap|custom> --tunnel <cloudflare|funnel|none> --trust <undoable|standard|full> --shortcut --add-project <dir> [--json]`: One-shot idempotent golden setup for humans and AI agents.
+- `rebound-mcp serve <folder> --funnel [--path-slug <slug>]`: Expose a project folder via Tailscale Funnel.
+- `rebound-mcp serve <folder> --cloudflare`: Expose a project folder via Cloudflare Quick Tunnel.
+- `rebound-mcp serve <folder> --no-tunnel`: Run local-only MCP server.
+- `rebound-mcp sandbox start|stop|rotate-key|check-wsl|setup-wsl|check-bwrap`: Manage the isolated sandbox (Docker, Podman, nerdctl, custom CLI, WSL2+bwrap, or native Linux bwrap).
 - `node easy-mcp.js <folder>`: Node.js fallback launcher (Node 18+).
 
 ## Operating Rules for Connected LLMs

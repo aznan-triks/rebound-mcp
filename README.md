@@ -66,44 +66,48 @@ cargo build --release
 
 Run `rebound-mcp` (or `easy-mcp ui`) to open the **rebound-mcp** Studio UI, or `rebound-mcp serve /path/to/project` for headless MCP (`--sandbox-bwrap` on Linux for native bubblewrap isolation).
 
-## Quick start
+## Quick start — With or without an AI agent
 
-### Option 1 — Prebuilt native app (recommended: Linux, macOS, Windows)
+### Path 1 — Without an AI (3-minute click-through, recommended)
 
-- **Linux (x64 / arm64) & macOS (Apple Silicon / Intel):**
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/aznan-triks/rebound-mcp/main/install.sh | sh
-  ```
-  Downloads the matching release archive (`rebound-mcp-linux-x64.tar.gz`, `rebound-mcp-linux-arm64.tar.gz`, `rebound-mcp-macos-arm64.tar.gz`, or `rebound-mcp-macos-x64.tar.gz`), verifies `SHA256SUMS.txt`, installs `~/.local/bin/rebound-mcp`, and creates a Linux `.desktop` launcher.
-- **Windows (x64):**
-  Download **`rebound-mcp-windows-x64.exe`** (and `SHA256SUMS.txt`) from the [latest GitHub Release](https://github.com/aznan-triks/rebound-mcp/releases/latest) and run it directly.
+1. **Get the native app** (no Node.js, Rust, or Docker required):
+   - **Windows (x64):** download **`rebound-mcp-windows-x64.exe`** (and `SHA256SUMS.txt`) from the [latest GitHub Release](https://github.com/aznan-triks/rebound-mcp/releases/latest) and double-click it — OR run **`INSTALLER.cmd`** (bilingual EN/FR, downloads the native app with SHA-256 verification, detects Docker across PATH/Rancher Desktop/Registry + Podman/nerdctl/WSL2/Tailscale, and lets you continue at your own risk on non-fatal warnings).
+   - **Linux (x64 / arm64) & macOS (Apple Silicon / Intel):**
+     ```bash
+     curl -fsSL https://raw.githubusercontent.com/aznan-triks/rebound-mcp/main/install.sh | sh
+     ```
+     Verifies `SHA256SUMS.txt`, installs `~/.local/bin/rebound-mcp`, creates a Linux `.desktop` launcher, and prints detected engines.
+2. **Follow the built-in 4-step Setup Guide** (opens automatically on first launch, replayable anytime via **Guide**):
+   - **Step 1 (Machine):** scans Docker/Podman/nerdctl/WSL2/bubblewrap/Tailscale/Cloudflare + picks your language.
+   - **Step 2 (Mode):** choose **Without Docker (Direct mode)**, **Auto**, **Lightweight sandbox**, or **Docker / Podman / nerdctl / Custom CLI**.
+   - **Step 3 (Connection):** pick **Cloudflare** (zero account), **Tailscale Funnel** (with 1-click live health check + login/enable link), or **Local only**, and keep **`undoable`** confirmation comfort (sticky *Always allow* in Gemini/Claude while all server guards stay active).
+   - **Step 4 (First folder):** click **Create Desktop shortcut**, pick your first project folder, and click **Save & start** — then wait for the green tunnel badge and click **Copy MCP link** (or **Integrate** for Claude Desktop / Cursor / VS Code JSON).
 
-No Node.js or Rust install required: the binary bundles the full **rebound-mcp** Studio UI (Projects, Studio, Session, Settings, per-project overrides, LSP & external MCP hub, sandbox controller). On headless Linux (SSH / no `DISPLAY` or `WAYLAND_DISPLAY`), it automatically falls back to serving the Studio dashboard over localhost HTTP.
+### Path 2 — With an AI agent (1 copy-paste prompt)
+
+Have Claude Code, Codex, Gemini CLI, or Cursor install and reproduce the full "golden setup" (`doctor --json` + idempotent `init`) in minutes. Paste this prompt into your coding agent:
+
+> Read `LLM-GUIDE.md` in `aznan-triks/rebound-mcp`. Run `rebound-mcp doctor --json` (after installing the latest release binary if missing), then configure my machine with `rebound-mcp init --engine <auto|none|docker|podman|nerdctl|wsl-bwrap|bwrap> --tunnel <cloudflare|funnel|none> --trust undoable --tray true --shortcut --add-project "<my-project-path>" --mark-onboarded --json`. Verify every "Done when" check and pause for any owner-only step (Tailscale sign-in/Funnel, pasting the MCP URL into Gemini/Claude).
+
+- **Work inside a connected project:**
+  > Follow the connected-LLM rules in `LLM-GUIDE.md`: read `AGENTS.md` first, use `batch_read` for reads, bundle writes with `apply_patch` / `write_files` + `idempotency_key`, and never print tokens.
+
+### CLI one-liners (`doctor` & `init`)
+
+```bash
+# Diagnose engines, tunnels, desktop shortcut, OCR, ffmpeg, and next steps
+rebound-mcp doctor          # or: rebound-mcp doctor --json
+
+# Reproducible golden setup in one command (idempotent)
+rebound-mcp init --engine auto --tunnel cloudflare --trust undoable --tray true --shortcut \
+  --add-project "/path/to/project" --read-only-folder "docs=/path/to/notes" --mark-onboarded
+```
 
 > Note: do **not** run `npx easy-mcp` — that npm package belongs to the upstream `mrkaylabs/easy-mcp` project (older UI and without rebound-mcp hardening).
 
-### Option 2 — Build from source or use the Node.js fallback
+### Option 3 — Build from source or use the Node.js fallback
 
-Needs Node.js 18+ (or Rust to build the native Studio binary via `cd rust && cargo build --release`).
-
-Clone this repository (or download it as a ZIP), then run the Node.js headless/fallback server:
-
-```
-node easy-mcp.js /path/to/your/project
-```
-
-Launched without a folder it refuses (upstream shared its own code). On Windows, `INSTALLER.cmd` runs a bilingual (English / French) guided installer that auto-detects Docker (across PATH, Rancher Desktop, and Registry), Podman, nerdctl, WSL2, and Tailscale, supports installing **without Docker**, and lets you continue at your own risk on non-fatal warnings; `README-WINDOWS.txt` (English) and `LISEZ-MOI.txt` (French) are the step-by-step guides.
-
-Paste the MCP link into your client: Gemini Web -> `gemini.google.com/customize/connectors` -> add a custom connector. Both Cloudflare quick tunnels and Tailscale Funnel (fixed URL) are supported.
-
-### Delegating to an AI agent
-
-Point any coding agent (Claude Code, Codex, Gemini CLI, Cursor) or connected web AI to **[LLM-GUIDE.md](LLM-GUIDE.md)** (and **[llms.txt](llms.txt)** for a compact index, or **[GUIDE-AGENT-bac-a-sable.md](GUIDE-AGENT-bac-a-sable.md)** for the Windows Docker sandbox):
-
-- **Install & configure on your machine:**
-  > Read `LLM-GUIDE.md` in this repo and set up `rebound-mcp` for my project folder `<path>` using `<Tailscale Funnel / Cloudflare / Docker sandbox>`. Verify every "Done when" check and ask me before any owner-only step.
-- **Work inside a connected project:**
-  > Follow the connected-LLM rules in `LLM-GUIDE.md`: read `AGENTS.md` first, use `batch_read` for reads, bundle writes with `apply_patch` / `write_files` + `idempotency_key`, and never print tokens.
+Needs Node.js 18+ (or Rust to build the native Studio binary via `cd rust && cargo build --release`). Clone this repository, then run `node easy-mcp.js /path/to/your/project` (refuses to launch without a folder so the repo is never exposed accidentally). `README-WINDOWS.txt` (English), `LISEZ-MOI.txt` (French), `LLM-GUIDE.md`, and `GUIDE-AGENT-bac-a-sable.md` cover every detail.
 
 ## Rules & Hooks (Claude Code / Antigravity compatible)
 

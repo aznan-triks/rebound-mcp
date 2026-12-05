@@ -38,15 +38,16 @@ Google only offers "Add custom app" (custom MCP connector) on eligible personal 
 3. Open https://gemini.google.com -> Settings -> Connected apps (or https://gemini.google.com/customize/connectors)
    and check for an "Add custom app" / "Add connector" button.
 
-Install
--------
-Option A -- Standalone native app (fastest, recommended):
+Install (Choose your path: without an AI, or with an AI agent)
+--------------------------------------------------------------
+Option A -- Standalone native app without an AI (fastest, 3 minutes):
 1. Download rebound-mcp-windows-x64.exe from GitHub Releases and double-click it.
 2. On first launch, the built-in 4-step Setup Guide opens automatically:
    - Step 1: Scans your machine (Docker, Podman, nerdctl, WSL2, Tailscale, Cloudflare) & language.
    - Step 2: Pick Direct mode (no Docker), Auto, Lightweight WSL2+bubblewrap, or Docker/Podman/nerdctl/Custom.
-   - Step 3: Pick your tunnel (Cloudflare / Tailscale Funnel / Local) & confirmation comfort.
-   - Step 4: Pick your first folder and start immediately!
+   - Step 3: Pick your tunnel (Cloudflare / Tailscale Funnel with 1-click live check / Local) &
+     confirmation comfort ("Undoable writes" recommended for sticky Always allow).
+   - Step 4: Click "Create Desktop shortcut", pick your first folder, and launch immediately!
    You can replay this guide anytime from the "Guide" button in the top bar (or in Settings).
 
 Option B -- Guided source/package installer (INSTALLER.cmd):
@@ -55,10 +56,18 @@ Option B -- Guided source/package installer (INSTALLER.cmd):
    If Windows shows "Windows protected your PC": "More info" -> "Run anyway".
 3. Choose your language (English / French), your mode (Direct / WSL2+bwrap / Docker / Podman /
    nerdctl / Custom), and your tunnel (Cloudflare / Tailscale / Local).
-   - Steps where you must act are in magenta: ">>> YOUR TURN".
-   - The installer detects Docker across PATH, Rancher Desktop, standard folders, and Registry.
+   - Offers to download the verified native rebound-mcp-windows-x64.exe automatically (SHA-256 checked)
+     and pre-configures golden comfort defaults (trustMode: undoable, tray icon on).
+   - Detects Docker across PATH, Rancher Desktop, Scoop, Chocolatey, standard folders, and Registry.
    - If any check or optional tool fails, you can stop & resume later OR continue at your own risk.
    - Run "INSTALLER.cmd -Verifier" to inspect your PC read-only without changing anything.
+
+Option C -- Let an AI agent install everything for you (Claude Code, Codex, Gemini CLI, Cursor):
+1. Point your agent to LLM-GUIDE.md and ask it to run:
+   - `rebound-mcp doctor --json` (diagnoses engines, tunnels, shortcut, OCR, ffmpeg)
+   - `rebound-mcp init --engine auto --tunnel cloudflare --trust undoable --tray true --shortcut --add-project "C:\path\to\project" --mark-onboarded --json`
+2. The agent configures everything cleanly and only asks you for owner-only actions (Tailscale sign-in,
+   pasting the MCP URL into Gemini/Claude).
 
 Accounts and external sites, step by step (optional)
 ----------------------------------------------------

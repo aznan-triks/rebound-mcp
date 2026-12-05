@@ -370,10 +370,48 @@ if ($bloques) {
   if (-not $Verifier -and -not (OuiNon (Get-Texte 'inst.s2.ask') $false)) { [void](Echec (Get-Texte 'inst.s2.fail')) }
 } else { Ok (Get-Texte 'inst.s2.ok') }
 
-# 3: CLI tools (only what is actually needed)
+function Download-NativeBinary([string]$destDir) {
+  $baseUrl = 'https://github.com/aznan-triks/rebound-mcp/releases/latest/download'
+  $asset = 'rebound-mcp-windows-x64.exe'
+  $outExe = Join-Path $destDir 'rebound-mcp.exe'
+  $tmpExe = "$outExe.tmp"
+  New-Item -ItemType Directory -Force $destDir | Out-Null
+  try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Info (Get-Texte 'inst.native.downloading')
+    Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $tmpExe -UseBasicParsing -TimeoutSec 120
+    $sums = (Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -UseBasicParsing -TimeoutSec 20).Content
+    $expected = $null
+    foreach ($ln in ($sums -split "`r?`n")) {
+      if ($ln -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+)$') {
+        if ($Matches[2].Trim().ToLowerInvariant().EndsWith($asset)) { $expected = $Matches[1].ToLowerInvariant(); break }
+      }
+    }
+    $actual = (Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($expected -and ($actual -ne $expected)) {
+      Remove-Item $tmpExe -Force -ErrorAction SilentlyContinue
+      throw "SHA-256 mismatch (expected $expected, got $actual)"
+    }
+    Move-Item -LiteralPath $tmpExe -Destination $outExe -Force
+    Ok (Get-Texte 'inst.native.verified')
+    return $outExe
+  } catch {
+    Remove-Item $tmpExe -Force -ErrorAction SilentlyContinue
+    [void](Echec (Get-Texte 'inst.native.download_fail' @{ err = $_.Exception.Message }))
+    return $null
+  }
+}
+
+# 3: Native binary or CLI tools (only what is actually needed)
 Titre (Get-Texte 'inst.s3.title')
 $winget = Get-WingetExe
 if ($winget) { Ok (Get-Texte 'inst.s3.winget_ok') } else { Attention (Get-Texte 'inst.s3.winget_optional') }
+if (-not $NativeExe -and -not $Verifier) {
+  if (OuiNon (Get-Texte 'inst.native.download_ask') $true) {
+    $dl = Download-NativeBinary $App
+    if ($dl) { $NativeExe = $dl }
+  }
+}
 if (-not $NativeExe) {
   [void](Installer-Paquet 'Microsoft.PowerShell' 'PowerShell 7' { [bool](Get-Command pwsh -ErrorAction SilentlyContinue) })
   [void](Installer-Paquet 'OpenJS.NodeJS.LTS' 'Node.js' { [bool](Get-Command node -ErrorAction SilentlyContinue) })
@@ -480,12 +518,18 @@ if (-not $Verifier) {
   $Cfg | Add-Member -Force binaireConteneur $CustomCli
   [IO.File]::WriteAllText($cfgFichier, ($Cfg | ConvertTo-Json -Depth 10) + "`n", [Text.UTF8Encoding]::new($false))
 
-  # Save chosen tunnel into ~/.easy-mcp/config.json
+  # Save chosen tunnel & golden comfort defaults into ~/.easy-mcp/config.json
   $easyDir = Join-Path $HOME '.easy-mcp'
   New-Item -ItemType Directory -Force $easyDir | Out-Null
   $easyPath = Join-Path $easyDir 'config.json'
   $easyObj = if (Test-Path $easyPath) { try { Get-Content $easyPath -Raw | ConvertFrom-Json } catch { [pscustomobject]@{} } } else { [pscustomobject]@{} }
   $easyObj | Add-Member -Force tunnel $ChosenTunnel
+  if (-not $easyObj.PSObject.Properties['trustMode'] -or -not $easyObj.trustMode) {
+    $easyObj | Add-Member -Force trustMode 'undoable'
+  }
+  if (-not $easyObj.PSObject.Properties['ui'] -or -not $easyObj.ui) {
+    $easyObj | Add-Member -Force ui ([pscustomobject]@{ trayIcon = $true })
+  }
   [IO.File]::WriteAllText($easyPath, ($easyObj | ConvertTo-Json -Depth 10) + "`n", [Text.UTF8Encoding]::new($false))
 }
 $cfgFichier = Join-Path $App 'bac-a-sable\config.json'

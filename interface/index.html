@@ -628,6 +628,7 @@
       <div class="entete-carte-inline">
         <h2 data-t="ui.settings.appearance_title">Appearance &amp; interface</h2>
         <div class="mini-actions">
+          <button type="button" class="mini-btn" id="btn-creer-raccourci" data-t="ui.settings.create_shortcut">📌 Create Desktop shortcut</button>
           <button type="button" class="mini-btn" id="btn-relancer-guide" data-t="ui.settings.replay_guide">🧭 Replay setup guide</button>
           <button type="button" class="mini-btn" id="btn-raccourcis" data-t="ui.settings.shortcuts_btn">Shortcuts (?)</button>
         </div>
@@ -991,6 +992,15 @@
             <span class="doux" data-t="ui.guide.tun_none_desc">No Internet tunnel: ideal for Claude Desktop, Cursor, VS Code, or local clients.</span>
           </button>
         </div>
+        <div class="guide-sub-opts" id="guide-ts-opts" hidden>
+          <div class="guide-sub-row">
+            <span id="guide-ts-status" class="doux"></span>
+            <div class="mini-actions">
+              <button type="button" class="mini-btn" id="guide-btn-check-ts" data-t="ui.guide.ts_check_btn">Check Tailscale Funnel</button>
+              <a class="mini-btn principal" id="guide-ts-link" href="#" target="_blank" rel="noopener" hidden data-t="ui.guide.ts_open_btn">Open Tailscale page ↗</a>
+            </div>
+          </div>
+        </div>
         <label class="guide-sub-row guide-trust-row">
           <span class="doux" data-t="ui.guide.trust_label">Confirmation comfort in Gemini / Claude</span>
           <select id="guide-trust-mode">
@@ -1012,6 +1022,15 @@
         <div class="guide-step4-actions">
           <button type="button" class="principal" id="guide-start-folder" data-t="ui.guide.s4_start_btn">Save &amp; start this folder</button>
           <button type="button" id="guide-done-only" data-t="ui.guide.s4_done_no_start">Save settings &amp; finish</button>
+          <button type="button" class="mini-btn" id="guide-btn-shortcut" data-t="ui.guide.s4_shortcut_btn">📌 Create Desktop shortcut</button>
+        </div>
+        <div class="guide-connect-box">
+          <strong data-t="ui.guide.s4_connect_title">Where to paste your MCP link next:</strong>
+          <div class="guide-connect-links">
+            <a class="mini-btn" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener">Gemini Web ↗</a>
+            <span class="doux" data-t="ui.guide.s4_connect_gemini">Gemini Web (Auth: None, personal account set to English)</span>
+          </div>
+          <p class="doux" data-t="ui.guide.s4_connect_other">Claude.ai / ChatGPT / Cursor / VS Code: click "Integrate" in the top bar for ready-to-paste JSON snippets.</p>
         </div>
       </div>
     </div>

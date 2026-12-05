@@ -431,8 +431,13 @@ pub struct EnvDetection {
     pub bwrap_ready: bool,
     pub tailscale_installed: bool,
     pub tailscale_signed_in: bool,
+    pub tailscale_funnel_enabled: bool,
     pub tailscale_host: String,
     pub cloudflared_installed: bool,
+    pub has_ffmpeg: bool,
+    pub ocr_engine: String,
+    pub interactive_desktop: bool,
+    pub shortcut_exists: bool,
     pub recommended_engine: String,
     pub recommended_tunnel: String,
     pub any_sandbox_ready: bool,
@@ -488,6 +493,12 @@ pub async fn detect_environment() -> EnvDetection {
     let cfg = load_sandbox_config().unwrap_or_else(|_| serde_json::from_str("{}").unwrap());
     let target_wsl_distro = cfg.wsl_distro.clone();
 
+    let has_ffmpeg =
+        crate::platform::command_exists("ffmpeg") && crate::platform::command_exists("ffprobe");
+    let ocr_engine = crate::mcp_hub::local_ocr_engine_name().to_string();
+    let interactive_desktop = crate::platform::has_interactive_desktop();
+    let shortcut_exists = crate::platform::desktop_shortcut_exists();
+
     if std::env::var("EASY_MCP_SKIP_ENV_PROBES").ok().as_deref() == Some("1") {
         let mut env = EnvDetection {
             os,
@@ -506,8 +517,13 @@ pub async fn detect_environment() -> EnvDetection {
             bwrap_ready: false,
             tailscale_installed: false,
             tailscale_signed_in: false,
+            tailscale_funnel_enabled: false,
             tailscale_host: String::new(),
             cloudflared_installed: crate::tunnel::cloudflared_path().is_file(),
+            has_ffmpeg,
+            ocr_engine,
+            interactive_desktop,
+            shortcut_exists,
             recommended_engine: "none".to_string(),
             recommended_tunnel: "cloudflare".to_string(),
             any_sandbox_ready: false,
@@ -612,13 +628,11 @@ pub async fn detect_environment() -> EnvDetection {
     };
 
     let ts_fut = async {
-        let Some(_) = ts_path else {
-            return (false, false, String::new());
-        };
-        match tokio::time::timeout(Duration::from_millis(2200), crate::tunnel::tailscale_dns_name()).await {
-            Ok(Some(host)) if !host.is_empty() => (true, true, host),
-            _ => (true, false, String::new()),
+        if ts_path.is_none() {
+            return (false, false, false, String::new());
         }
+        let h = crate::tunnel::check_tailscale_funnel_health().await;
+        (h.installed, h.signed_in, h.funnel_enabled, h.host)
     };
 
     let (
@@ -627,13 +641,13 @@ pub async fn detect_environment() -> EnvDetection {
         (nerdctl_installed, nerdctl_running),
         (wsl_available, wsl_distro_ready, wsl_distros),
         (bwrap_installed, bwrap_ready),
-        (tailscale_installed, tailscale_signed_in, tailscale_host),
+        (tailscale_installed, tailscale_signed_in, tailscale_funnel_enabled, tailscale_host),
     ) = tokio::join!(docker_fut, podman_fut, nerdctl_fut, wsl_fut, bwrap_fut, ts_fut);
 
     let any_sandbox_ready =
         docker_running || podman_running || nerdctl_running || wsl_distro_ready || bwrap_ready
         || docker_installed || podman_installed || nerdctl_installed;
-    let recommended_tunnel = if tailscale_signed_in {
+    let recommended_tunnel = if tailscale_signed_in && tailscale_funnel_enabled {
         "funnel".to_string()
     } else {
         "cloudflare".to_string()
@@ -656,14 +670,289 @@ pub async fn detect_environment() -> EnvDetection {
         bwrap_ready,
         tailscale_installed,
         tailscale_signed_in,
+        tailscale_funnel_enabled,
         tailscale_host,
         cloudflared_installed,
+        has_ffmpeg,
+        ocr_engine,
+        interactive_desktop,
+        shortcut_exists,
         recommended_engine: String::new(),
         recommended_tunnel,
         any_sandbox_ready,
     };
     env.recommended_engine = pick_auto_engine(&env).to_string();
     env
+}
+
+/// Complete machine + config diagnostic for humans (`rebound-mcp doctor`) and AI agents (`rebound-mcp doctor --json`).
+pub async fn build_doctor_report() -> Value {
+    let env = detect_environment().await;
+    let easy_cfg = crate::config::load_config();
+    let sb_cfg = load_sandbox_config().ok();
+    let perms = crate::config::load_permanent_instances();
+    let running = crate::ui::list_running_instances();
+    let exe_path = std::env::current_exe()
+        .map(|p| crate::config::display_path(&p))
+        .unwrap_or_default();
+
+    let configured_tunnel = easy_cfg
+        .get("tunnel")
+        .and_then(|v| v.as_str())
+        .unwrap_or("cloudflare")
+        .to_string();
+    let configured_trust = easy_cfg
+        .get("trustMode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("standard")
+        .to_string();
+    let configured_engine = sb_cfg
+        .as_ref()
+        .map(|c| c.normalized_engine().to_string())
+        .unwrap_or_else(|| "docker".to_string());
+
+    let mut next_steps: Vec<String> = Vec::new();
+    if configured_trust == "standard" {
+        next_steps.push("Tip: set trustMode=undoable (`rebound-mcp init --trust undoable`) for sticky \"Always allow\" in Gemini/Claude while keeping all server guards active.".into());
+    }
+    if !env.shortcut_exists {
+        next_steps.push("Create a Desktop launcher with `rebound-mcp init --shortcut` (or in the built-in Guide).".into());
+    }
+    if configured_tunnel == "funnel" && !env.tailscale_funnel_enabled {
+        next_steps.push("Tailscale Funnel is configured but not active: sign in to Tailscale and enable Funnel, or switch to Cloudflare (`rebound-mcp init --tunnel cloudflare`).".into());
+    }
+    if perms.is_empty() {
+        next_steps.push("Add your first project folder with `rebound-mcp init --add-project <path>` or open `rebound-mcp` and follow the 4-step Guide.".into());
+    }
+
+    let permanent_projects: Vec<Value> = perms
+        .iter()
+        .map(|p| {
+            json!({
+                "slug": p.slug,
+                "folder": p.folder,
+                "port": p.port,
+                "autostart": p.autostart,
+                "running": running.iter().any(|r| r.port == p.port),
+            })
+        })
+        .collect();
+
+    json!({
+        "version": crate::config::APP_VERSION,
+        "executable": exe_path,
+        "configPath": crate::config::display_path(&crate::config::config_file()),
+        "sandboxConfigPath": crate::config::display_path(&crate::config::sandbox_config_file()),
+        "shortcutPath": crate::config::display_path(&crate::platform::desktop_shortcut_path()),
+        "configured": {
+            "engine": configured_engine,
+            "tunnel": configured_tunnel,
+            "trustMode": configured_trust,
+            "trayIcon": easy_cfg.get("ui").and_then(|u| u.get("trayIcon")).and_then(|v| v.as_bool()).unwrap_or(true),
+            "readOnly": easy_cfg.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false),
+            "disableShell": easy_cfg.get("disableShell").and_then(|v| v.as_bool()).unwrap_or(true),
+        },
+        "environment": env,
+        "runningInstances": running.len(),
+        "permanentProjects": permanent_projects,
+        "nextSteps": next_steps,
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InitOptions {
+    pub engine: Option<String>,
+    pub custom_cli: Option<String>,
+    pub tunnel: Option<String>,
+    pub trust_mode: Option<String>,
+    pub lang: Option<String>,
+    pub tray_icon: Option<bool>,
+    pub add_projects: Vec<String>,
+    pub slug: Option<String>,
+    pub read_only_folders: Vec<String>,
+    pub shortcut: bool,
+    pub autostart: Option<bool>,
+    pub mark_onboarded: bool,
+}
+
+/// One-shot reproducible setup for humans and AI agents (`rebound-mcp init ...`).
+/// Never writes secrets to stdout; idempotent when re-run with the same options.
+pub fn run_init(opts: InitOptions) -> Result<Value> {
+    let mut actions: Vec<String> = Vec::new();
+    let mut easy = crate::config::load_config();
+    let mut touched_easy = false;
+
+    if let Some(ref tun) = opts.tunnel {
+        let low = tun.trim().to_ascii_lowercase();
+        if !matches!(low.as_str(), "cloudflare" | "funnel" | "none") {
+            bail!("Invalid --tunnel '{tun}' (expected: cloudflare, funnel, or none)");
+        }
+        easy.insert("tunnel".to_string(), Value::String(low.clone()));
+        touched_easy = true;
+        actions.push(format!("tunnel={low}"));
+    }
+    if let Some(ref tm) = opts.trust_mode {
+        let low = tm.trim().to_ascii_lowercase();
+        if !matches!(low.as_str(), "standard" | "undoable" | "full") {
+            bail!("Invalid --trust '{tm}' (expected: standard, undoable, or full)");
+        }
+        easy.insert("trustMode".to_string(), Value::String(low.clone()));
+        touched_easy = true;
+        actions.push(format!("trustMode={low}"));
+    }
+    if let Some(tray) = opts.tray_icon {
+        crate::config::set_nested_value(&mut easy, "ui.trayIcon", Value::Bool(tray));
+        touched_easy = true;
+        actions.push(format!("ui.trayIcon={tray}"));
+    }
+    for entry in &opts.read_only_folders {
+        let Some((raw_alias, raw_path)) = entry.split_once('=') else {
+            bail!("Invalid --read-only-folder '{entry}' (expected format: alias=/path/to/dir)");
+        };
+        let alias = raw_alias.trim();
+        let valid_alias = !alias.is_empty()
+            && alias.len() <= 40
+            && alias.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if !valid_alias {
+            bail!("Invalid read-only folder alias '{alias}'");
+        }
+        let expanded = expand_env_vars(raw_path.trim());
+        if !Path::new(&expanded).is_dir() {
+            bail!("Read-only folder does not exist: {expanded}");
+        }
+        let canon = fs::canonicalize(&expanded)
+            .map(|p| crate::config::display_path(&p))
+            .unwrap_or(expanded);
+        crate::config::set_nested_value(
+            &mut easy,
+            &format!("lecture.{alias}"),
+            Value::String(canon.clone()),
+        );
+        touched_easy = true;
+        actions.push(format!("lecture.@{alias}={canon}"));
+    }
+    if touched_easy {
+        let cfg_p = crate::config::config_file();
+        if cfg_p.is_file() {
+            let _ = fs::copy(&cfg_p, cfg_p.with_extension("json.bak"));
+        }
+        let json_txt = serde_json::to_string_pretty(&Value::Object(easy))? + "\n";
+        write_atomic(&cfg_p, json_txt.as_bytes(), false)?;
+        crate::config::invalidate_config_caches();
+    }
+
+    if opts.engine.is_some() || opts.custom_cli.is_some() || opts.autostart.is_some() {
+        let sb_path = sandbox_config_file();
+        let mut sb = crate::config::load_json_object(&sb_path);
+        if let Some(ref eng) = opts.engine {
+            let low = eng.trim().to_ascii_lowercase();
+            if !VALID_SANDBOX_ENGINES.contains(&low.as_str()) {
+                bail!(
+                    "Invalid --engine '{eng}' (expected: {})",
+                    VALID_SANDBOX_ENGINES.join(", ")
+                );
+            }
+            sb.insert("moteur".to_string(), Value::String(low.clone()));
+            actions.push(format!("engine={low}"));
+        }
+        if let Some(ref cli) = opts.custom_cli {
+            sb.insert("binaireConteneur".to_string(), Value::String(cli.trim().to_string()));
+            actions.push(format!("customCli={}", cli.trim()));
+        }
+        if let Some(auto) = opts.autostart {
+            crate::config::set_nested_value(&mut sb, "superviseur.demarrageWindows", Value::Bool(auto));
+            let st = crate::supervisor::ensure_startup_entry(auto);
+            actions.push(format!("autostart={auto} ({st})"));
+        }
+        if sb_path.is_file() {
+            let _ = fs::copy(&sb_path, sb_path.with_extension("json.bak"));
+        }
+        let json_txt = serde_json::to_string_pretty(&Value::Object(sb))? + "\n";
+        write_atomic(&sb_path, json_txt.as_bytes(), false)?;
+    }
+
+    if opts.lang.is_some() || opts.mark_onboarded {
+        let ui_prefs_path = crate::config::easy_mcp_home().join("interface.json");
+        let mut prefs = crate::config::load_json_object(&ui_prefs_path);
+        if let Some(ref l) = opts.lang {
+            let low = l.trim().to_ascii_lowercase();
+            if low != "fr" && low != "en" {
+                bail!("Invalid --lang '{l}' (expected: fr or en)");
+            }
+            prefs.insert("langue".to_string(), Value::String(low.clone()));
+            actions.push(format!("lang={low}"));
+        }
+        if opts.mark_onboarded {
+            prefs.insert("onboardingDone".to_string(), Value::Bool(true));
+            actions.push("onboardingDone=true".to_string());
+        }
+        let json_txt = serde_json::to_string_pretty(&Value::Object(prefs))? + "\n";
+        write_atomic(&ui_prefs_path, json_txt.as_bytes(), false)?;
+    }
+
+    let mut added_projects: Vec<Value> = Vec::new();
+    if !opts.add_projects.is_empty() {
+        let mut list = crate::config::load_permanent_instances();
+        for (idx, raw_dir) in opts.add_projects.iter().enumerate() {
+            let expanded = expand_env_vars(raw_dir.trim());
+            if expanded.is_empty() || !Path::new(&expanded).is_dir() {
+                bail!("Project folder not found: {expanded}");
+            }
+            let canon = fs::canonicalize(&expanded)
+                .map(|p| crate::config::display_path(&p))
+                .unwrap_or(expanded);
+            if let Some(existing) = list.iter().find(|i| i.folder.eq_ignore_ascii_case(&canon)) {
+                added_projects.push(json!({
+                    "slug": existing.slug,
+                    "folder": existing.folder,
+                    "port": existing.port,
+                    "created": false,
+                }));
+                continue;
+            }
+            let desired_slug = if idx == 0 {
+                opts.slug.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&canon)
+            } else {
+                &canon
+            };
+            let slug = crate::config::unique_slug(desired_slug, &list);
+            let port = crate::config::next_permanent_port(&list);
+            let inst = crate::config::PermanentInstance {
+                id: crate::config::random_hex(8),
+                slug: slug.clone(),
+                folder: canon.clone(),
+                port,
+                token: crate::config::random_hex(24),
+                autostart: true,
+            };
+            list.push(inst);
+            crate::config::add_recent_project(&canon);
+            added_projects.push(json!({
+                "slug": slug,
+                "folder": canon,
+                "port": port,
+                "created": true,
+            }));
+            actions.push(format!("project=/{slug} ({canon})"));
+        }
+        crate::config::save_permanent_instances(&list)?;
+    }
+
+    let mut shortcut_path_str = String::new();
+    if opts.shortcut {
+        let p = crate::platform::create_desktop_shortcut()?;
+        shortcut_path_str = crate::config::display_path(&p);
+        actions.push(format!("shortcut={shortcut_path_str}"));
+    }
+
+    Ok(json!({
+        "ok": true,
+        "actions": actions,
+        "projects": added_projects,
+        "shortcutPath": shortcut_path_str,
+        "configPath": crate::config::display_path(&crate::config::config_file()),
+        "sandboxConfigPath": crate::config::display_path(&sandbox_config_file()),
+    }))
 }
 
 fn port_listening(port: u16) -> bool {
@@ -2096,8 +2385,13 @@ mod tests {
             bwrap_ready: false,
             tailscale_installed: false,
             tailscale_signed_in: false,
+            tailscale_funnel_enabled: false,
             tailscale_host: String::new(),
             cloudflared_installed: false,
+            has_ffmpeg: false,
+            ocr_engine: String::new(),
+            interactive_desktop: true,
+            shortcut_exists: false,
             recommended_engine: String::new(),
             recommended_tunnel: "cloudflare".into(),
             any_sandbox_ready: false,

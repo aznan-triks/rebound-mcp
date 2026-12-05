@@ -3349,6 +3349,46 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             let env = get_env_detection(state, true).await;
             Json(json!({ "ok": true, "env": env })).into_response()
         }
+        "verifier-tunnel" => {
+            let health = crate::tunnel::check_tailscale_funnel_health().await;
+            let open = b.get("open").and_then(|v| v.as_bool()).unwrap_or(false);
+            if open && !health.action_url.is_empty() {
+                let _ = webbrowser::open(&health.action_url);
+            }
+            let env = get_env_detection(state, true).await;
+            let ok = health.installed && health.signed_in && health.funnel_enabled;
+            let message = if ok {
+                state.t("srv.act.funnel_ready", &[("host", health.host.clone())])
+            } else if !health.installed {
+                state.t("srv.err.ts_not_installed", &[])
+            } else if !health.signed_in {
+                state.t("srv.err.ts_not_signed_in", &[])
+            } else {
+                state.t("srv.err.ts_funnel_disabled", &[])
+            };
+            Json(json!({
+                "ok": ok,
+                "health": health,
+                "env": env,
+                "message": message,
+            }))
+            .into_response()
+        }
+        "creer-raccourci" => {
+            match crate::platform::create_desktop_shortcut() {
+                Ok(path) => {
+                    let env = get_env_detection(state, true).await;
+                    Json(json!({
+                        "ok": true,
+                        "path": crate::config::display_path(&path),
+                        "env": env,
+                        "message": state.t("srv.act.shortcut_created", &[("path", crate::config::display_path(&path))])
+                    }))
+                    .into_response()
+                }
+                Err(e) => Json(json!({ "ok": false, "message": e.to_string() })).into_response(),
+            }
+        }
         "installer-wsl" => {
             let distro = b
                 .get("distro")
