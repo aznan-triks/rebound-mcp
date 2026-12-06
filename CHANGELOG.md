@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.12.3] - 2026-12-06
+
+### Fixed
+
+**Plain words**:
+- **Stable UI layout during live activity**: prevented the top bar, Studio command bar, live strip, editor/terminal headers, and Multi-Studio grid from jumping or reflowing when agent badges, status labels, or scrollbars appear and disappear, while preserving full responsiveness across any window size and aspect ratio.
+
+**Technical**:
+- Switched `.barre` and `.zone-studio` to geometry-driven CSS container queries (`topbar` and `studio`) with single-row non-wrapping bands, absolute positioning for `#badge-studio`, fixed-width opacity fade for `.live-dots`, constant heights for `.direct-studio:empty` (`34px`) and `.multi-tile-direct` (`32px`), `tabular-nums` on dynamic counters, and `scrollbar-gutter: stable` on `.studio-multi-grid.multi-scroll` in `interface/app.css`.
+- Memoized `appliquerGeometrieMulti()` in `interface/app.js` using border-box dimensions (`getBoundingClientRect()`) and added topology (`+8%`) and Bento aspect-ratio (`1.04`/`1.18`) hysteresis to eliminate `ResizeObserver` / scrollbar oscillation.
+
 ## [3.12.2] - 2026-12-06
 
 ### Added

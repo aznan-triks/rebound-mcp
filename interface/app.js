@@ -3071,28 +3071,42 @@ function obtenirEtatMulti(inst) {
   return st;
 }
 
-function appliquerGeometrieMulti() {
+let multiGeomMemo = null;
+
+function appliquerGeometrieMulti(force = false) {
   const grid = $('#studio-multi-grid');
   if (!grid || !vueMultiActive) return;
   const tiles = [...grid.querySelectorAll(':scope > .multi-tile')];
   const n = tiles.length;
-  for (const el of tiles) {
-    el.style.gridColumn = '';
-    el.style.gridRow = '';
-  }
   if (!n) {
-    grid.classList.remove('multi-scroll', 'multi-scroll-x');
-    grid.style.setProperty('--multi-cols', '1');
-    grid.style.setProperty('--multi-rows', '1');
+    if (!multiGeomMemo || multiGeomMemo.n !== 0) {
+      grid.classList.remove('multi-scroll', 'multi-scroll-x');
+      grid.style.setProperty('--multi-cols', '1');
+      grid.style.setProperty('--multi-rows', '1');
+      multiGeomMemo = { n: 0, layout: vueMultiLayout, cols: 1, rows: 1, scrollY: false, scrollX: false, bento: '', gap: 0, minCol: '', minRow: '', W: 0, H: 0, firstEl: null };
+    }
     return;
   }
 
-  const W = grid.clientWidth || window.innerWidth;
-  const H = grid.clientHeight || Math.max(300, window.innerHeight - 130);
-  const gap = (W < 640 || H < 460 || n >= 5) ? 6 : 9;
-  grid.style.setProperty('--multi-gap', gap + 'px');
+  // Use border-box dimensions so toggling scrollbars never shrinks W/H and triggers ResizeObserver oscillation
+  const rect = grid.getBoundingClientRect();
+  const W = Math.round(rect.width) || grid.offsetWidth || window.innerWidth;
+  const H = Math.round(rect.height) || grid.offsetHeight || Math.max(300, window.innerHeight - 130);
+  const firstEl = tiles[0];
 
-  let cols = 1, rows = n, scrollY = false, scrollX = false;
+  if (!force && multiGeomMemo
+    && multiGeomMemo.n === n
+    && multiGeomMemo.layout === vueMultiLayout
+    && multiGeomMemo.firstEl === firstEl
+    && Math.abs(multiGeomMemo.W - W) <= 2
+    && Math.abs(multiGeomMemo.H - H) <= 2) {
+    return;
+  }
+
+  const sameTopologyContext = !!(multiGeomMemo && multiGeomMemo.n === n && multiGeomMemo.layout === vueMultiLayout);
+  const gap = (W < 640 || H < 460 || n >= 5) ? 6 : 9;
+
+  let cols = 1, rows = n, scrollY = false, scrollX = false, minCol = '', minRow = '';
   if (vueMultiLayout === 'cols') {
     const minColW = 240;
     const fitCols = Math.max(1, Math.floor((W + gap) / (minColW + gap)));
@@ -3103,7 +3117,7 @@ function appliquerGeometrieMulti() {
       cols = n;
       rows = 1;
       scrollX = true;
-      grid.style.setProperty('--multi-min-col', Math.max(240, Math.round(W / Math.min(3, fitCols))) + 'px');
+      minCol = Math.max(240, Math.round(W / Math.min(3, fitCols))) + 'px';
     }
   } else if (vueMultiLayout === 'rows') {
     const minRowH = 145;
@@ -3111,13 +3125,15 @@ function appliquerGeometrieMulti() {
     rows = n;
     if ((H - gap * (n - 1)) / n < minRowH) {
       scrollY = true;
-      grid.style.setProperty('--multi-min-row', minRowH + 'px');
+      minRow = minRowH + 'px';
     }
   } else {
-    // Smart adaptive solver: maximize usable tile area & match natural aspect ratio for any W x H
+    // Smart adaptive solver with hysteresis: adapts cleanly to any W x H shape without flickering at thresholds
     const minW = W < 520 ? 155 : 210;
     const minH = H < 420 ? 115 : 135;
     const targetRatio = W >= H ? 1.4 : 1.15;
+    const prevCols = sameTopologyContext && !multiGeomMemo.scrollY ? multiGeomMemo.cols : 0;
+    const prevRows = sameTopologyContext && !multiGeomMemo.scrollY ? multiGeomMemo.rows : 0;
     let best = null;
     for (let c = 1; c <= n; c++) {
       const r = Math.ceil(n / c);
@@ -3128,7 +3144,8 @@ function appliquerGeometrieMulti() {
       const ratioPenalty = Math.exp(-Math.pow(Math.log(ratio / targetRatio), 2) * 0.55);
       const wasted = (c * r - n) / (c * r);
       const effArea = Math.min(tw, th * 2.5) * Math.min(th, tw * 2.0);
-      const score = effArea * (0.62 + 0.38 * ratioPenalty) * (1 - wasted * 0.14);
+      let score = effArea * (0.62 + 0.38 * ratioPenalty) * (1 - wasted * 0.14);
+      if (c === prevCols && r === prevRows) score *= 1.08;
       if (!best || score > best.score) best = { cols: c, rows: r, score };
     }
     if (best) {
@@ -3138,23 +3155,55 @@ function appliquerGeometrieMulti() {
       cols = Math.max(1, Math.min(n, Math.floor((W + gap) / (minW + gap))));
       rows = Math.ceil(n / cols);
       scrollY = true;
-      grid.style.setProperty('--multi-min-row', Math.max(150, minH + 20) + 'px');
+      minRow = Math.max(150, minH + 20) + 'px';
     }
   }
 
+  // Zero-hole Bento spanning with aspect-ratio hysteresis when fitting all tiles in viewport
+  let bento = '';
+  if (!scrollY && !scrollX && cols * rows > n && cols >= 2 && rows >= 2) {
+    const extra = cols * rows - n;
+    if (extra === 1 && cols === 2 && rows === 2) {
+      const wasRow = sameTopologyContext && multiGeomMemo.bento === 'row:2';
+      const ratioThreshold = wasRow ? 1.04 : 1.18;
+      bento = (W >= H * ratioThreshold) ? 'row:2' : 'col:2';
+    } else if (extra > 0 && extra < cols) {
+      bento = `col:${extra + 1}`;
+    }
+  }
+
+  const unchanged = !force && multiGeomMemo
+    && multiGeomMemo.n === n
+    && multiGeomMemo.layout === vueMultiLayout
+    && multiGeomMemo.cols === cols
+    && multiGeomMemo.rows === rows
+    && multiGeomMemo.scrollY === scrollY
+    && multiGeomMemo.scrollX === scrollX
+    && multiGeomMemo.bento === bento
+    && multiGeomMemo.gap === gap
+    && multiGeomMemo.minCol === minCol
+    && multiGeomMemo.minRow === minRow
+    && multiGeomMemo.firstEl === firstEl;
+
+  multiGeomMemo = { n, layout: vueMultiLayout, cols, rows, scrollY, scrollX, bento, gap, minCol, minRow, W, H, firstEl };
+  if (unchanged) return;
+
+  grid.style.setProperty('--multi-gap', gap + 'px');
+  if (minCol) grid.style.setProperty('--multi-min-col', minCol);
+  if (minRow) grid.style.setProperty('--multi-min-row', minRow);
   grid.classList.toggle('multi-scroll', scrollY);
   grid.classList.toggle('multi-scroll-x', scrollX);
   grid.style.setProperty('--multi-cols', String(cols));
   grid.style.setProperty('--multi-rows', String(rows));
 
-  // Zero-hole Bento spanning when fitting all tiles in viewport
-  if (!scrollY && !scrollX && cols * rows > n && cols >= 2 && rows >= 2) {
-    const extra = cols * rows - n;
-    if (extra === 1 && cols === 2 && rows === 2 && W >= H * 1.12) {
-      tiles[0].style.gridRow = 'span 2';
-    } else if (extra > 0 && extra < cols) {
-      tiles[0].style.gridColumn = `span ${extra + 1}`;
-    }
+  for (const el of tiles) {
+    if (el.style.gridColumn) el.style.gridColumn = '';
+    if (el.style.gridRow) el.style.gridRow = '';
+  }
+  if (bento === 'row:2') {
+    tiles[0].style.gridRow = 'span 2';
+  } else if (bento.startsWith('col:')) {
+    tiles[0].style.gridColumn = `span ${bento.slice(4)}`;
   }
 }
 
