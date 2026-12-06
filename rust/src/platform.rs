@@ -120,6 +120,7 @@ pub fn open_app_window(url: &str, size: Option<(i32, i32)>, pos: Option<(i32, i3
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
         ];
         for bin in candidates {
             if Path::new(bin).is_file() {
@@ -134,6 +135,7 @@ pub fn open_app_window(url: &str, size: Option<(i32, i32)>, pos: Option<(i32, i3
     {
         let candidates = [
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
             "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
         ];
@@ -148,7 +150,14 @@ pub fn open_app_window(url: &str, size: Option<(i32, i32)>, pos: Option<(i32, i3
 
     #[cfg(target_os = "linux")]
     {
-        let candidates = ["chromium", "chromium-browser", "google-chrome", "microsoft-edge"];
+        let candidates = [
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "brave-browser",
+            "brave",
+            "microsoft-edge",
+        ];
         for bin in candidates {
             if command_exists(bin) {
                 let _ = Command::new(bin).args(&app_args).spawn();
@@ -285,8 +294,18 @@ pub fn create_desktop_shortcut() -> anyhow::Result<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let exe_esc = exe.display().to_string().replace('"', "\\\"");
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| crate::config::user_home().join(".local").join("share"));
+        let icon_dir = data_home.join("icons").join("hicolor").join("256x256").join("apps");
+        if let Some(png) = crate::icon::default_png_256() {
+            if std::fs::create_dir_all(&icon_dir).is_ok() {
+                let _ = std::fs::write(icon_dir.join("rebound-mcp.png"), png);
+            }
+        }
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=rebound-mcp\nComment=Connect local project folders to web AI clients via MCP\nExec=\"{exe_esc}\"\nTerminal=false\nCategories=Development;Utility;\n"
+            "[Desktop Entry]\nType=Application\nName=rebound-mcp\nComment=Connect local project folders to web AI clients via MCP\nExec=\"{exe_esc}\"\nIcon=rebound-mcp\nStartupWMClass=rebound-mcp\nTerminal=false\nCategories=Development;Utility;\n"
         );
         std::fs::write(&target, content)?;
         Ok(target)
@@ -351,11 +370,23 @@ pub fn copy_to_clipboard(text: &str) -> bool {
         #[cfg(target_os = "macos")]
         let attempts: &[(&str, &[&str])] = &[("pbcopy", &[])];
         #[cfg(target_os = "linux")]
-        let attempts: &[(&str, &[&str])] = &[
-            ("wl-copy", &[]),
-            ("xclip", &["-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-        ];
+        let is_wayland = std::env::var("WAYLAND_DISPLAY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        #[cfg(target_os = "linux")]
+        let attempts: &[(&str, &[&str])] = if is_wayland {
+            &[
+                ("wl-copy", &[]),
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ]
+        } else {
+            &[
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+                ("wl-copy", &[]),
+            ]
+        };
 
         for (cmd, args) in attempts {
             if let Ok(mut child) = Command::new(cmd)
@@ -673,6 +704,18 @@ pub fn pick_path_native(kind: &str, start_dir: &str, title: &str) -> String {
         } else {
             None
         };
+        let prefer_kde = std::env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .is_some_and(|d| d.to_ascii_lowercase().contains("kde"));
+        if prefer_kde && command_exists("kdialog") {
+            let mode = if is_folder { "--getexistingdirectory" } else { "--getopenfilename" };
+            let start_arg = init_dir.as_deref().unwrap_or(".");
+            if let Ok(out) = Command::new("kdialog").args([mode, start_arg, "--title", title]).output() {
+                if out.status.success() {
+                    return String::from_utf8_lossy(&out.stdout).trim().to_string();
+                }
+            }
+        }
         if command_exists("zenity") {
             let mut args: Vec<String> = vec![
                 "--file-selection".into(),

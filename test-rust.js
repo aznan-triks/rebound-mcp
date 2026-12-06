@@ -729,6 +729,145 @@ async function call(name, args, sessionId = '') {
     JSON.stringify(undoAllResp)
   );
 
+  // v3.14.0 Modular Embed SDK, read-only token, CORS/CSP origins, /api/widgets/summary & SSE /api/events
+  const embedJsResp = await fetch(`${uiBase}/embed.js`);
+  const embedJsTxt = await embedJsResp.text();
+  ok(
+    'UI /embed.js serves cross-origin Web Component (<rebound-widget>) and ReboundEmbed SDK',
+    embedJsResp.status === 200 &&
+      embedJsResp.headers.get('cross-origin-resource-policy') === 'cross-origin' &&
+      embedJsResp.headers.get('access-control-allow-origin') === '*' &&
+      embedJsTxt.includes('rebound-widget') &&
+      embedJsTxt.includes('ReboundEmbed'),
+    `status=${embedJsResp.status} corp=${embedJsResp.headers.get('cross-origin-resource-policy')}`
+  );
+
+  const genRo = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'generer-jeton-lecture' }),
+  }).then(r => r.json());
+  const roTok = genRo.token || '';
+  const saveNet = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({
+      nom: 'sauver-embed-config',
+      embedOrigins: 'https://dash.example.com',
+      corsOrigins: 'https://dash.example.com',
+      allowedHosts: 'rebound.example.com',
+    }),
+  }).then(r => r.json());
+
+  const roSummaryResp = await fetch(`${uiBase}/api/widgets/summary`, {
+    headers: { Authorization: `Bearer ${roTok}`, Origin: 'https://dash.example.com' },
+  });
+  const roSummary = await roSummaryResp.json();
+  const roMcp = await fetch(`${uiBase}/api/mcp`, { headers: { 'X-Token': roTok } }).then(r => r.json());
+  const roMutation = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': roTok },
+    body: JSON.stringify({ nom: 'cle' }),
+  });
+  const roCatalog = await fetch(`${uiBase}/api/embed/catalog?t=${encodeURIComponent(roTok)}`).then(r => r.json());
+  const corsPreflight = await fetch(`${uiBase}/api/widgets/summary`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://dash.example.com' },
+  });
+  // SSE /api/events emits initial `event: summary` chunk
+  const sseAbort = new AbortController();
+  const sseResp = await fetch(`${uiBase}/api/events?t=${encodeURIComponent(roTok)}&interval=1000`, {
+    signal: sseAbort.signal,
+  });
+  let sseText = '';
+  const sseReader = sseResp.body.getReader();
+  const sseDec = new TextDecoder();
+  while (sseText.length < 400) {
+    const { value, done } = await sseReader.read();
+    if (done) break;
+    sseText += sseDec.decode(value, { stream: true });
+    if (sseText.includes('event: summary') && sseText.includes('activeProjects')) break;
+  }
+  sseAbort.abort();
+
+  // Revoke read-only token and verify 401 afterwards
+  const revRo = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'revoquer-jeton-lecture' }),
+  }).then(r => r.json());
+  const roAfterRevoke = await fetch(`${uiBase}/api/widgets/summary`, {
+    headers: { 'X-Token': roTok },
+  });
+  await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'sauver-embed-config', embedOrigins: '', corsOrigins: '', allowedHosts: '' }),
+  });
+  ok(
+    'UI modular embed API: read-only token, /api/widgets/summary, SSE /api/events, CORS/CSP, 403 on mutations & revocation',
+    genRo.ok === true &&
+      roTok.length >= 32 &&
+      saveNet.ok === true &&
+      roSummaryResp.status === 200 &&
+      roSummaryResp.headers.get('access-control-allow-origin') === 'https://dash.example.com' &&
+      (roSummaryResp.headers.get('content-security-policy') || '').includes('https://dash.example.com') &&
+      roSummary.ok === true &&
+      typeof roSummary.activeProjects === 'number' &&
+      roMcp.readOnlyAuth === true &&
+      roMcp.lien === null &&
+      roMutation.status === 403 &&
+      roCatalog.ok === true &&
+      Array.isArray(roCatalog.widgets) &&
+      roCatalog.widgets.includes('editor') &&
+      corsPreflight.status === 204 &&
+      sseText.includes('event: summary') &&
+      sseText.includes('"activeProjects"') &&
+      revRo.ok === true &&
+      roAfterRevoke.status === 401,
+    JSON.stringify({
+      roStatus: roSummaryResp.status,
+      acao: roSummaryResp.headers.get('access-control-allow-origin'),
+      roMcpRo: roMcp.readOnlyAuth,
+      roLien: roMcp.lien,
+      roMut: roMutation.status,
+      preflight: corsPreflight.status,
+      sseHead: sseText.slice(0, 120),
+      afterRevoke: roAfterRevoke.status,
+    })
+  );
+
+  // CLI fixed-port UI server (`rebound-mcp ui --no-browser --port <fixed>`)
+  const fixedUiHome = fs.mkdtempSync(path.join(os.tmpdir(), 'rebound-fixed-ui-'));
+  const fixedUiPort = await freePort();
+  const fixedUiProc = spawn(
+    BIN,
+    ['ui', '--no-browser', '--port', String(fixedUiPort), '--cors-origins', 'https://fixed.example'],
+    { env: { ...process.env, HOME: fixedUiHome, USERPROFILE: fixedUiHome, XDG_DATA_HOME: fixedUiHome, LOCALAPPDATA: fixedUiHome }, stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+  let fixedUiOut = '';
+  fixedUiProc.stdout.on('data', d => (fixedUiOut += d));
+  for (let i = 0; i < 40 && !fixedUiOut.includes(`:${fixedUiPort}/?t=`); i++) await new Promise(r => setTimeout(r, 100));
+  const fixedTokMatch = fixedUiOut.match(/\?t=([0-9a-f]+)/i);
+  const fixedTok = fixedTokMatch ? fixedTokMatch[1] : '';
+  let fixedCatOk = false;
+  let fixedCorsHdr = '';
+  if (fixedTok) {
+    const r = await fetch(`http://127.0.0.1:${fixedUiPort}/api/embed/catalog`, {
+      headers: { 'X-Token': fixedTok, Origin: 'https://fixed.example' },
+    });
+    fixedCorsHdr = r.headers.get('access-control-allow-origin') || '';
+    const j = await r.json();
+    fixedCatOk = r.status === 200 && j.uiPort === fixedUiPort;
+  }
+  fixedUiProc.kill();
+  fs.rmSync(fixedUiHome, { recursive: true, force: true });
+  ok(
+    'CLI `ui --no-browser --port <fixed> --cors-origins` binds exact fixed port and enforces CORS allowlist',
+    fixedCatOk && fixedCorsHdr === 'https://fixed.example',
+    JSON.stringify({ fixedUiPort, fixedUiOut: fixedUiOut.trim(), fixedCatOk, fixedCorsHdr })
+  );
+
   // Rules & PreToolUse-compatible hook (hot-reloaded via config.json)
   fs.writeFileSync(path.join(proj, '.env.example'), 'PUBLIC_SAMPLE=1\n');
   fs.writeFileSync(path.join(proj, 'KANBAN.md'), 'generated-kanban\n');

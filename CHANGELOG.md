@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.14.0] - 2026-12-06
+
+### Added
+
+**Plain words**:
+- **100% Modular Widget & Dashboard Integration System**: embed any part of rebound-mcp individually (`studio`, `editor`, `terminal`, `tree`, `preview`, `activity`, `changes`, `live-strip`, `projects`, `kpis`, `permissions`, `calls`, `multi`, `doctor`, `full`) or compose multiple modules into a custom responsive grid (`?modules=kpis,activity,terminal`), with frameless (`chrome=none` / `minimal`), transparent background (`bg=transparent`), accent color, radius, density, project slug targeting (`project=<slug>`), and read-only mode (`readonly=1`).
+- **Web Component `<rebound-widget>` & JavaScript SDK (`/embed.js`)**: drop a single `<script src=".../embed.js">` onto any personal site, Homarr/Homepage dashboard, or internal server to mount auto-resizing widgets and synchronize multiple separate widgets (e.g. file tree + editor + terminal) through a shared `group` attribute and bidirectional `postMessage` bridge.
+- **Dashboard & Server Ready (Fixed Port, Read-Only Token, JSON/SSE API, Visual Builder)**: launch the UI server on a fixed port/bind address (`rebound-mcp ui --no-browser --port 9490 --host 0.0.0.0 --allowed-hosts ... --embed-origins ... --cors-origins ...`), generate/revoke a dedicated read-only token (which hides private MCP links and blocks all mutations with HTTP 403), consume live status via `GET /api/widgets/summary` or `GET /api/events` (SSE), and use the upgraded 3-tab **Integrate** modal with a live interactive preview and ready-to-paste templates for Homepage/Homarr, Caddy, Nginx, Tailscale Serve, Linux `systemd` / Waybar, and macOS `launchd` / SwiftBar.
+- **Responsive Redesign for Small, Square & Portrait Windows**: Studio now adapts without double scrollbars on non-landscape displays and narrow embeds — tall portrait windows use a locked 100dvh split (Editor on top + tabbed dock below), narrow/square/mini windows switch to a clean single-pane tab bar, top bar items hide progressively down to `300x260`, and Multi-Studio tiles compute portrait-friendly grid ratios.
+- **Linux & macOS Native Polish**: macOS `Cmd` (`⌘`) shortcuts for Studio/Palette + Window menu; Linux Wayland vs X11 clipboard priority (`wl-copy` on Wayland, `xclip`/`xsel` on X11), KDE `kdialog` priority, KDE/Dolphin `.directory` folder icon detection, hicolor `256x256` icon installation with `StartupWMClass=rebound-mcp`, Brave browser detection, native Linux/macOS font stacks, and safe tray hide on WebKitGTK.
+
+**Technical**:
+- Added `interface/embed.js` (served cross-origin at `/embed.js` with `Cross-Origin-Resource-Policy: cross-origin` and added to `publish.json`).
+- Extended `rust/src/main.rs` (`Commands::Ui` CLI flags) and `rust/src/ui.rs` (`UiServerOptions`, `is_allowed_ui_host`, CORS/OPTIONS handling, dual-scope `AuthScope::Admin` / `AuthScope::ReadOnly`, `/api/widgets/summary`, `/api/events` SSE, `/api/embed/catalog`, actions `generer-jeton-lecture` / `revoquer-jeton-lecture` / `sauver-embed-config`, and `ui.*` settings fields).
+- Rebuilt non-landscape/container-query layout and modular widget/composer rules across `interface/index.html`, `interface/app.css`, `interface/app.js`, and `interface/textes.json` (87 new balanced FR/EN keys).
+- Hardened Linux/macOS behavior in `rust/src/icon.rs`, `rust/src/platform.rs`, `rust/src/native_ui.rs`, and `install.sh`; added unit tests in `rust/src/icon.rs` and `rust/src/ui.rs`, plus full E2E coverage in `test-rust.js`.
+
 ## [3.13.0] - 2026-12-06
 
 ### Added

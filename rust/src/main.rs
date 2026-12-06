@@ -93,9 +93,24 @@ enum Commands {
         /// Do not open any window; print the local API URL instead
         #[arg(long)]
         no_browser: bool,
-        /// Use legacy browser web UI instead of native WebView2 window
+        /// Use legacy browser web UI instead of native WebView window
         #[arg(long)]
         web: bool,
+        /// Fixed TCP port for the UI/widget server (0 = auto; overrides ui.port in config.json)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Bind address for the UI/widget server (default 127.0.0.1; e.g. 0.0.0.0 for LAN/reverse proxy)
+        #[arg(long)]
+        host: Option<String>,
+        /// Comma/space-separated Host header allowlist for reverse proxies / custom domains
+        #[arg(long)]
+        allowed_hosts: Option<String>,
+        /// Comma/space-separated iframe parent origins for CSP frame-ancestors
+        #[arg(long)]
+        embed_origins: Option<String>,
+        /// Comma/space-separated CORS origins for /api/widgets/summary and /api/events
+        #[arg(long)]
+        cors_origins: Option<String>,
     },
     /// Run the background sandbox idle supervisor
     Supervisor,
@@ -206,8 +221,27 @@ fn main() -> Result<()> {
     // On headless Linux (no DISPLAY / WAYLAND_DISPLAY), fall back cleanly to headless HTTP UI mode.
     let wants_native = match &cli.command {
         None => true,
-        Some(Commands::Ui { no_browser, web }) => !*no_browser && !*web,
+        Some(Commands::Ui { no_browser, web, .. }) => !*no_browser && !*web,
         _ => false,
+    };
+    let ui_opts = match &cli.command {
+        Some(Commands::Ui {
+            no_browser,
+            port,
+            host,
+            allowed_hosts,
+            embed_origins,
+            cors_origins,
+            ..
+        }) => ui::UiServerOptions {
+            no_browser: *no_browser,
+            port: *port,
+            host: host.clone(),
+            allowed_hosts: allowed_hosts.clone(),
+            embed_origins: embed_origins.clone(),
+            cors_origins: cors_origins.clone(),
+        },
+        _ => ui::UiServerOptions::default(),
     };
     let run_native = wants_native && platform::has_gui_display();
     if wants_native && !run_native {
@@ -215,7 +249,7 @@ fn main() -> Result<()> {
     }
     if run_native {
         platform::hide_own_console();
-        return match rt.block_on(ui::start_ui_backend_bg())? {
+        return match rt.block_on(ui::start_ui_backend_bg_with_options(ui_opts))? {
             ui::UiBackendStart::AlreadyRunning => Ok(()),
             ui::UiBackendStart::Started { port, token } => {
                 native_ui::run_native_window(rt.handle().clone(), port, token)
@@ -226,12 +260,14 @@ fn main() -> Result<()> {
     rt.block_on(async move {
         match cli.command {
             None => ui::run_ui_server(true).await,
-            Some(Commands::Ui { no_browser, web: _ }) => {
+            Some(Commands::Ui { no_browser, .. }) => {
                 let headless = no_browser || !platform::has_gui_display();
                 if !headless {
                     platform::hide_own_console();
                 }
-                ui::run_ui_server(headless).await
+                let mut opts = ui_opts;
+                opts.no_browser = headless;
+                ui::run_ui_server_with_options(opts).await
             }
             Some(Commands::Supervisor) => {
                 tokio::spawn(async {

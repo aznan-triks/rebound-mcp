@@ -140,6 +140,8 @@ Type=Application
 Name=rebound-mcp
 Comment=Connect local project folders to web AI clients via MCP
 Exec="${INSTALL_DIR}/rebound-mcp"
+Icon=rebound-mcp
+StartupWMClass=rebound-mcp
 Terminal=false
 Categories=Development;Utility;
 EOF

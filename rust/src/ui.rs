@@ -9,6 +9,7 @@ use anyhow::Result;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, post};
 use axum::{Json, Router};
@@ -45,6 +46,7 @@ use crate::updater::{
 // Embedded HTML/CSS/JS/JSON assets (overridden by live files in `interface/` when present on disk)
 const EMBED_INDEX_HTML: &[u8] = include_bytes!("../../interface/index.html");
 const EMBED_APP_JS: &[u8] = include_bytes!("../../interface/app.js");
+const EMBED_EMBED_JS: &[u8] = include_bytes!("../../interface/embed.js");
 const EMBED_SCENE_JS: &[u8] = include_bytes!("../../interface/scene-logique.js");
 const EMBED_APP_CSS: &[u8] = include_bytes!("../../interface/app.css");
 const EMBED_THEMES_CSS: &[u8] = include_bytes!("../../interface/themes.css");
@@ -96,7 +98,11 @@ struct CachedAsset {
 #[derive(Clone)]
 struct UiState {
     port: u16,
+    bind_host: String,
     token: String,
+    cli_allowed_hosts: Vec<String>,
+    cli_embed_origins: Vec<String>,
+    cli_cors_origins: Vec<String>,
     repo_root: PathBuf,
     textes: Arc<Value>,
     themes: Arc<Vec<Value>>,
@@ -557,23 +563,44 @@ pub async fn copy_active_mcp_link() -> bool {
     false
 }
 
-pub async fn run_ui_server(no_browser: bool) -> Result<()> {
-    run_ui_server_inner(no_browser, None).await
+#[derive(Debug, Clone, Default)]
+pub struct UiServerOptions {
+    pub no_browser: bool,
+    pub port: Option<u16>,
+    pub host: Option<String>,
+    pub allowed_hosts: Option<String>,
+    pub embed_origins: Option<String>,
+    pub cors_origins: Option<String>,
 }
 
-pub async fn start_ui_backend_bg() -> Result<UiBackendStart> {
+pub async fn run_ui_server(no_browser: bool) -> Result<()> {
+    run_ui_server_with_options(UiServerOptions {
+        no_browser,
+        ..Default::default()
+    })
+    .await
+}
+
+pub async fn run_ui_server_with_options(opts: UiServerOptions) -> Result<()> {
+    run_ui_server_inner(opts, None).await
+}
+
+pub async fn start_ui_backend_bg_with_options(opts: UiServerOptions) -> Result<UiBackendStart> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let _ = run_ui_server_inner(true, Some(tx)).await;
+        let mut bg_opts = opts;
+        bg_opts.no_browser = true;
+        let _ = run_ui_server_inner(bg_opts, Some(tx)).await;
     });
     rx.await
         .map_err(|_| anyhow::anyhow!("UI backend failed to start"))
 }
 
 async fn run_ui_server_inner(
-    no_browser: bool,
+    opts: UiServerOptions,
     ready_tx: Option<tokio::sync::oneshot::Sender<UiBackendStart>>,
 ) -> Result<()> {
+    let no_browser = opts.no_browser;
     // Single-instance check: wake an already-running native window (even if hidden in tray)
     // instead of spawning a duplicate window or second tray icon.
     let srv_file = ui_server_file();
@@ -623,8 +650,36 @@ async fn run_ui_server_inner(
         }
     }
 
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let init_cfg = load_config();
+    let cfg_ui = init_cfg.get("ui").and_then(|v| v.as_object());
+    let bind_host = opts
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg_ui.and_then(|u| u.get("host")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("127.0.0.1")
+        .to_string();
+    let explicit_cli_port = opts.port.is_some();
+    let wanted_port = opts
+        .port
+        .or_else(|| cfg_ui.and_then(|u| u.get("port")).and_then(|v| v.as_u64()).map(|n| n as u16))
+        .unwrap_or(0);
+    let listener = match TcpListener::bind((bind_host.as_str(), wanted_port)).await {
+        Ok(l) => l,
+        Err(e) if !explicit_cli_port && (wanted_port != 0 || bind_host != "127.0.0.1") => {
+            append_supervisor_log(&format!(
+                "Configured UI bind {bind_host}:{wanted_port} failed ({e}); falling back to 127.0.0.1:0"
+            ));
+            TcpListener::bind("127.0.0.1:0").await?
+        }
+        Err(e) => return Err(e.into()),
+    };
     let port = listener.local_addr()?.port();
+    let actual_bind_host = listener.local_addr()?.ip().to_string();
+    let cli_allowed_hosts = opts.allowed_hosts.as_deref().map(split_origin_list).unwrap_or_default();
+    let cli_embed_origins = opts.embed_origins.as_deref().map(split_origin_list).unwrap_or_default();
+    let cli_cors_origins = opts.cors_origins.as_deref().map(split_origin_list).unwrap_or_default();
     let token = random_hex(24);
     let repo_root = find_repo_root();
 
@@ -656,7 +711,11 @@ async fn run_ui_server_inner(
 
     let state = UiState {
         port,
+        bind_host: actual_bind_host,
         token: token.clone(),
+        cli_allowed_hosts,
+        cli_embed_origins,
+        cli_cors_origins,
         repo_root,
         textes: Arc::new(textes),
         themes: Arc::new(themes),
@@ -1030,6 +1089,222 @@ async fn refresh_funnel_routes(state: &UiState) {
     }
 }
 
+fn split_origin_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let s = tok.trim();
+        if !s.is_empty() && !s.contains('\r') && !s.contains('\n') && !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+fn configured_ui_string_list(key: &str) -> Vec<String> {
+    let cfg = load_config();
+    let Some(val) = cfg.get("ui").and_then(|v| v.get(key)) else {
+        return Vec::new();
+    };
+    if let Some(arr) = val.as_array() {
+        let mut out = Vec::new();
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                for clean in split_origin_list(s) {
+                    if !out.contains(&clean) {
+                        out.push(clean);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    if let Some(s) = val.as_str() {
+        return split_origin_list(s);
+    }
+    Vec::new()
+}
+
+fn effective_embed_origins(state: &UiState) -> String {
+    let mut list = configured_ui_string_list("embedOrigins");
+    for s in &state.cli_embed_origins {
+        if !list.contains(s) {
+            list.push(s.clone());
+        }
+    }
+    list.join(" ")
+}
+
+fn effective_cors_origins(state: &UiState) -> Vec<String> {
+    let mut list = configured_ui_string_list("corsOrigins");
+    for s in &state.cli_cors_origins {
+        if !list.contains(s) {
+            list.push(s.clone());
+        }
+    }
+    list
+}
+
+fn effective_allowed_hosts(state: &UiState) -> Vec<String> {
+    let mut list = configured_ui_string_list("allowedHosts");
+    for s in &state.cli_allowed_hosts {
+        if !list.contains(s) {
+            list.push(s.clone());
+        }
+    }
+    list
+}
+
+fn configured_read_only_token() -> Option<String> {
+    let cfg = load_config();
+    cfg.get("ui")
+        .and_then(|v| v.get("readOnlyToken"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.len() >= 16)
+        .map(str::to_string)
+}
+
+fn host_without_port(host: &str) -> &str {
+    let h = host.trim();
+    if let Some(rest) = h.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &h[..=end + 1];
+        }
+    }
+    h.rsplit_once(':').map(|(left, _)| left).unwrap_or(h)
+}
+
+fn is_allowed_ui_host(host: &str, port: u16, bind_host: &str, allowed: &[String]) -> bool {
+    let h = host.trim();
+    if h.is_empty() {
+        return false;
+    }
+    let expected_ip = format!("127.0.0.1:{port}");
+    let expected_lh = format!("localhost:{port}");
+    let expected_v6 = format!("[::1]:{port}");
+    if h.eq_ignore_ascii_case(&expected_ip)
+        || h.eq_ignore_ascii_case(&expected_lh)
+        || h.eq_ignore_ascii_case(&expected_v6)
+    {
+        return true;
+    }
+    if !bind_host.is_empty() && bind_host != "0.0.0.0" && bind_host != "::" {
+        let expected_bind = format!("{bind_host}:{port}");
+        if h.eq_ignore_ascii_case(&expected_bind) {
+            return true;
+        }
+    }
+    let bare = host_without_port(h);
+    for entry in allowed {
+        let pat = entry.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat == "*" || h.eq_ignore_ascii_case(pat) || bare.eq_ignore_ascii_case(pat) {
+            return true;
+        }
+        if let Some(suffix) = pat.strip_prefix("*.") {
+            let low = bare.to_ascii_lowercase();
+            let suf_low = suffix.to_ascii_lowercase();
+            if low == suf_low || low.ends_with(&format!(".{suf_low}")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cors_origin_for(origin: &str, allowed: &[String]) -> Option<String> {
+    let o = origin.trim();
+    if o.is_empty() || o.contains('\r') || o.contains('\n') {
+        return None;
+    }
+    for entry in allowed {
+        let pat = entry.trim();
+        if pat == "*" {
+            return Some("*".to_string());
+        }
+        if pat.eq_ignore_ascii_case(o) {
+            return Some(o.to_string());
+        }
+    }
+    None
+}
+
+fn apply_ui_cors(resp: &mut Response, req_origin: Option<&str>, allowed: &[String]) {
+    let Some(origin) = req_origin else {
+        return;
+    };
+    let Some(allow_val) = cors_origin_for(origin, allowed) else {
+        return;
+    };
+    if let Ok(v) = allow_val.parse() {
+        resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+    }
+    resp.headers_mut()
+        .insert(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS".parse().unwrap());
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        "X-Token, Authorization, Content-Type".parse().unwrap(),
+    );
+    resp.headers_mut().insert(header::VARY, "Origin".parse().unwrap());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthScope {
+    Admin,
+    ReadOnly,
+}
+
+fn extract_request_token<'a>(
+    headers: &'a HeaderMap,
+    query: &'a HashMap<String, String>,
+    allow_query: bool,
+) -> &'a str {
+    if let Some(v) = headers.get("x-token").and_then(|v| v.to_str().ok()) {
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(rest) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    if allow_query {
+        if let Some(t) = query.get("t").map(String::as_str) {
+            if !t.is_empty() {
+                return t;
+            }
+        }
+    }
+    ""
+}
+
+fn authenticate_ui_request(
+    state: &UiState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    allow_query: bool,
+) -> Option<AuthScope> {
+    let tok = extract_request_token(headers, query, allow_query);
+    if tok.is_empty() {
+        return None;
+    }
+    if safe_equal(tok, &state.token) {
+        return Some(AuthScope::Admin);
+    }
+    if let Some(ro) = configured_read_only_token() {
+        if safe_equal(tok, &ro) {
+            return Some(AuthScope::ReadOnly);
+        }
+    }
+    None
+}
+
 fn ui_security_headers(resp: &mut Response, embed_origins: &str) {
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -1048,22 +1323,6 @@ fn ui_security_headers(resp: &mut Response, embed_origins: &str) {
     }
 }
 
-fn configured_embed_origins() -> String {
-    let cfg = load_config();
-    let Some(arr) = cfg
-        .get("ui")
-        .and_then(|v| v.get("embedOrigins"))
-        .and_then(|v| v.as_array())
-    else {
-        return String::new();
-    };
-    arr.iter()
-        .filter_map(|v| v.as_str().map(str::trim))
-        .filter(|s| !s.is_empty() && !s.contains(';') && !s.contains('\r') && !s.contains('\n'))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 async fn handle_ui_request(
     State(state): State<UiState>,
     method: Method,
@@ -1072,19 +1331,50 @@ async fn handle_ui_request(
     Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let expected_ip = format!("127.0.0.1:{}", state.port);
-    let expected_lh = format!("localhost:{}", state.port);
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if host != expected_ip && host != expected_lh {
+    let allowed_hosts = effective_allowed_hosts(&state);
+    if !is_allowed_ui_host(host, state.port, &state.bind_host, &allowed_hosts) {
         return (StatusCode::FORBIDDEN, Json(json!({ "erreur": "host denied" }))).into_response();
     }
-    let embed_origins = configured_embed_origins();
+    let embed_origins = effective_embed_origins(&state);
+    let cors_origins = effective_cors_origins(&state);
+    let req_origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
 
     let path = uri.path();
+    if method == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        if path == "/embed.js" {
+            resp.headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+            resp.headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS".parse().unwrap());
+        } else {
+            apply_ui_cors(&mut resp, req_origin, &cors_origins);
+        }
+        return resp;
+    }
+
     if method == Method::GET {
+        if path == "/embed.js" {
+            let bytes = state.load_asset("embed.js", EMBED_EMBED_JS);
+            let mut resp = (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                bytes,
+            )
+                .into_response();
+            ui_security_headers(&mut resp, &embed_origins);
+            resp.headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+            resp.headers_mut().insert(
+                header::HeaderName::from_static("cross-origin-resource-policy"),
+                "cross-origin".parse().unwrap(),
+            );
+            return resp;
+        }
         if path == "/favicon.ico" {
             let disk = state.repo_root.join("rust").join("icone.ico");
             let bytes = fs::read(&disk)
@@ -1117,41 +1407,73 @@ async fn handle_ui_request(
         return (StatusCode::NOT_FOUND, Json(json!({ "erreur": "not found" }))).into_response();
     }
 
-    // `GET /api/project-icon` is loaded directly by `<img>` tags (no custom X-Token header),
-    // so accept `?t=<token>` in addition to `x-token`, strictly guarded by Host + path allowlist.
-    if method == Method::GET && path == "/api/project-icon" {
-        let tok = headers
-            .get("x-token")
-            .and_then(|v| v.to_str().ok())
-            .or_else(|| query.get("t").map(String::as_str))
-            .unwrap_or("");
-        if !safe_equal(tok, &state.token) {
-            return (StatusCode::UNAUTHORIZED, Json(json!({ "erreur": "invalid token" }))).into_response();
-        }
-        let mut resp = handle_ui_project_icon(&state, &query);
-        ui_security_headers(&mut resp, &embed_origins);
+    let allow_query_token = method == Method::GET
+        && matches!(
+            path,
+            "/api/project-icon" | "/api/widgets/summary" | "/api/events" | "/api/embed/catalog"
+        );
+    let Some(scope) = authenticate_ui_request(&state, &headers, &query, allow_query_token) else {
+        let mut resp = (StatusCode::UNAUTHORIZED, Json(json!({ "erreur": "invalid token" }))).into_response();
+        apply_ui_cors(&mut resp, req_origin, &cors_origins);
         return resp;
+    };
+
+    if scope == AuthScope::ReadOnly {
+        let allowed_ro = method == Method::GET
+            && matches!(
+                path,
+                "/api/etat"
+                    | "/api/env"
+                    | "/api/doctor"
+                    | "/api/config"
+                    | "/api/mcp"
+                    | "/api/scene"
+                    | "/api/scene-file"
+                    | "/api/project-icon"
+                    | "/api/widgets/summary"
+                    | "/api/events"
+                    | "/api/embed/catalog"
+                    | "/api/update"
+            );
+        if !allowed_ro {
+            let mut resp = (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "erreur": "read-only token cannot modify state" })),
+            )
+                .into_response();
+            ui_security_headers(&mut resp, &embed_origins);
+            apply_ui_cors(&mut resp, req_origin, &cors_origins);
+            return resp;
+        }
     }
 
-    let tok = headers
-        .get("x-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !safe_equal(tok, &state.token) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "erreur": "invalid token" }))).into_response();
+    if method == Method::GET && path == "/api/project-icon" {
+        let mut resp = handle_ui_project_icon(&state, &query);
+        ui_security_headers(&mut resp, &embed_origins);
+        apply_ui_cors(&mut resp, req_origin, &cors_origins);
+        return resp;
     }
 
     let mut resp = match path {
         "/api/etat" => handle_ui_etat(&state),
         "/api/env" => handle_ui_env(&state, &query).await,
         "/api/doctor" => handle_ui_doctor().await,
-        "/api/config" => handle_ui_config(&state, &query),
+        "/api/config" => {
+            if scope == AuthScope::ReadOnly {
+                handle_ui_config_readonly(&state)
+            } else {
+                handle_ui_config(&state, &query)
+            }
+        }
         "/api/config-backup" => handle_ui_config_backup(&state),
         "/api/config-restore" => handle_ui_config_restore(&state, &body),
         "/api/reglages" => handle_ui_save_settings(&state, &body).await,
-        "/api/mcp" => handle_ui_mcp(&state, &query).await,
+        "/api/mcp" => handle_ui_mcp(&state, &query, scope == AuthScope::ReadOnly).await,
         "/api/scene" => handle_ui_scene(&state, &query).await,
         "/api/scene-file" => handle_ui_scene_file(&state, &query).await,
+        "/api/widgets/summary" => handle_ui_widgets_summary(&state, &query).await,
+        "/api/events" => handle_ui_events(&state, &query),
+        "/api/embed/catalog" => handle_ui_embed_catalog(&state, scope),
         "/api/mcp-reglage" => handle_ui_mcp_setting(&state, &body).await,
         "/api/mcp-arreter" => handle_ui_mcp_stop_job(&state, &body).await,
         "/api/mcp-annuler" => handle_ui_mcp_undo(&state, &body).await,
@@ -1178,6 +1500,7 @@ async fn handle_ui_request(
         _ => (StatusCode::NOT_FOUND, Json(json!({ "erreur": "not found" }))).into_response(),
     };
     ui_security_headers(&mut resp, &embed_origins);
+    apply_ui_cors(&mut resp, req_origin, &cors_origins);
     resp
 }
 
@@ -1689,6 +2012,11 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
     if !is_project_scope {
         champs.extend([
             field("easy:ui.trayIcon", "cfg.group.auto", "cfg.tray_icon.label", &state.t("cfg.tray_icon.help", &[]), "oui-non", with_default(get_val(&easy, "ui.trayIcon"), "True"), None, "essentiel", json!({})),
+            field("easy:ui.port", "cfg.group.auto", "cfg.ui_port.label", &state.t("cfg.ui_port.help", &[]), "nombre", with_default(get_val(&easy, "ui.port"), "0"), None, "avance", json!({ "min": 0, "max": 65535 })),
+            field("easy:ui.host", "cfg.group.auto", "cfg.ui_host.label", &state.t("cfg.ui_host.help", &[]), "texte", with_default(get_val(&easy, "ui.host"), "127.0.0.1"), None, "avance", json!({})),
+            field("easy:ui.allowedHosts", "cfg.group.auto", "cfg.ui_allowed_hosts.label", &state.t("cfg.ui_allowed_hosts.help", &[]), "liste", get_val(&easy, "ui.allowedHosts"), None, "avance", json!({})),
+            field("easy:ui.embedOrigins", "cfg.group.auto", "cfg.ui_embed_origins.label", &state.t("cfg.ui_embed_origins.help", &[]), "liste", get_val(&easy, "ui.embedOrigins"), None, "avance", json!({})),
+            field("easy:ui.corsOrigins", "cfg.group.auto", "cfg.ui_cors_origins.label", &state.t("cfg.ui_cors_origins.help", &[]), "liste", get_val(&easy, "ui.corsOrigins"), None, "avance", json!({})),
             field("bac:superviseur.extinctionAuto", "cfg.group.auto", "cfg.auto_off.label", &state.t("cfg.auto_off.help", &[]), "oui-non", with_default(get_val(&bac, "superviseur.extinctionAuto"), "True"), None, "essentiel", json!({})),
             field("bac:superviseur.delaiMinutes", "cfg.group.auto", "cfg.idle_min.label", &state.t("cfg.idle_min.help", &[]), "nombre", with_default(get_val(&bac, "superviseur.delaiMinutes"), "15"), None, "essentiel", json!({ "min": 2, "max": 240 })),
             field("bac:superviseur.demarrageWindows", "cfg.group.auto", "cfg.win_startup.label", &state.t("cfg.win_startup.help", &[]), "oui-non", with_default(get_val(&bac, "superviseur.demarrageWindows"), "True"), None, "avance", json!({})),
@@ -2257,14 +2585,20 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             ) {
                 live_sync_needed = true;
             }
-            let val_to_write = if matches!(rest, "rules.skillDirs" | "rules.mcpConfigFiles" | "rules.blockedPaths" | "rules.readOnlyFiles" | "rules.warnOnRead" | "rules.blockedCommands") {
-                let items: Vec<Value> = s
-                    .split([',', ';'])
-                    .map(|x| x.trim())
-                    .filter(|x| !x.is_empty())
-                    .map(|x| Value::String(x.to_string()))
+            let val_to_write = if matches!(rest, "rules.skillDirs" | "rules.mcpConfigFiles" | "rules.blockedPaths" | "rules.readOnlyFiles" | "rules.warnOnRead" | "rules.blockedCommands" | "ui.embedOrigins" | "ui.corsOrigins" | "ui.allowedHosts") {
+                let items: Vec<Value> = split_origin_list(&s)
+                    .into_iter()
+                    .map(Value::String)
                     .collect();
                 Value::Array(items)
+            } else if rest == "ui.port" {
+                let n = s.trim().parse::<i64>().unwrap_or(-1);
+                if !(0..=65535).contains(&n) || (n > 0 && n < 1024) {
+                    let lbl = state.t("cfg.ui_port.label", &[]);
+                    errors.push(state.t("err.field_int_range", &[("label", lbl), ("min", "0".into()), ("max", "65535".into())]));
+                    continue;
+                }
+                json!(n)
             } else if rest == "portFunnel" {
                 let raw = s.trim();
                 if !matches!(raw, "auto" | "443" | "8443" | "10000") {
@@ -2477,7 +2811,42 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
     .into_response()
 }
 
-async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>) -> Response {
+fn handle_ui_config_readonly(state: &UiState) -> Response {
+    let prefs = state.get_ui_prefs();
+    let chosen_theme = prefs
+        .get("theme")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            state
+                .themes
+                .first()
+                .and_then(|t| t["id"].as_str())
+                .unwrap_or("neon-planetaire")
+                .to_string()
+        });
+    Json(json!({
+        "readOnlyAuth": true,
+        "version": APP_VERSION,
+        "langue": state.current_lang(),
+        "theme": chosen_theme,
+        "themes": *state.themes,
+        "prefs": {
+            "density": prefs.get("density").cloned().unwrap_or(Value::Null),
+            "reducedMotion": prefs.get("reducedMotion").cloned().unwrap_or(Value::Null),
+        },
+        "champs": [],
+        "hostTasks": [],
+        "mcpServers": [],
+        "discoveredMcp": [],
+        "lspServers": [],
+        "detectedLsp": [],
+        "computerUsePresets": [],
+    }))
+    .into_response()
+}
+
+async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>, read_only_auth: bool) -> Response {
     let target_port = query
         .get("port")
         .and_then(|s| s.parse::<u16>().ok())
@@ -2532,14 +2901,28 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>) -> Resp
             }
         }
     }
+    let permanentes_out: Vec<Value> = if read_only_auth {
+        permanentes
+            .into_iter()
+            .map(|mut p| {
+                if let Some(m) = p.as_object_mut() {
+                    m.insert("lien".into(), Value::Null);
+                }
+                p
+            })
+            .collect()
+    } else {
+        permanentes
+    };
     let Some((target, d)) = picked else {
         if all.is_empty() {
-            return Json(json!({ "enMarche": false, "instances": [], "permanentes": permanentes })).into_response();
+            return Json(json!({ "enMarche": false, "readOnlyAuth": read_only_auth, "instances": [], "permanentes": permanentes_out })).into_response();
         }
         return Json(json!({
             "enMarche": false,
+            "readOnlyAuth": read_only_auth,
             "instances": [],
-            "permanentes": permanentes,
+            "permanentes": permanentes_out,
             "erreur": state.t("srv.err.mcp_down", &[("err", last_err)])
         }))
         .into_response();
@@ -2728,15 +3111,16 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>) -> Resp
 
     Json(json!({
         "enMarche": true,
+        "readOnlyAuth": read_only_auth,
         "port": target.port,
         "sandbox": d["sandbox"],
         "sandboxEngine": d["sandboxEngine"],
         "instances": inst,
-        "permanentes": permanentes,
+        "permanentes": permanentes_out,
         "sessions": d["sessions"],
         "dossier": d["project"],
-        "lien": effective_lien,
-        "lienSse": effective_sse,
+        "lien": if read_only_auth { Value::Null } else { effective_lien },
+        "lienSse": if read_only_auth { Value::Null } else { effective_sse },
         "lienValide": lien_valide,
         "tunnel": d["tunnelMode"],
         "tunnelErreur": effective_tun_err,
@@ -3053,6 +3437,266 @@ fn strip_sensitive_backup_fields(cfg: &mut Map<String, Value>) {
     cfg.remove("token");
     cfg.remove("adminToken");
     cfg.remove("apiKey");
+    if let Some(ui) = cfg.get_mut("ui").and_then(|v| v.as_object_mut()) {
+        ui.remove("readOnlyToken");
+    }
+}
+
+async fn build_widgets_summary(state: &UiState, project_filter: Option<&str>) -> Value {
+    let filter_clean = project_filter.map(str::trim).filter(|s| !s.is_empty());
+    let running = state.list_instances();
+    let perms = load_permanent_instances();
+    let mut projects_out: Vec<Value> = Vec::new();
+    let mut seen_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    let mut total_agents = 0usize;
+    let mut total_pending = 0usize;
+    let mut total_calls = 0u64;
+    let mut total_errors = 0u64;
+    let mut active_count = 0usize;
+
+    let matches_filter = |slug: &str, name: &str, port: u16| -> bool {
+        let Some(f) = filter_clean else {
+            return true;
+        };
+        if let Ok(p) = f.parse::<u16>() {
+            return port == p;
+        }
+        slug.eq_ignore_ascii_case(f) || name.eq_ignore_ascii_case(f)
+    };
+
+    for perm in &perms {
+        seen_ports.insert(perm.port);
+        let name = Path::new(&perm.folder)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&perm.slug);
+        if !matches_filter(&perm.slug, name, perm.port) {
+            continue;
+        }
+        let rec = running.iter().find(|r| r.port == perm.port);
+        let mut active_calls = 0usize;
+        let mut calls = 0u64;
+        let mut errs = 0u64;
+        let mut pending = 0usize;
+        let mut uptime_sec = 0u64;
+        let mut tunnel_mode = effective_tunnel_mode_for_folder(&perm.folder);
+        let mut tunnel_ok = false;
+        let mut sandbox = false;
+        let mut read_only = false;
+        let active = rec.is_some();
+        if let Some(r) = rec {
+            active_count += 1;
+            sandbox = r.sandbox;
+            if let Ok(Some(d)) = state.call_mcp_admin("dashboard", None, r.port).await {
+                active_calls = d["activeCalls"].as_array().map(|a| a.len()).unwrap_or(0);
+                calls = d["totalCalls"].as_u64().unwrap_or(0);
+                errs = d["totalErrors"].as_u64().unwrap_or(0);
+                pending = d["pendingAccessRequests"].as_array().map(|a| a.len()).unwrap_or(0);
+                uptime_sec = d["uptimeSec"].as_u64().unwrap_or(0);
+                if let Some(tm) = d["tunnelMode"].as_str() {
+                    tunnel_mode = tm.to_string();
+                }
+                tunnel_ok = d["tunnelError"].as_str().unwrap_or("").trim().is_empty();
+                read_only = d["readOnly"].as_bool().unwrap_or(false);
+            }
+        }
+        total_agents += active_calls;
+        total_pending += pending;
+        total_calls += calls;
+        total_errors += errs;
+        let branch = if Path::new(&perm.folder).is_dir() {
+            read_git_branch(Path::new(&perm.folder))
+        } else {
+            None
+        };
+        projects_out.push(json!({
+            "slug": perm.slug,
+            "name": name,
+            "port": perm.port,
+            "active": active,
+            "sandbox": sandbox,
+            "readOnly": read_only,
+            "gitBranch": branch,
+            "activeCalls": active_calls,
+            "totalCalls": calls,
+            "errors": errs,
+            "pendingAccess": pending,
+            "uptimeSec": uptime_sec,
+            "tunnelMode": tunnel_mode,
+            "tunnelOk": tunnel_ok,
+        }));
+    }
+
+    for rec in &running {
+        if seen_ports.contains(&rec.port) {
+            continue;
+        }
+        let name = Path::new(&rec.project)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("project");
+        let slug = slugify_folder(&rec.project);
+        if !matches_filter(&slug, name, rec.port) {
+            continue;
+        }
+        active_count += 1;
+        let mut active_calls = 0usize;
+        let mut calls = 0u64;
+        let mut errs = 0u64;
+        let mut pending = 0usize;
+        let mut uptime_sec = 0u64;
+        let mut tunnel_mode = "none".to_string();
+        let mut tunnel_ok = true;
+        let mut read_only = false;
+        if let Ok(Some(d)) = state.call_mcp_admin("dashboard", None, rec.port).await {
+            active_calls = d["activeCalls"].as_array().map(|a| a.len()).unwrap_or(0);
+            calls = d["totalCalls"].as_u64().unwrap_or(0);
+            errs = d["totalErrors"].as_u64().unwrap_or(0);
+            pending = d["pendingAccessRequests"].as_array().map(|a| a.len()).unwrap_or(0);
+            uptime_sec = d["uptimeSec"].as_u64().unwrap_or(0);
+            if let Some(tm) = d["tunnelMode"].as_str() {
+                tunnel_mode = tm.to_string();
+            }
+            tunnel_ok = d["tunnelError"].as_str().unwrap_or("").trim().is_empty();
+            read_only = d["readOnly"].as_bool().unwrap_or(false);
+        }
+        total_agents += active_calls;
+        total_pending += pending;
+        total_calls += calls;
+        total_errors += errs;
+        let branch = if !rec.project.is_empty() {
+            read_git_branch(Path::new(&rec.project))
+        } else {
+            None
+        };
+        projects_out.push(json!({
+            "slug": slug,
+            "name": name,
+            "port": rec.port,
+            "active": true,
+            "sandbox": rec.sandbox,
+            "readOnly": read_only,
+            "gitBranch": branch,
+            "activeCalls": active_calls,
+            "totalCalls": calls,
+            "errors": errs,
+            "pendingAccess": pending,
+            "uptimeSec": uptime_sec,
+            "tunnelMode": tunnel_mode,
+            "tunnelOk": tunnel_ok,
+        }));
+    }
+
+    let sandbox_state = if read_box_state().is_some() {
+        "allume"
+    } else {
+        "eteint"
+    };
+
+    json!({
+        "ok": true,
+        "version": APP_VERSION,
+        "os": std::env::consts::OS,
+        "activeProjects": active_count,
+        "totalProjects": projects_out.len(),
+        "activeAgents": total_agents,
+        "pendingAccess": total_pending,
+        "totalCalls": total_calls,
+        "totalErrors": total_errors,
+        "sandboxState": sandbox_state,
+        "projects": projects_out,
+    })
+}
+
+async fn handle_ui_widgets_summary(state: &UiState, query: &HashMap<String, String>) -> Response {
+    let filter = query.get("project").map(String::as_str);
+    let summary = build_widgets_summary(state, filter).await;
+    Json(summary).into_response()
+}
+
+fn handle_ui_events(state: &UiState, query: &HashMap<String, String>) -> Response {
+    let interval_ms = query
+        .get("interval")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(2000)
+        .clamp(1000, 15000);
+    let project_filter = query
+        .get("project")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let st = state.clone();
+
+    let stream = futures_util::stream::unfold(
+        (st, project_filter, interval_ms, true, String::new()),
+        |(st, filter, interval_ms, first, prev_json)| async move {
+            if !first {
+                tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+            }
+            let summary = build_widgets_summary(&st, filter.as_deref()).await;
+            let payload = serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string());
+            let ev = if first || payload != prev_json {
+                Event::default().event("summary").data(payload.clone())
+            } else {
+                Event::default().comment("ping")
+            };
+            Some((
+                Ok::<Event, std::convert::Infallible>(ev),
+                (st, filter, interval_ms, false, payload),
+            ))
+        },
+    );
+
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
+        .into_response()
+}
+
+fn handle_ui_embed_catalog(state: &UiState, scope: AuthScope) -> Response {
+    let ro_tok = configured_read_only_token();
+    let running_ports: std::collections::HashSet<u16> =
+        state.list_instances().into_iter().map(|r| r.port).collect();
+    let projects: Vec<Value> = load_permanent_instances()
+        .into_iter()
+        .map(|p| {
+            let name = Path::new(&p.folder)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&p.slug)
+                .to_string();
+            json!({
+                "slug": p.slug,
+                "name": name,
+                "port": p.port,
+                "active": running_ports.contains(&p.port),
+            })
+        })
+        .collect();
+    let ui_base = format!("http://{}:{}", state.bind_host, state.port);
+    Json(json!({
+        "ok": true,
+        "version": APP_VERSION,
+        "os": std::env::consts::OS,
+        "uiPort": state.port,
+        "uiHost": state.bind_host,
+        "uiBaseUrl": ui_base,
+        "embedScriptUrl": format!("{ui_base}/embed.js"),
+        "summaryUrl": format!("{ui_base}/api/widgets/summary"),
+        "eventsUrl": format!("{ui_base}/api/events"),
+        "hasReadOnlyToken": ro_tok.is_some(),
+        "readOnlyToken": if scope == AuthScope::Admin { ro_tok.unwrap_or_default() } else { String::new() },
+        "embedOrigins": effective_embed_origins(state),
+        "corsOrigins": effective_cors_origins(state),
+        "allowedHosts": effective_allowed_hosts(state),
+        "widgets": [
+            "studio", "editor", "terminal", "tree", "preview",
+            "activity", "changes", "live-strip", "projects",
+            "kpis", "permissions", "calls", "multi", "doctor", "full"
+        ],
+        "projects": projects,
+    }))
+    .into_response()
 }
 
 fn handle_ui_config_backup(state: &UiState) -> Response {
@@ -3225,23 +3869,18 @@ async fn handle_ui_film_upload(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let expected_ip = format!("127.0.0.1:{}", state.port);
-    let expected_lh = format!("localhost:{}", state.port);
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if host != expected_ip && host != expected_lh {
+    let allowed_hosts = effective_allowed_hosts(&state);
+    if !is_allowed_ui_host(host, state.port, &state.bind_host, &allowed_hosts) {
         return (StatusCode::FORBIDDEN, Json(json!({ "erreur": "host denied" }))).into_response();
     }
-    let tok = headers
-        .get("x-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !safe_equal(tok, &state.token) {
+    if authenticate_ui_request(&state, &headers, &HashMap::new(), false) != Some(AuthScope::Admin) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "erreur": "invalid token" }))).into_response();
     }
-    let embed_origins = configured_embed_origins();
+    let embed_origins = effective_embed_origins(&state);
 
     let id = random_hex(12);
     let dir = std::env::temp_dir().join(format!("easy-mcp-film-{id}"));
@@ -3902,6 +4541,94 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             }
             let _ = load_or_create_token(None, true);
             Json(json!({ "ok": true, "message": state.t("srv.act.key_rotated", &[]) })).into_response()
+        }
+        "generer-jeton-lecture" => {
+            let mut cfg = load_config();
+            let ui_obj = cfg.entry("ui").or_insert_with(|| json!({}));
+            let new_tok = random_hex(24);
+            if let Some(m) = ui_obj.as_object_mut() {
+                m.insert("readOnlyToken".into(), Value::String(new_tok.clone()));
+            }
+            let mut patch = Map::new();
+            if let Some(u) = cfg.get("ui") {
+                patch.insert("ui".into(), u.clone());
+            }
+            match crate::config::save_config_patch(patch) {
+                Ok(_) => Json(json!({
+                    "ok": true,
+                    "token": new_tok,
+                    "message": state.t("srv.act.ro_token_generated", &[])
+                }))
+                .into_response(),
+                Err(e) => Json(json!({ "ok": false, "message": e.to_string() })).into_response(),
+            }
+        }
+        "revoquer-jeton-lecture" => {
+            let mut cfg = load_config();
+            if let Some(m) = cfg.get_mut("ui").and_then(|v| v.as_object_mut()) {
+                m.remove("readOnlyToken");
+            }
+            let mut patch = Map::new();
+            if let Some(u) = cfg.get("ui") {
+                patch.insert("ui".into(), u.clone());
+            }
+            match crate::config::save_config_patch(patch) {
+                Ok(_) => Json(json!({
+                    "ok": true,
+                    "message": state.t("srv.act.ro_token_revoked", &[])
+                }))
+                .into_response(),
+                Err(e) => Json(json!({ "ok": false, "message": e.to_string() })).into_response(),
+            }
+        }
+        "sauver-embed-config" => {
+            let mut cfg = load_config();
+            let ui_obj = cfg.entry("ui").or_insert_with(|| json!({}));
+            let mut restart_required = false;
+            if let Some(m) = ui_obj.as_object_mut() {
+                if let Some(raw) = b.get("embedOrigins").and_then(|v| v.as_str()) {
+                    let list: Vec<Value> = split_origin_list(raw).into_iter().map(Value::String).collect();
+                    m.insert("embedOrigins".into(), Value::Array(list));
+                }
+                if let Some(raw) = b.get("corsOrigins").and_then(|v| v.as_str()) {
+                    let list: Vec<Value> = split_origin_list(raw).into_iter().map(Value::String).collect();
+                    m.insert("corsOrigins".into(), Value::Array(list));
+                }
+                if let Some(raw) = b.get("allowedHosts").and_then(|v| v.as_str()) {
+                    let list: Vec<Value> = split_origin_list(raw).into_iter().map(Value::String).collect();
+                    m.insert("allowedHosts".into(), Value::Array(list));
+                }
+                if let Some(port_val) = b.get("port").and_then(|v| v.as_u64()) {
+                    if port_val == 0 || (1024..=65535).contains(&port_val) {
+                        if port_val as u16 != state.port {
+                            restart_required = true;
+                        }
+                        m.insert("port".into(), json!(port_val));
+                    }
+                }
+                if let Some(host_val) = b.get("host").and_then(|v| v.as_str()) {
+                    let clean_h = host_val.trim();
+                    if !clean_h.is_empty() && !clean_h.contains('\r') && !clean_h.contains('\n') {
+                        if clean_h != state.bind_host {
+                            restart_required = true;
+                        }
+                        m.insert("host".into(), json!(clean_h));
+                    }
+                }
+            }
+            let mut patch = Map::new();
+            if let Some(u) = cfg.get("ui") {
+                patch.insert("ui".into(), u.clone());
+            }
+            match crate::config::save_config_patch(patch) {
+                Ok(_) => Json(json!({
+                    "ok": true,
+                    "restartRequired": restart_required,
+                    "message": state.t("srv.act.embed_config_saved", &[])
+                }))
+                .into_response(),
+                Err(e) => Json(json!({ "ok": false, "message": e.to_string() })).into_response(),
+            }
         }
         "ouvrir-dossier" => {
             let dir = b.get("dossier").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -4912,10 +5639,41 @@ async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, String>) ->
     } else {
         link_error = state.t("srv.err.mcp_not_running", &[]);
     }
-    let ui_embed_url = format!("http://127.0.0.1:{}/?embed=1&tab=studio", state.port);
+    let ui_base = format!("http://127.0.0.1:{}", state.port);
+    let ui_embed_url = format!("{ui_base}/?embed=1&widget=studio");
     let iframe_html = format!(
         "<iframe src=\"{ui_embed_url}\" style=\"width:100%;height:720px;border:0;border-radius:12px\" allow=\"clipboard-write\"></iframe>"
     );
+    let ro_token = configured_read_only_token().unwrap_or_default();
+    let cfg_ui_port = load_config()
+        .get("ui")
+        .and_then(|u| u.get("port"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cfg_ui_host = load_config()
+        .get("ui")
+        .and_then(|u| u.get("host"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("127.0.0.1")
+        .to_string();
+    let running_ports: std::collections::HashSet<u16> =
+        state.list_instances().into_iter().map(|r| r.port).collect();
+    let perm_projects: Vec<Value> = load_permanent_instances()
+        .into_iter()
+        .map(|p| {
+            let name = Path::new(&p.folder)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&p.slug)
+                .to_string();
+            json!({
+                "slug": p.slug,
+                "name": name,
+                "port": p.port,
+                "active": running_ports.contains(&p.port),
+            })
+        })
+        .collect();
     let claude_json = if mcp_url.is_empty() {
         String::new()
     } else {
@@ -4962,6 +5720,20 @@ async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, String>) ->
         "claudeCodePermissions": claude_code_permissions,
         "embedUrl": ui_embed_url,
         "iframeHtml": iframe_html,
+        "uiPort": state.port,
+        "uiConfiguredPort": cfg_ui_port,
+        "uiHost": cfg_ui_host,
+        "uiBaseUrl": ui_base,
+        "os": std::env::consts::OS,
+        "readOnlyToken": ro_token,
+        "hasReadOnlyToken": !ro_token.is_empty(),
+        "embedOrigins": effective_embed_origins(state),
+        "corsOrigins": effective_cors_origins(state).join(", "),
+        "allowedHosts": effective_allowed_hosts(state).join(", "),
+        "embedScriptUrl": format!("{ui_base}/embed.js"),
+        "summaryUrl": format!("{ui_base}/api/widgets/summary"),
+        "eventsUrl": format!("{ui_base}/api/events"),
+        "projects": perm_projects,
     }))
     .into_response()
 }
@@ -5482,10 +6254,40 @@ mod tests {
         m.insert("adminToken".into(), json!("secret-adm"));
         m.insert("apiKey".into(), json!("secret-key"));
         m.insert("tunnel".into(), json!("funnel"));
+        let mut ui_obj = Map::new();
+        ui_obj.insert("readOnlyToken".into(), json!("secret-ro-token"));
+        ui_obj.insert("trayIcon".into(), json!(true));
+        m.insert("ui".into(), Value::Object(ui_obj));
         strip_sensitive_backup_fields(&mut m);
         assert!(!m.contains_key("token"));
         assert!(!m.contains_key("adminToken"));
         assert!(!m.contains_key("apiKey"));
+        assert!(!m["ui"].as_object().unwrap().contains_key("readOnlyToken"));
+        assert_eq!(m["ui"]["trayIcon"], json!(true));
         assert_eq!(m.get("tunnel").and_then(|v| v.as_str()), Some("funnel"));
+    }
+
+    #[test]
+    fn allowed_host_and_cors_matching_rules() {
+        let hosts = vec![
+            "rebound.example.com".to_string(),
+            "*.internal.lan".to_string(),
+            "dash.local:9490".to_string(),
+        ];
+        assert!(is_allowed_ui_host("127.0.0.1:9490", 9490, "127.0.0.1", &[]));
+        assert!(is_allowed_ui_host("localhost:9490", 9490, "127.0.0.1", &[]));
+        assert!(!is_allowed_ui_host("evil.example", 9490, "127.0.0.1", &hosts));
+        assert!(is_allowed_ui_host("rebound.example.com", 9490, "127.0.0.1", &hosts));
+        assert!(is_allowed_ui_host("rebound.example.com:443", 9490, "127.0.0.1", &hosts));
+        assert!(is_allowed_ui_host("dev.internal.lan:8080", 9490, "127.0.0.1", &hosts));
+        assert!(is_allowed_ui_host("dash.local:9490", 9490, "127.0.0.1", &hosts));
+
+        let cors = vec!["https://dash.example.com".to_string()];
+        assert_eq!(
+            cors_origin_for("https://dash.example.com", &cors).as_deref(),
+            Some("https://dash.example.com")
+        );
+        assert_eq!(cors_origin_for("https://other.example", &cors), None);
+        assert_eq!(cors_origin_for("https://any.site", &["*".to_string()]).as_deref(), Some("*"));
     }
 }

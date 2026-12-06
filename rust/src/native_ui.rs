@@ -226,7 +226,7 @@ fn is_local_ui_url(url: &str, port: u16) -> bool {
 }
 
 fn is_valid_window_size(width: u32, height: u32) -> bool {
-    (360..=7680).contains(&width) && (320..=4320).contains(&height)
+    (300..=7680).contains(&width) && (260..=4320).contains(&height)
 }
 
 fn is_valid_window_position(x: i32, y: i32) -> bool {
@@ -400,10 +400,27 @@ fn init_macos_app_menu(is_fr: bool) -> Menu {
             &PredefinedMenuItem::select_all(None),
         ],
     );
+    let window_sub = Submenu::with_items(
+        if is_fr { "Fenetre" } else { "Window" },
+        true,
+        &[
+            &PredefinedMenuItem::minimize(None),
+            &PredefinedMenuItem::maximize(None),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::close_window(Some(if is_fr {
+                "Fermer la fenetre"
+            } else {
+                "Close Window"
+            })),
+        ],
+    );
     if let Ok(sub) = app_sub {
         let _ = app_menu.append(&sub);
     }
     if let Ok(sub) = edit_sub {
+        let _ = app_menu.append(&sub);
+    }
+    if let Ok(sub) = window_sub {
         let _ = app_menu.append(&sub);
     }
     app_menu.init_for_nsapp();
@@ -475,7 +492,7 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
 
     let mut wb = WindowBuilder::new()
         .with_title("rebound-mcp")
-        .with_min_inner_size(LogicalSize::new(360.0, 320.0));
+        .with_min_inner_size(LogicalSize::new(300.0, 260.0));
     wb = match saved_size {
         Some(phys) => wb.with_inner_size(phys),
         None => wb.with_inner_size(LogicalSize::new(1320.0, 840.0)),
@@ -781,8 +798,13 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                 WindowEvent::CloseRequested => {
                     save_window_geometry(last_size.width, last_size.height, last_pos.x, last_pos.y);
                     if is_tray_enabled() && tray_holder.is_some() {
-                        // Drop WebView2 processes completely while minimized to tray (0 MB browser RAM)
-                        webview = None;
+                        // On Windows, drop WebView2 completely while minimized to tray (0 MB browser RAM).
+                        // On Linux/macOS, keep the native WebView attached and hide the window to avoid
+                        // GTK vbox child conflicts when restoring from tray.
+                        #[cfg(target_os = "windows")]
+                        {
+                            webview = None;
+                        }
                         window.set_visible(false);
                     } else {
                         let lang = detect_ui_lang();

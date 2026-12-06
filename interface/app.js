@@ -2,19 +2,52 @@
 const params = new URLSearchParams(location.search);
 const JETON = params.get('t') || sessionStorage.getItem('jeton') || '';
 sessionStorage.setItem('jeton', JETON);
-const EMBED_MODE = params.get('embed') === '1' || params.get('embed') === 'true';
+const EMBED_MODE = params.get('embed') === '1' || params.get('embed') === 'true' || params.has('widget') || params.has('modules');
 const NATIVE_MODE = params.get('native') === '1';
 const URL_TAB = params.get('tab') || '';
+const URL_WIDGET = (params.get('widget') || '').trim().toLowerCase();
+const URL_MODULES = (params.get('modules') || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+const URL_PROJECT = (params.get('project') || '').trim();
+const URL_CHROME = (params.get('chrome') || (URL_WIDGET || URL_MODULES.length ? 'none' : '')).trim().toLowerCase();
+const URL_BG = (params.get('bg') || '').trim().toLowerCase();
+const URL_ACCENT = (params.get('accent') || '').trim();
+const URL_RADIUS = (params.get('radius') || '').trim();
+const URL_PADDING = (params.get('padding') || '').trim();
+const URL_READONLY = params.get('readonly') === '1' || params.get('readonly') === 'true';
+const URL_PANES = (params.get('panes') || '').trim().toLowerCase();
+const URL_LAYOUT = (params.get('layout') || '').trim().toLowerCase();
+const URL_POLL_MS = Math.max(0, Math.min(30000, Number(params.get('poll') || '0') || 0));
+const URL_GROUP = (params.get('group') || '').trim();
 const URL_THEME = params.get('theme') || '';
 const URL_LANG = params.get('lang') || '';
 const URL_DENSITY = params.get('density') || '';
 const URL_INSTANCE = Number(params.get('instance') || '0');
+const IS_MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '');
 if (params.has('t')) {
   params.delete('t');
   const qs = params.toString();
   history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '') + location.hash);   // keep token out of the address bar
 }
 if (EMBED_MODE) document.body.classList.add('mode-embed');
+if (URL_CHROME === 'none') document.body.classList.add('embed-chrome-none');
+else if (URL_CHROME === 'minimal') document.body.classList.add('embed-chrome-minimal');
+if (URL_BG === 'transparent') document.body.classList.add('embed-bg-transparent');
+if (URL_READONLY) document.body.classList.add('embed-readonly');
+if (/^#[0-9a-f]{3,8}$/i.test(URL_ACCENT)) {
+  document.documentElement.style.setProperty('--champ-focus', URL_ACCENT);
+  document.documentElement.style.setProperty('--pri-fond', URL_ACCENT);
+  document.documentElement.style.setProperty('--pri-bord', URL_ACCENT);
+}
+if (/^\d+(px|rem|em|%)$/.test(URL_RADIUS)) {
+  document.documentElement.style.setProperty('--embed-radius', URL_RADIUS);
+  document.documentElement.style.setProperty('--carte-rayon', URL_RADIUS);
+}
+if (/^\d+(px|rem|em)$/.test(URL_PADDING)) {
+  document.documentElement.style.setProperty('--embed-pad', URL_PADDING);
+}
+let embedProjectPending = URL_PROJECT;
+let readOnlyAuthMode = URL_READONLY;
+let narrowStudioPane = 'editor';
 
 const $ = (s, r = document) => r.querySelector(s);
 const nomDossier = p => (p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p || '-';
@@ -62,6 +95,7 @@ let filtreAppelsMode = ['all', 'errors', 'read', 'write'].includes(localStorage.
   : 'all';
 const appelsOuverts = new Set();
 function sauverPrefs(patch) {
+  if (readOnlyAuthMode || EMBED_MODE) return;
   if (!patch || typeof patch !== 'object' || !Object.keys(patch).length) return;
   api('prefs', patch).catch(() => {});
 }
@@ -820,7 +854,7 @@ addEventListener('keydown', e => {
       return;
     }
   }
-  if (ongletActuel === 'studio' && e.ctrlKey && !e.altKey && !e.shiftKey) {
+  if (ongletActuel === 'studio' && (e.ctrlKey || (IS_MAC && e.metaKey)) && !e.altKey && !e.shiftKey) {
     if (e.key.toLowerCase() === 'b') { e.preventDefault(); $('#toggle-arbre').click(); }
     else if (e.key.toLowerCase() === 'j') { e.preventDefault(); $('#toggle-terminal').click(); }
     else if (e.key.toLowerCase() === 'f') { e.preventDefault(); ouvrirRechercheEditeur(); }
@@ -830,6 +864,76 @@ addEventListener('keydown', e => {
     }
   }
 });
+
+// ---- Adaptive viewport geometry (portrait, square, narrow, mini, short) ----
+let lastGeoLayout = '';
+function setStudioNarrowPane(pane) {
+  const valid = ['editor', 'files', 'terminal', 'preview', 'activity', 'changes'];
+  if (!valid.includes(pane)) pane = 'editor';
+  if (lastGeoLayout === 'portrait-split' && pane === 'editor') pane = 'terminal';
+  narrowStudioPane = pane;
+  document.body.dataset.narrowPane = pane;
+  for (const b of document.querySelectorAll('#studio-narrow-tabs [data-narrow-pane]')) {
+    b.setAttribute('aria-selected', String(b.dataset.narrowPane === pane));
+  }
+  if (pane === 'preview' || pane === 'activity' || pane === 'changes') {
+    const mapInsp = { preview: 'apercu', activity: 'activite', changes: 'changements' };
+    ongletInspecteur = mapInsp[pane];
+    majDispositionStudio();
+  }
+}
+for (const b of document.querySelectorAll('#studio-narrow-tabs [data-narrow-pane]')) {
+  b.addEventListener('click', () => setStudioNarrowPane(b.dataset.narrowPane));
+}
+if (IS_MAC) {
+  const kbd = document.querySelector('#btn-palette kbd');
+  if (kbd) kbd.textContent = '⌘K';
+}
+
+function majGeometrieViewport() {
+  const w = window.innerWidth || document.documentElement.clientWidth || 1024;
+  const h = window.innerHeight || document.documentElement.clientHeight || 768;
+  const ratio = w / Math.max(1, h);
+  const isPortrait = ratio < 0.92;
+  const isSquare = ratio >= 0.92 && ratio <= 1.15;
+  const isLandscape = ratio > 1.15;
+  const isNarrow = w < 780;
+  const isMini = w < 440 || h < 380;
+  const isShort = h < 560;
+
+  document.body.classList.toggle('geo-portrait', isPortrait);
+  document.body.classList.toggle('geo-square', isSquare);
+  document.body.classList.toggle('geo-landscape', isLandscape);
+  document.body.classList.toggle('geo-narrow', isNarrow);
+  document.body.classList.toggle('geo-mini', isMini);
+  document.body.classList.toggle('geo-short', isShort);
+
+  const singleWidget = URL_WIDGET && URL_WIDGET !== 'full' && URL_WIDGET !== 'studio';
+  let layout = 'ide';
+  if (!singleWidget && !URL_MODULES.length) {
+    // Hysteresis around thresholds to prevent resize flicker
+    const wantSplit = isPortrait && w >= 420 && h >= 580;
+    const wantTabs = !wantSplit && (w < (lastGeoLayout === 'tabs' ? 840 : 780) || (isSquare && w < 980) || (isPortrait && h < 580));
+    if (wantSplit) layout = 'portrait-split';
+    else if (wantTabs) layout = 'tabs';
+  }
+  if (layout !== lastGeoLayout) {
+    lastGeoLayout = layout;
+    document.body.classList.toggle('studio-layout-portrait-split', layout === 'portrait-split');
+    document.body.classList.toggle('studio-layout-tabs', layout === 'tabs');
+    const bar = $('#studio-narrow-tabs');
+    if (bar) bar.hidden = layout === 'ide';
+    if (layout === 'portrait-split' && narrowStudioPane === 'editor') {
+      setStudioNarrowPane('terminal');
+    } else if (layout === 'tabs') {
+      setStudioNarrowPane(narrowStudioPane || 'editor');
+    }
+  }
+}
+window.addEventListener('resize', () => {
+  requestAnimationFrame(majGeometrieViewport);
+}, { passive: true });
+majGeometrieViewport();
 
 // ---- Studio layout presets, toggles, splitters & preferences (persisted) ----
 let voirArbre = localStorage.getItem('studio_arbre') !== '0';
@@ -1419,6 +1523,8 @@ function ouvrirFichierParChemin(chemin) {
   suivreDirect = ordreOngletsEd[0] === chemin;
   majBoutonSuivre();
   afficherFichierEditeur(info, false);
+  if (lastGeoLayout === 'tabs') setStudioNarrowPane('editor');
+  emettreEmbedEvent('rebound:file-select', { path: chemin, port: instancePort });
 }
 
 function fermerOngletEditeur(chemin) {
@@ -3294,10 +3400,10 @@ function appliquerGeometrieMulti(force = false) {
       minRow = minRowH + 'px';
     }
   } else {
-    // Smart adaptive solver with hysteresis: adapts cleanly to any W x H shape without flickering at thresholds
-    const minW = W < 520 ? 155 : 210;
+    // Smart adaptive solver with hysteresis: adapts cleanly to portrait, square, and landscape shapes
+    const minW = W < 440 ? 140 : (W < 560 ? 175 : 210);
     const minH = H < 420 ? 115 : 135;
-    const targetRatio = W >= H ? 1.4 : 1.15;
+    const targetRatio = W < H * 0.88 ? 0.85 : (W >= H ? 1.4 : 1.15);
     const prevCols = sameTopologyContext && !multiGeomMemo.scrollY ? multiGeomMemo.cols : 0;
     const prevRows = sameTopologyContext && !multiGeomMemo.scrollY ? multiGeomMemo.rows : 0;
     let best = null;
@@ -5152,14 +5258,40 @@ async function sonderMultiMaintenant() {
 const li = (txt, cls) => Object.assign(document.createElement('li'), { textContent: txt, className: cls || '' });
 function afficherMcp(m) {
   dernierMcp = m;
+  if (m && m.readOnlyAuth) {
+    readOnlyAuthMode = true;
+    document.body.classList.add('embed-readonly');
+  }
   document.body.dataset.mcp = m.enMarche ? 'oui' : 'non';
   majLibelleEtat();
 
-  // Smart initial tab only on first load (no forced switch while managing projects)
+  // Resolve ?project=<slug|name> automatically against running/permanent projects
+  if (embedProjectPending) {
+    const wanted = embedProjectPending.toLowerCase();
+    const perms = m.permanentes || [];
+    const instsAll = m.instances || [];
+    const hitPerm = perms.find(p => (p.slug || '').toLowerCase() === wanted || nomDossier(p.dossier).toLowerCase() === wanted);
+    const hitInst = instsAll.find(i => nomDossier(i.dossier).toLowerCase() === wanted || String(i.port) === wanted);
+    const targetPort = (hitPerm && hitPerm.actif && hitPerm.port) || (hitInst && hitInst.port) || 0;
+    if (targetPort && targetPort !== instancePort) {
+      embedProjectPending = '';
+      instancePort = targetPort;
+      resetVueStudio();
+      sonder();
+      sonderScene();
+      return;
+    }
+    if (targetPort === instancePort) embedProjectPending = '';
+  }
+
+  // Smart initial tab only on first load (no forced switch while managing projects or modular widgets)
   if (mcpEtaitEnMarche === null) {
-    if (!localStorage.getItem('onglet')) ouvrirOnglet(m.enMarche ? 'studio' : 'lancer', false);
+    if (!URL_WIDGET && !URL_MODULES.length && !URL_TAB && !localStorage.getItem('onglet')) {
+      ouvrirOnglet(m.enMarche ? 'studio' : 'lancer', false);
+    }
   }
   mcpEtaitEnMarche = !!m.enMarche;
+  if (typeof majEmbedMiniBar === 'function') majEmbedMiniBar(m);
 
   const badgeSeance = $('#badge-seance');
   const badgeProjets = $('#badge-projets');
@@ -7110,7 +7242,57 @@ async function installerMiseAJour(btn) {
   await execInstall();
 }
 
-let integrerOngletActif = 0;
+let integrerCatActive = 0;
+let integrerMcpTab = 0;
+let integrerFmtTab = 0;
+let integrerSrvTab = 0;
+const integrerBuilderState = {
+  mode: 'single',
+  widget: 'studio',
+  modules: ['kpis', 'activity', 'terminal'],
+  project: '',
+  chrome: 'none',
+  bg: 'theme',
+  theme: '',
+  density: 'compact',
+  readonly: true,
+  autoResize: true,
+  group: '',
+  tokenMode: 'ro',
+  size: 'card',
+};
+
+const INTEGRER_WIDGET_DEFS = [
+  { id: 'studio', key: 'ui.integrate.w_studio' },
+  { id: 'editor', key: 'ui.integrate.w_editor' },
+  { id: 'terminal', key: 'ui.integrate.w_terminal' },
+  { id: 'tree', key: 'ui.integrate.w_tree' },
+  { id: 'preview', key: 'ui.integrate.w_preview' },
+  { id: 'activity', key: 'ui.integrate.w_activity' },
+  { id: 'changes', key: 'ui.integrate.w_changes' },
+  { id: 'live-strip', key: 'ui.integrate.w_live_strip' },
+  { id: 'projects', key: 'ui.integrate.w_projects' },
+  { id: 'kpis', key: 'ui.integrate.w_kpis' },
+  { id: 'permissions', key: 'ui.integrate.w_permissions' },
+  { id: 'calls', key: 'ui.integrate.w_calls' },
+  { id: 'multi', key: 'ui.integrate.w_multi' },
+  { id: 'doctor', key: 'ui.integrate.w_doctor' },
+  { id: 'full', key: 'ui.integrate.w_full' },
+];
+
+const INTEGRER_COMPOSABLE = [
+  'live-strip', 'kpis', 'projects', 'editor', 'tree', 'terminal',
+  'preview', 'activity', 'changes', 'permissions', 'calls',
+];
+
+const INTEGRER_SIZE_PRESETS = {
+  card: { w: '360px', h: '420px' },
+  sidebar: { w: '320px', h: '640px' },
+  portrait: { w: '390px', h: '700px' },
+  wide: { w: '100%', h: '520px' },
+  banner: { w: '100%', h: '64px' },
+};
+
 async function ouvrirModalIntegrer() {
   const modal = $('#modal-integrer'), cont = $('#integrer-blocs');
   if (!modal || !cont) return;
@@ -7120,55 +7302,710 @@ async function ouvrirModalIntegrer() {
   catch {
     const u = (dernierMcp && dernierMcp.lien) || '';
     const s = (dernierMcp && dernierMcp.lienSse) || '';
-    const embedUrl = location.origin + location.pathname + '?embed=1&tab=studio';
+    const base = location.origin;
     snips = {
       mcpUrl: u,
       sseUrl: s,
       claudeDesktop: u ? JSON.stringify({ mcpServers: { 'rebound-mcp': { type: 'http', url: u } } }, null, 2) : '',
       vscode: u ? JSON.stringify({ servers: { 'rebound-mcp': { type: 'http', url: u } } }, null, 2) : '',
-      iframeHtml: `<iframe src="${embedUrl}" style="width:100%;height:720px;border:0;border-radius:12px" allow="clipboard-write"></iframe>`,
+      uiPort: Number(location.port || 9490),
+      uiConfiguredPort: 0,
+      uiHost: '127.0.0.1',
+      uiBaseUrl: base,
+      readOnlyToken: '',
+      hasReadOnlyToken: false,
+      embedOrigins: '',
+      corsOrigins: '',
+      allowedHosts: '',
+      embedScriptUrl: `${base}/embed.js`,
+      summaryUrl: `${base}/api/widgets/summary`,
+      eventsUrl: `${base}/api/events`,
+      projects: [],
     };
   }
-  const linkFallbackMsg = (snips && snips.linkError) || t('ui.session.link_pending');
-  const sections = [
-    { titre: t('ui.integrate.tab_mcp'), val: snips.mcpUrl || linkFallbackMsg, vide: !snips.mcpUrl },
-    { titre: t('ui.integrate.tab_claude'), val: snips.claudeDesktop || linkFallbackMsg, vide: !snips.claudeDesktop },
-    { titre: t('ui.integrate.tab_vscode'), val: snips.vscode || linkFallbackMsg, vide: !snips.vscode },
-    { titre: t('ui.integrate.tab_sse'), val: snips.sseUrl || linkFallbackMsg, vide: !snips.sseUrl },
-    { titre: t('ui.integrate.tab_iframe'), val: snips.iframeHtml || '', vide: !snips.iframeHtml },
-  ];
-  if (integrerOngletActif >= sections.length) integrerOngletActif = 0;
 
-  const tabsRow = Object.assign(document.createElement('div'), { className: 'integrer-tabs', role: 'tablist' });
-  const card = Object.assign(document.createElement('div'), { className: 'integrer-item' });
-  const top = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-  const titleEl = document.createElement('strong');
-  const bCopy = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy') });
-  const pre = Object.assign(document.createElement('pre'), { className: 'integrer-pre' });
-  top.append(titleEl, bCopy);
-  card.append(top, pre);
-
-  const afficherTab = idx => {
-    integrerOngletActif = idx;
-    const sec = sections[idx];
-    for (const [i, btn] of [...tabsRow.children].entries()) btn.setAttribute('aria-selected', String(i === idx));
-    titleEl.textContent = sec.titre;
-    pre.textContent = sec.val;
-    bCopy.disabled = sec.vide;
-  };
-  bCopy.addEventListener('click', async () => {
-    const sec = sections[integrerOngletActif];
-    if (!sec || sec.vide) return;
-    try { await navigator.clipboard.writeText(sec.val); animerCopie(bCopy); toast(t('ui.session.connect_copied')); }
+  const copyText = async (txt, btn) => {
+    if (!txt) return;
+    try { await navigator.clipboard.writeText(txt); animerCopie(btn); toast(t('ui.session.connect_copied')); }
     catch { toast(t('ui.studio.copy_failed'), true); }
-  });
-  tabsRow.replaceChildren(...sections.map((sec, idx) => {
-    const b = Object.assign(document.createElement('button'), { type: 'button', role: 'tab', className: 'integrer-tab-btn', textContent: sec.titre });
-    b.addEventListener('click', () => afficherTab(idx));
+  };
+
+  const catRow = Object.assign(document.createElement('div'), { className: 'integrer-cat-tabs', role: 'tablist' });
+  const catBody = document.createElement('div');
+  const catDefs = [
+    t('ui.integrate.cat_mcp'),
+    t('ui.integrate.cat_widgets'),
+    t('ui.integrate.cat_servers'),
+  ];
+
+  const renderMcpPane = () => {
+    const linkFallbackMsg = (snips && snips.linkError) || t('ui.session.link_pending');
+    const sections = [
+      { titre: t('ui.integrate.tab_mcp'), val: snips.mcpUrl || linkFallbackMsg, vide: !snips.mcpUrl },
+      { titre: t('ui.integrate.tab_claude'), val: snips.claudeDesktop || linkFallbackMsg, vide: !snips.claudeDesktop },
+      { titre: t('ui.integrate.tab_vscode'), val: snips.vscode || linkFallbackMsg, vide: !snips.vscode },
+      { titre: t('ui.integrate.tab_sse'), val: snips.sseUrl || linkFallbackMsg, vide: !snips.sseUrl },
+    ];
+    if (integrerMcpTab >= sections.length) integrerMcpTab = 0;
+    const tabsRow = Object.assign(document.createElement('div'), { className: 'integrer-tabs', role: 'tablist' });
+    const card = Object.assign(document.createElement('div'), { className: 'integrer-item' });
+    const top = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
+    const titleEl = document.createElement('strong');
+    const bCopy = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy') });
+    const pre = Object.assign(document.createElement('pre'), { className: 'integrer-pre' });
+    top.append(titleEl, bCopy);
+    card.append(top, pre);
+    const show = idx => {
+      integrerMcpTab = idx;
+      const sec = sections[idx];
+      for (const [i, btn] of [...tabsRow.children].entries()) btn.setAttribute('aria-selected', String(i === idx));
+      titleEl.textContent = sec.titre;
+      pre.textContent = sec.val;
+      bCopy.disabled = sec.vide;
+    };
+    bCopy.addEventListener('click', () => { const sec = sections[integrerMcpTab]; if (sec && !sec.vide) copyText(sec.val, bCopy); });
+    tabsRow.replaceChildren(...sections.map((sec, idx) => {
+      const b = Object.assign(document.createElement('button'), { type: 'button', role: 'tab', className: 'integrer-tab-btn', textContent: sec.titre });
+      b.addEventListener('click', () => show(idx));
+      return b;
+    }));
+    catBody.replaceChildren(tabsRow, card);
+    show(integrerMcpTab);
+  };
+
+  const renderWidgetsPane = () => {
+    const st = integrerBuilderState;
+    const baseOrigin = location.origin;
+    const grid = Object.assign(document.createElement('div'), { className: 'integrer-builder-grid' });
+    const left = Object.assign(document.createElement('div'), { className: 'integrer-controls' });
+    const right = Object.assign(document.createElement('div'), { className: 'integrer-right-col' });
+
+    const mkSelect = (labelTxt, opts, val, onChange) => {
+      const wrap = Object.assign(document.createElement('label'), { className: 'integrer-field' });
+      wrap.append(Object.assign(document.createElement('span'), { textContent: labelTxt }));
+      const sel = document.createElement('select');
+      for (const [v, l] of opts) sel.add(new Option(l, v, v === val, v === val));
+      sel.addEventListener('change', () => { onChange(sel.value); refreshOutputs(); });
+      wrap.append(sel);
+      return wrap;
+    };
+
+    const modeSeg = Object.assign(document.createElement('div'), { className: 'seg-group', role: 'group' });
+    const bSingle = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn seg-btn', textContent: t('ui.integrate.mode_single') });
+    const bCompose = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn seg-btn', textContent: t('ui.integrate.mode_compose') });
+    modeSeg.append(bSingle, bCompose);
+
+    const singleSelWrap = mkSelect(
+      t('ui.integrate.widget_label'),
+      INTEGRER_WIDGET_DEFS.map(d => [d.id, t(d.key)]),
+      st.widget,
+      v => {
+        st.widget = v;
+        if (v === 'live-strip') st.size = 'banner';
+      }
+    );
+
+    const composeWrap = document.createElement('div');
+    composeWrap.className = 'integrer-field';
+    composeWrap.append(Object.assign(document.createElement('span'), { textContent: t('ui.integrate.compose_hint') }));
+    const checks = Object.assign(document.createElement('div'), { className: 'integrer-checks' });
+    for (const id of INTEGRER_COMPOSABLE) {
+      const def = INTEGRER_WIDGET_DEFS.find(d => d.id === id);
+      const lbl = document.createElement('label');
+      const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: st.modules.includes(id) });
+      cb.addEventListener('change', () => {
+        if (cb.checked) { if (!st.modules.includes(id)) st.modules.push(id); }
+        else st.modules = st.modules.filter(x => x !== id);
+        if (!st.modules.length) { st.modules.push('kpis'); cb.checked = true; }
+        refreshOutputs();
+      });
+      lbl.append(cb, document.createTextNode(def ? t(def.key) : id));
+      checks.append(lbl);
+    }
+    composeWrap.append(checks);
+
+    const projOpts = [['', t('ui.integrate.project_auto')]];
+    for (const p of (snips.projects || [])) {
+      projOpts.push([p.slug, `${p.name} (/${p.slug})`]);
+    }
+    const projSel = mkSelect(t('ui.integrate.project_label'), projOpts, st.project, v => { st.project = v; });
+
+    const row1 = Object.assign(document.createElement('div'), { className: 'integrer-field-row' });
+    row1.append(
+      mkSelect(t('ui.integrate.chrome_label'), [
+        ['none', t('ui.integrate.chrome_none')],
+        ['minimal', t('ui.integrate.chrome_minimal')],
+        ['full', t('ui.integrate.chrome_full')],
+      ], st.chrome, v => { st.chrome = v; }),
+      mkSelect(t('ui.integrate.bg_label'), [
+        ['theme', t('ui.integrate.bg_theme')],
+        ['transparent', t('ui.integrate.bg_transparent')],
+      ], st.bg, v => { st.bg = v; }),
+    );
+
+    const themeOpts = [['', t('ui.integrate.theme_current')]];
+    const themeSelEl = $('#select-theme');
+    if (themeSelEl) {
+      for (const opt of [...themeSelEl.options]) themeOpts.push([opt.value, opt.textContent]);
+    }
+    const row2 = Object.assign(document.createElement('div'), { className: 'integrer-field-row' });
+    row2.append(
+      mkSelect(t('ui.integrate.theme_label'), themeOpts, st.theme, v => { st.theme = v; }),
+      mkSelect(t('ui.integrate.density_label'), [
+        ['', t('ui.integrate.density_auto')],
+        ['compact', t('ui.integrate.density_compact')],
+        ['comfort', t('ui.integrate.density_comfort')],
+      ], st.density, v => { st.density = v; }),
+    );
+
+    const tokSel = mkSelect(t('ui.integrate.include_token'), [
+      ['ro', t('ui.integrate.token_ro')],
+      ['none', t('ui.integrate.token_none')],
+      ['session', t('ui.integrate.token_session')],
+    ], st.tokenMode, v => { st.tokenMode = v; });
+
+    const groupField = Object.assign(document.createElement('label'), { className: 'integrer-field' });
+    groupField.append(Object.assign(document.createElement('span'), { textContent: t('ui.integrate.group_label') }));
+    const groupInput = Object.assign(document.createElement('input'), {
+      type: 'text',
+      value: st.group,
+      placeholder: t('ui.integrate.group_ph'),
+    });
+    groupInput.addEventListener('input', () => { st.group = groupInput.value.trim(); refreshOutputs(); });
+    groupField.append(groupInput);
+
+    const toggles = Object.assign(document.createElement('div'), { className: 'integrer-toggles-row' });
+    const mkCb = (lbl, checked, onChange) => {
+      const l = document.createElement('label');
+      const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked });
+      cb.addEventListener('change', () => { onChange(cb.checked); refreshOutputs(); });
+      l.append(cb, document.createTextNode(lbl));
+      return l;
+    };
+    toggles.append(
+      mkCb(t('ui.integrate.readonly_label'), st.readonly, v => { st.readonly = v; }),
+      mkCb(t('ui.integrate.autoresize_label'), st.autoResize, v => { st.autoResize = v; }),
+    );
+
+    left.append(modeSeg, singleSelWrap, composeWrap, projSel, row1, row2, tokSel, groupField, toggles);
+
+    // Live interactive preview + 4 code output tabs
+    const previewBox = Object.assign(document.createElement('div'), { className: 'integrer-preview-box' });
+    const previewBar = Object.assign(document.createElement('div'), { className: 'integrer-preview-bar' });
+    const previewTitle = Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.preview_title') });
+    const previewActs = Object.assign(document.createElement('div'), { className: 'mini-actions' });
+    const sizeSel = document.createElement('select');
+    sizeSel.className = 'select-compact';
+    for (const [k, tk] of [
+      ['card', 'ui.integrate.size_card'],
+      ['sidebar', 'ui.integrate.size_sidebar'],
+      ['portrait', 'ui.integrate.size_portrait'],
+      ['wide', 'ui.integrate.size_wide'],
+      ['banner', 'ui.integrate.size_banner'],
+    ]) {
+      sizeSel.add(new Option(t(tk), k, k === st.size, k === st.size));
+    }
+    const openFullA = Object.assign(document.createElement('a'), {
+      className: 'mini-btn',
+      target: '_blank',
+      rel: 'noopener',
+      textContent: '↗ ' + t('ui.integrate.open_preview'),
+    });
+    previewActs.append(sizeSel, openFullA);
+    previewBar.append(previewTitle, previewActs);
+
+    const previewStage = Object.assign(document.createElement('div'), { className: 'integrer-preview-stage' });
+    const previewFrame = Object.assign(document.createElement('iframe'), {
+      className: 'integrer-preview-frame',
+      title: t('ui.integrate.preview_title'),
+    });
+    previewFrame.setAttribute('allow', 'clipboard-write');
+    previewStage.append(previewFrame);
+    previewBox.append(previewBar, previewStage);
+
+    const fmtTabs = Object.assign(document.createElement('div'), { className: 'integrer-tabs', role: 'tablist' });
+    const codeCard = Object.assign(document.createElement('div'), { className: 'integrer-item' });
+    const codeTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
+    const codeTitle = document.createElement('strong');
+    const bCopyCode = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy') });
+    const codePre = Object.assign(document.createElement('pre'), { className: 'integrer-pre' });
+    codeTop.append(codeTitle, bCopyCode);
+    codeCard.append(codeTop, codePre);
+    right.append(previewBox, fmtTabs, codeCard);
+
+    let fmtSections = [];
+    const buildSnippetUrl = (forPreview = false) => {
+      const p = new URLSearchParams();
+      p.set('embed', '1');
+      if (forPreview) {
+        if (JETON) p.set('t', JETON);
+      } else if (st.tokenMode === 'ro') {
+        p.set('t', snips.readOnlyToken || 'YOUR_READONLY_TOKEN');
+      } else if (st.tokenMode === 'session' && JETON) {
+        p.set('t', JETON);
+      }
+      if (st.mode === 'compose') p.set('modules', st.modules.join(','));
+      else p.set('widget', st.widget);
+      if (st.project) p.set('project', st.project);
+      if (st.chrome) p.set('chrome', st.chrome);
+      if (st.bg === 'transparent') p.set('bg', 'transparent');
+      if (st.theme) p.set('theme', st.theme);
+      if (st.density) p.set('density', st.density);
+      if (st.readonly) p.set('readonly', '1');
+      if (st.group) p.set('group', st.group);
+      return `${baseOrigin}/?${p.toString()}`;
+    };
+
+    const showFmt = idx => {
+      integrerFmtTab = idx;
+      const sec = fmtSections[idx];
+      for (const [i, btn] of [...fmtTabs.children].entries()) btn.setAttribute('aria-selected', String(i === idx));
+      if (sec) {
+        codeTitle.textContent = sec.titre;
+        codePre.textContent = sec.val;
+      }
+    };
+
+    let lastPreviewUrl = '';
+    const refreshOutputs = () => {
+      const isCompose = st.mode === 'compose';
+      bSingle.setAttribute('aria-pressed', String(!isCompose));
+      bCompose.setAttribute('aria-pressed', String(isCompose));
+      singleSelWrap.hidden = isCompose;
+      composeWrap.hidden = !isCompose;
+
+      const sz = INTEGRER_SIZE_PRESETS[st.size] || INTEGRER_SIZE_PRESETS.card;
+      const pubUrl = buildSnippetUrl(false);
+      const prevUrl = buildSnippetUrl(true);
+      previewFrame.style.width = sz.w;
+      previewFrame.style.height = sz.h;
+      if (prevUrl !== lastPreviewUrl) {
+        lastPreviewUrl = prevUrl;
+        previewFrame.src = prevUrl;
+      }
+      openFullA.href = prevUrl;
+
+      const tokVal = st.tokenMode === 'ro' ? (snips.readOnlyToken || 'YOUR_READONLY_TOKEN') : (st.tokenMode === 'session' ? JETON : '');
+      const wcAttrs = [
+        `src="${baseOrigin}"`,
+        tokVal ? `token="${tokVal}"` : '',
+        isCompose ? `modules="${st.modules.join(',')}"` : `widget="${st.widget}"`,
+        st.project ? `project="${st.project}"` : '',
+        st.chrome ? `chrome="${st.chrome}"` : '',
+        st.bg === 'transparent' ? 'bg="transparent"' : '',
+        st.theme ? `theme="${st.theme}"` : '',
+        st.density ? `density="${st.density}"` : '',
+        st.readonly ? 'readonly' : '',
+        st.group ? `group="${st.group}"` : '',
+        st.autoResize ? 'auto-resize' : '',
+        `height="${sz.h}"`,
+      ].filter(Boolean).join(' ');
+
+      const jsOpts = {
+        src: baseOrigin,
+        ...(tokVal ? { token: tokVal } : {}),
+        ...(isCompose ? { modules: st.modules.join(',') } : { widget: st.widget }),
+        ...(st.project ? { project: st.project } : {}),
+        chrome: st.chrome,
+        ...(st.bg === 'transparent' ? { bg: 'transparent' } : {}),
+        ...(st.theme ? { theme: st.theme } : {}),
+        ...(st.density ? { density: st.density } : {}),
+        ...(st.readonly ? { readonly: true } : {}),
+        ...(st.group ? { group: st.group } : {}),
+        ...(st.autoResize ? { autoResize: true } : {}),
+        height: sz.h,
+      };
+
+      const iframeSnippet = `<iframe src="${pubUrl}" style="width:${sz.w};height:${sz.h};border:0;border-radius:12px${st.bg === 'transparent' ? ';background:transparent' : ''}" allow="clipboard-write"></iframe>`;
+      const wcSnippet = `<script src="${baseOrigin}/embed.js" defer></script>\n<rebound-widget ${wcAttrs}></rebound-widget>`;
+      const jsSnippet = `<div id="rebound-slot"></div>\n<script src="${baseOrigin}/embed.js"></script>\n<script>\n  const ctrl = ReboundEmbed.mount('#rebound-slot', ${JSON.stringify(jsOpts, null, 2)});\n</script>`;
+
+      fmtSections = [
+        { titre: t('ui.integrate.fmt_wc'), val: wcSnippet },
+        { titre: t('ui.integrate.fmt_iframe'), val: iframeSnippet },
+        { titre: t('ui.integrate.fmt_js'), val: jsSnippet },
+        { titre: t('ui.integrate.fmt_url'), val: pubUrl },
+      ];
+      if (integrerFmtTab >= fmtSections.length) integrerFmtTab = 0;
+      if (fmtTabs.children.length !== fmtSections.length) {
+        fmtTabs.replaceChildren(...fmtSections.map((sec, idx) => {
+          const b = Object.assign(document.createElement('button'), { type: 'button', role: 'tab', className: 'integrer-tab-btn', textContent: sec.titre });
+          b.addEventListener('click', () => showFmt(idx));
+          return b;
+        }));
+      }
+      showFmt(integrerFmtTab);
+    };
+
+    bSingle.addEventListener('click', () => { st.mode = 'single'; refreshOutputs(); });
+    bCompose.addEventListener('click', () => { st.mode = 'compose'; refreshOutputs(); });
+    sizeSel.addEventListener('change', () => { st.size = sizeSel.value; refreshOutputs(); });
+    bCopyCode.addEventListener('click', () => { const sec = fmtSections[integrerFmtTab]; if (sec) copyText(sec.val, bCopyCode); });
+
+    grid.append(left, right);
+    catBody.replaceChildren(grid);
+    refreshOutputs();
+  };
+
+  const renderServersPane = () => {
+    const portNum = snips.uiConfiguredPort || snips.uiPort || 9490;
+    const roTok = snips.readOnlyToken || 'YOUR_READONLY_TOKEN';
+    const base = `http://127.0.0.1:${portNum}`;
+
+    // 1. Read-only token manager
+    const roBox = Object.assign(document.createElement('div'), { className: 'integrer-ro-box' });
+    const roRow = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
+    const roTitle = Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.ro_section') });
+    const roActs = Object.assign(document.createElement('div'), { className: 'mini-actions' });
+    const bGen = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn principal',
+      textContent: snips.hasReadOnlyToken ? t('ui.integrate.ro_rotate') : t('ui.integrate.ro_generate'),
+    });
+    const bCopyRo = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn',
+      textContent: t('ui.integrate.copy'),
+      hidden: !snips.hasReadOnlyToken,
+    });
+    const bRevoke = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn danger',
+      textContent: t('ui.integrate.ro_revoke'),
+      hidden: !snips.hasReadOnlyToken,
+    });
+    bGen.addEventListener('click', async () => {
+      const r = await api('action', { nom: 'generer-jeton-lecture' }).catch(e => ({ ok: false, message: e.message }));
+      toast(r.message || 'OK', !r.ok);
+      if (r.ok) { snips.readOnlyToken = r.token; snips.hasReadOnlyToken = true; renderServersPane(); }
+    });
+    bCopyRo.addEventListener('click', () => copyText(snips.readOnlyToken || '', bCopyRo));
+    bRevoke.addEventListener('click', async () => {
+      const r = await api('action', { nom: 'revoquer-jeton-lecture' }).catch(e => ({ ok: false, message: e.message }));
+      toast(r.message || 'OK', !r.ok);
+      if (r.ok) { snips.readOnlyToken = ''; snips.hasReadOnlyToken = false; renderServersPane(); }
+    });
+    roActs.append(bGen, bCopyRo, bRevoke);
+    roRow.append(roTitle, roActs);
+    const roDesc = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: t('ui.integrate.ro_desc') });
+    const roCode = Object.assign(document.createElement('code'), {
+      className: 'integrer-token-code',
+      textContent: snips.hasReadOnlyToken ? snips.readOnlyToken : t('ui.integrate.ro_absent'),
+    });
+    roBox.append(roRow, roDesc, roCode);
+
+    // 2. Live UI server / origins config editor
+    const netBox = Object.assign(document.createElement('div'), { className: 'integrer-net-box' });
+    netBox.append(Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.net_section') }));
+    const netGrid = Object.assign(document.createElement('div'), { className: 'integrer-net-grid' });
+    const mkInp = (lbl, val, ph = '', ty = 'text') => {
+      const wrap = Object.assign(document.createElement('label'), { className: 'integrer-field' });
+      wrap.append(Object.assign(document.createElement('span'), { textContent: lbl }));
+      const inp = Object.assign(document.createElement('input'), { type: ty, value: val || '', placeholder: ph });
+      wrap.append(inp);
+      return { wrap, inp };
+    };
+    const fPort = mkInp(t('ui.integrate.net_port'), String(snips.uiConfiguredPort || 0), '9490', 'number');
+    const fHost = mkInp(t('ui.integrate.net_host'), snips.uiHost || '127.0.0.1', '127.0.0.1');
+    const fEmbed = mkInp(t('ui.integrate.net_embed_origins'), snips.embedOrigins || '', 'https://dash.example.com');
+    const fCors = mkInp(t('ui.integrate.net_cors_origins'), snips.corsOrigins || '', 'https://dash.example.com');
+    const fHosts = mkInp(t('ui.integrate.net_allowed_hosts'), snips.allowedHosts || '', 'rebound.example.com');
+    netGrid.append(fPort.wrap, fHost.wrap, fEmbed.wrap, fCors.wrap, fHosts.wrap);
+    const bSaveNet = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.net_save') });
+    const restartHint = Object.assign(document.createElement('small'), { className: 'doux', hidden: true, textContent: t('ui.integrate.net_restart_hint') });
+    bSaveNet.addEventListener('click', async () => {
+      const r = await api('action', {
+        nom: 'sauver-embed-config',
+        port: Number(fPort.inp.value || 0),
+        host: fHost.inp.value.trim() || '127.0.0.1',
+        embedOrigins: fEmbed.inp.value,
+        corsOrigins: fCors.inp.value,
+        allowedHosts: fHosts.inp.value,
+      }).catch(e => ({ ok: false, message: e.message }));
+      toast(r.message || 'OK', !r.ok);
+      if (r.ok) {
+        snips.uiConfiguredPort = Number(fPort.inp.value || 0);
+        snips.uiHost = fHost.inp.value.trim() || '127.0.0.1';
+        snips.embedOrigins = fEmbed.inp.value;
+        snips.corsOrigins = fCors.inp.value;
+        snips.allowedHosts = fHosts.inp.value;
+        restartHint.hidden = !r.restartRequired;
+      }
+    });
+    const netFoot = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
+    netFoot.append(bSaveNet, restartHint);
+    netBox.append(netGrid, netFoot);
+
+    // 3. Ready-to-paste templates for dashboards, reverse proxies & Linux/macOS bars/daemons
+    const templates = [
+      {
+        titre: t('ui.integrate.srv_api'),
+        val: `# JSON summary (polling)\ncurl -H "Authorization: Bearer ${roTok}" "${base}/api/widgets/summary"\n\n# Live Server-Sent Events (SSE)\ncurl -N "${base}/api/events?t=${roTok}"\n\n# Headless fixed-port UI server (Linux / macOS / Windows)\nrebound-mcp ui --no-browser --port ${portNum} --embed-origins "https://dash.example.com" --cors-origins "https://dash.example.com" --allowed-hosts "rebound.example.com"`,
+      },
+      {
+        titre: t('ui.integrate.srv_homepage'),
+        val: `# Homepage (services.yaml) - customapi widget\n- rebound-mcp:\n    icon: mdi-robot\n    href: ${base}/?embed=1&widget=studio&t=${roTok}\n    widget:\n      type: customapi\n      url: ${base}/api/widgets/summary\n      headers:\n        X-Token: ${roTok}\n      mappings:\n        - field: activeProjects\n          label: Projects\n        - field: activeAgents\n          label: Live Agents\n        - field: totalCalls\n          label: Calls`,
+      },
+      {
+        titre: t('ui.integrate.srv_caddy'),
+        val: `rebound.example.com {\n  reverse_proxy 127.0.0.1:${portNum} {\n    header_up Host {host}\n  }\n}\n# Add rebound.example.com to Allowed hosts above.`,
+      },
+      {
+        titre: t('ui.integrate.srv_nginx'),
+        val: `server {\n  listen 443 ssl;\n  server_name rebound.example.com;\n  location / {\n    proxy_pass http://127.0.0.1:${portNum};\n    proxy_set_header Host $host;\n    proxy_http_version 1.1;\n    proxy_set_header Connection "";\n    proxy_buffering off;\n  }\n}`,
+      },
+      {
+        titre: t('ui.integrate.srv_tailscale'),
+        val: `# Serve widgets privately on your tailnet (HTTPS, zero config)\ntailscale serve --bg ${portNum}\n# Add your *.ts.net hostname to Allowed hosts & Embed origins above.`,
+      },
+      {
+        titre: t('ui.integrate.srv_systemd'),
+        val: `# ~/.config/systemd/user/rebound-mcp-ui.service\n[Unit]\nDescription=rebound-mcp Modular UI & Widget Server\nAfter=network.target\n\n[Service]\nExecStart=%h/.local/bin/rebound-mcp ui --no-browser --port ${portNum}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n# Enable: systemctl --user enable --now rebound-mcp-ui`,
+      },
+      {
+        titre: t('ui.integrate.srv_launchd'),
+        val: `<!-- ~/Library/LaunchAgents/com.reboundmcp.ui.plist -->\n<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n  <key>Label</key><string>com.reboundmcp.ui</string>\n  <key>ProgramArguments</key><array>\n    <string>/usr/local/bin/rebound-mcp</string>\n    <string>ui</string><string>--no-browser</string><string>--port</string><string>${portNum}</string>\n  </array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n</dict></plist>`,
+      },
+      {
+        titre: t('ui.integrate.srv_waybar'),
+        val: `// ~/.config/waybar/config.jsonc\n"custom/rebound": {\n  "exec": "curl -sf -H 'X-Token: ${roTok}' '${base}/api/widgets/summary' | jq -c '{text: (\\"MCP \\" + (.activeProjects|tostring) + \\" (\\" + (.activeAgents|tostring) + \\")\\"), tooltip: (.projects|map(.name + \\": \\" + (if .active then \\"ON\\" else \\"OFF\\" end))|join(\\"\\\\n\\"))}'",\n  "return-type": "json",\n  "interval": 5\n}`,
+      },
+      {
+        titre: t('ui.integrate.srv_swiftbar'),
+        val: `#!/usr/bin/env bash\n# Save as rebound-mcp.5s.sh in your SwiftBar plugins folder (chmod +x)\nJSON=$(curl -sf -H "X-Token: ${roTok}" "${base}/api/widgets/summary" || echo '{}')\nACT=$(echo "$JSON" | jq -r '.activeProjects // 0')\nAG=$(echo "$JSON" | jq -r '.activeAgents // 0')\necho "MCP \${ACT} (\${AG})"\necho "---"\necho "Open Studio | href=${base}/?t=${roTok}"`,
+      },
+    ];
+    if (integrerSrvTab >= templates.length) integrerSrvTab = 0;
+    const srvTabs = Object.assign(document.createElement('div'), { className: 'integrer-tabs', role: 'tablist' });
+    const srvCard = Object.assign(document.createElement('div'), { className: 'integrer-item' });
+    const srvTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
+    const srvTitle = document.createElement('strong');
+    const bCopySrv = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy') });
+    const srvPre = Object.assign(document.createElement('pre'), { className: 'integrer-pre' });
+    srvTop.append(srvTitle, bCopySrv);
+    srvCard.append(srvTop, srvPre);
+    const showSrv = idx => {
+      integrerSrvTab = idx;
+      const tpl = templates[idx];
+      for (const [i, btn] of [...srvTabs.children].entries()) btn.setAttribute('aria-selected', String(i === idx));
+      srvTitle.textContent = tpl.titre;
+      srvPre.textContent = tpl.val;
+    };
+    bCopySrv.addEventListener('click', () => copyText(templates[integrerSrvTab].val, bCopySrv));
+    srvTabs.replaceChildren(...templates.map((tpl, idx) => {
+      const b = Object.assign(document.createElement('button'), { type: 'button', role: 'tab', className: 'integrer-tab-btn', textContent: tpl.titre });
+      b.addEventListener('click', () => showSrv(idx));
+      return b;
+    }));
+    showSrv(integrerSrvTab);
+    catBody.replaceChildren(roBox, netBox, srvTabs, srvCard);
+  };
+
+  const showCat = idx => {
+    integrerCatActive = idx;
+    for (const [i, b] of [...catRow.children].entries()) b.setAttribute('aria-selected', String(i === idx));
+    if (idx === 0) renderMcpPane();
+    else if (idx === 1) renderWidgetsPane();
+    else renderServersPane();
+  };
+  catRow.replaceChildren(...catDefs.map((lbl, idx) => {
+    const b = Object.assign(document.createElement('button'), { type: 'button', role: 'tab', className: 'integrer-cat-btn', textContent: lbl });
+    b.addEventListener('click', () => showCat(idx));
     return b;
   }));
-  cont.replaceChildren(tabsRow, card);
-  afficherTab(integrerOngletActif);
+  cont.replaceChildren(catRow, catBody);
+  showCat(integrerCatActive);
+}
+
+// ---- Modular Embed Runtime (?widget=<id>, ?modules=a,b,c, postMessage bridge, auto-resize) ----
+function emettreEmbedEvent(type, payload = {}) {
+  if (!EMBED_MODE || window.parent === window) return;
+  try {
+    window.parent.postMessage({ type, group: URL_GROUP || undefined, ...payload }, '*');
+  } catch {}
+}
+
+function majEmbedMiniBar(m) {
+  if (URL_CHROME !== 'minimal') return;
+  const titleEl = $('#embed-mini-title');
+  const dotEl = $('#embed-mini-dot');
+  const roEl = $('#embed-mini-ro');
+  const selEl = $('#embed-mini-select');
+  const openEl = $('#embed-mini-open');
+  if (roEl) roEl.hidden = !readOnlyAuthMode;
+  if (openEl) openEl.href = location.origin + '/?tab=' + encodeURIComponent(ongletActuel || 'studio');
+  if (!m) return;
+  if (titleEl) titleEl.textContent = m.enMarche ? nomDossier(m.dossier) : 'rebound-mcp';
+  if (dotEl) dotEl.style.background = m.enMarche ? 'var(--ok)' : 'var(--off)';
+  const insts = m.instances || [];
+  if (selEl) {
+    selEl.hidden = insts.length < 2;
+    if (insts.length >= 2) {
+      const sig = insts.map(i => `${i.port}:${i.dossier}`).join('|');
+      if (selEl.dataset.sig !== sig) {
+        selEl.dataset.sig = sig;
+        selEl.replaceChildren(...insts.map(i => new Option(nomDossier(i.dossier), String(i.port), i.port === instancePort, i.port === instancePort)));
+      } else {
+        selEl.value = String(instancePort);
+      }
+      if (!selEl._bound) {
+        selEl._bound = true;
+        selEl.addEventListener('change', () => {
+          const p = Number(selEl.value);
+          if (p && p !== instancePort) {
+            instancePort = p;
+            resetVueStudio();
+            sonder();
+            sonderScene();
+            emettreEmbedEvent('rebound:project-change', { port: p });
+          }
+        });
+      }
+    }
+  }
+}
+
+let composerMounted = false;
+function activerCompositionModules(mods) {
+  if (composerMounted || !mods.length) return;
+  composerMounted = true;
+  document.body.classList.add('widget-compose');
+  const grid = $('#embed-composer-grid');
+  if (!grid) return;
+  grid.hidden = false;
+  if (URL_LAYOUT === 'cols') grid.classList.add('layout-cols');
+  else if (URL_LAYOUT === 'rows') grid.classList.add('layout-rows');
+
+  const mountMap = {
+    'live-strip': { el: '#mcp-direct', title: 'ui.integrate.w_live_strip', cls: 'mod-compact' },
+    kpis: { el: '#mcp-kpis', title: 'ui.integrate.w_kpis', cls: 'mod-compact' },
+    projects: { el: '#carte-permanentes', title: 'ui.integrate.w_projects', cls: '' },
+    editor: { el: '#cadre-editeur', title: 'ui.integrate.w_editor', cls: 'mod-tall' },
+    tree: { el: '#pane-arbre', title: 'ui.integrate.w_tree', cls: '' },
+    terminal: { el: '#pane-terminal', title: 'ui.integrate.w_terminal', cls: '' },
+    preview: { el: '[data-insp-panneau="apercu"]', title: 'ui.integrate.w_preview', cls: 'mod-tall', unhide: true },
+    activity: { el: '[data-insp-panneau="activite"]', title: 'ui.integrate.w_activity', cls: '', unhide: true },
+    changes: { el: '[data-insp-panneau="changements"]', title: 'ui.integrate.w_changes', cls: '', unhide: true },
+    permissions: { el: '#carte-seance-perms', title: 'ui.integrate.w_permissions', cls: '' },
+    calls: { el: '#bloc-seance-appels', title: 'ui.integrate.w_calls', cls: '' },
+  };
+  const frag = document.createDocumentFragment();
+  for (const id of mods) {
+    const spec = mountMap[id];
+    if (!spec) continue;
+    const node = $(spec.el);
+    if (!node) continue;
+    if (spec.unhide) node.hidden = false;
+    const card = Object.assign(document.createElement('div'), { className: `embed-mod-card ${spec.cls || ''}`.trim() });
+    if (URL_CHROME !== 'none') {
+      const head = Object.assign(document.createElement('div'), { className: 'embed-mod-head', textContent: t(spec.title) });
+      card.append(head);
+    }
+    const body = Object.assign(document.createElement('div'), { className: 'embed-mod-body' });
+    body.append(node);
+    card.append(body);
+    frag.append(card);
+  }
+  grid.replaceChildren(frag);
+}
+
+function appliquerModeEmbedModulaire() {
+  if (URL_MODULES.length) {
+    ouvrirOnglet('studio', false);
+    activerCompositionModules(URL_MODULES);
+    return;
+  }
+  if (!URL_WIDGET || URL_WIDGET === 'full') return;
+
+  const studioWidgets = new Set(['studio', 'editor', 'terminal', 'tree', 'preview', 'activity', 'changes', 'live-strip', 'multi']);
+  const sessionWidgets = new Set(['kpis', 'permissions', 'calls']);
+
+  if (URL_WIDGET === 'doctor') {
+    ouvrirOnglet('lancer', false);
+    document.body.classList.add('widget-single', 'widget-doctor');
+    ouvrirModalDoctor();
+    return;
+  }
+  if (URL_WIDGET === 'projects') {
+    ouvrirOnglet('lancer', false);
+    document.body.classList.add('widget-single', 'widget-projects');
+    return;
+  }
+  if (sessionWidgets.has(URL_WIDGET)) {
+    ouvrirOnglet('seance', false);
+    document.body.classList.add('widget-single', `widget-${URL_WIDGET}`);
+    return;
+  }
+  if (studioWidgets.has(URL_WIDGET)) {
+    ouvrirOnglet('studio', false);
+    if (URL_WIDGET !== 'studio') {
+      document.body.classList.add('widget-single', `widget-${URL_WIDGET}`);
+    }
+    if (URL_WIDGET === 'preview') ongletInspecteur = 'apercu';
+    else if (URL_WIDGET === 'activity') ongletInspecteur = 'activite';
+    else if (URL_WIDGET === 'changes') ongletInspecteur = 'changements';
+    else if (URL_WIDGET === 'multi') {
+      vueMultiPref = true;
+      if (['grid', 'cols', 'rows'].includes(URL_LAYOUT)) vueMultiLayout = URL_LAYOUT;
+      basculerVueMulti(true, false);
+    }
+    if (URL_PANES) {
+      const set = new Set(URL_PANES.split(',').map(s => s.trim()));
+      voirArbre = set.has('tree') || set.has('files');
+      voirTerminal = set.has('terminal');
+      voirFil = set.has('inspector') || set.has('preview') || set.has('activity') || set.has('changes');
+    }
+    majDispositionStudio();
+    majGeometrieViewport();
+  }
+}
+
+function brancherPostMessageEmbed() {
+  if (!EMBED_MODE) return;
+  let lastH = 0;
+  const pushHeight = () => {
+    const h = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+    if (Math.abs(h - lastH) > 4) {
+      lastH = h;
+      emettreEmbedEvent('rebound:resize', { height: h });
+    }
+  };
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => requestAnimationFrame(pushHeight));
+    ro.observe(document.body);
+  }
+  setTimeout(() => {
+    emettreEmbedEvent('rebound:ready', { widget: URL_WIDGET || (URL_MODULES.length ? URL_MODULES.join(',') : 'full') });
+    pushHeight();
+  }, 150);
+
+  window.addEventListener('message', ev => {
+    const d = ev && ev.data;
+    if (!d || typeof d !== 'object' || typeof d.type !== 'string' || !d.type.startsWith('rebound:')) return;
+    if (d.type === 'rebound:open-file' && typeof d.path === 'string' && d.path) {
+      ouvrirFichierParChemin(d.path);
+    } else if (d.type === 'rebound:set-project') {
+      if (typeof d.port === 'number' && d.port > 0 && d.port !== instancePort) {
+        instancePort = d.port;
+        resetVueStudio();
+        sonder();
+        sonderScene();
+      } else if (typeof d.project === 'string' && d.project.trim()) {
+        embedProjectPending = d.project.trim();
+        sonder();
+      }
+    } else if (d.type === 'rebound:set-theme' && typeof d.theme === 'string' && d.theme) {
+      appliquerTheme(d.theme);
+    } else if (d.type === 'rebound:set-lang' && (d.lang === 'fr' || d.lang === 'en')) {
+      langue = d.lang;
+      appliquerTraductions();
+    } else if (d.type === 'rebound:set-panes' && d.panes && typeof d.panes === 'object') {
+      if (typeof d.panes.tree === 'boolean') voirArbre = d.panes.tree;
+      if (typeof d.panes.terminal === 'boolean') voirTerminal = d.panes.terminal;
+      if (typeof d.panes.inspector === 'boolean') voirFil = d.panes.inspector;
+      majDispositionStudio();
+    }
+  });
 }
 
 function setFiltreAppels(mode, memoriser = true) {
@@ -7743,6 +8580,10 @@ function majBarrePorteeReglages(cfg) {
 async function chargerConfig() {
   const endpoint = reglagesProjet ? `config?project=${encodeURIComponent(reglagesProjet)}` : 'config';
   const cfg = await api(endpoint);
+  if (cfg && cfg.readOnlyAuth) {
+    readOnlyAuthMode = true;
+    document.body.classList.add('embed-readonly');
+  }
   appVersion = cfg.version || appVersion || '';
   aFfmpeg = cfg.ffmpeg;
   if (!URL_LANG && cfg.langue) { langue = cfg.langue; localStorage.setItem('langue', langue); }
@@ -8795,14 +9636,18 @@ async function chargerConfig() {
     };
 
     TEXTES = await fetch('./textes.json').then(r => r.json());
-    await chargerConfig(); await sonder();
+    await chargerConfig();
+    appliquerModeEmbedModulaire();
+    brancherPostMessageEmbed();
+    await sonder();
     chargerEnv(false).then(() => {
       if (!onboardingAutoChecked && !onboardingDone && !EMBED_MODE && !URL_TAB) {
         onboardingAutoChecked = true;
         ouvrirGuide(false);
       }
     });
-    setInterval(() => { if (!document.hidden) sonder(); }, 4000);
+    const basePoll = URL_POLL_MS > 0 ? URL_POLL_MS : 4000;
+    setInterval(() => { if (!document.hidden) sonder(); }, basePoll);
     let sondeScene = false, sceneTimer = null, directTimer = null, dernierActifTs = Date.now();
     async function declencherSondeScene() {
       if (sondeScene || document.hidden) return;

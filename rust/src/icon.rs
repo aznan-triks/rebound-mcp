@@ -20,7 +20,14 @@ pub struct ResolvedIcon {
     pub bytes: Vec<u8>,
     pub mime: &'static str,
     pub ext: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub is_project: bool,
+}
+
+/// Returns the default embedded 256px PNG frame for desktop launchers (Linux hicolor icon, etc.).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub fn default_png_256() -> Option<Vec<u8>> {
+    extract_png_from_ico(DEFAULT_ICO, 256)
 }
 
 pub fn is_public_icon_path(pathname: &str) -> bool {
@@ -200,10 +207,56 @@ pub fn extract_png_from_ico(ico: &[u8], preferred_size: u32) -> Option<Vec<u8>> 
     best.map(|(_, s)| s.to_vec())
 }
 
-/// Resolve a custom icon from the project folder (Windows `desktop.ini` or conventional icon files).
+/// Parse KDE/Dolphin `.directory` file (`[Desktop Entry]` -> `Icon=<path>`) on Linux/Unix.
+fn parse_linux_directory_icon_path(project_root: &Path) -> Option<PathBuf> {
+    let dir_file = project_root.join(".directory");
+    let text = fs::read_to_string(&dir_file).ok()?;
+    let mut in_entry = false;
+    let mut icon_val: Option<String> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim();
+            in_entry = sec.eq_ignore_ascii_case("Desktop Entry");
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("Icon") && !v.trim().is_empty() {
+                icon_val = Some(v.trim().trim_matches('"').to_string());
+                break;
+            }
+        }
+    }
+    let clean = icon_val?;
+    let expanded = if let Some(rest) = clean.strip_prefix("~/") {
+        crate::config::user_home().join(rest)
+    } else {
+        let p = PathBuf::from(&clean);
+        if p.is_absolute() {
+            p
+        } else {
+            project_root.join(p)
+        }
+    };
+    mime_and_ext_for_path(&expanded)?;
+    expanded.is_file().then_some(expanded)
+}
+
+/// Resolve a custom icon from the project folder (Windows `desktop.ini`, Linux `.directory`, or conventional icon files).
 pub fn resolve_project_icon(project_root: &Path) -> Option<ResolvedIcon> {
     if let Some(ini_icon) = parse_desktop_ini_icon_path(project_root) {
         if let Some(ic) = read_icon_file(&ini_icon) {
+            return Some(ic);
+        }
+    }
+    if let Some(dir_icon) = parse_linux_directory_icon_path(project_root) {
+        if let Some(ic) = read_icon_file(&dir_icon) {
             return Some(ic);
         }
     }
@@ -472,6 +525,24 @@ mod tests {
         assert!(ic3.is_project);
         assert_eq!(ic3.bytes, fake_svg);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_directory_icon_is_resolved() {
+        let dir = temp_dir("kde-dir");
+        let fake_png = b"\x89PNG\r\n\x1a\nkde-folder-icon";
+        fs::write(dir.join("custom-folder.png"), fake_png).unwrap();
+        fs::write(
+            dir.join(".directory"),
+            "[Desktop Entry]\nIcon=./custom-folder.png\n",
+        )
+        .unwrap();
+        let ic = resolve_http_icon(&dir, "/favicon.ico");
+        assert!(ic.is_project);
+        assert_eq!(ic.mime, "image/png");
+        assert_eq!(ic.bytes, fake_png);
+        assert!(default_png_256().is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 }

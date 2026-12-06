@@ -86,6 +86,22 @@
   <div class="alerte" id="alerte" hidden></div>
   <div class="bandeau-acces" id="bandeau-acces" hidden role="region" aria-live="polite"></div>
 
+  <!-- Minimal header bar for modular embeds (?embed=1&chrome=minimal) -->
+  <div class="embed-mini-bar" id="embed-mini-bar" hidden>
+    <div class="embed-mini-left">
+      <span class="inst-dot" id="embed-mini-dot" aria-hidden="true"></span>
+      <strong class="embed-mini-title" id="embed-mini-title">rebound-mcp</strong>
+      <span class="embed-mini-ro" id="embed-mini-ro" hidden data-t="ui.integrate.embed_readonly_badge">Read-only</span>
+    </div>
+    <div class="embed-mini-right">
+      <select id="embed-mini-select" class="select-compact" hidden data-t-aria-label="ui.proj.select_active" aria-label="Active project"></select>
+      <a class="mini-btn mini-ico" id="embed-mini-open" target="_blank" rel="noopener" data-t-title="ui.integrate.open_preview" title="Open full Studio">↗</a>
+    </div>
+  </div>
+
+  <!-- Dynamic modular composition grid (?modules=kpis,activity,terminal) -->
+  <section class="embed-composer-grid" id="embed-composer-grid" hidden></section>
+
   <!-- Projects: single project list first, compact add/launch bar below, and sandbox maintenance drawer -->
   <section class="panneau" data-panneau="lancer" hidden>
     <div class="sans-docker-bandeau" id="bandeau-sans-docker" hidden>
@@ -281,6 +297,16 @@
 
       <!-- Full-width live tool activity strip -->
       <div class="direct direct-studio si-mcp" id="mcp-direct"></div>
+
+      <!-- Compact / Portrait Studio pane switcher (shown automatically on narrow, square & portrait windows) -->
+      <div class="studio-narrow-tabs" id="studio-narrow-tabs" role="tablist" hidden>
+        <button type="button" role="tab" class="studio-narrow-tab" data-narrow-pane="editor" aria-selected="true" data-t="ui.studio.pane_editor">Code</button>
+        <button type="button" role="tab" class="studio-narrow-tab" data-narrow-pane="files" aria-selected="false" data-t="ui.studio.pane_files">Files</button>
+        <button type="button" role="tab" class="studio-narrow-tab" data-narrow-pane="terminal" aria-selected="false" data-t="ui.studio.pane_terminal">Terminal</button>
+        <button type="button" role="tab" class="studio-narrow-tab" data-narrow-pane="preview" aria-selected="false" data-t="ui.studio.pane_preview">Preview</button>
+        <button type="button" role="tab" class="studio-narrow-tab" data-narrow-pane="activity" aria-selected="false" data-t="ui.studio.pane_activity">Activity</button>
+        <button type="button" role="tab" class="studio-narrow-tab" data-narrow-pane="changes" aria-selected="false" data-t="ui.studio.pane_changes">Changes</button>
+      </div>
 
       <div class="studio-shell" id="studio-shell">
         <div class="studio-haut" id="studio">
@@ -518,8 +544,8 @@
         </div>
       </div>
 
-      <div class="grille-2">
-        <div class="carte">
+      <div class="grille-2" id="seance-grille">
+        <div class="carte" id="carte-seance-perms">
           <h2 data-t="ui.session.permissions">Live permissions</h2>
           <div class="ligne ligne-toggle ligne-info" id="ligne-lecture">
             <label for="mcp-lecture" data-t="ui.session.read_only">Read-only</label>
@@ -557,31 +583,35 @@
           <div class="liste-sessions" id="mcp-sessions"></div>
         </div>
 
-        <div class="carte">
+        <div class="carte" id="carte-seance-historique">
           <h2 data-t="ui.session.history">History</h2>
-          <div class="section-titre-badge">
-            <h3 data-t="ui.session.changes">Recent file changes</h3>
-            <span class="compte-pill" id="changements-compte">0</span>
-            <button type="button" class="mini-btn danger" id="btn-annuler-tout" hidden data-t="ui.session.undo_all" data-t-title="ui.session.undo_all_title" title="Undo all recent file changes in reverse order">↩ Undo all</button>
-          </div>
-          <ul class="details liste-actions" id="mcp-changements"></ul>
-          <div class="entete-filtre-appels">
-            <div class="perm-titre-wrap">
-              <h3 data-t="ui.session.calls">Recent agent calls</h3>
-              <span class="compte-pill" id="appels-compte">0</span>
+          <div class="seance-bloc-changements" id="bloc-seance-changements">
+            <div class="section-titre-badge">
+              <h3 data-t="ui.session.changes">Recent file changes</h3>
+              <span class="compte-pill" id="changements-compte">0</span>
+              <button type="button" class="mini-btn danger" id="btn-annuler-tout" hidden data-t="ui.session.undo_all" data-t-title="ui.session.undo_all_title" title="Undo all recent file changes in reverse order">↩ Undo all</button>
             </div>
-            <div class="filtre-appels-barre">
-              <div class="seg-group" role="group">
-                <button type="button" class="mini-btn seg-btn" id="appels-tous" aria-pressed="true" data-t="ui.session.filter_all">All</button>
-                <button type="button" class="mini-btn seg-btn" id="appels-erreurs" aria-pressed="false" data-t="ui.session.filter_errors">Errors</button>
-                <button type="button" class="mini-btn seg-btn" id="appels-lecture" aria-pressed="false" data-t="ui.session.filter_read">Read</button>
-                <button type="button" class="mini-btn seg-btn" id="appels-ecriture" aria-pressed="false" data-t="ui.session.filter_write">Write</button>
+            <ul class="details liste-actions" id="mcp-changements"></ul>
+          </div>
+          <div class="seance-bloc-appels" id="bloc-seance-appels">
+            <div class="entete-filtre-appels">
+              <div class="perm-titre-wrap">
+                <h3 data-t="ui.session.calls">Recent agent calls</h3>
+                <span class="compte-pill" id="appels-compte">0</span>
               </div>
-              <input type="search" id="filtre-appels" class="input-compact" data-t-placeholder="ui.session.filter_placeholder" placeholder="Tool or path..." autocomplete="off">
-              <button type="button" class="mini-btn" id="btn-export-appels" data-t="ui.session.export_calls" data-t-title="ui.session.export_calls_title" title="Download filtered call log as JSON">⬇ JSON</button>
+              <div class="filtre-appels-barre">
+                <div class="seg-group" role="group">
+                  <button type="button" class="mini-btn seg-btn" id="appels-tous" aria-pressed="true" data-t="ui.session.filter_all">All</button>
+                  <button type="button" class="mini-btn seg-btn" id="appels-erreurs" aria-pressed="false" data-t="ui.session.filter_errors">Errors</button>
+                  <button type="button" class="mini-btn seg-btn" id="appels-lecture" aria-pressed="false" data-t="ui.session.filter_read">Read</button>
+                  <button type="button" class="mini-btn seg-btn" id="appels-ecriture" aria-pressed="false" data-t="ui.session.filter_write">Write</button>
+                </div>
+                <input type="search" id="filtre-appels" class="input-compact" data-t-placeholder="ui.session.filter_placeholder" placeholder="Tool or path..." autocomplete="off">
+                <button type="button" class="mini-btn" id="btn-export-appels" data-t="ui.session.export_calls" data-t-title="ui.session.export_calls_title" title="Download filtered call log as JSON">⬇ JSON</button>
+              </div>
             </div>
+            <ul class="details liste-appels" id="mcp-appels"></ul>
           </div>
-          <ul class="details liste-appels" id="mcp-appels"></ul>
         </div>
       </div>
     </div>
@@ -912,14 +942,13 @@
 </div>
 
 <div class="film-modal-fond" id="modal-integrer" hidden role="dialog" aria-modal="true" aria-labelledby="integrer-titre">
-  <div class="film-modal carte modal-integrer">
+  <div class="film-modal carte modal-integrer modal-integrer-lg">
     <div class="film-modal-entete">
       <h2 id="integrer-titre" data-t="ui.integrate.title">Integrate rebound-mcp anywhere</h2>
       <button type="button" class="mini-btn" id="integrer-fermer" aria-label="Close">✕</button>
     </div>
-    <p class="doux" data-t="ui.integrate.desc">Copy the URL or config snippet for your MCP client, or embed the live Studio inside any interface.</p>
+    <p class="doux" data-t="ui.integrate.desc">Copy the URL or config snippet for your MCP client, or embed modular live widgets inside any dashboard, site, or server.</p>
     <div class="integrer-blocs" id="integrer-blocs"></div>
-    <p class="aide doux" data-t="ui.integrate.embed_hint">To allow an external iframe origin, add it to ui.embedOrigins in config.json.</p>
   </div>
 </div>
 
