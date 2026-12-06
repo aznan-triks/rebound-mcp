@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.13.0] - 2026-12-06
+
+### Added
+
+**Plain words**:
+- **Universal Command Palette (`Ctrl+K`) & File Quick-Open (`Ctrl+P`)**: press `Ctrl+K` (or click the top bar button) to start/stop/restart any project, copy its MCP link, jump to Studio or per-project Settings, toggle Read-only or Shell live, switch language, run Health Check, or download a backup. Press `Ctrl+P` (or type `@`) to open any file in the project tree on demand.
+- **Richer Project Cards**: each project card now shows its custom folder icon (from `desktop.ini` or project favicon/logo), live Git branch badge (`⎇`), 1-click **Restart (`↻`)**, in-place **Rename link (`/slug`)** with live preview, 1-click **Pin favorite (`★`)**, and a direct **Session** button.
+- **Native OS Drag & Drop & Dynamic System Tray**: dropping one or multiple folders (or files) directly onto the desktop app window now receives full OS paths via native WebView drag-and-drop (single folder fills the launch bar; multiple folders batch-add to Projects). The system tray tooltip dynamically shows active project counts/names, and its menu adds **Open Studio**, **Start all projects**, and **Stop all projects**.
+- **Studio, Session & Settings Power-User QoL**: closable Studio file tabs (close button & middle-click), on-demand tree file opening, **Copy path** and **Open in system editor** buttons, `Alt+↑/↓` diff hunk jumping and `Alt+D` Diff/Code toggle, live **Terminal search & Errors-only filter**, batch **Allow all (session) / Deny all** controls for stacked access requests with a dynamic `⚠ (N)` window title badge, **Undo all** changes in reverse order, **Export filtered call log (JSON)**, built-in **Health Check (Doctor)** modal, and 1-click token-free **Config Backup & Restore**.
+
+**Technical**:
+- Added `/api/project-icon`, `/api/doctor`, `/api/config-backup`, `/api/config-restore`, `/api/mcp-annuler-tout`, `redemarrer-permanente`, `renommer-permanente`, `ouvrir-fichier`, `read_git_branch()`, and tray helpers (`tray_status_summary`, `start_all_permanent_from_tray`, `stop_all_permanent_from_tray`) in `rust/src/ui.rs`.
+- Wired `wry::WebViewBuilder::with_drag_drop_handler`, periodic dynamic tray tooltip updates, and new tray menu items (`Open Studio`, `Start all`, `Stop all`) in `rust/src/native_ui.rs`.
+- Added Command Palette, Rename modal, Doctor modal, Backup/Restore, closable editor tabs, terminal filter, batch access bar, dynamic window title, and 90 new balanced FR/EN keys across `interface/index.html`, `interface/app.js`, `interface/app.css`, and `interface/textes.json` (1,384 keys total).
+- Added unit tests in `rust/src/ui.rs` (`read_git_branch_handles_branch_detached_and_worktree`, `strip_sensitive_backup_fields_removes_tokens`) and E2E tests in `test-rust.js`.
+
 ## [3.12.4] - 2026-12-06
 
 ### Added

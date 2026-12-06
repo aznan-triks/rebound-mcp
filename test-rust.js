@@ -636,6 +636,99 @@ async function call(name, args, sessionId = '') {
     JSON.stringify({ scResp, tunHealth: tunResp.health })
   );
 
+  // v3.13.0 QoL endpoints: /api/doctor, /api/config-backup & /api/config-restore, /api/project-icon, renommer-permanente, /api/mcp-annuler-tout, gitBranch
+  const uiDoctor = await fetch(`${uiBase}/api/doctor`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  ok(
+    'UI /api/doctor returns version, configured settings, environment, and nextSteps',
+    typeof uiDoctor.version === 'string' &&
+      typeof uiDoctor.configured?.tunnel === 'string' &&
+      typeof uiDoctor.environment?.os === 'string' &&
+      Array.isArray(uiDoctor.nextSteps),
+    JSON.stringify({ version: uiDoctor.version, configured: uiDoctor.configured })
+  );
+
+  const backupJson = await fetch(`${uiBase}/api/config-backup`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const badRestore = await fetch(`${uiBase}/api/config-restore`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ format: 'wrong' }),
+  }).then(r => r.json());
+  const goodRestore = await fetch(`${uiBase}/api/config-restore`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({
+      format: 'rebound-mcp-backup',
+      version: 1,
+      uiPrefs: { projectsSort: 'port' },
+      projects: [],
+    }),
+  }).then(r => r.json());
+  ok(
+    'UI /api/config-backup omits secrets and /api/config-restore validates format & restores prefs',
+    backupJson.format === 'rebound-mcp-backup' &&
+      !backupJson.config?.token &&
+      !backupJson.config?.adminToken &&
+      (backupJson.projects || []).every(p => !p.token) &&
+      badRestore.ok === false &&
+      goodRestore.ok === true,
+    JSON.stringify({ fmt: backupJson.format, badRestore, goodRestore })
+  );
+
+  // Project icon route (requires token, serves project favicon when folder is known, default otherwise)
+  const qolProjDir = path.join(home, 'qol-proj');
+  fs.mkdirSync(path.join(qolProjDir, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(qolProjDir, '.git', 'HEAD'), 'ref: refs/heads/qol-branch\n');
+  const qolPng = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082', 'hex');
+  fs.writeFileSync(path.join(qolProjDir, 'favicon.png'), qolPng);
+  const addQol = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'ajouter-permanente', dossier: qolProjDir, slug: 'qol-orig', demarrer: false, autostart: false }),
+  }).then(r => r.json());
+  const mcpAfterQolAdd = await fetch(`${uiBase}/api/mcp`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const qolEntry = (mcpAfterQolAdd.permanentes || []).find(p => p.slug === 'qol-orig');
+  const iconNoAuth = await fetch(`${uiBase}/api/project-icon?path=${encodeURIComponent(qolProjDir)}`);
+  const iconWithAuth = await fetch(`${uiBase}/api/project-icon?path=${encodeURIComponent(qolProjDir)}&t=${encodeURIComponent(uiTok)}`);
+  const iconBytes = Buffer.from(await iconWithAuth.arrayBuffer());
+  const renResp = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'renommer-permanente', id: qolEntry?.id || '', slug: 'qol-renamed' }),
+  }).then(r => r.json());
+  await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'supprimer-permanente', id: qolEntry?.id || '' }),
+  });
+  ok(
+    'UI QoL: gitBranch reported, /api/project-icon enforces token & returns project favicon, renommer-permanente updates slug',
+    addQol.ok === true &&
+      qolEntry?.gitBranch === 'qol-branch' &&
+      iconNoAuth.status === 401 &&
+      iconWithAuth.status === 200 &&
+      iconBytes.equals(qolPng) &&
+      renResp.ok === true &&
+      renResp.slug === 'qol-renamed',
+    JSON.stringify({ addQol, gitBranch: qolEntry?.gitBranch, iconNoAuth: iconNoAuth.status, iconLen: iconBytes.length, renResp })
+  );
+
+  // Batch undo-all endpoint via UI
+  await call('write_file', { path: 'undo-batch-1.txt', content: 'first' }, s1);
+  await call('write_file', { path: 'undo-batch-2.txt', content: 'second' }, s1);
+  const undoAllResp = await fetch(`${uiBase}/api/mcp-annuler-tout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ port: PORT }),
+  }).then(r => r.json());
+  ok(
+    'UI /api/mcp-annuler-tout unwinds active file changes in reverse order',
+    undoAllResp.ok === true &&
+      undoAllResp.count >= 2 &&
+      !fs.existsSync(path.join(proj, 'undo-batch-1.txt')) &&
+      !fs.existsSync(path.join(proj, 'undo-batch-2.txt')),
+    JSON.stringify(undoAllResp)
+  );
+
   // Rules & PreToolUse-compatible hook (hot-reloaded via config.json)
   fs.writeFileSync(path.join(proj, '.env.example'), 'PUBLIC_SAMPLE=1\n');
   fs.writeFileSync(path.join(proj, 'KANBAN.md'), 'generated-kanban\n');

@@ -1,54 +1,69 @@
 use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
 use image::imageops::FilterType;
 use serde_json::{json, Map};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Icon as WindowIcon, Window, WindowBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{
     Icon as TrayIconImg, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
-use wry::{WebContext, WebView, WebViewBuilder};
+use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
 #[cfg(target_os = "windows")]
 use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
 use crate::config::{
-    easy_mcp_home, load_config, load_json_object, local_state_dir, save_config_patch,
+    display_path, easy_mcp_home, load_config, load_json_object, local_state_dir, save_config_patch,
     ui_server_file,
 };
 use crate::platform::{confirm_yes_no, detect_system_language};
 use crate::supervisor::read_box_state;
 use crate::ui::{
     clear_native_ui_handler, copy_active_mcp_link, list_running_instances, set_native_ui_handler,
-    shutdown_all_services, translate_ui_text, NativeUiCommand,
+    shutdown_all_services, start_all_permanent_from_tray, stop_all_permanent_from_tray,
+    translate_ui_text, tray_status_summary, NativeUiCommand,
 };
 
 const TRAY_ICON_SIZE: u32 = 32;
 const MENU_ID_SHOW: &str = "tray_show";
+const MENU_ID_STUDIO: &str = "tray_studio";
 const MENU_ID_BROWSER: &str = "tray_browser";
 const MENU_ID_COPY: &str = "tray_copy";
+const MENU_ID_START_ALL: &str = "tray_start_all";
+const MENU_ID_STOP_ALL: &str = "tray_stop_all";
 const MENU_ID_STOP: &str = "tray_stop";
 const MENU_ID_QUIT: &str = "tray_quit";
 
 #[derive(Debug)]
 enum UserEvent {
     ShowWindow,
+    OpenStudio,
     OpenBrowser,
     CopyLink,
+    StartAllProjects,
+    StopAllProjects,
     StopSandbox,
     SyncTray,
+    UpdateTrayTooltip(String),
     RefreshLang,
+    NativeDragHover(bool),
+    NativeDropPaths(Vec<PathBuf>),
     QuitApp,
     QuitForUpdate,
 }
 
 struct TrayMenuHandles {
     item_show: MenuItem,
+    item_studio: MenuItem,
     item_browser: MenuItem,
     item_copy: MenuItem,
+    item_start_all: MenuItem,
+    item_stop_all: MenuItem,
     item_stop: MenuItem,
     item_quit: MenuItem,
 }
@@ -57,10 +72,16 @@ impl TrayMenuHandles {
     fn refresh_lang(&self, lang: &str) {
         self.item_show
             .set_text(translate_ui_text(lang, "nat.rs.tray_open", &[]));
+        self.item_studio
+            .set_text(translate_ui_text(lang, "nat.rs.tray_studio", &[]));
         self.item_browser
             .set_text(translate_ui_text(lang, "nat.rs.tray_browser", &[]));
         self.item_copy
             .set_text(translate_ui_text(lang, "nat.rs.tray_copy", &[]));
+        self.item_start_all
+            .set_text(translate_ui_text(lang, "nat.rs.tray_start_all", &[]));
+        self.item_stop_all
+            .set_text(translate_ui_text(lang, "nat.rs.tray_stop_all", &[]));
         self.item_stop
             .set_text(translate_ui_text(lang, "nat.rs.tray_stop", &[]));
         self.item_quit
@@ -69,7 +90,7 @@ impl TrayMenuHandles {
 }
 
 struct TrayHolder {
-    _icon: TrayIcon,
+    icon: TrayIcon,
     handles: TrayMenuHandles,
 }
 
@@ -101,6 +122,12 @@ fn build_tray(lang: &str) -> Option<TrayHolder> {
         true,
         None,
     );
+    let item_studio = MenuItem::with_id(
+        MENU_ID_STUDIO,
+        translate_ui_text(lang, "nat.rs.tray_studio", &[]),
+        true,
+        None,
+    );
     let item_browser = MenuItem::with_id(
         MENU_ID_BROWSER,
         translate_ui_text(lang, "nat.rs.tray_browser", &[]),
@@ -110,6 +137,18 @@ fn build_tray(lang: &str) -> Option<TrayHolder> {
     let item_copy = MenuItem::with_id(
         MENU_ID_COPY,
         translate_ui_text(lang, "nat.rs.tray_copy", &[]),
+        true,
+        None,
+    );
+    let item_start_all = MenuItem::with_id(
+        MENU_ID_START_ALL,
+        translate_ui_text(lang, "nat.rs.tray_start_all", &[]),
+        true,
+        None,
+    );
+    let item_stop_all = MenuItem::with_id(
+        MENU_ID_STOP_ALL,
+        translate_ui_text(lang, "nat.rs.tray_stop_all", &[]),
         true,
         None,
     );
@@ -126,15 +165,18 @@ fn build_tray(lang: &str) -> Option<TrayHolder> {
         None,
     );
     let _ = menu.append(&item_show);
+    let _ = menu.append(&item_studio);
     let _ = menu.append(&item_browser);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_copy);
+    let _ = menu.append(&item_start_all);
+    let _ = menu.append(&item_stop_all);
     let _ = menu.append(&item_stop);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_quit);
 
     let tray = TrayIconBuilder::new()
-        .with_tooltip("rebound-mcp")
+        .with_tooltip(format_tray_tooltip(lang))
         .with_icon(icon)
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
@@ -142,15 +184,36 @@ fn build_tray(lang: &str) -> Option<TrayHolder> {
         .ok()?;
 
     Some(TrayHolder {
-        _icon: tray,
+        icon: tray,
         handles: TrayMenuHandles {
             item_show,
+            item_studio,
             item_browser,
             item_copy,
+            item_start_all,
+            item_stop_all,
             item_stop,
             item_quit,
         },
     })
+}
+
+fn format_tray_tooltip(lang: &str) -> String {
+    let (count, names) = tray_status_summary();
+    if count == 0 {
+        return translate_ui_text(lang, "nat.rs.tray_tooltip_idle", &[]);
+    }
+    let preview: Vec<String> = names.iter().take(3).cloned().collect();
+    let suffix = if names.len() > 3 {
+        format!("{} +{}", preview.join(", "), names.len() - 3)
+    } else {
+        preview.join(", ")
+    };
+    translate_ui_text(
+        lang,
+        "nat.rs.tray_tooltip_active",
+        &[("count", count.to_string()), ("names", suffix)],
+    )
 }
 
 fn is_local_ui_url(url: &str, port: u16) -> bool {
@@ -200,11 +263,30 @@ fn create_webview<'a>(
     web_context: &'a mut WebContext,
     url: &str,
     port: u16,
+    proxy: EventLoopProxy<UserEvent>,
 ) -> Result<WebView> {
     let builder = WebViewBuilder::new_with_web_context(web_context)
         .with_url(url)
         .with_clipboard(true)
         .with_devtools(cfg!(debug_assertions))
+        .with_drag_drop_handler(move |ev| {
+            match ev {
+                DragDropEvent::Enter { .. } => {
+                    let _ = proxy.send_event(UserEvent::NativeDragHover(true));
+                }
+                DragDropEvent::Leave => {
+                    let _ = proxy.send_event(UserEvent::NativeDragHover(false));
+                }
+                DragDropEvent::Drop { paths, .. } => {
+                    let _ = proxy.send_event(UserEvent::NativeDragHover(false));
+                    if !paths.is_empty() {
+                        let _ = proxy.send_event(UserEvent::NativeDropPaths(paths));
+                    }
+                }
+                _ => {}
+            }
+            true
+        })
         .with_navigation_handler(move |nav_url| {
             if is_local_ui_url(&nav_url, port) {
                 true
@@ -265,13 +347,14 @@ fn restore_window_and_webview(
     web_context: &mut WebContext,
     native_url: &str,
     port: u16,
+    proxy: &EventLoopProxy<UserEvent>,
 ) {
     // Show and unminimize BEFORE recreating WebView so the host HWND has valid non-zero bounds.
     window.set_visible(true);
     window.set_minimized(false);
     window.set_focus();
     if webview.is_none() {
-        if let Ok(wv) = create_webview(window, web_context, native_url, port) {
+        if let Ok(wv) = create_webview(window, web_context, native_url, port, proxy.clone()) {
             *webview = Some(wv);
         }
     }
@@ -416,7 +499,32 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
     let _ = fs::create_dir_all(&wv_dir);
     let mut web_context = WebContext::new(Some(wv_dir));
 
-    let mut webview: Option<WebView> = Some(create_webview(&window, &mut web_context, &url, port)?);
+    let mut webview: Option<WebView> = Some(create_webview(
+        &window,
+        &mut web_context,
+        &url,
+        port,
+        proxy.clone(),
+    )?);
+
+    // Periodic tray tooltip refresh (shows active project count & names in background)
+    {
+        let proxy_tip = proxy.clone();
+        rt.spawn(async move {
+            let mut last = String::new();
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let lang = detect_ui_lang();
+                let tip = format_tray_tooltip(&lang);
+                if tip != last {
+                    last = tip.clone();
+                    if proxy_tip.send_event(UserEvent::UpdateTrayTooltip(tip)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
 
     // System Tray (close hides to tray and unloads WebView -> 0 MB browser RAM in background)
     let init_lang = detect_ui_lang();
@@ -450,11 +558,20 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
         MENU_ID_SHOW => {
             let _ = proxy_menu.send_event(UserEvent::ShowWindow);
         }
+        MENU_ID_STUDIO => {
+            let _ = proxy_menu.send_event(UserEvent::OpenStudio);
+        }
         MENU_ID_BROWSER => {
             let _ = proxy_menu.send_event(UserEvent::OpenBrowser);
         }
         MENU_ID_COPY => {
             let _ = proxy_menu.send_event(UserEvent::CopyLink);
+        }
+        MENU_ID_START_ALL => {
+            let _ = proxy_menu.send_event(UserEvent::StartAllProjects);
+        }
+        MENU_ID_STOP_ALL => {
+            let _ = proxy_menu.send_event(UserEvent::StopAllProjects);
         }
         MENU_ID_STOP => {
             let _ = proxy_menu.send_event(UserEvent::StopSandbox);
@@ -482,7 +599,37 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                 ..
             }
             | Event::UserEvent(UserEvent::ShowWindow) => {
-                restore_window_and_webview(&window, &mut webview, &mut web_context, &native_url, port);
+                restore_window_and_webview(
+                    &window,
+                    &mut webview,
+                    &mut web_context,
+                    &native_url,
+                    port,
+                    &proxy,
+                );
+            }
+            Event::UserEvent(UserEvent::OpenStudio) => {
+                let was_none = webview.is_none();
+                let target = if was_none {
+                    format!("{native_url}&tab=studio")
+                } else {
+                    native_url.clone()
+                };
+                restore_window_and_webview(
+                    &window,
+                    &mut webview,
+                    &mut web_context,
+                    &target,
+                    port,
+                    &proxy,
+                );
+                if !was_none {
+                    if let Some(ref wv) = webview {
+                        let _ = wv.evaluate_script(
+                            "if (window.__reboundOpenTab) window.__reboundOpenTab('studio');",
+                        );
+                    }
+                }
             }
             Event::UserEvent(UserEvent::OpenBrowser) => {
                 let _ = webbrowser::open(&browser_url);
@@ -492,12 +639,62 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                     let _ = copy_active_mcp_link().await;
                 });
             }
+            Event::UserEvent(UserEvent::StartAllProjects) => {
+                rt.spawn(async {
+                    start_all_permanent_from_tray().await;
+                });
+            }
+            Event::UserEvent(UserEvent::StopAllProjects) => {
+                rt.spawn(async {
+                    stop_all_permanent_from_tray().await;
+                });
+            }
             Event::UserEvent(UserEvent::StopSandbox) => {
                 rt.spawn(async {
                     if read_box_state().is_some() {
                         let _ = crate::sandbox::stop_sandbox(false).await;
                     }
                 });
+            }
+            Event::UserEvent(UserEvent::UpdateTrayTooltip(tip)) => {
+                if let Some(ref holder) = tray_holder {
+                    let _ = holder.icon.set_tooltip(Some(tip));
+                }
+            }
+            Event::UserEvent(UserEvent::NativeDragHover(active)) => {
+                if let Some(ref wv) = webview {
+                    let js = format!(
+                        "if (window.__reboundNativeDrag) window.__reboundNativeDrag({});",
+                        if active { "true" } else { "false" }
+                    );
+                    let _ = wv.evaluate_script(&js);
+                }
+            }
+            Event::UserEvent(UserEvent::NativeDropPaths(paths)) => {
+                let mut dirs: Vec<String> = Vec::new();
+                for p in paths {
+                    let target = if p.is_dir() {
+                        Some(p)
+                    } else {
+                        p.parent().map(PathBuf::from)
+                    };
+                    if let Some(d) = target {
+                        let clean = display_path(&d);
+                        if !clean.is_empty() && !dirs.iter().any(|x| x.eq_ignore_ascii_case(&clean)) {
+                            dirs.push(clean);
+                        }
+                    }
+                }
+                if !dirs.is_empty() {
+                    if let Some(ref wv) = webview {
+                        if let Ok(payload) = serde_json::to_string(&dirs) {
+                            let js = format!(
+                                "if (window.__reboundNativeDrop) window.__reboundNativeDrop({payload});"
+                            );
+                            let _ = wv.evaluate_script(&js);
+                        }
+                    }
+                }
             }
             Event::UserEvent(UserEvent::SyncTray) => {
                 let enabled = is_tray_enabled();
@@ -514,6 +711,7 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                             &mut web_context,
                             &native_url,
                             port,
+                            &proxy,
                         );
                     }
                 }
@@ -522,6 +720,7 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                 if let Some(ref holder) = tray_holder {
                     let lang = detect_ui_lang();
                     holder.handles.refresh_lang(&lang);
+                    let _ = holder.icon.set_tooltip(Some(format_tray_tooltip(&lang)));
                 }
             }
             Event::UserEvent(UserEvent::QuitForUpdate) => {

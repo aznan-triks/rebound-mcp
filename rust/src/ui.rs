@@ -22,7 +22,7 @@ use tokio::process::Command;
 use crate::config::{
     add_recent_project, config_file, easy_mcp_home, find_repo_root, load_config, load_json_object,
     load_or_create_token, load_permanent_instances, load_recent_projects, next_permanent_port,
-    random_hex, save_permanent_instances, supervisor_log_file, supervisor_state_file,
+    random_hex, save_permanent_instances, slugify_folder, supervisor_log_file, supervisor_state_file,
     ui_server_file, unique_slug, write_atomic, AdminRecord, PermanentInstance, APP_VERSION,
 };
 use crate::platform::{
@@ -398,6 +398,81 @@ pub enum NativeUiCommand {
     SyncTray,
     RefreshLang,
     QuitForUpdate,
+}
+
+/// Returns `(active_count, project_names)` for dynamic system tray tooltip updates.
+pub fn tray_status_summary() -> (usize, Vec<String>) {
+    let running = list_running_instances();
+    let mut names: Vec<String> = running
+        .iter()
+        .map(|r| {
+            Path::new(&r.project)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!(":{}", r.port))
+        })
+        .collect();
+    names.sort_by_key(|a| a.to_ascii_lowercase());
+    names.dedup();
+    (running.len(), names)
+}
+
+/// Starts all stopped permanent projects from the system tray (best-effort, no UI state needed).
+pub async fn start_all_permanent_from_tray() {
+    let running_ports: std::collections::HashSet<u16> =
+        list_running_instances().into_iter().map(|r| r.port).collect();
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    for inst in load_permanent_instances() {
+        if running_ports.contains(&inst.port) || !Path::new(&inst.folder).is_dir() {
+            continue;
+        }
+        let tun = effective_tunnel_mode_for_folder(&inst.folder);
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([
+            "serve",
+            &inst.folder,
+            "--port",
+            &inst.port.to_string(),
+            "--token",
+            &inst.token,
+            "--no-open",
+        ]);
+        if tun == "cloudflare" {
+            cmd.args(["--tunnel", "cloudflare"]);
+        } else {
+            cmd.args(["--tunnel", "none"]);
+        }
+        let _ = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        if tun == "funnel" {
+            let port = inst.port;
+            let slug = inst.slug.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                let _ = ensure_funnel_path(port, &slug).await;
+            });
+        }
+    }
+}
+
+/// Stops all running permanent projects from the system tray.
+pub async fn stop_all_permanent_from_tray() {
+    let running = list_running_instances();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    for inst in load_permanent_instances() {
+        if let Some(rec) = running.iter().find(|r| r.port == inst.port) {
+            let url = format!("http://127.0.0.1:{}/api/shutdown", rec.port);
+            let _ = client.post(&url).header("X-Easy-Mcp-Admin", &rec.admin).send().await;
+            let slug = inst.slug.clone();
+            tokio::task::spawn_blocking(move || remove_funnel_path(&slug));
+        }
+    }
 }
 
 pub enum UiBackendStart {
@@ -1042,6 +1117,22 @@ async fn handle_ui_request(
         return (StatusCode::NOT_FOUND, Json(json!({ "erreur": "not found" }))).into_response();
     }
 
+    // `GET /api/project-icon` is loaded directly by `<img>` tags (no custom X-Token header),
+    // so accept `?t=<token>` in addition to `x-token`, strictly guarded by Host + path allowlist.
+    if method == Method::GET && path == "/api/project-icon" {
+        let tok = headers
+            .get("x-token")
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| query.get("t").map(String::as_str))
+            .unwrap_or("");
+        if !safe_equal(tok, &state.token) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "erreur": "invalid token" }))).into_response();
+        }
+        let mut resp = handle_ui_project_icon(&state, &query);
+        ui_security_headers(&mut resp, &embed_origins);
+        return resp;
+    }
+
     let tok = headers
         .get("x-token")
         .and_then(|v| v.to_str().ok())
@@ -1053,7 +1144,10 @@ async fn handle_ui_request(
     let mut resp = match path {
         "/api/etat" => handle_ui_etat(&state),
         "/api/env" => handle_ui_env(&state, &query).await,
+        "/api/doctor" => handle_ui_doctor().await,
         "/api/config" => handle_ui_config(&state, &query),
+        "/api/config-backup" => handle_ui_config_backup(&state),
+        "/api/config-restore" => handle_ui_config_restore(&state, &body),
         "/api/reglages" => handle_ui_save_settings(&state, &body).await,
         "/api/mcp" => handle_ui_mcp(&state, &query).await,
         "/api/scene" => handle_ui_scene(&state, &query).await,
@@ -1061,6 +1155,7 @@ async fn handle_ui_request(
         "/api/mcp-reglage" => handle_ui_mcp_setting(&state, &body).await,
         "/api/mcp-arreter" => handle_ui_mcp_stop_job(&state, &body).await,
         "/api/mcp-annuler" => handle_ui_mcp_undo(&state, &body).await,
+        "/api/mcp-annuler-tout" => handle_ui_mcp_undo_all(&state, &body).await,
         "/api/access-decide" => handle_ui_access_decide(&state, &body).await,
         "/api/film-etat" => handle_ui_film_status(&state, &body),
         "/api/film-fichier" => handle_ui_film_download(&state, &query),
@@ -2461,6 +2556,11 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>) -> Resp
             };
             let ov_count = crate::config::count_project_overrides(&ov);
             let ov_badges = crate::config::project_override_badges(&ov);
+            let git_branch = if r.project.is_empty() {
+                None
+            } else {
+                read_git_branch(Path::new(&r.project))
+            };
             json!({
                 "port": r.port,
                 "dossier": r.project,
@@ -2468,6 +2568,7 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>) -> Resp
                 "actif": r.port == target.port,
                 "overrideCount": ov_count,
                 "overrideBadges": ov_badges,
+                "gitBranch": git_branch,
             })
         })
         .collect();
@@ -2793,6 +2894,305 @@ async fn handle_ui_mcp_undo(state: &UiState, body: &Bytes) -> Response {
         Ok(None) => Json(json!({ "ok": false, "message": state.t("srv.err.mcp_not_running", &[]) })).into_response(),
         Err(e) => Json(json!({ "ok": false, "message": e.to_string() })).into_response(),
     }
+}
+
+async fn handle_ui_mcp_undo_all(state: &UiState, body: &Bytes) -> Response {
+    let b: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+    let port = b.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    let Ok(Some(dash)) = state.call_mcp_admin("dashboard", None, port).await else {
+        return Json(json!({ "ok": false, "message": state.t("srv.err.mcp_not_running", &[]) })).into_response();
+    };
+    let mut ids: Vec<u64> = dash["changes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| !c["undone"].as_bool().unwrap_or(false))
+        .filter_map(|c| c["id"].as_u64())
+        .collect();
+    // Undo newest first so stacked edits on the same file unwind cleanly.
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    if ids.is_empty() {
+        return Json(json!({
+            "ok": true,
+            "count": 0,
+            "total": 0,
+            "message": state.t("srv.act.undo_all_none", &[])
+        }))
+        .into_response();
+    }
+    let total = ids.len();
+    let mut undone = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for id in ids {
+        match state.call_mcp_admin("undo", Some(json!({ "id": id })), port).await {
+            Ok(Some(r)) if r["success"].as_bool().unwrap_or(false) => undone += 1,
+            Ok(Some(r)) => {
+                if let Some(err) = r["error"].as_str() {
+                    errors.push(format!("#{id}: {err}"));
+                }
+            }
+            Ok(None) => errors.push(format!("#{id}: server stopped")),
+            Err(e) => errors.push(format!("#{id}: {e}")),
+        }
+    }
+    let ok = errors.is_empty();
+    let msg = if ok {
+        state.t("srv.act.undo_all_ok", &[("count", undone.to_string())])
+    } else {
+        format!(
+            "{} ({})",
+            state.t("srv.act.undo_all_partial", &[("count", undone.to_string()), ("total", total.to_string())]),
+            errors.join("; ")
+        )
+    };
+    Json(json!({ "ok": ok, "count": undone, "total": total, "errors": errors, "message": msg })).into_response()
+}
+
+/// Reads the current Git branch (or short commit hash) directly from `.git/HEAD`
+/// without spawning any external process. Handles worktrees where `.git` is a file.
+pub(crate) fn read_git_branch(project_root: &Path) -> Option<String> {
+    let dot_git = project_root.join(".git");
+    let head_path = if dot_git.is_dir() {
+        dot_git.join("HEAD")
+    } else if dot_git.is_file() {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let gitdir = content
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("gitdir:"))
+            .map(str::trim)?;
+        let resolved = Path::new(gitdir);
+        let dir = if resolved.is_absolute() {
+            resolved.to_path_buf()
+        } else {
+            project_root.join(resolved)
+        };
+        dir.join("HEAD")
+    } else {
+        return None;
+    };
+    let raw = fs::read_to_string(head_path).ok()?;
+    let line = raw.lines().next()?.trim();
+    if let Some(ref_name) = line.strip_prefix("ref:") {
+        let r = ref_name.trim();
+        let branch = r.strip_prefix("refs/heads/").unwrap_or(r);
+        if !branch.is_empty() {
+            return Some(branch.to_string());
+        }
+    } else if line.len() >= 7 && line.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(line[..7].to_string());
+    }
+    None
+}
+
+fn is_allowed_project_icon_dir(state: &UiState, candidate: &str) -> bool {
+    let norm = |s: &str| s.trim().trim_end_matches(['/', '\\']).to_ascii_lowercase();
+    let target = norm(candidate);
+    if target.is_empty() {
+        return false;
+    }
+    if load_permanent_instances().iter().any(|p| norm(&p.folder) == target) {
+        return true;
+    }
+    if state.list_instances().iter().any(|r| norm(&r.project) == target) {
+        return true;
+    }
+    if load_recent_projects().iter().any(|d| norm(d) == target) {
+        return true;
+    }
+    let favs = state
+        .prefs
+        .read()
+        .unwrap()
+        .get("favoris")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).any(|d| norm(d) == target))
+        .unwrap_or(false);
+    favs
+}
+
+fn handle_ui_project_icon(state: &UiState, query: &HashMap<String, String>) -> Response {
+    let dir = query
+        .get("path")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+    if !dir.is_empty() && is_allowed_project_icon_dir(state, dir) {
+        let p = Path::new(dir);
+        if p.is_dir() {
+            if let Some(icon) = crate::icon::resolve_project_icon(p) {
+                return (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, icon.mime),
+                        (header::CACHE_CONTROL, "private, max-age=120"),
+                    ],
+                    Bytes::from(icon.bytes),
+                )
+                    .into_response();
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "private, max-age=300"),
+        ],
+        Bytes::from_static(EMBED_ICONE_PNG),
+    )
+        .into_response()
+}
+
+async fn handle_ui_doctor() -> Response {
+    let report = crate::sandbox::build_doctor_report().await;
+    Json(report).into_response()
+}
+
+fn strip_sensitive_backup_fields(cfg: &mut Map<String, Value>) {
+    cfg.remove("token");
+    cfg.remove("adminToken");
+    cfg.remove("apiKey");
+}
+
+fn handle_ui_config_backup(state: &UiState) -> Response {
+    let mut cfg = load_config();
+    strip_sensitive_backup_fields(&mut cfg);
+    let bac = load_json_object(&state.repo_root.join("bac-a-sable").join("config.json"));
+    let prefs = state.prefs.read().unwrap().clone();
+    let mut safe_prefs = Map::new();
+    for k in ["theme", "langue", "density", "projectsSort", "settingsView"] {
+        if let Some(v) = prefs.get(k) {
+            safe_prefs.insert(k.to_string(), v.clone());
+        }
+    }
+    // Never include access tokens in exported backups.
+    let projects: Vec<Value> = load_permanent_instances()
+        .into_iter()
+        .map(|p| {
+            json!({
+                "slug": p.slug,
+                "folder": p.folder,
+                "autostart": p.autostart,
+            })
+        })
+        .collect();
+    Json(json!({
+        "format": "rebound-mcp-backup",
+        "version": 1,
+        "appVersion": APP_VERSION,
+        "exportedAt": Local::now().to_rfc3339(),
+        "config": cfg,
+        "sandboxConfig": bac,
+        "uiPrefs": safe_prefs,
+        "projects": projects,
+    }))
+    .into_response()
+}
+
+fn handle_ui_config_restore(state: &UiState, body: &Bytes) -> Response {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return Json(json!({ "ok": false, "message": state.t("srv.err.backup_invalid", &[]) })).into_response();
+    };
+    if val.get("format").and_then(|v| v.as_str()) != Some("rebound-mcp-backup") {
+        return Json(json!({ "ok": false, "message": state.t("srv.err.backup_invalid", &[]) })).into_response();
+    }
+    let mut config_restored = false;
+    let mut sandbox_restored = false;
+    let mut projects_added = 0usize;
+
+    if let Some(cfg_obj) = val.get("config").and_then(|v| v.as_object()) {
+        let mut next = cfg_obj.clone();
+        strip_sensitive_backup_fields(&mut next);
+        let cfg_p = config_file();
+        if cfg_p.is_file() {
+            let _ = fs::copy(&cfg_p, cfg_p.with_extension("json.bak"));
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(next)) {
+            if write_atomic(&cfg_p, &bytes, false).is_ok() {
+                crate::config::invalidate_config_caches();
+                config_restored = true;
+            }
+        }
+    }
+
+    if let Some(bac_obj) = val.get("sandboxConfig").and_then(|v| v.as_object()) {
+        if !bac_obj.is_empty() {
+            let bac_p = state.repo_root.join("bac-a-sable").join("config.json");
+            if let Some(parent) = bac_p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if bac_p.is_file() {
+                let _ = fs::copy(&bac_p, bac_p.with_extension("json.bak"));
+            }
+            if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(bac_obj.clone())) {
+                if write_atomic(&bac_p, &bytes, false).is_ok() {
+                    sandbox_restored = true;
+                }
+            }
+        }
+    }
+
+    if let Some(prefs_obj) = val.get("uiPrefs").and_then(|v| v.as_object()) {
+        let mut allowed = Map::new();
+        for k in ["density", "projectsSort", "settingsView"] {
+            if let Some(v) = prefs_obj.get(k) {
+                allowed.insert(k.to_string(), v.clone());
+            }
+        }
+        if !allowed.is_empty() {
+            state.set_ui_prefs_batch(allowed);
+        }
+        if let Some(theme) = prefs_obj.get("theme").and_then(|v| v.as_str()) {
+            state.set_ui_pref("theme", json!(theme));
+        }
+        if let Some(lang) = prefs_obj.get("langue").and_then(|v| v.as_str()) {
+            if lang == "fr" || lang == "en" {
+                state.set_ui_pref("langue", json!(lang));
+                notify_native_ui(NativeUiCommand::RefreshLang);
+            }
+        }
+    }
+
+    if let Some(projs) = val.get("projects").and_then(|v| v.as_array()) {
+        let mut list = load_permanent_instances();
+        for entry in projs {
+            let folder = entry.get("folder").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if folder.is_empty() || !Path::new(folder).is_dir() {
+                continue;
+            }
+            let canon = fs::canonicalize(folder)
+                .map(|p| crate::config::display_path(&p))
+                .unwrap_or_else(|_| folder.to_string());
+            if list.iter().any(|i| i.folder.eq_ignore_ascii_case(&canon)) {
+                continue;
+            }
+            let raw_slug = entry.get("slug").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let slug = unique_slug(if raw_slug.is_empty() { &canon } else { raw_slug }, &list);
+            let port = next_permanent_port(&list);
+            list.push(PermanentInstance {
+                id: random_hex(8),
+                slug,
+                folder: canon,
+                port,
+                token: random_hex(24),
+                autostart: entry.get("autostart").and_then(|v| v.as_bool()).unwrap_or(true),
+            });
+            projects_added += 1;
+        }
+        if projects_added > 0 {
+            let _ = save_permanent_instances(&list);
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "configRestored": config_restored,
+        "sandboxRestored": sandbox_restored,
+        "projectsAdded": projects_added,
+        "message": state.t("srv.act.backup_restored", &[("projects", projects_added.to_string())])
+    }))
+    .into_response()
 }
 
 async fn handle_ui_access_decide(state: &UiState, body: &Bytes) -> Response {
@@ -3271,6 +3671,63 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             let _ = stop_permanent_by_port(state, inst.port, &inst.slug).await;
             Json(json!({ "ok": true, "message": state.t("srv.act.perm_stopped", &[("slug", inst.slug)]) })).into_response()
         }
+        "redemarrer-permanente" => {
+            let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let list = load_permanent_instances();
+            let Some(inst) = list.into_iter().find(|i| i.id == id) else {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.perm_not_found", &[]) })).into_response();
+            };
+            if !Path::new(&inst.folder).is_dir() {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.folder_missing", &[]) })).into_response();
+            }
+            let _ = stop_permanent_by_port(state, inst.port, &inst.slug).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            match start_permanent_instance(state, &inst).await {
+                Ok(()) => Json(json!({ "ok": true, "message": state.t("srv.act.perm_restarted", &[("slug", inst.slug)]) })).into_response(),
+                Err(err) => Json(json!({ "ok": false, "message": err })).into_response(),
+            }
+        }
+        "renommer-permanente" => {
+            let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_slug = b.get("slug").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if raw_slug.is_empty() {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.slug_empty", &[]) })).into_response();
+            }
+            let mut list = load_permanent_instances();
+            let Some(pos) = list.iter().position(|i| i.id == id) else {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.perm_not_found", &[]) })).into_response();
+            };
+            let new_slug = slugify_folder(raw_slug);
+            if list.iter().enumerate().any(|(idx, i)| idx != pos && i.slug.eq_ignore_ascii_case(&new_slug)) {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.slug_taken", &[("slug", new_slug)]) })).into_response();
+            }
+            let old_slug = list[pos].slug.clone();
+            if old_slug == new_slug {
+                return Json(json!({ "ok": true, "slug": new_slug, "restarted": false, "message": state.t("srv.act.perm_renamed", &[("slug", list[pos].slug.clone())]) })).into_response();
+            }
+            list[pos].slug = new_slug.clone();
+            let updated = list[pos].clone();
+            if let Err(e) = save_permanent_instances(&list) {
+                return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
+            }
+            let was_running = state.list_instances().iter().any(|r| r.port == updated.port);
+            let mut restarted = false;
+            if was_running {
+                let _ = stop_permanent_by_port(state, updated.port, &old_slug).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if let Err(err) = start_permanent_instance(state, &updated).await {
+                    return Json(json!({ "ok": false, "slug": new_slug, "restarted": false, "message": err })).into_response();
+                }
+                restarted = true;
+            }
+            Json(json!({
+                "ok": true,
+                "slug": new_slug,
+                "restarted": restarted,
+                "message": state.t("srv.act.perm_renamed", &[("slug", updated.slug)])
+            }))
+            .into_response()
+        }
         "supprimer-permanente" => {
             let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let mut list = load_permanent_instances();
@@ -3453,6 +3910,28 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             }
             open_folder_in_explorer(Path::new(dir));
             Json(json!({ "ok": true, "message": state.t("srv.act.folder_opened", &[]) })).into_response()
+        }
+        "ouvrir-fichier" => {
+            let port = b.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            let rel = b.get("chemin").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let root = state
+                .pick_exact_or_first(port)
+                .map(|r| r.project)
+                .unwrap_or_default();
+            if root.is_empty() || rel.is_empty() {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.file_not_found", &[]) })).into_response();
+            }
+            let Ok(canon_root) = fs::canonicalize(&root) else {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.folder_missing", &[]) })).into_response();
+            };
+            let Ok(canon_file) = fs::canonicalize(canon_root.join(rel)) else {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.file_not_found", &[]) })).into_response();
+            };
+            if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.file_not_found", &[]) })).into_response();
+            }
+            open_file_in_editor(&canon_file);
+            Json(json!({ "ok": true, "message": state.t("srv.act.file_opened", &[]) })).into_response()
         }
         "reparer-tunnel" => {
             let target_id = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -4720,6 +5199,7 @@ fn build_permanentes_json(state: &UiState, running: &[AdminRecord]) -> Vec<Value
             let ov = crate::config::load_project_overrides_from(&global_cfg, Path::new(&inst.folder));
             let ov_count = crate::config::count_project_overrides(&ov);
             let ov_badges = crate::config::project_override_badges(&ov);
+            let git_branch = read_git_branch(Path::new(&inst.folder));
             json!({
                 "id": inst.id,
                 "slug": inst.slug,
@@ -4734,6 +5214,7 @@ fn build_permanentes_json(state: &UiState, running: &[AdminRecord]) -> Vec<Value
                 "lienApercu": apercu,
                 "overrideCount": ov_count,
                 "overrideBadges": ov_badges,
+                "gitBranch": git_branch,
             })
         })
         .collect()
@@ -4970,5 +5451,41 @@ mod tests {
 
         clear_native_ui_handler();
         assert!(!notify_native_ui(NativeUiCommand::ShowWindow));
+    }
+
+    #[test]
+    fn read_git_branch_handles_branch_detached_and_worktree() {
+        let tmp = std::env::temp_dir().join(format!("rebound-git-branch-{}", random_hex(6)));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".git")).unwrap();
+        fs::write(tmp.join(".git").join("HEAD"), "ref: refs/heads/feature/qol\n").unwrap();
+        assert_eq!(read_git_branch(&tmp).as_deref(), Some("feature/qol"));
+
+        fs::write(tmp.join(".git").join("HEAD"), "0123456789abcdef0123456789abcdef01234567\n").unwrap();
+        assert_eq!(read_git_branch(&tmp).as_deref(), Some("0123456"));
+
+        let wt = tmp.join("worktree");
+        let wt_git = tmp.join("wt-meta");
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&wt_git).unwrap();
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/durci\n").unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        assert_eq!(read_git_branch(&wt).as_deref(), Some("durci"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn strip_sensitive_backup_fields_removes_tokens() {
+        let mut m = Map::new();
+        m.insert("token".into(), json!("secret-tok"));
+        m.insert("adminToken".into(), json!("secret-adm"));
+        m.insert("apiKey".into(), json!("secret-key"));
+        m.insert("tunnel".into(), json!("funnel"));
+        strip_sensitive_backup_fields(&mut m);
+        assert!(!m.contains_key("token"));
+        assert!(!m.contains_key("adminToken"));
+        assert!(!m.contains_key("apiKey"));
+        assert_eq!(m.get("tunnel").and_then(|v| v.as_str()), Some("funnel"));
     }
 }

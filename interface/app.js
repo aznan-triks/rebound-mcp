@@ -776,6 +776,9 @@ addEventListener('keydown', e => {
   const dansChamp = tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable);
   if (e.key === 'Escape') {
     if ($('#bandeau-confirm') && !$('#bandeau-confirm').hidden) { fermerConfirm(); return; }
+    if ($('#modal-palette') && !$('#modal-palette').hidden) { window.fermerPalette?.(); return; }
+    if ($('#modal-renommer') && !$('#modal-renommer').hidden) { window.fermerRenommer?.(); return; }
+    if ($('#modal-doctor') && !$('#modal-doctor').hidden) { $('#modal-doctor').hidden = true; return; }
     if ($('#modal-guide') && !$('#modal-guide').hidden) { fermerGuide(true); return; }
     if ($('#modal-sans-bac') && !$('#modal-sans-bac').hidden) { $('#modal-sans-bac').hidden = true; return; }
     if ($('#modal-integrer') && !$('#modal-integrer').hidden) { $('#modal-integrer').hidden = true; return; }
@@ -784,6 +787,11 @@ addEventListener('keydown', e => {
     if (!$('#film-modal').hidden) { fermerModalFilm(); return; }
     if (!$('#ed-recherche').hidden) { fermerRechercheEditeur(); return; }
     if (document.body.classList.contains('plein') && !film) pleinEcran(false);
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+    const k = e.key.toLowerCase();
+    if (k === 'k') { e.preventDefault(); window.ouvrirPalette?.('cmd'); return; }
+    if (k === 'p') { e.preventDefault(); window.ouvrirPalette?.('files'); return; }
   }
   if (!dansChamp && e.key === '?') {
     e.preventDefault();
@@ -798,6 +806,19 @@ addEventListener('keydown', e => {
   if (e.altKey && !e.ctrlKey && !e.shiftKey && /^[1-4]$/.test(e.key)) {
     e.preventDefault();
     ouvrirOnglet(ORDRE_ONGLETS[Number(e.key) - 1]);
+  }
+  if (ongletActuel === 'studio' && e.altKey && !e.ctrlKey && !e.shiftKey) {
+    if (e.key === 'ArrowUp') { e.preventDefault(); allerHunk(-1); return; }
+    if (e.key === 'ArrowDown') { e.preventDefault(); allerHunk(1); return; }
+    if (e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      modeEditeur = modeEditeur === 'diff' ? 'code' : 'diff';
+      localStorage.setItem('studio_mode', modeEditeur);
+      sauverPrefs({ editorMode: modeEditeur });
+      majDispositionStudio();
+      if (fichierAffiche) afficherFichierEditeur(fichierAffiche, false);
+      return;
+    }
   }
   if (ongletActuel === 'studio' && e.ctrlKey && !e.altKey && !e.shiftKey) {
     if (e.key.toLowerCase() === 'b') { e.preventDefault(); $('#toggle-arbre').click(); }
@@ -998,8 +1019,44 @@ $('#ed-copier').addEventListener('click', async () => {
   }
   if (contenu !== null) copierTexte(contenu);
 });
+$('#ed-copier-chemin')?.addEventListener('click', async () => {
+  if (!fichierAffiche || !fichierAffiche.chemin) return;
+  try {
+    await navigator.clipboard.writeText(fichierAffiche.chemin);
+    toast(t('ui.studio.path_copied', { path: fichierAffiche.chemin }));
+  } catch { toast(t('ui.studio.copy_failed'), true); }
+});
+$('#ed-ouvrir-os')?.addEventListener('click', () => {
+  if (!fichierAffiche || !fichierAffiche.chemin) return;
+  const btn = $('#ed-ouvrir-os');
+  avecChargement(btn, async () => {
+    const r = await api('action', { nom: 'ouvrir-fichier', chemin: fichierAffiche.chemin, port: instancePort }).catch(e => ({ ok: false, message: e.message }));
+    toast(r.message, !r.ok);
+  });
+});
+let filtreTermErreurs = false;
+function filtrerTerminal() {
+  const term = $('#terminal');
+  if (!term) return;
+  const q = ($('#filtre-terminal')?.value || '').trim().toLowerCase();
+  for (const bloc of term.querySelectorAll('.term-bloc')) {
+    const estErr = bloc.dataset.ok === '0';
+    const matchErr = !filtreTermErreurs || estErr;
+    const matchTxt = !q || (bloc.textContent || '').toLowerCase().includes(q);
+    bloc.hidden = !(matchErr && matchTxt);
+  }
+}
+$('#filtre-terminal')?.addEventListener('input', filtrerTerminal);
+$('#filtre-terminal')?.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && e.currentTarget.value) { e.currentTarget.value = ''; filtrerTerminal(); }
+});
+$('#term-erreurs')?.addEventListener('click', () => {
+  filtreTermErreurs = !filtreTermErreurs;
+  $('#term-erreurs').setAttribute('aria-pressed', String(filtreTermErreurs));
+  filtrerTerminal();
+});
 $('#copier-terminal').addEventListener('click', () => {
-  const txt = $('#terminal').innerText.trim();
+  const txt = [...$('#terminal').querySelectorAll('.term-bloc')].filter(b => !b.hidden).map(b => b.innerText.trim()).filter(Boolean).join('\n\n');
   if (txt) copierTexte(txt);
 });
 $('#vider-terminal').addEventListener('click', () => {
@@ -1334,11 +1391,62 @@ function elaguerMemoireFichiers() {
   }
 }
 function ouvrirFichierParChemin(chemin) {
-  const info = fichiersTouches.get(chemin);
-  if (!info) return;
+  let info = fichiersTouches.get(chemin);
+  if (!info) {
+    // Allow opening any project file on demand from the file tree or Ctrl+P Quick Open.
+    info = {
+      chemin,
+      outil: 'open',
+      avant: null,
+      apres: null,
+      ops: null,
+      lignesHtml: null,
+      existe: true,
+      erreur: '',
+      changeId: 0,
+      sessionId: '',
+      plus: 0,
+      moins: 0,
+      etat: 'r',
+    };
+    fichiersTouches.set(chemin, info);
+    elaguerMemoireFichiers();
+    if (!ordreOngletsEd.includes(chemin)) {
+      ordreOngletsEd.unshift(chemin);
+      if (ordreOngletsEd.length > 20) ordreOngletsEd.pop();
+    }
+  }
   suivreDirect = ordreOngletsEd[0] === chemin;
   majBoutonSuivre();
   afficherFichierEditeur(info, false);
+}
+
+function fermerOngletEditeur(chemin) {
+  const idx = ordreOngletsEd.indexOf(chemin);
+  if (idx !== -1) ordreOngletsEd.splice(idx, 1);
+  if (fichierAffiche && fichierAffiche.chemin === chemin) {
+    const nextPath = ordreOngletsEd[Math.min(idx, ordreOngletsEd.length - 1)] || '';
+    const nextInfo = nextPath ? fichiersTouches.get(nextPath) : null;
+    if (nextInfo) {
+      afficherFichierEditeur(nextInfo, false);
+    } else {
+      fichierAffiche = null;
+      $('#ed-code').replaceChildren();
+      $('#ed-vide').hidden = false;
+      $('#ed-titre').textContent = t('ui.studio.editor_idle');
+      $('#ed-titre').className = '';
+      $('#ed-stats').hidden = true;
+      $('#ed-badge').hidden = true;
+      $('#ed-annuler').hidden = true;
+      $('#ed-copier').disabled = true;
+      if ($('#ed-copier-chemin')) $('#ed-copier-chemin').disabled = true;
+      if ($('#ed-ouvrir-os')) $('#ed-ouvrir-os').disabled = true;
+      $('#reperes').replaceChildren();
+      majOngletsEditeur();
+    }
+  } else {
+    majOngletsEditeur();
+  }
 }
 
 function majBoutonSuivre() {
@@ -2045,6 +2153,19 @@ function majOngletsEditeur() {
       if (info.plus || info.moins) {
         b.append(Object.assign(document.createElement('span'), { className: 'ed-tab-diff', textContent: `+${info.plus}/-${info.moins}` }));
       }
+      const closeSp = Object.assign(document.createElement('span'), {
+        className: 'ed-tab-close',
+        textContent: '×',
+        title: t('ui.studio.close_tab')
+      });
+      closeSp.addEventListener('click', ev => {
+        ev.stopPropagation();
+        fermerOngletEditeur(chemin);
+      });
+      b.append(closeSp);
+      b.addEventListener('auxclick', ev => {
+        if (ev.button === 1) { ev.preventDefault(); fermerOngletEditeur(chemin); }
+      });
       b.addEventListener('click', () => {
         suivreDirect = ordreOngletsEd[0] === chemin;
         majBoutonSuivre();
@@ -2212,6 +2333,8 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
   fichierAffiche = e;
   $('#ed-vide').hidden = true;
   $('#ed-copier').disabled = e.avant === null && e.apres === null && !e.ops && !e.lignesHtml && (!e.existe || !!e.raison);
+  if ($('#ed-copier-chemin')) $('#ed-copier-chemin').disabled = !e.chemin;
+  if ($('#ed-ouvrir-os')) $('#ed-ouvrir-os').disabled = !e.chemin || !e.existe;
   const btnUndo = $('#ed-annuler');
   if (btnUndo) { btnUndo.hidden = !e.changeId; btnUndo.dataset.changeId = e.changeId ? String(e.changeId) : ''; }
   majOngletsEditeur();
@@ -2662,6 +2785,7 @@ async function jouerCmd(e, vite) {
   const blocExistant = liveBlocs.find(b => b.dataset.cmdText && e.commande.startsWith(b.dataset.cmdText)) || liveBlocs[0] || null;
   const bloc = blocExistant || Object.assign(document.createElement('div'), { className: 'term-bloc' });
   bloc.classList.remove('en-cours');
+  bloc.dataset.ok = e.ok ? '1' : '0';
   delete bloc.dataset.liveCmdKey;
   delete bloc.dataset.cmdText;
   delete bloc.dataset.finishing;
@@ -2706,6 +2830,7 @@ async function jouerCmd(e, vite) {
     term.scrollTop = term.scrollHeight;
   }
   if (!vite && vitesseStudio !== 0) pulseElement(bloc, e.ok ? 'term-ok' : 'term-ko', 660);
+  filtrerTerminal();
   if (voirTerminal) setCurseurMode(e.sessionId || '', 'cmd', e.ok ? '✓' : '✗', e.ok ? 'ok' : 'ko');
 }
 async function animerLectureEditeur(ligneDebut, vite, sessionId, lbl) {
@@ -2914,6 +3039,7 @@ function hydraterScene(events) {
       });
       pousserTimeline({ type: 'cmd', label: e.commande.slice(0, 32) });
       const bloc = Object.assign(document.createElement('div'), { className: 'term-bloc' });
+      bloc.dataset.ok = e.ok ? '1' : '0';
       const entete = Object.assign(document.createElement('div'), { className: 'term-entete' });
       const invite = Object.assign(document.createElement('span'), { className: 'invite' + (e.ok ? '' : ' rate'), textContent: '$ ' + e.commande });
       const badge = Object.assign(document.createElement('span'), { className: 'term-badge ' + (e.ok ? 'ok' : 'ko'), textContent: e.ok ? 'OK' : 'ERR' });
@@ -2929,6 +3055,7 @@ function hydraterScene(events) {
     $('#stat-cmds').textContent = String(nbCmds);
     term.append(termFrag);
     while (term.childElementCount > TERMINAL_MAX) term.firstChild.remove();
+    filtrerTerminal();
     term.scrollTop = term.scrollHeight;
   }
   $('#stat-modifies').textContent = String([...fichiersTouches.values()].filter(f => f.etat !== 'r').length);
@@ -2939,16 +3066,54 @@ function hydraterScene(events) {
   else majOngletsEditeur();
 }
 let dernierSigAcces = '';
+let pendingAccessCount = 0;
+function majTitreFenetre() {
+  const parts = [];
+  if (pendingAccessCount > 0) parts.push(`⚠ (${pendingAccessCount})`);
+  const activeCount = (dernierMcp && Array.isArray(dernierMcp.instances)) ? dernierMcp.instances.length : 0;
+  if (dernierMcp && dernierMcp.enMarche && dernierMcp.dossier) {
+    parts.push(nomDossier(dernierMcp.dossier));
+  } else if (activeCount > 0) {
+    parts.push(`${activeCount} active`);
+  }
+  parts.push('rebound-mcp');
+  document.title = parts.join(' — ');
+}
 function afficherDemandesAcces(reqs) {
   const box = $('#bandeau-acces');
   if (!box) return;
   const pending = (reqs || []).filter(r => r && r.status === 'pending');
-  const sig = pending.map(r => `${r.id}:${r.kind}:${r.target}`).join('|');
+  pendingAccessCount = pending.length;
+  majTitreFenetre();
+  const sig = pending.map(r => `${r.id}:${r.kind}:${r.target}`).join('|') + '|' + langue;
   if (sig === dernierSigAcces) return;
   dernierSigAcces = sig;
   if (!pending.length) { box.hidden = true; box.replaceChildren(); return; }
   box.hidden = false;
-  box.replaceChildren(...pending.map(r => {
+  const rows = [];
+  if (pending.length >= 2) {
+    const bar = Object.assign(document.createElement('div'), { className: 'acces-batch-bar' });
+    const lbl = Object.assign(document.createElement('strong'), { textContent: t('ui.access.pending_count', { count: pending.length }) });
+    const acts = Object.assign(document.createElement('div'), { className: 'acces-actions' });
+    const mkBatch = (text, decision, cls) => {
+      const b = Object.assign(document.createElement('button'), { type: 'button', className: cls, textContent: text });
+      b.addEventListener('click', () => avecChargement(b, async () => {
+        for (const r of pending) {
+          await api('access-decide', { id: r.id, decision, port: instancePort || 0 }).catch(() => {});
+        }
+        dernierSigAcces = '';
+        sonderScene();
+      }));
+      return b;
+    };
+    acts.append(
+      mkBatch(t('ui.access.allow_all_session'), 'session', 'mini-btn principal'),
+      mkBatch(t('ui.access.deny_all'), 'deny', 'mini-btn danger'),
+    );
+    bar.append(lbl, acts);
+    rows.push(bar);
+  }
+  for (const r of pending) {
     const row = document.createElement('div');
     row.className = 'acces-item';
     const info = document.createElement('div');
@@ -2975,8 +3140,9 @@ function afficherDemandesAcces(reqs) {
       mkBtn(t('ui.access.deny'), 'deny', 'mini-btn danger'),
     );
     row.append(info, acts);
-    return row;
-  }));
+    rows.push(row);
+  }
+  box.replaceChildren(...rows);
   if (!vueMultiActive && ongletActuel === 'studio' && voirCurseur && ANIME && pending[0]) {
     deplacerCurseurVers(box, `[${pending[0].kind}] ${pending[0].target}`, false, true, '', 0.25, true, false, 'access');
   }
@@ -5174,7 +5340,13 @@ function afficherMcp(m) {
   if ($('#ligne-reseau')) $('#ligne-reseau').classList.toggle('actif', !!m.reseauLocal);
   if ($('#taches-compte')) $('#taches-compte').textContent = String((m.taches || []).length);
   if ($('#sessions-compte')) $('#sessions-compte').textContent = String(sessList.length);
-  if ($('#changements-compte')) $('#changements-compte').textContent = String((m.changements || []).filter(c => !c.annule).length);
+  const activeChangesCount = (m.changements || []).filter(c => !c.annule).length;
+  if ($('#changements-compte')) $('#changements-compte').textContent = String(activeChangesCount);
+  if ($('#btn-annuler-tout')) {
+    $('#btn-annuler-tout').hidden = activeChangesCount < 2;
+    $('#btn-annuler-tout').dataset.count = String(activeChangesCount);
+  }
+  majTitreFenetre();
 
   const ulTaches = $('#mcp-taches');
   const sigTaches = m.taches.map(j => `${j.id}:${j.commande}`).join('|') + '|' + langue;
@@ -5304,6 +5476,7 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       lienApercu: p.lienApercu || `/${p.slug}/mcp/•••`,
       overrideCount: Number(p.overrideCount || 0),
       overrideBadges: Array.isArray(p.overrideBadges) ? p.overrideBadges : [],
+      gitBranch: p.gitBranch || (matchInst && matchInst.gitBranch) || '',
     };
   });
   for (const i of insts) {
@@ -5326,6 +5499,7 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       lienApercu: '',
       overrideCount: Number(i.overrideCount || 0),
       overrideBadges: Array.isArray(i.overrideBadges) ? i.overrideBadges : [],
+      gitBranch: i.gitBranch || '',
     });
   }
   const cmpNom = (a, b) => nomDossier(a.dossier).localeCompare(nomDossier(b.dossier), undefined, { sensitivity: 'base', numeric: true });
@@ -5399,8 +5573,9 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
     return true;
   });
 
+  const favNormSet = new Set(favorisDossiers.map(normPath));
   const transSig = [...projTransitions.entries()].map(([k, v]) => `${k}=${v}`).join(',');
-  const sig = visibles.map(e => `${e.key}:${e.slug}:${e.dossier}:${e.port}:${e.actif ? 1 : 0}:${e.isSandbox ? 1 : 0}:${e.isSelected ? 1 : 0}:${e.tunnelOk ? 1 : 0}:${e.tunnelRepairing ? 1 : 0}:${e.linkReady ? 1 : 0}:${e.autostart ? 1 : 0}:${e.lienApercu}:${e.overrideCount}:${(e.overrideBadges || []).join(',')}`).join('|') + '|' + (sandboxCanStart ? 1 : 0) + '|' + q + '|' + projEtatFiltre + '|' + projTri + '|' + langue + '|' + transSig;
+  const sig = visibles.map(e => `${e.key}:${e.slug}:${e.dossier}:${e.port}:${e.actif ? 1 : 0}:${e.isSandbox ? 1 : 0}:${e.isSelected ? 1 : 0}:${e.tunnelOk ? 1 : 0}:${e.tunnelRepairing ? 1 : 0}:${e.linkReady ? 1 : 0}:${e.autostart ? 1 : 0}:${e.lienApercu}:${e.overrideCount}:${(e.overrideBadges || []).join(',')}:${e.gitBranch}:${favNormSet.has(normPath(e.dossier)) ? 1 : 0}`).join('|') + '|' + (sandboxCanStart ? 1 : 0) + '|' + q + '|' + projEtatFiltre + '|' + projTri + '|' + langue + '|' + transSig;
   if (cont.dataset.sig === sig) return;
   cont.dataset.sig = sig;
   if (!visibles.length) {
@@ -5429,15 +5604,27 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
     }
     const left = Object.assign(document.createElement('div'), { className: 'perm-card-ident' });
     const dot = Object.assign(document.createElement('span'), { className: 'perm-dot' + (tr ? ' busy' : (p.actif ? ' on' : '')) });
+    const ico = Object.assign(document.createElement('img'), {
+      className: 'perm-card-ico',
+      alt: '',
+      width: 20,
+      height: 20,
+      loading: 'lazy',
+      src: `/api/project-icon?path=${encodeURIComponent(p.dossier)}&t=${encodeURIComponent(JETON)}`
+    });
+    ico.onerror = () => { ico.onerror = null; ico.src = './icone.png'; };
     const nom = Object.assign(document.createElement('strong'), { className: 'perm-card-nom', textContent: nomDossier(p.dossier), title: p.dossier });
-    left.append(dot, nom);
+    left.append(dot, ico, nom);
     if (p.slug) {
       left.append(Object.assign(document.createElement('code'), { className: 'perm-slug-badge', textContent: `/${p.slug}` }));
+    }
+    if (p.gitBranch) {
+      left.append(Object.assign(document.createElement('span'), { className: 'badge-git-branch', textContent: `⎇ ${p.gitBranch}`, title: `Git: ${p.gitBranch}` }));
     }
 
     const statusWrap = Object.assign(document.createElement('span'), { className: 'perm-card-status' });
     if (tr) {
-      const trKey = tr === 'starting' ? 'ui.proj.state_starting' : tr === 'stopping' ? 'ui.proj.state_stopping' : tr === 'repairing' ? 'ui.proj.state_repairing' : 'ui.proj.state_sandbox';
+      const trKey = tr === 'starting' ? 'ui.proj.state_starting' : tr === 'stopping' ? 'ui.proj.state_stopping' : tr === 'restarting' ? 'ui.proj.state_restarting' : tr === 'repairing' ? 'ui.proj.state_repairing' : 'ui.proj.state_sandbox';
       statusWrap.append(Object.assign(document.createElement('span'), { className: 'badge-transition', textContent: t(trKey) }));
     } else if (p.isSandbox) {
       statusWrap.append(Object.assign(document.createElement('span'), { className: 'instance-badge-actif', textContent: `🛡 ${t('ui.launch.mode_sandbox')}` }));
@@ -5547,7 +5734,29 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
         ouvrirOnglet('studio'); sonder(); sonderScene();
       });
 
-      mainActs.append(bCopy, bStudio);
+      const bSession = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.proj.view_session'), title: t('ui.proj.view_session_title') });
+      bSession.addEventListener('click', () => {
+        if (instancePort !== p.port) { instancePort = p.port; localStorage.setItem('instance_port', String(instancePort)); sauverPrefs({ selectedPort: instancePort }); sessionFiltre = ''; resetVueStudio(); }
+        ouvrirOnglet('seance'); sonder(); sonderScene();
+      });
+
+      mainActs.append(bCopy, bStudio, bSession);
+      if (p.isPerm && !p.isSandbox) {
+        const bRestart = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'mini-btn mini-ico',
+          textContent: t('ui.perm.restart'),
+          title: t('ui.perm.restart_title')
+        });
+        bRestart.addEventListener('click', () => avecChargement(bRestart, async () => {
+          setCardTransition(p.key, 'restarting');
+          try {
+            const r = await api('action', { nom: 'redemarrer-permanente', id: p.id }).catch(e => ({ ok: false, message: e.message }));
+            toast(r.message, !r.ok); await sonder();
+          } finally { setCardTransition(p.key, ''); }
+        }));
+        utilActs.append(bRestart);
+      }
       if (p.isPerm && !p.tunnelOk && !p.tunnelRepairing) {
         const bRepair = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.perm.repair_tunnel') });
         bRepair.addEventListener('click', () => avecChargement(bRepair, async () => {
@@ -5607,9 +5816,29 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       });
       lblAuto.append(cbAuto, Object.assign(document.createElement('span'), { textContent: t('ui.perm.auto') }));
       utilActs.append(lblAuto);
+
+      const bRename = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: 'mini-btn mini-ico',
+        textContent: t('ui.perm.rename'),
+        title: t('ui.perm.rename_title')
+      });
+      bRename.addEventListener('click', () => ouvrirRenommer(p));
+      utilActs.append(bRename);
     }
 
-    utilActs.append(bCfg, bOpen);
+    const estFav = favNormSet.has(normPath(p.dossier));
+    const bPin = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn mini-ico btn-pin-fav' + (estFav ? ' est-fav' : ''),
+      textContent: estFav ? '★' : '☆',
+      title: t(estFav ? 'ui.launch.unpin' : 'ui.launch.pin')
+    });
+    bPin.addEventListener('click', () => {
+      basculerFavori(p.dossier);
+      if (dernierMcp) majCartePermanentes(dernierMcp.permanentes || [], dernierMcp.instances || [], dernierMcp.port || 0);
+    });
+    utilActs.append(bPin, bCfg, bOpen);
 
     if (p.actif) {
       const bStop = Object.assign(document.createElement('button'), {
@@ -8071,6 +8300,499 @@ async function chargerConfig() {
         if (dernierMcp) afficherAppelsFiltres(dernierMcp.derniers || []);
       }
     });
+
+    // ---- v3.13.0 QoL: Undo all, Export calls, Rename modal, Doctor modal, Config Backup/Restore, Command Palette & Native Drop ----
+    $('#btn-annuler-tout')?.addEventListener('click', () => {
+      const btn = $('#btn-annuler-tout');
+      const count = Number(btn.dataset.count || '0');
+      if (!count) return;
+      confirmerAction(t('ui.session.undo_all_confirm', { count }), () => avecChargement(btn, async () => {
+        const r = await api('mcp-annuler-tout', { port: instancePort }).catch(e => ({ ok: false, message: e.message }));
+        toast(r.message, !r.ok);
+        await Promise.all([sonder(), sonderScene()]);
+      }));
+    });
+
+    $('#btn-export-appels')?.addEventListener('click', () => {
+      const liste = (dernierMcp && Array.isArray(dernierMcp.derniers)) ? dernierMcp.derniers : [];
+      const q = ($('#filtre-appels')?.value || '').trim().toLowerCase();
+      const filtres = liste.filter(a => {
+        if (filtreAppelsMode === 'errors' && a.ok) return false;
+        if (filtreAppelsMode === 'read' && categorieOutil(a.outil) !== 'read') return false;
+        if (filtreAppelsMode === 'write' && categorieOutil(a.outil) !== 'write') return false;
+        if (q && !`${a.outil} ${a.cible || ''}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        project: dernierMcp?.dossier || '',
+        port: instancePort || dernierMcp?.port || 0,
+        filterMode: filtreAppelsMode,
+        query: q,
+        count: filtres.length,
+        calls: filtres,
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = Object.assign(document.createElement('a'), {
+        href: url,
+        download: `rebound-mcp-calls-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-')}.json`
+      });
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      toast(t('ui.session.exported', { count: filtres.length }));
+    });
+
+    // Rename permanent project modal
+    let renommerCible = null;
+    function fermerRenommer() {
+      if ($('#modal-renommer')) $('#modal-renommer').hidden = true;
+      renommerCible = null;
+    }
+    window.fermerRenommer = fermerRenommer;
+    function majApercuRenommer() {
+      const slug = slugifierDossier($('#renommer-input')?.value || '') || 'project';
+      if ($('#renommer-apercu')) $('#renommer-apercu').textContent = t('ui.perm.rename_preview', { slug });
+    }
+    window.ouvrirRenommer = p => {
+      renommerCible = p;
+      if ($('#renommer-dossier')) $('#renommer-dossier').textContent = p.dossier;
+      if ($('#renommer-input')) {
+        $('#renommer-input').value = p.slug || '';
+        majApercuRenommer();
+      }
+      if ($('#modal-renommer')) $('#modal-renommer').hidden = false;
+      setTimeout(() => { $('#renommer-input')?.focus(); $('#renommer-input')?.select(); }, 20);
+    };
+    async function validerRenommer() {
+      if (!renommerCible) return;
+      const slug = ($('#renommer-input')?.value || '').trim();
+      const btn = $('#renommer-valider');
+      await avecChargement(btn, async () => {
+        const r = await api('action', { nom: 'renommer-permanente', id: renommerCible.id, slug }).catch(e => ({ ok: false, message: e.message }));
+        toast(r.message, !r.ok);
+        if (r.ok) { fermerRenommer(); await sonder(); }
+      });
+    }
+    $('#renommer-input')?.addEventListener('input', majApercuRenommer);
+    $('#renommer-input')?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); validerRenommer(); } });
+    $('#renommer-valider')?.addEventListener('click', validerRenommer);
+    $('#renommer-annuler')?.addEventListener('click', fermerRenommer);
+    $('#renommer-fermer')?.addEventListener('click', fermerRenommer);
+    $('#modal-renommer')?.addEventListener('click', ev => { if (ev.target === ev.currentTarget) fermerRenommer(); });
+
+    // Doctor (Health Check) modal
+    let dernierDoctorJson = null;
+    async function ouvrirDoctor() {
+      const modal = $('#modal-doctor'), corps = $('#doctor-corps');
+      if (!modal || !corps) return;
+      modal.hidden = false;
+      corps.replaceChildren(Object.assign(document.createElement('p'), { className: 'doux', textContent: t('ui.doctor.loading') }));
+      const report = await api('doctor').catch(e => ({ erreur: e.message }));
+      dernierDoctorJson = report;
+      if (report.erreur) {
+        corps.replaceChildren(Object.assign(document.createElement('p'), { className: 'alerte', textContent: report.erreur }));
+        return;
+      }
+      const env = report.environment || {};
+      const cfg = report.configured || {};
+      const perms = Array.isArray(report.permanentProjects) ? report.permanentProjects : [];
+      const mkCard = (title, badge, ok, lines) => {
+        const c = Object.assign(document.createElement('div'), { className: 'doctor-card ' + (ok ? 'ok' : 'warn') });
+        const h = Object.assign(document.createElement('div'), { className: 'doctor-card-head' });
+        h.append(
+          Object.assign(document.createElement('strong'), { textContent: title }),
+          Object.assign(document.createElement('span'), { className: 'badge-mode', textContent: badge })
+        );
+        c.append(h);
+        for (const l of lines.filter(Boolean)) {
+          c.append(Object.assign(document.createElement('span'), { className: 'doux', textContent: l }));
+        }
+        return c;
+      };
+      const grid = Object.assign(document.createElement('div'), { className: 'doctor-grid' });
+      grid.append(
+        mkCard(
+          t('ui.doctor.card_engine'),
+          cfg.engine || env.recommendedEngine || 'none',
+          !!(env.anySandboxReady || cfg.engine === 'none'),
+          [
+            `Docker: ${env.dockerRunning ? 'OK' : (env.dockerInstalled ? 'stopped' : 'missing')}`,
+            `Podman: ${env.podmanRunning ? 'OK' : (env.podmanInstalled ? 'stopped' : 'missing')}`,
+            env.os === 'linux'
+              ? `bwrap: ${env.bwrapReady ? 'OK' : (env.bwrapInstalled ? 'installed' : 'no')}`
+              : `WSL2+bwrap: ${env.wslDistroReady ? 'OK' : (env.wslAvailable ? 'available' : 'no')}`,
+          ]
+        ),
+        mkCard(
+          t('ui.doctor.card_tunnel'),
+          cfg.tunnel || env.recommendedTunnel || 'cloudflare',
+          !!(env.tailscaleFunnelEnabled || env.cloudflaredInstalled || cfg.tunnel === 'none'),
+          [
+            `Tailscale Funnel: ${env.tailscaleFunnelEnabled ? 'OK (' + (env.tailscaleHost || '') + ')' : (env.tailscaleInstalled ? 'needs login/funnel' : 'missing')}`,
+            `Cloudflare: ${env.cloudflaredInstalled ? 'installed' : 'on-demand'}`,
+          ]
+        ),
+        mkCard(
+          t('ui.doctor.card_desktop'),
+          env.interactiveDesktop ? 'OK' : 'Headless',
+          !!env.interactiveDesktop,
+          [
+            `OCR: ${env.ocrEngine || 'none'}`,
+            `ffmpeg: ${env.hasFfmpeg ? 'installed' : 'missing'}`,
+          ]
+        ),
+        mkCard(
+          t('ui.doctor.card_projects'),
+          `${report.runningInstances || 0} active / ${perms.length} saved`,
+          true,
+          [
+            `OS: ${env.os || '-'} · v${report.version || appVersion}`,
+            `Desktop shortcut: ${env.shortcutExists ? 'ready' : 'not created'}`,
+          ]
+        ),
+      );
+      const wrap = document.createDocumentFragment();
+      wrap.append(grid);
+      const steps = Array.isArray(report.nextSteps) ? report.nextSteps : [];
+      wrap.append(Object.assign(document.createElement('h3'), { textContent: t('ui.doctor.next_steps') }));
+      if (steps.length) {
+        const ul = Object.assign(document.createElement('ul'), { className: 'doctor-steps' });
+        for (const s of steps) ul.append(Object.assign(document.createElement('li'), { textContent: typeof s === 'string' ? s : JSON.stringify(s) }));
+        wrap.append(ul);
+      } else {
+        wrap.append(Object.assign(document.createElement('p'), { className: 'doux', textContent: t('ui.doctor.all_good') }));
+      }
+      corps.replaceChildren(wrap);
+    }
+    $('#btn-doctor')?.addEventListener('click', ouvrirDoctor);
+    $('#doctor-rescan')?.addEventListener('click', ouvrirDoctor);
+    $('#doctor-fermer')?.addEventListener('click', () => { if ($('#modal-doctor')) $('#modal-doctor').hidden = true; });
+    $('#modal-doctor')?.addEventListener('click', ev => { if (ev.target === ev.currentTarget) ev.currentTarget.hidden = true; });
+    $('#doctor-copier')?.addEventListener('click', () => {
+      if (dernierDoctorJson) copierTexte(JSON.stringify(dernierDoctorJson, null, 2));
+    });
+
+    // Config Backup & Restore (token-free)
+    async function telechargerBackup() {
+      const data = await api('config-backup').catch(e => ({ erreur: e.message }));
+      if (data.erreur) { toast(data.erreur, true); return; }
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = Object.assign(document.createElement('a'), {
+        href: url,
+        download: `rebound-mcp-backup-${new Date().toISOString().slice(0, 10)}.json`
+      });
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      toast(t('ui.settings.backup_done'));
+    }
+    $('#btn-backup-cfg')?.addEventListener('click', telechargerBackup);
+    $('#btn-restore-cfg')?.addEventListener('click', () => $('#input-restore-cfg')?.click());
+    $('#input-restore-cfg')?.addEventListener('change', async ev => {
+      const file = ev.currentTarget.files && ev.currentTarget.files[0];
+      ev.currentTarget.value = '';
+      if (!file) return;
+      const txt = await file.text().catch(() => '');
+      let parsed = null;
+      try { parsed = JSON.parse(txt); } catch { toast(t('srv.err.backup_invalid'), true); return; }
+      confirmerAction(t('ui.settings.restore_confirm_file', { name: file.name }), async () => {
+        const r = await api('config-restore', parsed).catch(e => ({ ok: false, message: e.message }));
+        toast(r.message, !r.ok);
+        if (r.ok) { await chargerConfig(); await sonder(); }
+      });
+    });
+
+    // Universal Command Palette (Ctrl+K) & File Quick-Open (Ctrl+P)
+    let paletteMode = 'cmd';
+    let paletteItems = [];
+    let paletteIdx = 0;
+
+    function collecterFichiersArbre() {
+      const out = [];
+      if (!racine) return out;
+      const walk = (n, prefix) => {
+        for (const [k, v] of n.enfants) {
+          const full = prefix ? `${prefix}/${k}` : k;
+          if (v.enfants) walk(v, full);
+          else out.push(full);
+          if (out.length >= 2500) return;
+        }
+      };
+      walk(racine, '');
+      return out;
+    }
+
+    function construireItemsPalette(rawQuery) {
+      let mode = paletteMode;
+      let q = (rawQuery || '').trim();
+      if (q.startsWith('>')) { mode = 'cmd'; q = q.slice(1).trim(); }
+      else if (q.startsWith('@')) { mode = 'files'; q = q.slice(1).trim(); }
+      const ql = q.toLowerCase();
+      if ($('#palette-mode-pill')) {
+        $('#palette-mode-pill').textContent = t(mode === 'files' ? 'ui.palette.mode_files' : 'ui.palette.mode_cmd');
+      }
+      if ($('#palette-input')) {
+        $('#palette-input').placeholder = t(mode === 'files' ? 'ui.palette.placeholder_files' : 'ui.palette.placeholder');
+      }
+
+      const items = [];
+      if (mode === 'files') {
+        const files = collecterFichiersArbre();
+        for (const f of files) {
+          const fl = f.toLowerCase();
+          if (ql && !fl.includes(ql)) continue;
+          const touched = fichiersTouches.get(f);
+          const ico = touched ? (touched.etat === 'n' ? '✨' : touched.etat === 'd' ? '🗑️' : touched.etat === 'r' ? '👁' : '✏️') : '📄';
+          const parts = f.split('/');
+          const name = parts.pop();
+          const dir = parts.join('/');
+          const score = ql ? (name.toLowerCase().startsWith(ql) ? 3 : name.toLowerCase().includes(ql) ? 2 : 1) : (touched ? 2 : 1);
+          items.push({
+            group: t('ui.palette.grp_files'),
+            ico,
+            title: name,
+            sub: dir,
+            kbd: touched ? touched.etat.toUpperCase() : '',
+            score,
+            run: () => { ouvrirOnglet('studio'); ouvrirFichierParChemin(f); }
+          });
+        }
+        items.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title));
+        return items.slice(0, 60);
+      }
+
+      // 1. Projects (permanent + running)
+      const perms = (dernierMcp && Array.isArray(dernierMcp.permanentes)) ? dernierMcp.permanentes : [];
+      for (const p of perms) {
+        const name = nomDossier(p.dossier);
+        if (p.actif) {
+          items.push({
+            group: t('ui.palette.grp_projects'),
+            ico: '✦',
+            title: t('ui.palette.cmd_studio', { name }),
+            sub: `/${p.slug} · ${p.dossier}`,
+            kbd: `:${p.port}`,
+            run: () => {
+              if (instancePort !== p.port) { instancePort = p.port; localStorage.setItem('instance_port', String(instancePort)); sauverPrefs({ selectedPort: instancePort }); sessionFiltre = ''; resetVueStudio(); }
+              ouvrirOnglet('studio'); sonder(); sonderScene();
+            }
+          });
+          if (p.linkReady) {
+            items.push({
+              group: t('ui.palette.grp_projects'),
+              ico: '🔗',
+              title: t('ui.palette.cmd_copy', { name }),
+              sub: p.lienApercu || `/${p.slug}`,
+              kbd: 'MCP',
+              run: async () => {
+                const r = await api('action', { nom: 'lien-permanente', id: p.id }).catch(e => ({ ok: false, message: e.message }));
+                toast(r.message, !r.ok);
+              }
+            });
+          }
+          items.push({
+            group: t('ui.palette.grp_projects'),
+            ico: '↻',
+            title: t('ui.palette.cmd_restart', { name }),
+            sub: `/${p.slug}`,
+            run: async () => {
+              const r = await api('action', { nom: 'redemarrer-permanente', id: p.id }).catch(e => ({ ok: false, message: e.message }));
+              toast(r.message, !r.ok); await sonder();
+            }
+          });
+          items.push({
+            group: t('ui.palette.grp_projects'),
+            ico: '⏹',
+            title: t('ui.palette.cmd_stop', { name }),
+            sub: `/${p.slug}`,
+            run: async () => {
+              const r = await api('action', { nom: 'arreter-permanente', id: p.id }).catch(e => ({ ok: false, message: e.message }));
+              toast(r.message, !r.ok); await sonder();
+            }
+          });
+        } else {
+          items.push({
+            group: t('ui.palette.grp_projects'),
+            ico: '▶',
+            title: t('ui.palette.cmd_start', { name }),
+            sub: `/${p.slug} · ${p.dossier}`,
+            run: async () => {
+              const r = await api('action', { nom: 'demarrer-permanente', id: p.id }).catch(e => ({ ok: false, message: e.message }));
+              toast(r.message, !r.ok); await sonder();
+            }
+          });
+        }
+        items.push({
+          group: t('ui.palette.grp_projects'),
+          ico: '⚙',
+          title: t('ui.palette.cmd_settings', { name }),
+          sub: p.dossier,
+          run: () => ouvrirReglagesProjet(p.dossier)
+        });
+      }
+
+      // 2. Quick actions
+      items.push(
+        { group: t('ui.palette.grp_actions'), ico: '📄', title: t('ui.palette.cmd_quick_open'), sub: '', kbd: 'Ctrl+P', run: () => ouvrirPalette('files') },
+        { group: t('ui.palette.grp_actions'), ico: '🩺', title: t('ui.palette.cmd_doctor'), sub: '', run: ouvrirDoctor },
+        { group: t('ui.palette.grp_actions'), ico: '⬇', title: t('ui.palette.cmd_backup'), sub: '', run: telechargerBackup },
+        { group: t('ui.palette.grp_actions'), ico: '🧭', title: t('ui.palette.cmd_guide'), sub: '', run: () => ouvrirGuide(true) },
+        { group: t('ui.palette.grp_actions'), ico: '🔌', title: t('ui.palette.cmd_integrate'), sub: '', run: ouvrirModalIntegrer },
+      );
+      if (dernierMcp && dernierMcp.enMarche) {
+        items.push(
+          {
+            group: t('ui.palette.grp_actions'),
+            ico: '🔒',
+            title: t('ui.palette.cmd_toggle_ro'),
+            sub: nomDossier(dernierMcp.dossier),
+            run: () => { $('#mcp-lecture')?.click(); }
+          },
+          {
+            group: t('ui.palette.grp_actions'),
+            ico: '🐚',
+            title: t('ui.palette.cmd_toggle_shell'),
+            sub: nomDossier(dernierMcp.dossier),
+            run: () => { if ($('#mcp-shell') && !$('#mcp-shell').disabled) $('#mcp-shell').click(); }
+          },
+        );
+      }
+      if (instancesConnues.length >= 2) {
+        items.push({
+          group: t('ui.palette.grp_nav'),
+          ico: '⊞',
+          title: t('ui.palette.cmd_toggle_multi'),
+          sub: '',
+          kbd: 'Ctrl+M',
+          run: () => { ouvrirOnglet('studio'); basculerVueMulti(!vueMultiActive); }
+        });
+      }
+
+      // 3. Navigation & display
+      items.push(
+        { group: t('ui.palette.grp_nav'), ico: '📁', title: t('ui.tab.projects'), sub: '', kbd: 'Alt+1', run: () => ouvrirOnglet('lancer') },
+        { group: t('ui.palette.grp_nav'), ico: '✦', title: t('ui.tab.studio'), sub: '', kbd: 'Alt+2', run: () => ouvrirOnglet('studio') },
+        { group: t('ui.palette.grp_nav'), ico: '⚡', title: t('ui.tab.session'), sub: '', kbd: 'Alt+3', run: () => ouvrirOnglet('seance') },
+        { group: t('ui.palette.grp_nav'), ico: '⚙', title: t('ui.tab.settings'), sub: '', kbd: 'Alt+4', run: () => ouvrirOnglet('reglages') },
+        {
+          group: t('ui.palette.grp_nav'),
+          ico: '🌐',
+          title: t('ui.palette.cmd_toggle_lang'),
+          sub: langue === 'fr' ? 'FR → EN' : 'EN → FR',
+          run: () => { $(langue === 'fr' ? '#btn-lang-en' : '#btn-lang-fr')?.click(); }
+        },
+      );
+
+      if (!ql) return items.slice(0, 45);
+      return items
+        .filter(it => `${it.title} ${it.sub} ${it.group}`.toLowerCase().includes(ql))
+        .slice(0, 45);
+    }
+
+    function rendrePalette() {
+      const listEl = $('#palette-list');
+      if (!listEl) return;
+      paletteItems = construireItemsPalette($('#palette-input')?.value || '');
+      if (paletteIdx >= paletteItems.length) paletteIdx = Math.max(0, paletteItems.length - 1);
+      if (!paletteItems.length) {
+        listEl.replaceChildren(Object.assign(document.createElement('p'), { className: 'doux perm-vide', textContent: t('ui.palette.empty') }));
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      let lastGroup = '';
+      paletteItems.forEach((it, idx) => {
+        if (it.group !== lastGroup) {
+          lastGroup = it.group;
+          frag.append(Object.assign(document.createElement('div'), { className: 'palette-group', textContent: it.group }));
+        }
+        const btn = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'palette-item' + (idx === paletteIdx ? ' actif' : ''),
+        });
+        btn.setAttribute('role', 'option');
+        btn.setAttribute('aria-selected', String(idx === paletteIdx));
+        const main = Object.assign(document.createElement('div'), { className: 'palette-item-main' });
+        const ico = Object.assign(document.createElement('span'), { className: 'palette-item-ico', textContent: it.ico || '•' });
+        const txt = Object.assign(document.createElement('div'), { className: 'palette-item-txt' });
+        txt.append(Object.assign(document.createElement('span'), { className: 'palette-item-title', textContent: it.title }));
+        if (it.sub) txt.append(Object.assign(document.createElement('span'), { className: 'palette-item-sub', textContent: it.sub }));
+        main.append(ico, txt);
+        btn.append(main);
+        if (it.kbd) btn.append(Object.assign(document.createElement('span'), { className: 'palette-item-kbd', textContent: it.kbd }));
+        btn.addEventListener('mouseenter', () => { paletteIdx = idx; majSelectionPalette(); });
+        btn.addEventListener('click', () => executerPalette(idx));
+        frag.append(btn);
+      });
+      listEl.replaceChildren(frag);
+    }
+
+    function majSelectionPalette() {
+      const items = [...document.querySelectorAll('#palette-list .palette-item')];
+      items.forEach((el, i) => {
+        const actif = i === paletteIdx;
+        el.classList.toggle('actif', actif);
+        el.setAttribute('aria-selected', String(actif));
+        if (actif) el.scrollIntoView({ block: 'nearest' });
+      });
+    }
+
+    function ouvrirPalette(mode = 'cmd') {
+      paletteMode = mode;
+      paletteIdx = 0;
+      const modal = $('#modal-palette'), inp = $('#palette-input');
+      if (!modal || !inp) return;
+      modal.hidden = false;
+      inp.value = '';
+      rendrePalette();
+      setTimeout(() => inp.focus(), 10);
+    }
+    function fermerPalette() {
+      if ($('#modal-palette')) $('#modal-palette').hidden = true;
+    }
+    window.ouvrirPalette = ouvrirPalette;
+    window.fermerPalette = fermerPalette;
+    function executerPalette(idx) {
+      const it = paletteItems[idx];
+      if (!it) return;
+      fermerPalette();
+      Promise.resolve(it.run()).catch(e => toast(e.message, true));
+    }
+
+    $('#btn-palette')?.addEventListener('click', () => ouvrirPalette('cmd'));
+    $('#palette-fermer')?.addEventListener('click', fermerPalette);
+    $('#modal-palette')?.addEventListener('click', ev => { if (ev.target === ev.currentTarget) fermerPalette(); });
+    $('#palette-input')?.addEventListener('input', () => { paletteIdx = 0; rendrePalette(); });
+    $('#palette-input')?.addEventListener('keydown', e => {
+      if (e.key === 'ArrowDown') { e.preventDefault(); if (paletteItems.length) { paletteIdx = (paletteIdx + 1) % paletteItems.length; majSelectionPalette(); } }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); if (paletteItems.length) { paletteIdx = (paletteIdx - 1 + paletteItems.length) % paletteItems.length; majSelectionPalette(); } }
+      else if (e.key === 'Enter') { e.preventDefault(); executerPalette(paletteIdx); }
+      else if (e.key === 'Escape') { e.preventDefault(); fermerPalette(); }
+    });
+
+    // Native desktop window hooks (drag & drop real OS folders + tray "Open Studio")
+    window.__reboundOpenTab = tab => { if (ORDRE_ONGLETS.includes(tab)) ouvrirOnglet(tab); };
+    window.__reboundNativeDrag = active => { if ($('#drop-overlay')) $('#drop-overlay').hidden = !active; };
+    window.__reboundNativeDrop = async dirs => {
+      if ($('#drop-overlay')) $('#drop-overlay').hidden = true;
+      if (!Array.isArray(dirs) || !dirs.length) return;
+      ouvrirOnglet('lancer');
+      if (dirs.length === 1) {
+        if ($('#perm-dos')) {
+          $('#perm-dos').value = dirs[0];
+          $('#perm-dos').dispatchEvent(new Event('change'));
+          $('#perm-dos').focus();
+        }
+        toast(nomDossier(dirs[0]));
+        return;
+      }
+      let added = 0;
+      for (const dir of dirs) {
+        const r = await api('action', { nom: 'ajouter-permanente', dossier: dir, slug: '', demarrer: false, autostart: true }).catch(() => null);
+        if (r && r.ok) added++;
+      }
+      if (added > 0) { toast(t('ui.drop.multi_added', { count: added })); await sonder(); }
+    };
 
     TEXTES = await fetch('./textes.json').then(r => r.json());
     await chargerConfig(); await sonder();

@@ -62,6 +62,7 @@
         <button type="button" class="principal" data-action="lien" data-t="ui.btn.copy_link">Copy MCP link</button>
         <button type="button" class="mini-btn" id="btn-integrer" data-t="ui.bar.integrate" data-t-title="ui.bar.integrate_title" title="MCP client snippets &amp; iframe embedding">Integrate</button>
       </div>
+      <button type="button" class="mini-btn btn-palette-top" id="btn-palette" data-t-title="ui.palette.open_title" title="Command palette (Ctrl+K)"><span aria-hidden="true">⌘</span> <kbd>Ctrl+K</kbd></button>
       <button type="button" class="mini-btn btn-guide-top" id="btn-guide" data-t-title="ui.bar.guide_title" title="Open or replay the setup guide"><span aria-hidden="true">🧭</span> <span data-t="ui.bar.guide">Guide</span></button>
     </div>
   </header>
@@ -322,6 +323,8 @@
                 </div>
                 <button type="button" class="mini-btn mini-ico" id="ed-chercher" data-t-title="ui.studio.find_title" title="Find in file (Ctrl+F)">🔎</button>
                 <button type="button" class="mini-btn" id="ed-annuler" hidden data-t="ui.studio.undo_file" data-t-title="ui.studio.undo_file_title" title="Undo this file change">↩ Undo</button>
+                <button type="button" class="mini-btn mini-ico" id="ed-copier-chemin" disabled data-t-title="ui.studio.copy_path_title" title="Copy file path">📋</button>
+                <button type="button" class="mini-btn mini-ico" id="ed-ouvrir-os" disabled data-t-title="ui.studio.open_in_editor_title" title="Open in system editor">↗</button>
                 <button type="button" class="mini-btn" id="ed-copier" data-t="ui.studio.copy_code" disabled>Copy</button>
                 <button type="button" class="mini-btn btn-suivre" id="ed-suivre" aria-pressed="true" data-t="ui.studio.follow_live" data-t-title="ui.studio.follow_live_title" title="Follow live">Follow</button>
               </div>
@@ -343,7 +346,7 @@
                     <div class="mini-stat"><strong id="stat-modifies">0</strong><span data-t="ui.studio.stat_edited">Edited</span></div>
                     <div class="mini-stat"><strong id="stat-cmds">0</strong><span data-t="ui.studio.stat_cmds">Commands</span></div>
                   </div>
-                  <small class="doux" data-t="ui.studio.shortcuts_hint">Shortcuts: Ctrl+B (Files) · Ctrl+J (Terminal) · Alt+1..4 (Tabs)</small>
+                  <small class="doux" data-t="ui.studio.shortcuts_hint">Shortcuts: Ctrl+K (Palette) · Ctrl+P (Files) · Ctrl+B (Tree) · Ctrl+J (Terminal) · Alt+1..4</small>
                 </div>
                 <div id="ed-code"></div>
               </div>
@@ -411,6 +414,8 @@
               <span class="term-running-pill" id="term-running-pill" hidden></span>
             </div>
             <div class="mini-actions">
+              <input type="search" id="filtre-terminal" class="input-compact term-filter-input" data-t-placeholder="ui.studio.term_filter_ph" placeholder="Filter output…" autocomplete="off">
+              <button type="button" class="mini-btn btn-toggle" id="term-erreurs" aria-pressed="false" data-t="ui.studio.term_only_err" data-t-title="ui.studio.term_only_err_title" title="Show failed commands only">Errors</button>
               <button type="button" class="mini-btn" id="copier-terminal" data-t="ui.studio.copy_terminal">Copy</button>
               <button type="button" class="mini-btn" id="vider-terminal" data-t="ui.studio.clear_terminal">Clear</button>
             </div>
@@ -557,6 +562,7 @@
           <div class="section-titre-badge">
             <h3 data-t="ui.session.changes">Recent file changes</h3>
             <span class="compte-pill" id="changements-compte">0</span>
+            <button type="button" class="mini-btn danger" id="btn-annuler-tout" hidden data-t="ui.session.undo_all" data-t-title="ui.session.undo_all_title" title="Undo all recent file changes in reverse order">↩ Undo all</button>
           </div>
           <ul class="details liste-actions" id="mcp-changements"></ul>
           <div class="entete-filtre-appels">
@@ -572,6 +578,7 @@
                 <button type="button" class="mini-btn seg-btn" id="appels-ecriture" aria-pressed="false" data-t="ui.session.filter_write">Write</button>
               </div>
               <input type="search" id="filtre-appels" class="input-compact" data-t-placeholder="ui.session.filter_placeholder" placeholder="Tool or path..." autocomplete="off">
+              <button type="button" class="mini-btn" id="btn-export-appels" data-t="ui.session.export_calls" data-t-title="ui.session.export_calls_title" title="Download filtered call log as JSON">⬇ JSON</button>
             </div>
           </div>
           <ul class="details liste-appels" id="mcp-appels"></ul>
@@ -630,6 +637,10 @@
       <div class="entete-carte-inline">
         <h2 data-t="ui.settings.appearance_title">Appearance &amp; interface</h2>
         <div class="mini-actions">
+          <button type="button" class="mini-btn" id="btn-doctor" data-t="ui.doctor.open_btn">🩺 Health check</button>
+          <button type="button" class="mini-btn" id="btn-backup-cfg" data-t="ui.settings.backup_btn" data-t-title="ui.settings.backup_title" title="Export settings and projects without tokens">⬇ Backup</button>
+          <button type="button" class="mini-btn" id="btn-restore-cfg" data-t="ui.settings.restore_btn" data-t-title="ui.settings.restore_title" title="Restore settings and projects from a JSON backup">⬆ Restore</button>
+          <input type="file" id="input-restore-cfg" accept=".json,application/json" hidden>
           <button type="button" class="mini-btn" id="btn-creer-raccourci" data-t="ui.settings.create_shortcut">📌 Create Desktop shortcut</button>
           <button type="button" class="mini-btn" id="btn-relancer-guide" data-t="ui.settings.replay_guide">🧭 Replay setup guide</button>
           <button type="button" class="mini-btn" id="btn-raccourcis" data-t="ui.settings.shortcuts_btn">Shortcuts (?)</button>
@@ -884,8 +895,13 @@
       <button type="button" class="mini-btn" id="raccourcis-fermer" aria-label="Close">✕</button>
     </div>
     <ul class="liste-raccourcis">
+      <li><kbd>Ctrl+K</kbd> <span data-t="ui.shortcuts.palette">Open universal command palette</span></li>
+      <li><kbd>Ctrl+P</kbd> <span data-t="ui.shortcuts.quick_open">Quick-open any project file (Studio)</span></li>
       <li><kbd>?</kbd> <span data-t="ui.shortcuts.help_open">Show this shortcuts dialog</span></li>
       <li><kbd>Alt+1..4</kbd> <span data-t="ui.shortcuts.tabs">Switch tab (Projects -&gt; Settings)</span></li>
+      <li><kbd>Ctrl+M</kbd> <span data-t="ui.shortcuts.multi">Toggle Multi-Studio grid (2+ active projects)</span></li>
+      <li><kbd>Alt+↑ / ↓</kbd> <span data-t="ui.shortcuts.hunks">Jump to previous / next diff change (Studio)</span></li>
+      <li><kbd>Alt+D</kbd> <span data-t="ui.shortcuts.diff_mode">Switch Diff / Code view (Studio)</span></li>
       <li><kbd>F11</kbd> <span data-t="ui.shortcuts.fullscreen">Studio fullscreen</span></li>
       <li><kbd>Ctrl+B</kbd> <span data-t="ui.shortcuts.tree">Toggle file tree (Studio)</span></li>
       <li><kbd>Ctrl+J</kbd> <span data-t="ui.shortcuts.terminal">Toggle terminal (Studio)</span></li>
@@ -1060,6 +1076,54 @@
       <button type="button" id="nobox-guide" data-t="ui.nobox.guide_btn">🧭 Open setup guide</button>
       <button type="button" class="mini-btn" id="nobox-anyway" data-t="ui.nobox.try_anyway">Try anyway</button>
     </div>
+  </div>
+</div>
+
+<div class="film-modal-fond" id="modal-palette" hidden role="dialog" aria-modal="true" aria-labelledby="palette-input">
+  <div class="film-modal carte palette-modal">
+    <div class="palette-head">
+      <span class="palette-mode-pill" id="palette-mode-pill" data-t="ui.palette.mode_cmd">Commands</span>
+      <input type="search" id="palette-input" autocomplete="off" spellcheck="false" data-t-placeholder="ui.palette.placeholder" placeholder="Type a command, project, or file…">
+      <button type="button" class="mini-btn mini-ico" id="palette-fermer" aria-label="Close">✕</button>
+    </div>
+    <div class="palette-list" id="palette-list" role="listbox"></div>
+    <div class="palette-foot doux">
+      <span data-t="ui.palette.hint_nav">↑↓ Navigate · Enter Run · Esc Close</span>
+      <span data-t="ui.palette.hint_prefix">Tip: Ctrl+P or type &gt; / @ to switch mode</span>
+    </div>
+  </div>
+</div>
+
+<div class="film-modal-fond" id="modal-renommer" hidden role="dialog" aria-modal="true" aria-labelledby="renommer-titre">
+  <div class="film-modal carte modal-compact">
+    <div class="film-modal-entete">
+      <h2 id="renommer-titre" data-t="ui.perm.rename_title">Rename project link</h2>
+      <button type="button" class="mini-btn" id="renommer-fermer" aria-label="Close">✕</button>
+    </div>
+    <p class="doux" id="renommer-dossier"></p>
+    <div class="perm-slug-wrap">
+      <span class="perm-slug-prefix">/</span>
+      <input id="renommer-input" type="text" autocomplete="off" data-t-placeholder="ui.perm.slug_placeholder" placeholder="link-name">
+    </div>
+    <small class="doux" id="renommer-apercu"></small>
+    <div class="film-modal-pied">
+      <button type="button" id="renommer-annuler" data-t="ui.confirm.cancel">Cancel</button>
+      <button type="button" class="principal" id="renommer-valider" data-t="ui.perm.rename_save">Save link</button>
+    </div>
+  </div>
+</div>
+
+<div class="film-modal-fond" id="modal-doctor" hidden role="dialog" aria-modal="true" aria-labelledby="doctor-titre">
+  <div class="film-modal carte modal-integrer">
+    <div class="film-modal-entete">
+      <h2 id="doctor-titre" data-t="ui.doctor.title">System health check (Doctor)</h2>
+      <div class="mini-actions">
+        <button type="button" class="mini-btn" id="doctor-rescan" data-t="ui.settings.env_rescan">↻ Rescan</button>
+        <button type="button" class="mini-btn" id="doctor-copier" data-t="ui.doctor.copy_json">Copy JSON</button>
+        <button type="button" class="mini-btn" id="doctor-fermer" aria-label="Close">✕</button>
+      </div>
+    </div>
+    <div id="doctor-corps" class="doctor-corps"></div>
   </div>
 </div>
 
