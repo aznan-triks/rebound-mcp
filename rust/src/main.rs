@@ -1,6 +1,7 @@
 mod config;
 mod harness;
 mod history;
+mod icon;
 mod jobs;
 mod lsp;
 mod mcp;

@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.12.4] - 2026-12-06
+
+### Added
+
+**Plain words**:
+- **Default rebound-mcp logo & project folder icon on web clients**: web AI clients and browsers connecting to an MCP endpoint now receive the default `rebound-mcp` logo automatically, or the connected project folder's custom icon when present (via Windows `desktop.ini` or standard icon files like `favicon.*`, `icon.*`, `icone.*`, `logo.*`), both on public icon routes and in MCP `serverInfo.icons` (`initialize`).
+
+**Technical**:
+- Added `rust/src/icon.rs` (wired in `rust/src/main.rs`, `rust/src/mcp.rs`, `rust/src/server.rs`, and `publish.json`) and equivalent icon resolution + public routes + `serverInfo.icons` in `server.js`, with unit tests in `rust/src/icon.rs` and E2E tests in `test-rust.js`.
+
 ## [3.12.3] - 2026-12-06
 
 ### Fixed

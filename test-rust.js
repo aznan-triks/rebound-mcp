@@ -74,6 +74,49 @@ async function call(name, args, sessionId = '') {
   const init1 = await rpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'Agent1' } });
   const s1 = init1.sessionId;
   ok('initialize negotiates 2025-11-25 + session id', init1.status === 200 && init1.body.result.protocolVersion === '2025-11-25' && !!s1);
+
+  // 1b. Public MCP server icon (default rebound-mcp logo + project icon / desktop.ini override + serverInfo.icons)
+  const defaultIcoResp = await fetch(`${B}/favicon.ico`);
+  const defaultIcoBuf = Buffer.from(await defaultIcoResp.arrayBuffer());
+  const defaultPngResp = await fetch(`${B}/icon.png`);
+  const defaultPngBuf = Buffer.from(await defaultPngResp.arrayBuffer());
+  const initIcons = init1.body?.result?.serverInfo?.icons || [];
+  ok(
+    'icons: public /favicon.ico & /icon.png serve default rebound-mcp logo without auth and initialize includes serverInfo.icons',
+    defaultIcoResp.status === 200 &&
+      (defaultIcoResp.headers.get('content-type') || '').includes('image/x-icon') &&
+      defaultIcoBuf.length > 100 &&
+      defaultPngResp.status === 200 &&
+      (defaultPngResp.headers.get('content-type') || '').includes('image/png') &&
+      defaultPngBuf.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])) &&
+      Array.isArray(initIcons) &&
+      initIcons.some(ic => typeof ic.src === 'string' && ic.src.startsWith('data:image/png;base64,')),
+    JSON.stringify({ ico: defaultIcoResp.status, png: defaultPngResp.status, initIconsCount: initIcons.length })
+  );
+  const customProjPng = Buffer.from('\x89PNG\r\n\x1a\ncustom-project-icon', 'binary');
+  fs.writeFileSync(path.join(proj, 'favicon.png'), customProjPng);
+  const projFavResp = await fetch(`${B}/favicon.ico`);
+  const projFavBuf = Buffer.from(await projFavResp.arrayBuffer());
+  const customSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"></svg>');
+  fs.writeFileSync(path.join(proj, 'folder-icon.svg'), customSvg);
+  fs.writeFileSync(path.join(proj, 'desktop.ini'), '[.ShellClassInfo]\r\nIconResource=folder-icon.svg,0\r\n');
+  const iniFavResp = await fetch(`${B}/favicon.ico`);
+  const iniFavBuf = Buffer.from(await iniFavResp.arrayBuffer());
+  const initWithProjIcon = await rpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'AgentIcon' } });
+  const projInitIcons = initWithProjIcon.body?.result?.serverInfo?.icons || [];
+  fs.rmSync(path.join(proj, 'desktop.ini'), { force: true });
+  fs.rmSync(path.join(proj, 'folder-icon.svg'), { force: true });
+  fs.rmSync(path.join(proj, 'favicon.png'), { force: true });
+  ok(
+    'icons: project favicon.png and Windows desktop.ini override default icon on /favicon.ico and serverInfo.icons',
+    projFavResp.status === 200 &&
+      projFavBuf.equals(customProjPng) &&
+      iniFavResp.status === 200 &&
+      (iniFavResp.headers.get('content-type') || '').includes('image/svg+xml') &&
+      iniFavBuf.equals(customSvg) &&
+      projInitIcons.some(ic => typeof ic.src === 'string' && ic.src.startsWith('data:image/svg+xml;base64,')),
+    JSON.stringify({ projStatus: projFavResp.status, iniStatus: iniFavResp.status, projInitIcons })
+  );
   ok('path escape blocked', /escapes/.test(await call('read_file', { path: '../etc/passwd' }, s1)));
   ok('.GIT/CONFIG blocked when shell off', /blocked/i.test(await call('write_file', { path: '.GIT/CONFIG', content: 'x' }, s1)));
   ok('.gitattributes blocked when shell off', /blocked/i.test(await call('write_file', { path: '.gitattributes', content: 'x' }, s1)));

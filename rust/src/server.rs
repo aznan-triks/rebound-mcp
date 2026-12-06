@@ -810,12 +810,39 @@ async fn dispatch_request(
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    let is_cors_path = matches!(pathname.as_str(), "/mcp" | "/sse" | "/messages");
+    let is_cors_path = matches!(pathname.as_str(), "/mcp" | "/sse" | "/messages")
+        || crate::icon::is_public_icon_path(&pathname);
     if method == Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
         if is_cors_path {
             add_cors(resp.headers_mut());
         }
+        return resp;
+    }
+
+    // 2b. Public favicon & icon routes (project icon if present, else default rebound-mcp logo)
+    if (method == Method::GET || method == Method::HEAD) && crate::icon::is_public_icon_path(&pathname) {
+        let root = state.tool_ctx.project_root.read().unwrap().clone();
+        let ic = crate::icon::resolve_http_icon(&root, &pathname);
+        let payload = if method == Method::HEAD {
+            Bytes::new()
+        } else {
+            Bytes::from(ic.bytes)
+        };
+        let mut resp = (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, ic.mime),
+                (header::CACHE_CONTROL, "public, max-age=300"),
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            ],
+            payload,
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
         return resp;
     }
 
@@ -1474,9 +1501,10 @@ async fn handle_mcp(
                 state.hub.lock().unwrap().touch_session(&session_id, None, None);
             }
 
+            let pub_url = state.tunnel.lock().unwrap().public_url.clone();
             let mut outs = Vec::new();
             for m in messages {
-                if let Some(out) = handle_rpc(m, &session_id, &state.hub, &state.tool_ctx, || {
+                if let Some(out) = handle_rpc(m, &session_id, &state.hub, &state.tool_ctx, &pub_url, || {
                     state.write_activity()
                 })
                 .await
@@ -1670,7 +1698,8 @@ async fn handle_mcp(
             if !sid.is_empty() {
                 state.hub.lock().unwrap().touch_session(&sid, None, None);
             }
-            if let Some(out) = handle_rpc(msg, &sid, &state.hub, &state.tool_ctx, || {
+            let pub_url = state.tunnel.lock().unwrap().public_url.clone();
+            if let Some(out) = handle_rpc(msg, &sid, &state.hub, &state.tool_ctx, &pub_url, || {
                 state.write_activity()
             })
             .await

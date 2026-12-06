@@ -2004,6 +2004,165 @@ async function callTool(name, toolArgs, ctx = { deadline: Date.now() + BUDGET_MS
 // MCP JSON-RPC
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Project & default MCP server icons (favicon + MCP serverInfo.icons)
+// ---------------------------------------------------------------------------
+
+const PUBLIC_ICON_PATHS = new Set([
+  '/favicon.ico', '/icon', '/icon.ico', '/icon.png', '/icon.svg',
+  '/apple-touch-icon.png', '/apple-touch-icon-precomposed.png', '/logo.png', '/logo.svg'
+]);
+const ICON_MIME_BY_EXT = {
+  '.ico': ['image/x-icon', 'ico'],
+  '.png': ['image/png', 'png'],
+  '.svg': ['image/svg+xml; charset=utf-8', 'svg'],
+  '.webp': ['image/webp', 'webp'],
+  '.jpg': ['image/jpeg', 'jpg'],
+  '.jpeg': ['image/jpeg', 'jpg']
+};
+const MAX_ICON_BYTES = 2 * 1024 * 1024;
+const MAX_INLINE_ICON_BYTES = 48 * 1024;
+let cachedDefaultIco = null;
+function getDefaultIcoBuffer() {
+  if (cachedDefaultIco !== null) return cachedDefaultIco;
+  try { cachedDefaultIco = fs.readFileSync(path.join(__dirname, 'rust', 'icone.ico')); }
+  catch { cachedDefaultIco = Buffer.alloc(0); }
+  return cachedDefaultIco;
+}
+function extractPngFromIco(buf, preferredSize = 64) {
+  if (!buf || buf.length < 6) return null;
+  if (buf.readUInt16LE(0) !== 0 || buf.readUInt16LE(2) !== 1) return null;
+  const count = buf.readUInt16LE(4);
+  if (!count || buf.length < 6 + count * 16) return null;
+  let best = null;
+  for (let i = 0; i < count; i++) {
+    const base = 6 + i * 16;
+    const w = buf[base] === 0 ? 256 : buf[base];
+    const size = buf.readUInt32LE(base + 8);
+    const offset = buf.readUInt32LE(base + 12);
+    if (size < 8 || offset + size > buf.length) continue;
+    const slice = buf.subarray(offset, offset + size);
+    if (slice[0] !== 0x89 || slice[1] !== 0x50 || slice[2] !== 0x4e || slice[3] !== 0x47) continue;
+    const diff = Math.abs(w - preferredSize);
+    if (!best || diff < best.diff) best = { diff, buf: Buffer.from(slice) };
+  }
+  return best ? best.buf : null;
+}
+function readIconFile(filePath) {
+  const info = ICON_MIME_BY_EXT[path.extname(filePath).toLowerCase()];
+  if (!info) return null;
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size === 0 || st.size > MAX_ICON_BYTES) return null;
+    const bytes = fs.readFileSync(filePath);
+    if (!bytes.length || bytes.length > MAX_ICON_BYTES) return null;
+    return { bytes, mime: info[0], ext: info[1], isProject: true };
+  } catch { return null; }
+}
+function parseDesktopIniIcon(dir) {
+  let raw;
+  try { raw = fs.readFileSync(path.join(dir, 'desktop.ini')); } catch { return null; }
+  let text;
+  if (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe) text = raw.subarray(2).toString('utf16le');
+  else if (raw.length >= 2 && raw[0] === 0xfe && raw[1] === 0xff) {
+    const swapped = Buffer.alloc(raw.length - 2);
+    for (let i = 2; i + 1 < raw.length; i += 2) { swapped[i - 2] = raw[i + 1]; swapped[i - 1] = raw[i]; }
+    text = swapped.toString('utf16le');
+  } else text = raw.toString('utf8').replace(/^\uFEFF/, '');
+  let inShell = false, iconResource = '', iconFile = '';
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith(';') || line.startsWith('#')) continue;
+    if (line.startsWith('[') && line.endsWith(']')) {
+      inShell = line.slice(1, -1).trim().toLowerCase() === '.shellclassinfo';
+      continue;
+    }
+    if (!inShell) continue;
+    const eq = line.indexOf('=');
+    if (eq < 0) continue;
+    const k = line.slice(0, eq).trim().toLowerCase();
+    const v = line.slice(eq + 1).trim();
+    if (k === 'iconresource' && v) iconResource = v;
+    else if (k === 'iconfile' && v) iconFile = v;
+  }
+  const chosen = iconResource || iconFile;
+  if (!chosen) return null;
+  const comma = chosen.lastIndexOf(',');
+  const stripped = (comma > 0 && /^-?\d+$/.test(chosen.slice(comma + 1).trim())) ? chosen.slice(0, comma).trim() : chosen;
+  let clean = stripped.replace(/^"+|"+$/g, '').trim();
+  if (!clean) return null;
+  clean = clean.replace(/%(USERPROFILE|LOCALAPPDATA|APPDATA|SystemRoot)%/gi, (_, v) => process.env[v] || process.env[v.toUpperCase()] || _);
+  const resolved = path.isAbsolute(clean) ? clean : path.join(dir, clean);
+  return readIconFile(resolved);
+}
+function resolveProjectIcon(dir) {
+  const fromIni = parseDesktopIniIcon(dir);
+  if (fromIni) return fromIni;
+  let rootReal = '';
+  try { rootReal = fs.realpathSync(dir); } catch { rootReal = path.resolve(dir); }
+  const names = ['favicon.ico', 'favicon.png', 'favicon.svg', 'icon.ico', 'icon.png', 'icon.svg', 'icone.ico', 'icone.png', 'icone.svg', 'logo.ico', 'logo.png', 'logo.svg', 'apple-touch-icon.png'];
+  const subdirs = ['', 'public', 'static', 'assets', 'app', 'src', 'src/assets', 'icons', 'images', 'interface', 'rust'];
+  for (const sub of subdirs) {
+    const d = sub ? path.join(dir, sub) : dir;
+    try { if (!fs.statSync(d).isDirectory()) continue; } catch { continue; }
+    for (const name of names) {
+      const cand = path.join(d, name);
+      try {
+        const real = fs.realpathSync(cand);
+        const rel = path.relative(rootReal, real);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) continue;
+      } catch { continue; }
+      const ic = readIconFile(cand);
+      if (ic) return ic;
+    }
+  }
+  return null;
+}
+function resolveHttpIcon(dir, pathname) {
+  const wantsPng = pathname === '/icon.png' || pathname === '/apple-touch-icon.png' || pathname === '/apple-touch-icon-precomposed.png' || pathname === '/logo.png';
+  const proj = resolveProjectIcon(dir);
+  if (proj) {
+    if (wantsPng && proj.ext === 'ico') {
+      const png = extractPngFromIco(proj.bytes, 256);
+      if (png) return { bytes: png, mime: 'image/png', ext: 'png', isProject: true };
+    }
+    return proj;
+  }
+  const def = getDefaultIcoBuffer();
+  if (wantsPng && def.length) {
+    const png = extractPngFromIco(def, 256);
+    if (png) return { bytes: png, mime: 'image/png', ext: 'png', isProject: false };
+  }
+  return def.length ? { bytes: def, mime: 'image/x-icon', ext: 'ico', isProject: false } : null;
+}
+function mcpServerIcons(dir, pubUrl) {
+  const icons = [];
+  const base = String(pubUrl || '').trim().replace(/\/+$/, '');
+  const hasHttp = base.startsWith('https://') || base.startsWith('http://');
+  const proj = resolveProjectIcon(dir);
+  if (proj) {
+    const cleanMime = proj.mime.split(';')[0].trim();
+    if (hasHttp) {
+      const route = proj.ext === 'svg' ? 'icon.svg' : proj.ext === 'png' ? 'icon.png' : proj.ext === 'ico' ? 'favicon.ico' : 'icon';
+      icons.push({ src: `${base}/${route}`, mimeType: cleanMime });
+    }
+    if (proj.ext === 'ico') {
+      const png = extractPngFromIco(proj.bytes, 64);
+      if (png && png.length <= MAX_INLINE_ICON_BYTES) {
+        icons.push({ src: `data:image/png;base64,${png.toString('base64')}`, mimeType: 'image/png' });
+      }
+    } else if (proj.bytes.length <= MAX_INLINE_ICON_BYTES) {
+      icons.push({ src: `data:${cleanMime};base64,${proj.bytes.toString('base64')}`, mimeType: cleanMime });
+    }
+    if (icons.length) return icons;
+  }
+  const def = getDefaultIcoBuffer();
+  if (hasHttp) icons.push({ src: `${base}/icon.png`, mimeType: 'image/png', sizes: ['256x256'] });
+  const png64 = extractPngFromIco(def, 64);
+  if (png64) icons.push({ src: `data:image/png;base64,${png64.toString('base64')}`, mimeType: 'image/png', sizes: ['64x64'] });
+  return icons;
+}
+
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 async function handleRpc(msg, sessionId = '') {
   const { id, method, params } = msg || {};
@@ -2013,10 +2172,12 @@ async function handleRpc(msg, sessionId = '') {
     case 'initialize': {
       const ver = typeof params?.protocolVersion === 'string' && params.protocolVersion.trim() ? params.protocolVersion.trim() : DEFAULT_PROTOCOL_VERSION;
       if (sessionId) touchSession(sessionId, { client: String(params?.clientInfo?.name || ''), protocolVersion: ver });
+      const icons = mcpServerIcons(projectRoot, publicUrl);
+      const serverInfo = { name: 'rebound-mcp', version: '3.9.1', ...(icons.length ? { icons } : {}) };
       return reply({
         protocolVersion: ver,
         capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false }, prompts: { listChanged: false }, logging: {} },
-        serverInfo: { name: 'rebound-mcp', version: '3.9.1' },
+        serverInfo,
         instructions: serverInstructions()
       });
     }
@@ -3272,7 +3433,7 @@ const server = http.createServer(async (req, res) => {
 
   // CORS only where web MCP clients need it — never on /oauth/* or /api/*,
   // and never a reflected origin (that let any website read responses).
-  const corsPath = url.pathname === '/mcp' || url.pathname === '/sse' || url.pathname === '/messages' || url.pathname.startsWith('/.well-known/');
+  const corsPath = url.pathname === '/mcp' || url.pathname === '/sse' || url.pathname === '/messages' || url.pathname.startsWith('/.well-known/') || PUBLIC_ICON_PATHS.has(url.pathname);
   if (corsPath) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE, HEAD');
@@ -3286,6 +3447,17 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    if ((req.method === 'GET' || req.method === 'HEAD') && PUBLIC_ICON_PATHS.has(url.pathname)) {
+      const ic = resolveHttpIcon(projectRoot, url.pathname);
+      if (!ic) { res.writeHead(404); return res.end(); }
+      res.writeHead(200, {
+        'Content-Type': ic.mime,
+        'Cache-Control': 'public, max-age=300',
+        'Access-Control-Allow-Origin': '*',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      return res.end(req.method === 'HEAD' ? undefined : ic.bytes);
+    }
     const isAdminRoute = url.pathname === '/' || url.pathname === '/dashboard' || url.pathname.startsWith('/api/');
     if (isAdminRoute) {
       // Dashboard control plane: local browser only — never through the

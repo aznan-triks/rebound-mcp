@@ -462,6 +462,7 @@ pub async fn handle_rpc(
     session_id: &str,
     hub: &Arc<Mutex<SessionHub>>,
     tool_ctx: &ToolContext,
+    public_url: &str,
     write_activity_fn: impl Fn(),
 ) -> Option<Value> {
     let id = msg.get("id").cloned();
@@ -489,6 +490,11 @@ pub async fn handle_rpc(
                 hub.lock().unwrap().touch_session(session_id, Some(client), Some(ver));
             }
             let root = tool_ctx.project_root.read().unwrap().clone();
+            let icons = crate::icon::mcp_server_icons(&root, public_url);
+            let mut server_info = json!({ "name": "rebound-mcp", "version": APP_VERSION });
+            if !icons.is_empty() {
+                server_info["icons"] = Value::Array(icons);
+            }
             reply(json!({
                 "protocolVersion": ver,
                 "capabilities": {
@@ -497,7 +503,7 @@ pub async fn handle_rpc(
                     "prompts": { "listChanged": false },
                     "logging": {}
                 },
-                "serverInfo": { "name": "rebound-mcp", "version": APP_VERSION },
+                "serverInfo": server_info,
                 "instructions": server_instructions(&root, &tool_ctx.current_read_only_folders(), tool_ctx.current_budget_ms())
             }))
         }
