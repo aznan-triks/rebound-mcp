@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -80,6 +81,7 @@ struct AppState {
     preview_port: Arc<RwLock<u16>>,
     preview_secret: String,
     recent_projects: Arc<RwLock<Vec<String>>>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -564,6 +566,7 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         preview_port: Arc::new(RwLock::new(preview_port)),
         preview_secret,
         recent_projects: Arc::new(RwLock::new(recents)),
+        shutting_down: Arc::new(AtomicBool::new(false)),
     };
 
     let listener = TcpListener::bind(("127.0.0.1", opts.port))
@@ -583,13 +586,21 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
     state.write_activity();
     state.write_admin_file();
 
-    // Background activity heartbeat when jobs are running
+    // Background heartbeat: self-heal missing admin-<port>.json while alive, and refresh activity when jobs run.
     {
         let st = state.clone();
         tokio::spawn(async move {
+            let mut ticks = 0u64;
             loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                if st.tool_ctx.jobs.lock().unwrap().running_count() > 0 {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if st.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !admin_file(st.port).is_file() {
+                    st.write_admin_file();
+                }
+                ticks = ticks.wrapping_add(1);
+                if ticks % 6 == 0 && st.tool_ctx.jobs.lock().unwrap().running_count() > 0 {
                     st.write_activity();
                 }
             }
@@ -619,6 +630,7 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
+            shutdown_state.shutting_down.store(true, Ordering::SeqCst);
             shutdown_state.tool_ctx.lsp.shutdown_all().await;
             let _ = shutdown_state.tool_ctx.worktrees.lock().unwrap().cleanup_all(false, false);
             stop_tunnel(&shutdown_state.tunnel);
@@ -626,6 +638,7 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         })
         .await?;
 
+    state.shutting_down.store(true, Ordering::SeqCst);
     state.tool_ctx.lsp.shutdown_all().await;
     let _ = state.tool_ctx.worktrees.lock().unwrap().cleanup_all(false, false);
     stop_tunnel(&state.tunnel);
@@ -1370,6 +1383,7 @@ async fn handle_admin(
             }
         }
         (Method::POST, "/api/shutdown") => {
+            state.shutting_down.store(true, Ordering::SeqCst);
             let port = state.port;
             let tun = state.tunnel.clone();
             let lsp = Arc::clone(&state.tool_ctx.lsp);

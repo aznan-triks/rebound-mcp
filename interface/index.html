@@ -104,6 +104,13 @@
             <button type="button" class="mini-btn seg-btn" data-proj-filtre="actifs" aria-pressed="false" data-t="ui.proj.filter_running">Active</button>
             <button type="button" class="mini-btn seg-btn" data-proj-filtre="arretes" aria-pressed="false" data-t="ui.proj.filter_stopped">Stopped</button>
           </div>
+          <select id="tri-projets" class="select-compact" hidden data-t-aria-label="ui.proj.sort_label" aria-label="Sort projects">
+            <option value="actif" data-t="ui.proj.sort_active">Sort: Active first</option>
+            <option value="nom-asc" data-t="ui.proj.sort_name_asc">Sort: Name A - Z</option>
+            <option value="nom-desc" data-t="ui.proj.sort_name_desc">Sort: Name Z - A</option>
+            <option value="port" data-t="ui.proj.sort_port">Sort: Port</option>
+            <option value="ajout" data-t="ui.proj.sort_added">Sort: Added order</option>
+          </select>
           <input type="search" id="filtre-projets" class="input-compact" hidden data-t-placeholder="ui.proj.filter_placeholder" placeholder="Filter projects…" autocomplete="off">
           <button type="button" class="mini-btn" id="btn-proj-multi" hidden data-t="ui.proj.open_multi" data-t-title="ui.proj.open_multi_title" title="Open all running projects side by side in Studio (Ctrl+M)">✦ Multi Studio</button>
           <button type="button" class="mini-btn" id="btn-perm-all" data-action="demarrer-toutes-permanentes" data-t="ui.perm.start_all" hidden>Start all</button>
@@ -117,8 +124,7 @@
       <h2 data-t="ui.proj.add_title">Add or launch a folder</h2>
       <p class="aide doux instances-aide" data-t="ui.proj.add_hint">Add a folder to your projects (permanent MCP link …/name/mcp/…) or launch it once without saving it.</p>
       <div class="perm-form perm-form-inputs">
-        <input id="perm-dos" type="text" list="recents" autocomplete="off" data-t-placeholder="ui.perm.folder_placeholder" placeholder="Project folder path…">
-        <datalist id="recents"></datalist>
+        <input id="perm-dos" type="text" autocomplete="off" data-t-placeholder="ui.perm.folder_placeholder" placeholder="Project folder path…">
         <button type="button" id="parcourir-perm" data-t="ui.launch.browse">Browse…</button>
         <div class="perm-slug-wrap">
           <span class="perm-slug-prefix">/</span>
@@ -134,10 +140,6 @@
       <div class="bloc-recents" id="bloc-favoris" hidden>
         <span class="etiquette-section doux" data-t="ui.launch.favorites">Pinned folders</span>
         <div class="puces-recents" id="favoris-chips"></div>
-      </div>
-      <div class="bloc-recents" id="bloc-recents" hidden>
-        <span class="etiquette-section doux" data-t="ui.launch.recents">Recent folders</span>
-        <div class="puces-recents" id="recents-chips"></div>
       </div>
     </div>
 
@@ -1016,7 +1018,7 @@
         <h3 data-t="ui.guide.s4_title">Share your first folder</h3>
         <p class="doux" data-t="ui.guide.s4_desc">Pick a project folder to launch right away, or finish and add folders later.</p>
         <div class="perm-form perm-form-inputs">
-          <input id="guide-dos" type="text" list="recents" autocomplete="off" data-t-placeholder="ui.perm.folder_placeholder" placeholder="Project folder path…">
+          <input id="guide-dos" type="text" autocomplete="off" data-t-placeholder="ui.perm.folder_placeholder" placeholder="Project folder path…">
           <button type="button" id="guide-parcourir" data-t="ui.launch.browse">Browse…</button>
         </div>
         <div class="guide-step4-actions">

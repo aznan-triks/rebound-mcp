@@ -295,7 +295,10 @@ pub fn list_running_instances() -> Vec<AdminRecord> {
             if fname.starts_with("admin-") && fname.ends_with(".json") {
                 if let Ok(txt) = fs::read_to_string(ent.path()) {
                     if let Ok(rec) = serde_json::from_str::<AdminRecord>(&txt) {
-                        if !rec.admin.is_empty() && is_process_alive(rec.pid) {
+                        let alive = !rec.admin.is_empty()
+                            && (is_process_alive(rec.pid)
+                                || crate::platform::listening_pid(rec.port) == Some(rec.pid));
+                        if alive {
                             out.push(rec);
                         } else {
                             let _ = fs::remove_file(ent.path());
@@ -346,6 +349,21 @@ pub async fn shutdown_all_services() {
         if let Some(perm) = perms.iter().find(|p| p.port == inst.port) {
             let slug = perm.slug.clone();
             let _ = tokio::task::spawn_blocking(move || remove_funnel_path(&slug)).await;
+        }
+    }
+
+    // 1b. Also clean up any orphaned permanent MCP processes missing their admin-*.json.
+    for perm in &perms {
+        if instances.iter().any(|i| i.port == perm.port) {
+            continue;
+        }
+        if let Some(pid) = crate::platform::listening_pid(perm.port) {
+            if crate::platform::is_rebound_mcp_process(pid) {
+                let _ = tokio::task::spawn_blocking(move || crate::platform::kill_process_tree(pid)).await;
+                let _ = fs::remove_file(crate::config::admin_file(perm.port));
+                let slug = perm.slug.clone();
+                let _ = tokio::task::spawn_blocking(move || remove_funnel_path(&slug)).await;
+            }
         }
     }
 
@@ -620,8 +638,7 @@ async fn run_ui_server_inner(
                         }
                     }
                 } else if inst.autostart && Path::new(&inst.folder).is_dir() {
-                    if spawn_permanent_instance(&inst) {
-                        st.mark_perm_started(inst.port);
+                    if start_permanent_instance(&st, &inst).await.is_ok() {
                         spawned_any = true;
                     }
                 }
@@ -2405,12 +2422,16 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>) -> Resp
             Ok(None) => {}
             Err(e) => {
                 last_err = e.to_string();
-                let p = crate::config::admin_file(cand.port);
-                if let Ok(meta) = fs::metadata(&p) {
-                    if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|el| el.as_secs() > 15) {
-                        let _ = fs::remove_file(&p);
-                        all.retain(|r| r.port != cand.port);
-                        state.invalidate_instances_cache();
+                let still_alive = is_process_alive(cand.pid)
+                    || crate::platform::listening_pid(cand.port) == Some(cand.pid);
+                if !still_alive {
+                    let p = crate::config::admin_file(cand.port);
+                    if let Ok(meta) = fs::metadata(&p) {
+                        if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|el| el.as_secs() > 15) {
+                            let _ = fs::remove_file(&p);
+                            all.retain(|r| r.port != cand.port);
+                            state.invalidate_instances_cache();
+                        }
                     }
                 }
             }
@@ -3169,15 +3190,13 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                 .into_iter()
                 .find(|i| i.folder.eq_ignore_ascii_case(&canon))
             {
-                if state.list_instances().iter().any(|r| r.port == perm.port) {
-                    return Json(json!({ "ok": true, "message": state.t("srv.act.perm_started", &[("slug", perm.slug)]) })).into_response();
-                }
-                if spawn_permanent_instance(&perm) {
-                    state.mark_perm_started(perm.port);
-                    schedule_funnel_refresh(state);
-                    add_recent_project(&canon);
-                    return Json(json!({ "ok": true, "message": state.t("srv.act.perm_started", &[("slug", perm.slug)]) })).into_response();
-                }
+                return match start_permanent_instance(state, &perm).await {
+                    Ok(()) => {
+                        add_recent_project(&canon);
+                        Json(json!({ "ok": true, "message": state.t("srv.act.perm_started", &[("slug", perm.slug)]) })).into_response()
+                    }
+                    Err(err) => Json(json!({ "ok": false, "message": err })).into_response(),
+                };
             }
             let port = find_free_port(9494);
             if let Ok(exe) = std::env::current_exe() {
@@ -3222,9 +3241,10 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             }
             add_recent_project(&canon);
             let start_now = b.get("demarrer").and_then(|v| v.as_bool()).unwrap_or(true);
-            if start_now && spawn_permanent_instance(&inst) {
-                state.mark_perm_started(inst.port);
-                schedule_funnel_refresh(state);
+            if start_now {
+                if let Err(err) = start_permanent_instance(state, &inst).await {
+                    return Json(json!({ "ok": false, "message": err })).into_response();
+                }
             }
             Json(json!({ "ok": true, "message": state.t("srv.act.perm_added", &[("slug", slug)]) })).into_response()
         }
@@ -3237,15 +3257,9 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             if !Path::new(&inst.folder).is_dir() {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.folder_missing", &[]) })).into_response();
             }
-            if state.list_instances().iter().any(|r| r.port == inst.port) {
-                return Json(json!({ "ok": true, "message": state.t("srv.act.perm_started", &[("slug", inst.slug)]) })).into_response();
-            }
-            if spawn_permanent_instance(&inst) {
-                state.mark_perm_started(inst.port);
-                schedule_funnel_refresh(state);
-                Json(json!({ "ok": true, "message": state.t("srv.act.perm_started", &[("slug", inst.slug)]) })).into_response()
-            } else {
-                Json(json!({ "ok": false, "message": "failed to locate executable" })).into_response()
+            match start_permanent_instance(state, &inst).await {
+                Ok(()) => Json(json!({ "ok": true, "message": state.t("srv.act.perm_started", &[("slug", inst.slug)]) })).into_response(),
+                Err(err) => Json(json!({ "ok": false, "message": err })).into_response(),
             }
         }
         "arreter-permanente" => {
@@ -3254,12 +3268,7 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             let Some(inst) = list.into_iter().find(|i| i.id == id) else {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.perm_not_found", &[]) })).into_response();
             };
-            state.clear_perm_started(inst.port);
-            if state.list_instances().iter().any(|r| r.port == inst.port) {
-                let _ = state.call_mcp_admin("shutdown", Some(json!({})), inst.port).await;
-            }
-            let slug_owned = inst.slug.clone();
-            tokio::task::spawn_blocking(move || remove_funnel_path(&slug_owned));
+            let _ = stop_permanent_by_port(state, inst.port, &inst.slug).await;
             Json(json!({ "ok": true, "message": state.t("srv.act.perm_stopped", &[("slug", inst.slug)]) })).into_response()
         }
         "supprimer-permanente" => {
@@ -3269,12 +3278,7 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.perm_not_found", &[]) })).into_response();
             };
             let inst = list.remove(pos);
-            state.clear_perm_started(inst.port);
-            if state.list_instances().iter().any(|r| r.port == inst.port) {
-                let _ = state.call_mcp_admin("shutdown", Some(json!({})), inst.port).await;
-            }
-            let slug_owned = inst.slug.clone();
-            tokio::task::spawn_blocking(move || remove_funnel_path(&slug_owned));
+            let _ = stop_permanent_by_port(state, inst.port, &inst.slug).await;
             if let Err(e) = save_permanent_instances(&list) {
                 return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
             }
@@ -3295,31 +3299,40 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             Json(json!({ "ok": true, "message": state.t(key, &[]) })).into_response()
         }
         "demarrer-toutes-permanentes" => {
+            state.invalidate_instances_cache();
             let running_ports: std::collections::HashSet<u16> =
                 state.list_instances().into_iter().map(|r| r.port).collect();
             let mut started = 0usize;
+            let mut errors: Vec<String> = Vec::new();
             for inst in load_permanent_instances() {
-                if !running_ports.contains(&inst.port) && Path::new(&inst.folder).is_dir() && spawn_permanent_instance(&inst) {
-                    state.mark_perm_started(inst.port);
-                    started += 1;
+                if running_ports.contains(&inst.port) || !Path::new(&inst.folder).is_dir() {
+                    continue;
+                }
+                match start_permanent_instance(state, &inst).await {
+                    Ok(()) => started += 1,
+                    Err(err) => errors.push(err),
                 }
             }
-            if started > 0 {
-                schedule_funnel_refresh(state);
+            if errors.is_empty() {
+                Json(json!({ "ok": true, "message": state.t("srv.act.perm_all_started", &[("count", started.to_string())]) })).into_response()
+            } else {
+                let msg = if started > 0 {
+                    format!(
+                        "{} — {}",
+                        state.t("srv.act.perm_all_started", &[("count", started.to_string())]),
+                        errors.join(" ; ")
+                    )
+                } else {
+                    errors.join(" ; ")
+                };
+                Json(json!({ "ok": false, "message": msg })).into_response()
             }
-            Json(json!({ "ok": true, "message": state.t("srv.act.perm_all_started", &[("count", started.to_string())]) })).into_response()
         }
         "arreter-toutes-permanentes" => {
-            let running_ports: std::collections::HashSet<u16> =
-                state.list_instances().into_iter().map(|r| r.port).collect();
             let mut stopped = 0usize;
             for inst in load_permanent_instances() {
-                if running_ports.contains(&inst.port) {
-                    if state.call_mcp_admin("shutdown", Some(json!({})), inst.port).await.is_ok() {
-                        stopped += 1;
-                    }
-                    let slug_owned = inst.slug.clone();
-                    tokio::task::spawn_blocking(move || remove_funnel_path(&slug_owned));
+                if stop_permanent_by_port(state, inst.port, &inst.slug).await {
+                    stopped += 1;
                 }
             }
             Json(json!({ "ok": true, "message": state.t("srv.act.perm_all_stopped", &[("count", stopped.to_string())]) })).into_response()
@@ -4336,6 +4349,7 @@ const ALLOWED_UI_PREFS: &[&str] = &[
     "dismissedUpdate",
     "onboardingDone",
     "settingsView",
+    "projectsSort",
 ];
 
 fn filter_ui_prefs(raw: Map<String, Value>) -> Map<String, Value> {
@@ -4513,9 +4527,9 @@ fn find_free_port(start: u16) -> u16 {
     start
 }
 
-fn spawn_permanent_instance(inst: &PermanentInstance) -> bool {
+fn spawn_permanent_child(inst: &PermanentInstance) -> std::result::Result<std::process::Child, String> {
     let Ok(exe) = std::env::current_exe() else {
-        return false;
+        return Err("failed to locate executable".to_string());
     };
     let tunnel_mode = effective_tunnel_mode_for_folder(&inst.folder);
     let mut args = vec![
@@ -4544,7 +4558,120 @@ fn spawn_permanent_instance(inst: &PermanentInstance) -> bool {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.spawn().is_ok()
+    cmd.spawn().map_err(|e| e.to_string())
+}
+
+/// Ensures `port` is free before spawning a permanent MCP server:
+/// - If an orphaned easy-mcp / rebound-mcp process is holding it without an admin file, cleans it up.
+/// - If another program owns the port, refuses safely with an explicit error.
+async fn ensure_port_ready_for_start(state: &UiState, port: u16) -> std::result::Result<(), String> {
+    if let Some(pid) = crate::platform::listening_pid(port) {
+        if crate::platform::is_rebound_mcp_process(pid) {
+            append_supervisor_log(&format!(
+                "Cleaning up orphaned rebound-mcp instance on port {port} (pid {pid}) before restart"
+            ));
+            let _ = tokio::task::spawn_blocking(move || crate::platform::kill_process_tree(pid)).await;
+            let _ = fs::remove_file(crate::config::admin_file(port));
+            for _ in 0..30 {
+                if crate::platform::listening_pid(port).is_none()
+                    && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            return Err(state.t("srv.err.port_still_busy", &[("port", port.to_string())]));
+        }
+        return Err(state.t(
+            "srv.err.port_in_use",
+            &[("port", port.to_string()), ("pid", pid.to_string())],
+        ));
+    }
+    if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+        return Err(state.t("srv.err.port_still_busy", &[("port", port.to_string())]));
+    }
+    Ok(())
+}
+
+async fn start_permanent_instance(
+    state: &UiState,
+    inst: &PermanentInstance,
+) -> std::result::Result<(), String> {
+    state.invalidate_instances_cache();
+    if state.list_instances().iter().any(|r| r.port == inst.port) {
+        return Ok(());
+    }
+    ensure_port_ready_for_start(state, inst.port).await?;
+    let mut child = spawn_permanent_child(inst).map_err(|e| {
+        state.t(
+            "srv.err.perm_start_failed",
+            &[
+                ("slug", inst.slug.clone()),
+                ("port", inst.port.to_string()),
+                ("err", e),
+            ],
+        )
+    })?;
+    let child_pid = child.id();
+    let adm_path = crate::config::admin_file(inst.port);
+    for _ in 0..45 {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(state.t(
+                "srv.err.perm_start_failed",
+                &[
+                    ("slug", inst.slug.clone()),
+                    ("port", inst.port.to_string()),
+                    ("err", status.to_string()),
+                ],
+            ));
+        }
+        if adm_path.is_file() && crate::platform::listening_pid(inst.port).is_some() {
+            state.invalidate_instances_cache();
+            state.mark_perm_started(inst.port);
+            schedule_funnel_refresh(state);
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    if is_process_alive(child_pid) {
+        state.invalidate_instances_cache();
+        state.mark_perm_started(inst.port);
+        schedule_funnel_refresh(state);
+        Ok(())
+    } else {
+        Err(state.t(
+            "srv.err.perm_start_failed",
+            &[
+                ("slug", inst.slug.clone()),
+                ("port", inst.port.to_string()),
+                ("err", "process exited before listening".to_string()),
+            ],
+        ))
+    }
+}
+
+async fn stop_permanent_by_port(state: &UiState, port: u16, slug: &str) -> bool {
+    state.clear_perm_started(port);
+    state.invalidate_instances_cache();
+    let mut stopped = false;
+    if state.list_instances().iter().any(|r| r.port == port) {
+        if state.call_mcp_admin("shutdown", Some(json!({})), port).await.is_ok() {
+            stopped = true;
+        }
+    } else if let Some(pid) = crate::platform::listening_pid(port) {
+        if crate::platform::is_rebound_mcp_process(pid) {
+            append_supervisor_log(&format!(
+                "Stopping orphaned rebound-mcp instance on port {port} (pid {pid})"
+            ));
+            let _ = tokio::task::spawn_blocking(move || crate::platform::kill_process_tree(pid)).await;
+            let _ = fs::remove_file(crate::config::admin_file(port));
+            stopped = true;
+        }
+    }
+    state.invalidate_instances_cache();
+    let slug_owned = slug.to_string();
+    tokio::task::spawn_blocking(move || remove_funnel_path(&slug_owned));
+    stopped
 }
 
 fn build_permanentes_json(state: &UiState, running: &[AdminRecord]) -> Vec<Value> {
@@ -4751,9 +4878,11 @@ mod tests {
         let mut onb = Map::new();
         onb.insert("onboardingDone".into(), json!(true));
         onb.insert("settingsView".into(), json!("essential"));
+        onb.insert("projectsSort".into(), json!("nom-asc"));
         let out2 = filter_ui_prefs(onb);
         assert_eq!(out2.get("onboardingDone"), Some(&json!(true)));
         assert_eq!(out2.get("settingsView"), Some(&json!("essential")));
+        assert_eq!(out2.get("projectsSort"), Some(&json!("nom-asc")));
     }
 
     #[test]

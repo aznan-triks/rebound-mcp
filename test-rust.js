@@ -378,13 +378,79 @@ async function call(name, args, sessionId = '') {
   const prefsSave = await fetch(`${uiBase}/api/prefs`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
-    body: JSON.stringify({ onboardingDone: true, settingsView: 'all' }),
+    body: JSON.stringify({ onboardingDone: true, settingsView: 'all', projectsSort: 'nom-asc' }),
   }).then(r => r.json());
   ok(
-    'UI /api/prefs persists onboardingDone and settingsView',
-    prefsSave.ok === true && prefsSave.prefs?.onboardingDone === true && prefsSave.prefs?.settingsView === 'all',
+    'UI /api/prefs persists onboardingDone, settingsView, and projectsSort',
+    prefsSave.ok === true &&
+      prefsSave.prefs?.onboardingDone === true &&
+      prefsSave.prefs?.settingsView === 'all' &&
+      prefsSave.prefs?.projectsSort === 'nom-asc',
     JSON.stringify(prefsSave)
   );
+  // Permanent startup resilience: refuse non-rebound port occupant, recover orphaned easy-mcp missing admin-*.json
+  {
+    const net = require('net');
+    const orphanDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rebound-orphan-'));
+    const orphanPort = await freePort();
+    const permJsonPath = path.join(home, '.easy-mcp', 'permanent-instances.json');
+    const prevPermRaw = fs.existsSync(permJsonPath) ? fs.readFileSync(permJsonPath, 'utf8') : null;
+    const orphanId = 'orphan01';
+    fs.writeFileSync(
+      permJsonPath,
+      JSON.stringify([{ id: orphanId, slug: 'orphan-test', folder: orphanDir, port: orphanPort, token: 'orphantok123456', autostart: false }], null, 2)
+    );
+    await fetch(`${uiBase}/api/reglages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+      body: JSON.stringify({ _project: orphanDir, 'easy:tunnel': 'none' }),
+    });
+    // 1. Non-rebound TCP server on the port must be rejected safely (not killed)
+    const blocker = net.createServer();
+    await new Promise(res => blocker.listen(orphanPort, '127.0.0.1', res));
+    const blockedStart = await fetch(`${uiBase}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+      body: JSON.stringify({ nom: 'demarrer-permanente', id: orphanId }),
+    }).then(r => r.json());
+    const blockerStillListening = blocker.listening;
+    await new Promise(res => blocker.close(res));
+    ok(
+      'UI permanent start refuses port held by non-rebound process without killing it',
+      blockedStart.ok === false && blockerStillListening === true,
+      JSON.stringify({ blockedStart, blockerStillListening })
+    );
+    // 2. Orphaned easy-mcp on the port without admin-<port>.json must be recovered cleanly
+    const orphanChild = spawn(
+      BIN,
+      ['serve', orphanDir, '--port', String(orphanPort), '--no-tunnel', '--no-open'],
+      { env: { ...process.env, HOME: home, USERPROFILE: home, XDG_DATA_HOME: home, LOCALAPPDATA: home, EASY_MCP_TOKEN: 'orphantok123456' }, stdio: ['ignore', 'ignore', 'ignore'] }
+    );
+    const orphanAdmPath = path.join(home, '.easy-mcp', `admin-${orphanPort}.json`);
+    for (let i = 0; i < 50 && !fs.existsSync(orphanAdmPath); i++) await new Promise(r => setTimeout(r, 100));
+    if (fs.existsSync(orphanAdmPath)) fs.unlinkSync(orphanAdmPath);
+    const recoveredStart = await fetch(`${uiBase}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+      body: JSON.stringify({ nom: 'demarrer-permanente', id: orphanId }),
+    }).then(r => r.json());
+    const mcpRecovered = await fetch(`${uiBase}/api/mcp`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+    const recoveredEntry = (mcpRecovered.permanentes || []).find(p => p.id === orphanId);
+    await fetch(`${uiBase}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+      body: JSON.stringify({ nom: 'arreter-permanente', id: orphanId }),
+    });
+    try { orphanChild.kill(); } catch {}
+    if (prevPermRaw === null) { try { fs.unlinkSync(permJsonPath); } catch {} }
+    else fs.writeFileSync(permJsonPath, prevPermRaw);
+    fs.rmSync(orphanDir, { recursive: true, force: true });
+    ok(
+      'UI permanent start recovers orphaned easy-mcp process missing admin-<port>.json',
+      recoveredStart.ok === true && recoveredEntry?.actif === true && fs.existsSync(orphanAdmPath),
+      JSON.stringify({ recoveredStart, recoveredEntry, admExists: fs.existsSync(orphanAdmPath) })
+    );
+  }
   const saveAltEngines = await fetch(`${uiBase}/api/reglages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },

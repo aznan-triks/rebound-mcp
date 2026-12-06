@@ -52,6 +52,43 @@ pub fn is_process_alive(pid: u32) -> bool {
     alive
 }
 
+fn process_name_is_rebound(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    stem == "easy-mcp"
+        || stem == "rebound-mcp"
+        || stem.starts_with("easy-mcp-")
+        || stem.starts_with("rebound-mcp-")
+}
+
+/// Returns true if `pid` belongs to a running easy-mcp / rebound-mcp process (never an unrelated app).
+pub fn is_rebound_mcp_process(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let self_stem = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()));
+    let mut cache = sys_cache().lock().unwrap();
+    let p = Pid::from_u32(pid);
+    cache.sys.refresh_processes(ProcessesToUpdate::Some(&[p]), true);
+    let Some(proc_info) = cache.sys.process(p) else {
+        return false;
+    };
+    let pname = proc_info.name().to_string_lossy();
+    if process_name_is_rebound(&pname) {
+        return true;
+    }
+    if let Some(exe) = proc_info.exe() {
+        if let Some(stem) = exe.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()) {
+            if process_name_is_rebound(&stem) || self_stem.as_deref() == Some(stem.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns available physical RAM in GB rounded to 1 decimal place (cached for 3 seconds).
 pub fn free_memory_gb() -> f64 {
     let mut cache = sys_cache().lock().unwrap();
@@ -1102,5 +1139,15 @@ mod tests {
         let line = r#"LISTEN 0 128 127.0.0.1:9494 0.0.0.0:* users:(("easy-mcp",pid=42198,fd=12))"#;
         assert_eq!(parse_ss_listener_pid(line), Some(42198));
         assert_eq!(parse_ss_listener_pid("LISTEN 0 128 127.0.0.1:9494 0.0.0.0:*"), None);
+    }
+
+    #[test]
+    fn process_name_is_rebound_matches_only_own_binaries() {
+        assert!(process_name_is_rebound("easy-mcp.exe"));
+        assert!(process_name_is_rebound("rebound-mcp"));
+        assert!(process_name_is_rebound("rebound-mcp-windows-x64.exe"));
+        assert!(!process_name_is_rebound("node.exe"));
+        assert!(!process_name_is_rebound("chrome.exe"));
+        assert!(!is_rebound_mcp_process(0));
     }
 }

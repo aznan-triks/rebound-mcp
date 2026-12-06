@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.12.2] - 2026-12-06
+
+### Added
+
+**Plain words**:
+- **Project list sorting**: added a persistent sort selector in the *My projects* header (*Active first*, *Name A -> Z*, *Name Z -> A*, *Port*, *Added order*) and removed the redundant *Recent folders* chip bar and autocomplete list (pinned folders remain).
+
+**Technical**:
+- Added `#tri-projets` in `interface/index.html`, `projTri` sorting logic in `interface/app.js`, `.select-compact` styles in `interface/app.css`, balanced FR/EN keys in `interface/textes.json`, and `projectsSort` in `ALLOWED_UI_PREFS` (`rust/src/ui.rs`).
+
+### Fixed
+
+**Plain words**:
+- **Permanent projects no longer get stuck unable to start**: live MCP servers no longer lose their `admin-<port>.json` tracking file on transient dashboard timeouts, self-heal their tracking file if removed, and recover orphaned `rebound-mcp` / `easy-mcp` processes holding a project port while safely refusing ports owned by unrelated apps.
+
+**Technical**:
+- Guarded `admin-<port>.json` cleanup in `rust/src/ui.rs` (`list_running_instances`, `handle_ui_mcp`) with `is_process_alive(pid)` and `listening_pid(port)`, added a 10s self-healing admin file heartbeat guarded by `shutting_down` in `rust/src/server.rs`, added `is_rebound_mcp_process` in `rust/src/platform.rs`, and replaced fire-and-forget spawns with verified `start_permanent_instance` / `stop_permanent_by_port` (plus E2E tests in `test-rust.js`).
+
 ## [3.12.1] - 2026-12-05
 
 ### Added
