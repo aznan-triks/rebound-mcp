@@ -119,6 +119,7 @@ struct UiState {
     instances_cache: Arc<Mutex<Option<(Instant, Vec<AdminRecord>)>>>,
     env_cache: Arc<tokio::sync::RwLock<Option<(Instant, crate::sandbox::EnvDetection)>>>,
     has_ffmpeg: bool,
+    aistudio: crate::aistudio::AiStudioManager,
     shutdown_notify: Arc<tokio::sync::Notify>,
     http_client: reqwest::Client,
 }
@@ -449,6 +450,22 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
             .await
         {
             if let Ok(val) = resp.json::<Value>().await {
+                let mut sess_disp_map: HashMap<String, String> = HashMap::new();
+                if let Some(sessions) = val.get("sessions").and_then(|v| v.as_array()) {
+                    for s in sessions {
+                        if let Some(sid) = s.get("id").and_then(|v| v.as_str()) {
+                            let disp = s
+                                .get("displayName")
+                                .and_then(|v| v.as_str())
+                                .filter(|x| !x.is_empty())
+                                .or_else(|| s.get("label").and_then(|v| v.as_str()))
+                                .unwrap_or("");
+                            if !disp.is_empty() {
+                                sess_disp_map.insert(sid.to_string(), disp.to_string());
+                            }
+                        }
+                    }
+                }
                 if let Some(arr) = val.get("accessRequests").and_then(|v| v.as_array()) {
                     for req in arr {
                         if req.get("status").and_then(|v| v.as_str()) != Some("pending") {
@@ -459,15 +476,33 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
                         let kind = req.get("kind").and_then(|v| v.as_str()).unwrap_or("access");
                         let target = req.get("target").and_then(|v| v.as_str()).unwrap_or("");
                         let reason = req.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                        let sid = req.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+                        let agent = req
+                            .get("sessionDisplay")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                req.get("sessionLabel")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .map(str::to_string)
+                            .or_else(|| sess_disp_map.get(sid).cloned())
+                            .unwrap_or_default();
                         let title = translate_ui_text(
                             lang,
                             "nat.rs.notif_access_title",
                             &[("project", proj.clone())],
                         );
-                        let body = if reason.is_empty() {
+                        let detail = if reason.is_empty() {
                             format!("[{kind}] {target}")
                         } else {
                             format!("[{kind}] {target} - {reason}")
+                        };
+                        let body = if agent.is_empty() {
+                            detail
+                        } else {
+                            format!("{agent} — {detail}")
                         };
                         alerts.push(BackgroundAlert {
                             key: format!("access:{}:{id}", inst.port),
@@ -480,7 +515,7 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
             }
         }
 
-        // 2. Check tunnel errors or long-blocked active calls (> 35s)
+        // 2. Check tunnel errors, long-blocked active calls (> 35s), or per-session error streaks
         let dash_url = format!("http://127.0.0.1:{}/api/dashboard", inst.port);
         if let Ok(resp) = client
             .get(&dash_url)
@@ -489,6 +524,22 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
             .await
         {
             if let Ok(val) = resp.json::<Value>().await {
+                let mut sess_disp_map: HashMap<String, String> = HashMap::new();
+                if let Some(sessions) = val.get("sessions").and_then(|v| v.as_array()) {
+                    for s in sessions {
+                        if let Some(sid) = s.get("id").and_then(|v| v.as_str()) {
+                            let disp = s
+                                .get("displayName")
+                                .and_then(|v| v.as_str())
+                                .filter(|x| !x.is_empty())
+                                .or_else(|| s.get("label").and_then(|v| v.as_str()))
+                                .unwrap_or("");
+                            if !disp.is_empty() {
+                                sess_disp_map.insert(sid.to_string(), disp.to_string());
+                            }
+                        }
+                    }
+                }
                 if let Some(err) = val.get("tunnelError").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
                     let title = translate_ui_text(
                         lang,
@@ -503,18 +554,46 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
                     });
                 }
                 if let Some(active) = val.get("activeCalls").and_then(|v| v.as_array()) {
+                    let now_utc = chrono::Utc::now();
                     for call in active {
-                        let ms = call.get("ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let ms = call
+                            .get("ms")
+                            .and_then(|v| v.as_u64())
+                            .filter(|&m| m > 0)
+                            .unwrap_or_else(|| {
+                                call.get("debut")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                                    .map(|dt| (now_utc - dt.with_timezone(&chrono::Utc)).num_milliseconds().max(0) as u64)
+                                    .unwrap_or(0)
+                            });
                         if ms >= 35_000 {
                             let id = call.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                             let tool = call.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
-                            let target = call.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                            let target = call
+                                .get("cible")
+                                .or_else(|| call.get("target"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let sid = call.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+                            let agent = call
+                                .get("sessionDisplay")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    call.get("sessionLabel")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                })
+                                .map(str::to_string)
+                                .or_else(|| sess_disp_map.get(sid).cloned())
+                                .unwrap_or_default();
                             let title = translate_ui_text(
                                 lang,
                                 "nat.rs.notif_stuck_title",
                                 &[("project", proj.clone())],
                             );
-                            let body = translate_ui_text(
+                            let base_body = translate_ui_text(
                                 lang,
                                 "nat.rs.notif_stuck_body",
                                 &[
@@ -523,11 +602,70 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
                                     ("sec", (ms / 1000).to_string()),
                                 ],
                             );
+                            let body = if agent.is_empty() {
+                                base_body
+                            } else {
+                                format!("{agent} — {base_body}")
+                            };
                             alerts.push(BackgroundAlert {
                                 key: format!("stuck:{}:{id}:{tool}", inst.port),
                                 title,
                                 body,
                                 critical: false,
+                            });
+                        }
+                    }
+                }
+                if let Some(recent) = val.get("recentCalls").and_then(|v| v.as_array()) {
+                    let mut by_sess: HashMap<String, Vec<&Value>> = HashMap::new();
+                    for c in recent {
+                        let sid = c
+                            .get("sessionId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        by_sess.entry(sid).or_default().push(c);
+                    }
+                    for (sid, calls) in by_sess {
+                        let mut streak = 0usize;
+                        for c in calls.iter().take(5) {
+                            if c.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                                streak += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if streak >= 3 {
+                            let top = calls[0];
+                            let top_id = top
+                                .get("id")
+                                .and_then(|v| v.as_u64())
+                                .map(|n| n.to_string())
+                                .unwrap_or_default();
+                            let tool = top.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
+                            let agent = sess_disp_map
+                                .get(&sid)
+                                .cloned()
+                                .unwrap_or_else(|| "Agent".to_string());
+                            let title = translate_ui_text(
+                                lang,
+                                "nat.rs.notif_blocked_title",
+                                &[("project", proj.clone())],
+                            );
+                            let base_body = translate_ui_text(
+                                lang,
+                                "ui.notif.repeated_errors",
+                                &[
+                                    ("agent", agent.clone()),
+                                    ("count", streak.to_string()),
+                                    ("tool", tool.to_string()),
+                                ],
+                            );
+                            alerts.push(BackgroundAlert {
+                                key: format!("errstreak:{}:{sid}:{top_id}", inst.port),
+                                title,
+                                body: base_body,
+                                critical: true,
                             });
                         }
                     }
@@ -864,6 +1002,7 @@ async fn run_ui_server_inner(
         instances_cache: Arc::new(Mutex::new(None)),
         env_cache: Arc::new(tokio::sync::RwLock::new(None)),
         has_ffmpeg: command_exists("ffmpeg") && command_exists("ffprobe"),
+        aistudio: crate::aistudio::AiStudioManager::default(),
         shutdown_notify: stop.clone(),
         http_client,
     };
@@ -1580,6 +1719,9 @@ async fn handle_ui_request(
                     | "/api/widgets/summary"
                     | "/api/events"
                     | "/api/embed/catalog"
+                    | "/api/aistudio/status"
+                    | "/api/data-dir"
+                    | "/api/debug"
                     | "/api/update"
             );
         if !allowed_ro {
@@ -1628,12 +1770,16 @@ async fn handle_ui_request(
         "/api/mcp-annuler" => handle_ui_mcp_undo(&state, &body).await,
         "/api/mcp-annuler-tout" => handle_ui_mcp_undo_all(&state, &body).await,
         "/api/access-decide" => handle_ui_access_decide(&state, &body).await,
+        "/api/session-title" => handle_ui_session_title(&state, &body).await,
         "/api/film-etat" => handle_ui_film_status(&state, &body),
         "/api/film-fichier" => handle_ui_film_download(&state, &query),
         "/api/memoire" => handle_ui_memory(&state, &body),
         "/api/prefs" => handle_ui_prefs(&state, &method, &body),
         "/api/favoris" => handle_ui_favoris(&state, &method, &body),
         "/api/snippets" => handle_ui_snippets(&state, &query).await,
+        "/api/aistudio/status" => Json(state.aistudio.status_json().await).into_response(),
+        "/api/data-dir" => handle_ui_data_dir(&state, &method, &body),
+        "/api/debug" => handle_ui_debug(&state, &method, &query, &body),
         "/api/update" => Json(state.update_info.read().unwrap().clone()).into_response(),
         "/api/update/check" => handle_ui_update_check(&state).await,
         "/api/update/install" => handle_ui_update_install(&state).await,
@@ -3195,19 +3341,34 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>, read_on
         })
         .collect();
 
+    let now_utc = chrono::Utc::now();
     let en_cours: Vec<Value> = d["activeCalls"]
         .as_array()
         .cloned()
         .unwrap_or_default()
         .into_iter()
         .map(|c| {
+            let ms = c["ms"]
+                .as_u64()
+                .filter(|&m| m > 0)
+                .unwrap_or_else(|| {
+                    c["debut"]
+                        .as_str()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| (now_utc - dt.with_timezone(&chrono::Utc)).num_milliseconds().max(0) as u64)
+                        .unwrap_or(0)
+                });
             json!({
                 "id": c["id"],
                 "outil": c["tool"],
                 "cible": c["cible"],
                 "debut": c["debut"],
+                "ms": ms,
                 "isBatch": c["isBatch"].as_bool().unwrap_or(false),
                 "sessionId": c["sessionId"],
+                "sessionLabel": c["sessionLabel"],
+                "sessionTitle": c["sessionTitle"],
+                "sessionDisplay": c["sessionDisplay"],
             })
         })
         .collect();
@@ -4180,6 +4341,26 @@ async fn handle_ui_access_decide(state: &UiState, body: &Bytes) -> Response {
     }
 }
 
+async fn handle_ui_session_title(state: &UiState, body: &Bytes) -> Response {
+    let b: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+    let port = b.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    let sid = b.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+    let title = b.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let agent = b.get("agent").and_then(|v| v.as_str()).unwrap_or("");
+    match state
+        .call_mcp_admin(
+            "session-title",
+            Some(json!({ "sessionId": sid, "title": title, "agent": agent })),
+            port,
+        )
+        .await
+    {
+        Ok(Some(r)) => Json(r).into_response(),
+        Ok(None) => Json(json!({ "ok": false })).into_response(),
+        Err(e) => Json(json!({ "ok": false, "message": e.to_string() })).into_response(),
+    }
+}
+
 const MAX_FILM_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 async fn handle_ui_film_upload(
@@ -4535,7 +4716,9 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             }
         }
         "simple" => {
-            let dir = b.get("dossier").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let raw_dir = b.get("dossier").and_then(|v| v.as_str()).unwrap_or("").trim().trim_matches('"');
+            let dir_expanded = crate::config::expand_env_vars(raw_dir);
+            let dir = dir_expanded.as_str();
             if dir.is_empty() || !Path::new(dir).is_dir() {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.folder_missing", &[]) })).into_response();
             }
@@ -4556,13 +4739,37 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                 };
             }
             let port = find_free_port(9494);
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe)
-                    .args(["serve", dir, "--port", &port.to_string(), "--no-open"])
+            if let Ok(exe_raw) = std::env::current_exe() {
+                let exe = PathBuf::from(crate::config::display_path(&exe_raw));
+                let log_path = crate::debug_log::serve_log_path(port);
+                if let Some(parent) = log_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let stderr_stdio = fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&log_path)
+                    .map(Stdio::from)
+                    .unwrap_or_else(|_| Stdio::null());
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.args(["serve", "--port", &port.to_string(), "--no-open", "--", dir])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                    .stderr(stderr_stdio);
+                if crate::config::is_custom_data_dir() {
+                    cmd.env("REBOUND_MCP_HOME", easy_mcp_home());
+                }
+                if crate::debug_log::is_debug_enabled() {
+                    cmd.env("REBOUND_MCP_DEBUG", "1");
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                crate::debug_log::info("ui.action", format!("simple start port={port} dir={dir}"));
+                let _ = cmd.spawn();
                 add_recent_project(dir);
                 Json(json!({ "ok": true, "message": state.t("srv.act.simple_started", &[("dir", dir.to_string())]) })).into_response()
             } else {
@@ -4570,39 +4777,66 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             }
         }
         "ajouter-permanente" => {
-            let dir = b.get("dossier").and_then(|v| v.as_str()).unwrap_or("").trim();
+            static PERM_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            let raw_dir = b.get("dossier").and_then(|v| v.as_str()).unwrap_or("").trim().trim_matches('"');
+            let dir_expanded = crate::config::expand_env_vars(raw_dir);
+            let dir = dir_expanded.as_str();
+            crate::debug_log::info("ui.action", format!("ajouter-permanente dossier={dir}"));
             if dir.is_empty() || !Path::new(dir).is_dir() {
+                crate::debug_log::warn("ui.action", format!("ajouter-permanente folder missing: {dir}"));
                 return Json(json!({ "ok": false, "message": state.t("srv.err.folder_missing", &[]) })).into_response();
+            }
+            if let Err(e) = crate::config::verify_dir_writable(&easy_mcp_home()) {
+                let msg = format!("Config directory is not writable ({}): {e}", easy_mcp_home().display());
+                crate::debug_log::error("ui.action", &msg);
+                return Json(json!({ "ok": false, "message": msg })).into_response();
             }
             let canon = fs::canonicalize(dir)
                 .map(|p| crate::config::display_path(&p))
                 .unwrap_or_else(|_| dir.to_string());
-            let mut list = load_permanent_instances();
-            if list.iter().any(|i| i.folder.eq_ignore_ascii_case(&canon)) {
-                return Json(json!({ "ok": false, "message": state.t("srv.err.perm_exists", &[]) })).into_response();
-            }
             let raw_slug = b.get("slug").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let slug = unique_slug(if raw_slug.is_empty() { &canon } else { raw_slug }, &list);
-            let port = next_permanent_port(&list);
-            let inst = PermanentInstance {
-                id: random_hex(8),
-                slug: slug.clone(),
-                folder: canon.clone(),
-                port,
-                token: random_hex(24),
-                autostart: b.get("autostart").and_then(|v| v.as_bool()).unwrap_or(true),
+            let autostart = b.get("autostart").and_then(|v| v.as_bool()).unwrap_or(true);
+            let (inst, slug, port) = {
+                let _guard = PERM_MUTATION_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+                let mut list = load_permanent_instances();
+                if list.iter().any(|i| i.folder.eq_ignore_ascii_case(&canon)) {
+                    return Json(json!({
+                        "ok": false,
+                        "alreadyExists": true,
+                        "message": state.t("srv.err.perm_exists", &[])
+                    }))
+                    .into_response();
+                }
+                let slug = unique_slug(if raw_slug.is_empty() { &canon } else { raw_slug }, &list);
+                let port = next_permanent_port(&list);
+                let inst = PermanentInstance {
+                    id: random_hex(8),
+                    slug: slug.clone(),
+                    folder: canon.clone(),
+                    port,
+                    token: random_hex(24),
+                    autostart,
+                };
+                list.push(inst.clone());
+                if let Err(e) = save_permanent_instances(&list) {
+                    let msg = format!("Failed to save project list: {e}");
+                    crate::debug_log::error("ui.action", &msg);
+                    return Json(json!({ "ok": false, "message": msg })).into_response();
+                }
+                (inst, slug, port)
             };
-            list.push(inst.clone());
-            if let Err(e) = save_permanent_instances(&list) {
-                return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
-            }
             add_recent_project(&canon);
             let start_now = b.get("demarrer").and_then(|v| v.as_bool()).unwrap_or(true);
             if start_now {
                 if let Err(err) = start_permanent_instance(state, &inst).await {
-                    return Json(json!({ "ok": false, "message": err })).into_response();
+                    crate::debug_log::error(
+                        "ui.action",
+                        format!("ajouter-permanente saved {slug} (port {port}) but start failed: {err}"),
+                    );
+                    return Json(json!({ "ok": false, "saved": true, "message": err })).into_response();
                 }
             }
+            crate::debug_log::info("ui.action", format!("ajouter-permanente ok slug={slug} port={port}"));
             Json(json!({ "ok": true, "message": state.t("srv.act.perm_added", &[("slug", slug)]) })).into_response()
         }
         "demarrer-permanente" => {
@@ -5841,6 +6075,33 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                 Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
             }
         }
+        "aistudio-connect" => {
+            let cdp_port = b
+                .get("cdpPort")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u16)
+                .filter(|&p| p > 0);
+            let auto_open = b.get("autoOpen").and_then(|v| v.as_bool()).unwrap_or(true);
+            match state.aistudio.connect_auto(cdp_port, auto_open).await {
+                Ok(st) => Json(json!({ "ok": true, "status": st })).into_response(),
+                Err(e) => Json(json!({ "ok": false, "error": e.to_string(), "status": state.aistudio.status_json().await })).into_response(),
+            }
+        }
+        "aistudio-launch" => {
+            let cdp_port = b
+                .get("cdpPort")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u16)
+                .filter(|&p| p > 0);
+            match state.aistudio.launch_and_connect(cdp_port).await {
+                Ok(st) => Json(json!({ "ok": true, "status": st })).into_response(),
+                Err(e) => Json(json!({ "ok": false, "error": e.to_string(), "status": state.aistudio.status_json().await })).into_response(),
+            }
+        }
+        "aistudio-disconnect" => {
+            state.aistudio.disconnect();
+            Json(json!({ "ok": true, "status": state.aistudio.status_json().await })).into_response()
+        }
         _ => Json(json!({ "ok": false, "message": state.t("srv.err.unknown_action", &[("name", nom.to_string())]) })).into_response(),
     }
 }
@@ -5936,10 +6197,14 @@ async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, String>) ->
     let target_port = query.get("port").and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
     let mut mcp_url = String::new();
     let mut sse_url = String::new();
+    let mut local_mcp_url = String::new();
     let mut folder = String::new();
     let mut link_error = String::new();
     if let Some(inst) = state.pick_exact_or_first(target_port) {
         folder = inst.project.clone();
+        if let Ok(Some(d)) = state.call_mcp_admin("dashboard", None, inst.port).await {
+            local_mcp_url = d["localMcpUrl"].as_str().unwrap_or("").trim().to_string();
+        }
         let matching_perm = load_permanent_instances()
             .into_iter()
             .find(|p| p.port == inst.port);
@@ -5957,6 +6222,59 @@ async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, String>) ->
     } else {
         link_error = state.t("srv.err.mcp_not_running", &[]);
     }
+    let live_instances = state.list_instances();
+    let mut ai_studio_projects: Vec<Value> = Vec::new();
+    for inst in &live_instances {
+        if let Ok(Some(d)) = state.call_mcp_admin("dashboard", None, inst.port).await {
+            let lurl = d["localMcpUrl"].as_str().unwrap_or("").trim();
+            if !lurl.is_empty() {
+                let pname = Path::new(&inst.project)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("project")
+                    .to_string();
+                ai_studio_projects.push(json!({
+                    "name": pname,
+                    "url": lurl,
+                    "folder": inst.project,
+                    "port": inst.port,
+                }));
+            }
+        }
+    }
+    let ai_studio_bundle = if ai_studio_projects.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string_pretty(&json!({
+            "reboundAiStudio": 1,
+            "projects": ai_studio_projects,
+        }))
+        .unwrap_or_default()
+    };
+    let ai_studio_ext_dir = state
+        .repo_root
+        .join("extensions")
+        .join("aistudio-bridge")
+        .to_string_lossy()
+        .to_string();
+    let local_or_mcp = if !local_mcp_url.is_empty() {
+        local_mcp_url.as_str()
+    } else {
+        mcp_url.as_str()
+    };
+    let gemini_cli_json = if local_or_mcp.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "rebound-mcp": {
+                    "httpUrl": local_or_mcp
+                }
+            }
+        }))
+        .unwrap_or_default()
+    };
     let ui_base = format!("http://127.0.0.1:{}", state.port);
     let ui_embed_url = format!("{ui_base}/?embed=1&widget=studio");
     let iframe_html = format!(
@@ -6030,11 +6348,15 @@ async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, String>) ->
         "folder": folder,
         "mcpUrl": mcp_url,
         "sseUrl": sse_url,
+        "localMcpUrl": local_mcp_url,
         "linkValid": !mcp_url.is_empty(),
         "linkError": link_error,
         "claudeDesktop": claude_json,
         "cursor": claude_json,
         "vscode": vscode_json,
+        "geminiCli": gemini_cli_json,
+        "aiStudioBundle": ai_studio_bundle,
+        "aiStudioExtDir": ai_studio_ext_dir,
         "claudeCodePermissions": claude_code_permissions,
         "embedUrl": ui_embed_url,
         "iframeHtml": iframe_html,
@@ -6054,6 +6376,112 @@ async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, String>) ->
         "projects": perm_projects,
     }))
     .into_response()
+}
+
+fn handle_ui_data_dir(state: &UiState, method: &Method, body: &Bytes) -> Response {
+    if *method == Method::GET {
+        return Json(crate::config::data_dir_status()).into_response();
+    }
+    let b: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+    if b.get("open").and_then(|v| v.as_bool()) == Some(true) {
+        let dir = easy_mcp_home();
+        let _ = fs::create_dir_all(&dir);
+        open_folder_in_explorer(&dir);
+        return Json(json!({ "ok": true, "status": crate::config::data_dir_status() })).into_response();
+    }
+    let reset = b.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+    let target = if reset {
+        ""
+    } else {
+        b.get("path").and_then(|v| v.as_str()).unwrap_or("")
+    };
+    let migrate = b.get("migrate").and_then(|v| v.as_bool()).unwrap_or(true);
+    match crate::config::set_custom_data_dir(target, migrate) {
+        Ok(res) => {
+            *state.prefs.write().unwrap() = load_json_object(&UiState::ui_prefs_path());
+            state.invalidate_instances_cache();
+            crate::debug_log::info(
+                "data_dir",
+                format!(
+                    "switched config/data directory: {} -> {} (migrated={})",
+                    res["oldDir"].as_str().unwrap_or(""),
+                    res["newDir"].as_str().unwrap_or(""),
+                    res["migrated"].as_u64().unwrap_or(0)
+                ),
+            );
+            Json(json!({
+                "ok": true,
+                "result": res,
+                "status": crate::config::data_dir_status(),
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            crate::debug_log::error("data_dir", format!("failed to switch config/data directory: {msg}"));
+            Json(json!({
+                "ok": false,
+                "error": msg,
+                "status": crate::config::data_dir_status(),
+            }))
+            .into_response()
+        }
+    }
+}
+
+fn handle_ui_debug(
+    _state: &UiState,
+    method: &Method,
+    query: &HashMap<String, String>,
+    body: &Bytes,
+) -> Response {
+    if *method == Method::GET {
+        let limit = query
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(120);
+        let level = query.get("level").map(String::as_str).unwrap_or("DEBUG");
+        return Json(crate::debug_log::debug_status_json(limit, level)).into_response();
+    }
+    let b: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+    let action = b.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    match action {
+        "toggle" => {
+            let enabled = b.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            crate::debug_log::set_debug_runtime_enabled(enabled);
+            let mut patch = Map::new();
+            patch.insert("debug".to_string(), json!(enabled));
+            let _ = crate::config::save_config_patch(patch);
+            crate::debug_log::log_event(
+                if enabled { "INFO" } else { "WARN" },
+                "debug",
+                &format!("debug mode set to {enabled}"),
+            );
+            Json(json!({ "ok": true, "status": crate::debug_log::debug_status_json(120, "DEBUG") })).into_response()
+        }
+        "clear" => {
+            crate::debug_log::clear_logs();
+            Json(json!({ "ok": true, "status": crate::debug_log::debug_status_json(120, "DEBUG") })).into_response()
+        }
+        "open" => {
+            let p = crate::debug_log::debug_log_path();
+            if !p.exists() {
+                let _ = crate::config::write_atomic(&p, b"", false);
+            }
+            open_file_in_editor(&p);
+            Json(json!({ "ok": true, "path": p.to_string_lossy() })).into_response()
+        }
+        "client_error" => {
+            let lvl = b.get("level").and_then(|v| v.as_str()).unwrap_or("ERROR");
+            let scope = b.get("scope").and_then(|v| v.as_str()).unwrap_or("ui.js");
+            let message = b.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            if !message.trim().is_empty() {
+                crate::debug_log::log_event(lvl, scope, message);
+            }
+            Json(json!({ "ok": true })).into_response()
+        }
+        _ => Json(json!({ "ok": false, "error": "unknown debug action" })).into_response(),
+    }
 }
 
 async fn handle_ui_update_check(state: &UiState) -> Response {
@@ -6097,13 +6525,13 @@ fn find_free_port(start: u16) -> u16 {
 }
 
 fn spawn_permanent_child(inst: &PermanentInstance) -> std::result::Result<std::process::Child, String> {
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe_raw) = std::env::current_exe() else {
         return Err("failed to locate executable".to_string());
     };
+    let exe = PathBuf::from(crate::config::display_path(&exe_raw));
     let tunnel_mode = effective_tunnel_mode_for_folder(&inst.folder);
     let mut args = vec![
         "serve".to_string(),
-        inst.folder.clone(),
         "--port".to_string(),
         inst.port.to_string(),
         "--token".to_string(),
@@ -6117,17 +6545,53 @@ fn spawn_permanent_child(inst: &PermanentInstance) -> std::result::Result<std::p
         "cloudflare" => args.push("--cloudflare".to_string()),
         _ => args.push("--funnel".to_string()),
     }
-    let mut cmd = std::process::Command::new(exe);
+    args.push("--".to_string());
+    args.push(inst.folder.clone());
+
+    let log_path = crate::debug_log::serve_log_path(inst.port);
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let stderr_stdio = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    let mut cmd = std::process::Command::new(&exe);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr_stdio);
+    if crate::config::is_custom_data_dir() {
+        cmd.env("REBOUND_MCP_HOME", easy_mcp_home());
+    }
+    if crate::debug_log::is_debug_enabled() {
+        cmd.env("REBOUND_MCP_DEBUG", "1");
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.spawn().map_err(|e| e.to_string())
+    crate::debug_log::info(
+        "spawn",
+        format!(
+            "spawning {} serve port={} slug={} tunnel={} folder={}",
+            exe.display(),
+            inst.port,
+            inst.slug,
+            tunnel_mode,
+            inst.folder
+        ),
+    );
+    cmd.spawn().map_err(|e| {
+        let msg = format!("spawn failed ({}): {e}", exe.display());
+        crate::debug_log::error("spawn", &msg);
+        msg
+    })
 }
 
 /// Ensures `port` is free before spawning a permanent MCP server:
@@ -6185,16 +6649,29 @@ async fn start_permanent_instance(
     let adm_path = crate::config::admin_file(inst.port);
     for _ in 0..45 {
         if let Ok(Some(status)) = child.try_wait() {
+            let stderr_detail = crate::debug_log::read_serve_log_tail(inst.port, 6);
+            let err_str = if stderr_detail.is_empty() {
+                status.to_string()
+            } else {
+                format!("{status} — {stderr_detail}")
+            };
+            crate::debug_log::error(
+                "start_perm",
+                format!("instance {} (port {}) exited early: {}", inst.slug, inst.port, err_str),
+            );
             return Err(state.t(
                 "srv.err.perm_start_failed",
                 &[
                     ("slug", inst.slug.clone()),
                     ("port", inst.port.to_string()),
-                    ("err", status.to_string()),
+                    ("err", err_str),
                 ],
             ));
         }
-        if adm_path.is_file() && crate::platform::listening_pid(inst.port).is_some() {
+        if adm_path.is_file()
+            && (crate::platform::listening_pid(inst.port).is_some()
+                || std::net::TcpStream::connect(("127.0.0.1", inst.port)).is_ok())
+        {
             state.invalidate_instances_cache();
             state.mark_perm_started(inst.port);
             schedule_funnel_refresh(state);
@@ -6208,12 +6685,22 @@ async fn start_permanent_instance(
         schedule_funnel_refresh(state);
         Ok(())
     } else {
+        let stderr_detail = crate::debug_log::read_serve_log_tail(inst.port, 6);
+        let err_str = if stderr_detail.is_empty() {
+            "process exited before listening".to_string()
+        } else {
+            format!("process exited before listening — {stderr_detail}")
+        };
+        crate::debug_log::error(
+            "start_perm",
+            format!("instance {} (port {}) died: {}", inst.slug, inst.port, err_str),
+        );
         Err(state.t(
             "srv.err.perm_start_failed",
             &[
                 ("slug", inst.slug.clone()),
                 ("port", inst.port.to_string()),
-                ("err", "process exited before listening".to_string()),
+                ("err", err_str),
             ],
         ))
     }

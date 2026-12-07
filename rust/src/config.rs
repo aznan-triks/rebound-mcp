@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -28,8 +28,266 @@ pub fn user_home() -> PathBuf {
     home.unwrap_or_else(|| PathBuf::from("."))
 }
 
-pub fn easy_mcp_home() -> PathBuf {
+static CUSTOM_HOME_OVERRIDE: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+
+pub fn default_easy_mcp_home() -> PathBuf {
     user_home().join(".easy-mcp")
+}
+
+/// OS-level pointer file storing a user-chosen custom config/data directory.
+/// Isolated automatically when test suites override `LOCALAPPDATA` / `HOME` / `XDG_CONFIG_HOME`.
+pub fn data_dir_pointer_file() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.trim().is_empty() {
+                return PathBuf::from(local).join("rebound-mcp").join("data-dir.txt");
+            }
+        }
+        return user_home()
+            .join("AppData")
+            .join("Local")
+            .join("rebound-mcp")
+            .join("data-dir.txt");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return user_home()
+            .join("Library")
+            .join("Application Support")
+            .join("rebound-mcp")
+            .join("data-dir.txt");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("rebound-mcp").join("data-dir.txt");
+            }
+        }
+        user_home()
+            .join(".config")
+            .join("rebound-mcp")
+            .join("data-dir.txt")
+    }
+}
+
+fn read_pointer_dir(path: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = expand_env_vars(trimmed);
+    let p = PathBuf::from(expanded);
+    if p.as_os_str().is_empty() {
+        None
+    } else {
+        Some(p)
+    }
+}
+
+pub fn portable_pointer_file() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    Some(dir.join("rebound-home.txt"))
+}
+
+pub fn is_env_home_locked() -> bool {
+    std::env::var("REBOUND_MCP_HOME")
+        .or_else(|_| std::env::var("EASY_MCP_HOME"))
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+pub fn is_custom_data_dir() -> bool {
+    let current = easy_mcp_home();
+    let default_dir = default_easy_mcp_home();
+    !display_path(&current).eq_ignore_ascii_case(&display_path(&default_dir))
+}
+
+/// Overrides the config/data directory for the current process only (`--config-dir`).
+/// Validates writability without modifying the global OS pointer file (`data-dir.txt`).
+pub fn set_process_data_dir_override(target_raw: &str) -> Result<PathBuf> {
+    let trimmed = target_raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        anyhow::bail!("--config-dir requires a non-empty directory path");
+    }
+    let expanded = PathBuf::from(expand_env_vars(trimmed));
+    fs::create_dir_all(&expanded)
+        .with_context(|| format!("Cannot create config directory: {}", expanded.display()))?;
+    let resolved = fs::canonicalize(&expanded)
+        .map(|p| PathBuf::from(display_path(&p)))
+        .unwrap_or(expanded);
+    verify_dir_writable(&resolved)?;
+    let lock = CUSTOM_HOME_OVERRIDE.get_or_init(|| RwLock::new(None));
+    *lock.write().unwrap() = Some(resolved.clone());
+    invalidate_config_caches();
+    Ok(resolved)
+}
+
+pub fn easy_mcp_home() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("REBOUND_MCP_HOME").or_else(|_| std::env::var("EASY_MCP_HOME")) {
+        let trimmed = env_dir.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            return PathBuf::from(expand_env_vars(trimmed));
+        }
+    }
+    if let Some(lock) = CUSTOM_HOME_OVERRIDE.get() {
+        if let Some(p) = lock.read().unwrap().as_ref() {
+            return p.clone();
+        }
+    }
+    if let Some(port_ptr) = portable_pointer_file() {
+        if let Some(p) = read_pointer_dir(&port_ptr) {
+            return p;
+        }
+    }
+    if let Some(p) = read_pointer_dir(&data_dir_pointer_file()) {
+        return p;
+    }
+    default_easy_mcp_home()
+}
+
+pub fn verify_dir_writable(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("Cannot create directory: {}", dir.display()))?;
+    let probe = dir.join(format!(".rebound-write-probe-{}-{}", std::process::id(), random_hex(4)));
+    fs::write(&probe, b"ok")
+        .with_context(|| format!("Directory is not writable: {}", dir.display()))?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+pub fn data_dir_status() -> Value {
+    let current = easy_mcp_home();
+    let default_dir = default_easy_mcp_home();
+    let pointer = data_dir_pointer_file();
+    let env_locked = is_env_home_locked();
+    let is_custom = !display_path(&current).eq_ignore_ascii_case(&display_path(&default_dir));
+    let (writable, err) = match verify_dir_writable(&current) {
+        Ok(()) => (true, String::new()),
+        Err(e) => (false, e.to_string()),
+    };
+    json!({
+        "current": display_path(&current),
+        "defaultDir": display_path(&default_dir),
+        "pointerFile": display_path(&pointer),
+        "isCustom": is_custom,
+        "envLocked": env_locked,
+        "writable": writable,
+        "error": err,
+    })
+}
+
+fn copy_dir_recursive_missing(src: &Path, dst: &Path, avoid_root: Option<&Path>) -> usize {
+    let mut copied = 0usize;
+    let Ok(rd) = fs::read_dir(src) else {
+        return 0;
+    };
+    let avoid_canon = avoid_root.map(|a| fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf()));
+    let _ = fs::create_dir_all(dst);
+    let dst_canon = fs::canonicalize(dst).unwrap_or_else(|_| dst.to_path_buf());
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let target = dst.join(ent.file_name());
+        if p.is_dir() {
+            let p_canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if p_canon == dst_canon || avoid_canon.as_ref().is_some_and(|a| p_canon == *a) {
+                continue;
+            }
+            copied += copy_dir_recursive_missing(&p, &target, avoid_root);
+        } else if p.is_file() && !target.exists() && fs::copy(&p, &target).is_ok() {
+            copied += 1;
+        }
+    }
+    copied
+}
+
+/// Switches the active config/data directory (or resets to default when `target` is empty).
+/// Validates writability before changing anything, optionally migrates existing config files,
+/// updates both persistent pointer files (`data-dir.txt` and portable `rebound-home.txt` if present),
+/// and hot-reloads the in-process path.
+pub fn set_custom_data_dir(target_raw: &str, migrate: bool) -> Result<Value> {
+    if is_env_home_locked() {
+        anyhow::bail!(
+            "Config directory is locked by REBOUND_MCP_HOME / EASY_MCP_HOME environment variable"
+        );
+    }
+    let old_dir = easy_mcp_home();
+    let trimmed = target_raw.trim().trim_matches('"');
+    let reset_default = trimmed.is_empty();
+    let new_dir = if reset_default {
+        default_easy_mcp_home()
+    } else {
+        let expanded = PathBuf::from(expand_env_vars(trimmed));
+        fs::create_dir_all(&expanded)
+            .with_context(|| format!("Cannot create config directory: {}", expanded.display()))?;
+        fs::canonicalize(&expanded)
+            .map(|p| PathBuf::from(display_path(&p)))
+            .unwrap_or(expanded)
+    };
+
+    verify_dir_writable(&new_dir)?;
+
+    let same_dir = display_path(&old_dir).eq_ignore_ascii_case(&display_path(&new_dir));
+    let mut migrated = 0usize;
+    if migrate && !same_dir && old_dir.is_dir() {
+        for fname in [
+            "config.json",
+            "permanent-instances.json",
+            "interface.json",
+            "recent-projects.json",
+            "token",
+            "sandbox.json",
+            "update-check.json",
+        ] {
+            let src = old_dir.join(fname);
+            let dst = new_dir.join(fname);
+            if src.is_file() && !dst.exists() && fs::copy(&src, &dst).is_ok() {
+                migrated += 1;
+            }
+        }
+        let hist_src = old_dir.join("historique");
+        if hist_src.is_dir() {
+            migrated += copy_dir_recursive_missing(&hist_src, &new_dir.join("historique"), Some(&new_dir));
+        }
+    }
+
+    let pointer = data_dir_pointer_file();
+    let portable_ptr = portable_pointer_file();
+    let is_default = reset_default
+        || display_path(&new_dir).eq_ignore_ascii_case(&display_path(&default_easy_mcp_home()));
+    if is_default {
+        let _ = fs::remove_file(&pointer);
+        if let Some(ref pp) = portable_ptr {
+            if pp.is_file() {
+                let _ = fs::remove_file(pp);
+            }
+        }
+        let lock = CUSTOM_HOME_OVERRIDE.get_or_init(|| RwLock::new(None));
+        *lock.write().unwrap() = None;
+    } else {
+        let content = format!("{}\n", display_path(&new_dir));
+        write_atomic(&pointer, content.as_bytes(), false)?;
+        if let Some(ref pp) = portable_ptr {
+            if pp.is_file() {
+                write_atomic(pp, content.as_bytes(), false)?;
+            }
+        }
+        let lock = CUSTOM_HOME_OVERRIDE.get_or_init(|| RwLock::new(None));
+        *lock.write().unwrap() = Some(new_dir.clone());
+    }
+    invalidate_config_caches();
+
+    Ok(json!({
+        "oldDir": display_path(&old_dir),
+        "newDir": display_path(&new_dir),
+        "migrated": migrated,
+        "pointerFile": display_path(&pointer),
+        "isCustom": !is_default,
+    }))
 }
 
 /// Returns the platform-appropriate local state directory:
@@ -581,25 +839,44 @@ pub fn save_config_patch(patch: Map<String, Value>) -> Result<()> {
 
 pub fn write_atomic(path: &Path, bytes: &[u8], owner_only: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory: {}", parent.display()))?;
     }
     let fname = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     let tmp = path.with_file_name(format!(".{fname}.{}.{}.tmp", std::process::id(), random_hex(4)));
-    fs::write(&tmp, bytes)?;
+    fs::write(&tmp, bytes)
+        .with_context(|| format!("failed to write temp file: {}", tmp.display()))?;
     #[cfg(unix)]
     if owner_only {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     let _ = owner_only;
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("atomic rename failed: {}", path.display()));
+
+    let mut last_err = None;
+    for attempt in 0..6u32 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(35 * (attempt as u64 + 1)));
+                }
+            }
+        }
     }
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        if fs::copy(&tmp, path).is_ok() {
+            let _ = fs::remove_file(&tmp);
+            return Ok(());
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap()).with_context(|| format!("atomic rename failed: {}", path.display()))
 }
 
 pub fn load_or_create_token(explicit: Option<&str>, rotate: bool) -> String {
@@ -1548,5 +1825,18 @@ mod tests {
         assert_eq!(expand_env_vars("$PATH/y"), format!("{path_val}/y"));
         assert_eq!(expand_env_vars("%PATH%/z"), format!("{path_val}/z"));
         assert_eq!(expand_env_vars("$UNSET_REBOUND_VAR_999/a"), "$UNSET_REBOUND_VAR_999/a");
+    }
+
+    #[test]
+    fn copy_dir_recursive_missing_skips_nested_destination() {
+        let base = std::env::temp_dir().join(format!("rebound-copy-loop-{}", random_hex(6)));
+        let hist = base.join("historique");
+        let nested_new = hist.join("nested-cfg");
+        fs::create_dir_all(&nested_new).unwrap();
+        fs::write(hist.join("a.txt"), b"hello").unwrap();
+        let copied = copy_dir_recursive_missing(&hist, &nested_new.join("historique"), Some(&nested_new));
+        assert_eq!(copied, 1);
+        assert!(nested_new.join("historique").join("a.txt").is_file());
+        let _ = fs::remove_dir_all(&base);
     }
 }

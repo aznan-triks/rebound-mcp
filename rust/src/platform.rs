@@ -238,6 +238,27 @@ pub fn desktop_shortcut_exists() -> bool {
     desktop_shortcut_path().is_file()
 }
 
+/// Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` (Unicode/accent-safe on PS 5.1).
+pub fn encode_ps_utf16le_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
 /// Creates a desktop shortcut / application launcher pointing to the current native binary.
 pub fn create_desktop_shortcut() -> anyhow::Result<std::path::PathBuf> {
     let exe = std::env::current_exe()?;
@@ -268,8 +289,9 @@ pub fn create_desktop_shortcut() -> anyhow::Result<std::path::PathBuf> {
             e = esc(&clean_exe),
             w = esc(&work_dir),
         );
+        let encoded = encode_ps_utf16le_base64(&ps);
         let status = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
             .creation_flags(0x0800_0000)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1297,5 +1319,12 @@ mod tests {
             escape_toast_xml("Allow <cmd> & \"args\" 'ok'\nnext\x07"),
             "Allow &lt;cmd&gt; &amp; &quot;args&quot; &apos;ok&apos; next"
         );
+    }
+
+    #[test]
+    fn encode_ps_utf16le_base64_preserves_accents() {
+        // U+00C9 (Latin capital E with acute) in UTF-16LE is [0xC9, 0x00] -> base64 "yQA="
+        assert_eq!(encode_ps_utf16le_base64("\u{00C9}"), "yQA=");
+        assert_eq!(encode_ps_utf16le_base64("hi"), "aABpAA==");
     }
 }

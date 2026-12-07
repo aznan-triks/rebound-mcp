@@ -43,8 +43,29 @@ const PORT = Number(process.env.EASY_MCP_PORT || argValue('--port', '9494'));
 let TOKEN = process.env.EASY_MCP_TOKEN || argValue('--token', '');
 // Fail closed: never run unauthenticated. If no token was passed in (direct
 // `node server.js` run), load or create the persistent one the launcher uses.
+function resolveEasyMcpHome() {
+  const envDir = (process.env.REBOUND_MCP_HOME || process.env.EASY_MCP_HOME || '').trim().replace(/^"|"$/g, '');
+  if (envDir) return path.resolve(envDir);
+  let pointerPath = '';
+  if (process.platform === 'win32') {
+    const local = (process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')).trim();
+    pointerPath = path.join(local, 'rebound-mcp', 'data-dir.txt');
+  } else if (process.platform === 'darwin') {
+    pointerPath = path.join(os.homedir(), 'Library', 'Application Support', 'rebound-mcp', 'data-dir.txt');
+  } else {
+    const xdg = (process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config')).trim();
+    pointerPath = path.join(xdg, 'rebound-mcp', 'data-dir.txt');
+  }
+  try {
+    const custom = fs.readFileSync(pointerPath, 'utf8').trim().replace(/^"|"$/g, '');
+    if (custom) return path.resolve(custom);
+  } catch {}
+  return path.join(os.homedir(), '.easy-mcp');
+}
+const easyMcpHome = resolveEasyMcpHome();
+
 if (!TOKEN) {
-  const tokenFile = path.join(os.homedir(), '.easy-mcp', 'token');
+  const tokenFile = path.join(easyMcpHome, 'token');
   try { TOKEN = fs.readFileSync(tokenFile, 'utf8').trim(); } catch {}
   if (!TOKEN) {
     TOKEN = crypto.randomBytes(24).toString('hex');
@@ -79,7 +100,7 @@ let publicUrl = (process.env.EASY_MCP_PUBLIC_URL || '').replace(/\/+$/, '');
 const OAUTH_ENABLED = args.includes('--allow-oauth')
   || process.env.EASY_MCP_OAUTH === '1'
   || (process.env.EASY_MCP_OAUTH !== '0' && (() => {
-    try { return JSON.parse(fs.readFileSync(path.join(os.homedir(), '.easy-mcp', 'config.json'), 'utf8')).allowOauth === true; } catch { return false; }
+    try { return JSON.parse(fs.readFileSync(path.join(easyMcpHome, 'config.json'), 'utf8')).allowOauth === true; } catch { return false; }
   })());
 // Sandbox mode: every command runs inside a Docker container (`docker exec`)
 // or a lightweight WSL2 + bubblewrap sandbox (`wsl-bwrap`, no Docker Desktop).
@@ -120,7 +141,6 @@ const BWRAP_LAUNCHER = 'set -eu; WORKDIR="$1"; CWD="$2"; TOOLS="$3"; UNSHARE_NET
 // Tunnel manager — Cloudflare quick tunnel (default) or Tailscale Funnel
 // (persistent link). Mode persists in ~/.easy-mcp/config.json.
 // ---------------------------------------------------------------------------
-const easyMcpHome = path.join(os.homedir(), '.easy-mcp');
 const configFile = path.join(easyMcpHome, 'config.json');
 function loadConfig() { try { return JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch { return {}; } }
 function writeConfigAtomically(obj) {
@@ -412,7 +432,7 @@ async function setTunnel(mode, scope = 'project') {
   await startTunnel(mode);
 }
 const startedAt = Date.now();
-const recentFile = path.join(require('os').homedir(), '.easy-mcp', 'recent-projects.json');
+const recentFile = path.join(easyMcpHome, 'recent-projects.json');
 function loadRecents() {
   try {
     const list = JSON.parse(fs.readFileSync(recentFile, 'utf8'));
@@ -437,7 +457,7 @@ const recentCalls = []; // { ts, tool, ok, ms, cible }
 const activeCalls = new Map(); let activeSeq = 0; // active calls (live view)
 // Activity file read by the sandbox supervisor (auto-shutdown on idle): rewritten on every call
 // and every 60 s while a job is running; atomic write (temp file + rename).
-const activityFile = path.join(os.homedir(), '.easy-mcp', `activite-${PORT}.json`);
+const activityFile = path.join(easyMcpHome, `activite-${PORT}.json`);
 let lastCallAt = null;
 function writeActivity() {
   const running = [...jobs.values()].filter(j => j.status === 'running').length;
@@ -451,7 +471,7 @@ function writeActivity() {
 setInterval(() => { if ([...jobs.values()].some(j => j.status === 'running')) writeActivity(); }, 60000).unref();
 // hardened: the "Easy MCP" window (interface/serveur.ps1) drives this server instead of the old dashboard: it reads
 // the admin secret here, stored next to the token (same user-profile protection). Removed on exit.
-const adminFile = path.join(os.homedir(), '.easy-mcp', `admin-${PORT}.json`);
+const adminFile = path.join(easyMcpHome, `admin-${PORT}.json`);
 function writeAdminFile() {
   try { fs.writeFileSync(adminFile, JSON.stringify({ pid: process.pid, port: PORT, admin: ADMIN_SECRET, project: projectRoot, sandbox: !!SANDBOX, startedAt: new Date(startedAt).toISOString() }), { mode: 0o600 }); }
   catch (err) { console.error(`Admin file not written (${adminFile}): ${err.message}`); }
@@ -3440,7 +3460,10 @@ const server = http.createServer(async (req, res) => {
   // DNS-rebinding Host headers, and cross-site form/fetch posts to loopback.
   if (req.headers['access-control-request-private-network'] === 'true') { res.writeHead(403); return res.end(); }
   if (!hostAllowed(req)) { res.writeHead(403); return res.end(); }
-  if (isLoopbackHost(req.headers.host) && req.method !== 'GET' && req.method !== 'HEAD' && req.headers['sec-fetch-site'] === 'cross-site') { res.writeHead(403); return res.end(); }
+  const isMcpTransportPath = url.pathname === '/mcp' || url.pathname === '/sse' || url.pathname === '/messages';
+  const reqOrigin = String(req.headers.origin || '');
+  const isExtOrigin = reqOrigin.startsWith('chrome-extension://') || reqOrigin.startsWith('moz-extension://') || reqOrigin.startsWith('safari-web-extension://');
+  if (isLoopbackHost(req.headers.host) && req.method !== 'GET' && req.method !== 'HEAD' && req.headers['sec-fetch-site'] === 'cross-site' && !(isMcpTransportPath && isExtOrigin)) { res.writeHead(403); return res.end(); }
 
   // CORS only where web MCP clients need it — never on /oauth/* or /api/*,
   // and never a reflected origin (that let any website read responses).

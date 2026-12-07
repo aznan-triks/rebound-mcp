@@ -64,8 +64,11 @@ async function call(name, args) {
 }
 (async () => {
   PORT = await freePort();
+  const childEnv = { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', EASY_MCP_ENABLE_SHELL: '1', HOME: home, USERPROFILE: home, LOCALAPPDATA: home };
+  delete childEnv.REBOUND_MCP_HOME;
+  delete childEnv.EASY_MCP_HOME;
   srv = spawn(process.execPath, [SERVER, proj, '--port', String(PORT), '--no-open'], {
-    env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', EASY_MCP_ENABLE_SHELL: '1', HOME: home, USERPROFILE: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+    env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
   srv.stdout.on('data', d => log += d); srv.stderr.on('data', d => log += d);
   const admPath = path.join(home, '.easy-mcp', `admin-${PORT}.json`);
   for (let i = 0; i < 100 && (!log.includes(String(PORT)) || !fs.existsSync(admPath)); i++) await new Promise(r => setTimeout(r, 40));

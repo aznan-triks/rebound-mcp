@@ -53,9 +53,13 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-pub fn load_cached_update() -> Option<UpdateInfo> {
+fn load_cached_update_raw() -> Option<UpdateInfo> {
     let raw = fs::read_to_string(cache_path()).ok()?;
-    let mut info: UpdateInfo = serde_json::from_str(&raw).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn load_cached_update() -> Option<UpdateInfo> {
+    let mut info = load_cached_update_raw()?;
     info.current_version = APP_VERSION.to_string();
     info.update_available = !info.latest_version.is_empty() && is_newer(&info.latest_version, APP_VERSION);
     Some(info)
@@ -67,8 +71,11 @@ fn save_cached_update(info: &UpdateInfo) {
     }
 }
 
-fn cache_is_fresh(info: &UpdateInfo) -> bool {
+fn cache_is_fresh_for(info: &UpdateInfo, current_ver: &str) -> bool {
     if !info.error.is_empty() || info.checked_at.is_empty() {
+        return false;
+    }
+    if info.current_version.trim() != current_ver.trim() {
         return false;
     }
     let Ok(ts) = DateTime::parse_from_rfc3339(&info.checked_at) else {
@@ -170,8 +177,10 @@ fn pick_release_assets(assets: &[serde_json::Value]) -> (String, String, String)
 
 pub async fn check_for_update(client: &reqwest::Client, force: bool) -> UpdateInfo {
     if !force {
-        if let Some(cached) = load_cached_update() {
-            if cache_is_fresh(&cached) {
+        if let Some(mut cached) = load_cached_update_raw() {
+            if cache_is_fresh_for(&cached, APP_VERSION) {
+                cached.update_available =
+                    !cached.latest_version.is_empty() && is_newer(&cached.latest_version, APP_VERSION);
                 return cached;
             }
         }
@@ -502,6 +511,19 @@ mod tests {
         assert!(is_newer("3.7.2", "3.7.1"));
         assert!(!is_newer("3.7.1", "3.7.1"));
         assert!(!is_newer("3.6.9", "3.7.1"));
+    }
+
+    #[test]
+    fn update_cache_invalidates_when_binary_version_changes() {
+        let fresh = UpdateInfo {
+            current_version: "3.15.1".to_string(),
+            latest_version: "3.15.2".to_string(),
+            update_available: true,
+            checked_at: Utc::now().to_rfc3339(),
+            ..Default::default()
+        };
+        assert!(cache_is_fresh_for(&fresh, "3.15.1"));
+        assert!(!cache_is_fresh_for(&fresh, "3.16.0"));
     }
 
     #[test]

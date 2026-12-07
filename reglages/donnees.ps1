@@ -1,11 +1,25 @@
 ﻿# Easy MCP and sandbox settings: field definitions, load, validation, save (no UI output here).
 # Add a setting = add one entry to $Champs.
 
-$ReglagesFichiers = @{
-  easy = Join-Path $HOME '.easy-mcp\config.json'                          # read by server.js (loadConfig)
-  bac  = Join-Path (Split-Path $PSScriptRoot) 'bac-a-sable\config.json'    # read by bac-a-sable\boite.ps1
+function Resolve-EasyMcpHome {
+  foreach ($v in @($env:REBOUND_MCP_HOME, $env:EASY_MCP_HOME)) {
+    if ($v -and $v.Trim()) { return $v.Trim().Trim('"') }
+  }
+  $local = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME 'AppData\Local' }
+  $ptr = Join-Path $local 'rebound-mcp\data-dir.txt'
+  if (Test-Path -LiteralPath $ptr -PathType Leaf) {
+    $raw = (Get-Content -LiteralPath $ptr -Raw -ErrorAction SilentlyContinue)
+    if ($raw -and $raw.Trim()) { return [Environment]::ExpandEnvironmentVariables($raw.Trim().Trim('"')) }
+  }
+  return (Join-Path $HOME '.easy-mcp')
 }
-$ReglagesRecents = Join-Path $HOME '.easy-mcp\recent-projects.json'        # written by server.js (saveRecents)
+$EasyMcpHome = Resolve-EasyMcpHome
+
+$ReglagesFichiers = @{
+  easy = Join-Path $EasyMcpHome 'config.json'                               # read by server.js (loadConfig)
+  bac  = Join-Path (Split-Path $PSScriptRoot) 'bac-a-sable\config.json'     # read by bac-a-sable\boite.ps1
+}
+$ReglagesRecents = Join-Path $EasyMcpHome 'recent-projects.json'            # written by server.js (saveRecents)
 $TextesFichier = Join-Path (Split-Path $PSScriptRoot) 'interface\textes.json'
 $script:TextesCache = $null
 
@@ -262,7 +276,7 @@ function Get-DossiersRecents {
 
 # ---- UI themes: palettes in themes.json, chosen id stored in ~\.easy-mcp\interface.json ----
 $ThemesFichier = Join-Path $PSScriptRoot 'themes.json'
-$ThemeChoixFichier = Join-Path $HOME '.easy-mcp\interface.json'
+$ThemeChoixFichier = Join-Path $EasyMcpHome 'interface.json'
 
 # List of themes (id + name; styling is in interface/themes.css); throws explicitly if unreadable or incomplete.
 function Get-Themes {

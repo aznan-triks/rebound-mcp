@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.16.0] - 2026-12-07
+
+### Added
+
+**Plain words**:
+- **Google AI Studio Direct Bridge (Zero-Extension + MV3 Extension + Gemini CLI)**: connect rebound-mcp directly to `aistudio.google.com` with 1 click via local Chromium DevTools discovery (Chrome, Edge, Brave, Vivaldi — no API key, no browser extension required), or optionally via the bundled Manifest V3 Chrome/Edge extension (`extensions/aistudio-bridge/`) and Gemini CLI integration tabs in **Integrate**.
+- **Customizable Configuration & Data Directory**: choose where rebound-mcp stores its config, history, and logs during installation, in Step 1 of the 4-Step Setup Guide, in **Settings**, or per-process via `--config-dir` / `REBOUND_MCP_HOME` — with writability validation, automatic fallback, and 1-click file migration.
+- **Built-In Debug Mode & Transparent Error Diagnostics**: toggle verbose diagnostics in **Settings** (`debug.log` with 5 MB rotation and automatic `[REDACTED]` masking of tokens and secrets), while `WARN`/`ERROR` entries and per-project `serve-<port>.log` stderr tails are always captured and surfaced in UI error messages.
+
+**Technical**:
+- Added `rust/src/aistudio.rs` (local CDP discovery across `DevToolsActivePort` and loopback ports, native RFC 6455 loopback WebSocket bridge with `Runtime.addBinding`, multi-browser active-tab priority, and `rebound-mcp aistudio --launch`), `/api/aistudio/status`, and actions `aistudio-launch` / `aistudio-connect` / `aistudio-disconnect`; added `extensions/aistudio-bridge/` MV3 bridge and `chrome-extension://` / `moz-extension://` `/mcp` origin allowlist in `rust/src/server.rs` and `server.js` (keeping web/admin routes blocked with HTTP 403).
+- Added `data_dir_pointer_file`, `portable_pointer_file`, `set_process_data_dir_override`, `set_custom_data_dir`, and Windows retry/copy fallback in `write_atomic` (`rust/src/config.rs`), aligned with `server.js` (`resolveEasyMcpHome`), `reglages/donnees.ps1`, and `/api/data-dir`.
+- Added `rust/src/debug_log.rs` (`set_debug_runtime_enabled`, `sanitize_debug_text`, `read_serve_log_tail`), `/api/debug`, and child `stderr` log capture in `rust/src/ui.rs`.
+
+### Fixed
+
+**Plain words**:
+- **Hardened Windows, Linux & macOS Installers**: changed the default Windows install path from `%LOCALAPPDATA%\BacASable` to `%LOCALAPPDATA%\rebound-mcp`, verified write access with automatic fallbacks before writing logs or binaries, added interactive install/config folder selection, skipped unnecessary repo copying in native Direct mode, hardened `INSTALLER.cmd` PowerShell lookup and exit codes, and added `CONFIG_DIR` / writability checks to `install.sh`.
+- **Setup Guide Step 4 & Subprocess Isolation**: prevented Step 4 from closing with a false "started" confirmation when adding a project fails (showing the exact server error instead), stripped `REBOUND_MCP_*` environment variables from child shell jobs, and fixed narrow 2-row top-bar breakpoints that hid version/Guide pills.
+- **AI Studio Runaway-Loop Guard & Version Badge Cache**: added an active streaming watchdog in the AI Studio bridge that automatically clicks Stop (EN/FR) when a model repeats `</rebound_call>` or hallucinates `<rebound_results>`, added single-block JSON array support in `<rebound_call>`, and invalidated stale `update-check.json` caches whenever the running binary version changes so the version pill and update badge always stay accurate.
+
+**Technical**:
+- Refactored `installer/installer.ps1` (`Test-WritableDir`, `Ensure-WritableDir`, SHA-256 verification, synchronized OS `data-dir.txt` and portable `rebound-home.txt` pointers across fallbacks), `INSTALLER.cmd`, and `install.sh`.
+- Added `detectRunawayLoop` and JSON array call parsing in `extensions/aistudio-bridge/protocol.js`, bilingual `findStopButton` + streaming loop watchdog in `extensions/aistudio-bridge/content.js`, and version-aware cache freshness (`cache_is_fresh_for`) in `rust/src/updater.rs` + top-bar `#brand-version` sync in `interface/app.js`.
+- Updated `appliquerChoixGuide` in `interface/app.js`, top-bar `@container` rules in `interface/app.css`, `strip_easy_mcp_env` in `rust/src/jobs.rs`, and `killAndWait` / `rmTemp` process cleanup in `test-rust.js`.
+
 ## [3.15.3] - 2026-12-07
 
 ### Added

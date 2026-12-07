@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -191,11 +191,42 @@ impl AppState {
             .filter(|c| session_filter.is_empty() || c.session_id == session_filter)
             .cloned()
             .collect();
-        let active_calls: Vec<_> = hub
+        let now_utc = Utc::now();
+        let active_calls: Vec<Value> = hub
             .active_calls
             .values()
             .filter(|c| session_filter.is_empty() || c.session_id == session_filter)
-            .cloned()
+            .map(|c| {
+                let elapsed_ms = chrono::DateTime::parse_from_rfc3339(&c.debut)
+                    .map(|dt| (now_utc - dt.with_timezone(&Utc)).num_milliseconds().max(0) as u64)
+                    .unwrap_or(0);
+                let (s_label, s_title, s_disp) = hub
+                    .session_display_info(&c.session_id)
+                    .unwrap_or_default();
+                let mut v = json!({
+                    "id": c.id,
+                    "tool": c.tool,
+                    "cible": c.cible,
+                    "debut": c.debut,
+                    "ms": elapsed_ms,
+                });
+                if c.is_batch {
+                    v["isBatch"] = json!(true);
+                }
+                if !c.session_id.is_empty() {
+                    v["sessionId"] = json!(c.session_id);
+                }
+                if !s_label.is_empty() {
+                    v["sessionLabel"] = json!(s_label);
+                }
+                if !s_title.is_empty() {
+                    v["sessionTitle"] = json!(s_title);
+                }
+                if !s_disp.is_empty() {
+                    v["sessionDisplay"] = json!(s_disp);
+                }
+                v
+            })
             .collect();
         let sessions = hub.list_sessions();
         let sse_count = hub.sse_senders.len();
@@ -310,8 +341,19 @@ impl AppState {
 }
 
 pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
+    crate::debug_log::info(
+        "serve",
+        format!(
+            "starting MCP server port={} project={} tunnel={:?}",
+            opts.port,
+            opts.project.display(),
+            opts.tunnel_mode
+        ),
+    );
     if !opts.project.is_dir() && !opts.skip_jail {
-        bail!("Project folder does not exist: {}", opts.project.display());
+        let msg = format!("Project folder does not exist: {}", opts.project.display());
+        crate::debug_log::error("serve", &msg);
+        bail!("{msg}");
     }
     let project_canon = fs::canonicalize(&opts.project).unwrap_or(opts.project);
     let token = load_or_create_token(opts.token.as_deref(), opts.rotate_token);
@@ -572,11 +614,13 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
 
     let listener = TcpListener::bind(("127.0.0.1", opts.port))
         .await
-        .with_context(|| {
-            format!(
-                "Port {} is already in use — stop the old instance or pass --port <n>",
+        .map_err(|e| {
+            let msg = format!(
+                "Port {} is already in use ({e}) — stop the old instance or pass --port <n>",
                 opts.port
-            )
+            );
+            crate::debug_log::error("serve", &msg);
+            anyhow::anyhow!(msg)
         })?;
 
     println!(
@@ -803,6 +847,16 @@ async fn dispatch_request(
     if !host_allowed(host, state.port, &pub_url) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let is_mcp_transport_path = matches!(pathname.as_str(), "/mcp" | "/sse" | "/messages");
+    let is_extension_origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|o| {
+            o.starts_with("chrome-extension://")
+                || o.starts_with("moz-extension://")
+                || o.starts_with("safari-web-extension://")
+        })
+        .unwrap_or(false);
     if is_loopback_host(host)
         && method != Method::GET
         && method != Method::HEAD
@@ -810,12 +864,12 @@ async fn dispatch_request(
             .get("sec-fetch-site")
             .and_then(|v| v.to_str().ok())
             == Some("cross-site")
+        && !(is_mcp_transport_path && is_extension_origin)
     {
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    let is_cors_path = matches!(pathname.as_str(), "/mcp" | "/sse" | "/messages")
-        || icon_route.is_some();
+    let is_cors_path = is_mcp_transport_path || icon_route.is_some();
     if method == Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
         if is_cors_path {
@@ -1022,10 +1076,23 @@ async fn handle_admin(
             }
             let access_reqs: Vec<Value> = {
                 let st = state.tool_ctx.access.lock().unwrap();
+                let hub = state.hub.lock().unwrap();
                 st.requests
                     .iter()
                     .filter(|r| r.status == "pending")
-                    .filter_map(|r| serde_json::to_value(r).ok())
+                    .filter_map(|r| {
+                        let mut v = serde_json::to_value(r).ok()?;
+                        if let Some((s_label, s_title, s_disp)) = hub.session_display_info(&r.session_id) {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("sessionLabel".into(), json!(s_label));
+                                if !s_title.is_empty() {
+                                    obj.insert("sessionTitle".into(), json!(s_title));
+                                }
+                                obj.insert("sessionDisplay".into(), json!(s_disp));
+                            }
+                        }
+                        Some(v)
+                    })
                     .collect()
             };
             out.insert("accessRequests".into(), json!(access_reqs));
@@ -1125,6 +1192,22 @@ async fn handle_admin(
         (Method::GET, "/api/access-requests") => {
             let list = state.tool_ctx.access.lock().unwrap().requests.clone();
             Json(json!({ "requests": list })).into_response()
+        }
+        (Method::POST, "/api/session-title") => {
+            let b = parse_body();
+            let sid = b.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let title = b.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let agent = b
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let ok = if sid.is_empty() {
+                false
+            } else {
+                state.hub.lock().unwrap().set_session_title(sid, title, agent)
+            };
+            Json(json!({ "ok": ok })).into_response()
         }
         (Method::POST, "/api/access-requests/decide") => {
             let b = parse_body();

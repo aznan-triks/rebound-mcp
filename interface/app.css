@@ -2510,7 +2510,9 @@ body.ratio-9-16 .studio-topbar, body.ratio-9-16 .studio-shell, body.ratio-9-16 .
 body.ratio-9-16 .pane-arbre, body.ratio-9-16 #poignee-arbre, body.ratio-9-16 .pane-fil, body.ratio-9-16 #poignee-fil { display: none; }
 body.ratio-9-16 .studio-shell { --ed-font: 14px; }
 
-/* Geometry-driven responsive top bar & Studio command bar (strictly 1 or 2 rows, never 3 rows, never content-driven jumps) */
+/* Geometry-driven responsive top bar & Studio command bar (strictly 1 or 2 rows, never 3 rows, never content-driven jumps).
+ * Row 1 only holds brand + right controls once <= 1180px (tabs move to row 2), so keep version badge, Ctrl+K hint,
+ * tunnel pill, and Guide label visible by shrinking flexible controls first before hiding secondary labels. */
 @media (max-width: 1180px) {
   .barre {
     grid-template-columns: auto minmax(0, 1fr);
@@ -2521,30 +2523,34 @@ body.ratio-9-16 .studio-shell { --ed-font: 14px; }
   .barre-droite { grid-column: 2; grid-row: 1; }
   .onglets { grid-column: 1 / -1; grid-row: 2; width: 100%; justify-content: center; }
 }
-@container topbar (max-width: 980px) {
+@container topbar (max-width: 920px) {
+  .inst-menu-wrap { max-width: 175px; }
+  .boutons-barre > [data-action="lien"] { max-width: 172px; }
+}
+@container topbar (max-width: 780px) {
   .brand-version { display: none; }
   .btn-palette-top kbd { display: none; }
+  .inst-menu-wrap { max-width: 156px; }
+  .boutons-barre > [data-action="lien"] { max-width: 148px; }
 }
-@container topbar (max-width: 840px) {
-  .barre-statut-pill { display: none; }
-  .inst-menu-wrap { max-width: 168px; }
-  .boutons-barre > [data-action="lien"] { max-width: 156px; }
-}
-@container topbar (max-width: 720px) {
+@container topbar (max-width: 650px) {
   .barre-agents-pill { display: none; }
   .btn-guide-top > span[data-t] { display: none; }
-  .inst-menu-wrap { max-width: 145px; }
-  .boutons-barre > [data-action="lien"] { max-width: 136px; }
+  .inst-menu-wrap { max-width: 138px; }
+  .boutons-barre > [data-action="lien"] { max-width: 130px; }
 }
 @container topbar (max-width: 560px) {
+  .barre-statut-pill { display: none; }
   .barre-identite h1 { display: none; }
+}
+@container topbar (max-width: 420px) {
+  .btn-palette-top { padding: 4px 6px; }
+  .boutons-barre > [data-action="lien"] { max-width: 106px; padding: 4px 7px; font-size: 11.5px; }
+  .inst-menu-wrap { max-width: 108px; }
+}
+@container topbar (max-width: 390px) {
   .onglets button { flex: 1; padding: 5px 4px; justify-content: center; min-width: 0; }
   .onglets button > span[data-t] { display: none; }
-}
-@container topbar (max-width: 440px) {
-  .btn-palette-top { display: none; }
-  .boutons-barre > [data-action="lien"] { max-width: 112px; padding: 4px 7px; font-size: 11.5px; }
-  .inst-menu-wrap { max-width: 118px; }
 }
 @container studio (max-width: 940px) {
   .studio-topbar { flex-direction: column; align-items: stretch; gap: 5px; }
@@ -2571,8 +2577,7 @@ body.ratio-9-16 .studio-shell { --ed-font: 14px; }
   .barre { padding: 6px 8px; gap: 6px; }
   .barre h1 { font-size: 13.5px; }
   .onglets { gap: 2px; }
-  .onglets button { flex: 1; padding: 6px 4px; justify-content: center; min-width: 0; }
-  .onglets button > span[data-t] { display: none; }
+  .onglets button { flex: 1; padding: 5px 6px; justify-content: center; min-width: 0; }
   .boutons-barre { flex-wrap: nowrap; justify-content: flex-end; gap: 4px; }
   .theme-barre select { max-width: 110px; }
   .carte { padding: 11px; }
@@ -5005,8 +5010,9 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   .term-filter-input, #copier-terminal { display: none; }
 }
 @container tile (max-width: 560px) and (min-height: 360px) {
-  .multi-tile-main { flex-direction: column; }
-  .multi-tile-side { width: 100% !important; max-height: 36%; border-left: 0; border-top: 1px solid var(--carte-bord); }
+  .multi-tile-body { flex-direction: column; }
+  .multi-tile-main { flex: 1 1 0; min-height: 90px; }
+  .multi-tile-side { width: 100% !important; max-height: 34%; border-left: 0; border-top: 1px solid var(--carte-bord); }
   .multi-tile-tree { width: 100% !important; max-height: 30%; border-right: 0; border-bottom: 1px solid var(--carte-bord); }
 }
 

@@ -5,38 +5,79 @@
 param(
   [switch]$Verifier,        # Check environment without installing or modifying
   [string]$BureauTest,      # Desktop shortcut & guide path override (tests)
-  [string]$Langue = ''      # Optional language override: 'en' or 'fr'
+  [string]$Langue = '',     # Optional language override: 'en' or 'fr'
+  [string]$InstallDir = '', # Optional program installation folder override
+  [string]$ConfigDir = ''   # Optional config/data folder override (default: ~/.easy-mcp)
 )
 $ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 $Paquet = Split-Path $PSScriptRoot
 . (Join-Path $Paquet 'reglages\donnees.ps1')
-$Base = Join-Path $env:LOCALAPPDATA 'BacASable'
+
+function Test-WritableDir([string]$dir) {
+  if (-not $dir -or -not $dir.Trim()) { return @{ Ok = $false; Err = 'empty path' } }
+  try {
+    $expanded = [Environment]::ExpandEnvironmentVariables($dir.Trim().Trim('"'))
+    if (-not (Test-Path -LiteralPath $expanded -PathType Container)) {
+      New-Item -ItemType Directory -Force -Path $expanded -ErrorAction Stop | Out-Null
+    }
+    $probe = Join-Path $expanded ".rebound-probe-$PID.tmp"
+    [IO.File]::WriteAllText($probe, 'ok', [Text.UTF8Encoding]::new($false))
+    Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+    return @{ Ok = $true; Path = $expanded; Err = '' }
+  } catch {
+    return @{ Ok = $false; Path = $dir; Err = $_.Exception.Message }
+  }
+}
+
+function Ensure-WritableDir([string]$preferred, [string[]]$fallbacks) {
+  $r = Test-WritableDir $preferred
+  if ($r.Ok) { return $r.Path }
+  Write-Host "  /!\ $(Get-Texte 'inst.paths.unwritable' @{ path = $preferred; err = $r.Err })" -ForegroundColor Yellow
+  foreach ($fb in $fallbacks) {
+    $rf = Test-WritableDir $fb
+    if ($rf.Ok) {
+      Write-Host "  /!\ $(Get-Texte 'inst.paths.fallback' @{ path = $rf.Path })" -ForegroundColor Yellow
+      return $rf.Path
+    }
+  }
+  Write-Host "  [ERR] $(Get-Texte 'inst.paths.unwritable' @{ path = $preferred; err = $r.Err })" -ForegroundColor Red
+  return $preferred
+}
+
+$DefaultLocalBase = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'rebound-mcp' } else { Join-Path $HOME 'rebound-mcp' }
+$Base = if ($InstallDir) { [Environment]::ExpandEnvironmentVariables($InstallDir.Trim().Trim('"')) } else { $DefaultLocalBase }
+$Base = Ensure-WritableDir $Base @(
+  (Join-Path $HOME 'rebound-mcp'),
+  (Join-Path $Paquet 'rebound-install'),
+  (Join-Path $env:TEMP 'rebound-mcp')
+)
 $App = Join-Path $Base 'app'
 $EtatFichier = Join-Path $Base 'installation.txt'
-New-Item -ItemType Directory -Force $Base | Out-Null
-Start-Transcript -Path (Join-Path $Base 'installation.log') -Append | Out-Null
+$LogFichier = Join-Path $Base 'installation.log'
+try { Start-Transcript -Path $LogFichier -Append -ErrorAction SilentlyContinue | Out-Null } catch {}
 $Port = 9494
 $Bureau = if ($BureauTest) { New-Item -ItemType Directory -Force $BureauTest | Out-Null; $BureauTest } else { [Environment]::GetFolderPath('Desktop') }
+$ChosenConfigDir = if ($ConfigDir) { [Environment]::ExpandEnvironmentVariables($ConfigDir.Trim().Trim('"')) } else { Resolve-EasyMcpHome }
 
-function Clear-Ecran { try { Clear-Host } catch {} }
+function Clear-Ecran { }
 
-# ---- Language selection (bilingual EN/FR, saved for the desktop app too) ----
+# ---- Language selection (bilingual EN/FR, saved once ConfigDir is finalized) ----
+$ChosenLang = Get-Langue
 if ($Langue -in 'en', 'fr') {
-  if (-not $Verifier) { Set-Interface 'langue' $Langue }
-  function Get-Langue { return $Langue }
+  $ChosenLang = $Langue
 } elseif (-not $Verifier) {
-  $curLang = Get-Langue
   Clear-Ecran
   Write-Host ''
   Write-Host '  rebound-mcp - Language / Langue' -ForegroundColor Cyan
   Write-Host '  [1] English'
   Write-Host '  [2] Francais'
-  $defChoice = if ($curLang -eq 'fr') { '2' } else { '1' }
+  $defChoice = if ($ChosenLang -eq 'fr') { '2' } else { '1' }
   $pick = Read-Host "  Choice / Choix [$defChoice]"
-  $chosenLang = if ($pick -eq '1') { 'en' } elseif ($pick -eq '2') { 'fr' } else { $curLang }
-  Set-Interface 'langue' $chosenLang
+  if ($pick -eq '1') { $ChosenLang = 'en' } elseif ($pick -eq '2') { $ChosenLang = 'fr' }
 }
+function Get-Langue { return $ChosenLang }
 
 function Titre($t) { Write-Host ''; Write-Host ('=' * 70) -ForegroundColor DarkCyan; Write-Host "  $t" -ForegroundColor Cyan; Write-Host ('=' * 70) -ForegroundColor DarkCyan }
 function Ok($t) { Write-Host "  [OK] $t" -ForegroundColor Green }
@@ -59,11 +100,22 @@ function Echec($t, [switch]$Bloquant) {
     }
   }
   Write-Host "  $(Get-Texte 'inst.problem_hint')" -ForegroundColor Red
-  Write-Host "  $(Get-Texte 'inst.full_log' @{ path = (Join-Path $Base 'installation.log') })"
-  Stop-Transcript | Out-Null; Read-Host "`n  $(Get-Texte 'inst.press_enter_close')"; exit 1
+  Write-Host "  $(Get-Texte 'inst.full_log' @{ path = $LogFichier })"
+  try { Stop-Transcript | Out-Null } catch {}
+  Read-Host "`n  $(Get-Texte 'inst.press_enter_close')"; exit 1
 }
-function Fait($nom) { (Test-Path $EtatFichier) -and ((Get-Content $EtatFichier) -contains $nom) }
-function Marquer($nom) { if (-not $Verifier) { Add-Content $EtatFichier $nom } }
+function Fait($nom) { (Test-Path -LiteralPath $EtatFichier) -and ((Get-Content -LiteralPath $EtatFichier -ErrorAction SilentlyContinue) -contains $nom) }
+function Marquer($nom) {
+  if (-not $Verifier) {
+    $par = Split-Path $EtatFichier
+    if ($par -and -not (Test-Path -LiteralPath $par -PathType Container)) {
+      New-Item -ItemType Directory -Force -Path $par -ErrorAction SilentlyContinue | Out-Null
+    }
+    try { Add-Content -LiteralPath $EtatFichier -Value $nom -ErrorAction Stop } catch {
+      Attention "Could not update state file $EtatFichier ($($_.Exception.Message))"
+    }
+  }
+}
 function Rafraichir-Path { $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User') }
 
 # Run a command with a timeout; returns combined stdout + stderr. Never hangs the installer.
@@ -310,6 +362,64 @@ if (-not $Verifier) {
     default { $ChosenTunnel = 'cloudflare' }
   }
   Ok (Get-Texte 'inst.tun.selected' @{ tunnel = $ChosenTunnel })
+
+  # ---- Install & Config directory selection (customizable, verified writable upfront) ----
+  Titre (Get-Texte 'inst.paths.title')
+  if (-not $InstallDir) {
+    $pickBase = (Read-Host "  $(Get-Texte 'inst.paths.app_prompt' @{ def = $Base })").Trim().Trim('"')
+    if ($pickBase) {
+      $Base = Ensure-WritableDir $pickBase @($Base, (Join-Path $HOME 'rebound-mcp'), (Join-Path $env:TEMP 'rebound-mcp'))
+      $App = Join-Path $Base 'app'
+      $EtatFichier = Join-Path $Base 'installation.txt'
+    }
+  }
+  $App = Ensure-WritableDir $App @(
+    (Join-Path $Base 'app'),
+    (Join-Path $HOME 'rebound-mcp\app'),
+    (Join-Path $env:TEMP 'rebound-mcp\app')
+  )
+  Ok (Get-Texte 'inst.paths.app_ok' @{ path = $App })
+
+  if (-not $ConfigDir) {
+    $pickCfg = (Read-Host "  $(Get-Texte 'inst.paths.cfg_prompt' @{ def = $ChosenConfigDir })").Trim().Trim('"')
+    if ($pickCfg) { $ChosenConfigDir = [Environment]::ExpandEnvironmentVariables($pickCfg) }
+  }
+  $ChosenConfigDir = Ensure-WritableDir $ChosenConfigDir @(
+    (Join-Path $Base 'config'),
+    (Join-Path $HOME '.easy-mcp'),
+    (Join-Path $env:TEMP 'rebound-mcp-config')
+  )
+  $cfgCheck = Test-WritableDir $ChosenConfigDir
+  if (-not $cfgCheck.Ok) {
+    [void](Echec (Get-Texte 'inst.paths.unwritable' @{ path = $ChosenConfigDir; err = $cfgCheck.Err }) -Bloquant)
+  }
+  Ok (Get-Texte 'inst.paths.cfg_ok' @{ path = $ChosenConfigDir })
+
+  # Persist custom config directory pointer when different from ~/.easy-mcp, and clean up stale pointers on reset
+  $defaultCfgDir = Join-Path $HOME '.easy-mcp'
+  $ptrDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'rebound-mcp' } else { Join-Path $HOME 'AppData\Local\rebound-mcp' }
+  $ptrFile = Join-Path $ptrDir 'data-dir.txt'
+  $portablePtrFile = Join-Path $App 'rebound-home.txt'
+  if ($ChosenConfigDir.TrimEnd('\','/') -ine $defaultCfgDir.TrimEnd('\','/')) {
+    try {
+      New-Item -ItemType Directory -Force -Path $ptrDir -ErrorAction Stop | Out-Null
+      [IO.File]::WriteAllText($ptrFile, $ChosenConfigDir + "`n", [Text.UTF8Encoding]::new($false))
+    } catch {
+      Attention "Could not save OS pointer file ($ptrFile): $($_.Exception.Message)"
+    }
+    try {
+      [IO.File]::WriteAllText($portablePtrFile, $ChosenConfigDir + "`n", [Text.UTF8Encoding]::new($false))
+    } catch {}
+  } else {
+    if (Test-Path -LiteralPath $ptrFile) { Remove-Item -LiteralPath $ptrFile -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $portablePtrFile) { Remove-Item -LiteralPath $portablePtrFile -Force -ErrorAction SilentlyContinue }
+  }
+  $env:REBOUND_MCP_HOME = $ChosenConfigDir
+  $EasyMcpHome = $ChosenConfigDir
+  $ThemeChoixFichier = Join-Path $ChosenConfigDir 'interface.json'
+  try { Set-Interface 'langue' $ChosenLang } catch {
+    Attention "Could not save language preference in $($ThemeChoixFichier): $($_.Exception.Message)"
+  }
 } else {
   $ChosenEngine = if ($Docker) { 'docker' } elseif ($Podman) { 'podman' } elseif ($Nerdctl) { 'nerdctl' } elseif ($WslOk) { 'wsl-bwrap' } else { 'none' }
 }
@@ -373,30 +483,53 @@ if ($bloques) {
 function Download-NativeBinary([string]$destDir) {
   $baseUrl = 'https://github.com/aznan-triks/rebound-mcp/releases/latest/download'
   $asset = 'rebound-mcp-windows-x64.exe'
-  $outExe = Join-Path $destDir 'rebound-mcp.exe'
+  $readyDir = Ensure-WritableDir $destDir @((Join-Path $HOME 'rebound-mcp\app'), (Join-Path $env:TEMP 'rebound-mcp\app'))
+  $outExe = Join-Path $readyDir 'rebound-mcp.exe'
   $tmpExe = "$outExe.tmp"
-  New-Item -ItemType Directory -Force $destDir | Out-Null
   try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     Info (Get-Texte 'inst.native.downloading')
-    Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $tmpExe -UseBasicParsing -TimeoutSec 120
-    $sums = (Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -UseBasicParsing -TimeoutSec 20).Content
+    $downloaded = $false
+    try {
+      Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $tmpExe -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
+      $downloaded = (Test-Path -LiteralPath $tmpExe) -and ((Get-Item -LiteralPath $tmpExe).Length -gt 100000)
+    } catch {
+      $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+      if ($curl) {
+        & $curl.Source -fsSL --retry 2 --connect-timeout 20 -o $tmpExe "$baseUrl/$asset"
+        $downloaded = ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $tmpExe) -and ((Get-Item -LiteralPath $tmpExe).Length -gt 100000)
+      }
+      if (-not $downloaded) { throw }
+    }
+    if (-not $downloaded) { throw "Downloaded file missing or incomplete ($tmpExe)" }
+
+    $sums = ''
+    try {
+      $sums = (Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop).Content
+    } catch {
+      $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+      if ($curl) { $sums = (& $curl.Source -fsSL --connect-timeout 15 "$baseUrl/SHA256SUMS.txt" 2>$null | Out-String) }
+    }
     $expected = $null
     foreach ($ln in ($sums -split "`r?`n")) {
       if ($ln -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+)$') {
         if ($Matches[2].Trim().ToLowerInvariant().EndsWith($asset)) { $expected = $Matches[1].ToLowerInvariant(); break }
       }
     }
+    if (-not $expected) {
+      Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+      throw "SHA-256 checksum unavailable for $asset (refusing unverified download)"
+    }
     $actual = (Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($expected -and ($actual -ne $expected)) {
-      Remove-Item $tmpExe -Force -ErrorAction SilentlyContinue
+    if ($actual -ne $expected) {
+      Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
       throw "SHA-256 mismatch (expected $expected, got $actual)"
     }
     Move-Item -LiteralPath $tmpExe -Destination $outExe -Force
     Ok (Get-Texte 'inst.native.verified')
     return $outExe
   } catch {
-    Remove-Item $tmpExe -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
     [void](Echec (Get-Texte 'inst.native.download_fail' @{ err = $_.Exception.Message }))
     return $null
   }
@@ -445,7 +578,8 @@ if ($ChosenEngine -eq 'none') {
   Ok (Get-Texte 'inst.s5.direct_skip')
 } elseif ($ChosenEngine -eq 'wsl-bwrap') {
   if (-not $Verifier -and (OuiNon (Get-Texte 'inst.s5.wsl_setup_ask') $true)) {
-    & pwsh -NoProfile -File (Join-Path $Paquet 'bac-a-sable\installer-wsl.ps1')
+    $psBin = if ($PwshCmd) { $PwshCmd.Source } else { 'powershell.exe' }
+    & $psBin -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Paquet 'bac-a-sable\installer-wsl.ps1')
     if ($LASTEXITCODE -eq 0) { Ok (Get-Texte 'inst.s5.wsl_setup_ok') }
     else { [void](Echec (Get-Texte 'inst.s4.fail')) }
   }
@@ -506,23 +640,72 @@ if ($ChosenEngine -eq 'none') {
   }
 }
 
-# 6: Copy program files & write chosen engine / tunnel config
+# 6: Install program files & write chosen engine / tunnel config
 Titre (Get-Texte 'inst.s6.title')
+$skipRepoCopy = ($NativeExe -and ($ChosenEngine -eq 'none'))
 if (-not $Verifier) {
-  New-Item -ItemType Directory -Force $App | Out-Null
-  Get-ChildItem $Paquet -Force | Where-Object { $_.Name -ne 'installer' -and $_.Name -ne 'INSTALLER.cmd' -and $_.Name -ne '.git' } | ForEach-Object { Copy-Item $_.FullName $App -Recurse -Force }
-  $cfgFichier = Join-Path $App 'bac-a-sable\config.json'
-  if (-not (Test-Path $cfgFichier)) { Copy-Item (Join-Path $App 'bac-a-sable\config.exemple.json') $cfgFichier }
-  $Cfg = Get-Content $cfgFichier -Raw | ConvertFrom-Json
-  $Cfg | Add-Member -Force moteur $ChosenEngine
-  $Cfg | Add-Member -Force binaireConteneur $CustomCli
-  [IO.File]::WriteAllText($cfgFichier, ($Cfg | ConvertTo-Json -Depth 10) + "`n", [Text.UTF8Encoding]::new($false))
+  $App = Ensure-WritableDir $App @((Join-Path $HOME 'rebound-mcp\app'), (Join-Path $env:TEMP 'rebound-mcp\app'))
+  $easyDir = Ensure-WritableDir $ChosenConfigDir @((Join-Path $Base 'config'), (Join-Path $HOME '.easy-mcp'))
+  $ChosenConfigDir = $easyDir
+  $env:REBOUND_MCP_HOME = $ChosenConfigDir
+  $portablePtrFile = Join-Path $App 'rebound-home.txt'
+  if ($ChosenConfigDir.TrimEnd('\','/') -ine $defaultCfgDir.TrimEnd('\','/')) {
+    try {
+      New-Item -ItemType Directory -Force -Path $ptrDir -ErrorAction Stop | Out-Null
+      [IO.File]::WriteAllText($ptrFile, $ChosenConfigDir + "`n", [Text.UTF8Encoding]::new($false))
+    } catch {}
+    try {
+      [IO.File]::WriteAllText($portablePtrFile, $ChosenConfigDir + "`n", [Text.UTF8Encoding]::new($false))
+    } catch {}
+  } else {
+    if (Test-Path -LiteralPath $ptrFile) { Remove-Item -LiteralPath $ptrFile -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $portablePtrFile) { Remove-Item -LiteralPath $portablePtrFile -Force -ErrorAction SilentlyContinue }
+  }
+  if ($NativeExe -and (Split-Path $NativeExe) -ine $App) {
+    $destExe = Join-Path $App 'rebound-mcp.exe'
+    try {
+      Copy-Item -LiteralPath $NativeExe -Destination $destExe -Force -ErrorAction Stop
+      $NativeExe = $destExe
+    } catch {
+      [void](Echec "Could not copy native binary to $destExe (close running rebound-mcp first): $($_.Exception.Message)")
+    }
+  }
 
-  # Save chosen tunnel & golden comfort defaults into ~/.easy-mcp/config.json
-  $easyDir = Join-Path $HOME '.easy-mcp'
-  New-Item -ItemType Directory -Force $easyDir | Out-Null
+  if (-not $skipRepoCopy) {
+    $skipNames = @('installer', 'INSTALLER.cmd', '.git', '.github', 'medias', 'jury', 'archives', 'anciens-raccourcis', 'rust', 'nul')
+    Get-ChildItem -LiteralPath $Paquet -Force | Where-Object { $skipNames -notcontains $_.Name } | ForEach-Object {
+      try { Copy-Item -LiteralPath $_.FullName -Destination $App -Recurse -Force -ErrorAction Stop } catch {
+        Attention "Skipped copy of $($_.Name): $($_.Exception.Message)"
+      }
+    }
+    $icoSrc = Join-Path $Paquet 'rust\icone.ico'
+    if (Test-Path -LiteralPath $icoSrc) {
+      New-Item -ItemType Directory -Force -Path (Join-Path $App 'rust') -ErrorAction SilentlyContinue | Out-Null
+      Copy-Item -LiteralPath $icoSrc -Destination (Join-Path $App 'rust\icone.ico') -Force -ErrorAction SilentlyContinue
+    }
+    $cfgDir = Join-Path $App 'bac-a-sable'
+    New-Item -ItemType Directory -Force -Path $cfgDir -ErrorAction SilentlyContinue | Out-Null
+    $cfgFichier = Join-Path $cfgDir 'config.json'
+    if (-not (Test-Path -LiteralPath $cfgFichier) -and (Test-Path -LiteralPath (Join-Path $cfgDir 'config.exemple.json'))) {
+      Copy-Item -LiteralPath (Join-Path $cfgDir 'config.exemple.json') -Destination $cfgFichier -Force
+    }
+    if (Test-Path -LiteralPath $cfgFichier) {
+      $Cfg = Get-Content -LiteralPath $cfgFichier -Raw | ConvertFrom-Json
+      $Cfg | Add-Member -Force moteur $ChosenEngine
+      $Cfg | Add-Member -Force binaireConteneur $CustomCli
+      [IO.File]::WriteAllText($cfgFichier, ($Cfg | ConvertTo-Json -Depth 10) + "`n", [Text.UTF8Encoding]::new($false))
+    }
+  } else {
+    $sbStandalone = Join-Path $ChosenConfigDir 'sandbox.json'
+    $sbObj = if (Test-Path -LiteralPath $sbStandalone) { try { Get-Content -LiteralPath $sbStandalone -Raw | ConvertFrom-Json } catch { [pscustomobject]@{} } } else { [pscustomobject]@{} }
+    $sbObj | Add-Member -Force moteur $ChosenEngine
+    $sbObj | Add-Member -Force binaireConteneur $CustomCli
+    [IO.File]::WriteAllText($sbStandalone, ($sbObj | ConvertTo-Json -Depth 10) + "`n", [Text.UTF8Encoding]::new($false))
+  }
+
+  # Save chosen tunnel & golden comfort defaults into chosen config directory
   $easyPath = Join-Path $easyDir 'config.json'
-  $easyObj = if (Test-Path $easyPath) { try { Get-Content $easyPath -Raw | ConvertFrom-Json } catch { [pscustomobject]@{} } } else { [pscustomobject]@{} }
+  $easyObj = if (Test-Path -LiteralPath $easyPath) { try { Get-Content -LiteralPath $easyPath -Raw | ConvertFrom-Json } catch { [pscustomobject]@{} } } else { [pscustomobject]@{} }
   $easyObj | Add-Member -Force tunnel $ChosenTunnel
   if (-not $easyObj.PSObject.Properties['trustMode'] -or -not $easyObj.trustMode) {
     $easyObj | Add-Member -Force trustMode 'undoable'
@@ -532,16 +715,21 @@ if (-not $Verifier) {
   }
   [IO.File]::WriteAllText($easyPath, ($easyObj | ConvertTo-Json -Depth 10) + "`n", [Text.UTF8Encoding]::new($false))
 }
-$cfgFichier = Join-Path $App 'bac-a-sable\config.json'
-if (-not (Test-Path $cfgFichier)) {
-  if ($Verifier) { Attention (Get-Texte 'inst.s6.fail') } else { [void](Echec (Get-Texte 'inst.s6.fail')) }
+if ($skipRepoCopy) {
+  Ok (Get-Texte 'inst.s6.native_direct_ok' @{ path = $App })
+  Ok (Get-Texte 'inst.paths.cfg_ok' @{ path = $ChosenConfigDir })
 } else {
-  $Cfg = Get-Content $cfgFichier -Raw | ConvertFrom-Json
-  $Port = if ($Cfg.port) { $Cfg.port } else { 9494 }
-  $Travail = [Environment]::ExpandEnvironmentVariables($Cfg.dossierTravail)
-  if (-not $Verifier) { New-Item -ItemType Directory -Force $Travail | Out-Null }
-  Ok (Get-Texte 'inst.s6.ok_app' @{ path = $App })
-  Ok (Get-Texte 'inst.s6.ok_work' @{ path = $Travail })
+  $cfgFichier = Join-Path $App 'bac-a-sable\config.json'
+  if (-not (Test-Path -LiteralPath $cfgFichier)) {
+    if ($Verifier) { Attention (Get-Texte 'inst.s6.fail') } else { [void](Echec (Get-Texte 'inst.s6.fail')) }
+  } else {
+    $Cfg = Get-Content -LiteralPath $cfgFichier -Raw | ConvertFrom-Json
+    $Port = if ($Cfg.port) { $Cfg.port } else { 9494 }
+    $Travail = [Environment]::ExpandEnvironmentVariables($Cfg.dossierTravail)
+    if (-not $Verifier -and $Travail) { New-Item -ItemType Directory -Force -Path $Travail -ErrorAction SilentlyContinue | Out-Null }
+    Ok (Get-Texte 'inst.s6.ok_app' @{ path = $App })
+    Ok (Get-Texte 'inst.s6.ok_work' @{ path = $Travail })
+  }
 }
 
 # 7: Tunnel setup (Tailscale / Cloudflare / Local)
@@ -595,35 +783,37 @@ if ($ChosenTunnel -eq 'cloudflare') {
   }
 }
 
-# 8: Security checks (always run when Node is present; Docker test only when Docker mode is selected)
-Titre (Get-Texte 'inst.s8.title')
-if (Fait 'tests') { Ok (Get-Texte 'inst.s8.done') }
-elseif ($Verifier) { Attention (Get-Texte 'inst.s8.pending') }
-else {
-  $nodeBin = Get-Command node -ErrorAction SilentlyContinue
-  if ($nodeBin -and (Test-Path (Join-Path $App 'test-durci.js'))) {
-    Push-Location $App
-    Info (Get-Texte 'inst.s8.srv_info')
-    $r1 = & node test-durci.js 2>&1 | Out-String
-    $r2 = & node test-multi.js 2>&1 | Out-String
-    Pop-Location
-    if ($r1 -match 'ECHEC|FAIL' -or ([regex]::Matches($r1, '(?m)^OK ')).Count -lt 15) { Write-Host $r1; [void](Echec (Get-Texte 'inst.s8.srv_fail')) }
-    elseif ($r2 -match 'ECHEC|FAIL') { Write-Host $r2; [void](Echec (Get-Texte 'inst.s8.multi_fail')) }
-    else { Ok (Get-Texte 'inst.s8.srv_ok') }
+# 8: Security checks (skipped in native Direct mode where repo files are not copied)
+if (-not $skipRepoCopy) {
+  Titre (Get-Texte 'inst.s8.title')
+  if (Fait 'tests') { Ok (Get-Texte 'inst.s8.done') }
+  elseif ($Verifier) { Attention (Get-Texte 'inst.s8.pending') }
+  else {
+    $nodeBin = Get-Command node -ErrorAction SilentlyContinue
+    if ($nodeBin -and (Test-Path -LiteralPath (Join-Path $App 'test-durci.js'))) {
+      Push-Location $App
+      Info (Get-Texte 'inst.s8.srv_info')
+      $r1 = & node test-durci.js 2>&1 | Out-String
+      $r2 = & node test-multi.js 2>&1 | Out-String
+      Pop-Location
+      if ($r1 -match 'ECHEC|FAIL' -or ([regex]::Matches($r1, '(?m)^OK ')).Count -lt 15) { Write-Host $r1; [void](Echec (Get-Texte 'inst.s8.srv_fail')) }
+      elseif ($r2 -match 'ECHEC|FAIL') { Write-Host $r2; [void](Echec (Get-Texte 'inst.s8.multi_fail')) }
+      else { Ok (Get-Texte 'inst.s8.srv_ok') }
+    }
+    if ($ChosenEngine -eq 'docker' -and (Find-DockerCli) -and (Get-Command pwsh -ErrorAction SilentlyContinue)) {
+      Info (Get-Texte 'inst.s8.box_info')
+      & pwsh -NoProfile -File (Join-Path $App 'bac-a-sable\tester.ps1')
+      if ($LASTEXITCODE -ne 0) { [void](Echec (Get-Texte 'inst.s8.box_fail')) } else { Ok (Get-Texte 'inst.s8.box_ok') }
+    } else {
+      Info (Get-Texte 'inst.s8.skip_direct')
+    }
+    Marquer 'tests'
   }
-  if ($ChosenEngine -eq 'docker' -and (Find-DockerCli) -and (Get-Command pwsh -ErrorAction SilentlyContinue)) {
-    Info (Get-Texte 'inst.s8.box_info')
-    & pwsh -NoProfile -File (Join-Path $App 'bac-a-sable\tester.ps1')
-    if ($LASTEXITCODE -ne 0) { [void](Echec (Get-Texte 'inst.s8.box_fail')) } else { Ok (Get-Texte 'inst.s8.box_ok') }
-  } else {
-    Info (Get-Texte 'inst.s8.skip_direct')
-  }
-  Marquer 'tests'
 }
 
 # 9: Desktop shortcut (prefers native Rust binary, falls back to pwsh web UI)
 Titre (Get-Texte 'inst.s9.title')
-$InstalledNative = Find-NativeExe $App
+$InstalledNative = if ($NativeExe -and (Test-Path -LiteralPath $NativeExe)) { $NativeExe } else { Find-NativeExe $App }
 if (-not $Verifier) {
   $ws = New-Object -ComObject WScript.Shell
   $l = $ws.CreateShortcut((Join-Path $Bureau 'rebound-mcp.lnk'))
@@ -718,7 +908,7 @@ if ($Cfg -and -not $Verifier) {
 $guideName = Get-Texte 'inst.desktop_guide_name'
 if (-not $Verifier) {
   $workDisp = if ($Travail) { $Travail } else { Join-Path $HOME 'rebound-sandbox\work' }
-  $mode = Get-Texte 'inst.desktop_guide' @{ work = $workDisp; log = (Join-Path $Base 'installation.log') }
+  $mode = Get-Texte 'inst.desktop_guide' @{ work = $workDisp; log = $LogFichier }
   [IO.File]::WriteAllText((Join-Path $Bureau $guideName), $mode + "`r`n", [Text.UTF8Encoding]::new($true))
 }
 Titre (Get-Texte 'inst.done_title')
@@ -726,5 +916,5 @@ Info (Get-Texte 'inst.done_info' @{ name = $guideName })
 if (-not $Verifier -and $InstalledNative -and (OuiNon (Get-Texte 'inst.done_launch_ask') $true)) {
   Start-Process $InstalledNative
 }
-Stop-Transcript | Out-Null
+try { Stop-Transcript | Out-Null } catch {}
 if (-not $Verifier) { Read-Host "`n  $(Get-Texte 'inst.press_enter_close')" }

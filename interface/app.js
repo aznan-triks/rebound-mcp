@@ -138,12 +138,18 @@ const sessionMetaMap = new Map();
 let nextSessionColorIdx = 0;
 let chatAliases = (() => { try { return JSON.parse(localStorage.getItem('studio_chat_names') || '{}'); } catch { return {}; } })();
 function sauverAliasChat(id, nom) {
-  const clean = String(nom || '').trim().slice(0, 24);
+  const clean = String(nom || '').trim().slice(0, 80);
   if (clean) chatAliases[id] = clean;
   else delete chatAliases[id];
   try { localStorage.setItem('studio_chat_names', JSON.stringify(chatAliases)); } catch {}
   const prev = sessionMetaMap.get(id);
-  if (prev) prev.label = clean || prev.baseLabel || prev.label;
+  if (prev) {
+    prev.title = clean;
+    prev.label = clean ? `${prev.baseLabel} · ${clean}` : prev.baseLabel;
+  }
+  if (!readOnlyAuthMode && id) {
+    api('session-title', { sessionId: id, title: clean, port: instancePort || 0 }).catch(() => {});
+  }
   if ($('#sessions-pilules')) $('#sessions-pilules').dataset.sig = '';
   if (typeof majOngletsEditeur === 'function') majOngletsEditeur();
   if (typeof majCarteDots === 'function') majCarteDots();
@@ -165,10 +171,16 @@ function syncSessionsMeta(sessList) {
   const usedColors = new Set([...sessionMetaMap.values()].map(v => v.couleur));
   for (const s of (sessList || [])) {
     const baseLabel = s.label || 'S1';
-    const label = chatAliases[s.id] || baseLabel;
+    const srvTitle = String(s.title || '').trim();
+    const alias = String(chatAliases[s.id] || '').trim();
+    const effectiveTitle = alias || srvTitle;
+    const label = effectiveTitle
+      ? `${baseLabel} · ${effectiveTitle}`
+      : (s.displayName || baseLabel);
     const prev = sessionMetaMap.get(s.id);
     if (prev) {
       prev.baseLabel = baseLabel;
+      prev.title = effectiveTitle;
       prev.label = label;
       if (s.lastZone) prev.lastZone = s.lastZone;
       if (s.lastTool) prev.lastTool = s.lastTool;
@@ -180,6 +192,7 @@ function syncSessionsMeta(sessList) {
     sessionMetaMap.set(s.id, {
       id: s.id,
       baseLabel,
+      title: effectiveTitle,
       label,
       couleur,
       lastZone: s.lastZone || 'project',
@@ -191,9 +204,28 @@ function syncSessionsMeta(sessList) {
 function infoSession(id) {
   if (!id) return null;
   if (sessionMetaMap.has(id)) return sessionMetaMap.get(id);
-  const info = { id, baseLabel: 'S1', label: chatAliases[id] || 'S1', couleur: SESSION_COULEURS[0], lastZone: 'project', lastTool: '' };
+  const alias = String(chatAliases[id] || '').trim();
+  const info = { id, baseLabel: 'S1', title: alias, label: alias || 'S1', couleur: SESSION_COULEURS[0], lastZone: 'project', lastTool: '' };
   sessionMetaMap.set(id, info);
   return info;
+}
+function libelleSessionAlerte(sid, obj = null, sessionsList = null) {
+  if (obj && obj.sessionDisplay) return String(obj.sessionDisplay);
+  if (sid && sessionMetaMap.has(sid)) return sessionMetaMap.get(sid).label;
+  if (sid && Array.isArray(sessionsList)) {
+    const found = sessionsList.find(s => s && s.id === sid);
+    if (found) {
+      const alias = String(chatAliases[sid] || '').trim();
+      if (alias) return `${found.label || 'Agent'} · ${alias}`;
+      if (found.displayName) return String(found.displayName);
+      if (found.title) return `${found.label || 'Agent'} · ${found.title}`;
+      if (found.label) return String(found.label);
+    }
+  }
+  if (obj && obj.sessionLabel) {
+    return obj.sessionTitle ? `${obj.sessionLabel} · ${obj.sessionTitle}` : String(obj.sessionLabel);
+  }
+  return 'Agent';
 }
 const echappeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 function badgeSessionHtml(id) {
@@ -410,13 +442,38 @@ async function api(chemin, corps) {
     headers: { 'X-Token': JETON, 'Content-Type': 'application/json' },
     body: corps === undefined ? undefined : JSON.stringify(corps),
   };
+  const timeoutMs = (chemin === 'action' || chemin === 'data-dir') ? 30000 : 12000;
   if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    opts.signal = AbortSignal.timeout(10000);
+    opts.signal = AbortSignal.timeout(timeoutMs);
   }
   const r = await fetch('./api/' + chemin, opts);
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).erreur || r.statusText);
   return r.json();
 }
+
+// Forward unhandled frontend JS errors to backend debug.log (sanitized, rate-limited)
+let lastClientErrSig = '';
+let lastClientErrAt = 0;
+function reportClientError(scope, msg) {
+  const clean = String(msg || '').trim().slice(0, 600);
+  if (!clean) return;
+  const now = Date.now();
+  if (clean === lastClientErrSig && now - lastClientErrAt < 5000) return;
+  lastClientErrSig = clean;
+  lastClientErrAt = now;
+  fetch('./api/debug', {
+    method: 'POST',
+    headers: { 'X-Token': JETON, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'client_error', level: 'ERROR', scope, message: clean }),
+  }).catch(() => {});
+}
+window.addEventListener('error', ev => {
+  reportClientError('ui.window', `${ev.message || 'JS error'} (${ev.filename || ''}:${ev.lineno || 0})`);
+});
+window.addEventListener('unhandledrejection', ev => {
+  const r = ev.reason;
+  reportClientError('ui.promise', r && r.message ? r.message : String(r || 'unhandled rejection'));
+});
 
 let toastMinuteur;
 function toast(texte, erreur = false) {
@@ -3872,11 +3929,7 @@ let blockingAlertsCount = 0;
 let audioCtxNotif = null;
 const notifsEnvoyees = new Set();
 const alertesBloqueIgnorees = new Set();
-let lastBurstCount = 0;
-let lastBurstTs = 0;
-let lastBurstEndTs = 0;
-let lastBurstTool = '';
-let lastCallSeenId = '';
+const burstParSession = new Map();
 
 function jouerCarillon(kind = 'access') {
   if (!notifsActives || EMBED_MODE) return;
@@ -3957,18 +4010,20 @@ function evaluerAlertesBlocage(m) {
     return;
   }
   const proj = nomDossier(m.dossier);
+  const sessList = Array.isArray(m.sessions) ? m.sessions : [];
   const alertes = [];
   const now = Date.now();
+  const portKey = m.port || 0;
 
   // 1. Tunnel error blocks agent website from reaching MCP
   if (m.tunnelErreur) {
-    const key = `tunnel:${m.port || 0}:${m.tunnelErreur}`;
+    const key = `tunnel:${portKey}:${m.tunnelErreur}`;
     if (!alertesBloqueIgnorees.has(key)) {
       alertes.push({
         key,
         level: 'err',
         ico: '🔌',
-        msg: t('ui.notif.tunnel_blocked', { err: m.tunnelErreur }),
+        msg: t('ui.notif.tunnel_blocked', { project: proj, err: m.tunnelErreur }),
         action: 'seance',
         notifTitle: t('ui.notif.blocked_title', { project: proj }),
         critical: true,
@@ -3976,80 +4031,101 @@ function evaluerAlertesBlocage(m) {
     }
   }
 
-  // 2. Active tool call stuck > 25s
+  // 2. Active tool call stuck > 25s (per session)
   const enCours = Array.isArray(m.enCours) ? m.enCours : [];
+  const activeSessSet = new Set();
   for (const a of enCours) {
-    const ms = Number(a.ms || 0);
+    if (a.sessionId) activeSessSet.add(a.sessionId);
+    const ms = Number(a.ms || 0) || (a.debut ? Math.max(0, now - Date.parse(a.debut)) : 0);
     if (ms >= 25000) {
       const sec = Math.round(ms / 1000);
-      const key = `stuck:${m.port || 0}:${a.id || a.outil}`;
+      const agent = libelleSessionAlerte(a.sessionId || '', a, sessList);
+      const key = `stuck:${portKey}:${a.sessionId || ''}:${a.id || a.outil}`;
       if (!alertesBloqueIgnorees.has(key)) {
         alertes.push({
           key,
           level: 'warn',
           ico: '⏳',
-          msg: t('ui.notif.stuck_call', { tool: a.outil, target: String(a.cible || '').slice(0, 60) || '-', sec }),
+          msg: t('ui.notif.stuck_call', { agent, tool: a.outil, target: String(a.cible || '').slice(0, 60) || '-', sec }),
           action: 'terminal',
-          notifTitle: t('ui.notif.blocked_title', { project: proj }),
+          notifTitle: t('ui.notif.blocked_title', { project: `${proj} · ${agent}` }),
           critical: false,
         });
       }
     }
   }
 
-  // 3. Repeated consecutive tool errors (likely blocked by permission / read-only / shell off)
+  // 3. Repeated consecutive tool errors & mid-burst pause heuristic (tracked per sessionId)
   const derniers = Array.isArray(m.derniers) ? m.derniers : [];
-  if (derniers.length) {
-    const topId = String(derniers[0].id ?? `${derniers[0].heure}:${derniers[0].outil}`);
-    if (topId !== lastCallSeenId) {
-      lastCallSeenId = topId;
-      if (now - lastBurstTs < 45000) lastBurstCount++;
-      else lastBurstCount = 1;
-      lastBurstTs = now;
-      lastBurstEndTs = 0;
-      lastBurstTool = derniers[0].outil || '';
+  const derniersParSess = new Map();
+  for (const d of derniers) {
+    const sid = d.sessionId || '_default';
+    if (!derniersParSess.has(sid)) derniersParSess.set(sid, []);
+    derniersParSess.get(sid).push(d);
+  }
+  for (const [sid, list] of derniersParSess.entries()) {
+    const top = list[0];
+    const topId = String(top.id ?? `${top.heure}:${top.outil}`);
+    const bKey = `${portKey}:${sid}`;
+    let bst = burstParSession.get(bKey);
+    if (!bst) {
+      bst = { lastCallSeenId: '', count: 0, ts: 0, endTs: 0, tool: '' };
+      burstParSession.set(bKey, bst);
+    }
+    if (topId !== bst.lastCallSeenId) {
+      bst.lastCallSeenId = topId;
+      if (now - bst.ts < 45000) bst.count++;
+      else bst.count = 1;
+      bst.ts = now;
+      bst.endTs = 0;
+      bst.tool = top.outil || '';
+      const swPrefix = `sitewait:${portKey}:${sid}:`;
       for (const k of [...alertesBloqueIgnorees]) {
-        if (k.startsWith('sitewait:')) alertesBloqueIgnorees.delete(k);
+        if (k.startsWith(swPrefix)) alertesBloqueIgnorees.delete(k);
       }
     }
+    const realSid = sid === '_default' ? '' : sid;
+    const agent = libelleSessionAlerte(realSid, top, sessList);
+
     let streak = 0;
-    for (const d of derniers.slice(0, 5)) {
+    for (const d of list.slice(0, 5)) {
       if (d.ok === false) streak++;
       else break;
     }
     if (streak >= 3) {
-      const key = `errstreak:${m.port || 0}:${topId}`;
+      const key = `errstreak:${portKey}:${sid}:${topId}`;
       if (!alertesBloqueIgnorees.has(key)) {
         alertes.push({
           key,
           level: 'err',
           ico: '🚫',
-          msg: t('ui.notif.repeated_errors', { count: streak, tool: derniers[0].outil }),
+          msg: t('ui.notif.repeated_errors', { agent, count: streak, tool: top.outil }),
           action: 'seance',
-          notifTitle: t('ui.notif.blocked_title', { project: proj }),
+          notifTitle: t('ui.notif.blocked_title', { project: `${proj} · ${agent}` }),
           critical: true,
         });
       }
     }
-  }
 
-  // 4. Mid-burst pause heuristic: agent made 3+ rapid calls then suddenly froze (possible "Allow" prompt or stall on agent website)
-  if (!enCours.length && lastBurstCount >= 3 && pendingAccessCount === 0) {
-    if (!lastBurstEndTs) lastBurstEndTs = lastBurstTs;
-    const silentMs = now - lastBurstEndTs;
-    const unfinishedTool = /^(read_file|read_files|batch_read|search_files|find_files|list_directory|edit_file|write_file|execute_command|request_access|ext_search)$/.test(lastBurstTool);
-    if (unfinishedTool && silentMs >= 45000 && silentMs < 300000) {
-      const key = `sitewait:${m.port || 0}:${lastBurstEndTs}`;
-      if (!alertesBloqueIgnorees.has(key)) {
-        alertes.push({
-          key,
-          level: 'warn',
-          ico: '🌐',
-          msg: t('ui.notif.agent_site_wait'),
-          action: '',
-          notifTitle: t('ui.notif.blocked_title', { project: proj }),
-          critical: false,
-        });
+    // 4. Mid-burst pause heuristic per session
+    const sessBusy = realSid ? activeSessSet.has(realSid) : enCours.length > 0;
+    if (!sessBusy && bst.count >= 3 && pendingAccessCount === 0) {
+      if (!bst.endTs) bst.endTs = bst.ts;
+      const silentMs = now - bst.endTs;
+      const unfinishedTool = /^(read_file|read_files|batch_read|search_files|find_files|list_directory|edit_file|write_file|execute_command|request_access|ext_search)$/.test(bst.tool);
+      if (unfinishedTool && silentMs >= 45000 && silentMs < 300000) {
+        const key = `sitewait:${portKey}:${sid}:${bst.endTs}`;
+        if (!alertesBloqueIgnorees.has(key)) {
+          alertes.push({
+            key,
+            level: 'warn',
+            ico: '🌐',
+            msg: t('ui.notif.agent_site_wait', { agent }),
+            action: '',
+            notifTitle: t('ui.notif.blocked_title', { project: `${proj} · ${agent}` }),
+            critical: false,
+          });
+        }
       }
     }
   }
@@ -4117,20 +4193,22 @@ function afficherDemandesAcces(reqs) {
   majTitreFenetre();
   const activeAccessKeys = new Set();
   const projName = nomDossier((dernierMcp && dernierMcp.dossier) || '');
+  const sessList = (dernierMcp && Array.isArray(dernierMcp.sessions)) ? dernierMcp.sessions : [];
   for (const r of pending) {
     const nKey = `access:${instancePort || 0}:${r.id}`;
+    const agent = libelleSessionAlerte(r.sessionId || '', r, sessList);
     activeAccessKeys.add(nKey);
     envoyerNotificationAlerte(
       nKey,
       t('ui.notif.access_title', { project: projName }),
-      t('ui.notif.access_body', { kind: r.kind, target: r.target }),
+      t('ui.notif.access_body', { agent, kind: r.kind, target: r.target }),
       { kind: 'access', critical: true }
     );
   }
   for (const k of [...notifsEnvoyees]) {
     if (k.startsWith(`access:${instancePort || 0}:`) && !activeAccessKeys.has(k)) notifsEnvoyees.delete(k);
   }
-  const sig = pending.map(r => `${r.id}:${r.kind}:${r.target}`).join('|') + '|' + langue;
+  const sig = pending.map(r => `${r.id}:${r.kind}:${r.target}:${r.sessionDisplay || r.sessionId || ''}`).join('|') + '|' + langue;
   if (sig === dernierSigAcces) return;
   dernierSigAcces = sig;
   if (!pending.length) { box.hidden = true; box.replaceChildren(); return; }
@@ -4164,6 +4242,13 @@ function afficherDemandesAcces(reqs) {
     const info = document.createElement('div');
     info.className = 'acces-info';
     const cmd = r.program ? ` (${r.program}${r.args && r.args.length ? ' ' + r.args.join(' ') : ''})` : '';
+    const agent = libelleSessionAlerte(r.sessionId || '', r, sessList);
+    if (agent && agent !== 'Agent') {
+      const badge = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: agent });
+      const meta = r.sessionId ? infoSession(r.sessionId) : null;
+      if (meta && meta.couleur) badge.style.setProperty('--sess-c', meta.couleur);
+      info.append(badge, document.createTextNode(' '));
+    }
     const strong = Object.assign(document.createElement('strong'), { textContent: `[${r.kind}] ${r.target}${cmd}` });
     const p = Object.assign(document.createElement('span'), { className: 'doux', textContent: ' — ' + (r.reason || '') });
     info.append(strong, p);
@@ -4726,13 +4811,15 @@ function ingererSceneMulti(st, s) {
   }
   const activeMultiKeys = new Set();
   const projNameMulti = nomDossier(st.dossier);
+  const multiSessList = Array.isArray(s.sessions) ? s.sessions : ((st.mcp && Array.isArray(st.mcp.sessions)) ? st.mcp.sessions : []);
   for (const r of reqs) {
     const nKey = `access:${st.port}:${r.id}`;
+    const agent = libelleSessionAlerte(r.sessionId || '', r, multiSessList);
     activeMultiKeys.add(nKey);
     envoyerNotificationAlerte(
       nKey,
       t('ui.notif.access_title', { project: projNameMulti }),
-      t('ui.notif.access_body', { kind: r.kind, target: r.target }),
+      t('ui.notif.access_body', { agent, kind: r.kind, target: r.target }),
       { kind: 'access', critical: true }
     );
   }
@@ -6227,6 +6314,11 @@ function majTuileMulti(st, forceAll = false) {
         const row = document.createElement('div');
         row.className = 'multi-access-row';
         const info = document.createElement('span');
+        const agent = libelleSessionAlerte(r.sessionId || '', r, (st.mcp && st.mcp.sessions) || []);
+        if (agent && agent !== 'Agent') {
+          const badge = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: agent });
+          info.append(badge, document.createTextNode(' '));
+        }
         const strong = Object.assign(document.createElement('strong'), { textContent: `[${r.kind}] ${r.target}` });
         const reason = Object.assign(document.createElement('span'), { className: 'doux', textContent: r.reason ? ' — ' + r.reason : '' });
         info.append(strong, reason);
@@ -8561,7 +8653,13 @@ function majAffichageUpdate(upd) {
   if (!upd) return;
   dernierUpdate = upd;
   const curVer = upd.currentVersion || appVersion || '';
-  if (curVer && !appVersion) appVersion = curVer;
+  if (curVer) {
+    appVersion = curVer;
+    if ($('#brand-version')) {
+      $('#brand-version').textContent = 'v' + curVer;
+      $('#brand-version').hidden = false;
+    }
+  }
   const avail = !!upd.updateAvailable && !!upd.latestVersion;
   const banner = $('#bandeau-update');
   if (banner) {
@@ -8757,36 +8855,147 @@ async function ouvrirModalIntegrer() {
 
   const renderMcpPane = () => {
     const linkFallbackMsg = (snips && snips.linkError) || t('ui.session.link_pending');
+    const aiStudioHint = t('ui.integrate.aistudio_hint', { dir: (snips && snips.aiStudioExtDir) || 'extensions/aistudio-bridge' });
+    const aiStudioVal = (snips && (snips.aiStudioBundle || snips.localMcpUrl || snips.mcpUrl)) || '';
+    const geminiCliVal = (snips && snips.geminiCli) || '';
     const sections = [
-      { titre: t('ui.integrate.tab_mcp'), val: snips.mcpUrl || linkFallbackMsg, vide: !snips.mcpUrl },
-      { titre: t('ui.integrate.tab_claude'), val: snips.claudeDesktop || linkFallbackMsg, vide: !snips.claudeDesktop },
-      { titre: t('ui.integrate.tab_vscode'), val: snips.vscode || linkFallbackMsg, vide: !snips.vscode },
-      { titre: t('ui.integrate.tab_sse'), val: snips.sseUrl || linkFallbackMsg, vide: !snips.sseUrl },
+      { id: 'mcp', titre: t('ui.integrate.tab_mcp'), val: snips.mcpUrl || linkFallbackMsg, vide: !snips.mcpUrl },
+      { id: 'aistudio', titre: t('ui.integrate.tab_aistudio'), val: aiStudioVal || linkFallbackMsg, vide: !aiStudioVal, aide: aiStudioHint },
+      { id: 'gemini_cli', titre: t('ui.integrate.tab_gemini_cli'), val: geminiCliVal || linkFallbackMsg, vide: !geminiCliVal, aide: t('ui.integrate.gemini_cli_hint') },
+      { id: 'claude', titre: t('ui.integrate.tab_claude'), val: snips.claudeDesktop || linkFallbackMsg, vide: !snips.claudeDesktop },
+      { id: 'vscode', titre: t('ui.integrate.tab_vscode'), val: snips.vscode || linkFallbackMsg, vide: !snips.vscode },
+      { id: 'sse', titre: t('ui.integrate.tab_sse'), val: snips.sseUrl || linkFallbackMsg, vide: !snips.sseUrl },
     ];
     if (integrerMcpTab >= sections.length) integrerMcpTab = 0;
     const tabsRow = Object.assign(document.createElement('div'), { className: 'integrer-tabs', role: 'tablist' });
-    const card = Object.assign(document.createElement('div'), { className: 'integrer-item' });
-    const top = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-    const titleEl = document.createElement('strong');
-    const bCopy = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy') });
-    const pre = Object.assign(document.createElement('pre'), { className: 'integrer-pre' });
-    top.append(titleEl, bCopy);
-    card.append(top, pre);
+    const paneHost = document.createElement('div');
+    paneHost.className = 'integrer-blocs';
+
+    const renderAiStudioView = (sec) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'integrer-blocs';
+
+      // Priority #1: Direct zero-extension CDP bridge (dedicated window OR existing Chrome/Edge tab)
+      const directCard = Object.assign(document.createElement('div'), { className: 'integrer-item' });
+      const dTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
+      const dTitle = Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.aistudio_direct_title') });
+      const dState = Object.assign(document.createElement('span'), { className: 'doux', textContent: '...' });
+      dTop.append(dTitle, dState);
+      const dDesc = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: t('ui.integrate.aistudio_direct_desc') });
+      const dActions = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
+      const bLaunch = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.aistudio_launch_btn') });
+      const bAttach = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.aistudio_attach_btn') });
+      const bDisc = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', hidden: true, textContent: t('ui.integrate.aistudio_disconnect_btn') });
+      const dErr = Object.assign(document.createElement('p'), { className: 'aide', hidden: true });
+      dActions.append(bLaunch, bAttach, bDisc);
+      directCard.append(dTop, dDesc, dActions, dErr);
+
+      const paintStatus = (st) => {
+        if (!st) return;
+        const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
+        if (st.connected) {
+          dState.textContent = t('ui.integrate.aistudio_status_connected', {
+            browser: st.browser || 'Browser',
+            tab: st.tabTitle || 'Google AI Studio',
+            calls: String(st.totalCalls || 0),
+          });
+          bDisc.hidden = false;
+        } else if (det.length) {
+          dState.textContent = t('ui.integrate.aistudio_status_ready', { browser: det.map(b => b.browser).join(', ') });
+          bDisc.hidden = true;
+        } else {
+          dState.textContent = t('ui.integrate.aistudio_status_idle');
+          bDisc.hidden = true;
+        }
+        if (st.error) {
+          dErr.textContent = st.error;
+          dErr.hidden = false;
+        } else {
+          dErr.textContent = '';
+          dErr.hidden = true;
+        }
+      };
+
+      const refreshDirect = async () => {
+        try { paintStatus(await api('aistudio/status')); }
+        catch { dState.textContent = t('ui.integrate.aistudio_status_idle'); }
+      };
+
+      const runDirectAction = async (nom, btn) => {
+        bLaunch.disabled = true;
+        bAttach.disabled = true;
+        bDisc.disabled = true;
+        dErr.hidden = true;
+        try {
+          const r = await api('action', { nom });
+          if (r && r.status) paintStatus(r.status);
+          if (r && r.ok) {
+            toast(nom === 'aistudio-disconnect' ? t('ui.integrate.aistudio_disconnected_toast') : t('ui.integrate.aistudio_connected_toast'));
+          } else {
+            const errMsg = (r && (r.error || r.message)) || 'Connection failed';
+            dErr.textContent = errMsg;
+            dErr.hidden = false;
+            toast(errMsg, true);
+          }
+        } catch (e) {
+          const errMsg = e && e.message ? e.message : String(e);
+          dErr.textContent = errMsg;
+          dErr.hidden = false;
+          toast(errMsg, true);
+        } finally {
+          bLaunch.disabled = false;
+          bAttach.disabled = false;
+          bDisc.disabled = false;
+          void btn;
+        }
+      };
+
+      bLaunch.addEventListener('click', () => runDirectAction('aistudio-launch', bLaunch));
+      bAttach.addEventListener('click', () => runDirectAction('aistudio-connect', bAttach));
+      bDisc.addEventListener('click', () => runDirectAction('aistudio-disconnect', bDisc));
+      refreshDirect();
+
+      // Priority #2 (Alternative): Chrome/Edge Extension
+      const extCard = Object.assign(document.createElement('div'), { className: 'integrer-item' });
+      const eTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
+      const eTitle = Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.aistudio_ext_title') });
+      const eCopy = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.copy'), disabled: sec.vide });
+      const eHint = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: sec.aide || '' });
+      const ePre = Object.assign(document.createElement('pre'), { className: 'integrer-pre', textContent: sec.val });
+      eCopy.addEventListener('click', () => { if (!sec.vide) copyText(sec.val, eCopy); });
+      eTop.append(eTitle, eCopy);
+      extCard.append(eTop, eHint, ePre);
+
+      wrap.append(directCard, extCard);
+      return wrap;
+    };
+
     const show = idx => {
       integrerMcpTab = idx;
       const sec = sections[idx];
       for (const [i, btn] of [...tabsRow.children].entries()) btn.setAttribute('aria-selected', String(i === idx));
-      titleEl.textContent = sec.titre;
-      pre.textContent = sec.val;
-      bCopy.disabled = sec.vide;
+      if (sec.id === 'aistudio') {
+        paneHost.replaceChildren(renderAiStudioView(sec));
+        return;
+      }
+      const card = Object.assign(document.createElement('div'), { className: 'integrer-item' });
+      const top = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
+      const titleEl = Object.assign(document.createElement('strong'), { textContent: sec.titre });
+      const bCopy = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy'), disabled: sec.vide });
+      const hintEl = Object.assign(document.createElement('p'), { className: 'aide doux', hidden: !sec.aide, textContent: sec.aide || '' });
+      const pre = Object.assign(document.createElement('pre'), { className: 'integrer-pre', textContent: sec.val });
+      bCopy.addEventListener('click', () => { if (!sec.vide) copyText(sec.val, bCopy); });
+      top.append(titleEl, bCopy);
+      card.append(top, hintEl, pre);
+      paneHost.replaceChildren(card);
     };
-    bCopy.addEventListener('click', () => { const sec = sections[integrerMcpTab]; if (sec && !sec.vide) copyText(sec.val, bCopy); });
+
     tabsRow.replaceChildren(...sections.map((sec, idx) => {
       const b = Object.assign(document.createElement('button'), { type: 'button', role: 'tab', className: 'integrer-tab-btn', textContent: sec.titre });
       b.addEventListener('click', () => show(idx));
       return b;
     }));
-    catBody.replaceChildren(tabsRow, card);
+    catBody.replaceChildren(tabsRow, paneHost);
     show(integrerMcpTab);
   };
 
@@ -9839,7 +10048,81 @@ async function ouvrirGuide(rescan = true) {
   }
   rendreDiagnosticMoteurs('#guide-env-grid', true);
   majRecoGuide();
+  chargerDataDirUI().catch(() => {});
   afficherEtapeGuide(0);
+}
+
+let dernierDataDir = null;
+let dernierDebugStatus = null;
+
+function peindreDataDir(st) {
+  if (!st) return;
+  dernierDataDir = st;
+  const cur = st.current || '';
+  const statusTxt = st.writable
+    ? t('ui.datadir.status_ok', { path: cur })
+    : t('ui.datadir.status_err', { path: cur, err: st.error || 'unwritable' });
+  for (const id of ['#datadir-inp', '#guide-datadir-inp']) {
+    const el = $(id);
+    if (el && document.activeElement !== el) el.value = cur;
+    if (el) el.disabled = Boolean(st.envLocked);
+  }
+  const badge = $('#datadir-summary-badge');
+  if (badge) badge.textContent = st.isCustom ? nomDossier(cur) : 'default';
+  const s1 = $('#datadir-status-txt');
+  if (s1) { s1.textContent = statusTxt; s1.style.color = st.writable ? '' : 'var(--rouge, #ef4444)'; }
+  const s2 = $('#guide-datadir-status');
+  if (s2) { s2.textContent = st.writable ? 'OK' : 'ERR'; s2.title = statusTxt; }
+  for (const id of ['#datadir-apply', '#datadir-reset', '#guide-datadir-apply']) {
+    if ($(id)) $(id).disabled = Boolean(st.envLocked);
+  }
+}
+
+async function chargerDataDirUI() {
+  try { peindreDataDir(await api('data-dir')); } catch {}
+}
+
+async function appliquerDataDir(targetPath, reset, migrate, btn) {
+  await avecChargement(btn, async () => {
+    const payload = reset ? { reset: true, migrate } : { path: targetPath, migrate };
+    const r = await api('data-dir', payload).catch(e => ({ ok: false, error: e.message }));
+    if (r && r.status) peindreDataDir(r.status);
+    if (r && r.ok) {
+      const migrated = (r.result && r.result.migrated) || 0;
+      toast(t('ui.datadir.saved_toast', { path: (r.result && r.result.newDir) || targetPath, count: String(migrated) }));
+      await Promise.all([chargerConfig(), sonder(), chargerDebugUI()]);
+    } else {
+      toast((r && (r.error || r.message)) || 'Error', true);
+    }
+  });
+}
+
+function peindreDebug(st) {
+  if (!st) return;
+  dernierDebugStatus = st;
+  const badge = $('#debug-summary-badge');
+  if (badge) badge.textContent = st.enabled ? t('ui.debug.badge_on') : t('ui.debug.badge_off');
+  const cb = $('#debug-toggle');
+  if (cb) cb.checked = Boolean(st.enabled);
+  const meta = $('#debug-meta-txt');
+  if (meta) {
+    const kb = Math.round(((Number(st.logSize) || 0) / 1024) * 10) / 10;
+    meta.textContent = `${st.logPath || 'debug.log'} (${kb} KB) · v${st.version || ''} · ${st.os || ''}/${st.arch || ''}`;
+  }
+  const pre = $('#debug-log-pre');
+  if (pre) {
+    const entries = Array.isArray(st.entries) ? st.entries : [];
+    const lines = entries.length
+      ? entries.map(e => `[${e.ts}] [${e.level}] [${e.scope}] ${e.message}`)
+      : (Array.isArray(st.tail) ? st.tail : []);
+    pre.textContent = lines.length ? lines.join('\n') : t('ui.debug.empty');
+    pre.hidden = false;
+  }
+}
+
+async function chargerDebugUI() {
+  const lvl = ($('#debug-level') && $('#debug-level').value) || 'DEBUG';
+  try { peindreDebug(await api(`debug?limit=150&level=${encodeURIComponent(lvl)}`)); } catch {}
 }
 
 function fermerGuide(markDone = true) {
@@ -9876,7 +10159,7 @@ async function appliquerChoixGuide(demarrerDossier, btn) {
     localStorage.setItem('onboarding_done', '1');
     sauverPrefs({ onboardingDone: true });
 
-    const dos = ($('#guide-dos')?.value || '').trim();
+    const dos = ($('#guide-dos')?.value || '').trim().replace(/^"|"$/g, '');
     if (demarrerDossier) {
       if (!dos) {
         $('#guide-dos')?.focus();
@@ -9885,8 +10168,18 @@ async function appliquerChoixGuide(demarrerDossier, btn) {
       }
       const addRes = await api('action', { nom: 'ajouter-permanente', dossier: dos, slug: '', demarrer: true, autostart: true }).catch(e => ({ ok: false, message: e.message }));
       if (!addRes.ok) {
-        // Folder may already exist as a permanent project -> start it cleanly via simple/reuse
-        await api('action', { nom: 'simple', dossier: dos }).catch(() => {});
+        if (addRes.alreadyExists) {
+          const simpleRes = await api('action', { nom: 'simple', dossier: dos }).catch(e => ({ ok: false, message: e.message }));
+          if (!simpleRes.ok) {
+            toast(simpleRes.message || t('srv.err.folder_missing'), true);
+            await Promise.all([chargerConfig(), sonder()]);
+            return;
+          }
+        } else {
+          toast(addRes.message || t('srv.err.folder_missing'), true);
+          await Promise.all([chargerConfig(), sonder()]);
+          return;
+        }
       }
       fermerGuide(true);
       ouvrirOnglet('lancer');
@@ -10368,6 +10661,50 @@ async function chargerConfig() {
       guideSelectedTrust = ev.currentTarget.value;
     });
     $('#guide-parcourir')?.addEventListener('click', ev => parcourirVers(ev.currentTarget, $('#guide-dos'), 'dossier'));
+    $('#guide-datadir-browse')?.addEventListener('click', ev => parcourirVers(ev.currentTarget, $('#guide-datadir-inp'), 'dossier'));
+    $('#guide-datadir-apply')?.addEventListener('click', ev => appliquerDataDir(($('#guide-datadir-inp')?.value || '').trim(), false, true, ev.currentTarget));
+    $('#datadir-browse')?.addEventListener('click', ev => parcourirVers(ev.currentTarget, $('#datadir-inp'), 'dossier'));
+    $('#datadir-apply')?.addEventListener('click', ev => appliquerDataDir(($('#datadir-inp')?.value || '').trim(), false, Boolean($('#datadir-migrate')?.checked), ev.currentTarget));
+    $('#datadir-reset')?.addEventListener('click', ev => appliquerDataDir('', true, Boolean($('#datadir-migrate')?.checked), ev.currentTarget));
+    $('#datadir-open')?.addEventListener('click', () => api('data-dir', { open: true }).catch(() => {}));
+    $('#carte-dossier-config')?.addEventListener('toggle', ev => { if (ev.currentTarget.open) chargerDataDirUI(); });
+    $('#carte-debug')?.addEventListener('toggle', ev => { if (ev.currentTarget.open) chargerDebugUI(); });
+    $('#debug-toggle')?.addEventListener('change', async ev => {
+      const enabled = Boolean(ev.currentTarget.checked);
+      const r = await api('debug', { action: 'toggle', enabled }).catch(e => ({ ok: false, error: e.message }));
+      if (r && r.status) peindreDebug(r.status);
+    });
+    $('#debug-level')?.addEventListener('change', () => chargerDebugUI());
+    $('#debug-refresh')?.addEventListener('click', () => chargerDebugUI());
+    $('#debug-open')?.addEventListener('click', () => api('debug', { action: 'open' }).catch(() => {}));
+    $('#debug-clear')?.addEventListener('click', async () => {
+      const r = await api('debug', { action: 'clear' }).catch(() => null);
+      if (r && r.status) peindreDebug(r.status);
+      toast(t('ui.debug.cleared'));
+    });
+    $('#debug-copy')?.addEventListener('click', async ev => {
+      await chargerDebugUI();
+      const st = dernierDebugStatus || {};
+      const lines = (st.entries && st.entries.length)
+        ? st.entries.map(e => `[${e.ts}] [${e.level}] [${e.scope}] ${e.message}`)
+        : (st.tail || []);
+      const report = [
+        `rebound-mcp v${st.version || '?'} (${st.os || '?'}/${st.arch || '?'})`,
+        `dataDir: ${st.dataDir || '?'}`,
+        `debug: ${st.enabled ? 'ON' : 'OFF'}`,
+        '---',
+        ...(lines.length ? lines : ['(empty)']),
+      ].join('\n');
+      try {
+        await navigator.clipboard.writeText(report);
+        animerCopie(ev.currentTarget);
+        toast(t('ui.debug.copied'));
+      } catch {
+        toast(t('ui.studio.copy_failed'), true);
+      }
+    });
+    chargerDataDirUI().catch(() => {});
+    chargerDebugUI().catch(() => {});
     $('#guide-start-folder')?.addEventListener('click', ev => appliquerChoixGuide(true, ev.currentTarget));
     $('#guide-done-only')?.addEventListener('click', ev => appliquerChoixGuide(false, ev.currentTarget));
     $('#guide-btn-check-ts')?.addEventListener('click', ev => verifierTunnelDepuisGuide(ev.currentTarget));

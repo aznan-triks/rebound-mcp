@@ -1,4 +1,6 @@
+mod aistudio;
 mod config;
+mod debug_log;
 mod harness;
 mod history;
 mod icon;
@@ -37,6 +39,12 @@ use crate::server::{run_mcp_server, ServerOptions};
     about = "Cross-platform rebound-mcp server, Studio UI, supervisor, and Docker sandbox controller"
 )]
 struct Cli {
+    /// Enable verbose debug tracing to <data-dir>/debug.log
+    #[arg(long, global = true)]
+    debug: bool,
+    /// Override the config/data directory for this process (default: ~/.easy-mcp or configured data-dir)
+    #[arg(long, global = true)]
+    config_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -167,6 +175,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Connect Google AI Studio directly via Chrome/Edge CDP (zero extension, zero API key, full auto)
+    Aistudio {
+        /// Optional Chrome/Edge remote debugging port (auto-detected if omitted)
+        #[arg(long)]
+        cdp_port: Option<u16>,
+        /// Launch a dedicated Chrome/Edge window with persistent profile instead of attaching to an existing browser
+        #[arg(long)]
+        launch: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -202,13 +219,29 @@ enum SandboxAction {
 fn main() -> Result<()> {
     updater::cleanup_old_binary();
     let cli = Cli::parse();
+    if let Some(ref cfg_dir) = cli.config_dir {
+        config::set_process_data_dir_override(&cfg_dir.to_string_lossy())?;
+    }
+    if cli.debug {
+        debug_log::set_debug_runtime_enabled(true);
+    }
+    debug_log::info(
+        "main",
+        format!(
+            "starting rebound-mcp v{} (dataDir={}, debug={})",
+            config::APP_VERSION,
+            config::easy_mcp_home().display(),
+            debug_log::is_debug_enabled()
+        ),
+    );
     // Bounded Tokio runtime: keeps memory & thread footprint minimal on high-core machines.
     let workers = match &cli.command {
         None
         | Some(Commands::Ui { .. })
         | Some(Commands::Supervisor)
         | Some(Commands::Doctor { .. })
-        | Some(Commands::Init { .. }) => 2,
+        | Some(Commands::Init { .. })
+        | Some(Commands::Aistudio { .. }) => 2,
         Some(Commands::Serve { .. }) | Some(Commands::Sandbox { .. }) => 4,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -444,6 +477,9 @@ fn main() -> Result<()> {
                     Ok(())
                 }
             },
+            Some(Commands::Aistudio { cdp_port, launch }) => {
+                aistudio::run_cli(cdp_port, launch).await
+            }
             Some(Commands::Serve {
                 project,
                 port,

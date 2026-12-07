@@ -6,10 +6,30 @@ const path = require('path');
 const http = require('http');
 const net = require('net');
 
+// Isolate spawned servers from host REBOUND_MCP_* / EASY_MCP_* env overrides
+delete process.env.REBOUND_MCP_HOME;
+delete process.env.EASY_MCP_HOME;
+delete process.env.REBOUND_MCP_DEBUG;
+delete process.env.EASY_MCP_DEBUG;
+
 const LOCAL_BIN = path.join(__dirname, 'rust', 'target', 'release', process.platform === 'win32' ? 'easy-mcp.exe' : 'easy-mcp');
 const BIN = process.env.EASY_MCP_BIN || (fs.existsSync(LOCAL_BIN) ? LOCAL_BIN : '/caches/target/release/easy-mcp');
 const TOKEN = 'r'.repeat(48);
 const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); s.on('error', rej); });
+const killAndWait = (proc, timeoutMs = 3000, graceMs = 0) => new Promise(resolve => {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return resolve();
+  let killTimer = null;
+  const done = () => { clearTimeout(t); if (killTimer) clearTimeout(killTimer); resolve(); };
+  const t = setTimeout(done, timeoutMs);
+  proc.once('close', done);
+  proc.once('exit', done);
+  const doKill = () => { try { proc.kill(); } catch { done(); } };
+  if (graceMs > 0) killTimer = setTimeout(doKill, graceMs);
+  else doKill();
+});
+const rmTemp = dir => {
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }); } catch {}
+};
 const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-rust-'));
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-rust-home-'));
 fs.mkdirSync(path.join(proj, '.git'));
@@ -194,16 +214,32 @@ async function call(name, args, sessionId = '') {
   const chatA = (await rpc('initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'Gemini Web' } })).sessionId;
   const chatB = (await rpc('initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'Gemini Web' } })).sessionId;
   await call('plan_manage', { action: 'set', goal: 'Chat A goal', steps: [{ title: 'Step 1' }] }, chatA);
+  await call('set_session_title', { title: 'Chat B discussion' }, chatB);
   await call('read_file', { path: 'hello.txt' }, chatB);
+  await call('request_access', { kind: 'read_only_override', target: 'hello.txt', reason: 'test session link' }, chatB);
   const scChats = await fetch(`${B}/api/scene?depuis=0`, { headers: admHdr }).then(r => r.json());
   const gemSessions = (scChats.sessions || []).filter(s => String(s.label || '').startsWith('Gemini'));
+  const chatASess = gemSessions.find(s => s.id === chatA);
+  const chatBSess = gemSessions.find(s => s.id === chatB);
+  const chatBReq = (scChats.accessRequests || []).find(r => r.target === 'hello.txt');
   const hasMetaPlan = (scChats.evenements || []).some(e => e.type === 'meta' && e.zone === 'plan' && e.outil === 'plan_manage');
   const hasZoneLu = (scChats.evenements || []).some(e => e.type === 'lu' && e.zone === 'project' && e.chemin === 'hello.txt');
   ok(
-    'distinct chats for same client stay separated and meta/zone scene events are recorded',
-    gemSessions.length >= 2 && gemSessions.some(s => s.id === chatA) && gemSessions.some(s => s.id === chatB) && hasMetaPlan && hasZoneLu,
-    JSON.stringify({ gemSessions, hasMetaPlan, hasZoneLu })
+    'distinct chats for same client carry conversation titles and link accessRequests to session',
+    gemSessions.length >= 2
+      && chatASess && chatASess.title === 'Chat A goal'
+      && chatBSess && chatBSess.title === 'Chat B discussion' && String(chatBSess.displayName || '').includes('Chat B discussion')
+      && chatBReq && chatBReq.sessionId === chatB && String(chatBReq.sessionDisplay || '').includes('Chat B discussion')
+      && hasMetaPlan && hasZoneLu,
+    JSON.stringify({ gemSessions, chatBReq, hasMetaPlan, hasZoneLu })
   );
+  if (chatBReq) {
+    await fetch(`${B}/api/access-requests/decide`, {
+      method: 'POST',
+      headers: { ...admHdr, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: chatBReq.id, decision: 'deny' })
+    });
+  }
   const capBad = await fetch(`${B}/api/scene-capture?name=..%2Fsecret.png`, { headers: admHdr });
   ok('scene-capture rejects path traversal (404)', capBad.status === 404, String(capBad.status));
 
@@ -365,8 +401,8 @@ async function call(name, args, sessionId = '') {
   fs.writeFileSync(path.join(extDir1, 'hot.txt'), 'hot-reloaded-ok');
   const hotRead = await call('read_file', { path: '@docs/hot.txt' }, s1);
   ok('MCP server hot-reloads newly added @docs external folder without restart', hotRead.includes('hot-reloaded-ok'), hotRead);
-  fs.rmSync(extDir1, { recursive: true, force: true });
-  fs.rmSync(extDir2, { recursive: true, force: true });
+  rmTemp(extDir1);
+  rmTemp(extDir2);
   const mcpResp = await fetch(`${uiBase}/api/mcp`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
   ok(
     'UI /api/mcp discovers running Rust MCP instance & contract fields',
@@ -430,7 +466,7 @@ async function call(name, args, sessionId = '') {
       JSON.stringify({ permToggle, permDel })
     );
   }
-  fs.rmSync(permDir, { recursive: true, force: true });
+  rmTemp(permDir);
 
   // Environment detection (/api/env), onboarding & settingsView prefs, alternative engines, and live link verification
   const envResp = await fetch(`${uiBase}/api/env`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
@@ -510,10 +546,10 @@ async function call(name, args, sessionId = '') {
       headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
       body: JSON.stringify({ nom: 'arreter-permanente', id: orphanId }),
     });
-    try { orphanChild.kill(); } catch {}
+    await killAndWait(orphanChild);
     if (prevPermRaw === null) { try { fs.unlinkSync(permJsonPath); } catch {} }
     else fs.writeFileSync(permJsonPath, prevPermRaw);
-    fs.rmSync(orphanDir, { recursive: true, force: true });
+    rmTemp(orphanDir);
     ok(
       'UI permanent start recovers orphaned easy-mcp process missing admin-<port>.json',
       recoveredStart.ok === true && recoveredEntry?.actif === true && fs.existsSync(orphanAdmPath),
@@ -547,8 +583,121 @@ async function call(name, args, sessionId = '') {
       typeof mcpLocalCheck.lien === 'string' &&
       mcpLocalCheck.lien.includes(`127.0.0.1:${PORT}/mcp/`) &&
       snipsLocal.linkValid === true &&
-      snipsLocal.mcpUrl === mcpLocalCheck.lien,
+      snipsLocal.mcpUrl === mcpLocalCheck.lien &&
+      snipsLocal.localMcpUrl === mcpLocalCheck.lien &&
+      typeof snipsLocal.aiStudioBundle === 'string' &&
+      snipsLocal.aiStudioBundle.includes('"reboundAiStudio"') &&
+      typeof snipsLocal.geminiCli === 'string' &&
+      snipsLocal.geminiCli.includes('"httpUrl"'),
     JSON.stringify({ lienValide: mcpLocalCheck.lienValide, lien: mcpLocalCheck.lien, snipsLocal })
+  );
+  // Extension origin on local /mcp/<token> is allowed (AI Studio bridge), while cross-site web origins and admin routes stay 403
+  const rustExtInit = await fetch(`http://127.0.0.1:${PORT}/mcp/${TOKEN}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop',
+      'Sec-Fetch-Site': 'cross-site',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 910,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Google AI Studio', version: '1.0.0' } },
+    }),
+  });
+  const rustWebBlocked = await fetch(`http://127.0.0.1:${PORT}/mcp/${TOKEN}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: 'https://evil.example',
+      'Sec-Fetch-Site': 'cross-site',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 911, method: 'tools/list', params: {} }),
+  });
+  const rustAdminBlocked = await fetch(`http://127.0.0.1:${PORT}/api/shutdown`, {
+    method: 'POST',
+    headers: {
+      Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop',
+      'Sec-Fetch-Site': 'cross-site',
+    },
+  });
+  ok(
+    'Rust server allows chrome-extension:// on /mcp (AI Studio bridge) while blocking cross-site web & admin requests',
+    rustExtInit.status === 200 && rustWebBlocked.status === 403 && rustAdminBlocked.status === 403,
+    JSON.stringify({ rustExtInit: rustExtInit.status, rustWebBlocked: rustWebBlocked.status, rustAdminBlocked: rustAdminBlocked.status })
+  );
+  const aiStudioStatus = await fetch(`${uiBase}/api/aistudio/status`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  ok(
+    'UI /api/aistudio/status reports zero-extension CDP bridge state and detectedBrowsers array',
+    aiStudioStatus && aiStudioStatus.phase === 'idle' && aiStudioStatus.connected === false && Array.isArray(aiStudioStatus.detectedBrowsers),
+    JSON.stringify(aiStudioStatus)
+  );
+  // Config/data directory API + Debug mode API (with token redaction)
+  const dataDirGet = await fetch(`${uiBase}/api/data-dir`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const customCfgDir = path.join(home, 'custom-rebound-cfg');
+  const dataDirSet = await fetch(`${uiBase}/api/data-dir`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ path: customCfgDir, migrate: true }),
+  }).then(r => r.json());
+  const dataDirReset = await fetch(`${uiBase}/api/data-dir`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ reset: true, migrate: false }),
+  }).then(r => r.json());
+  ok(
+    'UI /api/data-dir inspects, switches + migrates custom config folder, and resets cleanly',
+    dataDirGet.writable === true &&
+      dataDirSet.ok === true &&
+      fs.existsSync(customCfgDir) &&
+      dataDirSet.status &&
+      dataDirSet.status.isCustom === true &&
+      dataDirReset.ok === true &&
+      dataDirReset.status &&
+      dataDirReset.status.isCustom === false,
+    JSON.stringify({ dataDirGet, dataDirSet, dataDirReset })
+  );
+  // ajouter-permanente: accepts quoted paths and flags duplicates with alreadyExists: true
+  const quotedProjDir = path.join(home, 'Projet Accentue Ete');
+  fs.mkdirSync(quotedProjDir, { recursive: true });
+  const permQuotedAdd = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'ajouter-permanente', dossier: `"${quotedProjDir}"`, slug: '', demarrer: false, autostart: false }),
+  }).then(r => r.json());
+  const permQuotedDup = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'ajouter-permanente', dossier: quotedProjDir, slug: '', demarrer: false, autostart: false }),
+  }).then(r => r.json());
+  ok(
+    'UI ajouter-permanente strips quotes on folder path and returns alreadyExists=true on duplicates',
+    permQuotedAdd.ok === true && permQuotedDup.ok === false && permQuotedDup.alreadyExists === true,
+    JSON.stringify({ permQuotedAdd, permQuotedDup })
+  );
+  const dbgOn = await fetch(`${uiBase}/api/debug`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ action: 'toggle', enabled: true }),
+  }).then(r => r.json());
+  await fetch(`${uiBase}/api/debug`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ action: 'client_error', level: 'ERROR', scope: 'ui.test', message: 'Boom /mcp/secret1234567890abcdef' }),
+  });
+  const dbgRead = await fetch(`${uiBase}/api/debug?limit=30&level=DEBUG`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const dbgOff = await fetch(`${uiBase}/api/debug`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ action: 'toggle', enabled: false }),
+  }).then(r => r.json());
+  const hasRedacted = Array.isArray(dbgRead.entries) && dbgRead.entries.some(e => e.scope === 'ui.test' && e.message.includes('/mcp/[REDACTED]') && !e.message.includes('secret1234567890abcdef'));
+  ok(
+    'UI /api/debug toggles verbose tracing, captures client errors, and redacts tokens',
+    dbgOn.ok === true && dbgRead.enabled === true && hasRedacted && dbgOff.ok === true && dbgOff.status.enabled === false,
+    JSON.stringify({ dbgOn: dbgOn.ok, enabled: dbgRead.enabled, hasRedacted, dbgOff: dbgOff.status?.enabled })
   );
   // Running Funnel instance with no live Funnel route must refuse copy and report lienValide=false
   // (EASY_MCP_TAILSCALE points to a nonexistent binary so host Tailscale Funnel is never touched)
@@ -573,7 +722,7 @@ async function call(name, args, sessionId = '') {
     const dfAdm = JSON.parse(fs.readFileSync(path.join(home, '.easy-mcp', `admin-${deadFunnelPort}.json`), 'utf8'));
     await fetch(`http://127.0.0.1:${deadFunnelPort}/api/shutdown`, { method: 'POST', headers: { 'X-Easy-Mcp-Admin': dfAdm.admin } });
   } catch {}
-  deadFunnelSrv.kill();
+  await killAndWait(deadFunnelSrv, 3000, 1000);
   ok(
     'UI link safety: refuses copying MCP link when Funnel route is down (action + /api/mcp + /api/snippets)',
     mcpDeadFunnel.lienValide === false &&
@@ -619,6 +768,17 @@ async function call(name, args, sessionId = '') {
   const initJson = JSON.parse(initResRaw);
   const docResRaw = execFileSync(BIN, ['doctor', '--json'], { env: cliEnv, encoding: 'utf8', cwd: cliTmpHome });
   const docJson = JSON.parse(docResRaw);
+  // --config-dir must stay process-scoped and never mutate the global data-dir.txt pointer
+  const oneOffCfgDir = path.join(cliTmpHome, 'one-off-cfg');
+  const oneOffDoc = JSON.parse(
+    execFileSync(BIN, ['--config-dir', oneOffCfgDir, 'doctor', '--json'], { env: cliEnv, encoding: 'utf8', cwd: cliTmpHome })
+  );
+  const globalPtrAfterCli = path.join(cliTmpHome, 'rebound-mcp', 'data-dir.txt');
+  ok(
+    'CLI --config-dir applies to current process only without mutating global data-dir.txt',
+    oneOffDoc && String(oneOffDoc.configPath || '').toLowerCase().includes('one-off-cfg') && !fs.existsSync(globalPtrAfterCli),
+    JSON.stringify({ configPath: oneOffDoc?.configPath, ptrExists: fs.existsSync(globalPtrAfterCli) })
+  );
   // Idempotency: running init a second time does not duplicate the permanent project
   const initSecond = JSON.parse(
     execFileSync(BIN, ['init', '--add-project', cliProj, '--json'], { env: cliEnv, encoding: 'utf8', cwd: cliTmpHome })
@@ -637,7 +797,7 @@ async function call(name, args, sessionId = '') {
       docJson.permanentProjects.length === 1,
     JSON.stringify({ initJson, docCfg: docJson.configured, envShort: docJson.environment?.shortcutExists, perms: docJson.permanentProjects })
   );
-  fs.rmSync(cliTmpHome, { recursive: true, force: true });
+  rmTemp(cliTmpHome);
 
   // UI actions: verifier-tunnel & creer-raccourci
   fs.mkdirSync(path.join(home, 'Desktop'), { recursive: true });
@@ -886,8 +1046,8 @@ async function call(name, args, sessionId = '') {
     const j = await r.json();
     fixedCatOk = r.status === 200 && j.uiPort === fixedUiPort;
   }
-  fixedUiProc.kill();
-  fs.rmSync(fixedUiHome, { recursive: true, force: true });
+  await killAndWait(fixedUiProc);
+  rmTemp(fixedUiHome);
   ok(
     'CLI `ui --no-browser --port <fixed> --cors-origins` binds exact fixed port and enforces CORS allowlist',
     fixedCatOk && fixedCorsHdr === 'https://fixed.example',
@@ -977,7 +1137,7 @@ async function call(name, args, sessionId = '') {
   const aliasMatch = atList.match(/@([a-z0-9-]+)\//i);
   const sessRead = aliasMatch ? await call('read_file', { path: `@${aliasMatch[1]}/ok.txt` }, s1) : atList;
   ok('session-approved folder is immediately readable via @alias', sessRead.includes('session-folder-ok'), sessRead);
-  fs.rmSync(sessDir, { recursive: true, force: true });
+  rmTemp(sessDir);
 
   const reqRo = JSON.parse(await call('request_access', { kind: 'read_only_override', target: 'KANBAN.md', reason: 'update board' }, s1));
   await fetch(`${B}/api/access-requests/decide`, { method: 'POST', headers: { ...admHdr, 'Content-Type': 'application/json' }, body: JSON.stringify({ id: reqRo.requestId, decision: 'session' }) });
@@ -1283,7 +1443,7 @@ send({});});`
   const settingsBackOnProj1 = await fetch(`${B}/api/settings`, { headers: admHdr }).then(r => r.json());
   await uiPost('/api/reglages', { _project: proj, _resetAll: true });
   await uiPost('/api/reglages', { _project: proj2, _resetAll: true });
-  fs.rmSync(proj2, { recursive: true, force: true });
+  rmTemp(proj2);
   ok(
     'project-config: /api/settings persists per-project (global untouched) and /api/set-project hot-reloads effective settings',
     rawCfgDisk.allowPrivateNetwork !== true &&
@@ -1559,9 +1719,9 @@ send({});});`
     JSON.stringify({ pid1, pid2, lspDiag2, lspEnvBlocked, lspRestart, lspHover2 })
   );
 
-  uiProc.kill();
+  await killAndWait(uiProc);
   await fetch(`${B}/api/shutdown`, { method: 'POST', headers: admHdr });
-  await new Promise(r => setTimeout(r, 200));
+  await killAndWait(srv, 3000, 1000);
 
   // Per-session Git worktree isolation E2E test (parallel sessions, separate branches, clean vs preserved cleanup)
   const wtRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-wt-'));
@@ -1650,9 +1810,8 @@ send({});});`
   );
 
   await fetch(`${wtBase}/api/shutdown`, { method: 'POST', headers: wtAdmHdr });
-  await new Promise(r => setTimeout(r, 200));
-  wtSrv.kill();
-  fs.rmSync(wtRepo, { recursive: true, force: true });
+  await killAndWait(wtSrv, 3000, 1000);
+  rmTemp(wtRepo);
 
   // Lightweight WSL2 + bubblewrap sandbox E2E test (stub wsl binary via EASY_MCP_WSL, no Docker Desktop)
   const wslTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-wsl-'));
@@ -1776,8 +1935,7 @@ send({});});`
     JSON.stringify({ wslStatus: { sandbox: wslStatus.sandbox, sandboxEngine: wslStatus.sandboxEngine, disableShell: wslStatus.disableShell }, wslOverview, wslExecOut })
   );
   await fetch(`${wslBase}/api/shutdown`, { method: 'POST', headers: wslAdmHdr });
-  await new Promise(r => setTimeout(r, 200));
-  wslSrv.kill();
+  await killAndWait(wslSrv, 3000, 1000);
 
   // Native Linux bubblewrap sandbox engine (--sandbox-bwrap) E2E check
   const bwrapPort = await freePort();
@@ -1825,13 +1983,12 @@ send({});});`
     JSON.stringify({ bwrapStatus: { sandbox: bwrapStatus.sandbox, sandboxEngine: bwrapStatus.sandboxEngine, disableShell: bwrapStatus.disableShell }, bwrapOverview })
   );
   await fetch(`${bwrapBase}/api/shutdown`, { method: 'POST', headers: bwrapAdmHdr });
-  await new Promise(r => setTimeout(r, 200));
-  bwrapSrv.kill();
-  fs.rmSync(wslTmp, { recursive: true, force: true });
+  await killAndWait(bwrapSrv, 3000, 1000);
+  rmTemp(wslTmp);
 
   console.log(res.join('\n'));
-  fs.rmSync(proj, { recursive: true, force: true });
-  fs.rmSync(home, { recursive: true, force: true });
+  rmTemp(proj);
+  rmTemp(home);
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(e => {
   console.log(res.join('\n'));

@@ -8,6 +8,7 @@ set -eu
 
 REPO="${REBOUND_MCP_REPO:-aznan-triks/rebound-mcp}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
+CONFIG_DIR="${CONFIG_DIR:-}"
 VERSION="${VERSION:-latest}"
 ALLOW_UNVERIFIED="${ALLOW_UNVERIFIED:-0}"
 
@@ -108,10 +109,24 @@ if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"; then
     fi
   fi
 else
-  msg "Warning: SHA256SUMS.txt unavailable; continuing without checksum verification." "Attention : SHA256SUMS.txt indisponible ; poursuite sans verification SHA-256." >&2
+  msg "Warning: SHA256SUMS.txt unavailable." "Attention : SHA256SUMS.txt indisponible." >&2
+  if [ "$ALLOW_UNVERIFIED" != "1" ]; then
+    msg "Re-run with ALLOW_UNVERIFIED=1 to continue at your own risk." "Relance avec ALLOW_UNVERIFIED=1 pour continuer a tes risques et perils." >&2
+    exit 1
+  fi
 fi
 
-mkdir -p "$INSTALL_DIR"
+if ! mkdir -p "$INSTALL_DIR" 2>/dev/null; then
+  msg "Error: cannot create install directory '${INSTALL_DIR}'." "Erreur : impossible de creer le dossier d'installation '${INSTALL_DIR}'." >&2
+  exit 1
+fi
+PROBE_FILE="${INSTALL_DIR}/.rebound-probe-$$"
+if ! : > "$PROBE_FILE" 2>/dev/null; then
+  msg "Error: install directory '${INSTALL_DIR}' is not writable. Set INSTALL_DIR to a writable folder." "Erreur : le dossier d'installation '${INSTALL_DIR}' n'est pas accessible en ecriture. Definis INSTALL_DIR vers un dossier accessible." >&2
+  exit 1
+fi
+rm -f "$PROBE_FILE"
+
 tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
 BIN_SRC=""
 for cand in "${TMP_DIR}/rebound-mcp" "${TMP_DIR}/easy-mcp"; do
@@ -125,7 +140,40 @@ if [ -z "$BIN_SRC" ]; then
   exit 1
 fi
 
-install -m 755 "$BIN_SRC" "${INSTALL_DIR}/rebound-mcp"
+if command -v install >/dev/null 2>&1; then
+  install -m 755 "$BIN_SRC" "${INSTALL_DIR}/rebound-mcp"
+else
+  cp "$BIN_SRC" "${INSTALL_DIR}/rebound-mcp"
+  chmod 755 "${INSTALL_DIR}/rebound-mcp"
+fi
+
+if [ -n "$CONFIG_DIR" ]; then
+  if ! mkdir -p "$CONFIG_DIR" 2>/dev/null; then
+    msg "Error: cannot create CONFIG_DIR '${CONFIG_DIR}'." "Erreur : impossible de creer CONFIG_DIR '${CONFIG_DIR}'." >&2
+    exit 1
+  fi
+  CFG_PROBE="${CONFIG_DIR}/.rebound-probe-$$"
+  if ! : > "$CFG_PROBE" 2>/dev/null; then
+    msg "Error: CONFIG_DIR '${CONFIG_DIR}' is not writable." "Erreur : CONFIG_DIR '${CONFIG_DIR}' n'est pas accessible en ecriture." >&2
+    exit 1
+  fi
+  rm -f "$CFG_PROBE"
+  if [ "$OS" = "macos" ]; then
+    PTR_DIR="${HOME}/Library/Application Support/rebound-mcp"
+  else
+    PTR_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rebound-mcp"
+  fi
+  PTR_FILE="${PTR_DIR}/data-dir.txt"
+  DEFAULT_CFG="${HOME}/.easy-mcp"
+  CFG_CLEAN="${CONFIG_DIR%/}"
+  if [ "$CFG_CLEAN" != "$DEFAULT_CFG" ]; then
+    mkdir -p "$PTR_DIR"
+    printf '%s\n' "$CFG_CLEAN" > "$PTR_FILE"
+    msg "Configured custom config directory: ${CFG_CLEAN}" "Dossier de configuration personnalise enregistre : ${CFG_CLEAN}"
+  else
+    rm -f "$PTR_FILE"
+  fi
+fi
 
 if [ "$OS" = "macos" ] && command -v xattr >/dev/null 2>&1; then
   xattr -d com.apple.quarantine "${INSTALL_DIR}/rebound-mcp" 2>/dev/null || true

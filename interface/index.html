@@ -917,6 +917,57 @@
       <div id="liste-taches-hote" class="liste-taches-hote"></div>
     </details>
 
+    <details class="carte groupe-reglages" id="carte-dossier-config">
+      <summary>
+        <h2 data-t="ui.datadir.card_title">Config &amp; data folder</h2>
+        <span class="badge-mode" id="datadir-summary-badge">-</span>
+      </summary>
+      <p class="doux" data-t="ui.datadir.card_desc">Choose where rebound-mcp stores its config, projects list, tokens, undo history, and logs. Useful if your default user profile is restricted or on a full drive.</p>
+      <div class="perm-form perm-form-inputs">
+        <input id="datadir-inp" type="text" autocomplete="off" data-t-placeholder="ui.datadir.path_ph" placeholder="Config folder path (default: ~/.easy-mcp)">
+        <button type="button" class="mini-btn" id="datadir-browse" data-t="ui.launch.browse">Browse...</button>
+      </div>
+      <div class="integrer-ro-row">
+        <label class="perm-auto-lbl">
+          <input type="checkbox" id="datadir-migrate" checked>
+          <span data-t="ui.datadir.migrate_lbl">Migrate existing config files</span>
+        </label>
+        <div class="mini-actions">
+          <button type="button" class="mini-btn principal" id="datadir-apply" data-t="ui.datadir.apply_btn">Apply</button>
+          <button type="button" class="mini-btn" id="datadir-reset" data-t="ui.datadir.reset_btn">Default</button>
+          <button type="button" class="mini-btn" id="datadir-open" data-t="ui.datadir.open_btn">Open folder</button>
+        </div>
+      </div>
+      <p class="doux" id="datadir-status-txt"></p>
+    </details>
+
+    <details class="carte groupe-reglages" id="carte-debug">
+      <summary>
+        <h2 data-t="ui.debug.card_title">Debug mode &amp; traces</h2>
+        <span class="badge-mode" id="debug-summary-badge">OFF</span>
+      </summary>
+      <p class="doux" data-t="ui.debug.card_desc">Trace actions, startup logs, and errors into debug.log (tokens are always redacted). Warnings and errors are always captured even when debug mode is off.</p>
+      <div class="integrer-ro-row">
+        <label class="perm-auto-lbl">
+          <input type="checkbox" id="debug-toggle">
+          <span data-t="ui.debug.toggle_lbl">Enable verbose debug tracing</span>
+        </label>
+        <div class="mini-actions">
+          <select id="debug-level">
+            <option value="DEBUG" data-t="ui.debug.level_all">All</option>
+            <option value="WARN" data-t="ui.debug.level_warn">Warnings+</option>
+            <option value="ERROR" data-t="ui.debug.level_err">Errors</option>
+          </select>
+          <button type="button" class="mini-btn" id="debug-refresh" data-t="ui.debug.refresh_btn">Refresh</button>
+          <button type="button" class="mini-btn principal" id="debug-copy" data-t="ui.debug.copy_btn">Copy report</button>
+          <button type="button" class="mini-btn" id="debug-open" data-t="ui.debug.open_btn">Open debug.log</button>
+          <button type="button" class="mini-btn" id="debug-clear" data-t="ui.debug.clear_btn">Clear</button>
+        </div>
+      </div>
+      <p class="doux" id="debug-meta-txt"></p>
+      <pre class="upd-notes-pre" id="debug-log-pre"></pre>
+    </details>
+
     <details class="carte groupe-reglages" id="carte-mises-a-jour">
       <summary>
         <h2 data-t="ui.upd.card_title">Updates (GitHub Releases)</h2>
@@ -1066,6 +1117,17 @@
         </div>
         <div class="env-grid" id="guide-env-grid"></div>
         <p class="guide-reco-pill" id="guide-reco" hidden></p>
+        <div class="guide-sub-opts" id="guide-datadir-box">
+          <div class="guide-sub-row">
+            <strong data-t="ui.datadir.guide_lbl">Config &amp; data folder</strong>
+            <span class="doux" id="guide-datadir-status"></span>
+          </div>
+          <div class="perm-form perm-form-inputs">
+            <input id="guide-datadir-inp" type="text" autocomplete="off" data-t-placeholder="ui.datadir.path_ph" placeholder="Config folder path (default: ~/.easy-mcp)">
+            <button type="button" class="mini-btn" id="guide-datadir-browse" data-t="ui.launch.browse">Browse...</button>
+            <button type="button" class="mini-btn principal" id="guide-datadir-apply" data-t="ui.datadir.apply_btn">Apply</button>
+          </div>
+        </div>
       </div>
 
       <!-- Step 2: Engine / No Docker choice -->

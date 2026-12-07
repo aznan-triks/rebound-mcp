@@ -1,0 +1,241 @@
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const { spawn } = require('child_process');
+const P = require('./extensions/aistudio-bridge/protocol.js');
+
+const ROOT = __dirname;
+const EXT_DIR = path.join(ROOT, 'extensions', 'aistudio-bridge');
+const LOOPBACK = ['http:/', '127.0.0.1'].join('/');
+const results = [];
+
+function ok(name, cond, detail = '') {
+  results.push(`${cond ? 'OK  ' : 'FAIL'} ${name}${cond || !detail ? '' : ' -> ' + detail}`);
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = http.createServer();
+    s.listen(0, '127.0.0.1', () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+    s.on('error', reject);
+  });
+}
+
+(async () => {
+  // 1. Manifest & asset integrity
+  const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8'));
+  const expectedFiles = [
+    manifest.background.service_worker,
+    manifest.action.default_popup,
+    manifest.icons['128'],
+    ...manifest.content_scripts[0].js,
+    ...manifest.content_scripts[0].css,
+  ];
+  ok(
+    'manifest.json valid MV3 and all referenced extension files exist',
+    manifest.manifest_version === 3 && expectedFiles.every(f => fs.existsSync(path.join(EXT_DIR, f))),
+    JSON.stringify(expectedFiles)
+  );
+
+  // 2. Import parser: Rebound bundle, raw URL, mcpServers JSON
+  const bundle = JSON.stringify({
+    reboundAiStudio: 1,
+    projects: [
+      { name: 'alpha', url: `${LOOPBACK}:9101/mcp/tok1`, folder: 'C:/dev/alpha', port: 9101 },
+      { name: 'beta', url: `${LOOPBACK}:9102/mcp/tok2`, folder: 'C:/dev/beta', port: 9102 },
+    ],
+  });
+  const impBundle = P.parseReboundImport(bundle);
+  const impRaw = P.parseReboundImport(`Link: ${LOOPBACK}:9103/mcp/tok3\nhttps://box.tail.example/demo/mcp/tok4`);
+  const impClaude = P.parseReboundImport(JSON.stringify({ mcpServers: { myproj: { url: `${LOOPBACK}:9104/mcp/tok5` } } }));
+  ok(
+    'parseReboundImport handles AI Studio bundle, raw URLs, and mcpServers JSON',
+    impBundle.length === 2 &&
+      impBundle[0].name === 'alpha' &&
+      impRaw.length === 2 &&
+      impRaw[1].name === 'demo' &&
+      impClaude.length === 1 &&
+      impClaude[0].name === 'myproj',
+    JSON.stringify({ impBundle, impRaw, impClaude })
+  );
+
+  // 3. System instructions builder & idempotent merge
+  const fakeTools = [
+    {
+      name: 'read_file',
+      description: 'Read a UTF-8 file',
+      inputSchema: {
+        type: 'object',
+        properties: { path: { type: 'string' }, offset: { type: 'number' } },
+        required: ['path'],
+      },
+    },
+    {
+      name: 'edit_file',
+      description: 'Replace exact snippets',
+      inputSchema: {
+        type: 'object',
+        properties: { path: { type: 'string' }, old_text: { type: 'string' }, new_text: { type: 'string' } },
+        required: ['path'],
+      },
+    },
+  ];
+  const prompt = P.buildSystemInstructions({
+    projects: [impBundle[0]],
+    toolsByProject: { [impBundle[0].id]: fakeTools },
+    instructionsByProject: { [impBundle[0].id]: 'Read AGENTS.md first.' },
+  });
+  const merged1 = P.mergeSystemInstructions('Always reply concisely.', prompt);
+  const merged2 = P.mergeSystemInstructions(merged1, prompt.replace('Read AGENTS.md first.', 'Updated rule.'));
+  ok(
+    'buildSystemInstructions & mergeSystemInstructions preserve user text and replace cleanly on re-inject',
+    merged1.startsWith('Always reply concisely.') &&
+      merged1.includes('read_file(path*:string, offset:number)') &&
+      merged2.includes('Updated rule.') &&
+      !merged2.includes('Read AGENTS.md first.') &&
+      merged2.split(P.MARKER_START).length === 2,
+    merged2.slice(0, 240)
+  );
+
+  // 4. Tool call extraction: multi-call, fenced JSON, trailing comma, ignores results & templates, surfaces parse errors
+  const sampleModelReply = [
+    'Let me inspect the repo.',
+    '<rebound_results><result tool="read_file" status="ok"><rebound_call>{"tool":"delete_path","arguments":{"path":"ignore.txt"}}</rebound_call></result></rebound_results>',
+    '<rebound_call>',
+    '```json',
+    '{"tool": "read_file", "arguments": {"path": "README.md",}}',
+    '```',
+    '</rebound_call>',
+    '<rebound_call>{"project": "alpha", "tool": "edit_file", "arguments": {"path": "a.js", "old_text": "1", "new_text": "2"}}</rebound_call>',
+    '<rebound_call>{"tool":"<tool_name>","arguments":{}}</rebound_call>',
+    '<rebound_call>[{"tool":"list_directory","arguments":{}},{"tool":"git_status","arguments":{}}]</rebound_call>',
+    '<rebound_call>{bad json</rebound_call>',
+  ].join('\n');
+  const extracted = P.extractToolCalls(sampleModelReply);
+  ok(
+    'extractToolCalls parses valid/fenced/trailing-comma/array calls, ignores results & placeholders, reports malformed JSON',
+    extracted.length === 5 &&
+      extracted[0].valid === true &&
+      extracted[0].tool === 'read_file' &&
+      extracted[0].isWrite === false &&
+      extracted[1].valid === true &&
+      extracted[1].tool === 'edit_file' &&
+      extracted[1].project === 'alpha' &&
+      extracted[1].isWrite === true &&
+      extracted[2].valid === true &&
+      extracted[2].tool === 'list_directory' &&
+      extracted[3].valid === true &&
+      extracted[3].tool === 'git_status' &&
+      extracted[4].valid === false &&
+      extracted[4].error.includes('Malformed JSON'),
+    JSON.stringify(extracted)
+  );
+
+  // 4b. Runaway generation loop detection (repeated </rebound_call> & hallucinated <rebound_results>)
+  const loopClosing = P.detectRunawayLoop('<rebound_call>{"tool":"git_status","arguments":{}}</rebound_call>\n</rebound_call>\n</rebound_call>');
+  const loopHalluc = P.detectRunawayLoop('<rebound_call>{"tool":"git_status","arguments":{}}</rebound_call>\n<rebound_results><result>fake</result></rebound_results>');
+  const loopNormal = P.detectRunawayLoop('<rebound_call>{"tool":"git_status","arguments":{}}</rebound_call>');
+  ok(
+    'detectRunawayLoop catches repeated </rebound_call> and hallucinated <rebound_results> without false positives',
+    loopClosing.runaway === true && loopHalluc.runaway === true && loopNormal.runaway === false,
+    JSON.stringify({ loopClosing, loopHalluc, loopNormal })
+  );
+
+  // 5. Result formatting & truncation + Gemini Function Calling schema conversion
+  const formatted = P.formatToolResults(
+    [{ ok: true, tool: 'read_file', project: 'alpha', ms: 12, text: 'A'.repeat(2000) }],
+    { maxCharsPerResult: 600, maxTotalChars: 1200 }
+  );
+  const fc = P.toGeminiFunctionDeclarations(fakeTools);
+  ok(
+    'formatToolResults truncates safely and toGeminiFunctionDeclarations exports uppercase Gemini schema',
+    formatted.includes('<rebound_results>') &&
+      formatted.includes('truncated') &&
+      fc.length === 2 &&
+      fc[0].parameters.type === 'OBJECT' &&
+      fc[0].parameters.properties.path.type === 'STRING',
+    JSON.stringify({ formattedLen: formatted.length, fc })
+  );
+
+  // 6. Live security & extension-origin check against Node server.js
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rebound-aistudio-node-'));
+  const port = await freePort();
+  const tok = 'aistudio_test_token_1234567890abcdef';
+  const srv = spawn(process.execPath, [path.join(ROOT, 'server.js'), tmpDir, '--port', String(port)], {
+    env: {
+      ...process.env,
+      EASY_MCP_TOKEN: tok,
+      EASY_MCP_TUNNEL: 'none',
+      EASY_MCP_DISABLE_SHELL: '1',
+      HOME: tmpDir,
+      USERPROFILE: tmpDir,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let srvLog = '';
+  srv.stdout.on('data', d => (srvLog += d));
+  srv.stderr.on('data', d => (srvLog += d));
+  for (let i = 0; i < 60; i++) {
+    try {
+      const probe = await fetch(`${LOOPBACK}:${port}/`);
+      if (probe.status) break;
+    } catch {}
+    await new Promise(r => setTimeout(r, 80));
+  }
+
+  try {
+    const base = `${LOOPBACK}:${port}`;
+    const extInit = await fetch(`${base}/mcp/${tok}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop',
+        'Sec-Fetch-Site': 'cross-site',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Google AI Studio', version: '1.0.0' } },
+      }),
+    });
+    const webBlocked = await fetch(`${base}/mcp/${tok}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.example',
+        'Sec-Fetch-Site': 'cross-site',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    });
+    const adminBlocked = await fetch(`${base}/api/shutdown`, {
+      method: 'POST',
+      headers: {
+        Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop',
+        'Sec-Fetch-Site': 'cross-site',
+      },
+    });
+    ok(
+      'Node server.js allows chrome-extension:// on /mcp while blocking cross-site web origins and admin routes',
+      extInit.status === 200 && webBlocked.status === 403 && adminBlocked.status === 403,
+      JSON.stringify({ extInit: extInit.status, webBlocked: webBlocked.status, adminBlocked: adminBlocked.status })
+    );
+  } finally {
+    srv.kill();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  console.log(results.join('\n'));
+  process.exit(results.some(r => r.startsWith('FAIL')) ? 1 : 0);
+})().catch(err => {
+  console.log(results.join('\n'));
+  console.error('ERROR:', err);
+  process.exit(2);
+});

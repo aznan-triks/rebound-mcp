@@ -140,7 +140,8 @@ pub const BWRAP_LAUNCHER_SCRIPT: &str = concat!(
 
 fn strip_easy_mcp_env(cmd: &mut Command) {
     for (k, _) in std::env::vars() {
-        if k.to_ascii_uppercase().starts_with("EASY_MCP_") {
+        let up = k.to_ascii_uppercase();
+        if up.starts_with("EASY_MCP_") || up.starts_with("REBOUND_MCP_") {
             cmd.env_remove(&k);
         }
     }

@@ -1,0 +1,899 @@
+/* global chrome, ReboundProtocol */
+(function () {
+  'use strict';
+
+  if (window.__reboundAiStudioBridgeLoaded) return;
+  window.__reboundAiStudioBridgeLoaded = true;
+
+  const P = window.ReboundProtocol;
+  if (!P) return;
+
+  let bridgeState = {
+    projects: [],
+    settings: { mode: 'full_auto', autoInject: true, maxConsecutiveTurns: 25, turnDelayMs: 650 },
+    systemPrompt: '',
+  };
+
+  let drawerOpen = false;
+  let executing = false;
+  let aborted = false;
+  let consecutiveAutoTurns = 0;
+  let lastUrl = location.href;
+  let lastSyncedChatTitle = '';
+  let pendingManual = null; // { calls, turnId, turnSig }
+  let activityLog = [];
+
+  // Track already-seen / already-executed model turn signatures so history never replays.
+  const seenTurnSignatures = new Set();
+  const textStability = new Map(); // turnKey -> { text, since }
+  let runawayStoppedTurn = -1;
+  let scanTimer = null;
+
+  function sendBg(msg) {
+    if (typeof window.__reboundCdpSend === 'function') {
+      return Promise.resolve(window.__reboundCdpSend(msg)).catch(err => ({
+        ok: false,
+        error: err && err.message ? err.message : String(err),
+      }));
+    }
+    return new Promise(resolve => {
+      try {
+        chrome.runtime.sendMessage(msg, resp => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message });
+            return;
+          }
+          resolve(resp || { ok: false, error: 'Empty response' });
+        });
+      } catch (err) {
+        resolve({ ok: false, error: err && err.message ? err.message : String(err) });
+      }
+    });
+  }
+
+  function addLog(entry) {
+    activityLog.unshift(Object.assign({ ts: new Date().toLocaleTimeString() }, entry));
+    if (activityLog.length > 20) activityLog.length = 20;
+    renderUI();
+  }
+
+  // ---- AI Studio DOM Adapters (multi-strategy, resilient to Angular updates) ----
+
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+    const style = getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+  }
+
+  function findStopButton() {
+    const stopSelectors = [
+      'ms-run-button button.stoppable',
+      'ms-run-button button[aria-label*="Stop" i]',
+      'ms-run-button button[aria-label*="Arr\u00eat" i]',
+      'ms-run-button button[aria-label*="Arret" i]',
+      'button[aria-label="Stop"]',
+      'button[aria-label*="Stop generating" i]',
+      'button[aria-label*="Arr\u00eater" i]',
+      'button[aria-label*="Cancel" i][class*="run"]',
+      'button[aria-label*="Annuler" i][class*="run"]',
+      'button[mattooltip*="Stop" i]',
+      'button[mattooltip*="Arr\u00eat" i]',
+      '.run-button.stoppable',
+    ];
+    for (const sel of stopSelectors) {
+      const btn = document.querySelector(sel);
+      if (btn && isVisible(btn)) return btn;
+    }
+    const runBtn = document.querySelector('ms-run-button button, button.run-button');
+    if (runBtn && isVisible(runBtn)) {
+      const rawLbl = `${runBtn.getAttribute('aria-label') || ''} ${runBtn.textContent || ''}`.trim();
+      const asciiLbl = rawLbl.normalize ? rawLbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : rawLbl;
+      if (/\b(stop|arreter|arret|cancel|annuler)\b/i.test(asciiLbl)) return runBtn;
+      const iconTxt = (runBtn.querySelector('mat-icon, .material-symbols-outlined, .material-icons')?.textContent || '').trim();
+      if (/^stop(_circle)?$/i.test(iconTxt)) return runBtn;
+    }
+    return null;
+  }
+
+  function isGenerating() {
+    return Boolean(findStopButton());
+  }
+
+  function findModelTurns() {
+    const strategies = [
+      () => [...document.querySelectorAll('ms-chat-turn[data-turn-role="Model"], ms-chat-turn[data-turn-role="model"]')],
+      () => [...document.querySelectorAll('.chat-turn-container.model')],
+      () => [...document.querySelectorAll('ms-chat-turn')].filter(el => {
+        if (el.querySelector('.model-prompt-container, [data-turn-role="Model"], [data-turn-role="model"]')) return true;
+        const role = (el.getAttribute('data-turn-role') || '').toLowerCase();
+        return role === 'model' || role === 'assistant';
+      }),
+      () => [...document.querySelectorAll('[data-turn-role="Model"], [data-turn-role="model"]')],
+    ];
+    for (const fn of strategies) {
+      const found = fn().filter(el => el && el.isConnected);
+      if (found.length) return found;
+    }
+    return [];
+  }
+
+  function extractCleanTurnText(turnEl) {
+    if (!turnEl) return '';
+    // Clone and strip Gemini thinking/thought blocks so draft <rebound_call> in thoughts never execute.
+    const clone = turnEl.cloneNode(true);
+    const thoughtSelectors = [
+      'ms-thought-chunk',
+      '.thought-container',
+      '.thinking-container',
+      '[class*="thought-panel"]',
+      '[class*="thought-chunk"]',
+      '[aria-label*="Thought" i]',
+      'button',
+      '.turn-footer',
+      'ms-turn-actions',
+    ];
+    for (const sel of thoughtSelectors) {
+      clone.querySelectorAll(sel).forEach(n => n.remove());
+    }
+    return (clone.innerText || clone.textContent || '').trim();
+  }
+
+  function findPromptInput() {
+    const selectors = [
+      'ms-prompt-input-wrapper textarea',
+      'ms-autosize-textarea textarea',
+      'footer textarea',
+      'textarea[aria-label*="Type something" i]',
+      'textarea[aria-label*="Start typing" i]',
+      'textarea[aria-label*="prompt" i]',
+      'textarea[placeholder*="Type something" i]',
+      'textarea[placeholder*="Start typing" i]',
+      'textarea[placeholder*="Ask" i]',
+      'div[contenteditable="true"][role="textbox"]',
+    ];
+    for (const sel of selectors) {
+      const els = [...document.querySelectorAll(sel)].filter(isVisible);
+      // Skip system instructions textarea when searching for the main chat box
+      const match = els.find(el => !el.closest('ms-system-instructions, [class*="system-instruction"]'));
+      if (match) return match;
+    }
+    return null;
+  }
+
+  function findRunButton() {
+    const selectors = [
+      'ms-run-button button:not([disabled])',
+      'button.run-button:not([disabled])',
+      'button[aria-label="Run"]:not([disabled])',
+      'button[aria-label*="Run" i]:not([disabled])',
+      'button[type="submit"]:not([disabled])',
+    ];
+    for (const sel of selectors) {
+      const btn = document.querySelector(sel);
+      if (btn && isVisible(btn)) {
+        const lbl = `${btn.getAttribute('aria-label') || ''} ${btn.textContent || ''}`;
+        if (!/\bstop\b/i.test(lbl)) return btn;
+      }
+    }
+    return null;
+  }
+
+  function setNativeInputValue(el, value) {
+    if (!el) return false;
+    el.focus();
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      const proto = el.tagName === 'TEXTAREA'
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) {
+        desc.set.call(el, value);
+      } else {
+        el.value = value;
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }
+    if (el.isContentEditable) {
+      el.textContent = value;
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
+      return true;
+    }
+    return false;
+  }
+
+  function findSystemInstructionsTextarea() {
+    const selectors = [
+      'ms-system-instructions textarea',
+      'textarea[aria-label*="System instructions" i]',
+      'textarea[placeholder*="Optional tone and style" i]',
+      'textarea[placeholder*="system instruction" i]',
+      '[class*="system-instruction"] textarea',
+      'mat-dialog-container textarea[aria-label*="System" i]',
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el && isVisible(el)) return el;
+    }
+    return null;
+  }
+
+  async function injectSystemInstructions(silent) {
+    if (!bridgeState.systemPrompt) {
+      if (!silent) showToast('Connect at least one rebound-mcp project first.', true);
+      return false;
+    }
+    let ta = findSystemInstructionsTextarea();
+    let openedPanel = false;
+    if (!ta) {
+      const toggleSelectors = [
+        'button[aria-label*="System instructions" i]',
+        'ms-system-instructions button',
+        '[data-test-id*="system-instruction" i]',
+        'button.system-instructions-card',
+      ];
+      for (const sel of toggleSelectors) {
+        const btn = document.querySelector(sel);
+        if (btn && isVisible(btn)) {
+          btn.click();
+          openedPanel = true;
+          break;
+        }
+      }
+      if (!openedPanel) {
+        const allBtns = [...document.querySelectorAll('button, [role="button"]')].filter(isVisible);
+        const hit = allBtns.find(b => /system instructions/i.test(b.textContent || b.getAttribute('aria-label') || ''));
+        if (hit) {
+          hit.click();
+          openedPanel = true;
+        }
+      }
+      if (openedPanel) {
+        await new Promise(r => setTimeout(r, 350));
+        ta = findSystemInstructionsTextarea();
+      }
+    }
+
+    if (!ta) {
+      if (!silent) {
+        try {
+          await navigator.clipboard.writeText(bridgeState.systemPrompt);
+          showToast('System Instructions box not open: copied prompt to clipboard!', false);
+        } catch {
+          showToast('Open the System Instructions panel in AI Studio, then click Inject.', true);
+        }
+      }
+      return false;
+    }
+
+    const merged = P.mergeSystemInstructions(ta.value || '', bridgeState.systemPrompt);
+    setNativeInputValue(ta, merged);
+    if (!silent) {
+      showToast('Rebound tools injected into System Instructions!', false);
+      addLog({ kind: 'info', label: 'Injected tools into System Instructions', ok: true });
+    }
+    return true;
+  }
+
+  function detectChatTitle() {
+    const titleInputs = [
+      'input[aria-label*="Prompt name" i]',
+      'input[aria-label*="Title" i]',
+      '.prompt-title input',
+      'ms-prompt-header h1',
+      'header h1',
+    ];
+    for (const sel of titleInputs) {
+      const el = document.querySelector(sel);
+      if (el && isVisible(el)) {
+        const v = (el.value || el.textContent || '').trim();
+        if (v && !/^untitled prompt$/i.test(v) && !/^google ai studio$/i.test(v)) return v;
+      }
+    }
+    const dt = String(document.title || '')
+      .replace(/\s*[-|]\s*Google AI Studio\s*$/i, '')
+      .trim();
+    if (dt && !/^google ai studio$/i.test(dt) && !/^untitled prompt$/i.test(dt)) return dt;
+    return '';
+  }
+
+  async function submitPromptToAiStudio(text) {
+    const input = findPromptInput();
+    if (!input) {
+      showToast('Could not locate AI Studio chat input box.', true);
+      return false;
+    }
+    setNativeInputValue(input, text);
+    await new Promise(r => setTimeout(r, 180));
+    const runBtn = findRunButton();
+    if (runBtn) {
+      runBtn.click();
+      return true;
+    }
+    // Keyboard fallback (Ctrl+Enter submits in Google AI Studio)
+    input.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter',
+      code: 'Enter',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    }));
+    return true;
+  }
+
+  // ---- Turn Observation & Full-Auto Execution Loop ----
+
+  function snapshotExistingHistory() {
+    seenTurnSignatures.clear();
+    textStability.clear();
+    pendingManual = null;
+    consecutiveAutoTurns = 0;
+    runawayStoppedTurn = -1;
+    const turns = findModelTurns();
+    turns.forEach((turnEl, idx) => {
+      const txt = extractCleanTurnText(turnEl);
+      if (txt) {
+        seenTurnSignatures.add(`${idx}:${P.fnv1aHex(txt)}`);
+      }
+    });
+  }
+
+  async function executeAndReply(calls, turnId, turnSig) {
+    if (executing) return;
+    executing = true;
+    aborted = false;
+    pendingManual = null;
+    seenTurnSignatures.add(turnSig);
+    renderUI();
+
+    try {
+      const chatTitle = detectChatTitle();
+      if (chatTitle && chatTitle !== lastSyncedChatTitle) {
+        lastSyncedChatTitle = chatTitle;
+        sendBg({ type: 'SET_CHAT_TITLE', title: chatTitle }).catch(() => {});
+      }
+
+      const resp = await sendBg({ type: 'EXECUTE_CALLS', calls, turnId });
+      if (aborted) {
+        addLog({ kind: 'info', label: 'Stopped by user before replying', ok: false });
+        return;
+      }
+      if (!resp || !resp.ok) {
+        showToast(resp && resp.error ? resp.error : 'Tool execution failed', true);
+        addLog({ kind: 'error', label: (resp && resp.error) || 'Execution error', ok: false });
+        return;
+      }
+
+      for (const r of resp.results || []) {
+        addLog({
+          kind: 'tool',
+          label: `${r.project ? r.project + ':' : ''}${r.tool}`,
+          ms: r.ms,
+          ok: r.ok,
+          detail: r.ok ? '' : (r.error || '').slice(0, 90),
+        });
+      }
+
+      const delay = Math.max(200, Number(bridgeState.settings.turnDelayMs || 650));
+      await new Promise(r => setTimeout(r, delay));
+      if (aborted) return;
+
+      const sent = await submitPromptToAiStudio(resp.formatted);
+      if (sent) {
+        consecutiveAutoTurns += 1;
+      }
+    } finally {
+      executing = false;
+      renderUI();
+    }
+  }
+
+  async function scanLatestTurn() {
+    if (location.href !== lastUrl) {
+      lastUrl = location.href;
+      snapshotExistingHistory();
+      renderUI();
+      return;
+    }
+
+    const chatTitle = detectChatTitle();
+    if (chatTitle && chatTitle !== lastSyncedChatTitle) {
+      lastSyncedChatTitle = chatTitle;
+      sendBg({ type: 'SET_CHAT_TITLE', title: chatTitle }).catch(() => {});
+    }
+
+    if (executing || aborted) return;
+    const hasConnected = bridgeState.projects.some(p => p.enabled && p.connected);
+    if (!hasConnected) return;
+
+    const turns = findModelTurns();
+    if (!turns.length) return;
+    const lastIdx = turns.length - 1;
+    const lastTurn = turns[lastIdx];
+    const txt = extractCleanTurnText(lastTurn);
+
+    // Watchdog during streaming: auto-click Stop if Gemini enters a runaway </rebound_call> or <rebound_results> loop.
+    const stopBtn = findStopButton();
+    if (stopBtn) {
+      if (txt && runawayStoppedTurn !== lastIdx && typeof P.detectRunawayLoop === 'function') {
+        const loop = P.detectRunawayLoop(txt);
+        if (loop.runaway) {
+          runawayStoppedTurn = lastIdx;
+          stopBtn.click();
+          showToast(`Auto-stopped runaway generation (${loop.reason}).`, true);
+          addLog({ kind: 'info', label: `Auto-stopped loop: ${loop.reason}`, ok: false });
+        }
+      }
+      return;
+    }
+    if (!txt || !txt.includes('<rebound_call')) return;
+
+    const turnSig = `${lastIdx}:${P.fnv1aHex(txt)}`;
+    if (seenTurnSignatures.has(turnSig)) return;
+
+    // Stability check: wait 550ms with identical text to be 100% sure streaming ended.
+    const stabKey = `turn_${lastIdx}`;
+    const prev = textStability.get(stabKey);
+    const now = Date.now();
+    if (!prev || prev.text !== txt) {
+      textStability.set(stabKey, { text: txt, since: now });
+      return;
+    }
+    if (now - prev.since < 550) return;
+
+    const calls = P.extractToolCalls(txt);
+    if (!calls.length) {
+      seenTurnSignatures.add(turnSig);
+      return;
+    }
+
+    const mode = bridgeState.settings.mode || 'full_auto';
+    const maxTurns = Number(bridgeState.settings.maxConsecutiveTurns || 25);
+    const hasWrite = calls.some(c => c.isWrite);
+
+    if (mode === 'manual' || (mode === 'read_auto' && hasWrite) || consecutiveAutoTurns >= maxTurns) {
+      pendingManual = {
+        calls,
+        turnId: `${lastIdx}-${P.fnv1aHex(txt)}`,
+        turnSig,
+        reason: consecutiveAutoTurns >= maxTurns
+          ? `Paused after ${maxTurns} consecutive auto turns`
+          : (mode === 'read_auto' ? 'Write tool requires approval' : 'Manual approval mode'),
+      };
+      drawerOpen = true;
+      renderUI();
+      return;
+    }
+
+    await executeAndReply(calls, `${lastIdx}-${P.fnv1aHex(txt)}`, turnSig);
+  }
+
+  // Reset consecutive auto-turn counter when the user manually types/sends a message.
+  document.addEventListener('keydown', ev => {
+    if (ev.isTrusted && (ev.key === 'Enter')) {
+      consecutiveAutoTurns = 0;
+      aborted = false;
+      runawayStoppedTurn = -1;
+    }
+  }, true);
+
+  document.addEventListener('click', ev => {
+    if (ev.isTrusted) {
+      const runBtn = ev.target && ev.target.closest && ev.target.closest('ms-run-button, button.run-button');
+      if (runBtn) {
+        consecutiveAutoTurns = 0;
+        aborted = false;
+        runawayStoppedTurn = -1;
+      }
+    }
+  }, true);
+
+  // ---- Shadow DOM Floating Cockpit UI ----
+
+  const host = document.createElement('div');
+  host.id = 'rebound-aistudio-host';
+  document.documentElement.appendChild(host);
+  const shadow = host.attachShadow({ mode: 'open' });
+
+  const CSS_TEXT = `
+    :host { all: initial; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #e6edf3; }
+    * { box-sizing: border-box; }
+    .wrap { position: fixed; right: 18px; bottom: 18px; z-index: 2147483000; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+    .pill { display: inline-flex; align-items: center; gap: 8px; padding: 8px 13px; border-radius: 999px; background: #141923; border: 1px solid #2b3547; color: #e6edf3; font-size: 12.5px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.42); transition: transform .12s, border-color .15s; user-select: none; }
+    .pill:hover { border-color: #4f8cff; transform: translateY(-1px); }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; flex-shrink: 0; }
+    .dot.ok { background: #22c55e; box-shadow: 0 0 0 3px rgba(34,197,94,0.22); }
+    .dot.busy { background: #3b82f6; box-shadow: 0 0 0 3px rgba(59,130,246,0.3); animation: pulse 1s infinite; }
+    .dot.warn { background: #f59e0b; box-shadow: 0 0 0 3px rgba(245,158,11,0.25); }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
+    .stop-mini { background: #ef4444; color: #fff; border: 0; border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 700; cursor: pointer; }
+    .drawer { width: 370px; max-width: calc(100vw - 28px); max-height: 78vh; overflow-y: auto; background: #111620; border: 1px solid #273245; border-radius: 14px; box-shadow: 0 18px 44px rgba(0,0,0,0.55); padding: 12px; display: flex; flex-direction: column; gap: 10px; font-size: 12.5px; }
+    .drawer[hidden] { display: none; }
+    .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid #222c3c; padding-bottom: 8px; }
+    .title { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; gap: 7px; }
+    .badge { font-size: 10.5px; padding: 2px 6px; border-radius: 6px; background: #1e293b; color: #93c5fd; font-weight: 600; }
+    .badge.direct { background: #14532d; color: #86efac; }
+    .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .btn { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .btn:hover { background: #293548; border-color: #475569; }
+    .btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+    .btn.primary:hover { background: #1d4ed8; }
+    .btn.danger { background: #dc2626; border-color: #ef4444; color: #fff; }
+    .btn.sm { padding: 4px 8px; font-size: 11px; }
+    .btn:disabled { opacity: .45; cursor: not-allowed; }
+    select, textarea { width: 100%; background: #0b0f17; color: #e2e8f0; border: 1px solid #2a3548; border-radius: 8px; padding: 7px 8px; font-size: 12px; font-family: inherit; }
+    textarea { resize: vertical; min-height: 54px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
+    .card { background: #171e2b; border: 1px solid #243044; border-radius: 10px; padding: 9px; display: flex; flex-direction: column; gap: 6px; }
+    .card.pending { border-color: #f59e0b; background: #221c10; }
+    .proj { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 7px; border-radius: 7px; background: #0e131d; border: 1px solid #202a3b; }
+    .proj-meta { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+    .proj-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .proj-sub { font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .proj-sub.err { color: #f87171; }
+    .log { display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; }
+    .log-item { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; padding: 4px 6px; border-radius: 6px; background: #0d121b; color: #cbd5e1; }
+    .log-item.err { color: #fca5a5; }
+    .muted { color: #94a3b8; font-size: 11.5px; }
+    .toast { position: fixed; right: 18px; bottom: 64px; z-index: 2147483001; background: #14532d; color: #dcfce7; border: 1px solid #22c55e; padding: 8px 12px; border-radius: 9px; font-size: 12px; font-weight: 600; box-shadow: 0 8px 20px rgba(0,0,0,0.45); max-width: 340px; }
+    .toast.err { background: #7f1d1d; color: #fee2e2; border-color: #ef4444; }
+  `;
+  let cssAttached = false;
+  try {
+    if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(CSS_TEXT);
+      shadow.adoptedStyleSheets = [sheet];
+      cssAttached = true;
+    }
+  } catch {
+    cssAttached = false;
+  }
+  if (!cssAttached) {
+    const styleEl = document.createElement('style');
+    styleEl.textContent = CSS_TEXT;
+    shadow.appendChild(styleEl);
+  }
+
+  const wrap = document.createElement('div');
+  wrap.className = 'wrap';
+  const drawer = document.createElement('div');
+  drawer.className = 'drawer';
+  drawer.hidden = true;
+  const pill = document.createElement('div');
+  pill.className = 'pill';
+  wrap.append(drawer, pill);
+  shadow.appendChild(wrap);
+
+  let toastEl = null;
+  let toastTimer = null;
+  function showToast(msg, isErr) {
+    if (toastEl) toastEl.remove();
+    clearTimeout(toastTimer);
+    toastEl = document.createElement('div');
+    toastEl.className = `toast${isErr ? ' err' : ''}`;
+    toastEl.textContent = msg;
+    shadow.appendChild(toastEl);
+    toastTimer = setTimeout(() => {
+      if (toastEl) {
+        toastEl.remove();
+        toastEl = null;
+      }
+    }, 3400);
+  }
+
+  function renderUI() {
+    const connectedProjects = bridgeState.projects.filter(p => p.enabled && p.connected);
+    const totalTools = connectedProjects.reduce((sum, p) => sum + (p.toolCount || 0), 0);
+    const mode = bridgeState.settings.mode || 'full_auto';
+    const modeLbl = mode === 'full_auto' ? 'Full Auto' : mode === 'read_auto' ? 'Read Auto' : 'Manual';
+
+    // Pill
+    const dotCls = executing ? 'busy' : pendingManual ? 'warn' : connectedProjects.length ? 'ok' : '';
+    const statusText = executing
+      ? 'Rebound · Running tools...'
+      : pendingManual
+        ? `Rebound · Approve (${pendingManual.calls.length})`
+        : connectedProjects.length
+          ? `Rebound · ${modeLbl} · ${connectedProjects.length} proj (${totalTools})`
+          : 'Rebound · Connect';
+
+    pill.replaceChildren();
+    const dot = document.createElement('span');
+    dot.className = `dot ${dotCls}`;
+    const txt = document.createElement('span');
+    txt.textContent = statusText;
+    pill.append(dot, txt);
+    if (executing) {
+      const stopBtn = document.createElement('button');
+      stopBtn.className = 'stop-mini';
+      stopBtn.textContent = 'STOP';
+      stopBtn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        aborted = true;
+        executing = false;
+        showToast('Auto-execution stopped.', true);
+        renderUI();
+      });
+      pill.append(stopBtn);
+    }
+
+    drawer.hidden = !drawerOpen;
+    if (!drawerOpen) return;
+
+    drawer.replaceChildren();
+
+    // Header (pure DOM, zero innerHTML for Google Trusted Types compatibility)
+    const head = document.createElement('div');
+    head.className = 'head';
+    const title = document.createElement('div');
+    title.className = 'title';
+    const tName = document.createElement('span');
+    tName.textContent = 'rebound-mcp';
+    const tBadge = document.createElement('span');
+    const isDirect = bridgeState.transport === 'cdp';
+    tBadge.className = `badge${isDirect ? ' direct' : ''}`;
+    tBadge.textContent = isDirect ? 'AI Studio · Direct' : 'AI Studio';
+    title.append(tName, tBadge);
+    const headBtns = document.createElement('div');
+    headBtns.className = 'row';
+    const bRefresh = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: 'Reconnect' });
+    bRefresh.addEventListener('click', async () => {
+      const r = await sendBg({ type: 'CONNECT_ALL' });
+      if (r && r.state) bridgeState = r.state;
+      renderUI();
+      showToast('Reconnected to local rebound-mcp.', false);
+    });
+    const bClose = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: '×' });
+    bClose.addEventListener('click', () => { drawerOpen = false; renderUI(); });
+    headBtns.append(bRefresh, bClose);
+    head.append(title, headBtns);
+    drawer.append(head);
+
+    // Pending approval banner (only shown in Read Auto / Manual or after turn limit)
+    if (pendingManual) {
+      const pCard = document.createElement('div');
+      pCard.className = 'card pending';
+      const pTitle = document.createElement('strong');
+      pTitle.textContent = `${pendingManual.reason} (${pendingManual.calls.length} call${pendingManual.calls.length > 1 ? 's' : ''})`;
+      const pList = document.createElement('div');
+      pList.className = 'muted';
+      pList.textContent = pendingManual.calls.map(c => `${c.tool}(${Object.keys(c.arguments || {}).join(', ')})`).join(' · ');
+      const pRow = document.createElement('div');
+      pRow.className = 'row';
+      const bRun = Object.assign(document.createElement('button'), { className: 'btn primary sm', textContent: 'Run & reply' });
+      bRun.addEventListener('click', () => {
+        const pm = pendingManual;
+        consecutiveAutoTurns = 0;
+        executeAndReply(pm.calls, pm.turnId, pm.turnSig);
+      });
+      const bSkip = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: 'Skip' });
+      bSkip.addEventListener('click', () => {
+        seenTurnSignatures.add(pendingManual.turnSig);
+        pendingManual = null;
+        renderUI();
+      });
+      pRow.append(bRun, bSkip);
+      pCard.append(pTitle, pList, pRow);
+      drawer.append(pCard);
+    }
+
+    // Mode + quick actions card
+    const ctrlCard = document.createElement('div');
+    ctrlCard.className = 'card';
+    const modeRow = document.createElement('div');
+    modeRow.className = 'row';
+    const modeSel = document.createElement('select');
+    modeSel.style.flex = '1';
+    for (const [val, label] of [
+      ['full_auto', 'Full Auto (runs & replies automatically)'],
+      ['read_auto', 'Read Auto (asks before writes)'],
+      ['manual', 'Manual (asks before every call)'],
+    ]) {
+      modeSel.add(new Option(label, val, val === mode, val === mode));
+    }
+    modeSel.addEventListener('change', async () => {
+      const r = await sendBg({ type: 'SET_SETTINGS', patch: { mode: modeSel.value } });
+      if (r && r.state) bridgeState = r.state;
+      renderUI();
+    });
+    modeRow.append(modeSel);
+
+    const actRow = document.createElement('div');
+    actRow.className = 'row';
+    const bInject = Object.assign(document.createElement('button'), {
+      className: 'btn primary',
+      textContent: 'Inject Tools into AI Studio',
+      disabled: !connectedProjects.length,
+    });
+    bInject.addEventListener('click', () => injectSystemInstructions(false));
+
+    const bUndo = Object.assign(document.createElement('button'), {
+      className: 'btn',
+      textContent: 'Undo last edit',
+      disabled: !connectedProjects.length,
+    });
+    bUndo.addEventListener('click', async () => {
+      const r = await sendBg({ type: 'UNDO_LAST' });
+      if (r && r.ok) {
+        showToast(`Undid last change in ${r.project || 'project'}.`, false);
+        addLog({ kind: 'info', label: `undo_change (${r.project || ''})`, ok: true });
+      } else {
+        showToast((r && r.error) || 'Nothing to undo.', true);
+      }
+    });
+
+    const bCopyPrompt = Object.assign(document.createElement('button'), {
+      className: 'btn sm',
+      textContent: 'Copy prompt',
+      disabled: !bridgeState.systemPrompt,
+    });
+    bCopyPrompt.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(bridgeState.systemPrompt);
+      showToast('Copied Rebound system instructions.', false);
+    });
+
+    const bCopyFc = Object.assign(document.createElement('button'), {
+      className: 'btn sm',
+      textContent: 'Copy Gemini FC JSON',
+      disabled: !connectedProjects.length,
+    });
+    bCopyFc.addEventListener('click', async () => {
+      const r = await sendBg({ type: 'GET_GEMINI_SCHEMA' });
+      if (r && r.ok && r.schemaJson) {
+        await navigator.clipboard.writeText(r.schemaJson);
+        showToast(`Copied ${r.count} Gemini Function Calling schemas.`, false);
+      } else {
+        showToast((r && r.error) || 'Failed to export schema.', true);
+      }
+    });
+
+    actRow.append(bInject, bUndo, bCopyPrompt, bCopyFc);
+    ctrlCard.append(modeRow, actRow);
+    drawer.append(ctrlCard);
+
+    // Projects card
+    const projCard = document.createElement('div');
+    projCard.className = 'card';
+    const projHead = document.createElement('strong');
+    projHead.textContent = `Projects (${bridgeState.projects.length})`;
+    projCard.append(projHead);
+
+    if (!bridgeState.projects.length) {
+      const empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.textContent = isDirect
+        ? 'Start a project folder in rebound-mcp, then click Reconnect above (auto-synced, zero copy-paste).'
+        : 'Open rebound-mcp -> Integrate -> Google AI Studio, copy the bundle (or any local MCP URL), and paste below.';
+      projCard.append(empty);
+    } else {
+      if (isDirect) {
+        const autoNote = document.createElement('div');
+        autoNote.className = 'muted';
+        autoNote.textContent = 'Auto-synced from local rebound-mcp (zero extension, zero copy-paste).';
+        projCard.append(autoNote);
+      }
+      for (const p of bridgeState.projects) {
+        const item = document.createElement('div');
+        item.className = 'proj';
+        const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: Boolean(p.enabled) });
+        cb.addEventListener('change', async () => {
+          const r = await sendBg({ type: 'TOGGLE_PROJECT', projectId: p.id, enabled: cb.checked });
+          if (r && r.state) bridgeState = r.state;
+          renderUI();
+        });
+        const meta = document.createElement('div');
+        meta.className = 'proj-meta';
+        const nm = document.createElement('div');
+        nm.className = 'proj-name';
+        nm.textContent = p.name;
+        const sub = document.createElement('div');
+        sub.className = `proj-sub${p.lastError ? ' err' : ''}`;
+        sub.textContent = p.connected
+          ? `Connected · ${p.toolCount} tools`
+          : (p.lastError || 'Disconnected');
+        meta.append(nm, sub);
+        item.append(cb, meta);
+        if (!isDirect) {
+          const bRm = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: '×', title: 'Remove' });
+          bRm.addEventListener('click', async () => {
+            const r = await sendBg({ type: 'REMOVE_PROJECT', projectId: p.id });
+            if (r && r.state) bridgeState = r.state;
+            renderUI();
+          });
+          item.append(bRm);
+        }
+        projCard.append(item);
+      }
+    }
+
+    if (!isDirect) {
+      const impInput = document.createElement('textarea');
+      impInput.placeholder = 'Paste Rebound AI Studio bundle JSON or http://127.0.0.1:PORT/mcp/TOKEN';
+      const impBtn = Object.assign(document.createElement('button'), { className: 'btn primary sm', textContent: '+ Connect project(s)' });
+      impBtn.addEventListener('click', async () => {
+        const raw = impInput.value.trim();
+        if (!raw) return;
+        impBtn.disabled = true;
+        const r = await sendBg({ type: 'IMPORT_BUNDLE', rawText: raw });
+        impBtn.disabled = false;
+        if (r && r.ok && r.state) {
+          bridgeState = r.state;
+          impInput.value = '';
+          renderUI();
+          const injected = await injectSystemInstructions(true);
+          showToast(
+            injected
+              ? `Connected ${r.importedCount} project(s) & injected tools!`
+              : `Connected ${r.importedCount} project(s)! Click "Inject Tools" in your chat.`,
+            false
+          );
+        } else {
+          showToast((r && r.error) || 'Invalid bundle or URL.', true);
+        }
+      });
+      projCard.append(impInput, impBtn);
+    }
+    drawer.append(projCard);
+
+    // Recent tool log
+    if (activityLog.length) {
+      const logCard = document.createElement('div');
+      logCard.className = 'card';
+      const lh = document.createElement('strong');
+      lh.textContent = 'Live tool activity';
+      const list = document.createElement('div');
+      list.className = 'log';
+      for (const entry of activityLog) {
+        const row = document.createElement('div');
+        row.className = `log-item${entry.ok ? '' : ' err'}`;
+        const left = document.createElement('span');
+        left.textContent = `${entry.ok ? '✓' : '✕'} ${entry.label}${entry.detail ? ` — ${entry.detail}` : ''}`;
+        const right = document.createElement('span');
+        right.className = 'muted';
+        right.textContent = typeof entry.ms === 'number' ? `${entry.ms}ms` : entry.ts;
+        row.append(left, right);
+        list.append(row);
+      }
+      logCard.append(lh, list);
+      drawer.append(logCard);
+    }
+  }
+
+  pill.addEventListener('click', () => {
+    drawerOpen = !drawerOpen;
+    renderUI();
+  });
+
+  // ---- Boot ----
+
+  async function init() {
+    snapshotExistingHistory();
+    const r = await sendBg({ type: 'GET_STATE', autoConnect: true });
+    if (r && r.state) {
+      bridgeState = r.state;
+    }
+    renderUI();
+    if (bridgeState.transport === 'cdp' && bridgeState.systemPrompt && bridgeState.settings && bridgeState.settings.autoInject !== false) {
+      const ta = findSystemInstructionsTextarea();
+      if (ta && !(ta.value || '').includes(P.MARKER_START)) {
+        injectSystemInstructions(true).catch(() => {});
+      }
+    }
+
+    const observer = new MutationObserver(() => {
+      if (scanTimer) clearTimeout(scanTimer);
+      scanTimer = setTimeout(() => { scanLatestTurn().catch(() => {}); }, 220);
+    });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+
+    // Light fallback interval for stability debounce & route transitions
+    setInterval(() => {
+      scanLatestTurn().catch(() => {});
+    }, 700);
+  }
+
+  init().catch(() => {});
+})();

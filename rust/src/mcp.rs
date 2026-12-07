@@ -47,6 +47,7 @@ pub struct McpSession {
     #[allow(dead_code)]
     pub label: String,
     pub client: String,
+    pub title: String,
     pub protocol_version: String,
     pub created_at: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
@@ -77,20 +78,49 @@ fn readable_client_name(raw: &str) -> String {
         return "Agent".to_string();
     }
     let low = trimmed.to_lowercase();
+    if low.contains("ai studio") || low.contains("aistudio") {
+        return "AI Studio".to_string();
+    }
     if low.contains("gemini") {
         return "Gemini".to_string();
+    }
+    if low.contains("claude-code") || low.contains("claude code") {
+        return "Claude Code".to_string();
     }
     if low.contains("claude") {
         return "Claude".to_string();
     }
+    if low.contains("chatgpt") || low.contains("openai") {
+        return "ChatGPT".to_string();
+    }
+    if low.contains("codex") {
+        return "Codex".to_string();
+    }
     if low.contains("cursor") {
         return "Cursor".to_string();
+    }
+    if low.contains("windsurf") || low.contains("codeium") {
+        return "Windsurf".to_string();
+    }
+    if low.contains("cline") {
+        return "Cline".to_string();
+    }
+    if low.contains("copilot") {
+        return "Copilot".to_string();
     }
     if low.contains("antigravity") || low.contains("agy") {
         return "Antigravity".to_string();
     }
-    let clean: String = trimmed.chars().take(18).collect();
+    let clean: String = trimmed.chars().take(20).collect();
     clean
+}
+
+pub fn sanitize_session_title(raw: &str) -> String {
+    let collapsed = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    collapsed.chars().take(80).collect()
 }
 
 impl SessionHub {
@@ -131,6 +161,7 @@ impl SessionHub {
                     slot,
                     label: format!("S{slot}"),
                     client: String::new(),
+                    title: String::new(),
                     protocol_version: DEFAULT_PROTOCOL_VERSION.to_string(),
                     created_at: now,
                     last_seen: now,
@@ -159,7 +190,35 @@ impl SessionHub {
         }
     }
 
-    pub fn list_sessions(&self) -> Vec<Value> {
+    pub fn set_session_title(&mut self, session_id: &str, title: &str, agent: Option<&str>) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        let clean_title = sanitize_session_title(title);
+        self.touch_session(session_id, agent, None);
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            s.title = clean_title;
+            return true;
+        }
+        false
+    }
+
+    pub fn set_session_title_if_empty(&mut self, session_id: &str, title: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        let clean = sanitize_session_title(title);
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            if s.title.is_empty() {
+                s.title = clean;
+            }
+        }
+    }
+
+    fn compute_session_labels(&self) -> HashMap<String, String> {
         let now = Utc::now();
         let mut active_by_session: HashMap<&str, u64> = HashMap::new();
         for c in self.active_calls.values() {
@@ -167,31 +226,27 @@ impl SessionHub {
                 *active_by_session.entry(c.session_id.as_str()).or_insert(0) += 1;
             }
         }
-        // Keep every chat session distinct by its session_id (no merging of separate chats
-        // from the same client once idle) and hide only 0-call handshakes or expired sessions.
-        let mut kept: Vec<(&McpSession, u64)> = Vec::new();
+        let mut kept: Vec<&McpSession> = Vec::new();
         for s in self.sessions.values() {
             let active = active_by_session.get(s.id.as_str()).copied().unwrap_or(0);
-            if s.calls == 0 && active == 0 {
+            if s.calls == 0 && active == 0 && s.title.is_empty() {
                 continue;
             }
             let is_live = active > 0 || self.sse_senders.contains_key(&s.id);
             if !is_live && (now - s.last_seen).num_seconds() > 1800 {
                 continue;
             }
-            kept.push((s, active));
+            kept.push(s);
         }
-
-        // Stable numbering by slot ascending so chat #1 and chat #2 never swap labels
-        kept.sort_by(|(a, _), (b, _)| a.slot.cmp(&b.slot).then(a.created_at.cmp(&b.created_at)));
+        kept.sort_by(|a, b| a.slot.cmp(&b.slot).then(a.created_at.cmp(&b.created_at)));
 
         let mut name_counts: HashMap<String, usize> = HashMap::new();
-        for (s, _) in &kept {
+        for s in &kept {
             *name_counts.entry(readable_client_name(&s.client)).or_insert(0) += 1;
         }
         let mut seen_names: HashMap<String, usize> = HashMap::new();
-        let mut numbered: Vec<(&McpSession, u64, String)> = Vec::with_capacity(kept.len());
-        for (s, active) in kept {
+        let mut out = HashMap::with_capacity(kept.len());
+        for s in kept {
             let base = readable_client_name(&s.client);
             let total = *name_counts.get(&base).unwrap_or(&1);
             let idx = {
@@ -204,6 +259,56 @@ impl SessionHub {
             } else {
                 base
             };
+            out.insert(s.id.clone(), label);
+        }
+        out
+    }
+
+    /// Returns `(agent_label, conversation_title, combined_display_name)` for a session.
+    pub fn session_display_info(&self, session_id: &str) -> Option<(String, String, String)> {
+        if session_id.is_empty() {
+            return None;
+        }
+        let s = self.sessions.get(session_id)?;
+        let labels = self.compute_session_labels();
+        let label = labels
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| readable_client_name(&s.client));
+        let title = s.title.clone();
+        let display = if title.is_empty() {
+            label.clone()
+        } else {
+            format!("{label} · {title}")
+        };
+        Some((label, title, display))
+    }
+
+    pub fn list_sessions(&self) -> Vec<Value> {
+        let now = Utc::now();
+        let mut active_by_session: HashMap<&str, u64> = HashMap::new();
+        for c in self.active_calls.values() {
+            if !c.session_id.is_empty() {
+                *active_by_session.entry(c.session_id.as_str()).or_insert(0) += 1;
+            }
+        }
+        let labels = self.compute_session_labels();
+        // Keep every chat session distinct by its session_id (no merging of separate chats
+        // from the same client once idle) and hide only 0-call handshakes or expired sessions.
+        let mut numbered: Vec<(&McpSession, u64, String)> = Vec::new();
+        for s in self.sessions.values() {
+            let active = active_by_session.get(s.id.as_str()).copied().unwrap_or(0);
+            if s.calls == 0 && active == 0 && s.title.is_empty() {
+                continue;
+            }
+            let is_live = active > 0 || self.sse_senders.contains_key(&s.id);
+            if !is_live && (now - s.last_seen).num_seconds() > 1800 {
+                continue;
+            }
+            let label = labels
+                .get(&s.id)
+                .cloned()
+                .unwrap_or_else(|| readable_client_name(&s.client));
             numbered.push((s, active, label));
         }
 
@@ -218,10 +323,17 @@ impl SessionHub {
             .into_iter()
             .take(12)
             .map(|(s, active, label)| {
+                let display_name = if s.title.is_empty() {
+                    label.clone()
+                } else {
+                    format!("{label} · {}", s.title)
+                };
                 json!({
                     "id": s.id,
                     "slot": s.slot,
                     "label": label,
+                    "title": s.title,
+                    "displayName": display_name,
                     "client": s.client,
                     "calls": s.calls,
                     "errors": s.errors,
@@ -324,6 +436,7 @@ pub fn server_instructions(
     let budget_sec = (budget_ms as f64 / 1000.0).round() as u64;
     let mut lines = vec![
         "Before any task, read AGENTS.md at the root of the shared folder if it exists, then the files it points to.".to_string(),
+        "At the start of a conversation (or when switching topic), call set_session_title(title) with the short conversation/chat title (include it in your first batch_read, zero confirmation prompt) so rebound-mcp alerts clearly identify which project, agent, and discussion is active or blocked.".to_string(),
         "Your tool calls per response are limited: ALWAYS use batch_read for multiple read-only calls (up to 50 in parallel, zero confirmation prompts), read_files for multiple files, and search_files / find_files instead of opening files one by one.".to_string(),
         "NEVER use batch for pure reads (use batch_read instead). For writes, ALWAYS group multiple file creations with write_files, multiple edits in one file with edit_file edits[], or mixed write sequences into a single batch so the user gets at most ONE confirmation prompt per turn.".to_string(),
         format!("Every reply returns in under {budget_sec} s: an oversized batch stops and lists the calls NOT run (resend them); a longer command continues as a background job (job_status)."),
@@ -727,5 +840,48 @@ pub async fn handle_rpc(
                 fail(-32601, format!("Method not found: {method}"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readable_client_name_distinguishes_common_agents() {
+        assert_eq!(readable_client_name("Google AI Studio"), "AI Studio");
+        assert_eq!(readable_client_name("rebound-aistudio-bridge"), "AI Studio");
+        assert_eq!(readable_client_name("Gemini Web"), "Gemini");
+        assert_eq!(readable_client_name("claude-code/1.0"), "Claude Code");
+        assert_eq!(readable_client_name("Claude Desktop"), "Claude");
+        assert_eq!(readable_client_name("ChatGPT"), "ChatGPT");
+        assert_eq!(readable_client_name("OpenAI Codex"), "ChatGPT");
+        assert_eq!(readable_client_name("codex-cli"), "Codex");
+        assert_eq!(readable_client_name("Windsurf"), "Windsurf");
+        assert_eq!(readable_client_name(""), "Agent");
+    }
+
+    #[test]
+    fn session_titles_and_display_names_stay_distinct_per_chat() {
+        let mut hub = SessionHub::default();
+        hub.touch_session("s1", Some("Gemini Web"), None);
+        hub.touch_session("s2", Some("Gemini Web"), None);
+        hub.set_session_title("s1", "  Refonte   notifications \n alertes ", None);
+        hub.set_session_title_if_empty("s1", "Should not overwrite");
+        hub.set_session_title_if_empty("s2", "Fix build Linux");
+
+        let (lbl1, t1, disp1) = hub.session_display_info("s1").unwrap();
+        let (lbl2, t2, disp2) = hub.session_display_info("s2").unwrap();
+        assert_eq!(lbl1, "Gemini #1");
+        assert_eq!(t1, "Refonte notifications alertes");
+        assert_eq!(disp1, "Gemini #1 · Refonte notifications alertes");
+        assert_eq!(lbl2, "Gemini #2");
+        assert_eq!(t2, "Fix build Linux");
+        assert_eq!(disp2, "Gemini #2 · Fix build Linux");
+
+        let list = hub.list_sessions();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|v| v["id"] == "s1" && v["title"] == "Refonte notifications alertes" && v["displayName"] == "Gemini #1 · Refonte notifications alertes"));
+        assert!(list.iter().any(|v| v["id"] == "s2" && v["title"] == "Fix build Linux" && v["displayName"] == "Gemini #2 · Fix build Linux"));
     }
 }

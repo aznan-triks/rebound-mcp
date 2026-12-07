@@ -55,6 +55,8 @@ pub struct AccessRequest {
     pub status: String, // "pending" | "approved_session" | "approved_always" | "denied"
     pub note: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
 }
 
 #[derive(Debug, Default)]
@@ -77,12 +79,16 @@ impl AccessStore {
         reason: &str,
         program: &str,
         args: Vec<String>,
+        session_id: &str,
     ) -> AccessRequest {
-        if let Some(existing) = self.requests.iter().find(|r| {
+        if let Some(existing) = self.requests.iter_mut().find(|r| {
             r.status == "pending"
                 && r.kind == kind
                 && r.target.eq_ignore_ascii_case(target)
         }) {
+            if existing.session_id.is_empty() && !session_id.is_empty() {
+                existing.session_id = session_id.to_string();
+            }
             return existing.clone();
         }
         self.seq += 1;
@@ -96,6 +102,7 @@ impl AccessStore {
             status: "pending".to_string(),
             note: String::new(),
             created_at: chrono::Utc::now().to_rfc3339(),
+            session_id: session_id.to_string(),
         };
         self.requests.push(req.clone());
         if self.requests.len() > 100 {
@@ -285,6 +292,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "check_access_request",
     "get_recent_calls",
     "plan_manage",
+    "set_session_title",
     "code_intel",
     "ext_search",
 ];
@@ -374,6 +382,8 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, allow_private_network: b
             json!({"type":"object","properties":{"limit":{"type":"number"},"session_only":{"type":"boolean"}}}), true, false),
         def("plan_manage", "Read or update a structured session task plan kept on the server across reconnects (actions: get, set, update, clear).",
             json!({"type":"object","properties":{"action":{"type":"string","enum":["get","set","update","clear"]},"goal":{"type":"string"},"steps":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done","blocked"]},"note":{"type":"string"}},"required":["title"]}},"step_id":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done","blocked"]},"note":{"type":"string"},"title":{"type":"string"},"scope":{"type":"string"}},"required":["action"]}), true, false),
+        def("set_session_title", "Set a short title for the current conversation/chat (and optional agent name) so rebound-mcp alerts clearly identify which project, agent, and discussion is active or blocked. Read-only metadata, zero confirmation prompt.",
+            json!({"type":"object","properties":{"title":{"type":"string","description":"Short title of the current conversation or topic"},"agent":{"type":"string","description":"Optional agent/client name if not provided in clientInfo"}},"required":["title"]}), true, false),
         def("find_files", "Find files by name across the project using a glob pattern (e.g. '**/*.rs').",
             json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}), true, false),
         def("list_directory", "List files and folders in a project directory.",
@@ -491,6 +501,11 @@ pub fn tools_list_hash(tools: &[Value]) -> String {
 }
 
 pub fn extract_target(name: &str, args: &Value) -> String {
+    if name == "set_session_title" {
+        if let Some(t) = args.get("title").and_then(|v| v.as_str()) {
+            return t.chars().take(60).collect();
+        }
+    }
     if name == "code_intel" {
         let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
         let target = args
@@ -2060,7 +2075,14 @@ async fn execute_single_tool(
                             .to_string();
                         steps.push(PlanStep { id, title, status, note });
                     }
+                    let goal_for_title = goal.clone();
                     let plan = store.set(scope, goal, steps)?;
+                    if !goal_for_title.trim().is_empty() && !session_id.is_empty() {
+                        ctx.hub
+                            .lock()
+                            .unwrap()
+                            .set_session_title_if_empty(session_id, &goal_for_title);
+                    }
                     Ok(PlanStore::format_plan(&plan))
                 }
                 "update" => {
@@ -2082,6 +2104,32 @@ async fn execute_single_tool(
                 }
                 other => bail!("Invalid plan_manage action '{other}' (expected: get, set, update, clear)"),
             }
+        }
+
+        "set_session_title" => {
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(crate::mcp::sanitize_session_title)
+                .unwrap_or_default();
+            if title.is_empty() {
+                bail!("Missing required non-empty 'title' parameter");
+            }
+            let agent = args
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if session_id.is_empty() {
+                return Ok(format!("Session title noted (stateless call, no sessionId): {title}"));
+            }
+            let mut hub = ctx.hub.lock().unwrap();
+            hub.set_session_title(session_id, &title, agent);
+            let display = hub
+                .session_display_info(session_id)
+                .map(|(_, _, d)| d)
+                .unwrap_or_else(|| title.clone());
+            Ok(format!("Session identified as: {display}"))
         }
 
         "list_directory" => {
@@ -2703,6 +2751,7 @@ async fn execute_single_tool(
                     &format!("Run declared task '{}'", task.name),
                     &task.program,
                     task.args.clone(),
+                    session_id,
                 );
                 return Ok(json!({
                     "status": "pending",
@@ -2792,6 +2841,7 @@ async fn execute_single_tool(
                                 &format!("Connect to discovered MCP server '{}' ({})", d.name, d.harness),
                                 &cmd_preview,
                                 d.config.args.clone(),
+                                session_id,
                             )
                         };
                         return Ok(json!({
@@ -2871,6 +2921,7 @@ async fn execute_single_tool(
                             &format!("Connect to discovered MCP server '{}' ({}) to call '{}'", d.name, d.harness, tool_name),
                             &cmd_preview,
                             d.config.args.clone(),
+                            session_id,
                         )
                     };
                     return Ok(json!({
@@ -2912,6 +2963,7 @@ async fn execute_single_tool(
                     &format!("Call external MCP tool '{target_key}'"),
                     server_name,
                     vec![tool_name.to_string()],
+                    session_id,
                 );
                 return Ok(json!({
                     "status": "pending",
@@ -3075,7 +3127,7 @@ async fn execute_single_tool(
                 .access
                 .lock()
                 .unwrap()
-                .add_request(kind, &final_target, &final_reason, &program, task_args);
+                .add_request(kind, &final_target, &final_reason, &program, task_args, session_id);
             Ok(json!({
                 "status": "pending",
                 "requestId": req.id,
@@ -3440,9 +3492,10 @@ mod edit_hint_tests {
     #[test]
     fn access_store_deduplicates_and_tracks_read_only_overrides() {
         let mut store = AccessStore::default();
-        let r1 = store.add_request("read_only_override", "KANBAN.md", "update", "", vec![]);
-        let r2 = store.add_request("read_only_override", "kanban.md", "update again", "", vec![]);
+        let r1 = store.add_request("read_only_override", "KANBAN.md", "update", "", vec![], "sess-a");
+        let r2 = store.add_request("read_only_override", "kanban.md", "update again", "", vec![], "sess-b");
         assert_eq!(r1.id, r2.id);
+        assert_eq!(r1.session_id, "sess-a");
         assert_eq!(store.requests.len(), 1);
         store.decide(&r1.id, "session", "", Path::new("."));
         assert_eq!(store.approved_read_only_overrides.len(), 1);
