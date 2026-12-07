@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.15.0] - 2026-12-07
+
+### Added
+
+**Plain words**:
+- **Unthrottled Live Studio — Spatial Minimap & Multi-Root Tree**: when an agent leaves the project folder (shared `@` folders, host PC paths with jail disabled, web fetches, or Computer Use / external MCP tools), Studio now reveals a compact spatial minimap (`Project <-> Host PC <-> Web <-> Desktop / MCP`) with crossing animations and dynamically unfolds **Shared (`@`)** and **Outside project (PC)** branches inside the file tree, populated with explored directory entries.
+- **Adaptive Live Preview**: replaced the static HTML-only preview with a multi-source monitor (`Auto / Capture / Server / File / HTML`) that automatically switches between live Computer Use / browser captures (with animated `[x, y]` click pins), detected local dev servers (`localhost:<port>`), contextual file previews (Markdown, formatted JSON, images & SVG), and static HTML pages.
+- **Unthrottled Burst Animations & Distinct Multi-Chat Sessions**: consecutive read bursts now fan out in parallel across the tree with compressed pacing instead of snapping off animations; separate chats from the same AI client (e.g. two Gemini tabs on the same project) stay distinct with stable numbering, per-chat zone badges, and double-click local renaming.
+- **Unmistakable Per-Project Settings Scope**: editing a specific project's settings now shows a slim sticky amber banner with the project name, full path, override counter, 1-click **Back to global** button, top-bar tab pill, per-group override counters, and inline `Global: <value>` reference chips on every overridden field.
+
+**Technical**:
+- Extended `rust/src/scene.rs`, `rust/src/tools.rs`, `rust/src/server.rs`, and `rust/src/ui.rs` with path zone classification (`project`/`shared`/`host`), `ext`/`web`/`meta` scene events, local dev server URL detection, capture metadata extraction, and read-only-safe `/api/scene-capture` & `/api/scene-raw` endpoints.
+- Preserved distinct chat sessions per `sessionId` in `rust/src/mcp.rs` (`SessionHub::list_sessions`) with `lastTool`/`lastTarget`/`lastZone` tracking.
+- Added hybrid spatial minimap, multi-root tree zones, parallel read fan-out, adaptive preview renderer, activity deduplication, chat aliases, and sticky per-project Settings banner across `interface/index.html`, `interface/app.css`, `interface/app.js`, and `interface/textes.json`.
+
+### Fixed
+
+**Plain words**:
+- **Accurate Terminal status & Windows accents**: failed shell commands (`Exit code != 0`) now show `ERR` in red instead of green `OK`, and Windows `cmd.exe` OEM output (CP850) decodes accented characters cleanly without replacement diamonds.
+- **Portrait, Square & Multi-Studio layout fixes**: fixed empty Multi-Studio editor panes when reading line ranges outside the initial chunk, hid duplicate narrow tabs in Multi mode, improved portrait tile stacking and inspector tab truncation, and kept the autonomous cursor below the live strip.
+- **Settings reliability**: fixed comma-separated rule lists (`blockedCommands`, `skillDirs`, `blockedPaths`, etc.) splitting on spaces, accepted project-relative paths for `rules.instructionsFile`, prevented numeric coercion in text settings, hid global Restore when editing a project, and preserved scroll position on project auto-save.
+
+**Technical**:
+- Added `decode_shell_bytes` (UTF-8 with Windows CP850 fallback) in `rust/src/jobs.rs` and exit-code parsing in `rust/src/tools.rs`.
+- Added `split_comma_list` and project-relative `rules.instructionsFile` validation in `rust/src/ui.rs`, plus unit tests in `rust/src/scene.rs` and `rust/src/ui.rs` and E2E tests in `test-rust.js`.
+
 ## [3.14.0] - 2026-12-06
 
 ### Added

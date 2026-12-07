@@ -21,7 +21,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::config::{
-    activity_file, add_recent_project, admin_file, display_path, load_or_create_token,
+    activity_file, add_recent_project, admin_file, captures_dir, display_path, load_or_create_token,
     random_hex, save_config_patch, slugify_folder, write_atomic, AdminRecord, APP_VERSION,
 };
 use crate::history::load_changes;
@@ -30,8 +30,9 @@ use crate::mcp::{handle_rpc, SessionHub, DEFAULT_PROTOCOL_VERSION};
 use crate::preview::start_preview_server;
 use crate::sandbox::docker_bin;
 use crate::scene::{
-    choose_preview_entry, list_project_files, pre_render_event, read_scene_file_window,
-    SceneLog, SCENE_FILE_DEFAULT_LIMIT, TREE_MAX,
+    choose_preview_entry, image_mime_for_ext, list_project_files, list_recent_captures,
+    pre_render_event, read_scene_file_window, resolve_capture_file, SceneLog,
+    SCENE_FILE_DEFAULT_LIMIT, TREE_MAX,
 };
 use crate::security::{
     host_allowed, is_loopback_host, is_secret_rel_path, rel_of, resolve_read, safe_equal,
@@ -947,6 +948,21 @@ async fn handle_admin(
             out.insert("sessions".into(), json!(sessions));
             out.insert("apercu".into(), json!(apercu));
             out.insert("apercuErreur".into(), json!(""));
+            out.insert(
+                "skipJail".into(),
+                json!(*state.tool_ctx.skip_jail.read().unwrap()),
+            );
+            let ro_keys: Vec<String> = {
+                let ro = state.tool_ctx.current_read_only_folders();
+                let mut ks: Vec<String> = ro.keys().cloned().collect();
+                ks.sort();
+                ks
+            };
+            out.insert("roFolders".into(), json!(ro_keys));
+            let caps = list_recent_captures(&captures_dir(), 8);
+            if !caps.is_empty() {
+                out.insert("captures".into(), json!(caps));
+            }
 
             if want_tree {
                 let root = state.tool_ctx.project_root.read().unwrap().clone();
@@ -1012,6 +1028,66 @@ async fn handle_admin(
             .await
             .unwrap_or_else(|_| json!({ "ok": false, "texte": null }));
             Json(res).into_response()
+        }
+        (Method::GET, "/api/scene-capture") => {
+            let name = query.get("name").map(|s| s.as_str()).unwrap_or("");
+            let Some(full) = resolve_capture_file(&captures_dir(), name) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("png");
+            let mime = image_mime_for_ext(ext).unwrap_or("image/png");
+            match tokio::fs::read(&full).await {
+                Ok(bytes) => (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store"),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                    bytes,
+                )
+                    .into_response(),
+                Err(_) => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        (Method::GET, "/api/scene-raw") => {
+            let rel = query.get("path").map(|s| s.as_str()).unwrap_or("").trim().to_string();
+            if rel.is_empty() || is_secret_rel_path(&rel) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let root = state.tool_ctx.project_root.read().unwrap().clone();
+            let ro_folders = state.tool_ctx.current_read_only_folders();
+            let skip_jail = *state.tool_ctx.skip_jail.read().unwrap();
+            let Ok(abs) = resolve_read(&root, &ro_folders, &rel, skip_jail) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let shown = rel_of(&root, &ro_folders, &abs);
+            if is_secret_rel_path(&shown) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let Some(mime) = image_mime_for_ext(ext) else {
+                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            };
+            let Ok(meta) = tokio::fs::metadata(&abs).await else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            if !meta.is_file() || meta.len() > 10 * 1024 * 1024 {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            match tokio::fs::read(&abs).await {
+                Ok(bytes) => (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store"),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                    bytes,
+                )
+                    .into_response(),
+                Err(_) => StatusCode::NOT_FOUND.into_response(),
+            }
         }
         (Method::GET, "/api/access-requests") => {
             let list = state.tool_ctx.access.lock().unwrap().requests.clone();

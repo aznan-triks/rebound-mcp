@@ -606,6 +606,134 @@ pub fn choose_preview_entry(files: &[String]) -> String {
     pages.first().map(|s| (*s).clone()).unwrap_or_default()
 }
 
+/// Classifies a display path into its spatial zone: "project", "shared" (@folder), or "host" (outside project).
+pub fn classify_path_zone(shown: &str) -> &'static str {
+    let s = shown.trim();
+    if s.starts_with('@') {
+        return "shared";
+    }
+    let b = s.as_bytes();
+    if s.starts_with('/')
+        || s.starts_with("//")
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+    {
+        return "host";
+    }
+    "project"
+}
+
+/// Detects a non-zero exit code prefix (`Exit code: N`) in command output.
+pub fn parse_exit_code(text: &str) -> Option<i32> {
+    let first = text.lines().next()?.trim();
+    let rest = first.strip_prefix("Exit code:")?.trim();
+    rest.parse::<i32>().ok()
+}
+
+/// Detects a local HTTP dev server URL (`http://localhost:...` or `http://127.0.0.1:...`) in shell output.
+pub fn detect_local_server_url(text: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]):(\d{2,5})(?:/[^\s"'<>)\]]*)?"#).unwrap()
+    });
+    for m in re.find_iter(text) {
+        let raw = m.as_str().trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'));
+        let normalized = raw
+            .replace("http://0.0.0.0:", "http://127.0.0.1:")
+            .replace("https://0.0.0.0:", "https://127.0.0.1:");
+        return Some(normalized);
+    }
+    None
+}
+
+/// Extracts `(filename, dims)` from a saved capture marker `[image ..., saved: .../file.png]`.
+pub fn extract_capture_meta(text: &str) -> Option<(String, String)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"\[image\s+[^\],\s]+(?:\s+(\d+x\d+))?,\s*\d+\s*bytes,\s*saved:\s*([^\]]+)\]"#).unwrap()
+    });
+    let caps = re.captures(text)?;
+    let dims = caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
+    let saved_raw = caps.get(2)?.as_str().trim();
+    let fname = Path::new(saved_raw).file_name()?.to_string_lossy().into_owned();
+    if fname.is_empty() {
+        None
+    } else {
+        Some((fname, dims))
+    }
+}
+
+/// Validates and resolves a capture filename inside `capture_root` (no traversal).
+pub fn resolve_capture_file(capture_root: &Path, name: &str) -> Option<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return None;
+    }
+    let ext = trimmed.rsplit('.').next()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        return None;
+    }
+    let full = capture_root.join(trimmed);
+    if full.is_file() {
+        Some(full)
+    } else {
+        None
+    }
+}
+
+/// Returns the most recently modified capture files in `capture_root`.
+pub fn list_recent_captures(capture_root: &Path, limit: usize) -> Vec<Value> {
+    let Ok(rd) = fs::read_dir(capture_root) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(std::time::SystemTime, String, u64)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
+            continue;
+        };
+        let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            items.push((mtime, name, meta.len()));
+        }
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items
+        .into_iter()
+        .take(limit)
+        .map(|(_, name, size)| json!({ "name": name, "size": size }))
+        .collect()
+}
+
+pub fn image_mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
 /// Pre-computes diff, windowing, stats, and syntax-highlighted HTML in Rust for Studio (`pre=1`),
 /// eliminating heavy JS LCS/regex work and shrinking WebView2 heap pressure.
 pub fn pre_render_event(ev: &Value, context: usize) -> Value {
@@ -621,7 +749,7 @@ pub fn pre_render_event(ev: &Value, context: usize) -> Value {
             let avant = obj.get("avant").and_then(|v| v.as_str());
             let apres = obj.get("apres").and_then(|v| v.as_str());
             let mut out = Map::new();
-            for k in ["seq", "ts", "type", "outil", "chemin", "existe", "erreur", "changeId", "sessionId"] {
+            for k in ["seq", "ts", "type", "outil", "chemin", "zone", "existe", "erreur", "changeId", "sessionId"] {
                 if let Some(v) = obj.get(k) {
                     out.insert(k.into(), v.clone());
                 }
@@ -672,7 +800,10 @@ pub fn pre_render_event(ev: &Value, context: usize) -> Value {
         }
         "lu" => {
             let mut out = Map::new();
-            for k in ["seq", "ts", "type", "outil", "chemin", "ok", "debut", "fin", "motif", "sessionId"] {
+            for k in [
+                "seq", "ts", "type", "outil", "chemin", "zone", "ok", "debut", "fin", "motif",
+                "isDir", "entrees", "sessionId",
+            ] {
                 if let Some(v) = obj.get(k) {
                     out.insert(k.into(), v.clone());
                 }
@@ -774,6 +905,18 @@ pub fn read_scene_file_window(
         }
     };
     if probe[..probe_n].contains(&0) {
+        let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if let Some(mime) = image_mime_for_ext(ext) {
+            return json!({
+                "ok": false,
+                "texte": null,
+                "raison": "binary",
+                "isImage": true,
+                "mime": mime,
+                "taille": size,
+                "existe": true
+            });
+        }
         return json!({ "ok": false, "texte": null, "raison": "binary", "taille": size, "existe": true });
     }
     if let Err(e) = file.seek(SeekFrom::Start(0)) {
@@ -1019,6 +1162,42 @@ mod tests {
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["seq"], 5);
         assert_eq!(saved["events"].as_array().unwrap().len(), 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zone_exit_code_dev_url_and_capture_helpers() {
+        assert_eq!(classify_path_zone("src/main.rs"), "project");
+        assert_eq!(classify_path_zone("@docs/readme.md"), "shared");
+        assert_eq!(classify_path_zone("X:/work/notes.txt"), "host");
+        assert_eq!(classify_path_zone("/etc/hosts"), "host");
+
+        assert_eq!(parse_exit_code("Exit code: 1\n\nerror"), Some(1));
+        assert_eq!(parse_exit_code("Exit code: 0\n\nok"), Some(0));
+        assert_eq!(parse_exit_code("Started job-1"), None);
+
+        assert_eq!(
+            detect_local_server_url("Local: http://localhost:5173/app ready"),
+            Some("http://localhost:5173/app".to_string())
+        );
+        assert_eq!(
+            detect_local_server_url("Listening on http://0.0.0.0:3000."),
+            Some("http://127.0.0.1:3000".to_string())
+        );
+
+        let cap_txt = "[image image/png 1280x720, 42000 bytes, saved: /tmp/captures/cua_123.png]";
+        assert_eq!(
+            extract_capture_meta(cap_txt),
+            Some(("cua_123.png".to_string(), "1280x720".to_string()))
+        );
+
+        let dir = std::env::temp_dir().join(format!("rebound-cap-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("shot_1.png");
+        fs::write(&p, b"\x89PNG").unwrap();
+        assert!(resolve_capture_file(&dir, "shot_1.png").is_some());
+        assert!(resolve_capture_file(&dir, "../shot_1.png").is_none());
+        assert!(resolve_capture_file(&dir, "shot_1.txt").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

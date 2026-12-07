@@ -40,6 +40,7 @@
       <button type="button" role="tab" data-onglet="reglages" aria-selected="false">
         <span class="tab-ico" aria-hidden="true">⚙</span>
         <span data-t="ui.tab.settings">Settings</span>
+        <span class="tab-badge tab-badge-proj" id="badge-reglages-proj" hidden></span>
       </button>
     </nav>
 
@@ -298,6 +299,40 @@
       <!-- Full-width live tool activity strip -->
       <div class="direct direct-studio si-mcp" id="mcp-direct"></div>
 
+      <!-- Hybrid spatial minimap: Project <-> Shared / PC <-> Web <-> Desktop / MCP -->
+      <div class="studio-map" id="studio-map" hidden data-zone="project">
+        <div class="studio-map-nodes" role="list" data-t-aria-label="ui.studio.map_label" aria-label="Active zones">
+          <div class="map-node actif" data-map-zone="project" role="listitem">
+            <span class="map-ico" aria-hidden="true">📁</span>
+            <span class="map-lbl" data-t="ui.studio.zone_project">Project</span>
+            <span class="map-dots" data-map-dots="project"></span>
+          </div>
+          <span class="map-link" data-map-link="host" aria-hidden="true"></span>
+          <div class="map-node" data-map-zone="host" role="listitem">
+            <span class="map-ico" aria-hidden="true">💻</span>
+            <span class="map-lbl" data-t="ui.studio.zone_host">Host PC</span>
+            <span class="map-dots" data-map-dots="host"></span>
+          </div>
+          <span class="map-link" data-map-link="web" aria-hidden="true"></span>
+          <div class="map-node" data-map-zone="web" role="listitem">
+            <span class="map-ico" aria-hidden="true">🌐</span>
+            <span class="map-lbl" data-t="ui.studio.zone_web">Web</span>
+            <span class="map-dots" data-map-dots="web"></span>
+          </div>
+          <span class="map-link" data-map-link="ext" aria-hidden="true"></span>
+          <div class="map-node" data-map-zone="ext" role="listitem">
+            <span class="map-ico" aria-hidden="true">🖥</span>
+            <span class="map-lbl" data-t="ui.studio.zone_ext">Desktop / MCP</span>
+            <span class="map-dots" data-map-dots="ext"></span>
+          </div>
+        </div>
+        <div class="studio-map-trail">
+          <span class="map-crossing-pill" id="studio-map-crossing" hidden data-t="ui.studio.zone_crossing">Outside project</span>
+          <span class="map-target" id="studio-map-target"></span>
+          <button type="button" class="mini-btn mini-ico" id="studio-map-close" data-t-title="ui.studio.map_toggle_title" title="Show or hide the spatial zone minimap">×</button>
+        </div>
+      </div>
+
       <!-- Compact / Portrait Studio pane switcher (shown automatically on narrow, square & portrait windows) -->
       <div class="studio-narrow-tabs" id="studio-narrow-tabs" role="tablist" hidden>
         <button type="button" role="tab" class="studio-narrow-tab" data-narrow-pane="editor" aria-selected="true" data-t="ui.studio.pane_editor">Code</button>
@@ -400,11 +435,18 @@
             </div>
 
             <div class="insp-panneau" data-insp-panneau="apercu" hidden>
+              <div class="apercu-modes" id="apercu-modes" role="tablist">
+                <button type="button" class="mini-btn seg-btn" data-apercu-mode="auto" aria-pressed="true" data-t="ui.studio.preview_mode_auto">Auto</button>
+                <button type="button" class="mini-btn seg-btn" data-apercu-mode="capture" aria-pressed="false" data-t="ui.studio.preview_mode_capture">Capture</button>
+                <button type="button" class="mini-btn seg-btn" data-apercu-mode="server" aria-pressed="false" data-t="ui.studio.preview_mode_server">Server</button>
+                <button type="button" class="mini-btn seg-btn" data-apercu-mode="file" aria-pressed="false" data-t="ui.studio.preview_mode_file">File</button>
+                <button type="button" class="mini-btn seg-btn" data-apercu-mode="html" aria-pressed="false" data-t="ui.studio.preview_mode_html">HTML</button>
+              </div>
               <div class="apercu-barre">
                 <span class="apercu-nom doux" id="apercu-nom" data-t="ui.studio.preview">Preview</span>
                 <span class="apercu-statut" id="apercu-statut" hidden></span>
                 <div class="mini-actions">
-                  <div class="seg-group" role="group">
+                  <div class="seg-group" id="apercu-vp-group" role="group">
                     <button type="button" class="mini-btn seg-btn mini-ico" data-vp="desktop" aria-pressed="true" data-t-title="ui.studio.viewport_desktop" title="Desktop">🖥</button>
                     <button type="button" class="mini-btn seg-btn mini-ico" data-vp="tablet" aria-pressed="false" data-t-title="ui.studio.viewport_tablet" title="Tablet">▭</button>
                     <button type="button" class="mini-btn seg-btn mini-ico" data-vp="mobile" aria-pressed="false" data-t-title="ui.studio.viewport_mobile" title="Mobile">▯</button>
@@ -414,7 +456,15 @@
                 </div>
               </div>
               <div class="apercu-corps" id="apercu-corps">
-                <p class="doux apercu-vide" id="apercu-vide" data-t="ui.studio.preview_empty">No HTML page detected in this project.</p>
+                <p class="doux apercu-vide" id="apercu-vide" data-t="ui.studio.preview_empty_adaptive">No active capture, local server, renderable file, or HTML page yet.</p>
+                <div class="apercu-capture-wrap" id="apercu-capture-wrap" hidden>
+                  <div class="apercu-capture-stage" id="apercu-capture-stage">
+                    <img class="apercu-capture-img" id="apercu-capture-img" alt="">
+                    <div class="apercu-click-pin" id="apercu-click-pin" hidden></div>
+                  </div>
+                  <div class="apercu-capture-meta" id="apercu-capture-meta"></div>
+                </div>
+                <div class="apercu-rich" id="apercu-rich" hidden></div>
                 <iframe class="apercu-frame" id="apercu-frame" hidden sandbox="allow-scripts allow-forms allow-same-origin" data-t-title="ui.studio.preview_title" title="Site preview"></iframe>
               </div>
             </div>
@@ -617,22 +667,32 @@
     </div>
   </section>
 
-  <!-- Settings: searchable grouped cards + flat jump pills + sticky save bar -->
-  <section class="panneau" data-panneau="reglages" hidden>
-    <div class="carte barre-reglages">
-      <div class="reglages-scope-bar">
-        <label class="reglages-scope-pick">
-          <span class="doux" data-t="ui.settings.scope_label">Scope</span>
-          <select id="select-scope-projet" aria-label="Scope"></select>
-        </label>
-        <span id="scope-override-pill" class="badge-mode" hidden></span>
-        <label class="perm-auto-lbl" id="wrap-filtre-modifies" hidden>
-          <input type="checkbox" id="cb-filtre-modifies">
-          <span data-t="ui.settings.only_overridden">Overridden only</span>
-        </label>
-        <button type="button" class="mini-btn" id="btn-reset-all-projet" hidden data-t="ui.settings.reset_all_project">Reset all</button>
+  <!-- Settings: sticky scope banner + searchable grouped cards + flat jump pills -->
+  <section class="panneau" data-panneau="reglages" id="panneau-reglages" hidden>
+    <div class="carte reglages-scope-banner" id="reglages-scope-banner" data-scope="global">
+      <div class="reglages-scope-head">
+        <div class="reglages-scope-id">
+          <span class="reglages-scope-badge" id="scope-mode-badge" data-t="ui.settings.scope_badge_global">Global</span>
+          <strong class="reglages-scope-title" id="scope-banner-title" data-t="ui.settings.scope_global">Global (defaults)</strong>
+          <span class="reglages-scope-path doux" id="scope-banner-path" hidden></span>
+        </div>
+        <div class="reglages-scope-controls">
+          <label class="reglages-scope-pick">
+            <span class="doux" data-t="ui.settings.scope_label">Scope</span>
+            <select id="select-scope-projet" aria-label="Scope"></select>
+          </label>
+          <span id="scope-override-pill" class="badge-mode" hidden></span>
+          <button type="button" class="mini-btn" id="btn-scope-global" hidden data-t="ui.settings.back_to_global">← Global</button>
+          <label class="perm-auto-lbl" id="wrap-filtre-modifies" hidden>
+            <input type="checkbox" id="cb-filtre-modifies">
+            <span data-t="ui.settings.only_overridden">Overridden only</span>
+          </label>
+          <button type="button" class="mini-btn danger" id="btn-reset-all-projet" hidden data-t="ui.settings.reset_all_project">Reset all</button>
+        </div>
       </div>
       <p id="scope-hint" class="doux reglages-scope-hint" data-t="ui.settings.scope_hint_global">These defaults apply to every project unless overridden per project.</p>
+    </div>
+    <div class="carte barre-reglages">
       <div class="reglages-project-tools" id="reglages-project-tools">
         <div class="reglages-presets">
           <span class="doux" data-t="ui.settings.presets_label">Quick presets:</span>
@@ -658,7 +718,7 @@
           <span id="bandeau-non-enregistre" class="pill-unsaved" hidden data-t="ui.settings.unsaved">Saving pending changes…</span>
           <button type="button" class="mini-btn" id="btn-reglages-deplier" data-t="ui.settings.expand_all">Expand all</button>
           <button type="button" class="mini-btn" id="btn-reglages-replier" data-t="ui.settings.collapse_all">Collapse all</button>
-          <button type="button" class="mini-btn" data-action="restaurer" data-t="ui.settings.restore">Restore initial settings</button>
+          <button type="button" class="mini-btn" id="btn-restaurer-global" data-action="restaurer" data-t="ui.settings.restore">Restore initial settings</button>
         </div>
       </div>
       <div class="reglages-sauts" id="reglages-sauts"></div>

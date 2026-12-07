@@ -31,7 +31,10 @@ use crate::jobs::{
 use crate::lsp::LspHub;
 use crate::mcp::SessionHub;
 use crate::mcp_hub::{effective_tool_policy, is_tool_allowed_by_config, ExternalMcpHub};
-use crate::scene::{read_scene_text, SceneLog};
+use crate::scene::{
+    classify_path_zone, detect_local_server_url, extract_capture_meta, parse_exit_code,
+    read_scene_text, SceneLog,
+};
 use crate::security::{
     assert_command_allowed, assert_host_git_safe, assert_host_git_safe_managed_worktree,
     assert_not_git_internal, assert_read_allowed, assert_write_allowed, is_path_blocked_by_rules,
@@ -652,6 +655,67 @@ pub async fn execute_tool_rich(
     res.map(|text| ToolOutput { text, images })
 }
 
+fn extract_click_coords(call_args: &Value) -> Option<Value> {
+    let x = call_args.get("x").and_then(|v| v.as_f64());
+    let y = call_args.get("y").and_then(|v| v.as_f64());
+    if let (Some(xv), Some(yv)) = (x, y) {
+        return Some(json!({ "x": xv, "y": yv }));
+    }
+    if let Some(arr) = call_args.get("coordinate").and_then(|v| v.as_array()) {
+        if arr.len() >= 2 {
+            if let (Some(xv), Some(yv)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                return Some(json!({ "x": xv, "y": yv }));
+            }
+        }
+    }
+    None
+}
+
+fn parse_listed_entries(name: &str, shown: &str, text: &str) -> Vec<String> {
+    let base = shown.trim_end_matches('/');
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('[')
+            || trimmed.starts_with("Showing ")
+            || trimmed.starts_with("No ")
+        {
+            continue;
+        }
+        let cleaned = trimmed
+            .strip_prefix("[dir] ")
+            .or_else(|| trimmed.strip_prefix("[file] "))
+            .or_else(|| trimmed.strip_prefix("d "))
+            .or_else(|| trimmed.strip_prefix("- "))
+            .unwrap_or(trimmed)
+            .trim();
+        let entry = cleaned.split(" (").next().unwrap_or(cleaned).trim();
+        if entry.is_empty() || entry == "." || entry == ".." {
+            continue;
+        }
+        let is_dir = trimmed.starts_with("[dir]") || entry.ends_with('/');
+        let norm = entry.trim_end_matches('/').replace('\\', "/");
+        if norm.is_empty() {
+            continue;
+        }
+        let full = if name == "list_directory" && !base.is_empty() && base != "." {
+            if norm.starts_with(base) {
+                norm
+            } else {
+                format!("{base}/{norm}")
+            }
+        } else {
+            norm
+        };
+        out.push(if is_dir { format!("{full}/") } else { full });
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    out
+}
+
 fn record_scene_call(
     ctx: &ToolContext,
     name: &str,
@@ -662,12 +726,17 @@ fn record_scene_call(
     session_id: &str,
 ) {
     if is_shell_tool(name) && (name == "execute_command" || name == "start_job") {
+        let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        let exit_code = if name == "execute_command" {
+            parse_exit_code(text)
+        } else {
+            None
+        };
+        let cmd_ok = ok && exit_code.map(|c| c == 0).unwrap_or(true);
         let mut ev = Map::new();
         ev.insert("type".into(), json!("cmd"));
-        ev.insert(
-            "commande".into(),
-            json!(args.get("command").and_then(|v| v.as_str()).unwrap_or("")),
-        );
+        ev.insert("zone".into(), json!("project"));
+        ev.insert("commande".into(), json!(cmd_str));
         let tail: String = text
             .chars()
             .rev()
@@ -677,9 +746,156 @@ fn record_scene_call(
             .rev()
             .collect();
         ev.insert("sortie".into(), json!(tail));
+        ev.insert("ok".into(), json!(cmd_ok));
+        if let Some(code) = exit_code {
+            ev.insert("exitCode".into(), json!(code));
+        }
+        if let Some(dev_url) = detect_local_server_url(text) {
+            ev.insert("devUrl".into(), json!(dev_url));
+        }
+        if !session_id.is_empty() {
+            ev.insert("sessionId".into(), json!(session_id));
+            ctx.hub
+                .lock()
+                .unwrap()
+                .set_session_activity(session_id, name, cmd_str, "project");
+        }
+        ctx.scene.lock().unwrap().push(ev);
+        return;
+    }
+
+    if matches!(name, "ext_call" | "ext_search") {
+        let server = args.get("server").and_then(|v| v.as_str()).unwrap_or("");
+        let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or(name);
+        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        let call_args = args.get("arguments").unwrap_or(&Value::Null);
+        let target_lbl = if !server.is_empty() && name == "ext_call" {
+            format!("{server}/{tool}")
+        } else if !query.is_empty() {
+            query.to_string()
+        } else {
+            name.to_string()
+        };
+        let mut ev = Map::new();
+        ev.insert("type".into(), json!("ext"));
+        ev.insert("zone".into(), json!("ext"));
+        ev.insert("outil".into(), json!(name));
+        ev.insert("server".into(), json!(server));
+        ev.insert("tool".into(), json!(tool));
+        ev.insert("cible".into(), json!(target_lbl));
+        ev.insert("ok".into(), json!(ok));
+        if !query.is_empty() {
+            ev.insert("query".into(), json!(query));
+        }
+        if let Some((cap_name, dims)) = extract_capture_meta(text) {
+            ev.insert("capture".into(), json!(cap_name));
+            if !dims.is_empty() {
+                ev.insert("dims".into(), json!(dims));
+            }
+        }
+        if let Some(click) = extract_click_coords(call_args) {
+            ev.insert("click".into(), click);
+        }
+        if let Some(url) = call_args.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            ev.insert("url".into(), json!(url));
+        }
+        let summary: String = text.chars().take(260).collect();
+        ev.insert("summary".into(), json!(summary));
+        if !session_id.is_empty() {
+            ev.insert("sessionId".into(), json!(session_id));
+            ctx.hub
+                .lock()
+                .unwrap()
+                .set_session_activity(session_id, name, &target_lbl, "ext");
+        }
+        ctx.scene.lock().unwrap().push(ev);
+        return;
+    }
+
+    if name == "fetch_url" {
+        let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let method = args
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("GET")
+            .to_ascii_uppercase();
+        let mut ev = Map::new();
+        ev.insert("type".into(), json!("web"));
+        ev.insert("zone".into(), json!("web"));
+        ev.insert("outil".into(), json!(name));
+        ev.insert("url".into(), json!(url));
+        ev.insert("method".into(), json!(method));
+        ev.insert("ok".into(), json!(ok));
+        let summary: String = text.chars().take(240).collect();
+        ev.insert("summary".into(), json!(summary));
+        if !session_id.is_empty() {
+            ev.insert("sessionId".into(), json!(session_id));
+            ctx.hub
+                .lock()
+                .unwrap()
+                .set_session_activity(session_id, name, url, "web");
+        }
+        ctx.scene.lock().unwrap().push(ev);
+        return;
+    }
+
+    if matches!(
+        name,
+        "git_status"
+            | "git_diff"
+            | "git_commit"
+            | "git_push"
+            | "code_intel"
+            | "plan_manage"
+            | "use_skill"
+            | "list_skills"
+            | "run_task"
+            | "set_project"
+            | "request_access"
+    ) {
+        let zone = match name {
+            "git_status" | "git_diff" | "git_commit" | "git_push" => "git",
+            "code_intel" => "lsp",
+            "plan_manage" => "plan",
+            "use_skill" | "list_skills" => "skill",
+            "run_task" => "task",
+            _ => "host",
+        };
+        let cible = match name {
+            "code_intel" => {
+                let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if p.is_empty() { act.to_string() } else { format!("{act} · {p}") }
+            }
+            "plan_manage" => {
+                let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let g = args.get("goal").or_else(|| args.get("title")).and_then(|v| v.as_str()).unwrap_or("");
+                if g.is_empty() { act.to_string() } else { format!("{act}: {g}") }
+            }
+            "use_skill" | "run_task" => args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            "list_skills" => args.get("query").and_then(|v| v.as_str()).unwrap_or("*").to_string(),
+            "git_commit" => args.get("message").and_then(|v| v.as_str()).unwrap_or("commit").chars().take(72).collect(),
+            "set_project" => args.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            "request_access" => {
+                let k = args.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let t = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                format!("{k}: {t}")
+            }
+            _ => args.get("path").or_else(|| args.get("repo")).and_then(|v| v.as_str()).unwrap_or(".").to_string(),
+        };
+        let mut ev = Map::new();
+        ev.insert("type".into(), json!("meta"));
+        ev.insert("zone".into(), json!(zone));
+        ev.insert("outil".into(), json!(name));
+        ev.insert("cible".into(), json!(cible));
+        ev.insert("detail".into(), json!(text.chars().take(200).collect::<String>()));
         ev.insert("ok".into(), json!(ok));
         if !session_id.is_empty() {
             ev.insert("sessionId".into(), json!(session_id));
+            ctx.hub
+                .lock()
+                .unwrap()
+                .set_session_activity(session_id, name, &cible, zone);
         }
         ctx.scene.lock().unwrap().push(ev);
         return;
@@ -689,6 +905,7 @@ fn record_scene_call(
         return;
     }
     let (_, root, _) = ctx.session_roots(session_id);
+    let ro_folders = ctx.current_read_only_folders();
     let include_content = ok && (name == "read_file" || name == "read_files");
     let paths: Vec<String> = if let Some(arr) = args.get("paths").and_then(|v| v.as_array()) {
         arr.iter()
@@ -704,15 +921,17 @@ fn record_scene_call(
     };
 
     for raw in paths {
-        let resolved = resolve_read(&root, &ctx.current_read_only_folders(), &raw, skip_jail).ok();
+        let resolved = resolve_read(&root, &ro_folders, &raw, skip_jail).ok();
         let shown = resolved
             .as_ref()
-            .map(|abs| rel_of(&root, &ctx.current_read_only_folders(), abs))
+            .map(|abs| rel_of(&root, &ro_folders, abs))
             .unwrap_or(raw);
+        let zone = classify_path_zone(&shown);
         let mut ev = Map::new();
         ev.insert("type".into(), json!("lu"));
         ev.insert("outil".into(), json!(name));
         ev.insert("chemin".into(), json!(shown));
+        ev.insert("zone".into(), json!(zone));
         ev.insert("ok".into(), json!(ok));
         if name == "read_file" {
             if let Some(off) = args.get("offset").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
@@ -722,9 +941,27 @@ fn record_scene_call(
                 }
             }
         }
+        if name == "search_files" {
+            if let Some(q) = args.get("query").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                ev.insert("motif".into(), json!(q));
+            }
+        } else if name == "find_files" {
+            if let Some(p) = args.get("pattern").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                ev.insert("motif".into(), json!(p));
+            }
+        }
+        if ok && matches!(name, "list_directory" | "find_files") {
+            if name == "list_directory" {
+                ev.insert("isDir".into(), json!(true));
+            }
+            let entrees = parse_listed_entries(name, &shown, text);
+            if !entrees.is_empty() {
+                ev.insert("entrees".into(), json!(entrees));
+            }
+        }
         if include_content {
             if let Some(abs) = &resolved {
-                let (txt, _) = read_scene_text(&root, &ctx.current_read_only_folders(), abs);
+                let (txt, _) = read_scene_text(&root, &ro_folders, abs);
                 if let Some(t) = txt {
                     ev.insert("contenu".into(), json!(t));
                 }
@@ -732,6 +969,10 @@ fn record_scene_call(
         }
         if !session_id.is_empty() {
             ev.insert("sessionId".into(), json!(session_id));
+            ctx.hub
+                .lock()
+                .unwrap()
+                .set_session_activity(session_id, name, &shown, zone);
         }
         ctx.scene.lock().unwrap().push(ev);
     }
@@ -892,13 +1133,17 @@ where
 
     let id = record_change(&root, tool, summary, steps, session_id)?;
 
+    let ro_folders = ctx.current_read_only_folders();
     let mut scene = ctx.scene.lock().unwrap();
     for (abs, (before_txt, before_err)) in uniques.iter().zip(before.into_iter()) {
-        let (after_txt, after_err) = read_scene_text(&root, &ctx.current_read_only_folders(), abs);
+        let (after_txt, after_err) = read_scene_text(&root, &ro_folders, abs);
+        let shown = rel_of(&root, &ro_folders, abs);
+        let zone = classify_path_zone(&shown);
         let mut ev = Map::new();
         ev.insert("type".into(), json!("ecrit"));
         ev.insert("outil".into(), json!(tool));
-        ev.insert("chemin".into(), json!(rel_of(&root, &ctx.current_read_only_folders(), abs)));
+        ev.insert("chemin".into(), json!(shown));
+        ev.insert("zone".into(), json!(zone));
         ev.insert("avant".into(), json!(before_txt));
         ev.insert("apres".into(), json!(after_txt));
         ev.insert("existe".into(), json!(abs.exists()));
@@ -909,6 +1154,10 @@ where
         ev.insert("changeId".into(), json!(id));
         if !session_id.is_empty() {
             ev.insert("sessionId".into(), json!(session_id));
+            ctx.hub
+                .lock()
+                .unwrap()
+                .set_session_activity(session_id, tool, &shown, zone);
         }
         scene.push(ev);
     }
@@ -2979,10 +3228,13 @@ pub fn undo_change_with_scene(ctx: &ToolContext, id: Option<u64>, session_id: &s
             .cloned()
             .unwrap_or_else(|| (None, String::new()));
         let (after_txt, after_err) = read_scene_text(&root, &ro_folders, abs);
+        let shown = rel_of(&root, &ro_folders, abs);
+        let zone = classify_path_zone(&shown);
         let mut ev = Map::new();
         ev.insert("type".into(), json!("ecrit"));
         ev.insert("outil".into(), json!("undo_change"));
-        ev.insert("chemin".into(), json!(rel_of(&root, &ro_folders, abs)));
+        ev.insert("chemin".into(), json!(shown));
+        ev.insert("zone".into(), json!(zone));
         ev.insert("avant".into(), json!(before_txt));
         ev.insert("apres".into(), json!(after_txt));
         ev.insert("existe".into(), json!(abs.exists()));

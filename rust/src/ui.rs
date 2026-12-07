@@ -1100,6 +1100,19 @@ fn split_origin_list(raw: &str) -> Vec<String> {
     out
 }
 
+/// Splits comma/semicolon/newline-separated settings lists while preserving internal spaces
+/// (required for paths like `C:\Program Files\...` and commands like `git push --force`).
+fn split_comma_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| matches!(c, ',' | ';' | '\n' | '\r')) {
+        let s = tok.trim();
+        if !s.is_empty() && !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
 fn configured_ui_string_list(key: &str) -> Vec<String> {
     let cfg = load_config();
     let Some(val) = cfg.get("ui").and_then(|v| v.get(key)) else {
@@ -1316,7 +1329,7 @@ fn ui_security_headers(resp: &mut Response, embed_origins: &str) {
         format!("frame-ancestors 'self' {}", embed_origins.trim())
     };
     let csp = format!(
-        "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-src http://127.0.0.1:* http://localhost:*; media-src 'self' blob:; {ancestors}"
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src http://127.0.0.1:* http://localhost:*; media-src 'self' blob:; {ancestors}"
     );
     if let Ok(val) = csp.parse() {
         resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, val);
@@ -1429,6 +1442,8 @@ async fn handle_ui_request(
                     | "/api/mcp"
                     | "/api/scene"
                     | "/api/scene-file"
+                    | "/api/scene-capture"
+                    | "/api/scene-raw"
                     | "/api/project-icon"
                     | "/api/widgets/summary"
                     | "/api/events"
@@ -1471,6 +1486,8 @@ async fn handle_ui_request(
         "/api/mcp" => handle_ui_mcp(&state, &query, scope == AuthScope::ReadOnly).await,
         "/api/scene" => handle_ui_scene(&state, &query).await,
         "/api/scene-file" => handle_ui_scene_file(&state, &query).await,
+        "/api/scene-capture" => handle_ui_scene_capture(&state, &query).await,
+        "/api/scene-raw" => handle_ui_scene_raw(&state, &query).await,
         "/api/widgets/summary" => handle_ui_widgets_summary(&state, &query).await,
         "/api/events" => handle_ui_events(&state, &query),
         "/api/embed/catalog" => handle_ui_embed_catalog(&state, scope),
@@ -2585,12 +2602,37 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             ) {
                 live_sync_needed = true;
             }
-            let val_to_write = if matches!(rest, "rules.skillDirs" | "rules.mcpConfigFiles" | "rules.blockedPaths" | "rules.readOnlyFiles" | "rules.warnOnRead" | "rules.blockedCommands" | "ui.embedOrigins" | "ui.corsOrigins" | "ui.allowedHosts") {
+            let val_to_write = if matches!(
+                rest,
+                "rules.skillDirs"
+                    | "rules.mcpConfigFiles"
+                    | "rules.blockedPaths"
+                    | "rules.readOnlyFiles"
+                    | "rules.warnOnRead"
+                    | "rules.blockedCommands"
+            ) {
+                let items: Vec<Value> = split_comma_list(&s)
+                    .into_iter()
+                    .map(Value::String)
+                    .collect();
+                Value::Array(items)
+            } else if matches!(rest, "ui.embedOrigins" | "ui.corsOrigins" | "ui.allowedHosts") {
                 let items: Vec<Value> = split_origin_list(&s)
                     .into_iter()
                     .map(Value::String)
                     .collect();
                 Value::Array(items)
+            } else if matches!(
+                rest,
+                "rules.extraInstructions"
+                    | "rules.preToolHook"
+                    | "rules.postToolHook"
+                    | "registre"
+                    | "driveGemini"
+                    | "ui.host"
+                    | "tunnel"
+            ) {
+                Value::String(s.clone())
             } else if rest == "ui.port" {
                 let n = s.trim().parse::<i64>().unwrap_or(-1);
                 if !(0..=65535).contains(&n) || (n > 0 && n < 1024) {
@@ -2636,14 +2678,21 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                     let raw = s.trim();
                     if !raw.is_empty() {
                         let expanded = crate::config::expand_env_vars(raw);
-                        if !std::path::Path::new(&expanded).is_file() {
+                        let p = std::path::Path::new(&expanded);
+                        let exists_direct = p.is_file();
+                        let exists_in_proj = project_path
+                            .as_ref()
+                            .is_some_and(|proj| !p.is_absolute() && proj.join(&expanded).is_file());
+                        if !exists_direct && !exists_in_proj {
                             let lbl = state.t("cfg.instructions_file.label", &[]);
                             errors.push(state.t("err.field_file_not_found", &[("label", lbl), ("path", expanded)]));
                             continue;
                         }
                     }
+                    Value::String(raw.to_string())
+                } else {
+                    parsed_val
                 }
-                parsed_val
             };
             if project_path.is_some() {
                 proj_patch_entries.push((rest.to_string(), val_to_write));
@@ -3231,6 +3280,94 @@ async fn handle_ui_scene_file(state: &UiState, query: &HashMap<String, String>) 
             Err(_) => Json(json!({ "ok": false, "texte": null })).into_response(),
         },
         Err(_) => Json(json!({ "ok": false, "texte": null })).into_response(),
+    }
+}
+
+async fn handle_ui_scene_capture(state: &UiState, query: &HashMap<String, String>) -> Response {
+    let target_port = query
+        .get("port")
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let Some(inst) = state.pick_instance(target_port) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let name = query.get("name").map(|s| s.as_str()).unwrap_or("");
+    if name.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let encoded = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC)
+        .to_string();
+    let url = format!("http://127.0.0.1:{}/api/scene-capture?name={encoded}", inst.port);
+    match state
+        .http_client
+        .get(&url)
+        .header("X-Easy-Mcp-Admin", &inst.admin)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("image/png")
+                .to_string();
+            match resp.bytes().await {
+                Ok(bytes) => (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, ct)],
+                    bytes,
+                )
+                    .into_response(),
+                Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+            }
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn handle_ui_scene_raw(state: &UiState, query: &HashMap<String, String>) -> Response {
+    let target_port = query
+        .get("port")
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let Some(inst) = state.pick_instance(target_port) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let path_q = query.get("path").map(|s| s.as_str()).unwrap_or("");
+    if path_q.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let encoded = percent_encoding::utf8_percent_encode(path_q, percent_encoding::NON_ALPHANUMERIC)
+        .to_string();
+    let url = format!("http://127.0.0.1:{}/api/scene-raw?path={encoded}", inst.port);
+    match state
+        .http_client
+        .get(&url)
+        .header("X-Easy-Mcp-Admin", &inst.admin)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            match resp.bytes().await {
+                Ok(bytes) => (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, ct)],
+                    bytes,
+                )
+                    .into_response(),
+                Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+            }
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -6265,6 +6402,20 @@ mod tests {
         assert!(!m["ui"].as_object().unwrap().contains_key("readOnlyToken"));
         assert_eq!(m["ui"]["trayIcon"], json!(true));
         assert_eq!(m.get("tunnel").and_then(|v| v.as_str()), Some("funnel"));
+    }
+
+    #[test]
+    fn split_comma_list_preserves_spaces_in_commands_and_paths() {
+        let parsed = split_comma_list("git push --force, C:\\Program Files\\skills; rm -rf /tmp/x\nnpm run build");
+        assert_eq!(
+            parsed,
+            vec![
+                "git push --force",
+                "C:\\Program Files\\skills",
+                "rm -rf /tmp/x",
+                "npm run build",
+            ]
+        );
     }
 
     #[test]

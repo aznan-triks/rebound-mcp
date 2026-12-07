@@ -52,6 +52,9 @@ pub struct McpSession {
     pub last_seen: DateTime<Utc>,
     pub calls: u64,
     pub errors: u64,
+    pub last_tool: String,
+    pub last_target: String,
+    pub last_zone: String,
 }
 
 #[derive(Debug, Default)]
@@ -133,6 +136,9 @@ impl SessionHub {
                     last_seen: now,
                     calls: 0,
                     errors: 0,
+                    last_tool: String::new(),
+                    last_target: String::new(),
+                    last_zone: "project".to_string(),
                 },
             );
             if self.sessions.len() > 100 {
@@ -161,63 +167,58 @@ impl SessionHub {
                 *active_by_session.entry(c.session_id.as_str()).or_insert(0) += 1;
             }
         }
-        let mut sorted: Vec<&McpSession> = self.sessions.values().collect();
-        sorted.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
-
-        // Collapse idle reconnects from the same client and hide empty 0-call handshakes
-        let mut by_key: HashMap<String, (&McpSession, u64, bool)> = HashMap::new();
-        let mut order: Vec<String> = Vec::new();
-        for s in sorted {
+        // Keep every chat session distinct by its session_id (no merging of separate chats
+        // from the same client once idle) and hide only 0-call handshakes or expired sessions.
+        let mut kept: Vec<(&McpSession, u64)> = Vec::new();
+        for s in self.sessions.values() {
             let active = active_by_session.get(s.id.as_str()).copied().unwrap_or(0);
             if s.calls == 0 && active == 0 {
                 continue;
             }
             let is_live = active > 0 || self.sse_senders.contains_key(&s.id);
-            if !is_live && (now - s.last_seen).num_seconds() > 300 {
+            if !is_live && (now - s.last_seen).num_seconds() > 1800 {
                 continue;
             }
-            let base_name = readable_client_name(&s.client);
-            let key = if active > 0 {
-                format!("{base_name}:{}", s.id)
-            } else {
-                base_name.clone()
-            };
-            if let Some((prev, prev_act, prev_live)) = by_key.get_mut(&key) {
-                *prev_act += active;
-                *prev_live = *prev_live || is_live;
-                if s.last_seen > prev.last_seen {
-                    *prev = s;
-                }
-            } else {
-                order.push(key.clone());
-                by_key.insert(key, (s, active, is_live));
-            }
+            kept.push((s, active));
         }
 
-        // Assign clean labels: "Gemini" (or "Gemini #2" only when 2+ concurrent)
+        // Stable numbering by slot ascending so chat #1 and chat #2 never swap labels
+        kept.sort_by(|(a, _), (b, _)| a.slot.cmp(&b.slot).then(a.created_at.cmp(&b.created_at)));
+
         let mut name_counts: HashMap<String, usize> = HashMap::new();
-        for key in &order {
-            if let Some((s, _, _)) = by_key.get(key) {
-                *name_counts.entry(readable_client_name(&s.client)).or_insert(0) += 1;
-            }
+        for (s, _) in &kept {
+            *name_counts.entry(readable_client_name(&s.client)).or_insert(0) += 1;
         }
         let mut seen_names: HashMap<String, usize> = HashMap::new();
-        let mut out: Vec<Value> = Vec::new();
-        for key in order {
-            if let Some((s, active, _)) = by_key.get(&key) {
-                let base = readable_client_name(&s.client);
-                let total = *name_counts.get(&base).unwrap_or(&1);
-                let idx = {
-                    let e = seen_names.entry(base.clone()).or_insert(0);
-                    *e += 1;
-                    *e
-                };
-                let label = if total > 1 {
-                    format!("{base} #{idx}")
-                } else {
-                    base
-                };
-                out.push(json!({
+        let mut numbered: Vec<(&McpSession, u64, String)> = Vec::with_capacity(kept.len());
+        for (s, active) in kept {
+            let base = readable_client_name(&s.client);
+            let total = *name_counts.get(&base).unwrap_or(&1);
+            let idx = {
+                let e = seen_names.entry(base.clone()).or_insert(0);
+                *e += 1;
+                *e
+            };
+            let label = if total > 1 {
+                format!("{base} #{idx}")
+            } else {
+                base
+            };
+            numbered.push((s, active, label));
+        }
+
+        // Display active chats first, then most recently seen
+        numbered.sort_by(|(a, act_a, _), (b, act_b, _)| {
+            (*act_b > 0)
+                .cmp(&(*act_a > 0))
+                .then(b.last_seen.cmp(&a.last_seen))
+        });
+
+        let mut out: Vec<Value> = numbered
+            .into_iter()
+            .take(12)
+            .map(|(s, active, label)| {
+                json!({
                     "id": s.id,
                     "slot": s.slot,
                     "label": label,
@@ -225,13 +226,33 @@ impl SessionHub {
                     "calls": s.calls,
                     "errors": s.errors,
                     "active": active,
+                    "lastTool": s.last_tool,
+                    "lastTarget": s.last_target,
+                    "lastZone": s.last_zone,
                     "createdAt": s.created_at.to_rfc3339(),
                     "lastSeen": s.last_seen.to_rfc3339(),
-                }));
-            }
-        }
+                })
+            })
+            .collect();
         out.truncate(12);
         out
+    }
+
+    pub fn set_session_activity(&mut self, session_id: &str, tool: &str, target: &str, zone: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            if !tool.is_empty() {
+                s.last_tool = tool.to_string();
+            }
+            if !target.is_empty() {
+                s.last_target = target.chars().take(120).collect();
+            }
+            if !zone.is_empty() {
+                s.last_zone = zone.to_string();
+            }
+        }
     }
 
     pub fn start_active_call(&mut self, tool: &str, cible: &str, session_id: &str) -> u64 {

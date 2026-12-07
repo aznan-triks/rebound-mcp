@@ -177,9 +177,25 @@ async function call(name, args, sessionId = '') {
   const uniqueIds = new Set(ids);
   ok('history journal intact with unique monotonic IDs under concurrent writes', ids.length === 10 && uniqueIds.size === 10, JSON.stringify(ids));
 
-  // Verify session filtering in /api/scene
+  // Verify session filtering in /api/scene & distinct chats for same client name
   const scW0 = await fetch(`${B}/api/scene?depuis=0&session=${sids[0]}`, { headers: admHdr }).then(r => r.json());
   ok('scene filtered to Worker-1 isolates its events', scW0.evenements.length >= 2 && scW0.evenements.every(e => e.sessionId === sids[0]));
+
+  const chatA = (await rpc('initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'Gemini Web' } })).sessionId;
+  const chatB = (await rpc('initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'Gemini Web' } })).sessionId;
+  await call('plan_manage', { action: 'set', goal: 'Chat A goal', steps: [{ title: 'Step 1' }] }, chatA);
+  await call('read_file', { path: 'hello.txt' }, chatB);
+  const scChats = await fetch(`${B}/api/scene?depuis=0`, { headers: admHdr }).then(r => r.json());
+  const gemSessions = (scChats.sessions || []).filter(s => String(s.label || '').startsWith('Gemini'));
+  const hasMetaPlan = (scChats.evenements || []).some(e => e.type === 'meta' && e.zone === 'plan' && e.outil === 'plan_manage');
+  const hasZoneLu = (scChats.evenements || []).some(e => e.type === 'lu' && e.zone === 'project' && e.chemin === 'hello.txt');
+  ok(
+    'distinct chats for same client stay separated and meta/zone scene events are recorded',
+    gemSessions.length >= 2 && gemSessions.some(s => s.id === chatA) && gemSessions.some(s => s.id === chatB) && hasMetaPlan && hasZoneLu,
+    JSON.stringify({ gemSessions, hasMetaPlan, hasZoneLu })
+  );
+  const capBad = await fetch(`${B}/api/scene-capture?name=..%2Fsecret.png`, { headers: admHdr });
+  ok('scene-capture rejects path traversal (404)', capBad.status === 404, String(capBad.status));
 
   // 5. Preview server
   const scTree = await fetch(`${B}/api/scene?depuis=0&arbre=1`, { headers: admHdr }).then(r => r.json());
