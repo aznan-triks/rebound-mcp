@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.15.2] - 2026-12-07
+
+### Fixed
+
+**Plain words**:
+- **Cross-tab layout stability**: locked the top bar, margins, and viewport shell across all tabs (`Projects`, `Studio`, `Session`, `Settings`) and moved vertical scrolling inside non-Studio panels so switching tabs never shifts the layout.
+
+**Technical**:
+- Updated `html`, `body`, `main`, `.barre`, and `.panneau` rules in `interface/app.css` to keep shell geometry consistent across views.
+
 ## [3.15.1] - 2026-12-07
 
 ### Added
