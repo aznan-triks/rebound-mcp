@@ -10,7 +10,7 @@ const path = require('path');
 const ROOT = __dirname;
 // publish.json only exists in the workshop; a public clone or the kit checks every file it has.
 const walk = d => fs.readdirSync(path.join(ROOT, d), { withFileTypes: true }).flatMap(e =>
-  e.name === '.git' || e.name === 'node_modules' ? [] : e.isDirectory() ? walk(path.posix.join(d, e.name)) : [path.posix.join(d, e.name)]);
+  e.name === '.git' || e.name === 'node_modules' || e.name === 'target' ? [] : e.isDirectory() ? walk(path.posix.join(d, e.name)) : [path.posix.join(d, e.name)]);
 const pub = fs.existsSync(path.join(ROOT, 'publish.json'))
   ? JSON.parse(fs.readFileSync(path.join(ROOT, 'publish.json'), 'utf8')).include
   : walk('.').map(f => f.replace(/^\.\//, ''));

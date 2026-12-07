@@ -2063,6 +2063,7 @@ pub fn computer_use_presets() -> Vec<ComputerUsePreset> {
         timeout_ms,
     };
 
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut list = vec![
         ComputerUsePreset {
             id: "cua-driver",

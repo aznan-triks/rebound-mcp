@@ -3507,7 +3507,24 @@ pub(crate) fn read_git_branch(project_root: &Path) -> Option<String> {
 }
 
 fn is_allowed_project_icon_dir(state: &UiState, candidate: &str) -> bool {
-    let norm = |s: &str| s.trim().trim_end_matches(['/', '\\']).to_ascii_lowercase();
+    let norm = |s: &str| {
+        let trimmed = s.trim();
+        let resolved = if !trimmed.is_empty() {
+            fs::canonicalize(trimmed)
+                .map(|p| {
+                    let s = p.to_string_lossy().into_owned();
+                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+                })
+                .unwrap_or_else(|_| trimmed.to_string())
+        } else {
+            String::new()
+        };
+        resolved
+            .trim()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
     let target = norm(candidate);
     if target.is_empty() {
         return false;

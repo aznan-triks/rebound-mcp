@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.15.1] - 2026-12-07
+
+### Added
+
+**Plain words**:
+- **Persistent Top-Bar Projects Menu & Version Badge**: the active project selector is now always available from the top bar on every tab, lists all running projects with 1-click **Copy MCP link** buttons, and sits alongside a permanent `v3.15.1` version pill.
+- **Editable Multi-Studio Layout & Solo Parity**: choose custom column counts (`Auto / 1 / 2 / 3 / 4`), drag project tiles to reorder them, cycle individual tile width (`↔`) and height (`↕`), reset with 1 click, and enjoy matching visual styling with Solo Studio.
+- **Cleaner Studio Display Menu**: moved pane toggles (`Files`, `Terminal`, `Inspector`), the **Zone minimap** toggle (so a dismissed minimap can always be re-enabled), and **Video recording** start into the **Display** menu; removed the redundant **Expand** button.
+
+**Technical**:
+- Replaced `#select-instance` with `#btn-instances-menu` / `#instances-menu-pop` and `#brand-version` across `interface/index.html`, `interface/app.js`, `interface/app.css`, and `interface/textes.json`.
+- Compacted `#sessions-pilules` into a single-line `Agents (N)` dropdown with mutual exclusion, viewport clamping, and clean stacking contexts across all menus and modals.
+- Added Multi-Studio layout persistence (`studio_multi_cols`, `studio_multi_order`, `studio_multi_spans`) and drag-and-drop tile reordering.
+
+### Fixed
+
+**Plain words**:
+- **CI & macOS reliability**: fixed `/api/project-icon` symlink path matching on macOS (`/var` vs `/private/var`), ignored `rust/target` artifacts in `test-langue.js`, and silenced cross-platform Rust compiler warnings.
+- **Top bar & Studio layout stability**: prevented narrow/medium top bars from clipping right-hand controls, fixed long Inspector tab truncation, and moved `#film-modal` to the document root so it never renders behind the top bar.
+
+**Technical**:
+- Canonicalized paths in `is_allowed_project_icon_dir()` (`rust/src/ui.rs`), excluded `target/` in `test-langue.js`, and added `#[cfg_attr(not(target_os = "windows"), allow(unused_mut))]` in `rust/src/tools.rs`, `rust/src/mcp_hub.rs`, and `rust/src/tunnel.rs`.
+
 ## [3.15.0] - 2026-12-07
 
 ### Added

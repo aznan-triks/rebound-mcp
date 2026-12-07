@@ -19,6 +19,7 @@
     <div class="barre-identite">
       <img class="brand-logo" src="./icone.svg" alt="" width="22" height="22">
       <h1>rebound-mcp</h1>
+      <span class="brand-version" id="brand-version" hidden></span>
     </div>
 
     <nav class="onglets" role="tablist">
@@ -53,10 +54,14 @@
       </span>
       <span class="barre-agents-pill si-mcp" id="barre-agents-pill" hidden></span>
 
-      <div class="inst-select-wrap si-mcp" id="instances-barre" hidden>
-        <span class="inst-dot" id="inst-active-dot" aria-hidden="true"></span>
-        <span class="inst-single-label" id="inst-single-label" hidden></span>
-        <select id="select-instance" data-t-aria-label="ui.proj.select_active" aria-label="Active project"></select>
+      <div class="inst-menu-wrap si-mcp" id="instances-barre" hidden>
+        <button type="button" class="inst-menu-btn" id="btn-instances-menu" aria-expanded="false" aria-haspopup="true" data-t-title="ui.bar.projects_menu_title" title="Switch active project or copy an MCP link">
+          <span class="inst-dot" id="inst-active-dot" aria-hidden="true"></span>
+          <span class="inst-single-label" id="inst-single-label"></span>
+          <span class="inst-count-pill" id="inst-count-pill" hidden></span>
+          <span class="inst-caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="inst-menu-pop" id="instances-menu-pop" hidden role="menu"></div>
       </div>
 
       <div class="boutons-barre si-mcp">
@@ -231,18 +236,42 @@
               <button type="button" class="mini-btn seg-btn" data-multi-layout="cols" aria-pressed="false" data-t="ui.studio.multi_layout_cols" data-t-title="ui.studio.multi_layout_cols_title" title="Side-by-side columns">Columns</button>
               <button type="button" class="mini-btn seg-btn" data-multi-layout="rows" aria-pressed="false" data-t="ui.studio.multi_layout_rows" data-t-title="ui.studio.multi_layout_rows_title" title="Stacked rows">Rows</button>
             </div>
+            <div class="seg-group multi-cols-picker" id="multi-cols-picker" role="group">
+              <button type="button" class="mini-btn seg-btn" data-multi-cols="auto" aria-pressed="true" data-t="ui.studio.multi_cols_auto">Auto</button>
+              <button type="button" class="mini-btn seg-btn" data-multi-cols="1" aria-pressed="false">1</button>
+              <button type="button" class="mini-btn seg-btn" data-multi-cols="2" aria-pressed="false">2</button>
+              <button type="button" class="mini-btn seg-btn" data-multi-cols="3" aria-pressed="false">3</button>
+              <button type="button" class="mini-btn seg-btn" data-multi-cols="4" aria-pressed="false">4</button>
+            </div>
             <button type="button" class="btn-toggle" id="studio-multi-actifs" aria-pressed="false" data-t="ui.studio.multi_only_active" data-t-title="ui.studio.multi_only_active_title" title="Show only projects with live activity">Active</button>
+            <button type="button" class="mini-btn" id="studio-multi-reset" hidden data-t="ui.studio.multi_reset_layout" data-t-title="ui.studio.multi_reset_layout_title" title="Reset cell order and sizes">↺ Layout</button>
           </div>
 
-          <div class="pane-toggles" role="group">
-            <button type="button" class="btn-toggle" id="toggle-arbre" aria-pressed="true" data-t="ui.studio.toggle_tree" title="Ctrl+B">Files</button>
-            <button type="button" class="btn-toggle" id="toggle-terminal" aria-pressed="true" data-t="ui.studio.toggle_terminal" title="Ctrl+J">Terminal</button>
-            <button type="button" class="btn-toggle" id="toggle-fil" aria-pressed="true" data-t="ui.studio.toggle_inspector">Inspector</button>
+          <div class="rec-hud" id="rec-hud" hidden>
+            <span class="rec-pill" id="rec-pill">
+              <span class="rec-dot"></span>
+              <span id="rec-chrono">00:00</span>
+              <small id="rec-taille">0.0 MB</small>
+            </span>
+            <button type="button" id="filmer-pause" hidden data-t="ui.studio.pause_record">Pause</button>
+            <button type="button" id="filmer-stop" class="danger" data-t="ui.studio.stop_record">Stop</button>
           </div>
 
           <div class="studio-menu-wrap">
             <button type="button" class="btn-toggle" id="studio-menu-btn" aria-expanded="false" aria-haspopup="true" data-t="ui.studio.display_btn" data-t-title="ui.studio.display_menu" title="Display &amp; camera">⚙ Display</button>
             <div class="studio-popover" id="studio-menu-pop" hidden>
+              <div class="pop-row pop-row-col pop-row-panes">
+                <span data-t="ui.studio.panes_label">Panes</span>
+                <div class="pane-toggles" role="group">
+                  <button type="button" class="mini-btn btn-toggle" id="toggle-arbre" aria-pressed="true" data-t="ui.studio.toggle_tree" title="Ctrl+B">Files</button>
+                  <button type="button" class="mini-btn btn-toggle" id="toggle-terminal" aria-pressed="true" data-t="ui.studio.toggle_terminal" title="Ctrl+J">Terminal</button>
+                  <button type="button" class="mini-btn btn-toggle" id="toggle-fil" aria-pressed="true" data-t="ui.studio.toggle_inspector">Inspector</button>
+                </div>
+              </div>
+              <label class="pop-row pop-check">
+                <span data-t="ui.studio.minimap_label">Zone minimap</span>
+                <input type="checkbox" class="interrupteur" id="toggle-minimap" data-t-title="ui.studio.map_toggle_title" title="Show or hide the spatial zone minimap">
+              </label>
               <div class="pop-row">
                 <span data-t="ui.studio.speed_label">Speed</span>
                 <select id="studio-vitesse" class="select-compact" data-t-aria-label="ui.studio.speed_title" aria-label="Typing animation speed">
@@ -278,21 +307,13 @@
                   <button type="button" class="mini-btn seg-btn" data-ratio="9:16" aria-pressed="false">9:16</button>
                 </div>
               </div>
+              <div class="pop-row">
+                <span data-t="ui.studio.record_label">Video recording</span>
+                <button type="button" class="mini-btn" id="filmer" data-t="ui.studio.record" data-t-title="ui.studio.record_title" title="Record Studio as video">Record</button>
+              </div>
               <button type="button" class="mini-btn pop-reset-btn" id="studio-reset-panes" data-t="ui.studio.reset_panes">Reset panes</button>
             </div>
           </div>
-
-          <span class="sep-v" aria-hidden="true"></span>
-          <div class="rec-hud" id="rec-hud">
-            <span class="rec-pill" id="rec-pill" hidden>
-              <span class="rec-dot"></span>
-              <span id="rec-chrono">00:00</span>
-              <small id="rec-taille">0.0 MB</small>
-            </span>
-            <button type="button" id="filmer-pause" hidden data-t="ui.studio.pause_record">Pause</button>
-            <button type="button" id="filmer" data-t="ui.studio.record" data-t-title="ui.studio.record_title" title="Record Studio as video">Record</button>
-          </div>
-          <button type="button" id="agrandir" data-t="ui.studio.expand" data-t-title="ui.studio.expand_title" title="Expand Studio (Esc to exit)">Expand</button>
         </div>
       </div>
 
@@ -514,31 +535,6 @@
       <!-- Autonomous multi-agent cursors & click ripples (living Studio) -->
       <div class="agent-curseurs" id="agent-curseurs" aria-hidden="true"></div>
       <div class="agent-ondes" id="agent-ondes" aria-hidden="true"></div>
-
-      <!-- Post-recording preview & export modal -->
-      <div class="film-modal-fond" id="film-modal" hidden role="dialog" aria-modal="true" aria-labelledby="film-modal-titre">
-        <div class="film-modal carte">
-          <div class="film-modal-entete">
-            <h2 id="film-modal-titre" data-t="ui.studio.modal_title">Recording preview</h2>
-            <span class="doux" id="film-modal-meta"></span>
-            <button type="button" class="mini-btn" id="film-modal-fermer" aria-label="Close">✕</button>
-          </div>
-          <video id="film-video" controls autoplay loop playsinline></video>
-          <div class="film-progress" id="film-progress" hidden>
-            <div class="film-progress-row">
-              <span id="film-progress-txt"></span>
-            </div>
-            <div class="progress-indet"><span></span></div>
-          </div>
-          <div class="film-modal-pied">
-            <button type="button" class="danger" id="film-supprimer" data-t="ui.studio.modal_discard">Discard</button>
-            <div class="film-modal-actions">
-              <button type="button" id="film-compresser" hidden data-t="ui.studio.modal_compress">Compress to MP4</button>
-              <button type="button" class="principal" id="film-telecharger" data-t="ui.studio.modal_download">Download</button>
-            </div>
-          </div>
-        </div>
-      </div>
     </div>
   </section>
 
@@ -977,6 +973,31 @@
   </section>
 </main>
 <div id="toast" role="status" aria-live="polite" hidden></div>
+
+<!-- Post-recording preview & export modal (top-level so container-type stacking contexts never clip it) -->
+<div class="film-modal-fond" id="film-modal" hidden role="dialog" aria-modal="true" aria-labelledby="film-modal-titre">
+  <div class="film-modal carte">
+    <div class="film-modal-entete">
+      <h2 id="film-modal-titre" data-t="ui.studio.modal_title">Recording preview</h2>
+      <span class="doux" id="film-modal-meta"></span>
+      <button type="button" class="mini-btn" id="film-modal-fermer" aria-label="Close">✕</button>
+    </div>
+    <video id="film-video" controls autoplay loop playsinline></video>
+    <div class="film-progress" id="film-progress" hidden>
+      <div class="film-progress-row">
+        <span id="film-progress-txt"></span>
+      </div>
+      <div class="progress-indet"><span></span></div>
+    </div>
+    <div class="film-modal-pied">
+      <button type="button" class="danger" id="film-supprimer" data-t="ui.studio.modal_discard">Discard</button>
+      <div class="film-modal-actions">
+        <button type="button" id="film-compresser" hidden data-t="ui.studio.modal_compress">Compress to MP4</button>
+        <button type="button" class="principal" id="film-telecharger" data-t="ui.studio.modal_download">Download</button>
+      </div>
+    </div>
+  </div>
+</div>
 
 <div class="film-modal-fond" id="modal-raccourcis" hidden role="dialog" aria-modal="true" aria-labelledby="raccourcis-titre">
   <div class="film-modal carte modal-compact">

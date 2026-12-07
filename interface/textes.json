@@ -1513,7 +1513,20 @@
     "ui.settings.scope_editing_project": "Réglages du projet : {name}",
     "ui.settings.back_to_global": "← Retour au global",
     "ui.settings.global_default_val": "Global : {val}",
-    "ui.settings.group_overrides_badge": "{count} modifié(s)"
+    "ui.settings.group_overrides_badge": "{count} modifié(s)",
+    "ui.bar.projects_menu_title": "Changer de projet actif ou copier un lien MCP",
+    "ui.bar.projects_menu_header": "Projets actifs ({count})",
+    "ui.bar.copy_this_link": "Copier le lien MCP",
+    "ui.studio.panes_label": "Panneaux",
+    "ui.studio.minimap_label": "Mini-carte des zones",
+    "ui.studio.record_label": "Capture vidéo",
+    "ui.studio.agents_btn": "Agents ({count})",
+    "ui.studio.multi_cols_auto": "Auto",
+    "ui.studio.multi_reset_layout": "↺ Disposition",
+    "ui.studio.multi_reset_layout_title": "Réinitialiser l'ordre et la taille des cellules",
+    "ui.studio.multi_drag_hint": "Glisser pour réordonner",
+    "ui.studio.multi_span_col_title": "Changer la largeur de la cellule (1 / 2 / pleine)",
+    "ui.studio.multi_span_row_title": "Changer la hauteur de la cellule (1 / 2 lignes)"
   },
   "en": {
     "ui.bar.sandbox_title": "Sandbox",
@@ -3029,6 +3042,19 @@
     "ui.settings.scope_editing_project": "Project settings: {name}",
     "ui.settings.back_to_global": "← Back to global",
     "ui.settings.global_default_val": "Global: {val}",
-    "ui.settings.group_overrides_badge": "{count} overridden"
+    "ui.settings.group_overrides_badge": "{count} overridden",
+    "ui.bar.projects_menu_title": "Switch active project or copy an MCP link",
+    "ui.bar.projects_menu_header": "Active projects ({count})",
+    "ui.bar.copy_this_link": "Copy MCP link",
+    "ui.studio.panes_label": "Panes",
+    "ui.studio.minimap_label": "Zone minimap",
+    "ui.studio.record_label": "Video recording",
+    "ui.studio.agents_btn": "Agents ({count})",
+    "ui.studio.multi_cols_auto": "Auto",
+    "ui.studio.multi_reset_layout": "↺ Layout",
+    "ui.studio.multi_reset_layout_title": "Reset cell order and sizes",
+    "ui.studio.multi_drag_hint": "Drag to reorder",
+    "ui.studio.multi_span_col_title": "Cycle cell width (1 / 2 / full)",
+    "ui.studio.multi_span_row_title": "Cycle cell height (1 / 2 rows)"
   }
 }

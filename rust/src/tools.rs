@@ -1204,6 +1204,7 @@ async fn run_post_tool_hook(
     let timeout = remaining.min(Duration::from_secs(4));
 
     let mut cmd = if cfg!(target_os = "windows") {
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut sc = StdCommand::new("cmd");
         #[cfg(target_os = "windows")]
         {
@@ -1328,6 +1329,7 @@ async fn run_pre_tool_hook(
         return Ok(String::new());
     }
     let mut cmd = if cfg!(target_os = "windows") {
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut sc = StdCommand::new("cmd");
         #[cfg(target_os = "windows")]
         {

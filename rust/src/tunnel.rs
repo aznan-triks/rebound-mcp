@@ -16,6 +16,7 @@ const FUNNEL_LOCK_STALE_SECS: u64 = 20;
 const FUNNEL_LOCK_WAIT_MS: u64 = 15_000;
 
 fn tailscale_cmd_async() -> Command {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = Command::new(tailscale_bin());
     #[cfg(target_os = "windows")]
     {
@@ -25,6 +26,7 @@ fn tailscale_cmd_async() -> Command {
 }
 
 fn tailscale_cmd_sync() -> std::process::Command {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = std::process::Command::new(tailscale_bin());
     #[cfg(target_os = "windows")]
     {

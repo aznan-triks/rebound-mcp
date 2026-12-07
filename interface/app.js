@@ -326,6 +326,7 @@ function resetVueStudio() {
   if ($('#insp-dot-apercu')) $('#insp-dot-apercu').hidden = true;
   if (typeof majBoutonsModeApercu === 'function') majBoutonsModeApercu();
   if ($('#studio-map')) { $('#studio-map').hidden = true; $('#studio-map').dataset.zone = 'project'; $('#studio-map').classList.remove('zone-outside', 'zone-web', 'zone-ext'); }
+  if (typeof syncToggleMinimap === 'function') syncToggleMinimap();
   dernierFilSig = ''; dernierFilTs = 0; dernierFilEl = null; dernierFilCount = 1;
   $('#terminal').replaceChildren(); nbCmds = 0; $('#term-compte').textContent = '';
   $('#mcp-direct').replaceChildren(); $('#mcp-direct').dataset.vide = t('ui.studio.waiting');
@@ -337,8 +338,11 @@ function appliquerTextes() {
   for (const el of document.querySelectorAll('[data-t-title]')) el.title = t(el.dataset.tTitle);
   for (const el of document.querySelectorAll('[data-t-placeholder]')) el.placeholder = t(el.dataset.tPlaceholder);
   for (const el of document.querySelectorAll('[data-t-aria-label]')) el.setAttribute('aria-label', t(el.dataset.tAriaLabel));
-  $('#agrandir').textContent = document.body.classList.contains('plein') ? t('ui.studio.shrink') : t('ui.studio.expand');
   libelleFilm();
+  if ($('#brand-version') && appVersion) {
+    $('#brand-version').textContent = 'v' + appVersion;
+    $('#brand-version').hidden = false;
+  }
   if (dernierEtat) afficherEtat(dernierEtat, true);
   if (dernierMcp) afficherMcp(dernierMcp);
   else $('#mcp-direct').dataset.vide = $('#mcp-direct').children.length ? '' : t('ui.studio.waiting');
@@ -813,7 +817,34 @@ function afficherDirect(m) {
 // ---- Tabs, keyboard shortcuts, in-window fullscreen, recording ----
 const ORDRE_ONGLETS = ['lancer', 'studio', 'seance', 'reglages'];
 let ongletActuel = localStorage.getItem('onglet') || '';
+function fermerTousMenus(sauf = '') {
+  if (sauf !== 'instances' && $('#instances-menu-pop') && !$('#instances-menu-pop').hidden) {
+    $('#instances-menu-pop').hidden = true;
+    $('#btn-instances-menu')?.setAttribute('aria-expanded', 'false');
+  }
+  if (sauf !== 'studio' && $('#studio-menu-pop') && !$('#studio-menu-pop').hidden) {
+    $('#studio-menu-pop').hidden = true;
+    $('#studio-menu-btn')?.setAttribute('aria-expanded', 'false');
+  }
+  const agPop = $('#sessions-pilules .sessions-menu-pop');
+  if (sauf !== 'agents' && agPop && !agPop.hidden) {
+    agPop.hidden = true;
+    $('#sessions-pilules .sessions-menu-btn')?.setAttribute('aria-expanded', 'false');
+  }
+}
+function positionnerPopover(pop) {
+  if (!pop || pop.hidden) return;
+  pop.style.transform = '';
+  const r = pop.getBoundingClientRect();
+  const pad = 8;
+  let dx = 0;
+  if (r.right > window.innerWidth - pad) dx = (window.innerWidth - pad) - r.right;
+  if (r.left + dx < pad) dx = pad - r.left;
+  if (dx) pop.style.transform = `translateX(${Math.round(dx)}px)`;
+}
+
 function ouvrirOnglet(nom, memoriserChoix = true) {
+  fermerTousMenus();
   if (nom === 'credits') nom = 'reglages';
   if (!ORDRE_ONGLETS.includes(nom)) nom = 'lancer';
   ongletActuel = nom;
@@ -833,8 +864,7 @@ for (const b of document.querySelectorAll('[data-onglet]')) b.addEventListener('
 for (const b of document.querySelectorAll('[data-aller]')) b.addEventListener('click', () => ouvrirOnglet(b.dataset.aller));
 ouvrirOnglet(URL_TAB || ongletActuel || 'lancer', false);
 
-function pleinEcran(oui) { document.body.classList.toggle('plein', oui); $('#agrandir').textContent = oui ? t('ui.studio.shrink') : t('ui.studio.expand'); }
-$('#agrandir').addEventListener('click', () => pleinEcran(!document.body.classList.contains('plein')));
+function pleinEcran(oui) { document.body.classList.toggle('plein', oui); }
 addEventListener('keydown', e => {
   const tag = (e.target && e.target.tagName || '').toLowerCase();
   const dansChamp = tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable);
@@ -847,7 +877,10 @@ addEventListener('keydown', e => {
     if ($('#modal-sans-bac') && !$('#modal-sans-bac').hidden) { $('#modal-sans-bac').hidden = true; return; }
     if ($('#modal-integrer') && !$('#modal-integrer').hidden) { $('#modal-integrer').hidden = true; return; }
     if ($('#modal-raccourcis') && !$('#modal-raccourcis').hidden) { $('#modal-raccourcis').hidden = true; return; }
-    if ($('#studio-menu-pop') && !$('#studio-menu-pop').hidden) { $('#studio-menu-pop').hidden = true; $('#studio-menu-btn').setAttribute('aria-expanded', 'false'); return; }
+    if ($('#instances-menu-pop') && !$('#instances-menu-pop').hidden) { fermerTousMenus(); $('#btn-instances-menu')?.focus(); return; }
+    const agPop = $('#sessions-pilules .sessions-menu-pop');
+    if (agPop && !agPop.hidden) { fermerTousMenus(); $('#sessions-pilules .sessions-menu-btn')?.focus(); return; }
+    if ($('#studio-menu-pop') && !$('#studio-menu-pop').hidden) { fermerTousMenus(); $('#studio-menu-btn')?.focus(); return; }
     if (!$('#film-modal').hidden) { fermerModalFilm(); return; }
     if (!$('#ed-recherche').hidden) { fermerRechercheEditeur(); return; }
     if (document.body.classList.contains('plein') && !film) pleinEcran(false);
@@ -1078,15 +1111,29 @@ if ($('#studio-menu-btn')) {
     ev.stopPropagation();
     const pop = $('#studio-menu-pop');
     const ouvert = !pop.hidden;
+    fermerTousMenus('studio');
     pop.hidden = ouvert;
     $('#studio-menu-btn').setAttribute('aria-expanded', String(!ouvert));
+    if (!ouvert) positionnerPopover(pop);
   });
 }
 document.addEventListener('click', ev => {
-  const sPop = $('#studio-menu-pop');
-  if (sPop && !sPop.hidden && !ev.target.closest('.studio-menu-wrap')) {
-    sPop.hidden = true;
-    $('#studio-menu-btn')?.setAttribute('aria-expanded', 'false');
+  if (!ev.target.closest('.studio-menu-wrap')) {
+    const sPop = $('#studio-menu-pop');
+    if (sPop && !sPop.hidden) { sPop.hidden = true; $('#studio-menu-btn')?.setAttribute('aria-expanded', 'false'); }
+  }
+  if (!ev.target.closest('.inst-menu-wrap')) {
+    const iPop = $('#instances-menu-pop');
+    if (iPop && !iPop.hidden) { iPop.hidden = true; $('#btn-instances-menu')?.setAttribute('aria-expanded', 'false'); }
+  }
+  if (!ev.target.closest('#sessions-pilules')) {
+    const agPop = $('#sessions-pilules .sessions-menu-pop');
+    if (agPop && !agPop.hidden) { agPop.hidden = true; $('#sessions-pilules .sessions-menu-btn')?.setAttribute('aria-expanded', 'false'); }
+  }
+});
+window.addEventListener('resize', () => {
+  for (const pop of [$('#instances-menu-pop'), $('#studio-menu-pop'), $('#sessions-pilules .sessions-menu-pop')]) {
+    if (pop && !pop.hidden) positionnerPopover(pop);
   }
 });
 function estFichierPrevisualisable(chemin) {
@@ -1452,10 +1499,21 @@ const formaterDuree = ms => {
 function majHudFilm() {
   const enCours = !!film;
   const enPause = enCours && film.state === 'paused';
-  $('#rec-pill').hidden = !enCours;
-  $('#rec-pill').classList.toggle('pause', enPause);
-  $('#filmer-pause').hidden = !enCours;
-  $('#filmer-pause').textContent = enPause ? t('ui.studio.resume_record') : t('ui.studio.pause_record');
+  const hud = $('#rec-hud');
+  if (hud) hud.hidden = !enCours && !compression;
+  if ($('#rec-pill')) {
+    $('#rec-pill').hidden = !enCours;
+    $('#rec-pill').classList.toggle('pause', enPause);
+  }
+  if ($('#filmer-pause')) {
+    $('#filmer-pause').hidden = !enCours;
+    $('#filmer-pause').textContent = enPause ? t('ui.studio.resume_record') : t('ui.studio.pause_record');
+  }
+  if ($('#filmer-stop')) {
+    $('#filmer-stop').hidden = !enCours && !compression;
+    $('#filmer-stop').disabled = compression;
+    $('#filmer-stop').textContent = compression ? t('ui.studio.compressing') : t('ui.studio.stop_record');
+  }
   if (enCours) {
     const ecoule = (enPause ? recPauseDebut : Date.now()) - recDebut - recPauseTotal;
     $('#rec-chrono').textContent = enPause ? `${formaterDuree(ecoule)} · ${t('ui.studio.rec_paused')}` : formaterDuree(ecoule);
@@ -1463,8 +1521,10 @@ function majHudFilm() {
   }
 }
 function libelleFilm() {
-  $('#filmer').textContent = film ? t('ui.studio.stop_record') : compression ? t('ui.studio.compressing') : t('ui.studio.record');
-  $('#filmer').disabled = compression;
+  if ($('#filmer')) {
+    $('#filmer').textContent = film ? t('ui.studio.stop_record') : compression ? t('ui.studio.compressing') : t('ui.studio.record');
+    $('#filmer').disabled = compression;
+  }
   majHudFilm();
 }
 function telecharger(video, ext) {
@@ -1646,7 +1706,12 @@ async function filmer() {
   libelleFilm();
   recChronoId = setInterval(majHudFilm, 500);
 }
-$('#filmer').addEventListener('click', filmer);
+$('#filmer')?.addEventListener('click', () => {
+  if ($('#studio-menu-pop')) $('#studio-menu-pop').hidden = true;
+  $('#studio-menu-btn')?.setAttribute('aria-expanded', 'false');
+  filmer();
+});
+$('#filmer-stop')?.addEventListener('click', filmer);
 $('#filmer-pause').addEventListener('click', () => {
   if (!film) return;
   if (film.state === 'recording') { recPauseDebut = Date.now(); film.pause(); }
@@ -1867,7 +1932,10 @@ function majCarteSpatiale(zone, cible = '', sessionId = '') {
   if (!mapEl) return;
   const z = normaliserZoneCarte(zone);
   const estHorsProjet = z !== 'project';
-  if (estHorsProjet && !carteFermeeManuellement) mapEl.hidden = false;
+  if (estHorsProjet && !carteFermeeManuellement) {
+    mapEl.hidden = false;
+    syncToggleMinimap();
+  }
   const prevZone = zoneSpatialeCourante;
   zoneSpatialeCourante = z;
   mapEl.dataset.zone = z;
@@ -1896,11 +1964,22 @@ function majCarteSpatiale(zone, cible = '', sessionId = '') {
   }
   majCarteDots();
 }
+function syncToggleMinimap() {
+  const cb = $('#toggle-minimap');
+  const mapEl = $('#studio-map');
+  if (cb && mapEl) cb.checked = !mapEl.hidden;
+}
+function definirVisibiliteMinimap(visible) {
+  const mapEl = $('#studio-map');
+  carteFermeeManuellement = !visible;
+  if (mapEl) mapEl.hidden = !visible;
+  syncToggleMinimap();
+}
 if ($('#studio-map-close')) {
-  $('#studio-map-close').addEventListener('click', () => {
-    carteFermeeManuellement = true;
-    if ($('#studio-map')) $('#studio-map').hidden = true;
-  });
+  $('#studio-map-close').addEventListener('click', () => definirVisibiliteMinimap(false));
+}
+if ($('#toggle-minimap')) {
+  $('#toggle-minimap').addEventListener('change', ev => definirVisibiliteMinimap(!!ev.currentTarget.checked));
 }
 function segmentsPourChemin(chemin) {
   const clean = String(chemin || '').replace(/\\/g, '/').replace(/\/+$/, '');
@@ -3830,7 +3909,7 @@ async function sonderScene() {
   }
   if ((s.skipJail || (Array.isArray(s.roFolders) && s.roFolders.length > 0)) && !carteFermeeManuellement) {
     const mapEl = $('#studio-map');
-    if (mapEl && mapEl.hidden) mapEl.hidden = false;
+    if (mapEl && mapEl.hidden) { mapEl.hidden = false; syncToggleMinimap(); }
   }
   afficherDemandesAcces(s.accessRequests || []);
   if (s.arbre) {
@@ -3863,6 +3942,83 @@ const MULTI_CMDS_MAX = 40;
 let multiSondeEnCours = false;
 let multiTimer = null;
 let multiResizeObs = null;
+let vueMultiCols = localStorage.getItem('studio_multi_cols') || 'auto';
+if (!['auto', '1', '2', '3', '4'].includes(vueMultiCols)) vueMultiCols = 'auto';
+let multiOrder = (() => {
+  try { const a = JSON.parse(localStorage.getItem('studio_multi_order') || '[]'); return Array.isArray(a) ? a.map(String) : []; }
+  catch { return []; }
+})();
+let multiSpans = (() => {
+  try { const o = JSON.parse(localStorage.getItem('studio_multi_spans') || '{}'); return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {}; }
+  catch { return {}; }
+})();
+let multiDragKey = '';
+
+function cleProjetMulti(instOrSt) {
+  const d = (instOrSt && instOrSt.dossier) ? String(instOrSt.dossier).trim().toLowerCase() : '';
+  return d || ('port:' + String((instOrSt && instOrSt.port) || 0));
+}
+function sauverLayoutMulti() {
+  try {
+    localStorage.setItem('studio_multi_cols', vueMultiCols);
+    localStorage.setItem('studio_multi_order', JSON.stringify(multiOrder));
+    localStorage.setItem('studio_multi_spans', JSON.stringify(multiSpans));
+  } catch {}
+}
+function aLayoutMultiPerso() {
+  if (vueMultiCols !== 'auto') return true;
+  if (multiOrder.length > 0) return true;
+  return Object.values(multiSpans).some(s => s && ((s.c && s.c !== 1) || (s.r && s.r !== 1)));
+}
+function ordreVisiblesMulti(list) {
+  if (!multiOrder.length) return list;
+  const idxMap = new Map(multiOrder.map((k, i) => [k, i]));
+  return [...list].sort((a, b) => {
+    const ia = idxMap.has(cleProjetMulti(a)) ? idxMap.get(cleProjetMulti(a)) : 9999;
+    const ib = idxMap.has(cleProjetMulti(b)) ? idxMap.get(cleProjetMulti(b)) : 9999;
+    return ia - ib;
+  });
+}
+function reordonnerTuilesMulti(srcKey, dstKey) {
+  if (!srcKey || !dstKey || srcKey === dstKey) return;
+  const curKeys = ordreVisiblesMulti(instancesConnues).map(cleProjetMulti);
+  const from = curKeys.indexOf(srcKey);
+  const to = curKeys.indexOf(dstKey);
+  if (from < 0 || to < 0) return;
+  curKeys.splice(from, 1);
+  curKeys.splice(to, 0, srcKey);
+  multiOrder = curKeys;
+  sauverLayoutMulti();
+  majVueMultiUI(false);
+  rendreGrilleMulti(false);
+}
+function cyclerSpanColMulti(key) {
+  const cur = multiSpans[key] || { c: 1, r: 1 };
+  const nextC = cur.c === 1 ? 2 : cur.c === 2 ? 'full' : 1;
+  multiSpans[key] = { c: nextC, r: cur.r || 1 };
+  if (multiSpans[key].c === 1 && multiSpans[key].r === 1) delete multiSpans[key];
+  sauverLayoutMulti();
+  majVueMultiUI(false);
+  appliquerGeometrieMulti(true);
+}
+function cyclerSpanRowMulti(key) {
+  const cur = multiSpans[key] || { c: 1, r: 1 };
+  const nextR = cur.r === 2 ? 1 : 2;
+  multiSpans[key] = { c: cur.c || 1, r: nextR };
+  if (multiSpans[key].c === 1 && multiSpans[key].r === 1) delete multiSpans[key];
+  sauverLayoutMulti();
+  majVueMultiUI(false);
+  appliquerGeometrieMulti(true);
+}
+function reinitialiserLayoutMulti() {
+  vueMultiCols = 'auto';
+  multiOrder = [];
+  multiSpans = {};
+  sauverLayoutMulti();
+  majVueMultiUI(false);
+  rendreGrilleMulti(false);
+  appliquerGeometrieMulti(true);
+}
 
 function obtenirEtatMulti(inst) {
   let st = multiStates.get(inst.port);
@@ -3939,16 +4095,23 @@ function appliquerGeometrieMulti(force = false) {
   const H = Math.round(rect.height) || grid.offsetHeight || Math.max(300, window.innerHeight - 130);
   const firstEl = tiles[0];
 
+  const spansSig = tiles.map(el => {
+    const sp = multiSpans[el.dataset.projKey || ''];
+    return sp ? `${sp.c || 1}x${sp.r || 1}` : '1x1';
+  }).join(',');
+
   if (!force && multiGeomMemo
     && multiGeomMemo.n === n
     && multiGeomMemo.layout === vueMultiLayout
+    && multiGeomMemo.customCols === vueMultiCols
+    && multiGeomMemo.spansSig === spansSig
     && multiGeomMemo.firstEl === firstEl
     && Math.abs(multiGeomMemo.W - W) <= 2
     && Math.abs(multiGeomMemo.H - H) <= 2) {
     return;
   }
 
-  const sameTopologyContext = !!(multiGeomMemo && multiGeomMemo.n === n && multiGeomMemo.layout === vueMultiLayout);
+  const sameTopologyContext = !!(multiGeomMemo && multiGeomMemo.n === n && multiGeomMemo.layout === vueMultiLayout && multiGeomMemo.customCols === vueMultiCols);
   const gap = (W < 640 || H < 460 || n >= 5) ? 6 : 9;
 
   let cols = 1, rows = n, scrollY = false, scrollX = false, minCol = '', minRow = '';
@@ -3969,6 +4132,14 @@ function appliquerGeometrieMulti(force = false) {
     cols = 1;
     rows = n;
     if ((H - gap * (n - 1)) / n < minRowH) {
+      scrollY = true;
+      minRow = minRowH + 'px';
+    }
+  } else if (vueMultiCols !== 'auto') {
+    cols = Math.max(1, Math.min(4, Number(vueMultiCols) || 2));
+    rows = Math.max(1, Math.ceil(n / cols));
+    const minRowH = 155;
+    if ((H - gap * (rows - 1)) / rows < minRowH) {
       scrollY = true;
       minRow = minRowH + 'px';
     }
@@ -4004,9 +4175,14 @@ function appliquerGeometrieMulti(force = false) {
     }
   }
 
+  const hasCustomSpans = tiles.some(el => {
+    const sp = multiSpans[el.dataset.projKey || ''];
+    return sp && ((sp.c && sp.c !== 1) || (sp.r && sp.r !== 1));
+  });
+
   // Zero-hole Bento spanning with aspect-ratio hysteresis when fitting all tiles in viewport
   let bento = '';
-  if (!scrollY && !scrollX && cols * rows > n && cols >= 2 && rows >= 2) {
+  if (!hasCustomSpans && vueMultiCols === 'auto' && !scrollY && !scrollX && cols * rows > n && cols >= 2 && rows >= 2) {
     const extra = cols * rows - n;
     if (extra === 1 && cols === 2 && rows === 2) {
       const wasRow = sameTopologyContext && multiGeomMemo.bento === 'row:2';
@@ -4020,6 +4196,8 @@ function appliquerGeometrieMulti(force = false) {
   const unchanged = !force && multiGeomMemo
     && multiGeomMemo.n === n
     && multiGeomMemo.layout === vueMultiLayout
+    && multiGeomMemo.customCols === vueMultiCols
+    && multiGeomMemo.spansSig === spansSig
     && multiGeomMemo.cols === cols
     && multiGeomMemo.rows === rows
     && multiGeomMemo.scrollY === scrollY
@@ -4030,7 +4208,7 @@ function appliquerGeometrieMulti(force = false) {
     && multiGeomMemo.minRow === minRow
     && multiGeomMemo.firstEl === firstEl;
 
-  multiGeomMemo = { n, layout: vueMultiLayout, cols, rows, scrollY, scrollX, bento, gap, minCol, minRow, W, H, firstEl };
+  multiGeomMemo = { n, layout: vueMultiLayout, customCols: vueMultiCols, spansSig, cols, rows, scrollY, scrollX, bento, gap, minCol, minRow, W, H, firstEl };
   if (unchanged) return;
 
   grid.style.setProperty('--multi-gap', gap + 'px');
@@ -4042,13 +4220,25 @@ function appliquerGeometrieMulti(force = false) {
   grid.style.setProperty('--multi-rows', String(rows));
 
   for (const el of tiles) {
-    if (el.style.gridColumn) el.style.gridColumn = '';
-    if (el.style.gridRow) el.style.gridRow = '';
+    el.style.gridColumn = '';
+    el.style.gridRow = '';
+    const sp = multiSpans[el.dataset.projKey || ''];
+    if (sp && vueMultiLayout === 'grid') {
+      if (sp.c === 'full') el.style.gridColumn = '1 / -1';
+      else if (sp.c === 2 && cols >= 2) el.style.gridColumn = 'span 2';
+      if (sp.r === 2) el.style.gridRow = 'span 2';
+    }
+    const bCol = el.querySelector('.multi-span-col');
+    const bRow = el.querySelector('.multi-span-row');
+    if (bCol) bCol.setAttribute('aria-pressed', String(!!(sp && sp.c && sp.c !== 1)));
+    if (bRow) bRow.setAttribute('aria-pressed', String(!!(sp && sp.r === 2)));
   }
-  if (bento === 'row:2') {
-    tiles[0].style.gridRow = 'span 2';
-  } else if (bento.startsWith('col:')) {
-    tiles[0].style.gridColumn = `span ${bento.slice(4)}`;
+  if (!hasCustomSpans) {
+    if (bento === 'row:2') {
+      tiles[0].style.gridRow = 'span 2';
+    } else if (bento.startsWith('col:')) {
+      tiles[0].style.gridColumn = `span ${bento.slice(4)}`;
+    }
   }
 }
 
@@ -4117,6 +4307,12 @@ function majVueMultiUI(forceRender = false) {
   for (const b of document.querySelectorAll('[data-multi-layout]')) {
     b.setAttribute('aria-pressed', String(b.dataset.multiLayout === vueMultiLayout));
   }
+  const colsPicker = $('#multi-cols-picker');
+  if (colsPicker) colsPicker.hidden = vueMultiLayout !== 'grid';
+  for (const b of document.querySelectorAll('[data-multi-cols]')) {
+    b.setAttribute('aria-pressed', String(b.dataset.multiCols === vueMultiCols));
+  }
+  if ($('#studio-multi-reset')) $('#studio-multi-reset').hidden = !aLayoutMultiPerso();
   if ($('#studio-multi-actifs')) $('#studio-multi-actifs').setAttribute('aria-pressed', String(vueMultiActifsSeulement));
 
   if (vueMultiActive) {
@@ -4924,16 +5120,47 @@ function rendreTerminalTuileMulti(refs, st) {
 }
 
 function creerTuileMulti(st) {
+  const projKey = cleProjetMulti(st);
   const root = document.createElement('article');
   root.className = 'multi-tile';
   root.dataset.port = String(st.port);
+  root.dataset.projKey = projKey;
 
   const head = document.createElement('div');
   head.className = 'multi-tile-head';
+  head.draggable = true;
   head.addEventListener('dblclick', () => focusProjetDepuisMulti(st.port));
+  head.addEventListener('dragstart', ev => {
+    multiDragKey = root.dataset.projKey || projKey;
+    root.classList.add('dragging');
+    try { ev.dataTransfer.effectAllowed = 'move'; ev.dataTransfer.setData('text/plain', multiDragKey); } catch {}
+  });
+  head.addEventListener('dragend', () => {
+    multiDragKey = '';
+    root.classList.remove('dragging');
+    for (const el of document.querySelectorAll('.multi-tile.drag-over')) el.classList.remove('drag-over');
+  });
+  root.addEventListener('dragover', ev => {
+    if (!multiDragKey || multiDragKey === (root.dataset.projKey || projKey)) return;
+    ev.preventDefault();
+    root.classList.add('drag-over');
+  });
+  root.addEventListener('dragleave', () => root.classList.remove('drag-over'));
+  root.addEventListener('drop', ev => {
+    if (!multiDragKey) return;
+    ev.preventDefault();
+    root.classList.remove('drag-over');
+    reordonnerTuilesMulti(multiDragKey, root.dataset.projKey || projKey);
+    multiDragKey = '';
+  });
 
   const ident = document.createElement('div');
   ident.className = 'multi-tile-ident';
+  const dragGrip = Object.assign(document.createElement('span'), {
+    className: 'multi-drag-grip',
+    textContent: '⠿',
+    title: t('ui.studio.multi_drag_hint')
+  });
   const dot = document.createElement('span');
   dot.className = 'multi-tile-dot ok';
   const ico = document.createElement('span');
@@ -4944,7 +5171,7 @@ function creerTuileMulti(st) {
   const portEl = document.createElement('span');
   portEl.className = 'multi-tile-port';
   portEl.textContent = ':' + st.port;
-  ident.append(dot, ico, nom, portEl);
+  ident.append(dragGrip, dot, ico, nom, portEl);
 
   const status = document.createElement('span');
   status.className = 'multi-tile-status';
@@ -4978,6 +5205,26 @@ function creerTuileMulti(st) {
 
   const acts = document.createElement('div');
   acts.className = 'multi-tile-acts';
+  const bSpanCol = Object.assign(document.createElement('button'), {
+    type: 'button',
+    className: 'mini-btn mini-ico multi-span-col',
+    textContent: '↔',
+    title: t('ui.studio.multi_span_col_title')
+  });
+  bSpanCol.addEventListener('click', ev => {
+    ev.stopPropagation();
+    cyclerSpanColMulti(root.dataset.projKey || projKey);
+  });
+  const bSpanRow = Object.assign(document.createElement('button'), {
+    type: 'button',
+    className: 'mini-btn mini-ico multi-span-row',
+    textContent: '↕',
+    title: t('ui.studio.multi_span_row_title')
+  });
+  bSpanRow.addEventListener('click', ev => {
+    ev.stopPropagation();
+    cyclerSpanRowMulti(root.dataset.projKey || projKey);
+  });
   const bCopy = Object.assign(document.createElement('button'), {
     type: 'button',
     className: 'mini-btn mini-ico',
@@ -5002,7 +5249,7 @@ function creerTuileMulti(st) {
     ev.stopPropagation();
     focusProjetDepuisMulti(st.port);
   });
-  acts.append(paneBtns, bCopy, bFocus);
+  acts.append(paneBtns, bSpanCol, bSpanRow, bCopy, bFocus);
   head.append(ident, status, acts);
 
   const accessBox = document.createElement('div');
@@ -5772,14 +6019,14 @@ function rendreGrilleMulti(forceAll = false) {
   const grid = $('#studio-multi-grid');
   if (!grid || !vueMultiActive) return;
 
-  const visibles = instancesConnues.filter(inst => {
+  const visibles = ordreVisiblesMulti(instancesConnues.filter(inst => {
     if (!vueMultiActifsSeulement) return true;
     const st = multiStates.get(inst.port);
     if (!st) return false;
     const enCours = (st.mcp && Array.isArray(st.mcp.enCours)) ? st.mcp.enCours.length : 0;
     const recent = st.lastEventTs && (Date.now() - st.lastEventTs < MULTI_ACTIVE_IDLE_MS);
     return enCours > 0 || recent || st.accessRequests.length > 0;
-  });
+  }));
 
   if (!visibles.length) {
     grid.replaceChildren(Object.assign(document.createElement('div'), {
@@ -5895,7 +6142,7 @@ function afficherMcp(m) {
 
   const badgeSeance = $('#badge-seance');
   const badgeProjets = $('#badge-projets');
-  const instBarre = $('#instances-barre'), selInst = $('#select-instance'), singleLbl = $('#inst-single-label'), sessPilules = $('#sessions-pilules');
+  const instBarre = $('#instances-barre'), instPop = $('#instances-menu-pop'), singleLbl = $('#inst-single-label'), countPill = $('#inst-count-pill'), sessPilules = $('#sessions-pilules');
   const insts = m.instances || [];
   if (badgeProjets) {
     badgeProjets.textContent = String(insts.length);
@@ -5923,35 +6170,74 @@ function afficherMcp(m) {
     return;
   }
 
-  // Top-bar active project indicator: static pill for 1 project, direct <select> for 2+ projects
+  // Top-bar active project dropdown: always visible on every tab, lists all active projects with quick MCP link copy
   if (m.port && m.port !== instancePort) { instancePort = m.port; localStorage.setItem('instance_port', String(instancePort)); }
   majMultiInstances(insts);
-  if (instBarre && selInst) {
+  if (instBarre && instPop) {
     instBarre.hidden = insts.length === 0;
     instBarre.classList.toggle('travaille', !!(m.enCours && m.enCours.length > 0));
-    const multiInst = insts.length > 1;
-    if (singleLbl) {
-      singleLbl.hidden = multiInst;
-      selInst.hidden = !multiInst;
-      if (!multiInst && insts[0]) {
-        singleLbl.textContent = `${insts[0].sandbox ? '🛡 ' : '📁 '}${nomDossier(insts[0].dossier)}`;
-        singleLbl.title = insts[0].dossier;
-      }
+    const activeInst = insts.find(i => i.port === m.port) || insts[0];
+    if (singleLbl && activeInst) {
+      singleLbl.textContent = `${activeInst.sandbox ? '🛡 ' : '📁 '}${nomDossier(activeInst.dossier)}`;
+      singleLbl.title = activeInst.dossier;
+    }
+    if (countPill) {
+      countPill.textContent = String(insts.length);
+      countPill.hidden = insts.length <= 1;
     }
     const sigInst = insts.map(i => `${i.port}:${i.dossier}:${i.sandbox}:${i.port === m.port}`).join('|') + '|' + langue;
-    if (selInst.dataset.sig !== sigInst) {
-      selInst.dataset.sig = sigInst;
-      selInst.replaceChildren(...insts.map(i => {
-        const portTxt = multiInst ? ` (:${i.port})` : '';
-        const opt = new Option(`${i.sandbox ? '🛡 ' : '📁 '}${nomDossier(i.dossier)}${portTxt}`, String(i.port), false, i.port === m.port);
-        opt.title = i.dossier;
-        return opt;
-      }));
+    if (instPop.dataset.sig !== sigInst) {
+      instPop.dataset.sig = sigInst;
+      const hdr = Object.assign(document.createElement('div'), {
+        className: 'inst-menu-header',
+        textContent: t('ui.bar.projects_menu_header', { count: insts.length })
+      });
+      const rows = insts.map(i => {
+        const isCurrent = i.port === m.port;
+        const row = Object.assign(document.createElement('div'), {
+          className: 'inst-menu-row' + (isCurrent ? ' actif' : '')
+        });
+        const selBtn = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'inst-menu-select',
+          role: 'menuitem',
+          title: i.dossier
+        });
+        selBtn.innerHTML = `<span class="inst-dot"></span><span class="inst-menu-ico" aria-hidden="true">${i.sandbox ? '🛡' : '📁'}</span><span class="inst-menu-name">${echappeHtml(nomDossier(i.dossier))}</span><span class="inst-menu-port">:${i.port}</span>${isCurrent ? '<span class="inst-menu-check" aria-hidden="true">✓</span>' : ''}`;
+        selBtn.addEventListener('click', () => {
+          instPop.hidden = true;
+          $('#btn-instances-menu')?.setAttribute('aria-expanded', 'false');
+          if (i.port === instancePort) return;
+          instancePort = i.port;
+          localStorage.setItem('instance_port', String(instancePort));
+          sauverPrefs({ selectedPort: instancePort });
+          sessionFiltre = '';
+          resetVueStudio();
+          sonder();
+          sonderScene();
+        });
+        const copyBtn = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'mini-btn mini-ico inst-menu-copy',
+          textContent: '🔗',
+          title: t('ui.bar.copy_this_link')
+        });
+        copyBtn.addEventListener('click', ev => {
+          ev.stopPropagation();
+          avecChargement(copyBtn, async () => {
+            const r = await api('action', { nom: 'lien', port: i.port }).catch(e => ({ ok: false, message: e.message }));
+            if (r.ok) animerCopie(copyBtn);
+            toast(r.message, !r.ok);
+          });
+        });
+        row.append(selBtn, copyBtn);
+        return row;
+      });
+      instPop.replaceChildren(hdr, ...rows);
     }
-    selInst.value = String(m.port);
   }
 
-  // Multi-session colored pills (Studio) & Connected Sessions list (Session tab)
+  // Multi-session compact dropdown (Studio, single-line even with 10+ chats) & Connected Sessions list (Session tab)
   const sessList = (m.sessions || []).filter(s => s.active > 0 || s.calls > 0);
   syncSessionsMeta(sessList);
   sessPilules.hidden = sessList.length < 2;
@@ -5959,32 +6245,82 @@ function afficherMcp(m) {
     if (sessionFiltre && !sessList.some(s => s.id === sessionFiltre)) sessionFiltre = '';
     const enCoursParSess = new Map();
     for (const a of (m.enCours || [])) { if (a.sessionId && !enCoursParSess.has(a.sessionId)) enCoursParSess.set(a.sessionId, a.outil); }
-      const sigS = sessList.map(s => `${s.id}:${infoSession(s.id)?.label || s.label}:${s.calls}:${s.active}:${s.lastZone || ''}:${enCoursParSess.get(s.id) || ''}`).join('|') + '|' + sessionFiltre + '|' + langue;
-      if (sessPilules.dataset.sig !== sigS) {
-        sessPilules.dataset.sig = sigS;
-        const lblAgents = Object.assign(document.createElement('span'), { className: 'sessions-label doux', textContent: t('ui.studio.agents_label') });
-        const bAll = Object.assign(document.createElement('button'), { type: 'button', className: 'sess-pill', textContent: t('ui.studio.all_sessions', { count: sessList.length }) });
-        bAll.setAttribute('aria-pressed', String(!sessionFiltre));
-        bAll.addEventListener('click', () => { if (!sessionFiltre) return; sessionFiltre = ''; resetVueStudio(); sonder(); sonderScene(); });
-        sessPilules.replaceChildren(lblAgents, bAll, ...sessList.map(s => {
-          const meta = infoSession(s.id);
-          const liveTool = enCoursParSess.get(s.id) || '';
-          const z = s.lastZone || meta.lastZone || 'project';
-          const zTag = z !== 'project' ? `<span class="sess-zone-tag">${echappeHtml(z)}</span>` : '';
-          const b = Object.assign(document.createElement('button'), { type: 'button', className: 'sess-pill' + ((s.active || liveTool) ? ' actif' : ''), title: `${s.client || 'MCP'} · ${s.calls} call(s) · ${t('ui.studio.chat_rename_title')}` });
-          b.style.setProperty('--sess-c', meta.couleur);
-          b.setAttribute('aria-pressed', String(sessionFiltre === s.id));
-          b.innerHTML = `<span class="sess-dot"></span><span>${echappeHtml(meta.label)}</span>${zTag}${liveTool ? `<span class="sess-pill-act">· ${echappeHtml(liveTool)}</span>` : `<small class="doux">(${Number(s.calls) || 0})</small>`}`;
-          b.addEventListener('click', () => { sessionFiltre = sessionFiltre === s.id ? '' : s.id; resetVueStudio(); sonder(); sonderScene(); });
-          b.addEventListener('dblclick', ev => {
-            ev.stopPropagation();
-            const cur = chatAliases[s.id] || meta.label || '';
-            const next = window.prompt(t('ui.studio.chat_rename_prompt'), cur);
-            if (next !== null) sauverAliasChat(s.id, next);
-          });
-          return b;
-        }));
+    const sigS = sessList.map(s => `${s.id}:${infoSession(s.id)?.label || s.label}:${s.calls}:${s.active}:${s.lastZone || ''}:${enCoursParSess.get(s.id) || ''}`).join('|') + '|' + sessionFiltre + '|' + langue;
+    if (sessPilules.dataset.sig !== sigS) {
+      const wasOpen = !!(sessPilules.querySelector('.sessions-menu-pop') && !sessPilules.querySelector('.sessions-menu-pop').hidden);
+      sessPilules.dataset.sig = sigS;
+      const activeMeta = sessionFiltre ? infoSession(sessionFiltre) : null;
+      const trigger = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: 'btn-toggle sessions-menu-btn' + (sessionFiltre ? ' filtre-actif' : ''),
+        title: t('ui.studio.session_title')
+      });
+      trigger.setAttribute('aria-expanded', String(wasOpen));
+      trigger.setAttribute('aria-haspopup', 'true');
+      if (activeMeta) {
+        trigger.style.setProperty('--sess-c', activeMeta.couleur);
+        trigger.innerHTML = `<span class="sess-dot"></span><span>${echappeHtml(activeMeta.label)}</span><span class="inst-caret" aria-hidden="true">▾</span>`;
+      } else {
+        trigger.innerHTML = `<span>${echappeHtml(t('ui.studio.agents_btn', { count: sessList.length }))}</span><span class="inst-caret" aria-hidden="true">▾</span>`;
       }
+      const pop = Object.assign(document.createElement('div'), {
+        className: 'sessions-menu-pop',
+        hidden: !wasOpen
+      });
+      trigger.addEventListener('click', ev => {
+        ev.stopPropagation();
+        const open = !pop.hidden;
+        fermerTousMenus('agents');
+        pop.hidden = open;
+        trigger.setAttribute('aria-expanded', String(!open));
+        if (!open) positionnerPopover(pop);
+      });
+      const bAll = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: 'sess-pill',
+        textContent: t('ui.studio.all_sessions', { count: sessList.length })
+      });
+      bAll.setAttribute('aria-pressed', String(!sessionFiltre));
+      bAll.addEventListener('click', () => {
+        pop.hidden = true;
+        trigger.setAttribute('aria-expanded', 'false');
+        if (!sessionFiltre) return;
+        sessionFiltre = '';
+        resetVueStudio();
+        sonder();
+        sonderScene();
+      });
+      pop.append(bAll, ...sessList.map(s => {
+        const meta = infoSession(s.id);
+        const liveTool = enCoursParSess.get(s.id) || '';
+        const z = s.lastZone || meta.lastZone || 'project';
+        const zTag = z !== 'project' ? `<span class="sess-zone-tag">${echappeHtml(z)}</span>` : '';
+        const b = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'sess-pill' + ((s.active || liveTool) ? ' actif' : ''),
+          title: `${s.client || 'MCP'} · ${s.calls} call(s) · ${t('ui.studio.chat_rename_title')}`
+        });
+        b.style.setProperty('--sess-c', meta.couleur);
+        b.setAttribute('aria-pressed', String(sessionFiltre === s.id));
+        b.innerHTML = `<span class="sess-dot"></span><span>${echappeHtml(meta.label)}</span>${zTag}${liveTool ? `<span class="sess-pill-act">· ${echappeHtml(liveTool)}</span>` : `<small class="doux">(${Number(s.calls) || 0})</small>`}`;
+        b.addEventListener('click', () => {
+          pop.hidden = true;
+          trigger.setAttribute('aria-expanded', 'false');
+          sessionFiltre = sessionFiltre === s.id ? '' : s.id;
+          resetVueStudio();
+          sonder();
+          sonderScene();
+        });
+        b.addEventListener('dblclick', ev => {
+          ev.stopPropagation();
+          const cur = chatAliases[s.id] || meta.label || '';
+          const next = window.prompt(t('ui.studio.chat_rename_prompt'), cur);
+          if (next !== null) sauverAliasChat(s.id, next);
+        });
+        return b;
+      }));
+      sessPilules.replaceChildren(trigger, pop);
+    }
   } else if (sessionFiltre) {
     sessionFiltre = '';
   }
@@ -9251,6 +9587,10 @@ async function chargerConfig() {
     document.body.classList.add('embed-readonly');
   }
   appVersion = cfg.version || appVersion || '';
+  if ($('#brand-version') && appVersion) {
+    $('#brand-version').textContent = 'v' + appVersion;
+    $('#brand-version').hidden = false;
+  }
   aFfmpeg = cfg.ffmpeg;
   if (!URL_LANG && cfg.langue) { langue = cfg.langue; localStorage.setItem('langue', langue); }
   if (Array.isArray(cfg.favoris)) {
@@ -9426,7 +9766,16 @@ async function chargerConfig() {
     };
     $('#btn-densite-confort')?.addEventListener('click', () => setDensite(false));
     $('#btn-densite-compact')?.addEventListener('click', () => setDensite(true));
-    $('#inst-single-label')?.addEventListener('click', () => ouvrirOnglet('lancer'));
+    $('#btn-instances-menu')?.addEventListener('click', ev => {
+      ev.stopPropagation();
+      const pop = $('#instances-menu-pop');
+      if (!pop) return;
+      const open = !pop.hidden;
+      fermerTousMenus('instances');
+      pop.hidden = open;
+      $('#btn-instances-menu').setAttribute('aria-expanded', String(!open));
+      if (!open) positionnerPopover(pop);
+    });
     $('#studio-reset-panes')?.addEventListener('click', () => {
       localStorage.removeItem('studio_arbre_w');
       localStorage.removeItem('studio_fil_w');
@@ -9438,6 +9787,8 @@ async function chargerConfig() {
         sh.style.removeProperty('--term-h');
       }
       voirArbre = true; voirTerminal = true; voirFil = true;
+      carteFermeeManuellement = false;
+      syncToggleMinimap();
       for (const st of multiStates.values()) st.panes = { tree: null, term: null, insp: null };
       localStorage.setItem('studio_arbre', '1');
       localStorage.setItem('studio_terminal', '1');
@@ -9446,17 +9797,6 @@ async function chargerConfig() {
       sauverPrefs({ treeWidth: null, inspectorWidth: null, terminalHeight: null, showTree: true, showTerminal: true, showInspector: true });
       if ($('#studio-menu-pop')) $('#studio-menu-pop').hidden = true;
       $('#studio-menu-btn')?.setAttribute('aria-expanded', 'false');
-    });
-    $('#select-instance')?.addEventListener('change', ev => {
-      const nextPort = Number(ev.currentTarget.value || '0');
-      if (!nextPort || nextPort === instancePort) return;
-      instancePort = nextPort;
-      localStorage.setItem('instance_port', String(instancePort));
-      sauverPrefs({ selectedPort: instancePort });
-      sessionFiltre = '';
-      resetVueStudio();
-      sonder();
-      sonderScene();
     });
     $('#studio-vue-solo')?.addEventListener('click', () => basculerVueMulti(false));
     $('#studio-vue-multi')?.addEventListener('click', () => basculerVueMulti(true));
@@ -9469,6 +9809,16 @@ async function chargerConfig() {
         majVueMultiUI(false);
       });
     }
+    for (const b of document.querySelectorAll('[data-multi-cols]')) {
+      b.addEventListener('click', () => {
+        const next = b.dataset.multiCols;
+        vueMultiCols = ['auto', '1', '2', '3', '4'].includes(next) ? next : 'auto';
+        sauverLayoutMulti();
+        majVueMultiUI(false);
+        appliquerGeometrieMulti(true);
+      });
+    }
+    $('#studio-multi-reset')?.addEventListener('click', reinitialiserLayoutMulti);
     $('#studio-multi-actifs')?.addEventListener('click', () => {
       vueMultiActifsSeulement = !vueMultiActifsSeulement;
       localStorage.setItem('studio_multi_actifs', vueMultiActifsSeulement ? '1' : '0');
@@ -10245,6 +10595,7 @@ async function chargerConfig() {
     }
 
     function ouvrirPalette(mode = 'cmd') {
+      fermerTousMenus();
       paletteMode = mode;
       paletteIdx = 0;
       const modal = $('#modal-palette'), inp = $('#palette-input');
