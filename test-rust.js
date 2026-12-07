@@ -80,18 +80,28 @@ async function call(name, args, sessionId = '') {
   const defaultIcoBuf = Buffer.from(await defaultIcoResp.arrayBuffer());
   const defaultPngResp = await fetch(`${B}/icon.png`);
   const defaultPngBuf = Buffer.from(await defaultPngResp.arrayBuffer());
+  const relFavResp = await fetch(`${B}/mcp/favicon.ico`);
+  const relTokPngResp = await fetch(`${B}/mcp/${TOKEN}/icon.png`);
+  const tunRootResp = await fetch(`${B}/`, { headers: { 'X-Forwarded-For': '203.0.113.10' } });
+  const tunRootHtml = await tunRootResp.text();
   const initIcons = init1.body?.result?.serverInfo?.icons || [];
   ok(
-    'icons: public /favicon.ico & /icon.png serve default rebound-mcp logo without auth and initialize includes serverInfo.icons',
+    'icons: public /favicon.ico, /icon.png, relative /mcp/.../icon & tunneled / icon stub work without auth and initialize includes serverInfo.icons',
     defaultIcoResp.status === 200 &&
       (defaultIcoResp.headers.get('content-type') || '').includes('image/x-icon') &&
       defaultIcoBuf.length > 100 &&
       defaultPngResp.status === 200 &&
       (defaultPngResp.headers.get('content-type') || '').includes('image/png') &&
       defaultPngBuf.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])) &&
+      relFavResp.status === 200 &&
+      relTokPngResp.status === 200 &&
+      (relTokPngResp.headers.get('content-type') || '').includes('image/png') &&
+      tunRootResp.status === 200 &&
+      (tunRootResp.headers.get('content-type') || '').includes('text/html') &&
+      tunRootHtml.includes('rel="icon"') &&
       Array.isArray(initIcons) &&
       initIcons.some(ic => typeof ic.src === 'string' && ic.src.startsWith('data:image/png;base64,')),
-    JSON.stringify({ ico: defaultIcoResp.status, png: defaultPngResp.status, initIconsCount: initIcons.length })
+    JSON.stringify({ ico: defaultIcoResp.status, png: defaultPngResp.status, relFav: relFavResp.status, relTokPng: relTokPngResp.status, tunRoot: tunRootResp.status, initIconsCount: initIcons.length })
   );
   const customProjPng = Buffer.from('\x89PNG\r\n\x1a\ncustom-project-icon', 'binary');
   fs.writeFileSync(path.join(proj, 'favicon.png'), customProjPng);

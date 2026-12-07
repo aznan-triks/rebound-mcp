@@ -104,6 +104,7 @@ let dernierUpdate = null;
 let updateDismissedVer = sessionStorage.getItem('upd_dismissed') || '';
 let densiteCompacte = URL_DENSITY ? URL_DENSITY === 'compact' : localStorage.getItem('densite') === 'compact';
 let animationsReduites = localStorage.getItem('reduced_motion') === '1';
+let notifsActives = localStorage.getItem('notif_sound') !== '0';
 let confirmCallback = null;
 let hostTasksListe = [];
 let mcpServersListe = [];
@@ -366,13 +367,31 @@ function appliquerTextes() {
   afficherTachesHote();
 }
 
+function scrollDansConteneur(el, conteneur, align = 'nearest', smooth = false) {
+  if (!el || !conteneur) return;
+  const er = el.getBoundingClientRect();
+  const cr = conteneur.getBoundingClientRect();
+  const relTop = er.top - cr.top + conteneur.scrollTop;
+  let target = conteneur.scrollTop;
+  if (align === 'center') {
+    target = relTop - (conteneur.clientHeight / 2) + (er.height / 2);
+  } else if (align === 'start') {
+    target = relTop - 8;
+  } else {
+    if (er.top < cr.top) target = relTop;
+    else if (er.bottom > cr.bottom) target = relTop - conteneur.clientHeight + er.height;
+    else return;
+  }
+  const top = Math.max(0, Math.min(target, Math.max(0, conteneur.scrollHeight - conteneur.clientHeight)));
+  if (smooth && typeof conteneur.scrollTo === 'function') conteneur.scrollTo({ top, behavior: 'smooth' });
+  else conteneur.scrollTop = top;
+}
 function confirmerAction(message, onOk) {
   const box = $('#bandeau-confirm'), txt = $('#confirm-texte');
   if (!box || !txt) return;
   confirmCallback = onOk;
   txt.textContent = message;
   box.hidden = false;
-  box.scrollIntoView({ block: 'nearest', behavior: ANIME ? 'smooth' : 'auto' });
 }
 function fermerConfirm() {
   confirmCallback = null;
@@ -799,6 +818,8 @@ function afficherDirect(m) {
   while (z.children.length > 7) z.lastChild.remove();
   synchroniserTerminalActif(enCoursAffiches);
   synchroniserCurseursActifs(enCoursAffiches);
+  const enEdition = enCoursAffiches.some(a => /^(write_file|write_files|edit_file|apply_patch)$/.test(a.outil));
+  $('#cadre-editeur')?.classList.toggle('en-edition-live', enEdition);
   const actif = entreesActives.length > 0 || enJeu || idsActifs.length > 0;
   z.classList.toggle('en-action', actif);
   z.classList.toggle('en-reflexion', !actif && enReflexion);
@@ -1242,7 +1263,10 @@ async function rendreApercuAdaptatif(flash = false) {
       if (apercuCapture.url) parts.push(apercuCapture.url);
       capMeta.textContent = parts.join(' · ');
     }
-    if (flash) pulseElement(capWrap, 'maj', 1400);
+    if (flash) {
+      pulseElement(capWrap, 'maj', 1400);
+      pulseElement(document.querySelector('.insp-tab[data-insp="apercu"]'), 'apercu-pulse', 980);
+    }
     return;
   }
 
@@ -1256,7 +1280,10 @@ async function rendreApercuAdaptatif(flash = false) {
       frame.dataset.liveUrl = apercuDevUrl;
       frame.src = apercuDevUrl + (apercuDevUrl.includes('?') ? '&' : '?') + '_t=' + Date.now();
     }
-    if (flash) pulseElement(frame, 'maj', 1600);
+    if (flash) {
+      pulseElement(frame, 'maj', 1600);
+      pulseElement(document.querySelector('.insp-tab[data-insp="apercu"]'), 'apercu-pulse', 980);
+    }
     return;
   }
 
@@ -1291,7 +1318,10 @@ async function rendreApercuAdaptatif(flash = false) {
         rich.innerHTML = rendreMarkdownSimple(txt || '');
       }
     }
-    if (flash) pulseElement(rich, 'maj', 1200);
+    if (flash) {
+      pulseElement(rich, 'maj', 1200);
+      pulseElement(document.querySelector('.insp-tab[data-insp="apercu"]'), 'apercu-pulse', 980);
+    }
     return;
   }
 
@@ -1348,6 +1378,7 @@ function chargerApercu(base, page, flash = false) {
   frame.src = url + (url.includes('?') ? '&' : '?') + '_t=' + Date.now();
   if (flash) {
     pulseElement(frame, 'maj', 1800);
+    pulseElement(document.querySelector('.insp-tab[data-insp="apercu"]'), 'apercu-pulse', 980);
   }
 }
 if ($('#apercu-recharger')) $('#apercu-recharger').addEventListener('click', () => rendreApercuAdaptatif(true));
@@ -1720,7 +1751,7 @@ $('#filmer-pause').addEventListener('click', () => {
 });
 
 // ---- Studio: live file tree, live typed code, scrolling terminal (data: /api/scene?pre=1; fallback: scene-logique.js) ----
-const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm } = window.SceneLogique;
+const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm, opType, opText, enrichirOpsDiffIntra, marquerPlagesHtml } = window.SceneLogique;
 let ANIME = !animationsReduites && !matchMedia('(prefers-reduced-motion: reduce)').matches;
 const FRAPPE_MS = 380, CONTEXTE = 40, TERMINAL_MAX = 80, FICHIERS_MAX = 25, FIL_MAX = 100, TIMELINE_MAX = 60, RATTRAPAGE = 24, MEM_BUDGET_TEXTE = 4 * 1024 * 1024;
 const pause = ms => new Promise(r => setTimeout(r, ms));
@@ -2672,12 +2703,13 @@ function majOngletsEditeur() {
       b.setAttribute('aria-selected', String(b.title === actifChemin));
     }
   } else {
+    const prevTabs = new Set([...barre.children].map(el => el.title));
     barre.dataset.sig = sig;
     barre.replaceChildren(...ordreOngletsEd.map(chemin => {
       const info = fichiersTouches.get(chemin);
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'ed-tab';
+      b.className = 'ed-tab' + (ANIME && prevTabs.size && !prevTabs.has(chemin) ? ' ed-tab-entree' : '');
       b.setAttribute('role', 'tab');
       b.setAttribute('aria-selected', String(actifChemin === chemin));
       b.title = chemin;
@@ -2723,11 +2755,14 @@ function majOngletsEditeur() {
 }
 
 const ligneCode = (o, ext) => {
-  const type = o.type || o.t;
-  const d = document.createElement('div'); d.className = 'l' + (type === '+' ? ' plus' : type === '-' ? ' moins' : type === '…' ? ' saut' : '');
-  d.dataset.n = type === '-' ? '−' : type === '…' ? '' : (o.n ?? '');
-  if (type === '…') d.textContent = t('ui.studio.skipped_lines', { count: o.saute ?? o.s ?? 0 });
-  else if (type !== '+') d.innerHTML = o.h !== undefined ? o.h : surligner(o.t ?? o.x ?? '', ext);
+  const type = opType(o);
+  const d = document.createElement('div'); d.className = 'l' + (type === '+' ? ' plus' : type === '-' ? ' moins' : (type === '…' || type === 'saut') ? ' saut' : '');
+  d.dataset.n = type === '-' ? '−' : (type === '…' || type === 'saut') ? '' : (o.n ?? '');
+  if (type === '…' || type === 'saut') d.textContent = t('ui.studio.skipped_lines', { count: o.saute ?? o.s ?? 0 });
+  else if (type !== '+') {
+    const baseHtml = o.h !== undefined ? o.h : surligner(opText(o), ext);
+    d.innerHTML = (type === '-' && o._delRanges) ? marquerPlagesHtml(baseHtml, o._delRanges, 'diff-seg-del') : baseHtml;
+  }
   return d;
 };
 function majStatsDiff(plus, moins) {
@@ -2999,7 +3034,11 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
     ops = fenetre(diff, CONTEXTE);
     e.ops = ops;
   }
-  const lignes = ops.map(o => ({ o, type: o.type || o.t, text: o.t !== undefined && o.type ? o.t : (o.x ?? ''), el: ligneCode(o, ext) }));
+  if (!e._intraDone && Array.isArray(ops)) {
+    enrichirOpsDiffIntra(ops);
+    e._intraDone = true;
+  }
+  const lignes = ops.map(o => ({ o, type: opType(o), text: opText(o), el: ligneCode(o, ext) }));
   const fragOps = document.createDocumentFragment();
   for (const l of lignes) fragOps.append(l.el);
   code.replaceChildren(fragOps);
@@ -3010,7 +3049,10 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
   const vite = !animer || vitesseStudio === 0;
   if (vite) {
     if (animer) retirees.forEach(l => l.remove());
-    ajouts.forEach(l => { l.el.innerHTML = l.o.h !== undefined ? l.o.h : surligner(l.text, ext); });
+    ajouts.forEach(l => {
+      const baseHtml = l.o.h !== undefined ? l.o.h : surligner(l.text, ext);
+      l.el.innerHTML = l.o._addRanges ? marquerPlagesHtml(baseHtml, l.o._addRanges, 'diff-seg-add') : baseHtml;
+    });
     const visibles = [...code.children];
     poserReperes(visibles.map(el => el.classList.contains('plus') ? '+' : el.classList.contains('moins') ? '-' : ' '), visibles);
     majHunks();
@@ -3018,28 +3060,28 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
   }
   const totalChars = ajouts.reduce((s, l) => s + l.text.length + 1, 0);
   const queueLen = attente.length;
-  const queueFactor = queueLen >= 6 ? 0.16 : queueLen >= 3 ? 0.34 : queueLen >= 1 ? 0.6 : 1;
-  const speedMult = vitesseStudio === 2 ? 0.45 : 1;
-  const rawBudget = Math.min(820, Math.max(180, 140 + totalChars * 2.1)) * queueFactor * speedMult;
-  const duree = Math.max(120, Math.min(820, rawBudget));
+  const queueFactor = queueLen >= 8 ? 0.25 : queueLen >= 4 ? 0.48 : queueLen >= 2 ? 0.72 : 1;
+  const speedMult = vitesseStudio === 2 ? 0.48 : 1;
+  const rawBudget = Math.min(1350, Math.max(240, 180 + totalChars * 2.8)) * queueFactor * speedMult;
+  const duree = Math.max(160, Math.min(1350, rawBudget));
   if (retirees.length) {
     if (e.sessionId !== undefined) {
       await deplacerCurseurVers(retirees[0], `${t('ui.studio.cursor_edit', { file: e.chemin.split('/').pop() })} -${retirees.length}`, false, true, e.sessionId || '', 0.28, true, true, 'edit');
     }
-    const delPause = Math.max(25, Math.round((vitesseStudio === 2 ? 36 : 80) * queueFactor));
+    const delPause = Math.max(35, Math.round((vitesseStudio === 2 ? 50 : 120) * queueFactor));
     await pause(delPause);
-    const effaceDur = Math.max(90, Math.round((vitesseStudio === 2 ? 120 : 210) * queueFactor));
-    const stagger = retirees.length > 1 ? Math.min(18, Math.round(110 / retirees.length)) : 0;
+    const effaceDur = Math.max(110, Math.round((vitesseStudio === 2 ? 140 : 250) * queueFactor));
+    const stagger = retirees.length > 1 ? Math.min(20, Math.round(130 / retirees.length)) : 0;
     retirees.forEach((l, i) => {
       l.style.setProperty('--efface-dur', effaceDur + 'ms');
       l.style.setProperty('--efface-delay', (i * stagger) + 'ms');
       l.classList.add('efface');
     });
-    await pause(effaceDur + (retirees.length - 1) * stagger + 20);
+    await pause(effaceDur + (retirees.length - 1) * stagger + 24);
     retirees.forEach(l => l.remove());
   }
   // Frame-rate independent typing speed (chars/ms), identical on 60Hz, 144Hz, and 240Hz displays
-  const charsPerMs = Math.max(0.08, totalChars / duree);
+  const charsPerMs = Math.max(0.06, totalChars / duree);
   const curseur = Object.assign(document.createElement('span'), { className: 'curseur' });
   const nomCourt = e.chemin.split('/').pop();
   const lblFrappe = e.etat === 'n' ? t('ui.studio.cursor_create', { file: nomCourt }) : t('ui.studio.cursor_edit', { file: nomCourt });
@@ -3054,8 +3096,9 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
     for (let idx = 0; idx < ajouts.length; idx++) {
       const { o, text, el } = ajouts[idx];
       if (fichierAffiche !== e) { curseur.remove(); el.classList.remove('ligne-active'); return; }
-      const htmlLigne = o.h !== undefined ? o.h : surligner(text, ext);
-      if (performance.now() - animStart > duree + 120 || attente.length >= RATTRAPAGE) {
+      const baseHtml = o.h !== undefined ? o.h : surligner(text, ext);
+      const htmlLigne = o._addRanges ? marquerPlagesHtml(baseHtml, o._addRanges, 'diff-seg-add') : baseHtml;
+      if (performance.now() - animStart > duree + 160 || attente.length >= RATTRAPAGE) {
         const restant = ajouts.length - idx;
         const parFrame = Math.max(3, Math.ceil(restant / 4));
         for (let k = idx; k < ajouts.length; k += parFrame) {
@@ -3063,7 +3106,8 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
           const finLot = Math.min(ajouts.length, k + parFrame);
           for (let j = k; j < finLot; j++) {
             const it = ajouts[j];
-            it.el.innerHTML = it.o.h !== undefined ? it.o.h : surligner(it.text, ext);
+            const bHtml = it.o.h !== undefined ? it.o.h : surligner(it.text, ext);
+            it.el.innerHTML = it.o._addRanges ? marquerPlagesHtml(bHtml, it.o._addRanges, 'diff-seg-add') : bHtml;
             it.el.classList.remove('ligne-active');
             doneLines++;
           }
@@ -3304,6 +3348,13 @@ async function jouerEcrit(e, vite) {
   if (seulementModifies) filtrerArbre();
   if (suivreDirect) {
     focusPanneau($('#cadre-editeur'), e.sessionId || '');
+    if (!vite && ANIME && vitesseStudio !== 0) {
+      const flashCls = !e.existe ? 'ed-flash-delete'
+        : e.outil === 'undo_change' ? 'ed-flash-undo'
+        : e.outil === 'move_path' ? 'ed-flash-move'
+        : entree.etat === 'n' ? 'ed-flash-create' : '';
+      if (flashCls) pulseElement($('#cadre-editeur'), flashCls, 900);
+    }
     await deplacerCurseurVers($('#ed-titre'), lbl, false, vite, e.sessionId || '', 0.35, true, false, 'edit');
     setCurseurClasse(e.sessionId || '', 'tape', true);
     await afficherFichierEditeur(entree, !vite);
@@ -3817,9 +3868,74 @@ function hydraterScene(events) {
 }
 let dernierSigAcces = '';
 let pendingAccessCount = 0;
+let blockingAlertsCount = 0;
+let audioCtxNotif = null;
+const notifsEnvoyees = new Set();
+const alertesBloqueIgnorees = new Set();
+let lastBurstCount = 0;
+let lastBurstTs = 0;
+let lastBurstEndTs = 0;
+let lastBurstTool = '';
+let lastCallSeenId = '';
+
+function jouerCarillon(kind = 'access') {
+  if (!notifsActives || EMBED_MODE) return;
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!audioCtxNotif) audioCtxNotif = new Ctx();
+    if (audioCtxNotif.state === 'suspended') audioCtxNotif.resume().catch(() => {});
+    const now = audioCtxNotif.currentTime;
+    const notes = kind === 'blocked' ? [440, 349.23] : [587.33, 880];
+    notes.forEach((freq, idx) => {
+      const osc = audioCtxNotif.createOscillator();
+      const gain = audioCtxNotif.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.12);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.12);
+      gain.gain.exponentialRampToValueAtTime(0.06, now + idx * 0.12 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.12 + 0.22);
+      osc.connect(gain);
+      gain.connect(audioCtxNotif.destination);
+      osc.start(now + idx * 0.12);
+      osc.stop(now + idx * 0.12 + 0.24);
+    });
+  } catch {}
+}
+
+function envoyerNotificationAlerte(key, title, body, opts = {}) {
+  if (!notifsActives || EMBED_MODE || !key) return;
+  if (notifsEnvoyees.has(key)) return;
+  notifsEnvoyees.add(key);
+  if (notifsEnvoyees.size > 120) notifsEnvoyees.delete(notifsEnvoyees.values().next().value);
+  jouerCarillon(opts.kind || 'access');
+  const critical = !!opts.critical;
+  if (!readOnlyAuthMode && (document.hidden || !document.hasFocus() || opts.forceOs)) {
+    api('notify', { title, body, critical }).catch(() => {});
+  }
+  if (!NATIVE_MODE && typeof Notification !== 'undefined' && (document.hidden || !document.hasFocus())) {
+    if (Notification.permission === 'granted') {
+      try { new Notification(title, { body, tag: key }); } catch {}
+    } else if (Notification.permission === 'default') {
+      Notification.requestPermission().then(p => {
+        if (p === 'granted') { try { new Notification(title, { body, tag: key }); } catch {} }
+      }).catch(() => {});
+    }
+  }
+}
+
+function totalPendingAccessMulti() {
+  let n = 0;
+  for (const st of multiStates.values()) {
+    if (Array.isArray(st.accessRequests)) n += st.accessRequests.length;
+  }
+  return n;
+}
+
 function majTitreFenetre() {
   const parts = [];
-  if (pendingAccessCount > 0) parts.push(`⚠ (${pendingAccessCount})`);
+  const totalWait = Math.max(pendingAccessCount, totalPendingAccessMulti()) + blockingAlertsCount;
+  if (totalWait > 0) parts.push(`⚠ (${totalWait})`);
   const activeCount = (dernierMcp && Array.isArray(dernierMcp.instances)) ? dernierMcp.instances.length : 0;
   if (dernierMcp && dernierMcp.enMarche && dernierMcp.dossier) {
     parts.push(nomDossier(dernierMcp.dossier));
@@ -3829,12 +3945,191 @@ function majTitreFenetre() {
   parts.push('rebound-mcp');
   document.title = parts.join(' — ');
 }
+
+function evaluerAlertesBlocage(m) {
+  const box = $('#bandeau-bloque');
+  if (!box) return;
+  if (!m || !m.enMarche) {
+    blockingAlertsCount = 0;
+    box.hidden = true;
+    box.replaceChildren();
+    majTitreFenetre();
+    return;
+  }
+  const proj = nomDossier(m.dossier);
+  const alertes = [];
+  const now = Date.now();
+
+  // 1. Tunnel error blocks agent website from reaching MCP
+  if (m.tunnelErreur) {
+    const key = `tunnel:${m.port || 0}:${m.tunnelErreur}`;
+    if (!alertesBloqueIgnorees.has(key)) {
+      alertes.push({
+        key,
+        level: 'err',
+        ico: '🔌',
+        msg: t('ui.notif.tunnel_blocked', { err: m.tunnelErreur }),
+        action: 'seance',
+        notifTitle: t('ui.notif.blocked_title', { project: proj }),
+        critical: true,
+      });
+    }
+  }
+
+  // 2. Active tool call stuck > 25s
+  const enCours = Array.isArray(m.enCours) ? m.enCours : [];
+  for (const a of enCours) {
+    const ms = Number(a.ms || 0);
+    if (ms >= 25000) {
+      const sec = Math.round(ms / 1000);
+      const key = `stuck:${m.port || 0}:${a.id || a.outil}`;
+      if (!alertesBloqueIgnorees.has(key)) {
+        alertes.push({
+          key,
+          level: 'warn',
+          ico: '⏳',
+          msg: t('ui.notif.stuck_call', { tool: a.outil, target: String(a.cible || '').slice(0, 60) || '-', sec }),
+          action: 'terminal',
+          notifTitle: t('ui.notif.blocked_title', { project: proj }),
+          critical: false,
+        });
+      }
+    }
+  }
+
+  // 3. Repeated consecutive tool errors (likely blocked by permission / read-only / shell off)
+  const derniers = Array.isArray(m.derniers) ? m.derniers : [];
+  if (derniers.length) {
+    const topId = String(derniers[0].id ?? `${derniers[0].heure}:${derniers[0].outil}`);
+    if (topId !== lastCallSeenId) {
+      lastCallSeenId = topId;
+      if (now - lastBurstTs < 45000) lastBurstCount++;
+      else lastBurstCount = 1;
+      lastBurstTs = now;
+      lastBurstEndTs = 0;
+      lastBurstTool = derniers[0].outil || '';
+      for (const k of [...alertesBloqueIgnorees]) {
+        if (k.startsWith('sitewait:')) alertesBloqueIgnorees.delete(k);
+      }
+    }
+    let streak = 0;
+    for (const d of derniers.slice(0, 5)) {
+      if (d.ok === false) streak++;
+      else break;
+    }
+    if (streak >= 3) {
+      const key = `errstreak:${m.port || 0}:${topId}`;
+      if (!alertesBloqueIgnorees.has(key)) {
+        alertes.push({
+          key,
+          level: 'err',
+          ico: '🚫',
+          msg: t('ui.notif.repeated_errors', { count: streak, tool: derniers[0].outil }),
+          action: 'seance',
+          notifTitle: t('ui.notif.blocked_title', { project: proj }),
+          critical: true,
+        });
+      }
+    }
+  }
+
+  // 4. Mid-burst pause heuristic: agent made 3+ rapid calls then suddenly froze (possible "Allow" prompt or stall on agent website)
+  if (!enCours.length && lastBurstCount >= 3 && pendingAccessCount === 0) {
+    if (!lastBurstEndTs) lastBurstEndTs = lastBurstTs;
+    const silentMs = now - lastBurstEndTs;
+    const unfinishedTool = /^(read_file|read_files|batch_read|search_files|find_files|list_directory|edit_file|write_file|execute_command|request_access|ext_search)$/.test(lastBurstTool);
+    if (unfinishedTool && silentMs >= 45000 && silentMs < 300000) {
+      const key = `sitewait:${m.port || 0}:${lastBurstEndTs}`;
+      if (!alertesBloqueIgnorees.has(key)) {
+        alertes.push({
+          key,
+          level: 'warn',
+          ico: '🌐',
+          msg: t('ui.notif.agent_site_wait'),
+          action: '',
+          notifTitle: t('ui.notif.blocked_title', { project: proj }),
+          critical: false,
+        });
+      }
+    }
+  }
+
+  blockingAlertsCount = alertes.length;
+  majTitreFenetre();
+
+  const activeKeys = new Set(alertes.map(a => a.key));
+  for (const k of [...notifsEnvoyees]) {
+    if ((k.startsWith('tunnel:') || k.startsWith('stuck:') || k.startsWith('sitewait:')) && !activeKeys.has(k)) {
+      notifsEnvoyees.delete(k);
+    }
+  }
+  for (const a of alertes) {
+    envoyerNotificationAlerte(a.key, a.notifTitle, a.msg, { kind: 'blocked', critical: a.critical });
+  }
+
+  const sig = alertes.map(a => `${a.key}:${a.msg}`).join('|') + '|' + langue;
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  if (!alertes.length) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  box.classList.toggle('warn', alertes.every(a => a.level === 'warn'));
+  box.replaceChildren(...alertes.map(a => {
+    const row = Object.assign(document.createElement('div'), { className: 'bloque-item' });
+    const txt = Object.assign(document.createElement('div'), { className: 'bloque-txt' });
+    txt.append(
+      Object.assign(document.createElement('span'), { textContent: a.ico }),
+      Object.assign(document.createElement('span'), { textContent: a.msg })
+    );
+    const acts = Object.assign(document.createElement('div'), { className: 'bloque-acts' });
+    if (a.action === 'seance') {
+      const b = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.notif.action_open_session') });
+      b.addEventListener('click', () => ouvrirOnglet('seance'));
+      acts.append(b);
+    } else if (a.action === 'terminal') {
+      const b = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.notif.action_open_terminal') });
+      b.addEventListener('click', () => {
+        ouvrirOnglet('studio');
+        if (!voirTerminal) $('#toggle-terminal')?.click();
+      });
+      acts.append(b);
+    }
+    const bDismiss = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.notif.action_dismiss') });
+    bDismiss.addEventListener('click', () => {
+      alertesBloqueIgnorees.add(a.key);
+      box.dataset.sig = '';
+      evaluerAlertesBlocage(dernierMcp);
+    });
+    acts.append(bDismiss);
+    row.append(txt, acts);
+    return row;
+  }));
+}
+
 function afficherDemandesAcces(reqs) {
   const box = $('#bandeau-acces');
   if (!box) return;
   const pending = (reqs || []).filter(r => r && r.status === 'pending');
   pendingAccessCount = pending.length;
   majTitreFenetre();
+  const activeAccessKeys = new Set();
+  const projName = nomDossier((dernierMcp && dernierMcp.dossier) || '');
+  for (const r of pending) {
+    const nKey = `access:${instancePort || 0}:${r.id}`;
+    activeAccessKeys.add(nKey);
+    envoyerNotificationAlerte(
+      nKey,
+      t('ui.notif.access_title', { project: projName }),
+      t('ui.notif.access_body', { kind: r.kind, target: r.target }),
+      { kind: 'access', critical: true }
+    );
+  }
+  for (const k of [...notifsEnvoyees]) {
+    if (k.startsWith(`access:${instancePort || 0}:`) && !activeAccessKeys.has(k)) notifsEnvoyees.delete(k);
+  }
   const sig = pending.map(r => `${r.id}:${r.kind}:${r.target}`).join('|') + '|' + langue;
   if (sig === dernierSigAcces) return;
   dernierSigAcces = sig;
@@ -4427,6 +4722,22 @@ function ingererSceneMulti(st, s) {
   if (prevReqSig !== nextReqSig) {
     st.accessRequests = reqs;
     st.dirtyAccess = true;
+    majTitreFenetre();
+  }
+  const activeMultiKeys = new Set();
+  const projNameMulti = nomDossier(st.dossier);
+  for (const r of reqs) {
+    const nKey = `access:${st.port}:${r.id}`;
+    activeMultiKeys.add(nKey);
+    envoyerNotificationAlerte(
+      nKey,
+      t('ui.notif.access_title', { project: projNameMulti }),
+      t('ui.notif.access_body', { kind: r.kind, target: r.target }),
+      { kind: 'access', critical: true }
+    );
+  }
+  for (const k of [...notifsEnvoyees]) {
+    if (k.startsWith(`access:${st.port}:`) && !activeMultiKeys.has(k)) notifsEnvoyees.delete(k);
   }
   const evs = Array.isArray(s.evenements) ? s.evenements : [];
   const hadPrevSeq = st.seq > 0;
@@ -4538,7 +4849,7 @@ function ingererSceneMulti(st, s) {
     st.lastEventTs = Date.now();
     if (vueMultiActive && ongletActuel === 'studio' && ANIME && vitesseStudio !== 0) {
       for (const e of evs.slice(-12)) {
-        if (e.type === 'lu' || e.type === 'ecrit' || e.type === 'cmd') {
+        if (e.type === 'lu' || e.type === 'ecrit' || e.type === 'cmd' || e.type === 'ext' || e.type === 'web' || e.type === 'meta') {
           st.animQueue.push(e);
         }
       }
@@ -4671,6 +4982,70 @@ async function deplacerCurseurTuile(refs, st, el, label, opts = {}) {
   }
 }
 
+async function ouvrirCheminTuileMulti(refs, st, chemin, lbl, mode, effet, vite) {
+  if (!refs || !refs.treePane || !refs.treeList || !chemin || refs.treePane.offsetWidth <= 0) return null;
+  let row = null;
+  for (const el of refs.treeList.querySelectorAll('.f')) {
+    if (el.title === chemin) { row = el; break; }
+  }
+  if (!row) return null;
+  const closedDirs = [];
+  for (let p = row.parentElement; p && p !== refs.treeList; p = p.parentElement) {
+    if (p.tagName === 'DETAILS' && !p.open) closedDirs.unshift(p);
+  }
+  for (const d of closedDirs) {
+    d.open = true;
+    d.classList.add('ouvre-live');
+    setTimeout(() => d.classList.remove('ouvre-live'), 420);
+  }
+  centrer(refs.treeList, row, !vite);
+  if (effet) {
+    row.classList.remove('lu', 'ecrit', 'neuf', 'parti');
+    requestAnimationFrame(() => { if (row.isConnected) row.classList.add(effet); });
+  }
+  if (!vite && ANIME && vitesseStudio !== 0) {
+    await deplacerCurseurTuile(refs, st, row, lbl, { cliquer: true, mode, vite: false, ratioX: 0.35 });
+  }
+  return row;
+}
+
+async function animerTerminalTuileMulti(refs, st, e, vite) {
+  if (!refs || !refs.termBody || !refs.termPane || refs.termPane.offsetHeight <= 0) return;
+  const blocs = [...refs.termBody.querySelectorAll('.term-bloc:not(.en-cours)')];
+  const bloc = blocs.at(-1);
+  if (!bloc) return;
+  const inv = bloc.querySelector('.invite');
+  const sortieEl = bloc.querySelector('.term-sortie');
+  if (!vite && ANIME && vitesseStudio !== 0) {
+    pulseElement(bloc, 'term-entree', 240);
+    if (inv) {
+      const fullCmd = '$ ' + (e.commande || '');
+      const step = Math.max(2, Math.ceil(fullCmd.length / 16));
+      for (let i = 1; i <= fullCmd.length; i += step) {
+        if (!inv.isConnected || !vueMultiActive) break;
+        inv.textContent = fullCmd.slice(0, i);
+        await pause(vitesseStudio === 2 ? 4 : 8);
+      }
+      if (inv.isConnected) inv.textContent = fullCmd;
+    }
+    if (sortieEl && e.sortie) {
+      const lines = String(e.sortie).replace(/\s+$/, '').split('\n');
+      if (lines.length <= 24) {
+        sortieEl.replaceChildren();
+        const delay = Math.min(vitesseStudio === 2 ? 7 : 14, 180 / Math.max(1, lines.length));
+        for (const l of lines) {
+          if (!sortieEl.isConnected || !vueMultiActive) break;
+          sortieEl.append(Object.assign(document.createElement('div'), { className: 'neuf', textContent: l }));
+          refs.termBody.scrollTop = refs.termBody.scrollHeight;
+          if (st.animQueue.length === 0) await pause(delay);
+        }
+      }
+    }
+    pulseElement(bloc, e.ok ? 'term-ok' : 'term-ko', 660);
+  }
+  refs.termBody.scrollTop = refs.termBody.scrollHeight;
+}
+
 async function animerCodeTuileMulti(refs, st, info, vite) {
   const code = refs.code;
   const token = ++st.codeRenderToken;
@@ -4680,9 +5055,13 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
     rendreCodeTuileMulti(refs, st);
     return;
   }
+  if (!info._intraDone) {
+    enrichirOpsDiffIntra(ops);
+    info._intraDone = true;
+  }
   let startIdx = 0;
   if (ops.length > MULTI_LINES_MAX) {
-    const firstChg = ops.findIndex(o => o.type === '+' || o.type === '-');
+    const firstChg = ops.findIndex(o => { const tp = opType(o); return tp === '+' || tp === '-'; });
     startIdx = firstChg >= 0 ? Math.max(0, firstChg - 12) : 0;
   }
   const slice = ops.slice(startIdx, startIdx + MULTI_LINES_MAX);
@@ -4690,20 +5069,22 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
   const retirees = [], ajouts = [];
   let premier = null;
   for (const o of slice) {
+    const tp = opType(o);
     const d = document.createElement('div');
-    if (o.type === 'saut') {
+    if (tp === '…' || tp === 'saut') {
       d.className = 'l saut';
-      d.textContent = '...';
+      d.textContent = t('ui.studio.skipped_lines', { count: o.saute ?? o.s ?? 0 });
     } else {
-      const text = o.t !== undefined && o.type ? o.t : (o.ligne ?? o.x ?? '');
-      d.className = 'l' + (o.type === '+' ? ' plus' : o.type === '-' ? ' moins' : '');
-      d.dataset.n = o.n || '';
-      if (o.type === '+') {
+      const text = opText(o);
+      d.className = 'l' + (tp === '+' ? ' plus' : tp === '-' ? ' moins' : '');
+      d.dataset.n = tp === '-' ? '−' : (o.n || '');
+      if (tp === '+') {
         ajouts.push({ o, text, el: d });
         if (!premier) premier = d;
       } else {
-        d.innerHTML = o.h !== undefined ? o.h : surligner(text, ext);
-        if (o.type === '-') {
+        const baseHtml = o.h !== undefined ? o.h : surligner(text, ext);
+        d.innerHTML = (tp === '-' && o._delRanges) ? marquerPlagesHtml(baseHtml, o._delRanges, 'diff-seg-del') : baseHtml;
+        if (tp === '-') {
           retirees.push(d);
           if (!premier) premier = d;
         }
@@ -4716,28 +5097,28 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
 
   const nomCourt = info.chemin.split('/').pop();
   const lbl = info.etat === 'n' ? t('ui.studio.cursor_create', { file: nomCourt }) : t('ui.studio.cursor_edit', { file: nomCourt });
-  const qFactor = st.animQueue.length >= 3 ? 0.25 : st.animQueue.length >= 1 ? 0.55 : 1;
+  const qFactor = st.animQueue.length >= 5 ? 0.3 : st.animQueue.length >= 2 ? 0.62 : 1;
   const speedMult = vitesseStudio === 2 ? 0.48 : 1;
 
   if (retirees.length) {
     await deplacerCurseurTuile(refs, st, retirees[0], `${lbl} -${retirees.length}`, { mode: 'edit', vite: false, ratioX: 0.24, garderTape: true });
     if (st.codeRenderToken !== token) return;
-    await pause(Math.max(25, Math.round(65 * qFactor * speedMult)));
-    const effaceDur = Math.max(85, Math.round(180 * qFactor * speedMult));
-    const stagger = retirees.length > 1 ? Math.min(16, Math.round(90 / retirees.length)) : 0;
+    await pause(Math.max(30, Math.round(95 * qFactor * speedMult)));
+    const effaceDur = Math.max(100, Math.round(220 * qFactor * speedMult));
+    const stagger = retirees.length > 1 ? Math.min(18, Math.round(105 / retirees.length)) : 0;
     retirees.forEach((l, i) => {
       l.style.setProperty('--efface-dur', effaceDur + 'ms');
       l.style.setProperty('--efface-delay', (i * stagger) + 'ms');
       l.classList.add('efface');
     });
-    await pause(effaceDur + (retirees.length - 1) * stagger + 20);
+    await pause(effaceDur + (retirees.length - 1) * stagger + 24);
     retirees.forEach(l => l.remove());
   }
 
   if (!ajouts.length) return;
   const totalChars = ajouts.reduce((s, l) => s + l.text.length + 1, 0);
-  const duree = Math.max(110, Math.min(540, (110 + totalChars * 1.8) * qFactor * speedMult));
-  const charsPerMs = Math.max(0.12, totalChars / duree);
+  const duree = Math.max(180, Math.min(950, (140 + totalChars * 2.4) * qFactor * speedMult));
+  const charsPerMs = Math.max(0.08, totalChars / duree);
   const caret = Object.assign(document.createElement('span'), { className: 'curseur' });
   const animStart = performance.now();
   let lastTrack = 0;
@@ -4747,8 +5128,9 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
     for (let idx = 0; idx < ajouts.length; idx++) {
       const { o, text, el } = ajouts[idx];
       if (st.codeRenderToken !== token || !vueMultiActive) { caret.remove(); el.classList.remove('ligne-active'); return; }
-      const htmlLigne = o.h !== undefined ? o.h : surligner(text, ext);
-      if (performance.now() - animStart > duree + 120 || st.animQueue.length >= 4) {
+      const baseHtml = o.h !== undefined ? o.h : surligner(text, ext);
+      const htmlLigne = o._addRanges ? marquerPlagesHtml(baseHtml, o._addRanges, 'diff-seg-add') : baseHtml;
+      if (performance.now() - animStart > duree + 160 || st.animQueue.length >= 6) {
         const restant = ajouts.length - idx;
         const parFrame = Math.max(3, Math.ceil(restant / 3));
         for (let k = idx; k < ajouts.length; k += parFrame) {
@@ -4756,7 +5138,8 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
           const finLot = Math.min(ajouts.length, k + parFrame);
           for (let j = k; j < finLot; j++) {
             const it = ajouts[j];
-            it.el.innerHTML = it.o.h !== undefined ? it.o.h : surligner(it.text, ext);
+            const bHtml = it.o.h !== undefined ? it.o.h : surligner(it.text, ext);
+            it.el.innerHTML = it.o._addRanges ? marquerPlagesHtml(bHtml, it.o._addRanges, 'diff-seg-add') : bHtml;
             it.el.classList.remove('ligne-active');
           }
           const dernierEl = ajouts[finLot - 1].el;
@@ -4785,7 +5168,7 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
           lastFrame = now;
           pos = Math.min(stepper.total, pos + Math.max(1, Math.round(charsPerMs * dt)));
           stepper.setPos(pos);
-          if (now - animStart > duree + 140) { stepper.setPos(stepper.total); break; }
+          if (now - animStart > duree + 180) { stepper.setPos(stepper.total); break; }
         }
       }
       stepper.finish();
@@ -4808,7 +5191,7 @@ async function jouerSceneTuileMulti(st) {
       const e = st.animQueue.shift();
       const refs = multiTileEls.get(st.port);
       if (!refs || !refs.root.isConnected) continue;
-      const vite = !ANIME || vitesseStudio === 0 || st.animQueue.length >= 4;
+      const vite = !ANIME || vitesseStudio === 0 || st.animQueue.length >= 6;
 
       if (e.type === 'ecrit') {
         dernierMode = 'edit';
@@ -4816,31 +5199,61 @@ async function jouerSceneTuileMulti(st) {
         if (!info) continue;
         if (st.followLive) st.selectedFile = e.chemin;
         const nomCourt = e.chemin.split('/').pop();
-        const lbl = info.etat === 'n' ? t('ui.studio.cursor_create', { file: nomCourt }) : t('ui.studio.cursor_edit', { file: nomCourt });
+        const lbl = !info.existe ? t('ui.studio.cursor_delete', { file: nomCourt })
+          : info.etat === 'n' ? t('ui.studio.cursor_create', { file: nomCourt })
+          : t('ui.studio.cursor_edit', { file: nomCourt });
         st.dirtyTabs = true;
         st.dirtyCode = false;
         majTuileMulti(st, false);
+        if (!vite) {
+          const flashCls = !info.existe ? 'tile-flash-delete'
+            : e.outil === 'undo_change' ? 'tile-flash-undo'
+            : e.outil === 'move_path' ? 'tile-flash-move'
+            : info.etat === 'n' ? 'tile-flash-create' : '';
+          if (flashCls) pulseElement(refs.root, flashCls, 850);
+        }
+        await ouvrirCheminTuileMulti(refs, st, e.chemin, lbl, 'edit', !info.existe ? 'parti' : (info.etat === 'n' ? 'neuf' : 'ecrit'), vite);
         const tabEl = [...refs.tabs.children].find(b => b.title === e.chemin);
         if (tabEl) await deplacerCurseurTuile(refs, st, tabEl, lbl, { cliquer: true, mode: 'edit', vite, ratioX: 0.45 });
         await animerCodeTuileMulti(refs, st, info, vite);
         if (info.plus || info.moins) setCurseurTuileMode(refs, 'edit', `+${info.plus}/-${info.moins}`, 'diff');
       } else if (e.type === 'lu') {
-        const modeLu = e.motif ? 'search' : 'read';
+        // Fan-out parallel burst of consecutive reads in the same tile
+        const burst = [e];
+        while (burst.length < 10 && st.animQueue.length > 0 && st.animQueue[0].type === 'lu') {
+          burst.push(st.animQueue.shift());
+        }
+        const dernierLu = burst[burst.length - 1];
+        const modeLu = dernierLu.motif ? 'search' : 'read';
         dernierMode = 'read';
-        const info = st.files.get(e.chemin);
-        const nomCourt = e.chemin === '.' ? '.' : e.chemin.split('/').pop();
-        const plage = e.debut ? `:${e.debut}${e.fin ? '-' + e.fin : '+'}` : '';
-        const lbl = e.motif
-          ? `${e.outil === 'find_files' ? '🧭' : '🔎'} ${e.motif}`
+        if (burst.length >= 2 && !vite && refs.treePane && refs.treePane.offsetWidth > 0) {
+          const fanNodes = [];
+          for (const it of burst) {
+            const rEl = await ouvrirCheminTuileMulti(refs, st, it.chemin, '', 'search', '', true);
+            if (rEl) fanNodes.push(rEl);
+          }
+          fanNodes.forEach((el, idx) => setTimeout(() => pulseElement(el, 'arbre-fan-pulse', 620), idx * 28));
+          if (fanNodes.length) {
+            await deplacerCurseurTuile(refs, st, fanNodes[fanNodes.length - 1], t('ui.studio.burst_reads', { count: burst.length }), { cliquer: true, mode: 'search', vite: false, ratioX: 0.35 });
+          }
+        }
+        const info = st.files.get(dernierLu.chemin);
+        const nomCourt = dernierLu.chemin === '.' ? '.' : dernierLu.chemin.split('/').pop();
+        const plage = dernierLu.debut ? `:${dernierLu.debut}${dernierLu.fin ? '-' + dernierLu.fin : '+'}` : '';
+        const lbl = dernierLu.motif
+          ? `${dernierLu.outil === 'find_files' ? '🧭' : '🔎'} ${dernierLu.motif}`
           : t('ui.studio.cursor_read', { file: `${nomCourt}${plage}` });
+        if (burst.length === 1) {
+          await ouvrirCheminTuileMulti(refs, st, dernierLu.chemin, lbl, modeLu, dernierLu.motif ? 'arbre-match-pulse' : 'lu', vite);
+        }
         if (info) {
-          if (st.followLive) st.selectedFile = e.chemin;
+          if (st.followLive) st.selectedFile = dernierLu.chemin;
           st.dirtyTabs = true;
           st.dirtyCode = false;
           majTuileMulti(st, false);
           const differeLecture = !vite && ANIME && vitesseStudio !== 0;
           rendreCodeTuileMulti(refs, st, { differeLecture });
-          const tabEl = [...refs.tabs.children].find(b => b.title === e.chemin);
+          const tabEl = [...refs.tabs.children].find(b => b.title === dernierLu.chemin);
           if (tabEl) await deplacerCurseurTuile(refs, st, tabEl, lbl, { cliquer: true, mode: modeLu, vite, ratioX: 0.45 });
           const aLire = [...refs.code.querySelectorAll('.l[data-a-lire="1"]')];
           const lues = aLire.length ? aLire : [...refs.code.querySelectorAll('.l.ligne-lue')];
@@ -4857,14 +5270,14 @@ async function jouerSceneTuileMulti(st) {
               revelerLignesALire(refs.code);
             } else {
               await deplacerCurseurTuile(refs, st, first, lbl, { mode: modeLu, vite: false, ratioX: 0.22 });
-              if (st.animQueue.length < 4 && vueMultiActive && first.isConnected) {
+              if (st.animQueue.length < 6 && vueMultiActive && first.isConnected) {
                 const qFactor = st.animQueue.length >= 2 ? 0.5 : 1;
                 const speedMult = vitesseStudio === 2 ? 0.52 : 1;
                 await animerDefilementLecture(refs.code, refs.code, lignes, {
                   speedMult,
                   qFactor,
                   revealRead: aLire.length > 0,
-                  isCancelled: () => !vueMultiActive || ongletActuel !== 'studio' || st.animQueue.length >= 4,
+                  isCancelled: () => !vueMultiActive || ongletActuel !== 'studio' || st.animQueue.length >= 6,
                   onLine: lineEl => {
                     deplacerCurseurTuile(refs, st, lineEl, lbl, { mode: modeLu, vite: true, ratioX: 0.22 });
                   }
@@ -4884,8 +5297,18 @@ async function jouerSceneTuileMulti(st) {
         majTuileMulti(st, false);
         const target = (refs.termPane && refs.termPane.offsetHeight > 0) ? refs.termBody : refs.foot;
         await deplacerCurseurTuile(refs, st, target, `${t('ui.studio.cursor_cmd')} · ${(e.commande || '').slice(0, 24)}`, { mode: 'cmd', vite, ratioX: 0.25 });
+        await animerTerminalTuileMulti(refs, st, e, vite);
         setCurseurTuileMode(refs, 'cmd', e.ok ? '✓' : '✗', e.ok ? 'ok' : 'ko');
         if (!vite) pulseElement(refs.foot, e.ok ? 'term-ok' : 'term-ko', 660);
+      } else if (e.type === 'ext' || e.type === 'web' || e.type === 'meta') {
+        dernierMode = e.type === 'web' ? 'search' : 'nav';
+        majTuileMulti(st, false);
+        const cible = e.cible || e.url || e.outil || e.type;
+        const flashCls = e.type === 'ext' ? 'tile-flash-ext' : e.type === 'web' ? 'tile-flash-web' : 'tile-flash-meta';
+        if (!vite) pulseElement(refs.root, flashCls, 820);
+        const target = (refs.sidePane && refs.sidePane.offsetWidth > 0) ? refs.sideFeed : refs.direct;
+        await deplacerCurseurTuile(refs, st, target, String(cible).slice(0, 28), { cliquer: true, mode: dernierMode, vite, ratioX: 0.3 });
+        setCurseurTuileMode(refs, dernierMode, e.ok === false ? '✗' : '✓', e.ok === false ? 'ko' : 'ok');
       }
     }
   } finally {
@@ -4962,7 +5385,10 @@ function chargerApercuTuileMulti(refs, st, flash = false) {
   const bustUrl = url + (url.includes('?') ? '&' : '?') + '_t=' + Date.now();
   st.apercuLoadedUrl = url;
   refs.apercuFrame.src = bustUrl;
-  if (flash) pulseElement(refs.apercuFrame, 'maj', 1400);
+  if (flash) {
+    pulseElement(refs.apercuFrame, 'maj', 1400);
+    if (refs.inspTabs && refs.inspTabs[0]) pulseElement(refs.inspTabs[0], 'apercu-pulse', 980);
+  }
 }
 
 function rendreArbreTuileMulti(refs, st) {
@@ -5641,32 +6067,42 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
   }
 
   if (wantDiff && Array.isArray(info.ops) && info.ops.length) {
+    if (!info._intraDone) {
+      enrichirOpsDiffIntra(info.ops);
+      info._intraDone = true;
+    }
     let startIdx = 0;
     if (info.ops.length > MULTI_LINES_MAX) {
-      const firstChg = info.ops.findIndex(o => o.type === '+' || o.type === '-');
+      const firstChg = info.ops.findIndex(o => { const tp = opType(o); return tp === '+' || tp === '-'; });
       startIdx = firstChg >= 0 ? Math.max(0, firstChg - 15) : 0;
     }
     const slice = info.ops.slice(startIdx, startIdx + MULTI_LINES_MAX);
     for (const o of slice) {
+      const tp = opType(o);
       const d = document.createElement('div');
-      if (o.type === 'saut') {
+      if (tp === '…' || tp === 'saut') {
         d.className = 'l saut';
-        d.textContent = '...';
+        d.textContent = t('ui.studio.skipped_lines', { count: o.saute ?? o.s ?? 0 });
       } else {
-        d.className = 'l' + (o.type === '+' ? ' plus' : o.type === '-' ? ' moins' : '');
-        d.dataset.n = o.n || '';
-        d.innerHTML = o.h !== undefined ? o.h : surligner(o.ligne ?? o.t ?? o.x ?? '', ext);
-        if (!scrollTarget && (o.type === '+' || o.type === '-')) scrollTarget = d;
+        d.className = 'l' + (tp === '+' ? ' plus' : tp === '-' ? ' moins' : '');
+        d.dataset.n = tp === '-' ? '−' : (o.n || '');
+        const baseHtml = o.h !== undefined ? o.h : surligner(opText(o), ext);
+        d.innerHTML = tp === '+' && o._addRanges
+          ? marquerPlagesHtml(baseHtml, o._addRanges, 'diff-seg-add')
+          : tp === '-' && o._delRanges
+            ? marquerPlagesHtml(baseHtml, o._delRanges, 'diff-seg-del')
+            : baseHtml;
+        if (!scrollTarget && (tp === '+' || tp === '-')) scrollTarget = d;
       }
       frag.append(d);
     }
   } else if (!wantDiff && Array.isArray(info.ops) && info.ops.length && !info.lignesHtml && info.apres === null) {
-    const cleanOps = info.ops.filter(o => o.type !== '-' && o.type !== 'saut').slice(0, MULTI_LINES_MAX);
+    const cleanOps = info.ops.filter(o => { const tp = opType(o); return tp !== '-' && tp !== '…' && tp !== 'saut'; }).slice(0, MULTI_LINES_MAX);
     for (const o of cleanOps) {
       const d = document.createElement('div');
       d.className = 'l';
       d.dataset.n = o.n || '';
-      d.innerHTML = o.h !== undefined ? o.h : surligner(o.ligne ?? o.t ?? o.x ?? '', ext);
+      d.innerHTML = o.h !== undefined ? o.h : surligner(opText(o), ext);
       frag.append(d);
     }
   } else if (Array.isArray(info.lignesHtml) && info.lignesHtml.length) {
@@ -5749,6 +6185,9 @@ function majTuileMulti(st, forceAll = false) {
   refs.root.classList.toggle('actif', isActif);
   refs.root.classList.toggle('selectionne', st.port === instancePort);
   refs.root.classList.toggle('flash', !isActif && isFlash);
+  const isEditing = enCours.some(a => /^(write_file|write_files|edit_file|apply_patch)$/.test(a.outil));
+  refs.root.classList.toggle('en-edition-live', isEditing);
+  refs.root.classList.toggle('bloque-alerte', st.accessRequests.length > 0 || isErr);
   refs.ico.textContent = st.sandbox ? '🛡' : '📁';
   refs.nom.textContent = nomDossier(st.dossier);
   refs.nom.title = st.dossier;
@@ -5931,12 +6370,13 @@ function majTuileMulti(st, forceAll = false) {
 
   // File tabs
   if (st.dirtyTabs || forceAll) {
+    const prevMultiTabs = new Set([...refs.tabs.children].map(el => el.title));
     st.dirtyTabs = false;
     refs.tabs.replaceChildren(...st.tabOrder.slice(0, 8).map(ch => {
       const info = st.files.get(ch);
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'multi-tab';
+      b.className = 'multi-tab' + (ANIME && prevMultiTabs.size && !prevMultiTabs.has(ch) ? ' ed-tab-entree' : '');
       b.setAttribute('role', 'tab');
       b.setAttribute('aria-selected', String(st.selectedFile === ch));
       b.title = ch;
@@ -6150,6 +6590,7 @@ function afficherMcp(m) {
   }
   majCartePermanentes(m.permanentes || [], insts, m.port || 0);
   if (!m.enMarche) {
+    evaluerAlertesBlocage(null);
     majMultiInstances([]);
     arreterReflexion(false);
     $('#mcp-resume').textContent = m.erreur || t('ui.bar.mcp_stopped_hint');
@@ -6423,6 +6864,7 @@ function afficherMcp(m) {
     $('#btn-annuler-tout').dataset.count = String(activeChangesCount);
   }
   majTitreFenetre();
+  evaluerAlertesBlocage(m);
 
   const ulTaches = $('#mcp-taches');
   const sigTaches = m.taches.map(j => `${j.id}:${j.commande}`).join('|') + '|' + langue;
@@ -7043,7 +7485,7 @@ function allerMatchEditeur(idx) {
   edMatchIdx = (idx + edMatches.length) % edMatches.length;
   const cur = edMatches[edMatchIdx];
   cur.classList.add('courant');
-  cur.scrollIntoView({ block: 'center', behavior: 'auto' });
+  scrollDansConteneur(cur, $('#editeur'), 'center', false);
   $('#ed-recherche-compte').textContent = `${edMatchIdx + 1}/${edMatches.length}`;
 }
 function ouvrirRechercheEditeur() {
@@ -7274,7 +7716,7 @@ function construireSautsReglages() {
     const b = Object.assign(document.createElement('button'), { type: 'button', className: 'reglages-saut-btn', textContent: c.label });
     b.addEventListener('click', () => {
       if (c.el.tagName === 'DETAILS') c.el.open = true;
-      c.el.scrollIntoView({ behavior: ANIME ? 'smooth' : 'auto', block: 'start' });
+      scrollDansConteneur(c.el, $('[data-panneau="reglages"]'), 'start', ANIME);
     });
     return b;
   }));
@@ -7629,6 +8071,7 @@ function appliquerPrefsUI() {
   if ($('#btn-densite-confort')) $('#btn-densite-confort').setAttribute('aria-pressed', String(!densiteCompacte));
   if ($('#btn-densite-compact')) $('#btn-densite-compact').setAttribute('aria-pressed', String(densiteCompacte));
   if ($('#ed-reduced-motion')) $('#ed-reduced-motion').checked = !!animationsReduites;
+  if ($('#ed-notif-sound')) $('#ed-notif-sound').checked = !!notifsActives;
   if ($('#toggle-curseur')) $('#toggle-curseur').checked = !!voirCurseur;
   if ($('#agent-curseurs')) $('#agent-curseurs').hidden = !voirCurseur;
   if ($('#tri-projets')) $('#tri-projets').value = projTri;
@@ -8748,6 +9191,10 @@ async function ouvrirModalIntegrer() {
         titre: t('ui.integrate.srv_swiftbar'),
         val: `#!/usr/bin/env bash\n# Save as rebound-mcp.5s.sh in your SwiftBar plugins folder (chmod +x)\nJSON=$(curl -sf -H "X-Token: ${roTok}" "${base}/api/widgets/summary" || echo '{}')\nACT=$(echo "$JSON" | jq -r '.activeProjects // 0')\nAG=$(echo "$JSON" | jq -r '.activeAgents // 0')\necho "MCP \${ACT} (\${AG})"\necho "---"\necho "Open Studio | href=${base}/?t=${roTok}"`,
       },
+      {
+        titre: t('ui.integrate.srv_agent_watcher'),
+        val: `// ==UserScript==\n// @name         rebound-mcp Agent Site Blocker Watcher\n// @match        https://gemini.google.com/*\n// @match        https://claude.ai/*\n// @match        https://chatgpt.com/*\n// @grant        GM_notification\n// ==/UserScript==\n// Alerts you when the AI website asks for tool approval ("Allow" / "Autoriser") or hits a blocking error.\n(() => {\n  const RE_WAIT = /\\b(allow once|always allow|allow tool|autoriser|toujours autoriser|something went wrong|rate limit|try again|network error)\\b/i;\n  let lastSig = '';\n  const notify = (msg) => {\n    if (typeof GM_notification === 'function') { GM_notification({ title: 'rebound-mcp - Agent needs you', text: msg, timeout: 6000 }); return; }\n    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification('rebound-mcp - Agent needs you', { body: msg });\n  };\n  if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission();\n  setInterval(() => {\n    const btns = [...document.querySelectorAll('button, [role="alert"], [role="dialog"]')];\n    const hit = btns.find(el => el.offsetParent && RE_WAIT.test((el.textContent || '').trim()));\n    const sig = hit ? (hit.textContent || '').trim().slice(0, 80) : '';\n    if (sig && sig !== lastSig) { lastSig = sig; notify(sig); }\n    if (!sig) lastSig = '';\n  }, 2500);\n})();`,
+      },
     ];
     if (integrerSrvTab >= templates.length) integrerSrvTab = 0;
     const srvTabs = Object.assign(document.createElement('div'), { className: 'integrer-tabs', role: 'tablist' });
@@ -9832,6 +10279,16 @@ async function chargerConfig() {
       appliquerPrefsUI();
       api('prefs', { reducedMotion: animationsReduites }).catch(() => {});
     });
+    $('#ed-notif-sound')?.addEventListener('change', ev => {
+      notifsActives = !!ev.currentTarget.checked;
+      localStorage.setItem('notif_sound', notifsActives ? '1' : '0');
+      if (notifsActives) {
+        jouerCarillon('access');
+        if (!NATIVE_MODE && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+          Notification.requestPermission().catch(() => {});
+        }
+      }
+    });
     $('#kpi-ouvrir-dos')?.addEventListener('click', ev => {
       const dos = dernierMcp && dernierMcp.dossier;
       if (!dos) return;
@@ -10590,7 +11047,7 @@ async function chargerConfig() {
         const actif = i === paletteIdx;
         el.classList.toggle('actif', actif);
         el.setAttribute('aria-selected', String(actif));
-        if (actif) el.scrollIntoView({ block: 'nearest' });
+        if (actif) scrollDansConteneur(el, $('#palette-list'), 'nearest', false);
       });
     }
 

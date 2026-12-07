@@ -776,7 +776,7 @@ pub fn pre_render_event(ev: &Value, context: usize) -> Value {
                         if op.kind == '+' {
                             json!({ "t": "+", "n": op.line_no, "x": op.text, "h": h })
                         } else if op.kind == '-' {
-                            json!({ "t": "-", "n": 0, "h": h })
+                            json!({ "t": "-", "n": 0, "x": op.text, "h": h })
                         } else {
                             json!({ "t": " ", "n": op.line_no, "h": h })
                         }
@@ -1059,6 +1059,22 @@ mod tests {
         let win = window_ops(diff_lines(&before, &after), 3);
         assert!(matches!(win.first(), Some(WindowOp::Skip(97))));
         assert!(matches!(win.last(), Some(WindowOp::Skip(96))));
+
+        let pre = pre_render_event(
+            &json!({
+                "type": "ecrit",
+                "chemin": "demo.js",
+                "avant": "const speed = 16;\n",
+                "apres": "const speed = 24;\n",
+                "existe": true
+            }),
+            3,
+        );
+        let pre_ops = pre["ops"].as_array().unwrap();
+        let rem = pre_ops.iter().find(|o| o["t"] == "-").unwrap();
+        let add = pre_ops.iter().find(|o| o["t"] == "+").unwrap();
+        assert_eq!(rem["x"], "const speed = 16;");
+        assert_eq!(add["x"], "const speed = 24;");
     }
 
     #[test]

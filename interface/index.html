@@ -91,6 +91,7 @@
   </div>
   <div class="alerte" id="alerte" hidden></div>
   <div class="bandeau-acces" id="bandeau-acces" hidden role="region" aria-live="polite"></div>
+  <div class="bandeau-bloque" id="bandeau-bloque" hidden role="alert" aria-live="assertive"></div>
 
   <!-- Minimal header bar for modular embeds (?embed=1&chrome=minimal) -->
   <div class="embed-mini-bar" id="embed-mini-bar" hidden>
@@ -298,6 +299,10 @@
               <label class="pop-row pop-check">
                 <span data-t="ui.studio.reduced_motion">Reduced motion</span>
                 <input type="checkbox" class="interrupteur" id="ed-reduced-motion" data-t-title="ui.studio.reduced_motion_title" title="Reduce UI animations and cursor movement">
+              </label>
+              <label class="pop-row pop-check">
+                <span data-t="ui.studio.notif_sound">Alerts &amp; sound</span>
+                <input type="checkbox" class="interrupteur" id="ed-notif-sound" checked data-t-title="ui.studio.notif_sound_title" title="Notify (OS notification + gentle chime) when an agent awaits approval or gets blocked">
               </label>
               <div class="pop-row">
                 <span data-t="ui.studio.camera_ratio">Camera frame</span>

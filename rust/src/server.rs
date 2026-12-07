@@ -755,32 +755,35 @@ async fn dispatch_request(
     };
     let mut path_token: Option<String> = None;
     let mut pathname = raw_path.to_string();
+    let icon_route = crate::icon::public_icon_subpath(raw_path);
 
-    if let Some(rest) = raw_path.strip_prefix("/mcp/") {
-        let trimmed = rest.trim_end_matches('/');
-        if !trimmed.is_empty() && !trimmed.contains('/') {
-            match decode_path_token(trimmed) {
-                Ok(decoded) => {
-                    path_token = Some(decoded);
-                    pathname = "/mcp".to_string();
+    if icon_route.is_none() {
+        if let Some(rest) = raw_path.strip_prefix("/mcp/") {
+            let trimmed = rest.trim_end_matches('/');
+            if !trimmed.is_empty() && !trimmed.contains('/') {
+                match decode_path_token(trimmed) {
+                    Ok(decoded) => {
+                        path_token = Some(decoded);
+                        pathname = "/mcp".to_string();
+                    }
+                    Err(_) => return StatusCode::BAD_REQUEST.into_response(),
                 }
-                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+            } else if trimmed.is_empty() {
+                pathname = "/mcp".to_string();
             }
-        } else if trimmed.is_empty() {
-            pathname = "/mcp".to_string();
-        }
-    } else if let Some(rest) = raw_path.strip_prefix("/sse/") {
-        let trimmed = rest.trim_end_matches('/');
-        if !trimmed.is_empty() && !trimmed.contains('/') {
-            match decode_path_token(trimmed) {
-                Ok(decoded) => {
-                    path_token = Some(decoded);
-                    pathname = "/sse".to_string();
+        } else if let Some(rest) = raw_path.strip_prefix("/sse/") {
+            let trimmed = rest.trim_end_matches('/');
+            if !trimmed.is_empty() && !trimmed.contains('/') {
+                match decode_path_token(trimmed) {
+                    Ok(decoded) => {
+                        path_token = Some(decoded);
+                        pathname = "/sse".to_string();
+                    }
+                    Err(_) => return StatusCode::BAD_REQUEST.into_response(),
                 }
-                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+            } else if trimmed.is_empty() {
+                pathname = "/sse".to_string();
             }
-        } else if trimmed.is_empty() {
-            pathname = "/sse".to_string();
         }
     }
 
@@ -812,7 +815,7 @@ async fn dispatch_request(
     }
 
     let is_cors_path = matches!(pathname.as_str(), "/mcp" | "/sse" | "/messages")
-        || crate::icon::is_public_icon_path(&pathname);
+        || icon_route.is_some();
     if method == Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
         if is_cors_path {
@@ -821,10 +824,11 @@ async fn dispatch_request(
         return resp;
     }
 
-    // 2b. Public favicon & icon routes (project icon if present, else default rebound-mcp logo)
-    if (method == Method::GET || method == Method::HEAD) && crate::icon::is_public_icon_path(&pathname) {
+    // 2b. Public favicon & icon routes (root, /<slug>/..., and relative /mcp/.../favicon.ico)
+    if (method == Method::GET || method == Method::HEAD) && icon_route.is_some() {
+        let route = icon_route.unwrap_or("/favicon.ico");
         let root = state.tool_ctx.project_root.read().unwrap().clone();
-        let ic = crate::icon::resolve_http_icon(&root, &pathname);
+        let ic = crate::icon::resolve_http_icon(&root, route);
         let payload = if method == Method::HEAD {
             Bytes::new()
         } else {
@@ -854,6 +858,35 @@ async fn dispatch_request(
             || headers.contains_key("cf-connecting-ip")
             || headers.contains_key("x-forwarded-host");
         if forwarded || !is_loopback_host(host) {
+            // Tunneled GET/HEAD on "/" (or "/<slug>/") returns a minimal HTML stub with <link rel="icon">
+            // so web AI clients and favicon scrapers discover the server icon without exposing the admin UI.
+            if pathname == "/" && (method == Method::GET || method == Method::HEAD) {
+                let html = if method == Method::HEAD {
+                    String::new()
+                } else {
+                    crate::icon::public_icon_discovery_html(state.url_slug.as_deref())
+                };
+                let mut resp = (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                        (header::CACHE_CONTROL, "public, max-age=300"),
+                    ],
+                    html,
+                )
+                    .into_response();
+                resp.headers_mut()
+                    .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+                resp.headers_mut().insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                resp.headers_mut().insert(
+                    header::REFERRER_POLICY,
+                    HeaderValue::from_static("no-referrer"),
+                );
+                return resp;
+            }
             return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response();
         }
         if pathname.starts_with("/api/") {

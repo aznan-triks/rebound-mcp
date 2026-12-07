@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -8,7 +9,7 @@ use serde_json::{json, Map};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Icon as WindowIcon, Window, WindowBuilder};
+use tao::window::{Icon as WindowIcon, UserAttentionType, Window, WindowBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{
     Icon as TrayIconImg, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -21,12 +22,12 @@ use crate::config::{
     display_path, easy_mcp_home, load_config, load_json_object, local_state_dir, save_config_patch,
     ui_server_file,
 };
-use crate::platform::{confirm_yes_no, detect_system_language};
+use crate::platform::{confirm_yes_no, detect_system_language, send_os_notification};
 use crate::supervisor::read_box_state;
 use crate::ui::{
-    clear_native_ui_handler, copy_active_mcp_link, list_running_instances, set_native_ui_handler,
-    shutdown_all_services, start_all_permanent_from_tray, stop_all_permanent_from_tray,
-    translate_ui_text, tray_status_summary, NativeUiCommand,
+    clear_native_ui_handler, copy_active_mcp_link, list_running_instances, poll_background_alerts,
+    set_native_ui_handler, shutdown_all_services, start_all_permanent_from_tray,
+    stop_all_permanent_from_tray, translate_ui_text, tray_status_summary, NativeUiCommand,
 };
 
 const TRAY_ICON_SIZE: u32 = 32;
@@ -53,6 +54,11 @@ enum UserEvent {
     RefreshLang,
     NativeDragHover(bool),
     NativeDropPaths(Vec<PathBuf>),
+    NotifyAttention {
+        title: String,
+        body: String,
+        critical: bool,
+    },
     QuitApp,
     QuitForUpdate,
 }
@@ -480,6 +486,15 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                 NativeUiCommand::SyncTray => UserEvent::SyncTray,
                 NativeUiCommand::RefreshLang => UserEvent::RefreshLang,
                 NativeUiCommand::QuitForUpdate => UserEvent::QuitForUpdate,
+                NativeUiCommand::NotifyAttention {
+                    title,
+                    body,
+                    critical,
+                } => UserEvent::NotifyAttention {
+                    title,
+                    body,
+                    critical,
+                },
             };
             let _ = proxy_cmd.send_event(ev);
         });
@@ -524,17 +539,44 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
         proxy.clone(),
     )?);
 
-    // Periodic tray tooltip refresh (shows active project count & names in background)
+    // Periodic tray tooltip & background alert monitor (notifies on pending MCP authorizations
+    // and blocking issues even when the window is minimized to tray with WebView unloaded).
     {
         let proxy_tip = proxy.clone();
         rt.spawn(async move {
-            let mut last = String::new();
+            let mut last_tip = String::new();
+            let mut seen_alerts: HashSet<String> = HashSet::new();
             loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
                 let lang = detect_ui_lang();
-                let tip = format_tray_tooltip(&lang);
-                if tip != last {
-                    last = tip.clone();
+                let (pending_count, alerts) = poll_background_alerts(&lang).await;
+                let active_keys: HashSet<String> = alerts.iter().map(|a| a.key.clone()).collect();
+                seen_alerts.retain(|k| active_keys.contains(k));
+                for alert in alerts {
+                    if seen_alerts.insert(alert.key) {
+                        if proxy_tip
+                            .send_event(UserEvent::NotifyAttention {
+                                title: alert.title,
+                                body: alert.body,
+                                critical: alert.critical,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                let mut tip = format_tray_tooltip(&lang);
+                if pending_count > 0 {
+                    let suffix = translate_ui_text(
+                        &lang,
+                        "nat.rs.tray_pending_suffix",
+                        &[("count", pending_count.to_string())],
+                    );
+                    tip = format!("{tip} — {suffix}");
+                }
+                if tip != last_tip {
+                    last_tip = tip.clone();
                     if proxy_tip.send_event(UserEvent::UpdateTrayTooltip(tip)).is_err() {
                         break;
                     }
@@ -676,6 +718,22 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
             Event::UserEvent(UserEvent::UpdateTrayTooltip(tip)) => {
                 if let Some(ref holder) = tray_holder {
                     let _ = holder.icon.set_tooltip(Some(tip));
+                }
+            }
+            Event::UserEvent(UserEvent::NotifyAttention {
+                title,
+                body,
+                critical,
+            }) => {
+                let is_focused = window.is_visible() && window.is_focused();
+                if !is_focused {
+                    let att = if critical {
+                        UserAttentionType::Critical
+                    } else {
+                        UserAttentionType::Informational
+                    };
+                    window.request_user_attention(Some(att));
+                    send_os_notification(&title, &body);
                 }
             }
             Event::UserEvent(UserEvent::NativeDragHover(active)) => {

@@ -2012,6 +2012,13 @@ const PUBLIC_ICON_PATHS = new Set([
   '/favicon.ico', '/icon', '/icon.ico', '/icon.png', '/icon.svg',
   '/apple-touch-icon.png', '/apple-touch-icon-precomposed.png', '/logo.png', '/logo.svg'
 ]);
+function publicIconSubpath(pathname) {
+  const trimmed = String(pathname || '').replace(/\/+$/, '');
+  for (const r of PUBLIC_ICON_PATHS) {
+    if (trimmed === r || trimmed.endsWith(r)) return r;
+  }
+  return null;
+}
 const ICON_MIME_BY_EXT = {
   '.ico': ['image/x-icon', 'ico'],
   '.png': ['image/png', 'png'],
@@ -2143,13 +2150,16 @@ function mcpServerIcons(dir, pubUrl) {
   if (proj) {
     const cleanMime = proj.mime.split(';')[0].trim();
     if (hasHttp) {
+      if (proj.ext === 'ico' && extractPngFromIco(proj.bytes, 256)) {
+        icons.push({ src: `${base}/icon.png`, mimeType: 'image/png', sizes: ['256x256'] });
+      }
       const route = proj.ext === 'svg' ? 'icon.svg' : proj.ext === 'png' ? 'icon.png' : proj.ext === 'ico' ? 'favicon.ico' : 'icon';
       icons.push({ src: `${base}/${route}`, mimeType: cleanMime });
     }
     if (proj.ext === 'ico') {
       const png = extractPngFromIco(proj.bytes, 64);
       if (png && png.length <= MAX_INLINE_ICON_BYTES) {
-        icons.push({ src: `data:image/png;base64,${png.toString('base64')}`, mimeType: 'image/png' });
+        icons.push({ src: `data:image/png;base64,${png.toString('base64')}`, mimeType: 'image/png', sizes: ['64x64'] });
       }
     } else if (proj.bytes.length <= MAX_INLINE_ICON_BYTES) {
       icons.push({ src: `data:${cleanMime};base64,${proj.bytes.toString('base64')}`, mimeType: cleanMime });
@@ -3415,13 +3425,14 @@ function validRedirectUri(u) {
 const oauthCodes = new Map(); // code -> { exp, challenge, method, clientId, redirectUri }
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
+  const iconRoute = publicIconSubpath(url.pathname);
   // Token-in-path & trailing slash normalization: /mcp/<token>[/], /mcp/, /sse/<token>[/], /sse/
-  const pathTokenMatch = url.pathname.match(/^\/(mcp|sse)\/([^/]+)\/?$/);
+  const pathTokenMatch = iconRoute ? null : url.pathname.match(/^\/(mcp|sse)\/([^/]+)\/?$/);
   if (pathTokenMatch) {
     try { req._pathToken = decodeURIComponent(pathTokenMatch[2]); } // durci: bad %-escape crashed Node
     catch { res.writeHead(400); return res.end(); }
     url.pathname = '/' + pathTokenMatch[1];
-  } else if (url.pathname === '/mcp/' || url.pathname === '/sse/') {
+  } else if (!iconRoute && (url.pathname === '/mcp/' || url.pathname === '/sse/')) {
     url.pathname = url.pathname.slice(0, -1);
   }
 
@@ -3433,7 +3444,7 @@ const server = http.createServer(async (req, res) => {
 
   // CORS only where web MCP clients need it — never on /oauth/* or /api/*,
   // and never a reflected origin (that let any website read responses).
-  const corsPath = url.pathname === '/mcp' || url.pathname === '/sse' || url.pathname === '/messages' || url.pathname.startsWith('/.well-known/') || PUBLIC_ICON_PATHS.has(url.pathname);
+  const corsPath = url.pathname === '/mcp' || url.pathname === '/sse' || url.pathname === '/messages' || url.pathname.startsWith('/.well-known/') || Boolean(iconRoute);
   if (corsPath) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE, HEAD');
@@ -3447,8 +3458,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
-    if ((req.method === 'GET' || req.method === 'HEAD') && PUBLIC_ICON_PATHS.has(url.pathname)) {
-      const ic = resolveHttpIcon(projectRoot, url.pathname);
+    if ((req.method === 'GET' || req.method === 'HEAD') && iconRoute) {
+      const ic = resolveHttpIcon(projectRoot, iconRoute);
       if (!ic) { res.writeHead(404); return res.end(); }
       res.writeHead(200, {
         'Content-Type': ic.mime,
@@ -3462,7 +3473,20 @@ const server = http.createServer(async (req, res) => {
     if (isAdminRoute) {
       // Dashboard control plane: local browser only — never through the
       // tunnel, never with an MCP/OAuth token.
-      if (!isLocalAdminRequest(req)) return sendJson(res, 404, { error: 'Not found' });
+      if (!isLocalAdminRequest(req)) {
+        if (url.pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
+          const stub = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>rebound-mcp</title><link rel="icon" type="image/png" sizes="256x256" href="/icon.png"><link rel="icon" type="image/x-icon" href="/favicon.ico"><link rel="shortcut icon" href="/favicon.ico"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><meta property="og:image" content="/icon.png"></head><body></body></html>';
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'public, max-age=300',
+            'X-Frame-Options': 'DENY',
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer'
+          });
+          return res.end(req.method === 'HEAD' ? undefined : stub);
+        }
+        return sendJson(res, 404, { error: 'Not found' });
+      }
       if (url.pathname.startsWith('/api/') && !safeEqual(req.headers['x-easy-mcp-admin'] || '', ADMIN_SECRET)) {
         return sendJson(res, 401, { error: 'Unauthorized' });
       }

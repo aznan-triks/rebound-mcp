@@ -92,6 +92,131 @@
   // Change markers for scrollbar: position (0 to 1) and kind of each changed line.
   const reperes = types => types.map((t, i) => ({ t, pos: i / Math.max(1, types.length) })).filter(r => r.t === '+' || r.t === '-');
 
+  // Normalize diff operation fields across JS diffLignes ({ type, t }) and Rust pre=1 ({ t, x, h }).
+  const opType = o => (o && (o.type || o.t)) || '';
+  const opText = o => (!o ? '' : (o.type ? (o.t ?? '') : (o.x ?? o.ligne ?? '')));
+
+  // Compute intra-line changed character spans [start, end) between a removed and added line.
+  function diffIntraLigne(avant, apres) {
+    if (!avant || !apres || avant === apres || avant.length > SURLIGNER_MAX_LIGNE || apres.length > SURLIGNER_MAX_LIGNE) {
+      return { del: [], add: [] };
+    }
+    const maxLen = Math.max(avant.length, apres.length);
+    const tokenize = s => {
+      const out = [];
+      const re = /[A-Za-z0-9_]+|\s+|[^\sA-Za-z0-9_]+/g;
+      let m;
+      while ((m = re.exec(s)) !== null) out.push({ s: m[0], a: m.index, b: m.index + m[0].length });
+      return out;
+    };
+    const merge = list => {
+      if (list.length < 2) return list;
+      const out = [list[0].slice()];
+      for (let i = 1; i < list.length; i++) {
+        const prev = out[out.length - 1];
+        if (list[i][0] <= prev[1]) prev[1] = Math.max(prev[1], list[i][1]);
+        else out.push(list[i].slice());
+      }
+      return out;
+    };
+
+    const ta = tokenize(avant), tb = tokenize(apres);
+    let del = [], add = [];
+    if (ta.length * tb.length <= 2400) {
+      const n = ta.length, m = tb.length, w = m + 1;
+      const dp = new Uint16Array((n + 1) * w);
+      for (let i = n - 1; i >= 0; i--) {
+        for (let j = m - 1; j >= 0; j--) {
+          dp[i * w + j] = ta[i].s === tb[j].s ? dp[(i + 1) * w + j + 1] + 1 : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
+        }
+      }
+      let i = 0, j = 0;
+      while (i < n || j < m) {
+        if (i < n && j < m && ta[i].s === tb[j].s) { i++; j++; }
+        else if (i < n && (j >= m || dp[(i + 1) * w + j] >= dp[i * w + j + 1])) { del.push([ta[i].a, ta[i].b]); i++; }
+        else { add.push([tb[j].a, tb[j].b]); j++; }
+      }
+      del = merge(del);
+      add = merge(add);
+    } else {
+      let p = 0;
+      while (p < avant.length && p < apres.length && avant[p] === apres[p]) p++;
+      let s = 0;
+      while (s < avant.length - p && s < apres.length - p && avant[avant.length - 1 - s] === apres[apres.length - 1 - s]) s++;
+      if (p < avant.length - s) del.push([p, avant.length - s]);
+      if (p < apres.length - s) add.push([p, apres.length - s]);
+    }
+    const delLen = del.reduce((acc, r) => acc + (r[1] - r[0]), 0);
+    const addLen = add.reduce((acc, r) => acc + (r[1] - r[0]), 0);
+    const common = Math.min(avant.length - delLen, apres.length - addLen);
+    if (common < maxLen * 0.25) return { del: [], add: [] };
+    return { del, add };
+  }
+
+  // Wrap logical character ranges [start, end) inside syntax-highlighted HTML without breaking tags or entities.
+  function marquerPlagesHtml(html, ranges, cls) {
+    if (!html || !Array.isArray(ranges) || !ranges.length || !cls) return html || '';
+    let out = '', i = 0, pos = 0, rIdx = 0, inMark = false;
+    const openMark = () => { if (!inMark) { out += `<span class="${cls}">`; inMark = true; } };
+    const closeMark = () => { if (inMark) { out += '</span>'; inMark = false; } };
+    while (i < html.length) {
+      if (html[i] === '<') {
+        const endTag = html.indexOf('>', i);
+        if (endTag === -1) { out += html.slice(i); break; }
+        const wasMarked = inMark;
+        if (wasMarked) closeMark();
+        out += html.slice(i, endTag + 1);
+        i = endTag + 1;
+        if (wasMarked && rIdx < ranges.length && pos >= ranges[rIdx][0] && pos < ranges[rIdx][1]) openMark();
+        continue;
+      }
+      while (rIdx < ranges.length && pos >= ranges[rIdx][1]) { closeMark(); rIdx++; }
+      const active = rIdx < ranges.length && pos >= ranges[rIdx][0] && pos < ranges[rIdx][1];
+      if (active) openMark();
+      else closeMark();
+
+      if (html[i] === '&') {
+        const semi = html.indexOf(';', i + 1);
+        if (semi !== -1 && semi - i <= 8) {
+          out += html.slice(i, semi + 1);
+          i = semi + 1;
+          pos++;
+          continue;
+        }
+      }
+      out += html[i++];
+      pos++;
+    }
+    closeMark();
+    return out;
+  }
+
+  // Pair contiguous '-' and '+' lines in ops and attach intra-line highlight ranges (_delRanges / _addRanges).
+  function enrichirOpsDiffIntra(ops) {
+    if (!Array.isArray(ops) || ops.length < 2) return ops;
+    let i = 0;
+    while (i < ops.length) {
+      if (opType(ops[i]) !== '-') { i++; continue; }
+      const remStart = i;
+      while (i < ops.length && opType(ops[i]) === '-') i++;
+      const remEnd = i;
+      const addStart = i;
+      while (i < ops.length && opType(ops[i]) === '+') i++;
+      const addEnd = i;
+      const pairs = Math.min(40, remEnd - remStart, addEnd - addStart);
+      for (let k = 0; k < pairs; k++) {
+        const remOp = ops[remStart + k];
+        const addOp = ops[addStart + k];
+        const aTxt = opText(remOp), bTxt = opText(addOp);
+        if (!aTxt || !bTxt) continue;
+        const d = diffIntraLigne(aTxt, bTxt);
+        if (d.del.length) remOp._delRanges = d.del;
+        if (d.add.length) addOp._addRanges = d.add;
+      }
+    }
+    return ops;
+  }
+
   // Recording format: prefer hardware-accelerated H.264 (avc3 allows window resize without crashing MediaRecorder),
   // avoiding CPU-heavy browser AV1/VP9 that drop frames on screen capture. Bitrate is capped for UI/code content.
   function choisirFilm(supporte, ffmpeg, largeur, hauteur) {
@@ -106,6 +231,6 @@
     return { type, ext: type.startsWith('video/mp4') ? 'mp4' : 'webm', debit };
   }
 
-  const api = { diffLignes, fenetre, surligner, echappe, choisirEntree, reperes, choisirFilm };
+  const api = { diffLignes, fenetre, surligner, echappe, choisirEntree, reperes, choisirFilm, opType, opText, diffIntraLigne, marquerPlagesHtml, enrichirOpsDiffIntra };
   if (typeof module !== 'undefined') module.exports = api; else racine.SceneLogique = api;
 })(this);

@@ -1,7 +1,7 @@
 // Test of "Gemini Live" Studio: logic (diff, highlighting, windowing) and server scene feed (read, write, cmd, tree, secrets).
 const { spawn } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
-const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm } = require('./interface/scene-logique.js');
+const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm, opType, opText, diffIntraLigne, marquerPlagesHtml, enrichirOpsDiffIntra } = require('./interface/scene-logique.js');
 const http = require('http'), net = require('net');
 const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); s.on('error', rej); });
 const res = []; const ok = (n, c, info = '') => res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n + (c ? '' : '  -> ' + String(info).slice(0, 400)));
@@ -27,6 +27,20 @@ ok('highlighting: keyword, string, number, comment', /class="k">const<.*class="s
 ok('highlighting: Lua -- comment', /class="c">-- note</.test(surligner('local v = 1 -- note', 'lua')));
 ok('preview: shallowest index.html chosen', choisirEntree(['docs/a.html', 'web/index.html', 'b.html', 'node_modules/x/index.html']) === 'b.html' && choisirEntree(['a/z.html', 'a/index.html']) === 'a/index.html' && choisirEntree(['x.js']) === '');
 { const r = reperes([' ', '-', '+', ' ']); ok('markers: one mark per changed line, at its position', r.length === 2 && r[0].t === '-' && r[0].pos === 0.25 && r[1].pos === 0.5, JSON.stringify(r)); }
+{
+  // opType / opText normalization across JS and Rust pre=1 formats + intra-line diff highlighting
+  const jsOp = { type: '+', t: 'const speed = 24;', n: 2 };
+  const rustRem = { t: '-', n: 0, x: 'const speed = 16;', h: '<span class="k">const</span> speed = <span class="n">16</span>;' };
+  const rustAdd = { t: '+', n: 2, x: 'const speed = 24;', h: '<span class="k">const</span> speed = <span class="n">24</span>;' };
+  ok('opType/opText: normalize JS and Rust pre=1 ops', opType(jsOp) === '+' && opText(jsOp) === 'const speed = 24;' && opType(rustRem) === '-' && opText(rustRem) === 'const speed = 16;');
+  const intra = diffIntraLigne('const speed = 16;', 'const speed = 24;');
+  ok('diffIntraLigne: isolates changed token span', intra.del.length === 1 && intra.add.length === 1 && 'const speed = 16;'.slice(intra.del[0][0], intra.del[0][1]) === '16' && 'const speed = 24;'.slice(intra.add[0][0], intra.add[0][1]) === '24', JSON.stringify(intra));
+  const opsPair = [rustRem, rustAdd];
+  enrichirOpsDiffIntra(opsPair);
+  const markedAdd = marquerPlagesHtml(rustAdd.h, rustAdd._addRanges, 'diff-seg-add');
+  const markedDel = marquerPlagesHtml(rustRem.h, rustRem._delRanges, 'diff-seg-del');
+  ok('marquerPlagesHtml: wraps changed range inside highlighted HTML without breaking tags', markedAdd.includes('<span class="diff-seg-add">24</span>') && markedDel.includes('<span class="diff-seg-del">16</span>'), markedAdd + ' | ' + markedDel);
+}
 
 { const tout = () => true, sansFfmpeg = choisirFilm(tout, false, 1920, 1080), avecFfmpeg = choisirFilm(tout, true, 1920, 1080);
   ok('recording: without ffmpeg prefers hardware H.264 at a compact bitrate', sansFfmpeg.type.includes('avc3') && sansFfmpeg.ext === 'mp4' && sansFfmpeg.debit <= 3.5e6, JSON.stringify(sansFfmpeg));

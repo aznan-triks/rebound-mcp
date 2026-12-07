@@ -1105,6 +1105,103 @@ pub fn confirm_yes_no(title: &str, message: &str) -> bool {
     }
 }
 
+/// Escapes XML special characters for Windows Toast notification templates.
+pub fn escape_toast_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Sends a non-blocking native OS desktop notification (Windows Toast/Balloon, macOS Notification Center, Linux notify-send).
+pub fn send_os_notification(title: &str, body: &str) {
+    let clean_title: String = title.trim().chars().take(120).collect();
+    let clean_body: String = body.trim().chars().take(280).collect();
+    if clean_title.is_empty() && clean_body.is_empty() {
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        if !has_interactive_desktop() {
+            return;
+        }
+        let xml_title = escape_toast_xml(&clean_title).replace('\'', "''");
+        let xml_body = escape_toast_xml(&clean_body).replace('\'', "''");
+        let ps_title = clean_title.replace('\'', "''").replace('\r', " ").replace('\n', " ");
+        let ps_body = clean_body.replace('\'', "''").replace('\r', " ").replace('\n', " ");
+        let script = format!(
+            "$ErrorActionPreference='SilentlyContinue'; \
+             try {{ \
+               [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null; \
+               [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] | Out-Null; \
+               $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+               $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{xml_title}</text><text id=\"2\">{xml_body}</text></binding></visual></toast>'); \
+               $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+               $appId = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe'; \
+               [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast); \
+             }} catch {{ \
+               Add-Type -AssemblyName System.Windows.Forms, System.Drawing; \
+               $ni = New-Object System.Windows.Forms.NotifyIcon; \
+               $ni.Icon = [System.Drawing.SystemIcons]::Information; \
+               $ni.Visible = $true; \
+               $ni.ShowBalloonTip(5000, '{ps_title}', '{ps_body}', [System.Windows.Forms.ToolTipIcon]::Warning); \
+               Start-Sleep -Seconds 5; \
+               $ni.Dispose(); \
+             }}"
+        );
+        let _ = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ");
+        let script = format!(
+            "display notification \"{}\" with title \"{}\" sound name \"Submarine\"",
+            esc(&clean_body),
+            esc(&clean_title)
+        );
+        let _ = Command::new("osascript")
+            .args(["-e", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if !has_gui_display() {
+            return;
+        }
+        if command_exists("notify-send") {
+            let _ = Command::new("notify-send")
+                .args(["--app-name=rebound-mcp", "--urgency=normal", &clean_title, &clean_body])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+}
+
 /// Kills a process tree cleanly across platforms.
 pub fn kill_process_tree(pid: u32) {
     if pid == 0 {
@@ -1192,5 +1289,13 @@ mod tests {
         assert!(!process_name_is_rebound("node.exe"));
         assert!(!process_name_is_rebound("chrome.exe"));
         assert!(!is_rebound_mcp_process(0));
+    }
+
+    #[test]
+    fn escape_toast_xml_sanitizes_markup_and_control_chars() {
+        assert_eq!(
+            escape_toast_xml("Allow <cmd> & \"args\" 'ok'\nnext\x07"),
+            "Allow &lt;cmd&gt; &amp; &quot;args&quot; &apos;ok&apos; next"
+        );
     }
 }

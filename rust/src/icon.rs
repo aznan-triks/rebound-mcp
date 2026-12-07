@@ -30,18 +30,42 @@ pub fn default_png_256() -> Option<Vec<u8>> {
     extract_png_from_ico(DEFAULT_ICO, 256)
 }
 
-pub fn is_public_icon_path(pathname: &str) -> bool {
-    matches!(
-        pathname,
-        "/favicon.ico"
-            | "/icon"
-            | "/icon.ico"
-            | "/icon.png"
-            | "/icon.svg"
-            | "/apple-touch-icon.png"
-            | "/apple-touch-icon-precomposed.png"
-            | "/logo.png"
-            | "/logo.svg"
+pub fn public_icon_subpath(pathname: &str) -> Option<&'static str> {
+    let trimmed = pathname.trim_end_matches('/');
+    const ROUTES: &[&str] = &[
+        "/favicon.ico",
+        "/icon",
+        "/icon.ico",
+        "/icon.png",
+        "/icon.svg",
+        "/apple-touch-icon.png",
+        "/apple-touch-icon-precomposed.png",
+        "/logo.png",
+        "/logo.svg",
+    ];
+    for &route in ROUTES {
+        if trimmed == route || trimmed.ends_with(route) {
+            return Some(route);
+        }
+    }
+    None
+}
+
+/// Minimal public HTML stub for tunneled root requests (`GET /` or `GET /<slug>/`)
+/// so web AI clients and favicon scrapers discover the server icon via `<link rel="icon">`.
+pub fn public_icon_discovery_html(slug: Option<&str>) -> String {
+    let prefix = match slug.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) {
+        Some(s) => format!("/{s}"),
+        None => String::new(),
+    };
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>rebound-mcp</title>\
+<link rel=\"icon\" type=\"image/png\" sizes=\"256x256\" href=\"{prefix}/icon.png\">\
+<link rel=\"icon\" type=\"image/x-icon\" href=\"{prefix}/favicon.ico\">\
+<link rel=\"shortcut icon\" href=\"{prefix}/favicon.ico\">\
+<link rel=\"apple-touch-icon\" href=\"{prefix}/apple-touch-icon.png\">\
+<meta property=\"og:image\" content=\"{prefix}/icon.png\">\
+</head><body></body></html>"
     )
 }
 
@@ -392,6 +416,13 @@ pub fn mcp_server_icons(project_root: &Path, public_url: &str) -> Vec<Value> {
 
     if let Some(proj) = resolve_project_icon(project_root) {
         if has_http_base {
+            if proj.ext == "ico" && extract_png_from_ico(&proj.bytes, 256).is_some() {
+                icons.push(json!({
+                    "src": format!("{base}/icon.png"),
+                    "mimeType": "image/png",
+                    "sizes": ["256x256"]
+                }));
+            }
             let route = match proj.ext {
                 "svg" => "icon.svg",
                 "png" => "icon.png",
@@ -409,7 +440,8 @@ pub fn mcp_server_icons(project_root: &Path, public_url: &str) -> Vec<Value> {
                 if png.len() <= MAX_INLINE_DATA_URI_BYTES {
                     icons.push(json!({
                         "src": format!("data:image/png;base64,{}", base64_encode(&png)),
-                        "mimeType": "image/png"
+                        "mimeType": "image/png",
+                        "sizes": ["64x64"]
                     }));
                 }
             }
@@ -543,6 +575,32 @@ mod tests {
         assert_eq!(ic.mime, "image/png");
         assert_eq!(ic.bytes, fake_png);
         assert!(default_png_256().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_icon_subpaths_and_html_discovery_work() {
+        assert_eq!(public_icon_subpath("/favicon.ico"), Some("/favicon.ico"));
+        assert_eq!(public_icon_subpath("/mcp/favicon.ico"), Some("/favicon.ico"));
+        assert_eq!(public_icon_subpath("/mcp/secret-token/icon.png"), Some("/icon.png"));
+        assert_eq!(public_icon_subpath("/mcp/secret-token"), None);
+
+        let html = public_icon_discovery_html(Some("easy-mcp"));
+        assert!(html.contains("href=\"/easy-mcp/icon.png\""));
+        assert!(html.contains("href=\"/easy-mcp/favicon.ico\""));
+        let root_html = public_icon_discovery_html(None);
+        assert!(root_html.contains("href=\"/icon.png\""));
+    }
+
+    #[test]
+    fn project_ico_exposes_png_first_in_server_info_icons() {
+        let dir = temp_dir("ico-png-first");
+        fs::write(dir.join("favicon.ico"), DEFAULT_ICO).unwrap();
+        let base = format!("{}://{}/demo", "https", "example.invalid");
+        let icons = mcp_server_icons(&dir, &base);
+        assert!(!icons.is_empty());
+        assert_eq!(icons[0]["src"], format!("{base}/icon.png"));
+        assert_eq!(icons[0]["mimeType"], "image/png");
         let _ = fs::remove_dir_all(&dir);
     }
 }

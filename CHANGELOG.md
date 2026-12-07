@@ -2,6 +2,28 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.15.3] - 2026-12-07
+
+### Added
+
+**Plain words**:
+- **Live Studio Animations & Intra-Line Diffs**: file edits now highlight exact changed tokens inside each line (`diff-seg-add` / `diff-seg-del`), show an active editing glow while tools are in flight, animate new editor tabs, pulse the Preview tab on reload, and flash distinct feedback on file creation, deletion, undo, and move.
+- **Multi-Studio Animation Parity**: fixed pre-rendered Rust diff decoding (`o.t` vs `o.type`) in Multi-Studio tiles and added animated file-tree unfolding, parallel read bursts, live terminal command typing, and visual feedback for `ext`, `web`, and `meta` events.
+- **MCP Approval & Blocking Alerts**: rebound-mcp now sends native OS notifications (Windows Toast, macOS Notification Center, Linux `notify-send`), flashes the taskbar, plays a subtle Web Audio chime (toggleable via **Alerts & sound**), and monitors all running instances in the background even when minimized to tray — warning on pending MCP authorizations, tunnel errors, long-running tool calls, consecutive errors, or mid-burst stalls on the AI website (plus an optional **Agent-site watcher** userscript in **Integrate**).
+
+**Technical**:
+- Added `opType`, `opText`, `diffIntraLigne`, `marquerPlagesHtml`, and `enrichirOpsDiffIntra` in `interface/scene-logique.js`, plus raw removed-line text `"x"` in `rust/src/scene.rs` (`pre_render_event`).
+- Added `send_os_notification` / `escape_toast_xml` in `rust/src/platform.rs`, `POST /api/notify` and `poll_background_alerts()` in `rust/src/ui.rs`, and `UserEvent::NotifyAttention` / `UserAttentionType` handling in `rust/src/native_ui.rs`.
+
+### Fixed
+
+**Plain words**:
+- **Zero-Jump Top Bar**: converted `.barre` to a strict 1-row / 2-row CSS Grid with progressive container-query breakpoints so dynamic status pills (`1 active`, `funnel`) never push the top bar onto a 3rd line.
+- **Multi-Studio Diff Rendering**: fixed missing red/green diff styling and typing animations in Multi-Studio when using `pre=1` pre-rendered scene events.
+
+**Technical**:
+- Replaced `flex-wrap` on `.barre` with a deterministic CSS Grid and locked heights/nowrap rules on `.studio-topbar`, `.studio-multi-controls`, `.onglet-editeur`, `.onglet-actions`, and `.multi-tile-head` in `interface/app.css`.
+
 ## [3.15.2] - 2026-12-07
 
 ### Fixed

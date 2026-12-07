@@ -398,12 +398,144 @@ fn page_title() -> String {
         .unwrap_or_else(|| "rebound-mcp".to_string())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeUiCommand {
     ShowWindow,
     SyncTray,
     RefreshLang,
     QuitForUpdate,
+    NotifyAttention {
+        title: String,
+        body: String,
+        critical: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct BackgroundAlert {
+    pub key: String,
+    pub title: String,
+    pub body: String,
+    pub critical: bool,
+}
+
+/// Inspects all running MCP instances for pending authorization requests or blocking conditions
+/// (works even when the native window is hidden in the system tray).
+pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>) {
+    let running = list_running_instances();
+    if running.is_empty() {
+        return (0, Vec::new());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1200))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let mut pending_total = 0usize;
+    let mut alerts = Vec::new();
+    for inst in running {
+        let proj = Path::new(&inst.project)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("rebound-mcp")
+            .to_string();
+
+        // 1. Check pending MCP authorization requests (request_access, run_task, ext_call)
+        let scene_url = format!("http://127.0.0.1:{}/api/scene?depuis=999999999&arbre=0", inst.port);
+        if let Ok(resp) = client
+            .get(&scene_url)
+            .header("X-Easy-Mcp-Admin", &inst.admin)
+            .send()
+            .await
+        {
+            if let Ok(val) = resp.json::<Value>().await {
+                if let Some(arr) = val.get("accessRequests").and_then(|v| v.as_array()) {
+                    for req in arr {
+                        if req.get("status").and_then(|v| v.as_str()) != Some("pending") {
+                            continue;
+                        }
+                        pending_total += 1;
+                        let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let kind = req.get("kind").and_then(|v| v.as_str()).unwrap_or("access");
+                        let target = req.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                        let reason = req.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                        let title = translate_ui_text(
+                            lang,
+                            "nat.rs.notif_access_title",
+                            &[("project", proj.clone())],
+                        );
+                        let body = if reason.is_empty() {
+                            format!("[{kind}] {target}")
+                        } else {
+                            format!("[{kind}] {target} - {reason}")
+                        };
+                        alerts.push(BackgroundAlert {
+                            key: format!("access:{}:{id}", inst.port),
+                            title,
+                            body,
+                            critical: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Check tunnel errors or long-blocked active calls (> 35s)
+        let dash_url = format!("http://127.0.0.1:{}/api/dashboard", inst.port);
+        if let Ok(resp) = client
+            .get(&dash_url)
+            .header("X-Easy-Mcp-Admin", &inst.admin)
+            .send()
+            .await
+        {
+            if let Ok(val) = resp.json::<Value>().await {
+                if let Some(err) = val.get("tunnelError").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    let title = translate_ui_text(
+                        lang,
+                        "nat.rs.notif_blocked_title",
+                        &[("project", proj.clone())],
+                    );
+                    alerts.push(BackgroundAlert {
+                        key: format!("tunnel:{}:{}", inst.port, err.trim()),
+                        title,
+                        body: err.trim().to_string(),
+                        critical: true,
+                    });
+                }
+                if let Some(active) = val.get("activeCalls").and_then(|v| v.as_array()) {
+                    for call in active {
+                        let ms = call.get("ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if ms >= 35_000 {
+                            let id = call.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let tool = call.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
+                            let target = call.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                            let title = translate_ui_text(
+                                lang,
+                                "nat.rs.notif_stuck_title",
+                                &[("project", proj.clone())],
+                            );
+                            let body = translate_ui_text(
+                                lang,
+                                "nat.rs.notif_stuck_body",
+                                &[
+                                    ("tool", tool.to_string()),
+                                    ("target", target.chars().take(80).collect()),
+                                    ("sec", (ms / 1000).to_string()),
+                                ],
+                            );
+                            alerts.push(BackgroundAlert {
+                                key: format!("stuck:{}:{id}:{tool}", inst.port),
+                                title,
+                                body,
+                                critical: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (pending_total, alerts)
 }
 
 /// Returns `(active_count, project_names)` for dynamic system tray tooltip updates.
@@ -1512,6 +1644,38 @@ async fn handle_ui_request(
         "/api/langue" => handle_ui_lang(&state, &body),
         "/api/show-window" => {
             let native = notify_native_ui(NativeUiCommand::ShowWindow);
+            Json(json!({ "ok": true, "native": native })).into_response()
+        }
+        "/api/notify" => {
+            let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let title = payload
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("rebound-mcp")
+                .trim()
+                .chars()
+                .take(120)
+                .collect::<String>();
+            let text = payload
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(280)
+                .collect::<String>();
+            let critical = payload
+                .get("critical")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let native = notify_native_ui(NativeUiCommand::NotifyAttention {
+                title: title.clone(),
+                body: text.clone(),
+                critical,
+            });
+            if !native && (!title.is_empty() || !text.is_empty()) {
+                crate::platform::send_os_notification(&title, &text);
+            }
             Json(json!({ "ok": true, "native": native })).into_response()
         }
         _ => (StatusCode::NOT_FOUND, Json(json!({ "erreur": "not found" }))).into_response(),
@@ -6364,6 +6528,11 @@ mod tests {
         assert!(notify_native_ui(NativeUiCommand::SyncTray));
         assert!(notify_native_ui(NativeUiCommand::RefreshLang));
         assert!(notify_native_ui(NativeUiCommand::QuitForUpdate));
+        assert!(notify_native_ui(NativeUiCommand::NotifyAttention {
+            title: "t".into(),
+            body: "b".into(),
+            critical: true,
+        }));
 
         assert_eq!(
             *received.lock().unwrap(),
@@ -6372,6 +6541,11 @@ mod tests {
                 NativeUiCommand::SyncTray,
                 NativeUiCommand::RefreshLang,
                 NativeUiCommand::QuitForUpdate,
+                NativeUiCommand::NotifyAttention {
+                    title: "t".into(),
+                    body: "b".into(),
+                    critical: true,
+                },
             ]
         );
 
