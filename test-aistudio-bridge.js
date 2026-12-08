@@ -329,8 +329,29 @@ function freePort() {
     { isGenerating: false, lastTurnText: '1. Option A\n2. Option B\nSur lequel veux-tu encha\u00eener ?' },
     { consecutiveCount: 0, maxConsecutive: 8 }
   );
+  const stNextContinueShot = AC.classifyTurnState(
+    {
+      isGenerating: false,
+      lastTurnText:
+        'Au prochain continue : terminer l\'upload des 4 fichiers dans jeux-mobiles-h3/ sur Drive via gdrive.exe, ouvrir le notebook dans Colab Pro sur A100 et lancer les 8 clips restants.',
+    },
+    { consecutiveCount: 0, maxConsecutive: 8, continueMode: 'cues_only' }
+  );
+  const stGenericUntilDone = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: 'Upload des 2 premiers fichiers effectu\u00e9 sur Drive.' },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
+  const stGenericCuesOnly = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: 'Upload des 2 premiers fichiers effectu\u00e9 sur Drive.' },
+    { consecutiveCount: 0, maxConsecutive: 8, continueMode: 'cues_only' }
+  );
+  const stZeroRemaining = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: '0 clips restants, tout est termin\u00e9.' },
+    { consecutiveCount: 1, maxConsecutive: 8 }
+  );
   const pillOff = AC.formatPillSummary({ enabled: false, maxConsecutive: 8 });
   const pillIdle = AC.formatPillSummary({ enabled: true, status: 'done', statusReason: 'Turn complete (no continue cue / button)', consecutiveCount: 0, maxConsecutive: 8 });
+  const pillAsk = AC.formatPillSummary({ enabled: true, status: 'done', statusReason: 'Waiting for your answer / choice', consecutiveCount: 0, maxConsecutive: 8 });
   const pillDone = AC.formatPillSummary({ enabled: true, status: 'done', statusReason: 'Task marked complete', consecutiveCount: 2, maxConsecutive: 8 });
   const pillLive = AC.formatPillSummary({ enabled: true, status: 'generating', consecutiveCount: 1, maxConsecutive: 8 });
   const pillAllow = AC.formatPillSummary({ enabled: true, status: 'allowing', consecutiveCount: 0, maxConsecutive: 8 });
@@ -381,6 +402,13 @@ function freePort() {
       stEnRemaining.action === 'send_prompt' &&
       stEnShort.action === 'send_prompt' &&
       stOpenChoice.state === 'done' &&
+      stOpenChoice.reason === 'needs_user_input' &&
+      stNextContinueShot.action === 'send_prompt' &&
+      stNextContinueShot.reason === 'explicit_continue_cue' &&
+      stGenericUntilDone.action === 'send_prompt' &&
+      stGenericUntilDone.reason === 'until_done_active' &&
+      stGenericCuesOnly.state === 'done' &&
+      stZeroRemaining.state === 'done' &&
       stChecklist.action === 'send_prompt' &&
       stFence.action === 'send_prompt' &&
       stDone.state === 'done' &&
@@ -391,6 +419,7 @@ function freePort() {
       pillOff.quickAction === 'ON' &&
       pillIdle.quickAction === 'STOP' &&
       pillIdle.shortState === 'Idle' &&
+      pillAsk.shortState === 'Ask' &&
       pillDone.shortState === 'Done' &&
       pillLive.shortState === 'Live' &&
       pillAllow.shortState === 'Allow' &&

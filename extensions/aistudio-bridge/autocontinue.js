@@ -13,11 +13,12 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.21.0';
+  const AUTOCONTINUE_VERSION = '3.21.1';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
     autoAllow: true, // Auto-accept Allow / Autoriser tool permission prompts while enabled
+    continueMode: 'until_done', // 'until_done' (default: continue until explicit done or user question) | 'cues_only'
     promptPreset: 'general', // 'general' (neutral default) | 'dev' (tests/verification/commit)
     maxConsecutive: 8,
     maxRetries: 2,
@@ -118,10 +119,15 @@
       /\bsuite immediate\b/i,
       /\bprochaines? etapes?\b[\s\S]{0,400}\bcontinue/i,
       /\bremaining steps?\b[\s\S]{0,400}\bcontinue/i,
-      /\b(?:restant|reste)\s+a\s+(?:executer|faire|traiter|terminer|completer)\b/i,
-      /\b(?:prochaine\s+(?:relance|passe|etape)|au\s+prochain\s+tour|prochain\s+tour)\b/i,
-      /\b(?:remaining|left)\s+to\s+(?:run|execute|do|complete|finish)\b/i,
-      /\bnext\s+(?:turn|pass|run)\b[\s\S]{0,240}(?:\n\s*(?:1\.|[-*])\s+\S|\bcontinue\b)/i,
+      /\b(?:restant|reste)\s+a\s+(?:executer|faire|traiter|terminer|completer|lancer|uploader|verifier|corriger)\b/i,
+      /\b(?:prochaine\s+(?:relance|passe|etape|reponse)|au\s+prochain\s+[\u00ab"'`]?(?:tour|continue|go|message|prompt|envoi)|prochain\s+[\u00ab"'`]?(?:tour|continue|go|message|prompt))\b/i,
+      /\b(?:remaining|left)\s+to\s+(?:run|execute|do|complete|finish|upload|process|check)\b/i,
+      /\bnext\s+[\u00ab"'`]?(?:continue|prompt|message|turn|pass|run)\b/i,
+      /\b(?<!(?:aucun|aucune|pas de|sans|0)\s)(?:[1-9]\d*\s+(?:[\w-]+\s+){0,2}restant(?:e?s)?|(?:etapes?|taches?|fichiers?|actions?|clips?|tests?|elements?|points?|parties?|blocs?)\s+restant(?:e?s)?)\b/i,
+      /\b(?<!(?:aucun|aucune|no|nothing|0)\s)(?:[1-9]\d*\s+(?:[\w-]+\s+){0,2}remaining|remaining\s+(?:steps?|tasks?|files?|items?|clips?|tests?|work))\b/i,
+      /\bil\s+(?:nous\s+)?reste\s+(?!(?:rien|plus\s+rien|aucun|aucune|0)\b)\S/i,
+      /\b(?:encore\s+a\s+(?:faire|executer|traiter|terminer|lancer|uploader|verifier|corriger|completer)|still\s+(?:left|remaining|need(?:s)?\s+to|to\s+(?:do|run|finish|complete|upload)))\b/i,
+      /\b(?:prochaines?\s+etapes?|suite\s+a\s+faire|a\s+faire\s+ensuite|next\s+steps?)\s*:/i,
       /\bshall i continue\b/i,
       /\bveux-tu que je continue\b/i,
       /\bwould you like me to continue\b/i,
@@ -226,11 +232,37 @@
     const patterns = [
       /\[REBOUND_DONE\]/i,
       /\b(?:tache|travail|migration|release|deploiement)\s+(?:est\s+)?(?:entierement\s+|completement\s+)?termine[es]?\b/i,
-      /\btout est (?:termine|pret|verifie|pousse|publie)\b/i,
-      /\b(?:all done|fully complete|task complete|everything is complete|all steps (?:are )?complete|nothing left to do)\b/i,
+      /\btout est (?:termine|fini|pret|verifie|pousse|publie)\b/i,
+      /\bc['’]est\s+(?:maintenant\s+)?(?:entierement\s+|completement\s+)?(?:termine|fini)\b(?!\s+pour\b)/i,
+      /\b(?:rien|plus\s+rien)\s+(?:d['’]autre\s+)?a\s+faire\b/i,
+      /\b(?:0|aucun(?:e)?)\s+(?:etape|tache|action|clip|fichier|element)s?\s+restant(?:e?s)?\b/i,
+      /\b(?:all done|fully complete|task complete|everything is (?:now )?(?:complete|done|finished)|work is (?:now )?(?:complete|done|finished)|all steps (?:are )?complete|nothing left to do|no (?:remaining|further) (?:steps?|tasks?|actions?|work))\b/i,
       /\baucune action restante\b/i,
     ];
     return patterns.some(re => re.test(ascii));
+  }
+
+  function hasBlockingUserQuestion(text) {
+    const raw = String(text || '');
+    if (!raw.trim()) return false;
+    if (hasExplicitContinueCue(raw)) return false;
+    const tail = raw.slice(-900);
+    const ascii = tail.normalize ? tail.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : tail;
+    const hasQuestionMark = /\?/.test(ascii);
+    // Open choice / preference questions where the user must pick a direction
+    if (hasQuestionMark) {
+      const choicePatterns = [
+        /\b(?:sur\s+lequel|laquelle|lequel|lesquels|lesquelles|quelle\s+option|quel\s+choix|quelle\s+approche|quelle\s+direction|quel\s+mode|que\s+preferes-tu|tu\s+preferes|preferes-tu|veux-tu\s+choisir|choisis\s+entre)\b/i,
+        /\b(?:which\s+(?:option|one|approach|direction|mode|way)|do\s+you\s+prefer|would\s+you\s+prefer|choose\s+between|what\s+would\s+you\s+like\s+me\s+to|what\s+should\s+i\s+(?:do|use|pick|choose))\b/i,
+        /\boption\s+(?:a|1)\b[\s\S]{0,160}\boption\s+(?:b|2)\b/i,
+      ];
+      if (choicePatterns.some(re => re.test(ascii))) return true;
+    }
+    // Owner-only / credentials / explicit confirmation before risky action
+    const ownerPatterns = [
+      /\b(?:action\s+proprietaire|owner-only|mot\s+de\s+passe|cle\s+api|api\s+key|identifiants?\s+requis|connecte-toi|autorise\s+oauth|authorize\s+oauth|please\s+(?:provide|share|enter|sign\s+in|log\s+in)|peux-tu\s+(?:me\s+)?(?:donner|fournir|partager|confirmer)|merci\s+de\s+(?:fournir|confirmer|te\s+connecter))\b/i,
+    ];
+    return ownerPatterns.some(re => re.test(ascii));
   }
 
   function isTransientErrorText(text) {
@@ -313,6 +345,7 @@
     const unclosedFence = hasUnclosedCodeFence(text);
     const openChecklist = hasOpenChecklistItems(text);
     const explicitDone = hasExplicitCompletionCue(text);
+    const continueMode = String(hist.continueMode || DEFAULT_CONFIG.continueMode).toLowerCase();
 
     if (explicitDone && !explicitContinue && !unclosedFence && !openChecklist) {
       return { state: 'done', action: 'stop', reason: 'explicit_completion' };
@@ -330,6 +363,14 @@
     }
     if (openChecklist) {
       return { state: 'needs_continue_prompt', action: 'send_prompt', reason: 'open_checklist_items' };
+    }
+
+    if (hasBlockingUserQuestion(text)) {
+      return { state: 'done', action: 'stop', reason: 'needs_user_input' };
+    }
+
+    if (continueMode !== 'cues_only') {
+      return { state: 'needs_continue_prompt', action: 'send_prompt', reason: 'until_done_active' };
     }
 
     return { state: 'done', action: 'stop', reason: 'completed_turn' };
@@ -808,7 +849,7 @@
       }
       setEditableValue(composer, text);
       let sendBtn = null;
-      const deadline = Date.now() + 700;
+      const deadline = Date.now() + 1200;
       while (Date.now() < deadline) {
         await new Promise(r => setTimeout(r, 35));
         if (this.isGenerating(root)) return false;
@@ -819,12 +860,21 @@
       if (sendBtn) {
         sendBtn.click();
         // Wait briefly to confirm submission cleared the composer or started streaming.
-        const confirmEnd = Date.now() + 650;
+        const confirmEnd = Date.now() + 750;
         while (Date.now() < confirmEnd) {
           await new Promise(r => setTimeout(r, 45));
           if (this.isGenerating(root) || !getEditableText(composer)) {
             return true;
           }
+        }
+        // Fallback: if click did not submit, dispatch Enter on the composer.
+        if (!this.isGenerating(root) && getEditableText(composer)) {
+          composer.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter',
+            code: 'Enter',
+            bubbles: true,
+            cancelable: true,
+          }));
         }
         return true;
       }
@@ -859,7 +909,11 @@
           : s.status === 'sent'
             ? 'Sent'
             : s.status === 'done'
-              ? (s.statusReason === 'Task marked complete' ? 'Done' : 'Idle')
+              ? (s.statusReason === 'Task marked complete'
+                ? 'Done'
+                : s.statusReason === 'Waiting for your answer / choice'
+                  ? 'Ask'
+                  : 'Idle')
               : 'Watch';
     return {
       label: `Rebound · Auto (${count}/${max})`,
@@ -899,6 +953,7 @@
     const state = {
       enabled: false, // Always starts OFF per tab
       autoAllow: DEFAULT_CONFIG.autoAllow,
+      continueMode: DEFAULT_CONFIG.continueMode,
       promptPreset: DEFAULT_CONFIG.promptPreset,
       maxConsecutive: DEFAULT_CONFIG.maxConsecutive,
       maxRetries: DEFAULT_CONFIG.maxRetries,
@@ -1238,6 +1293,7 @@
         consecutiveRetries: state.consecutiveRetries,
         maxConsecutive: state.maxConsecutive,
         maxRetries: state.maxRetries,
+        continueMode: state.continueMode,
       });
 
       const compNow = adapter.findComposer(document);
@@ -1267,7 +1323,9 @@
           state.status = 'done';
           state.statusReason = effectiveDecision.reason === 'explicit_completion'
             ? 'Task marked complete'
-            : 'Turn complete (no continue cue / button)';
+            : effectiveDecision.reason === 'needs_user_input'
+              ? 'Waiting for your answer / choice'
+              : 'Turn complete (no continue cue / button)';
           if (effectiveDecision.reason === 'explicit_completion') {
             state.consecutiveCount = 0;
           }
@@ -1679,6 +1737,38 @@
       maxRow.append(maxLbl, maxInp);
       ctrl.append(maxRow);
 
+      const modeRow = document.createElement('div');
+      modeRow.className = 'row';
+      const modeLbl = document.createElement('span');
+      modeLbl.className = 'muted';
+      modeLbl.textContent = 'Continue mode';
+      const modeSel = document.createElement('select');
+      const optUntil = document.createElement('option');
+      optUntil.value = 'until_done';
+      optUntil.textContent = 'Until "All done" (default)';
+      const optCues = document.createElement('option');
+      optCues.value = 'cues_only';
+      optCues.textContent = 'Only on continue cues';
+      modeSel.append(optUntil, optCues);
+      modeSel.value = state.continueMode || 'until_done';
+      modeSel.addEventListener('change', () => {
+        state.continueMode = modeSel.value === 'cues_only' ? 'cues_only' : 'until_done';
+        if (state.enabled && state.continueMode === 'until_done') {
+          lastProcessedEl = null;
+          lastProcessedRaw = '';
+          const turnsNow = adapter.findModelTurns(document);
+          if (turnsNow.length) {
+            const li = turnsNow.length - 1;
+            const lt = adapter.extractTurnText(turnsNow[li]);
+            if (lt) seenTurnKeys.delete(`${li}:${fnv1aHex(lt)}`);
+          }
+          evaluatePage().catch(() => {});
+        }
+        render();
+      });
+      modeRow.append(modeLbl, modeSel);
+      ctrl.append(modeRow);
+
       const presetRow = document.createElement('div');
       presetRow.className = 'row';
       const presetLbl = document.createElement('span');
@@ -1832,6 +1922,7 @@
     hasOpenChecklistItems,
     hasExplicitContinueCue,
     hasExplicitCompletionCue,
+    hasBlockingUserQuestion,
     isTransientErrorText,
     isNewChatUrlTransition,
     isConfirmButtonLabel,

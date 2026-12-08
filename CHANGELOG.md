@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.21.1] - 2026-12-08
+
+### Fixed
+
+**Plain words**:
+- **Auto-Continue No Longer Gets Stuck on `Idle` (`autocontinue.js`)**: switched the default trigger mode when you turn Auto-Continue **ON** on a tab to **Until "All done" (default)** instead of stopping silently whenever Gemini phrases a handoff differently from a hardcoded regex. Auto-Continue now keeps continuing across turns until Gemini explicitly signals completion (`Tout est termine` / `All done` / `[REBOUND_DONE]` / `0 remaining`), asks a blocking user choice or owner-only question (shown as **`Ask`** on the pill), hits stagnation/oscillation, or reaches the `maxConsecutive` cap. You can switch back to **Only on continue cues** anytime in the cockpit drawer.
+- **Broader Handoff Cue Detection & Send Fallback**: added recognition for natural FR/EN cues such as `Au prochain continue :`, `prochain message/prompt`, `N clips/etapes/fichiers restants`, `il reste ...`, `next continue/turn`, and `N ... remaining` (excluding zero/negated forms like `0 restants` or `aucune action restante`), extended the Send button wait window to 1,200 ms, and added an `Enter` fallback if a Send click does not clear the composer.
+
+**Technical**:
+- Updated `extensions/aistudio-bridge/autocontinue.js` (`AUTOCONTINUE_VERSION` `3.21.1`, `DEFAULT_CONFIG.continueMode = 'until_done'`, `hasBlockingUserQuestion`, expanded `hasExplicitContinueCue` and `hasExplicitCompletionCue`, `classifyTurnState` `needs_user_input` / `until_done_active`, `Ask` pill badge, drawer **Continue mode** selector, `submitPrompt` 1,200 ms Send wait + `Enter` fallback), `extensions/aistudio-bridge/manifest.json`, and `test-aistudio-bridge.js`.
+
 ## [3.21.0] - 2026-12-08
 
 ### Improved
