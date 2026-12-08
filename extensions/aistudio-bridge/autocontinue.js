@@ -13,14 +13,18 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.20.6';
+  const AUTOCONTINUE_VERSION = '3.20.7';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
+    autoAllow: true, // Auto-accept Allow / Autoriser tool permission prompts while enabled
     maxConsecutive: 8,
     maxRetries: 2,
+    maxAutoAllows: 40,
     settleMs: 900,
+    allowSettleMs: 380,
     cooldownMs: 1600,
+    allowCooldownMs: 1100,
     customPrompt: '',
   };
 
@@ -157,6 +161,61 @@
     return false;
   }
 
+  /**
+   * Returns a preference score (0 = not an allow button, 1..4 = higher preferred)
+   * for tool / MCP permission buttons ("Allow", "Autoriser", "Allow once", etc.).
+   */
+  function isAllowButtonLabel(rawText, hasContextOrNegativeSibling) {
+    const raw = String(rawText || '').replace(/\s+/g, ' ').trim();
+    if (!raw || raw.length > 56) return 0;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    // Explicitly reject negative / refusal labels
+    if (/^(?:don['’]?t|do\s+not|never|ne\s+pas|ne\s+jamais|disallow|deny|decline|reject|cancel|refuser|rejeter|annuler|ignorer|bloquer)\b/i.test(ascii)) {
+      return 0;
+    }
+    // Priority 4: chat/session-scoped allow (best UX without widening global perms)
+    if (/^(?:allow|autoriser)\s+(?:for\s+this\s+(?:chat|conversation|session|thread)|in\s+this\s+(?:chat|conversation)|this\s+(?:chat|conversation|session)|pour\s+(?:cette\s+(?:discussion|conversation|session)|ce\s+chat)|cette\s+discussion)$/i.test(ascii)) {
+      return 4;
+    }
+    // Priority 3: explicit single-use or bare permission verbs
+    if (/^(?:allow|autoriser|approve|approuver|authorize|authorise|permit|grant(?:\s+access)?|accorder(?:\s+l['’]?acces)?)$/i.test(ascii)) {
+      return 3;
+    }
+    if (/^(?:allow|autoriser|approve|approuver)\s+(?:once|this\s+time|for\s+now|une\s+fois|cette\s+fois(?:-ci)?|pour\s+l['’]instant)$/i.test(ascii)) {
+      return 3;
+    }
+    // Priority 2: always allow (fallback when no once/chat-scoped button exists)
+    if (/^(?:always\s+allow|allow\s+always|toujours\s+autoriser|autoriser\s+toujours|always\s+approve|toujours\s+approuver)$/i.test(ascii)) {
+      return 2;
+    }
+    // Priority 1: generic confirmation/execution labels — ONLY when paired with a refusal sibling or tool context
+    if (
+      hasContextOrNegativeSibling &&
+      /^(?:accept|accepter|accept\s+once|accepter\s+une\s+fois|confirm|confirmer|confirm\s+(?:action|and\s+run)|confirmer\s+l['’]?action|run(?:\s+tool)?|execute|executer(?:\s+l['’]?outil)?)$/i.test(ascii)
+    ) {
+      return 1;
+    }
+    return 0;
+  }
+
+  function isNonToolPermissionContext(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return false;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    return (
+      /\b(cookies?|privacy\s+policy|politique\s+de\s+confidentialite|terms\s+of\s+service|conditions\s+d['’]utilisation|gdpr|rgpd|consentement\s+aux\s+cookies)\b/i.test(ascii) ||
+      /\b(microphone|camera|webcam|notifications?|geolocation|localisation)\b/i.test(ascii) ||
+      /\b(delete\s+(?:this\s+|the\s+)?(?:chat|conversation|account|history|gem)|supprimer\s+(?:cette\s+|ce\s+|le\s+|la\s+)?(?:discussion|conversation|compte|historique)|sign\s+out|log\s+out|se\s+deconnecter|deconnexion|clear\s+(?:all\s+)?history|effacer\s+l['’]?historique|permanently\s+delete|supprimer\s+definitivement)\b/i.test(ascii)
+    );
+  }
+
+  function isToolPermissionContextText(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return false;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    return /\b(mcp|rebound|tool|outil|connector|connecteur|extension|app|server|serveur|permission|autoris\w*|allow|approve|approuver|execute|executer|run\s+this|access\s+to|acces\s+a|file|fichier|command|commande|workspace|folder|dossier)\b/i.test(ascii);
+  }
+
   function hasExplicitCompletionCue(text) {
     const raw = String(text || '');
     if (!raw.trim()) return false;
@@ -201,8 +260,18 @@
     const hist = history || {};
     const maxConsecutive = Number(hist.maxConsecutive || DEFAULT_CONFIG.maxConsecutive);
     const maxRetries = Number(hist.maxRetries != null ? hist.maxRetries : DEFAULT_CONFIG.maxRetries);
+    const maxAutoAllows = Number(hist.maxAutoAllows != null ? hist.maxAutoAllows : DEFAULT_CONFIG.maxAutoAllows);
     const count = Number(hist.consecutiveCount || 0);
     const retries = Number(hist.consecutiveRetries || 0);
+    const allowCount = Number(hist.allowCount || 0);
+
+    // Tool permission prompts ("Allow" / "Autoriser") often appear MID-TURN while isGenerating is still true.
+    if (snap.hasAllowButton && hist.autoAllow !== false) {
+      if (allowCount >= maxAutoAllows) {
+        return { state: 'allow_limit', action: 'stop', reason: `max_auto_allows_reached (${maxAutoAllows})` };
+      }
+      return { state: 'needs_allow_button', action: 'click_allow', reason: 'allow_button_visible' };
+    }
 
     if (snap.isGenerating) {
       return { state: 'generating', action: 'wait', reason: 'model_streaming' };
@@ -415,6 +484,22 @@
     });
   }
 
+  function hasRefusalSiblingButton(btn) {
+    const containers = [btn && btn.parentElement, btn && btn.parentElement && btn.parentElement.parentElement].filter(Boolean);
+    for (const parent of containers) {
+      const sibs = [...parent.querySelectorAll('button, [role="button"]')];
+      if (sibs.length > 8) continue;
+      const hit = sibs.some(s => {
+        if (s === btn) return false;
+        const lbl = cleanButtonLabel(s);
+        const ascii = lbl.normalize ? lbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : lbl;
+        return /^(deny|decline|reject|cancel|skip|dismiss|block|don['’]?t\s+allow|do\s+not\s+allow|no|non|refuser|rejeter|annuler|ignorer|bloquer|ne\s+pas\s+autoriser)$/i.test(ascii);
+      });
+      if (hit) return true;
+    }
+    return false;
+  }
+
   registerAdapter('gemini', {
     label: 'Gemini Web',
     matchesHost(host) {
@@ -543,6 +628,60 @@
       }
       return null;
     },
+    findAllowButton(doc) {
+      const root = doc || document;
+      const turns = this.findModelTurns(root);
+      const lastTurn = turns.length ? turns[turns.length - 1] : null;
+      const excluded = '#rebound-autocontinue-host, [class*="feedback"], [class*="rating"], [class*="thumbs"], [class*="consent"], [class*="cookie"], [id*="consent"], [id*="cookie"], nav, header, aside, message-actions, pre, code';
+      const isInEarlierTurn = el => {
+        if (!lastTurn || turns.length <= 1) return false;
+        const ownerTurn = el.closest('model-response, message-content.model-response-text, .model-response-text, [data-message-author-role="model"], [data-turn-role="model"]');
+        return Boolean(ownerTurn && ownerTurn !== lastTurn && !lastTurn.contains(ownerTurn));
+      };
+      const scopes = [];
+      // 1. Active dialogs / Material overlays (tool-call approval modals)
+      const dialogs = [...root.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-overlay-pane')].filter(el => {
+        if (!el || el.closest('#rebound-autocontinue-host') || !isVisible(el)) return false;
+        return !isNonToolPermissionContext((el.textContent || '').slice(0, 700));
+      });
+      for (const dlg of dialogs) scopes.push(dlg);
+      // 2. Latest model turn & its container (inline MCP tool approval cards)
+      if (lastTurn) {
+        scopes.push(lastTurn);
+        if (lastTurn.parentElement) scopes.push(lastTurn.parentElement);
+      }
+      // 3. Composer area (bottom permission bar)
+      const composer = this.findComposer(root);
+      const composerWrap = composer && composer.closest ? composer.closest('form, footer, .input-area, .bottom-container, [class*="input-area"]') : null;
+      if (composerWrap) scopes.push(composerWrap);
+      // 4. Main content fallback
+      const mainEl = root.querySelector('main');
+      if (mainEl) scopes.push(mainEl);
+      if (!scopes.length) scopes.push(root);
+
+      const seen = new Set();
+      let bestBtn = null;
+      let bestScore = 0;
+      for (const scope of scopes) {
+        const btns = [...scope.querySelectorAll('button:not([disabled]), [role="button"]:not([aria-disabled="true"])')].filter(isVisible);
+        for (const b of btns) {
+          if (seen.has(b)) continue;
+          seen.add(b);
+          if (b.closest(excluded) || b.getAttribute('aria-disabled') === 'true' || isInEarlierTurn(b)) continue;
+          const card = b.closest('[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-overlay-pane, [class*="permission"], [class*="approval"], [class*="confirm"], [class*="tool"], [class*="card"], form, section') || b.parentElement;
+          const ctxText = card ? String(card.textContent || '').slice(0, 700) : '';
+          if (isNonToolPermissionContext(ctxText)) continue;
+          const lbl = cleanButtonLabel(b);
+          const hasCtx = hasRefusalSiblingButton(b) || isToolPermissionContextText(ctxText);
+          const score = isAllowButtonLabel(lbl, hasCtx);
+          if (score > bestScore) {
+            bestScore = score;
+            bestBtn = b;
+          }
+        }
+      }
+      return bestBtn;
+    },
     findRetryButton(doc) {
       const root = doc || document;
       const btns = [...root.querySelectorAll('button:not([disabled])')].filter(isVisible);
@@ -662,15 +801,17 @@
         tooltip: s.statusReason ? `Auto-Continue OFF — ${s.statusReason}` : 'Auto-Continue OFF — click ON to enable',
       };
     }
-    const shortState = s.status === 'generating'
-      ? 'Live'
-      : s.status === 'waiting'
-        ? 'Check'
-        : s.status === 'sent'
-          ? 'Sent'
-          : s.status === 'done'
-            ? (s.statusReason === 'Task marked complete' ? 'Done' : 'Idle')
-            : 'Watch';
+    const shortState = s.status === 'allowing'
+      ? 'Allow'
+      : s.status === 'generating'
+        ? 'Live'
+        : s.status === 'waiting'
+          ? 'Check'
+          : s.status === 'sent'
+            ? 'Sent'
+            : s.status === 'done'
+              ? (s.statusReason === 'Task marked complete' ? 'Done' : 'Idle')
+              : 'Watch';
     return {
       label: `Rebound · Auto (${count}/${max})`,
       shortState,
@@ -708,28 +849,36 @@
 
     const state = {
       enabled: false, // Always starts OFF per tab
+      autoAllow: DEFAULT_CONFIG.autoAllow,
       maxConsecutive: DEFAULT_CONFIG.maxConsecutive,
       maxRetries: DEFAULT_CONFIG.maxRetries,
+      maxAutoAllows: DEFAULT_CONFIG.maxAutoAllows,
       settleMs: DEFAULT_CONFIG.settleMs,
+      allowSettleMs: DEFAULT_CONFIG.allowSettleMs,
       cooldownMs: DEFAULT_CONFIG.cooldownMs,
+      allowCooldownMs: DEFAULT_CONFIG.allowCooldownMs,
       customPrompt: '',
       consecutiveCount: 0,
       consecutiveRetries: 0,
-      status: 'off', // off | watching | generating | waiting | sent | stopped | done
+      allowCount: 0,
+      status: 'off', // off | watching | generating | allowing | waiting | sent | stopped | done
       statusReason: '',
       drawerOpen: false,
       inFlight: false,
       lastActionAt: 0,
+      lastAllowAt: 0,
       lastUrl: location.href,
       previousTexts: [],
       log: [],
     };
 
     const seenTurnKeys = new Set();
+    const clickedAllowButtons = new WeakMap();
     let lastProcessedEl = null;
     let lastProcessedRaw = '';
     let pendingSettleSig = '';
     let settleTimer = null;
+    let allowTimer = null;
     let mutationTimer = null;
     let watchTimer = null;
     let observer = null;
@@ -744,6 +893,10 @@
       if (settleTimer) {
         clearTimeout(settleTimer);
         settleTimer = null;
+      }
+      if (allowTimer) {
+        clearTimeout(allowTimer);
+        allowTimer = null;
       }
       if (mutationTimer) {
         clearTimeout(mutationTimer);
@@ -817,6 +970,7 @@
       if (want) {
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
+        state.allowCount = 0;
         state.previousTexts = [];
         state.status = 'watching';
         state.statusReason = 'Watching for turn end';
@@ -850,9 +1004,37 @@
         if (!isNewChatUrlTransition(prevUrl, state.lastUrl)) {
           state.consecutiveCount = 0;
           state.consecutiveRetries = 0;
+          state.allowCount = 0;
           state.previousTexts = [];
           snapshotCurrentTurns();
           render();
+          return;
+        }
+      }
+
+      // 1. Check Allow / Autoriser permission buttons FIRST — they often appear MID-TURN while isGenerating is true.
+      if (state.autoAllow && typeof adapter.findAllowButton === 'function') {
+        const allowBtn = adapter.findAllowButton(document);
+        const lastClicked = allowBtn ? Number(clickedAllowButtons.get(allowBtn) || 0) : 0;
+        const freshBtn = Boolean(allowBtn && (!lastClicked || Date.now() - lastClicked > 3000));
+        if (freshBtn) {
+          if (state.allowCount >= state.maxAutoAllows) {
+            stopNow(`Auto-stopped: max_auto_allows_reached (${state.maxAutoAllows})`, true);
+            return;
+          }
+          const sinceAllow = Date.now() - state.lastAllowAt;
+          const waitMs = sinceAllow < state.allowCooldownMs
+            ? (state.allowCooldownMs - sinceAllow + 60)
+            : state.allowSettleMs;
+          if (!allowTimer) {
+            state.status = 'allowing';
+            state.statusReason = `Accepting "${cleanButtonLabel(allowBtn) || 'Allow'}"...`;
+            render();
+            allowTimer = setTimeout(() => {
+              allowTimer = null;
+              clickAllowAfterSettle().catch(() => {});
+            }, waitMs);
+          }
           return;
         }
       }
@@ -917,6 +1099,33 @@
           settleTimer = null;
           actAfterSettle().catch(() => {});
         }, state.settleMs);
+      }
+    }
+
+    async function clickAllowAfterSettle() {
+      if (!state.enabled || !state.autoAllow || state.inFlight) return;
+      if (typeof adapter.findAllowButton !== 'function') return;
+      const allowBtn = adapter.findAllowButton(document);
+      if (!allowBtn) return;
+      const lastClicked = Number(clickedAllowButtons.get(allowBtn) || 0);
+      if (lastClicked && Date.now() - lastClicked <= 3000) return;
+      if (state.allowCount >= state.maxAutoAllows) {
+        stopNow(`Auto-stopped: max_auto_allows_reached (${state.maxAutoAllows})`, true);
+        return;
+      }
+      const btnLabel = cleanButtonLabel(allowBtn) || 'Allow';
+      state.inFlight = true;
+      try {
+        clickedAllowButtons.set(allowBtn, Date.now());
+        state.lastAllowAt = Date.now();
+        state.allowCount += 1;
+        allowBtn.click();
+        state.status = 'allowing';
+        state.statusReason = `Allowed "${btnLabel}" (#${state.allowCount})`;
+        addLog('allow', `Allowed "${btnLabel}" (#${state.allowCount})`, true);
+      } finally {
+        state.inFlight = false;
+        render();
       }
     }
 
@@ -1104,12 +1313,14 @@
       if (!composer || (target !== composer && !composer.contains(target))) return;
       state.consecutiveCount = 0;
       state.consecutiveRetries = 0;
+      state.allowCount = 0;
       state.previousTexts = [];
     };
     const onDocClick = ev => {
       if (ev.isTrusted && ev.target && ev.target.closest && ev.target.closest('button.send-button')) {
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
+        state.allowCount = 0;
         state.previousTexts = [];
       }
     };
@@ -1195,7 +1406,7 @@
     function render() {
       const dotCls = !state.enabled
         ? ''
-        : state.status === 'generating' || state.status === 'waiting'
+        : state.status === 'generating' || state.status === 'waiting' || state.status === 'allowing'
           ? 'busy'
           : state.status === 'stopped'
             ? 'warn'
@@ -1294,6 +1505,34 @@
       }
       ctrl.append(togRow);
 
+      const allowRow = document.createElement('div');
+      allowRow.className = 'row';
+      const allowLbl = document.createElement('label');
+      allowLbl.style.display = 'inline-flex';
+      allowLbl.style.alignItems = 'center';
+      allowLbl.style.gap = '7px';
+      allowLbl.style.cursor = 'pointer';
+      const allowCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: state.autoAllow });
+      allowCb.addEventListener('change', () => {
+        state.autoAllow = allowCb.checked;
+        if (!state.autoAllow && allowTimer) {
+          clearTimeout(allowTimer);
+          allowTimer = null;
+        }
+        addLog('info', state.autoAllow ? 'Auto-accept Allow / Autoriser ON' : 'Auto-accept Allow / Autoriser OFF', true);
+        if (state.enabled && state.autoAllow) evaluatePage().catch(() => {});
+        render();
+      });
+      const allowTxt = document.createElement('span');
+      allowTxt.className = 'muted';
+      allowTxt.textContent = 'Auto-accept Allow / Autoriser prompts';
+      allowLbl.append(allowCb, allowTxt);
+      const allowCnt = document.createElement('span');
+      allowCnt.className = 'muted';
+      allowCnt.textContent = state.allowCount ? `${state.allowCount} accepted` : '';
+      allowRow.append(allowLbl, allowCnt);
+      ctrl.append(allowRow);
+
       const statusLine = document.createElement('div');
       statusLine.className = 'muted';
       statusLine.setAttribute('data-rebound-status-line', '1');
@@ -1346,6 +1585,7 @@
       bReset.addEventListener('click', () => {
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
+        state.allowCount = 0;
         state.previousTexts = [];
         render();
       });
@@ -1447,6 +1687,9 @@
     isTransientErrorText,
     isNewChatUrlTransition,
     isConfirmButtonLabel,
+    isAllowButtonLabel,
+    isNonToolPermissionContext,
+    isToolPermissionContextText,
     classifyTurnState,
     buildContinuationPrompt,
     formatPillSummary,

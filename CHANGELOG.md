@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.20.7] - 2026-12-08
+
+### Added
+
+**Plain words**:
+- **Auto-Accept `Allow` / `Autoriser` Tool Prompts in Gemini Web (`autocontinue.js`)**: while Auto-Continue is enabled on a tab, it now automatically detects and clicks tool/MCP permission prompts (`Allow`, `Allow once`, `Allow for this chat`, `Always allow`, `Autoriser`, `Autoriser une fois`, `Autoriser pour cette discussion`, `Toujours autoriser`, `Approve`/`Approuver`, plus context-gated `Confirm`/`Accepter`/`Run`) even mid-turn while Gemini is still streaming, without consuming `consecutiveCount`. Includes strict exclusions for cookies/GDPR/privacy banners, browser hardware prompts, and destructive chat/account dialogs, per-button anti-double-click protection, a safety cap (`maxAutoAllows: 40`), a live `Allow` pill badge, and a drawer toggle (`Auto-accept Allow / Autoriser prompts`, ON by default when Auto-Continue is enabled).
+
+**Technical**:
+- Updated `extensions/aistudio-bridge/autocontinue.js` (`AUTOCONTINUE_VERSION` `3.20.7`, `isAllowButtonLabel`, `isNonToolPermissionContext`, `isToolPermissionContextText`, `hasRefusalSiblingButton`, `findAllowButton`, `classifyTurnState` `click_allow` priority ahead of `isGenerating`, `clickAllowAfterSettle`, `clickedAllowButtons` `WeakMap`, drawer toggle, `Allow` pill state) and `test-aistudio-bridge.js`.
+
 ## [3.20.6] - 2026-12-08
 
 ### Fixed

@@ -323,14 +323,33 @@ function freePort() {
   const pillIdle = AC.formatPillSummary({ enabled: true, status: 'done', statusReason: 'Turn complete (no continue cue / button)', consecutiveCount: 0, maxConsecutive: 8 });
   const pillDone = AC.formatPillSummary({ enabled: true, status: 'done', statusReason: 'Task marked complete', consecutiveCount: 2, maxConsecutive: 8 });
   const pillLive = AC.formatPillSummary({ enabled: true, status: 'generating', consecutiveCount: 1, maxConsecutive: 8 });
+  const pillAllow = AC.formatPillSummary({ enabled: true, status: 'allowing', consecutiveCount: 0, maxConsecutive: 8 });
+  const stAllowMidTurn = AC.classifyTurnState(
+    { isGenerating: true, hasAllowButton: true, lastTurnText: '' },
+    { consecutiveCount: 0, maxConsecutive: 8, autoAllow: true, allowCount: 0, maxAutoAllows: 40 }
+  );
+  const stAllowOff = AC.classifyTurnState(
+    { isGenerating: true, hasAllowButton: true, lastTurnText: '' },
+    { consecutiveCount: 0, maxConsecutive: 8, autoAllow: false, allowCount: 0, maxAutoAllows: 40 }
+  );
+  const stAllowCap = AC.classifyTurnState(
+    { isGenerating: true, hasAllowButton: true, lastTurnText: '' },
+    { consecutiveCount: 0, maxConsecutive: 8, autoAllow: true, allowCount: 40, maxAutoAllows: 40 }
+  );
   ok(
-    'ReboundAutoContinue detects generating/continue/confirm/error/done/stagnation/limits, quick ON/STOP pill & new-chat transition accurately',
+    'ReboundAutoContinue detects generating/allow/continue/confirm/error/done/stagnation/limits, quick ON/STOP pill & new-chat transition accurately',
     AC.DEFAULT_CONFIG.enabled === false &&
+      AC.DEFAULT_CONFIG.autoAllow === true &&
       Boolean(AC.AUTOCONTINUE_VERSION) &&
       Boolean(gemAdapter) &&
       gemAdapter.id === 'gemini' &&
       otherAdapter === null &&
       stGen.state === 'generating' &&
+      stAllowMidTurn.state === 'needs_allow_button' &&
+      stAllowMidTurn.action === 'click_allow' &&
+      stAllowOff.state === 'generating' &&
+      stAllowCap.state === 'allow_limit' &&
+      stAllowCap.action === 'stop' &&
       stBtn.action === 'click_continue' &&
       stConfirm.action === 'click_confirm' &&
       stConfirmDone.action === 'stop' &&
@@ -354,16 +373,38 @@ function freePort() {
       pillIdle.shortState === 'Idle' &&
       pillDone.shortState === 'Done' &&
       pillLive.shortState === 'Live' &&
+      pillAllow.shortState === 'Allow' &&
       AC.isConfirmButtonLabel('Yes, Please', false) === true &&
       AC.isConfirmButtonLabel("Oui, s'il vous pla\u00eet", false) === true &&
       AC.isConfirmButtonLabel('Yes', false) === false &&
       AC.isConfirmButtonLabel('Yes', true) === true &&
       AC.isConfirmButtonLabel('No', true) === false &&
+      AC.isAllowButtonLabel('Allow for this chat', false) === 4 &&
+      AC.isAllowButtonLabel('Autoriser pour cette discussion', false) === 4 &&
+      AC.isAllowButtonLabel('Allow', false) === 3 &&
+      AC.isAllowButtonLabel('Autoriser', false) === 3 &&
+      AC.isAllowButtonLabel('Allow once', false) === 3 &&
+      AC.isAllowButtonLabel('Autoriser une fois', false) === 3 &&
+      AC.isAllowButtonLabel('Approuver', false) === 3 &&
+      AC.isAllowButtonLabel('Always allow', false) === 2 &&
+      AC.isAllowButtonLabel('Toujours autoriser', false) === 2 &&
+      AC.isAllowButtonLabel('Confirm', false) === 0 &&
+      AC.isAllowButtonLabel('Confirm', true) === 1 &&
+      AC.isAllowButtonLabel('Accepter', false) === 0 &&
+      AC.isAllowButtonLabel('Accepter', true) === 1 &&
+      AC.isAllowButtonLabel("Don't allow", true) === 0 &&
+      AC.isAllowButtonLabel('Ne pas autoriser', true) === 0 &&
+      AC.isAllowButtonLabel('Deny', true) === 0 &&
+      AC.isAllowButtonLabel('Refuser', true) === 0 &&
+      AC.isNonToolPermissionContext('Accept cookies to continue using Google services') === true &&
+      AC.isNonToolPermissionContext('Supprimer cette discussion d\u00e9finitivement ?') === true &&
+      AC.isNonToolPermissionContext('Allow camera and microphone access') === true &&
+      AC.isNonToolPermissionContext('Autoriser Rebound MCP \u00e0 ex\u00e9cuter write_file ?') === false &&
       AC.isNewChatUrlTransition('https://gemini.google.com/app', 'https://gemini.google.com/app/abc123') === true &&
       AC.isNewChatUrlTransition('https://gemini.google.com/app/abc123', 'https://gemini.google.com/app/def456') === false &&
       frPrompt.includes('relance auto #2') &&
       enPrompt.includes('auto-continue #2'),
-    JSON.stringify({ stGen, stBtn, stConfirm, stConfirmDone, stCue, stFrAsk, stEnAsk, stFrShort, stEnShort, stOpenChoice, stChecklist, stFence, stDone, stStag, stErrRetry, stErrCap, stMaxCap, pillOff, pillIdle, pillDone, pillLive })
+    JSON.stringify({ stGen, stAllowMidTurn, stAllowOff, stAllowCap, stBtn, stConfirm, stConfirmDone, stCue, stFrAsk, stEnAsk, stFrShort, stEnShort, stOpenChoice, stChecklist, stFence, stDone, stStag, stErrRetry, stErrCap, stMaxCap, pillOff, pillIdle, pillDone, pillLive, pillAllow })
   );
 
   // 3d. AI Studio Power Suite (Profiles, Dynamic Thinking, Telemetry, Context Health, Compaction/Handoff, Native FC, Build/Live, Swarm)
