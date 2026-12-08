@@ -6165,6 +6165,23 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             state.aistudio.disconnect_and_clear_persistent();
             Json(json!({ "ok": true, "status": state.aistudio.status_json().await })).into_response()
         }
+        "aistudio-focus" => {
+            let hwnd = b.get("hwnd").and_then(|v| v.as_u64()).filter(|&h| h > 0);
+            let cdp_port = b
+                .get("cdpPort")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u16)
+                .filter(|&p| p > 0);
+            let browser = b
+                .get("browser")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match state.aistudio.focus_window(hwnd, browser, cdp_port).await {
+                Ok(res) => Json(res).into_response(),
+                Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
+            }
+        }
         _ => Json(json!({ "ok": false, "message": state.t("srv.err.unknown_action", &[("name", nom.to_string())]) })).into_response(),
     }
 }

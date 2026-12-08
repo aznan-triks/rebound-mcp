@@ -23,6 +23,7 @@
   let pendingManual = null; // { calls, turnId, turnSig }
   let activityLog = [];
   let injectedForUrl = '';
+  let injectedProfileName = '';
   let injectingNow = false;
   let injectAttemptsForUrl = 0;
 
@@ -208,14 +209,25 @@
     return false;
   }
 
+  function getDesiredProfileName() {
+    const active = (bridgeState.projects || []).filter(p => p && p.enabled && p.connected);
+    if (typeof P.buildInstructionProfileName === 'function') {
+      return P.buildInstructionProfileName(active);
+    }
+    return active[0] ? String(active[0].name || '').trim() : '';
+  }
+
   function findSystemInstructionsTextarea() {
     const selectors = [
       'ms-system-instructions textarea',
       'textarea[aria-label*="System instructions" i]',
+      'textarea[aria-label*="Instructions syst" i]',
       'textarea[placeholder*="Optional tone and style" i]',
       'textarea[placeholder*="system instruction" i]',
+      'textarea[placeholder*="instructions syst" i]',
       '[class*="system-instruction"] textarea',
       'mat-dialog-container textarea[aria-label*="System" i]',
+      'mat-dialog-container textarea',
     ];
     for (const sel of selectors) {
       const el = document.querySelector(sel);
@@ -224,16 +236,155 @@
     return null;
   }
 
+  function findSystemInstructionsPanel(ta) {
+    if (ta) {
+      const ancestor = ta.closest(
+        'mat-dialog-container, ms-system-instructions-panel, ms-system-instructions, [class*="system-instruction"], .cdk-overlay-pane'
+      );
+      if (ancestor && isVisible(ancestor)) return ancestor;
+    }
+    const candidates = [
+      'mat-dialog-container',
+      'ms-system-instructions-panel',
+      'ms-system-instructions',
+      '[class*="system-instruction"]',
+    ];
+    for (const sel of candidates) {
+      const el = document.querySelector(sel);
+      if (el && isVisible(el)) return el;
+    }
+    return null;
+  }
+
+  function findProfileNameInput(root) {
+    if (!root) return null;
+    const inputs = [...root.querySelectorAll('input')].filter(el => {
+      if (!isVisible(el) || el.disabled || el.readOnly) return false;
+      const tp = (el.getAttribute('type') || 'text').toLowerCase();
+      if (!['text', 'search', ''].includes(tp)) return false;
+      const meta = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''} ${el.name || ''} ${el.id || ''}`;
+      if (/\b(search|recherch|filter|filtr)\b/i.test(meta)) return false;
+      return true;
+    });
+    if (!inputs.length) return null;
+    const priority = inputs.find(el => {
+      const meta = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''} ${el.name || ''} ${el.className || ''}`;
+      return /(name|title|nom|titre|profile|profil|preset|instruction)/i.test(meta);
+    });
+    return priority || (inputs.length === 1 ? inputs[0] : null);
+  }
+
+  function findSaveProfileButton(root) {
+    const scopes = [root, ...document.querySelectorAll('mat-dialog-container, .cdk-overlay-pane')].filter(Boolean);
+    for (const scope of scopes) {
+      const btns = [...scope.querySelectorAll('button:not([disabled]), [role="button"]:not([aria-disabled="true"])')].filter(isVisible);
+      const hit = btns.find(b => {
+        const raw = `${b.getAttribute('aria-label') || ''} ${b.innerText || b.textContent || ''}`.trim();
+        const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+        if (/\b(cancel|annuler|close|fermer|delete|supprimer|reset)\b/i.test(ascii)) return false;
+        return /\b(save|enregistrer|sauvegarder|create|creer|apply|appliquer|done|valider)\b/i.test(ascii);
+      });
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  async function ensureSystemInstructionProfile(panelRoot, profileName) {
+    if (!panelRoot || !profileName) return { status: 'none', name: '' };
+    const norm = s => String(s || '').trim().toLowerCase();
+    const targetNorm = norm(profileName);
+
+    // 1. If a preset/profile selector dropdown exists inside the System Instructions panel,
+    // select the matching project profile or trigger "Create new".
+    const selectorEl = [...panelRoot.querySelectorAll('mat-select, [role="combobox"], button[aria-haspopup="listbox"], button[aria-haspopup="menu"], button')].find(el => {
+      if (!isVisible(el) || el.disabled) return false;
+      const meta = `${el.tagName} ${el.className || ''} ${el.getAttribute('aria-label') || ''} ${el.innerText || el.textContent || ''}`;
+      if (/\b(close|fermer|delete|supprimer|cancel|annuler|save|enregistrer|copy|copier)\b/i.test(meta)) return false;
+      if (el.tagName === 'MAT-SELECT' || el.getAttribute('role') === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') {
+        return true;
+      }
+      return /(preset|profile|profil|saved instruction|select instruction|choose instruction|default instruction|par d[e\u00e9]faut)/i.test(meta);
+    });
+
+    let profileAction = 'none';
+    if (selectorEl) {
+      const currentTxt = norm(selectorEl.innerText || selectorEl.textContent || selectorEl.getAttribute('aria-label') || '');
+      if (currentTxt === targetNorm || currentTxt.startsWith(`${targetNorm}\n`) || currentTxt.includes(` ${targetNorm}`)) {
+        profileAction = 'existing';
+      } else {
+        selectorEl.click();
+        await new Promise(r => setTimeout(r, 280));
+        const overlayItems = [...document.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')].filter(isVisible);
+        const exactOpt = overlayItems.find(it => {
+          const txt = norm(it.innerText || it.textContent || '');
+          return txt === targetNorm || txt.startsWith(`${targetNorm}\n`) || txt.startsWith(`${targetNorm} `);
+        });
+        if (exactOpt) {
+          exactOpt.click();
+          await new Promise(r => setTimeout(r, 280));
+          profileAction = 'selected';
+        } else {
+          const createOpt = overlayItems.find(it => {
+            const raw = `${it.getAttribute('aria-label') || ''} ${it.innerText || it.textContent || ''}`;
+            const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+            return /\b(create|creer|new|nouveau|nouvelle|add|ajouter)\b/i.test(ascii);
+          });
+          if (createOpt) {
+            createOpt.click();
+            await new Promise(r => setTimeout(r, 320));
+            profileAction = 'created';
+          } else {
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+            await new Promise(r => setTimeout(r, 150));
+          }
+        }
+      }
+    }
+
+    // 2. If no dropdown created it, check for a standalone "+ Create / New" button inside the panel
+    // when no name input is currently visible.
+    let activePanel = findSystemInstructionsPanel(findSystemInstructionsTextarea()) || panelRoot;
+    let nameInput = findProfileNameInput(activePanel);
+    if (!nameInput && profileAction === 'none') {
+      const createBtn = [...activePanel.querySelectorAll('button:not([disabled]), [role="button"]')].filter(isVisible).find(b => {
+        const raw = `${b.getAttribute('aria-label') || ''} ${b.innerText || b.textContent || ''}`;
+        const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+        return /(create new|new instruction|new preset|new profile|nouvelle instruction|nouveau profil|creer un profil|save as|enregistrer sous)/i.test(ascii);
+      });
+      if (createBtn) {
+        createBtn.click();
+        await new Promise(r => setTimeout(r, 320));
+        activePanel = findSystemInstructionsPanel(findSystemInstructionsTextarea()) || activePanel;
+        nameInput = findProfileNameInput(activePanel);
+        profileAction = 'created';
+      }
+    }
+
+    // 3. Fill the profile/instruction name input with the project name if present.
+    if (nameInput) {
+      const curVal = norm(nameInput.value || '');
+      if (curVal !== targetNorm) {
+        setNativeInputValue(nameInput, profileName);
+        await new Promise(r => setTimeout(r, 120));
+        if (profileAction === 'none') profileAction = 'named';
+      }
+    }
+
+    return { status: profileAction, name: profileName };
+  }
+
   async function injectSystemInstructions(silent) {
     if (!bridgeState.systemPrompt) {
       if (!silent) showToast('Connect at least one rebound-mcp project first.', true);
       return false;
     }
+    const desiredProfile = getDesiredProfileName();
     let ta = findSystemInstructionsTextarea();
     let openedPanel = false;
     if (!ta) {
       const toggleSelectors = [
         'button[aria-label*="System instructions" i]',
+        'button[aria-label*="Instructions syst" i]',
         'ms-system-instructions button',
         '[data-test-id*="system-instruction" i]',
         'button.system-instructions-card',
@@ -248,16 +399,24 @@
       }
       if (!openedPanel) {
         const allBtns = [...document.querySelectorAll('button, [role="button"]')].filter(isVisible);
-        const hit = allBtns.find(b => /system instructions/i.test(b.textContent || b.getAttribute('aria-label') || ''));
+        const hit = allBtns.find(b => /system instructions|instructions syst/i.test(`${b.textContent || ''} ${b.getAttribute('aria-label') || ''}`));
         if (hit) {
           hit.click();
           openedPanel = true;
         }
       }
       if (openedPanel) {
-        await new Promise(r => setTimeout(r, 350));
+        await new Promise(r => setTimeout(r, 380));
         ta = findSystemInstructionsTextarea();
       }
+    }
+
+    let panelRoot = findSystemInstructionsPanel(ta);
+    let profileRes = { status: 'none', name: desiredProfile };
+    if (panelRoot && desiredProfile) {
+      profileRes = await ensureSystemInstructionProfile(panelRoot, desiredProfile);
+      ta = findSystemInstructionsTextarea() || ta;
+      panelRoot = findSystemInstructionsPanel(ta) || panelRoot;
     }
 
     if (!ta) {
@@ -274,7 +433,27 @@
 
     const merged = P.mergeSystemInstructions(ta.value || '', bridgeState.systemPrompt);
     setNativeInputValue(ta, merged);
+
+    // If a name input appeared after filling or creating the profile, ensure it holds the project name.
+    if (desiredProfile && panelRoot) {
+      const lateNameInput = findProfileNameInput(panelRoot);
+      if (lateNameInput && String(lateNameInput.value || '').trim().toLowerCase() !== desiredProfile.toLowerCase()) {
+        setNativeInputValue(lateNameInput, desiredProfile);
+      }
+    }
+
+    // Persist the instruction profile if AI Studio shows a Save/Create button inside the panel.
+    if (panelRoot) {
+      await new Promise(r => setTimeout(r, 150));
+      const saveBtn = findSaveProfileButton(panelRoot);
+      if (saveBtn) {
+        saveBtn.click();
+        await new Promise(r => setTimeout(r, 220));
+      }
+    }
+
     injectedForUrl = location.href;
+    injectedProfileName = desiredProfile;
     if (silent && openedPanel) {
       await new Promise(r => setTimeout(r, 120));
       const closeBtn = document.querySelector(
@@ -286,11 +465,12 @@
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
       }
     }
+    const profileSuffix = desiredProfile ? ` (${desiredProfile})` : '';
     if (!silent) {
-      showToast('Rebound tools injected into System Instructions!', false);
-      addLog({ kind: 'info', label: 'Injected tools into System Instructions', ok: true });
+      showToast(`Rebound tools injected${profileSuffix}!`, false);
+      addLog({ kind: 'info', label: `Profile${profileSuffix}: tools injected (${profileRes.status})`, ok: true });
     } else {
-      addLog({ kind: 'info', label: 'Auto-injected tools (persistent)', ok: true });
+      addLog({ kind: 'info', label: `Auto-injected${profileSuffix} (${profileRes.status})`, ok: true });
     }
     return true;
   }
@@ -301,12 +481,24 @@
     if (!bridgeState.settings || bridgeState.settings.autoInject === false) return;
     const hasConnected = bridgeState.projects.some(p => p.enabled && p.connected);
     if (!hasConnected) return;
-    if (injectedForUrl === location.href) return;
+    const desiredProfile = getDesiredProfileName();
+    const profileChanged = Boolean(desiredProfile && injectedProfileName && injectedProfileName !== desiredProfile);
+    if (injectedForUrl === location.href && !profileChanged) return;
+    if (profileChanged) injectAttemptsForUrl = 0;
     if (injectAttemptsForUrl >= 6) return;
     const ta = findSystemInstructionsTextarea();
-    if (ta && (ta.value || '').includes(P.MARKER_START)) {
-      injectedForUrl = location.href;
-      return;
+    if (!profileChanged && ta && (ta.value || '').includes(P.MARKER_START)) {
+      if (!desiredProfile) {
+        injectedForUrl = location.href;
+        return;
+      }
+      const panel = findSystemInstructionsPanel(ta);
+      const nameInput = findProfileNameInput(panel);
+      if (!nameInput || String(nameInput.value || '').trim().toLowerCase() === desiredProfile.toLowerCase()) {
+        injectedForUrl = location.href;
+        injectedProfileName = desiredProfile;
+        return;
+      }
     }
     if (!findPromptInput() && !ta) return;
     injectingNow = true;
@@ -435,13 +627,15 @@
     if (location.href !== lastUrl) {
       lastUrl = location.href;
       injectedForUrl = '';
+      injectedProfileName = '';
       injectAttemptsForUrl = 0;
       snapshotExistingHistory();
       renderUI();
       setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 600);
       return;
     }
-    if (injectedForUrl !== location.href && bridgeState.settings && bridgeState.settings.autoInject !== false) {
+    const desiredProf = getDesiredProfileName();
+    if ((injectedForUrl !== location.href || (desiredProf && injectedProfileName && injectedProfileName !== desiredProf)) && bridgeState.settings && bridgeState.settings.autoInject !== false) {
       ensurePersistentInjection().catch(() => {});
     }
 
@@ -820,7 +1014,10 @@
       renderUI();
     });
     const persistTxt = document.createElement('span');
-    persistTxt.textContent = 'Persistent auto-inject (new chats & reloads)';
+    const activeProfName = getDesiredProfileName();
+    persistTxt.textContent = activeProfName
+      ? `Auto-inject & profile "${activeProfName}" (new chats & reloads)`
+      : 'Persistent auto-inject (new chats & reloads)';
     persistRow.append(persistCb, persistTxt);
     ctrlCard.append(modeRow, actRow, persistRow);
     drawer.append(ctrlCard);
@@ -853,7 +1050,12 @@
         cb.addEventListener('change', async () => {
           const r = await sendBg({ type: 'TOGGLE_PROJECT', projectId: p.id, enabled: cb.checked });
           if (r && r.state) bridgeState = r.state;
+          injectedForUrl = '';
+          injectAttemptsForUrl = 0;
           renderUI();
+          if (bridgeState.settings && bridgeState.settings.autoInject !== false) {
+            ensurePersistentInjection().catch(() => {});
+          }
         });
         const meta = document.createElement('div');
         meta.className = 'proj-meta';

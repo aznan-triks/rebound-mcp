@@ -65,7 +65,16 @@ function freePort() {
     JSON.stringify({ impBundle, impRaw, impClaude })
   );
 
-  // 3. System instructions builder & idempotent merge
+  // 3. System instructions builder, profile naming & idempotent merge
+  const profSingle = P.buildInstructionProfileName([impBundle[0]]);
+  const profMulti = P.buildInstructionProfileName(impBundle);
+  const profDisabled = P.buildInstructionProfileName([{ name: 'off', enabled: false }]);
+  ok(
+    'buildInstructionProfileName formats single/multi enabled project names cleanly',
+    profSingle === 'alpha' && profMulti === 'alpha + beta' && profDisabled === '',
+    JSON.stringify({ profSingle, profMulti, profDisabled })
+  );
+
   const fakeTools = [
     {
       name: 'read_file',

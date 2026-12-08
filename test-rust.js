@@ -640,11 +640,13 @@ async function call(name, args, sessionId = '') {
     body: JSON.stringify({ nom: 'aistudio-prefs', browser: 'auto', persistent: false, autoApproveCdpPrompt: false }),
   }).then(r => r.json());
   ok(
-    'UI /api/aistudio/status reports zero-extension CDP bridge state, installedBrowsers & persists target browser/persistent/autoApproveCdpPrompt prefs',
+    'UI /api/aistudio/status reports zero-extension CDP bridge state, openWindows/attachedTabList, installedBrowsers & persists target browser/persistent/autoApproveCdpPrompt prefs',
     aiStudioStatus &&
       aiStudioStatus.phase === 'idle' &&
       aiStudioStatus.connected === false &&
       Array.isArray(aiStudioStatus.detectedBrowsers) &&
+      Array.isArray(aiStudioStatus.openWindows) &&
+      Array.isArray(aiStudioStatus.attachedTabList) &&
       Array.isArray(aiStudioStatus.installedBrowsers) &&
       aiStudioPrefsRes &&
       aiStudioPrefsRes.ok === true &&

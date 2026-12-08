@@ -5904,3 +5904,60 @@ body.geo-portrait .map-lbl { display: none; }
   .multi-tab.ed-tab-entree,
   .insp-tab.apercu-pulse { animation: none !important; }
 }
+
+.aistudio-wins {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--carte-bord);
+  background: color-mix(in srgb, var(--carte-fond) 75%, transparent);
+  margin: 4px 0;
+}
+.aistudio-wins-hdr {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.aistudio-win-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--fond) 55%, transparent);
+}
+.aistudio-win-info {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+.aistudio-win-prof {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 18%, var(--carte-fond));
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--carte-bord));
+  color: var(--texte);
+  white-space: nowrap;
+}
+.aistudio-win-title {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+.aistudio-win-meta {
+  font-size: 11px;
+  white-space: nowrap;
+}
+.aistudio-win-note {
+  margin: 2px 0 0 !important;
+  font-size: 11.5px;
+}

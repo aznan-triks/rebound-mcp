@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.17.1] - 2026-12-08
+
+### Added
+
+**Plain words**:
+- **Open Browser Window & Profile Identification + "Show" Button**: in **Integrate -> Google AI Studio**, rebound-mcp now lists every open Chrome/Edge/Brave/Vivaldi window with its browser profile name, active tab title, and CDP port, shows profile names directly in the target browser selector, explains when multiple windows share the same Chromium instance, displays attached AI Studio tabs, and adds a 1-click **Show** button to bring any window to the front.
+- **Automatic AI Studio Instruction Profile Naming**: when injecting Rebound tools into Google AI Studio, the bridge now automatically selects or creates the System Instructions profile using the connected project name (single or multi-project), fills the profile name, saves it, and updates it automatically when the active project changes.
+
+**Technical**:
+- Added `discover_open_browser_windows`, `enrich_endpoints_with_windows`, `AttachedTabInfo`, `focus_window`, and `focus_browser_window_blocking` in `rust/src/aistudio.rs`, wired `aistudio-focus` in `rust/src/ui.rs`, and extended `/api/aistudio/status` with `openWindows` and `attachedTabList` (covered by Rust unit tests and `test-rust.js`).
+- Added `buildInstructionProfileName` in `extensions/aistudio-bridge/protocol.js` and `ensureSystemInstructionProfile` in `extensions/aistudio-bridge/content.js` (covered by `test-aistudio-bridge.js`), plus UI window list and focus controls in `interface/app.js`, `interface/app.css`, and `interface/textes.json`.
+
 ## [3.17.0] - 2026-12-08
 
 ### Added

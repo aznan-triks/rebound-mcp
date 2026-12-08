@@ -262,6 +262,29 @@
     return lines.join('\n');
   }
 
+  function buildInstructionProfileName(projects) {
+    const active = (Array.isArray(projects) ? projects : []).filter(p => p && p.enabled);
+    if (!active.length) return '';
+    const seen = new Set();
+    const names = [];
+    for (const p of active) {
+      const nm = String(p.name || '').trim();
+      if (!nm) continue;
+      const key = nm.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      names.push(nm);
+    }
+    if (!names.length) return '';
+    let label = names[0];
+    if (names.length === 2) {
+      label = `${names[0]} + ${names[1]}`;
+    } else if (names.length > 2) {
+      label = `${names[0]} + ${names[1]} (+${names.length - 2})`;
+    }
+    return label.length > 60 ? `${label.slice(0, 57).trimEnd()}...` : label;
+  }
+
   function mergeSystemInstructions(existingText, reboundBlock) {
     const existing = String(existingText || '');
     const startIdx = existing.indexOf(MARKER_START);
@@ -494,6 +517,7 @@
     parseReboundImport,
     compactToolLine,
     buildSystemInstructions,
+    buildInstructionProfileName,
     mergeSystemInstructions,
     detectRunawayLoop,
     extractToolCalls,

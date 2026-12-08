@@ -295,6 +295,32 @@ pub struct CdpEndpoint {
     pub port: u16,
     pub ws_path: String,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub window_titles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenBrowserWindow {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub browser_id: String,
+    pub browser_name: String,
+    pub profile: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cdp_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachedTabInfo {
+    pub title: String,
+    pub url: String,
 }
 
 fn parse_devtools_active_port(content: &str) -> Option<(u16, String)> {
@@ -441,11 +467,15 @@ async fn probe_http_cdp_port(client: &reqwest::Client, port: u16, label: &str) -
         .and_then(|v| v.as_str())
         .map(|s| s.split('/').next().unwrap_or(label).to_string())
         .unwrap_or_else(|| label.to_string());
+    let resolved_port = parsed.port().unwrap_or(port);
     Some(CdpEndpoint {
         browser,
-        port: parsed.port().unwrap_or(port),
+        port: resolved_port,
         ws_path: parsed.path().to_string(),
         source: format!("http:{port}"),
+        pid: listening_pid(resolved_port),
+        profiles: Vec::new(),
+        window_titles: Vec::new(),
     })
 }
 
@@ -484,6 +514,9 @@ pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpo
                         port,
                         ws_path,
                         source: "DevToolsActivePort".to_string(),
+                        pid: listening_pid(port),
+                        profiles: Vec::new(),
+                        window_titles: Vec::new(),
                     });
                 }
             }
@@ -679,6 +712,281 @@ fn spawn_cdp_prompt_auto_approver(browser_hint: &str) -> Option<tokio::task::Joi
 #[cfg(not(target_os = "windows"))]
 fn spawn_cdp_prompt_auto_approver(_browser_hint: &str) -> Option<tokio::task::JoinHandle<()>> {
     None
+}
+
+pub fn clean_browser_window_title(raw: &str) -> String {
+    let mut s = raw
+        .replace('\u{200b}', "")
+        .replace('\u{feff}', "")
+        .trim()
+        .to_string();
+    for suffix in [
+        " - Google Chrome",
+        " - Google Chrome Beta",
+        " - Google Chrome Canary",
+        " - Brave",
+        " - Microsoft Edge",
+        " - Microsoft\u{200b} Edge",
+        " - Vivaldi",
+        " - Chromium",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim().to_string();
+            break;
+        }
+    }
+    s
+}
+
+fn browser_meta_from_proc_name(proc_name: &str) -> (&'static str, &'static str) {
+    match proc_name.trim().to_ascii_lowercase().as_str() {
+        "chrome" => ("chrome", "Chrome"),
+        "brave" => ("brave", "Brave"),
+        "msedge" => ("edge", "Edge"),
+        "vivaldi" => ("vivaldi", "Vivaldi"),
+        "chromium" => ("chromium", "Chromium"),
+        _ => ("chromium", "Chromium"),
+    }
+}
+
+pub fn build_windows_list_browsers_script() -> String {
+    concat!(
+        "$ErrorActionPreference='SilentlyContinue';",
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;",
+        "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;",
+        "$root=[System.Windows.Automation.AutomationElement]::RootElement;",
+        "$avatarCond=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty,'AvatarToolbarButton');",
+        "$wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition);",
+        "foreach($w in $wins){",
+        "  $pid2=[int]$w.Current.ProcessId;",
+        "  $pn=''; try{$pn=(Get-Process -Id $pid2).ProcessName}catch{};",
+        "  if($pn -notmatch '^(chrome|brave|msedge|vivaldi|chromium)$'){continue};",
+        "  $hwnd=[int64]$w.Current.NativeWindowHandle;",
+        "  $title=($w.Current.Name -replace \"[\\r\\n\\t]+\",' ').Trim();",
+        "  if(-not $title){continue};",
+        "  $prof='';",
+        "  try{$av=$w.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$avatarCond); if($av -ne $null){$prof=($av.Current.Name -replace \"[\\r\\n\\t]+\",' ').Trim()}}catch{};",
+        "  Write-Output \"$hwnd`t$pid2`t$pn`t$prof`t$title\";",
+        "}"
+    )
+    .to_string()
+}
+
+pub fn parse_windows_browser_probe_output(raw: &str, endpoints: &[CdpEndpoint]) -> Vec<OpenBrowserWindow> {
+    let mut out = Vec::new();
+    let mut seen_hwnd = HashSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.splitn(5, '\t').collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let Ok(hwnd) = parts[0].trim().parse::<u64>() else { continue; };
+        let Ok(pid) = parts[1].trim().parse::<u32>() else { continue; };
+        if hwnd == 0 || !seen_hwnd.insert(hwnd) {
+            continue;
+        }
+        let (browser_id, browser_name) = browser_meta_from_proc_name(parts[2]);
+        let profile = parts[3].trim().to_string();
+        let title = clean_browser_window_title(parts[4]);
+        let cdp_port = endpoints
+            .iter()
+            .find(|ep| ep.pid == Some(pid))
+            .map(|ep| ep.port)
+            .or_else(|| {
+                let matching: Vec<&CdpEndpoint> = endpoints
+                    .iter()
+                    .filter(|ep| endpoint_matches_browser(ep, browser_id))
+                    .collect();
+                if matching.len() == 1 && matching[0].pid.is_none() {
+                    Some(matching[0].port)
+                } else {
+                    None
+                }
+            });
+        out.push(OpenBrowserWindow {
+            hwnd,
+            pid,
+            browser_id: browser_id.to_string(),
+            browser_name: browser_name.to_string(),
+            profile,
+            title,
+            cdp_port,
+        });
+    }
+    out
+}
+
+pub fn enrich_endpoints_with_windows(endpoints: &mut [CdpEndpoint], windows: &[OpenBrowserWindow]) {
+    for ep in endpoints.iter_mut() {
+        ep.profiles.clear();
+        ep.window_titles.clear();
+        let mut seen_p = HashSet::new();
+        for w in windows {
+            let matched = w.cdp_port == Some(ep.port)
+                || (ep.pid.is_some() && ep.pid == Some(w.pid));
+            if !matched {
+                continue;
+            }
+            if !w.profile.is_empty() && seen_p.insert(w.profile.to_ascii_lowercase()) {
+                ep.profiles.push(w.profile.clone());
+            }
+            if !w.title.is_empty() && ep.window_titles.len() < 6 {
+                ep.window_titles.push(w.title.clone());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn discover_open_browser_windows(endpoints: &[CdpEndpoint]) -> Vec<OpenBrowserWindow> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = build_windows_list_browsers_script();
+    let mut utf16 = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let encoded = base64_encode(&utf16);
+    let Ok(out) = StdCommand::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Sta",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_windows_browser_probe_output(&text, endpoints)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn discover_open_browser_windows(_endpoints: &[CdpEndpoint]) -> Vec<OpenBrowserWindow> {
+    Vec::new()
+}
+
+pub fn build_windows_focus_browser_script(hwnd: Option<u64>, pid: Option<u32>, browser_hint: &str) -> String {
+    let hwnd_val = hwnd.unwrap_or(0);
+    let pid_val = pid.unwrap_or(0);
+    let proc_filter = match browser_hint.trim().to_ascii_lowercase().as_str() {
+        "chrome" | "chrome-beta" | "chrome-canary" | "chromium" => "^chrome$",
+        "brave" => "^brave$",
+        "edge" | "edge-beta" => "^msedge$",
+        "vivaldi" => "^vivaldi$",
+        _ => "^(chrome|brave|msedge|vivaldi|chromium)$",
+    };
+    format!(
+        concat!(
+            "$ErrorActionPreference='SilentlyContinue';",
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;",
+            "Add-Type -TypeDefinition @'\n",
+            "using System; using System.Runtime.InteropServices; using System.Text;\n",
+            "public static class ReboundWinFocus {{\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool IsWindow(IntPtr h);\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool IsIconic(IntPtr h);\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int cmd);\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h);\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool BringWindowToTop(IntPtr h);\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool FlashWindow(IntPtr h, bool invert);\n",
+            "  [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();\n",
+            "  [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);\n",
+            "  [DllImport(\"user32.dll\")] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);\n",
+            "  [DllImport(\"kernel32.dll\")] public static extern uint GetCurrentThreadId();\n",
+            "}}\n",
+            "'@;",
+            "$target=[IntPtr]::Zero;",
+            "$reqHwnd=[int64]{hwnd_val};",
+            "$reqPid=[int]{pid_val};",
+            "if($reqHwnd -gt 0){{ $cand=[IntPtr]$reqHwnd; if([ReboundWinFocus]::IsWindow($cand)){{$target=$cand}} }}",
+            "if($target -eq [IntPtr]::Zero){{",
+            "  Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;",
+            "  $root=[System.Windows.Automation.AutomationElement]::RootElement;",
+            "  $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition);",
+            "  foreach($w in $wins){{",
+            "    $wpid=[int]$w.Current.ProcessId;",
+            "    if($reqPid -gt 0 -and $wpid -ne $reqPid){{continue}};",
+            "    if($reqPid -eq 0){{ $pn=''; try{{$pn=(Get-Process -Id $wpid).ProcessName}}catch{{}}; if($pn -notmatch '{proc_filter}'){{continue}} }}",
+            "    $h=[IntPtr][int64]$w.Current.NativeWindowHandle;",
+            "    if([ReboundWinFocus]::IsWindow($h)){{$target=$h; break}}",
+            "  }}",
+            "}}",
+            "if($target -eq [IntPtr]::Zero){{ Write-Output 'NOT_FOUND'; exit 1 }}",
+            "if([ReboundWinFocus]::IsIconic($target)){{ [void][ReboundWinFocus]::ShowWindow($target, 9) }}",
+            "$fg=[ReboundWinFocus]::GetForegroundWindow();",
+            "$dummy=0; $fgTid=[ReboundWinFocus]::GetWindowThreadProcessId($fg,[ref]$dummy);",
+            "$tTid=[ReboundWinFocus]::GetWindowThreadProcessId($target,[ref]$dummy);",
+            "$curTid=[ReboundWinFocus]::GetCurrentThreadId();",
+            "if($fgTid -ne $curTid){{ [void][ReboundWinFocus]::AttachThreadInput($curTid,$fgTid,$true) }}",
+            "if($tTid -ne $curTid){{ [void][ReboundWinFocus]::AttachThreadInput($curTid,$tTid,$true) }}",
+            "[void][ReboundWinFocus]::BringWindowToTop($target);",
+            "[void][ReboundWinFocus]::SetForegroundWindow($target);",
+            "[void][ReboundWinFocus]::FlashWindow($target,$true);",
+            "if($fgTid -ne $curTid){{ [void][ReboundWinFocus]::AttachThreadInput($curTid,$fgTid,$false) }}",
+            "if($tTid -ne $curTid){{ [void][ReboundWinFocus]::AttachThreadInput($curTid,$tTid,$false) }}",
+            "$sb=New-Object System.Text.StringBuilder 512;",
+            "[void][ReboundWinFocus]::GetWindowText($target,$sb,512);",
+            "Write-Output (\"FOCUSED`t\" + $target.ToInt64() + \"`t\" + $sb.ToString());"
+        ),
+        hwnd_val = hwnd_val,
+        pid_val = pid_val,
+        proc_filter = proc_filter
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub fn focus_browser_window_blocking(hwnd: Option<u64>, pid: Option<u32>, browser_hint: &str) -> Result<Value> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = build_windows_focus_browser_script(hwnd, pid, browser_hint);
+    let mut utf16 = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let encoded = base64_encode(&utf16);
+    let out = StdCommand::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Sta",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to focus browser window")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim().strip_prefix("FOCUSED\t") {
+            let parts: Vec<&str> = rest.splitn(2, '\t').collect();
+            let h = parts.first().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let title = parts.get(1).map(|s| clean_browser_window_title(s)).unwrap_or_default();
+            return Ok(json!({ "ok": true, "hwnd": h, "title": title }));
+        }
+    }
+    bail!("No matching open browser window found.")
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn focus_browser_window_blocking(_hwnd: Option<u64>, _pid: Option<u32>, _browser_hint: &str) -> Result<Value> {
+    bail!("Focusing browser windows is currently supported on Windows.")
 }
 
 pub fn discover_installed_browsers() -> Vec<InstalledBrowser> {
@@ -1533,6 +1841,7 @@ pub struct AiStudioStatus {
     pub persistent: bool,
     pub auto_approve_cdp_prompt: bool,
     pub attached_tabs: usize,
+    pub attached_tab_list: Vec<AttachedTabInfo>,
     pub cdp_port: u16,
     pub tab_title: String,
     pub tab_url: String,
@@ -1573,7 +1882,17 @@ impl AiStudioManager {
             st.selected_browser = prefs.browser;
         }
         st.auto_approve_cdp_prompt = prefs.auto_approve_cdp_prompt;
-        let detected = discover_cdp_endpoints(None).await;
+        let mut detected = discover_cdp_endpoints(None).await;
+        let det_for_probe = detected.clone();
+        let open_windows = tokio::time::timeout(
+            Duration::from_millis(3500),
+            tokio::task::spawn_blocking(move || discover_open_browser_windows(&det_for_probe)),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+        enrich_endpoints_with_windows(&mut detected, &open_windows);
         let installed = discover_installed_browsers();
         json!({
             "running": st.running,
@@ -1584,14 +1903,41 @@ impl AiStudioManager {
             "persistent": st.persistent,
             "autoApproveCdpPrompt": st.auto_approve_cdp_prompt,
             "attachedTabs": st.attached_tabs,
+            "attachedTabList": st.attached_tab_list,
             "cdpPort": st.cdp_port,
             "tabTitle": st.tab_title,
             "tabUrl": st.tab_url,
             "error": st.error,
             "totalCalls": st.total_calls,
             "detectedBrowsers": detected,
+            "openWindows": open_windows,
             "installedBrowsers": installed,
         })
+    }
+
+    pub async fn focus_window(
+        &self,
+        hwnd: Option<u64>,
+        browser: Option<&str>,
+        cdp_port: Option<u16>,
+    ) -> Result<Value> {
+        let pref = browser.map(str::trim).unwrap_or("auto").to_string();
+        let mut resolved_port = cdp_port.filter(|&p| p > 0);
+        if resolved_port.is_none() {
+            if let Some(p_str) = pref.to_ascii_lowercase().strip_prefix("port:") {
+                resolved_port = p_str.trim().parse::<u16>().ok().filter(|&p| p > 0);
+            }
+        }
+        let mut resolved_pid = resolved_port.and_then(listening_pid);
+        if hwnd.is_none() && resolved_pid.is_none() {
+            let eps = discover_cdp_endpoints(resolved_port).await;
+            if let Some(hit) = eps.iter().find(|ep| endpoint_matches_browser(ep, &pref)) {
+                resolved_pid = hit.pid.or_else(|| listening_pid(hit.port));
+            }
+        }
+        tokio::task::spawn_blocking(move || focus_browser_window_blocking(hwnd, resolved_pid, &pref))
+            .await
+            .map_err(|e| anyhow!("Focus task failed: {e}"))?
     }
 
     pub fn update_prefs(
@@ -1616,6 +1962,7 @@ impl AiStudioManager {
         st.running = false;
         st.connected = false;
         st.attached_tabs = 0;
+        st.attached_tab_list.clear();
         st.phase = "idle".to_string();
         st.tab_title.clear();
         st.tab_url.clear();
@@ -1967,6 +2314,7 @@ async fn run_cdp_bridge_loop(
 
     let script = build_cdp_injected_script();
     let mut attached_sessions: HashMap<String, String> = HashMap::new(); // sessionId -> targetId
+    let mut attached_tab_meta: HashMap<String, AttachedTabInfo> = HashMap::new(); // sessionId -> tab info
     let mut attached_targets: HashSet<String> = HashSet::new();
     let mut pending_attaches: HashMap<u64, (String, String, String)> = HashMap::new();
 
@@ -2020,6 +2368,13 @@ async fn run_cdp_bridge_loop(
         ws_tx.send_text(&cmd.to_string()).await?;
     }
     attached_sessions.insert(first_session_id.clone(), first_tid.clone());
+    attached_tab_meta.insert(
+        first_session_id.clone(),
+        AttachedTabInfo {
+            title: first_title.clone(),
+            url: first_url.clone(),
+        },
+    );
     attached_targets.insert(first_tid.clone());
 
     // Enable live discovery of new or navigated AI Studio tabs when persistent mode is active
@@ -2050,6 +2405,7 @@ async fn run_cdp_bridge_loop(
         st.running = true;
         st.connected = true;
         st.attached_tabs = attached_sessions.len();
+        st.attached_tab_list = attached_tab_meta.values().cloned().collect();
         st.phase = "connected".to_string();
         st.tab_title = first_title;
         st.tab_url = first_url;
@@ -2096,6 +2452,13 @@ async fn run_cdp_bridge_loop(
                             if let Some((tid, title, url)) = pending_attaches.remove(&resp_id) {
                                 if let Some(sid) = v["result"]["sessionId"].as_str().filter(|s| !s.is_empty()) {
                                     attached_sessions.insert(sid.to_string(), tid);
+                                    attached_tab_meta.insert(
+                                        sid.to_string(),
+                                        AttachedTabInfo {
+                                            title: title.clone(),
+                                            url: url.clone(),
+                                        },
+                                    );
                                     let cmds = [
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Page.enable", "params": {} }),
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.enable", "params": {} }),
@@ -2108,6 +2471,7 @@ async fn run_cdp_bridge_loop(
                                     }
                                     let mut st = status.lock().unwrap();
                                     st.attached_tabs = attached_sessions.len();
+                                    st.attached_tab_list = attached_tab_meta.values().cloned().collect();
                                     if !title.is_empty() {
                                         st.tab_title = title;
                                     }
@@ -2151,9 +2515,11 @@ async fn run_cdp_bridge_loop(
                         if method == "Target.detachedFromTarget" {
                             if let Some(sid) = v["params"]["sessionId"].as_str() {
                                 if let Some(tid) = attached_sessions.remove(sid) {
+                                    attached_tab_meta.remove(sid);
                                     attached_targets.remove(&tid);
                                     let mut st = status.lock().unwrap();
                                     st.attached_tabs = attached_sessions.len();
+                                    st.attached_tab_list = attached_tab_meta.values().cloned().collect();
                                 }
                                 if !persistent && attached_sessions.is_empty() {
                                     break;
@@ -2206,6 +2572,7 @@ async fn run_cdp_bridge_loop(
         let mut st = status.lock().unwrap();
         st.connected = false;
         st.attached_tabs = 0;
+        st.attached_tab_list.clear();
         if !persistent {
             st.running = false;
             if st.phase == "connected" {
@@ -2428,6 +2795,9 @@ mod tests {
                     port,
                     ws_path: "/devtools/browser/mock".to_string(),
                     source: "test".to_string(),
+                    pid: None,
+                    profiles: Vec::new(),
+                    window_titles: Vec::new(),
                 },
                 false,
                 false,
@@ -2457,12 +2827,18 @@ mod tests {
             port: 9224,
             ws_path: "/devtools/browser/1".to_string(),
             source: "DevToolsActivePort".to_string(),
+            pid: Some(18628),
+            profiles: Vec::new(),
+            window_titles: Vec::new(),
         };
         let ep_brave = CdpEndpoint {
             browser: "Brave".to_string(),
             port: 9225,
             ws_path: "/devtools/browser/2".to_string(),
             source: "DevToolsActivePort".to_string(),
+            pid: Some(22000),
+            profiles: Vec::new(),
+            window_titles: Vec::new(),
         };
         assert!(endpoint_matches_browser(&ep_chrome, "auto"));
         assert!(endpoint_matches_browser(&ep_chrome, "chrome"));
@@ -2615,6 +2991,9 @@ mod tests {
                     port,
                     ws_path: "/devtools/browser/mock".to_string(),
                     source: "test".to_string(),
+                    pid: None,
+                    profiles: Vec::new(),
+                    window_titles: Vec::new(),
                 },
                 false,
                 true,
@@ -2649,5 +3028,38 @@ mod tests {
         assert!(s_chrome.contains("Autoriser"));
         let s_auto = build_windows_cdp_approver_script("auto");
         assert!(s_auto.contains("^(chrome|brave|msedge|vivaldi|chromium)$"));
+    }
+
+    #[test]
+    fn parses_open_browser_windows_and_enriches_cdp_endpoints() {
+        let mut eps = vec![CdpEndpoint {
+            browser: "Chrome".to_string(),
+            port: 9224,
+            ws_path: "/devtools/browser/1".to_string(),
+            source: "DevToolsActivePort".to_string(),
+            pid: Some(18628),
+            profiles: Vec::new(),
+            window_titles: Vec::new(),
+        }];
+        let sample = concat!(
+            "18549292\t18628\tchrome\tBig Nan (Nan)\tCible Chrome - Google Chrome\n",
+            "31723580\t18628\tchrome\tTrois (Agent IA)\tGoogle AI Studio - Google Chrome\n",
+            "199160\t18628\tchrome\tIlker\tPipeline Sheets - Google Chrome\n"
+        );
+        let wins = parse_windows_browser_probe_output(sample, &eps);
+        assert_eq!(wins.len(), 3);
+        assert_eq!(wins[0].profile, "Big Nan (Nan)");
+        assert_eq!(wins[0].title, "Cible Chrome");
+        assert_eq!(wins[0].cdp_port, Some(9224));
+        assert_eq!(wins[1].profile, "Trois (Agent IA)");
+        assert_eq!(wins[2].profile, "Ilker");
+
+        enrich_endpoints_with_windows(&mut eps, &wins);
+        assert_eq!(eps[0].profiles, vec!["Big Nan (Nan)", "Trois (Agent IA)", "Ilker"]);
+        assert_eq!(eps[0].window_titles.len(), 3);
+
+        let focus_script = build_windows_focus_browser_script(Some(18549292), None, "chrome");
+        assert!(focus_script.contains("18549292"));
+        assert!(focus_script.contains("SetForegroundWindow"));
     }
 }
