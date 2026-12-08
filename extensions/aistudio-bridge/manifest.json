@@ -36,6 +36,16 @@
         "https://aistudio.google.com/*"
       ],
       "js": [
+        "telemetry-main.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://aistudio.google.com/*"
+      ],
+      "js": [
         "protocol.js",
         "power.js",
         "content.js"

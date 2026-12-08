@@ -1284,6 +1284,7 @@ struct LocalMcpBridge {
     total_calls: Arc<AtomicU64>,
     status: Option<Arc<Mutex<AiStudioStatus>>>,
     ctrl_tx: Option<mpsc::UnboundedSender<CdpControlCmd>>,
+    tab_session_overrides: Arc<Mutex<HashMap<String, (String, String)>>>,
 }
 
 async fn mcp_post_with_client(
@@ -1387,13 +1388,14 @@ fn sanitize_mcp_error(msg: &str) -> String {
 impl LocalMcpBridge {
     #[cfg(test)]
     fn new(total_calls: Arc<AtomicU64>) -> Self {
-        Self::with_controls(total_calls, None, None)
+        Self::with_controls(total_calls, None, None, Arc::new(Mutex::new(HashMap::new())))
     }
 
     fn with_controls(
         total_calls: Arc<AtomicU64>,
         status: Option<Arc<Mutex<AiStudioStatus>>>,
         ctrl_tx: Option<mpsc::UnboundedSender<CdpControlCmd>>,
+        tab_session_overrides: Arc<Mutex<HashMap<String, (String, String)>>>,
     ) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -1413,6 +1415,40 @@ impl LocalMcpBridge {
             total_calls,
             status,
             ctrl_tx,
+            tab_session_overrides,
+        }
+    }
+
+    fn effective_session_id(&self, cdp_sid: &str, proj_id: &str) -> (String, bool) {
+        if !cdp_sid.is_empty() {
+            if let Ok(map) = self.tab_session_overrides.lock() {
+                if let Some((bound_pid, bound_sid)) = map.get(cdp_sid) {
+                    if bound_pid == proj_id && !bound_sid.is_empty() {
+                        return (bound_sid.clone(), true);
+                    }
+                }
+            }
+        }
+        let shared = self
+            .projects
+            .get(proj_id)
+            .map(|p| p.session_id.clone())
+            .unwrap_or_default();
+        (shared, false)
+    }
+
+    fn update_session_id(&mut self, cdp_sid: &str, proj_id: &str, is_override: bool, new_sid: String) {
+        if new_sid.is_empty() {
+            return;
+        }
+        if is_override && !cdp_sid.is_empty() {
+            if let Ok(mut map) = self.tab_session_overrides.lock() {
+                map.insert(cdp_sid.to_string(), (proj_id.to_string(), new_sid));
+            }
+            return;
+        }
+        if let Some(p) = self.projects.get_mut(proj_id) {
+            p.session_id = new_sid;
         }
     }
 
@@ -1615,26 +1651,41 @@ impl LocalMcpBridge {
         }
     }
 
-    async fn call_tool(&mut self, proj_id: &str, tool_name: &str, args: Value) -> (bool, u64, String, String) {
-        let (ok, ms, text, error, _images) = self.call_tool_rich(proj_id, tool_name, args).await;
+    async fn call_tool_for_tab(
+        &mut self,
+        cdp_sid: &str,
+        proj_id: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> (bool, u64, String, String) {
+        let (ok, ms, text, error, _images) = self
+            .call_tool_rich_for_tab(cdp_sid, proj_id, tool_name, args)
+            .await;
         (ok, ms, text, error)
     }
 
-    /// Same as `call_tool`, plus the image blocks of the result (`{mimeType, data}`), attached to the AI Studio reply.
-    async fn call_tool_rich(&mut self, proj_id: &str, tool_name: &str, args: Value) -> (bool, u64, String, String, Vec<Value>) {
+    /// Same as `call_tool_for_tab`, plus the image blocks of the result (`{mimeType, data}`), attached to the AI Studio reply.
+    async fn call_tool_rich_for_tab(
+        &mut self,
+        cdp_sid: &str,
+        proj_id: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> (bool, u64, String, String, Vec<Value>) {
         let t0 = Instant::now();
-        let (url, sid) = match self.projects.get(proj_id) {
-            Some(p) if p.connected => (p.url.clone(), p.session_id.clone()),
+        let url = match self.projects.get(proj_id) {
+            Some(p) if p.connected => p.url.clone(),
             Some(_) => {
                 self.connect_project(proj_id).await;
                 match self.projects.get(proj_id) {
-                    Some(p) if p.connected => (p.url.clone(), p.session_id.clone()),
+                    Some(p) if p.connected => p.url.clone(),
                     Some(p) => return (false, 0, String::new(), format!("Disconnected: {}", p.last_error), Vec::new()),
                     None => return (false, 0, String::new(), "Project not found".to_string(), Vec::new()),
                 }
             }
             None => return (false, 0, String::new(), "Project not found".to_string(), Vec::new()),
         };
+        let (sid, is_override) = self.effective_session_id(cdp_sid, proj_id);
 
         let call_id = self.rpc_seq.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
@@ -1655,6 +1706,14 @@ impl LocalMcpBridge {
                 // Never replay a write/batch call after a timeout (it may still be executing on the server).
                 if is_timeout && is_write {
                     Err(first_err)
+                } else if is_override {
+                    match connect_project_http(self.client.clone(), self.rpc_seq.clone(), url.clone()).await {
+                        Ok((sid2, _, _)) => {
+                            self.update_session_id(cdp_sid, proj_id, true, sid2.clone());
+                            self.mcp_post(&url, payload, &sid2).await
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else {
                     self.connect_project(proj_id).await;
                     let sid2 = self.projects.get(proj_id).map(|p| p.session_id.clone()).unwrap_or_default();
@@ -1667,10 +1726,8 @@ impl LocalMcpBridge {
 
         match res {
             Ok((next_sid, body)) => {
-                if let Some(p) = self.projects.get_mut(proj_id) {
-                    if !next_sid.is_empty() {
-                        p.session_id = next_sid;
-                    }
+                if !next_sid.is_empty() {
+                    self.update_session_id(cdp_sid, proj_id, is_override, next_sid);
                 }
                 if let Some(err) = body.get("error") {
                     let msg = sanitize_mcp_error(err["message"].as_str().unwrap_or("MCP error"));
@@ -1697,16 +1754,32 @@ impl LocalMcpBridge {
         }
         let req = requested_name.trim().to_lowercase();
         if req.is_empty() {
-            return Ok((enabled[0].id.clone(), enabled[0].name.clone()));
+            if enabled.len() == 1 {
+                return Ok((enabled[0].id.clone(), enabled[0].name.clone()));
+            }
+            let names: Vec<&str> = enabled.iter().map(|p| p.name.as_str()).collect();
+            return Err(format!(
+                "Multiple active projects ({}). Specify \"project\" explicitly.",
+                names.join(", ")
+            ));
         }
         if let Some(p) = enabled.iter().find(|p| p.name.to_lowercase() == req) {
             return Ok((p.id.clone(), p.name.clone()));
         }
-        if let Some(p) = enabled
+        let partials: Vec<&ConnectedProject> = enabled
             .iter()
-            .find(|p| p.name.to_lowercase().contains(&req) || req.contains(&p.name.to_lowercase()))
-        {
-            return Ok((p.id.clone(), p.name.clone()));
+            .copied()
+            .filter(|p| p.name.to_lowercase().contains(&req))
+            .collect();
+        if partials.len() == 1 {
+            return Ok((partials[0].id.clone(), partials[0].name.clone()));
+        }
+        if partials.len() > 1 {
+            let names: Vec<&str> = partials.iter().map(|p| p.name.as_str()).collect();
+            return Err(format!(
+                "Ambiguous project \"{requested_name}\" matches: {}",
+                names.join(", ")
+            ));
         }
         let names: Vec<&str> = enabled.iter().map(|p| p.name.as_str()).collect();
         Err(format!("Unknown project \"{requested_name}\". Active projects: {}", names.join(", ")))
@@ -1753,7 +1826,12 @@ impl LocalMcpBridge {
         })
     }
 
+    #[cfg(test)]
     async fn handle_ui_msg(&mut self, msg: &Value) -> Value {
+        self.handle_ui_msg_for_tab("", msg).await
+    }
+
+    async fn handle_ui_msg_for_tab(&mut self, cdp_sid: &str, msg: &Value) -> Value {
         let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
             "GET_STATE" => {
@@ -1864,7 +1942,7 @@ impl LocalMcpBridge {
                     return json!({ "ok": false, "error": "No active project to undo." });
                 };
                 let pname = self.projects.get(&pid).map(|p| p.name.clone()).unwrap_or_default();
-                let (ok, ms, text, error) = self.call_tool(&pid, "undo_change", json!({})).await;
+                let (ok, ms, text, error) = self.call_tool_for_tab(cdp_sid, &pid, "undo_change", json!({})).await;
                 json!({ "ok": ok, "project": pname, "ms": ms, "text": text, "error": error })
             }
             "GET_GEMINI_SCHEMA" => {
@@ -1991,6 +2069,7 @@ impl LocalMcpBridge {
                     project: None,
                     branch: None,
                     task: None,
+                    worker_session: None,
                     reply: Some(rtx),
                 });
                 match tokio::time::timeout(Duration::from_secs(6), rrx).await {
@@ -2013,6 +2092,7 @@ impl LocalMcpBridge {
                     project: None,
                     branch: None,
                     task: Some("Compare & review".to_string()),
+                    worker_session: None,
                     reply: Some(rtx),
                 });
                 match tokio::time::timeout(Duration::from_secs(6), rrx).await {
@@ -2040,6 +2120,7 @@ impl LocalMcpBridge {
                     project: None,
                     branch: None,
                     task: None,
+                    worker_session: None,
                     reply: Some(rtx),
                 });
                 match tokio::time::timeout(Duration::from_secs(6), rrx).await {
@@ -2111,7 +2192,7 @@ impl LocalMcpBridge {
                     return json!({ "ok": false, "error": "No files detected to sync." });
                 }
                 let args = json!({ "files": files });
-                let (ok, ms, text, error) = self.call_tool(&pid, "write_files", args).await;
+                let (ok, ms, text, error) = self.call_tool_for_tab(cdp_sid, &pid, "write_files", args).await;
                 json!({ "ok": ok, "project": pname, "ms": ms, "count": files.len(), "text": text, "error": error })
             }
             "EXECUTE_CALLS" => {
@@ -2170,13 +2251,13 @@ impl LocalMcpBridge {
                         }
                     }
 
-                    let mut join_set: tokio::task::JoinSet<(usize, String, Option<String>, Value, Vec<Value>)> =
+                    let mut join_set: tokio::task::JoinSet<(usize, String, bool, Option<String>, Value, Vec<Value>)> =
                         tokio::task::JoinSet::new();
                     for (idx, pid, pname, tool, args) in prepared {
-                        let Some((url, sid, connected, last_err)) = self
+                        let Some((url, connected, last_err)) = self
                             .projects
                             .get(&pid)
-                            .map(|p| (p.url.clone(), p.session_id.clone(), p.connected, p.last_error.clone()))
+                            .map(|p| (p.url.clone(), p.connected, p.last_error.clone()))
                         else {
                             slots[idx] = Some((
                                 json!({
@@ -2191,6 +2272,7 @@ impl LocalMcpBridge {
                             ));
                             continue;
                         };
+                        let (sid, is_override) = self.effective_session_id(cdp_sid, &pid);
                         if !connected {
                             slots[idx] = Some((
                                 json!({
@@ -2239,6 +2321,7 @@ impl LocalMcpBridge {
                                         return (
                                             idx,
                                             pid,
+                                            is_override,
                                             new_sid,
                                             json!({
                                                 "ok": false,
@@ -2258,6 +2341,7 @@ impl LocalMcpBridge {
                                     (
                                         idx,
                                         pid,
+                                        is_override,
                                         new_sid,
                                         json!({
                                             "ok": !is_err,
@@ -2273,6 +2357,7 @@ impl LocalMcpBridge {
                                 Err(e) => (
                                     idx,
                                     pid,
+                                    is_override,
                                     None,
                                     json!({
                                         "ok": false,
@@ -2289,11 +2374,9 @@ impl LocalMcpBridge {
                     }
 
                     while let Some(joined) = join_set.join_next().await {
-                        if let Ok((idx, pid, new_sid, val, imgs)) = joined {
+                        if let Ok((idx, pid, is_override, new_sid, val, imgs)) = joined {
                             if let Some(ns) = new_sid {
-                                if let Some(p) = self.projects.get_mut(&pid) {
-                                    p.session_id = ns;
-                                }
+                                self.update_session_id(cdp_sid, &pid, is_override, ns);
                             }
                             slots[idx] = Some((val, imgs));
                         }
@@ -2339,7 +2422,7 @@ impl LocalMcpBridge {
                                 obj.insert("idempotency_key".to_string(), Value::String(key));
                             }
                         }
-                        let (ok, ms, text, error, imgs) = self.call_tool_rich(&pid, &tool, args).await;
+                        let (ok, ms, text, error, imgs) = self.call_tool_rich_for_tab(cdp_sid, &pid, &tool, args).await;
                         images.extend(imgs);
                         results.push(json!({
                             "ok": ok,
@@ -2938,35 +3021,62 @@ fn collect_latest_studio_media() -> Result<Value> {
     collect_latest_media_in_dirs(&dirs)
 }
 
-fn create_swarm_worktree(project_folder: &str, role: &str) -> Option<String> {
-    let root = Path::new(project_folder);
-    if !root.join(".git").exists() {
-        return None;
+/// Finds the live local MCP instance matching `proj_folder` (or `proj_name`), enables
+/// non-persistent `worktreeIsolation` when requested, and opens an isolated MCP session per worker
+/// so each Swarm tab operates in its own server-managed `<repo>/.rebound-worktrees/<slug>` worktree.
+async fn prepare_swarm_project_endpoint(
+    client: &reqwest::Client,
+    proj_name: &str,
+    proj_folder: &str,
+    use_worktrees: bool,
+) -> Option<(String, String, bool)> {
+    let live = LocalMcpBridge::list_live_admin_records();
+    let norm_folder = proj_folder.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+    let norm_name = proj_name.trim().to_ascii_lowercase();
+    let rec = live.into_iter().find(|r| {
+        let rf = r.project.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+        let rn = Path::new(&r.project)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        (!norm_folder.is_empty() && rf == norm_folder) || (!norm_name.is_empty() && rn == norm_name)
+    })?;
+
+    let dash_url = loopback_url(rec.port, "/api/dashboard");
+    let local_url = client
+        .get(&dash_url)
+        .header("X-Easy-Mcp-Admin", &rec.admin)
+        .timeout(Duration::from_millis(1500))
+        .send()
+        .await
+        .ok()?
+        .json::<Value>()
+        .await
+        .ok()?
+        .get("localMcpUrl")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+
+    let mut wt_active = false;
+    if use_worktrees && Path::new(&rec.project).join(".git").is_dir() {
+        let settings_url = loopback_url(rec.port, "/api/settings");
+        if let Ok(resp) = client
+            .post(&settings_url)
+            .header("X-Easy-Mcp-Admin", &rec.admin)
+            .json(&json!({ "worktreeIsolation": true, "persist": false }))
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                wt_active = true;
+            }
+        }
     }
-    let slug: String = role
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_string();
-    let suffix = format!("{:04x}", rand::random::<u16>());
-    let branch = format!("rebound-swarm-{}-{suffix}", if slug.is_empty() { "worker" } else { &slug });
-    let wt_dir = root.join(".claude").join("worktrees").join(&branch);
-    if let Some(parent) = wt_dir.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let out = StdCommand::new("git")
-        .current_dir(root)
-        .args(["worktree", "add", "-b", &branch])
-        .arg(&wt_dir)
-        .output()
-        .ok()?;
-    if out.status.success() {
-        Some(branch)
-    } else {
-        None
-    }
+
+    Some((format!("local_{}", rec.port), local_url, wt_active))
 }
 
 async fn spawn_swarm_via_ctrl(
@@ -2978,21 +3088,35 @@ async fn spawn_swarm_via_ctrl(
     use_worktrees: bool,
     open_compare: bool,
 ) -> Value {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let rpc_seq = Arc::new(AtomicU64::new(1));
+    let project_ep = prepare_swarm_project_endpoint(&client, proj_name, proj_folder, use_worktrees).await;
+
     let mut spawned = Vec::new();
     for (role, task) in tasks {
-        let branch = if use_worktrees && !proj_folder.is_empty() {
-            let f = proj_folder.to_string();
-            let r = role.clone();
-            tokio::task::spawn_blocking(move || create_swarm_worktree(&f, &r))
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
+        let mut worker_session: Option<(String, String, String)> = None;
+        let mut branch: Option<String> = None;
+
+        if let Some((ref pid, ref mcp_url, wt_active)) = project_ep {
+            if let Ok((mcp_sid, _, _)) = connect_project_http(client.clone(), rpc_seq.clone(), mcp_url.clone()).await {
+                if !mcp_sid.is_empty() {
+                    if wt_active {
+                        let slug = crate::worktree::session_slug(&mcp_sid);
+                        branch = Some(format!("rebound/session-{slug}"));
+                    }
+                    worker_session = Some((pid.clone(), mcp_sid, mcp_url.clone()));
+                }
+            }
+        }
+
         let branch_line = branch
             .as_ref()
-            .map(|b| format!("- Isolated git worktree branch: `{b}`\n"))
+            .map(|b| format!("- Isolated git worktree branch: `{b}` (routed automatically by rebound-mcp for this tab's MCP session)\n"))
             .unwrap_or_default();
         let goal_block = if goal.is_empty() {
             String::new()
@@ -3010,6 +3134,7 @@ async fn spawn_swarm_via_ctrl(
             project: Some(proj_name.to_string()),
             branch: branch.clone(),
             task: Some(task.clone()),
+            worker_session,
             reply: Some(rtx),
         });
         if let Ok(Ok(Ok(val))) = tokio::time::timeout(Duration::from_secs(6), rrx).await {
@@ -3059,6 +3184,7 @@ async fn spawn_swarm_via_ctrl(
             project: Some(proj_name.to_string()),
             branch: None,
             task: Some("Review & merge verdict".to_string()),
+            worker_session: None,
             reply: Some(rtx),
         });
         let _ = tokio::time::timeout(Duration::from_secs(6), rrx).await;
@@ -3108,6 +3234,7 @@ enum CdpControlCmd {
         project: Option<String>,
         branch: Option<String>,
         task: Option<String>,
+        worker_session: Option<(String, String, String)>,
         reply: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
     },
     CloseSwarmTabs,
@@ -3232,6 +3359,7 @@ impl AiStudioManager {
             project: None,
             branch: None,
             task: None,
+            worker_session: None,
             reply: Some(rtx),
         })
         .map_err(|_| anyhow!("AI Studio bridge channel closed."))?;
@@ -3873,10 +4001,13 @@ async fn run_cdp_bridge_loop(
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<CdpControlCmd>();
     *ctrl_slot.lock().unwrap() = Some(ctrl_tx.clone());
+    let tab_session_overrides: Arc<Mutex<HashMap<String, (String, String)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let bridge = Arc::new(tokio::sync::Mutex::new(LocalMcpBridge::with_controls(
         total_calls,
         Some(status.clone()),
         Some(ctrl_tx.clone()),
+        tab_session_overrides.clone(),
     )));
     {
         let b = bridge.clone();
@@ -3892,11 +4023,14 @@ async fn run_cdp_bridge_loop(
         project: Option<String>,
         branch: Option<String>,
         task: Option<String>,
+        worker_session: Option<(String, String, String)>,
         reply: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
     }
     let mut pending_creates: HashMap<u64, PendingCreateTab> = HashMap::new();
     let mut pending_seed_prompts: HashMap<String, String> = HashMap::new(); // targetId -> seed prompt
+    let mut pending_worker_sessions: HashMap<String, (String, String, String)> = HashMap::new(); // targetId -> (proj_id, mcp_sid, mcp_url)
     let mut swarm_target_ids: HashSet<String> = HashSet::new();
+    let mut swarm_cleanup_sessions: Vec<(String, String)> = Vec::new(); // (mcp_url, mcp_sid)
 
     loop {
         tokio::select! {
@@ -3906,7 +4040,7 @@ async fn run_cdp_bridge_loop(
             }
             Some(ctrl_cmd) = ctrl_rx.recv() => {
                 match ctrl_cmd {
-                    CdpControlCmd::OpenTab { url, seed_prompt, role, project, branch, task, reply } => {
+                    CdpControlCmd::OpenTab { url, seed_prompt, role, project, branch, task, worker_session, reply } => {
                         let cid = next_id();
                         pending_creates.insert(cid, PendingCreateTab {
                             url: url.clone(),
@@ -3915,6 +4049,7 @@ async fn run_cdp_bridge_loop(
                             project,
                             branch,
                             task,
+                            worker_session,
                             reply,
                         });
                         let req = json!({
@@ -3940,6 +4075,22 @@ async fn run_cdp_bridge_loop(
                                 "params": { "targetId": tid }
                             });
                             let _ = ws_tx.send_text(&close_req.to_string()).await;
+                        }
+                        if let Ok(mut map) = tab_session_overrides.lock() {
+                            map.clear();
+                        }
+                        let to_close: Vec<(String, String)> = swarm_cleanup_sessions.drain(..).collect();
+                        if !to_close.is_empty() {
+                            tokio::spawn(async move {
+                                let c = reqwest::Client::builder()
+                                    .no_proxy()
+                                    .timeout(Duration::from_secs(4))
+                                    .build()
+                                    .unwrap_or_else(|_| reqwest::Client::new());
+                                for (url, sid) in to_close {
+                                    let _ = c.delete(&url).header("Mcp-Session-Id", &sid).send().await;
+                                }
+                            });
                         }
                         status.lock().unwrap().swarm_workers.clear();
                     }
@@ -3973,6 +4124,9 @@ async fn run_cdp_bridge_loop(
                                 }
                                 if let Some(seed) = pc.seed_prompt {
                                     pending_seed_prompts.insert(tid.clone(), seed);
+                                }
+                                if let Some(ws) = pc.worker_session {
+                                    pending_worker_sessions.insert(tid.clone(), ws);
                                 }
                                 if let Some(role) = pc.role {
                                     swarm_target_ids.insert(tid.clone());
@@ -4010,6 +4164,12 @@ async fn run_cdp_bridge_loop(
                             if let Some((tid, title, url, kind)) = pending_attaches.remove(&resp_id) {
                                 if let Some(sid) = v["result"]["sessionId"].as_str().filter(|s| !s.is_empty()) {
                                     attached_sessions.insert(sid.to_string(), tid.clone());
+                                    if let Some((pid, msid, murl)) = pending_worker_sessions.remove(&tid) {
+                                        if let Ok(mut map) = tab_session_overrides.lock() {
+                                            map.insert(sid.to_string(), (pid, msid.clone()));
+                                        }
+                                        swarm_cleanup_sessions.push((murl, msid));
+                                    }
                                     attached_tab_meta.insert(
                                         sid.to_string(),
                                         AttachedTabInfo {
@@ -4085,6 +4245,9 @@ async fn run_cdp_bridge_loop(
                         }
                         if method == "Target.detachedFromTarget" {
                             if let Some(sid) = v["params"]["sessionId"].as_str() {
+                                if let Ok(mut map) = tab_session_overrides.lock() {
+                                    map.remove(sid);
+                                }
                                 if let Some(tid) = attached_sessions.remove(sid) {
                                     attached_tab_meta.remove(sid);
                                     attached_targets.remove(&tid);
@@ -4116,7 +4279,7 @@ async fn run_cdp_bridge_loop(
                                     let tx = out_tx.clone();
                                     let eval_id = next_id();
                                     tokio::spawn(async move {
-                                        let resp = b.lock().await.handle_ui_msg(&msg).await;
+                                        let resp = b.lock().await.handle_ui_msg_for_tab(&ev_sid, &msg).await;
                                         let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
                                         let resp_js = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
                                         let expr = format!(
@@ -4910,7 +5073,12 @@ mod tests {
     async fn report_telemetry_updates_status_snapshot() {
         let total = Arc::new(AtomicU64::new(0));
         let status = Arc::new(Mutex::new(AiStudioStatus::default()));
-        let mut bridge = LocalMcpBridge::with_controls(total, Some(status.clone()), None);
+        let mut bridge = LocalMcpBridge::with_controls(
+            total,
+            Some(status.clone()),
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+        );
         let r = bridge
             .handle_ui_msg(&json!({
                 "type": "REPORT_TELEMETRY",
@@ -4933,31 +5101,68 @@ mod tests {
     }
 
     #[test]
-    fn resolve_project_id_never_silently_routes_unknown_name_to_other_project() {
+    fn resolve_project_id_enforces_strict_multi_project_routing_and_tab_session_overrides() {
         let mut bridge = LocalMcpBridge::new(Arc::new(AtomicU64::new(0)));
         bridge.projects.insert(
             "local_9101".to_string(),
             ConnectedProject {
                 id: "local_9101".to_string(),
-                name: "world-of-trois".to_string(),
-                folder: "D:/dev/world-of-trois".to_string(),
+                name: "app".to_string(),
+                folder: "D:/dev/app".to_string(),
                 port: 9101,
                 url: "http://127.0.0.1:9101/mcp/tok".to_string(),
                 enabled: true,
                 connected: true,
-                session_id: "sid1".to_string(),
+                session_id: "shared-sid-1".to_string(),
                 tools: Vec::new(),
                 instructions: String::new(),
                 last_error: String::new(),
             },
         );
-        // Empty project falls back to active project
-        assert_eq!(
-            bridge.resolve_project_id("").unwrap().1,
-            "world-of-trois"
+        // Single active project: empty project falls back cleanly
+        assert_eq!(bridge.resolve_project_id("").unwrap().1, "app");
+        // Inverted substring ("my-app" contains "app") must NOT match "app"
+        let inv_err = bridge.resolve_project_id("my-app").unwrap_err();
+        assert!(inv_err.contains("my-app"), "expected unknown project error, got: {inv_err}");
+
+        // Add a second active project: empty project must fail explicitly instead of silently hitting enabled[0]
+        bridge.projects.insert(
+            "local_9102".to_string(),
+            ConnectedProject {
+                id: "local_9102".to_string(),
+                name: "app-admin".to_string(),
+                folder: "D:/dev/app-admin".to_string(),
+                port: 9102,
+                url: "http://127.0.0.1:9102/mcp/tok2".to_string(),
+                enabled: true,
+                connected: true,
+                session_id: "shared-sid-2".to_string(),
+                tools: Vec::new(),
+                instructions: String::new(),
+                last_error: String::new(),
+            },
         );
-        // Explicit mismatch must fail instead of mutating the wrong folder
-        let err = bridge.resolve_project_id("jeux-mobiles").unwrap_err();
-        assert!(err.contains("jeux-mobiles"), "expected unknown project error, got: {err}");
+        let multi_err = bridge.resolve_project_id("").unwrap_err();
+        assert!(multi_err.contains("Multiple active projects"), "got: {multi_err}");
+        // Ambiguous partial match ("ap" matches both "app" and "app-admin") must fail
+        let amb_err = bridge.resolve_project_id("ap").unwrap_err();
+        assert!(amb_err.contains("Ambiguous"), "got: {amb_err}");
+        // Exact match ("app") still resolves cleanly even though "app-admin" also contains "app"
+        assert_eq!(bridge.resolve_project_id("app").unwrap().0, "local_9101");
+
+        // Tab-specific Swarm MCP session override isolates worker sessions from shared session
+        bridge
+            .tab_session_overrides
+            .lock()
+            .unwrap()
+            .insert("cdp-worker-1".to_string(), ("local_9101".to_string(), "worker-mcp-sid-1".to_string()));
+        assert_eq!(
+            bridge.effective_session_id("cdp-worker-1", "local_9101"),
+            ("worker-mcp-sid-1".to_string(), true)
+        );
+        assert_eq!(
+            bridge.effective_session_id("cdp-other-tab", "local_9101"),
+            ("shared-sid-1".to_string(), false)
+        );
     }
 }

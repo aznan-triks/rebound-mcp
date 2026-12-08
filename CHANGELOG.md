@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.20.6] - 2026-12-08
+
+### Fixed
+
+**Plain words**:
+- **Isolated Swarm Worker Worktrees (P0)**: Swarm workers launched with Git worktrees now each get their own dedicated MCP session with server-managed worktree isolation (`<repo>/.rebound-worktrees/<slug>` on `rebound/session-<slug>`), preventing parallel tabs from overwriting the main checkout; stopping the Swarm closes those MCP sessions (`DELETE /mcp`) so clean worktrees are cleaned up automatically while dirty/committed work is preserved.
+- **Gemini Web Auto-Continue Reliability (`autocontinue.js`)**: recognized natural FR/EN remaining-work handoff blocks (`Restant a executer`, `prochaine relance`, `Reste a faire`, `Remaining to execute`) across a wider 2,600-char tail window so Auto-Continue no longer stays `Idle` on numbered handoff lists; prevented duplicate Extension+CDP mounts across JS worlds (`rebound-autocontinue-takeover` + `documentElement.dataset`), switched Quill composer writes to Selection+`execCommand('insertText')` with non-empty & streaming guards so prompts are never left duplicated in the composer while Gemini streams, required DOM text stability across `settleMs`, preserved `consecutiveCount` across non-final pauses, preserved focus while typing in the drawer, restricted `Enter` counter resets to the chat composer, and scoped `Continue` / `Yes, Please` button detection away from earlier turns.
+- **Hardened AI Studio Power Suite & Routing**: added an MV3 `MAIN`-world `telemetry-main.js` bridge with streaming `getReader()` parsing so Extension mode captures live token telemetry; rejected malformed native Function Calling JSON instead of silently running tools with `{}` (and passed `hadParseError` to Dynamic Thinking); stripped empty `project: ""` fields; added Angular Material `<mat-select>` support for Thinking Level; deduplicated concurrent service-worker MCP handshakes; and enforced strict multi-project routing without ambiguous or inverted substring matches.
+
+**Technical**:
+- Updated `rust/src/aistudio.rs` (`tab_session_overrides`, `prepare_swarm_project_endpoint`, per-tab MCP sessions for Swarm workers with `DELETE /mcp` cleanup in `CloseSwarmTabs`, strict `resolve_project_id`, updated unit tests), `extensions/aistudio-bridge/telemetry-main.js` (new MV3 `MAIN`-world fetch tee), `extensions/aistudio-bridge/manifest.json`, `extensions/aistudio-bridge/power.js` (`parseNativeFunctionCallBlock`, `applyRunSettingsProfileDom` `<mat-select>`, streaming `installPassiveNetworkTelemetry`), `extensions/aistudio-bridge/content.js` (`hadParseError`), `extensions/aistudio-bridge/background.js` (`connectPromise` dedup, strict `resolveTargetProject`), `extensions/aistudio-bridge/autocontinue.js` (`3.20.6` cues, drawer focus guard, composer-only reset, turn-scoped buttons), `publish.json`, `.gitignore`, and `test-aistudio-bridge.js`.
+
 ## [3.20.5] - 2026-12-08
 
 ### Fixed

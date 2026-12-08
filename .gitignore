@@ -28,6 +28,8 @@ anciens-raccourcis/
 nul
 Thumbs.db
 desktop.ini
+%BASE%/
+Microsoft/
 # Stray data files with malformed paths
 /*.json
 !/package.json

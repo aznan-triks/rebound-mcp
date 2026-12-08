@@ -20,6 +20,7 @@ function getRuntime(projectId) {
     st = {
       connected: false,
       connecting: false,
+      connectPromise: null,
       sessionId: '',
       tools: [],
       instructions: '',
@@ -95,69 +96,79 @@ async function connectProject(project, forceReconnect) {
   if (st.connected && st.tools.length > 0 && !forceReconnect) {
     return st;
   }
+  if (st.connectPromise && !forceReconnect) {
+    return st.connectPromise;
+  }
   st.connecting = true;
   st.lastError = '';
-  try {
-    const initResp = await mcpPost(
-      project,
-      {
-        jsonrpc: '2.0',
-        id: rpcSeq++,
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-06-18',
-          capabilities: {},
-          clientInfo: {
-            name: 'Google AI Studio',
-            version: '1.0.0',
+  const run = (async () => {
+    try {
+      const initResp = await mcpPost(
+        project,
+        {
+          jsonrpc: '2.0',
+          id: rpcSeq++,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: {
+              name: 'Google AI Studio',
+              version: '1.0.0',
+            },
           },
         },
-      },
-      ''
-    );
-    if (initResp.body && initResp.body.error) {
-      throw new Error(initResp.body.error.message || 'MCP initialize failed');
-    }
-    const sid = initResp.sessionId || '';
-    st.sessionId = sid;
-    const initRes = (initResp.body && initResp.body.result) || {};
-    st.instructions = String(initRes.instructions || '');
-    st.serverInfo = initRes.serverInfo || null;
+        ''
+      );
+      if (initResp.body && initResp.body.error) {
+        throw new Error(initResp.body.error.message || 'MCP initialize failed');
+      }
+      const sid = initResp.sessionId || '';
+      st.sessionId = sid;
+      const initRes = (initResp.body && initResp.body.result) || {};
+      st.instructions = String(initRes.instructions || '');
+      st.serverInfo = initRes.serverInfo || null;
 
-    // Best-effort initialized notification
-    try {
-      await mcpPost(
+      // Best-effort initialized notification
+      try {
+        await mcpPost(
+          project,
+          { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+          sid
+        );
+      } catch {
+        // Some servers return 202/204 or ignore notifications; safe to proceed.
+      }
+
+      const listResp = await mcpPost(
         project,
-        { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+        { jsonrpc: '2.0', id: rpcSeq++, method: 'tools/list', params: {} },
         sid
       );
-    } catch {
-      // Some servers return 202/204 or ignore notifications; safe to proceed.
+      if (listResp.body && listResp.body.error) {
+        throw new Error(listResp.body.error.message || 'MCP tools/list failed');
+      }
+      st.tools = (listResp.body && listResp.body.result && Array.isArray(listResp.body.result.tools))
+        ? listResp.body.result.tools
+        : [];
+      st.connected = true;
+      st.lastError = '';
+      st.lastCheckedAt = Date.now();
+      return st;
+    } catch (err) {
+      st.connected = false;
+      st.lastError = err && err.message ? err.message : String(err);
+      st.lastCheckedAt = Date.now();
+      return st;
+    } finally {
+      if (st.connectPromise === run) {
+        st.connectPromise = null;
+        st.connecting = false;
+      }
     }
-
-    const listResp = await mcpPost(
-      project,
-      { jsonrpc: '2.0', id: rpcSeq++, method: 'tools/list', params: {} },
-      sid
-    );
-    if (listResp.body && listResp.body.error) {
-      throw new Error(listResp.body.error.message || 'MCP tools/list failed');
-    }
-    st.tools = (listResp.body && listResp.body.result && Array.isArray(listResp.body.result.tools))
-      ? listResp.body.result.tools
-      : [];
-    st.connected = true;
-    st.lastError = '';
-    st.lastCheckedAt = Date.now();
-    return st;
-  } catch (err) {
-    st.connected = false;
-    st.lastError = err && err.message ? err.message : String(err);
-    st.lastCheckedAt = Date.now();
-    return st;
-  } finally {
-    st.connecting = false;
-  }
+  })();
+  st.connectPromise = run;
+  return run;
 }
 
 function extractMcpText(resultObj) {
@@ -235,11 +246,21 @@ function resolveTargetProject(projects, requestedName) {
   const enabled = projects.filter(p => p.enabled);
   if (!enabled.length) return { error: 'No enabled rebound-mcp project. Paste a link in the Rebound cockpit.' };
   const req = String(requestedName || '').trim().toLowerCase();
-  if (!req) return { project: enabled[0] };
+  if (!req) {
+    if (enabled.length === 1) return { project: enabled[0] };
+    return {
+      error: `Multiple projects are active (${enabled.map(p => p.name).join(', ')}). Specify "project" explicitly.`,
+    };
+  }
   const exact = enabled.find(p => p.name.toLowerCase() === req);
   if (exact) return { project: exact };
-  const partial = enabled.find(p => p.name.toLowerCase().includes(req) || req.includes(p.name.toLowerCase()));
-  if (partial) return { project: partial };
+  const partials = enabled.filter(p => p.name.toLowerCase().includes(req));
+  if (partials.length === 1) return { project: partials[0] };
+  if (partials.length > 1) {
+    return {
+      error: `Ambiguous project "${requestedName}" matches: ${partials.map(p => p.name).join(', ')}`,
+    };
+  }
   return {
     error: `Unknown project "${requestedName}". Active projects: ${enabled.map(p => p.name).join(', ')}`,
   };

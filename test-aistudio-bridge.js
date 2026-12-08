@@ -297,6 +297,20 @@ function freePort() {
     { isGenerating: false, lastTurnText: '\u00c9tape 1 termin\u00e9e. On continue ?' },
     { consecutiveCount: 0, maxConsecutive: 8 }
   );
+  const stFrRemaining = AC.classifyTurnState(
+    {
+      isGenerating: false,
+      lastTurnText:
+        'Restant \u00e0 ex\u00e9cuter (prochaine relance)\n1. Sauvegarder les captures\n2. Ex\u00e9cuter le script de traitement\n' +
+        'x'.repeat(1600) +
+        '\n3. Lancer les tests finaux.',
+    },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
+  const stEnRemaining = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: 'Remaining to execute:\n1. Run unit tests\n2. Push release' },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
   const stEnShort = AC.classifyTurnState(
     { isGenerating: false, lastTurnText: 'Step 1 done. Shall we continue?' },
     { consecutiveCount: 0, maxConsecutive: 8 }
@@ -324,6 +338,8 @@ function freePort() {
       stFrAsk.action === 'send_prompt' &&
       stEnAsk.action === 'send_prompt' &&
       stFrShort.action === 'send_prompt' &&
+      stFrRemaining.action === 'send_prompt' &&
+      stEnRemaining.action === 'send_prompt' &&
       stEnShort.action === 'send_prompt' &&
       stOpenChoice.state === 'done' &&
       stChecklist.action === 'send_prompt' &&
@@ -367,6 +383,8 @@ function freePort() {
   const compacted = PWR.compactOldToolResultsText('<rebound_results><result tool="read_file" status="ok">Line 1\n' + 'X'.repeat(500) + '</result></rebound_results>');
   const handoff = PWR.buildHandoffPrompt({ projects: [impBundle[0]], activityLog: [{ ok: true, label: 'edit_file' }], telemetry: telJson });
   const nativeCall = PWR.parseNativeFunctionCallBlock('{"project":"alpha","path":"README.md"}', 'read_file');
+  const nativeEmptyProj = PWR.parseNativeFunctionCallBlock('{"project":"","path":"README.md"}', 'read_file');
+  const nativeBadJson = PWR.parseNativeFunctionCallBlock('{"path": "README.md", broken', 'read_file');
   const buildFiles = PWR.extractBuildExportFiles('```tsx\n// file: src/App.tsx\nexport default function App() {}\n```\n```js\n// file: ../escape.js\nbad\n```');
   const surfBuild = PWR.detectAiStudioSurface('https://aistudio.google.com/apps/demo');
   const surfLive = PWR.detectAiStudioSurface('https://aistudio.google.com/live');
@@ -390,6 +408,9 @@ function freePort() {
       compacted.includes('compacted="true"') && compacted.length < 250 &&
       handoff.includes('Rebound Handoff') &&
       nativeCall && nativeCall.tool === 'read_file' && nativeCall.project === 'alpha' && nativeCall.arguments.path === 'README.md' &&
+      nativeEmptyProj && nativeEmptyProj.valid === true && !Object.prototype.hasOwnProperty.call(nativeEmptyProj.arguments, 'project') &&
+      nativeBadJson && nativeBadJson.valid === false && /Malformed/i.test(nativeBadJson.error || '') &&
+      manifest.content_scripts.some(cs => cs.world === 'MAIN' && (cs.js || []).includes('telemetry-main.js')) &&
       buildFiles.length === 1 && buildFiles[0].path === 'src/App.tsx' &&
       surfBuild === 'build' && surfLive === 'live' && surfCmp === 'compare' &&
       liveTrig && liveTrig.command === 'run tests now' &&

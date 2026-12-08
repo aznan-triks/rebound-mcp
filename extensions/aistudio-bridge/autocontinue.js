@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.20.3';
+  const AUTOCONTINUE_VERSION = '3.20.6';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -97,7 +97,7 @@
   function hasExplicitContinueCue(text) {
     const raw = String(text || '');
     if (!raw.trim()) return false;
-    const tail = raw.slice(-1400);
+    const tail = raw.slice(-2600);
     const ascii = tail.normalize ? tail.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : tail;
     const patterns = [
       /\blimite d['’]appels d['’]outils\b/i,
@@ -112,6 +112,10 @@
       /\bsuite immediate\b/i,
       /\bprochaines? etapes?\b[\s\S]{0,400}\bcontinue/i,
       /\bremaining steps?\b[\s\S]{0,400}\bcontinue/i,
+      /\b(?:restant|reste)\s+a\s+(?:executer|faire|traiter|terminer|completer)\b/i,
+      /\b(?:prochaine\s+(?:relance|passe|etape)|au\s+prochain\s+tour|prochain\s+tour)\b/i,
+      /\b(?:remaining|left)\s+to\s+(?:run|execute|do|complete|finish)\b/i,
+      /\bnext\s+(?:turn|pass|run)\b[\s\S]{0,240}(?:\n\s*(?:1\.|[-*])\s+\S|\bcontinue\b)/i,
       /\bshall i continue\b/i,
       /\bveux-tu que je continue\b/i,
       /\bwould you like me to continue\b/i,
@@ -312,6 +316,14 @@
     return true;
   }
 
+  function getEditableText(el) {
+    if (!el) return '';
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      return String(el.value || '').trim();
+    }
+    return String(el.textContent || '').replace(/\u200b/g, '').trim();
+  }
+
   function setEditableValue(el, text) {
     if (!el) return false;
     if (typeof el.focus === 'function') el.focus();
@@ -327,13 +339,29 @@
       return true;
     }
     if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') {
-      // Quill / Angular rich-textarea expects a clean <p> or text node + InputEvent
+      // Prefer Selection + execCommand('insertText') so Quill/Angular's internal Delta stays in sync
+      // and clears the editor cleanly after submit (avoids stale prompt text left in the composer).
+      try {
+        const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+        if (sel && typeof document.createRange === 'function' && typeof document.execCommand === 'function') {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          document.execCommand('delete', false);
+          const inserted = document.execCommand('insertText', false, text);
+          if (inserted && getEditableText(el) === String(text || '').trim()) {
+            return true;
+          }
+        }
+      } catch {
+        // fall through to DOM fallback
+      }
       el.replaceChildren();
       const p = document.createElement('p');
       p.textContent = text;
       el.appendChild(p);
       el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
       return true;
     }
     return false;
@@ -408,11 +436,20 @@
         if (/\b(stop|arreter|interrompre)\b/i.test(ascii)) return sendBtn;
         const iconTxt = (sendBtn.querySelector('mat-icon, .google-symbols')?.textContent || '').trim();
         if (/^stop(_circle)?$/i.test(iconTxt)) return sendBtn;
+        if (sendBtn.querySelector('.stop-icon, [class*="stop-icon"], svg rect')) return sendBtn;
       }
       return null;
     },
     isGenerating(doc) {
-      return Boolean(this.findStopButton(doc));
+      const root = doc || document;
+      if (this.findStopButton(root)) return true;
+      const busyNodes = root.querySelectorAll(
+        'model-response [aria-busy="true"], model-response mat-progress-bar, bard-avatar[is-loading="true"], .response-streaming, [data-streaming="true"]'
+      );
+      for (const n of busyNodes) {
+        if (!n.closest('#rebound-autocontinue-host') && isVisible(n)) return true;
+      }
+      return false;
     },
     findModelTurns(doc) {
       const root = doc || document;
@@ -436,34 +473,67 @@
     },
     findContinueButton(doc) {
       const root = doc || document;
-      const btns = [...root.querySelectorAll('button:not([disabled])')].filter(isVisible);
-      return btns.find(b => {
-        if (b.closest('#rebound-autocontinue-host') || b.getAttribute('aria-disabled') === 'true') return false;
-        const txt = cleanButtonLabel(b);
-        const ascii = txt.normalize ? txt.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : txt;
-        return /^(continue|continuer|continue generating|continuer la generation)$/i.test(ascii);
-      }) || null;
+      const turns = this.findModelTurns(root);
+      const lastTurn = turns.length ? turns[turns.length - 1] : null;
+      const excluded = '#rebound-autocontinue-host, [role="dialog"], mat-dialog-container, [class*="consent"], [class*="cookie"], nav, header, aside';
+      const isInEarlierTurn = el => {
+        if (!lastTurn || turns.length <= 1) return false;
+        const ownerTurn = el.closest('model-response, message-content.model-response-text, .model-response-text, [data-message-author-role="model"], [data-turn-role="model"]');
+        return Boolean(ownerTurn && ownerTurn !== lastTurn && !lastTurn.contains(ownerTurn));
+      };
+      const scopes = [];
+      if (lastTurn) {
+        scopes.push(lastTurn);
+        if (lastTurn.parentElement) scopes.push(lastTurn.parentElement);
+      }
+      const composer = this.findComposer(root);
+      const composerWrap = composer && composer.closest ? composer.closest('form, footer, .input-area, .bottom-container, [class*="input-area"]') : null;
+      if (composerWrap) scopes.push(composerWrap);
+      if (!scopes.length) scopes.push(root);
+      const seen = new Set();
+      for (const scope of scopes) {
+        const btns = [...scope.querySelectorAll('button:not([disabled])')].filter(isVisible);
+        for (const b of btns) {
+          if (seen.has(b)) continue;
+          seen.add(b);
+          if (b.closest(excluded) || b.getAttribute('aria-disabled') === 'true' || isInEarlierTurn(b)) continue;
+          const txt = cleanButtonLabel(b);
+          const ascii = txt.normalize ? txt.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : txt;
+          if (/^(continue|continuer|continue generating|continuer la generation)$/i.test(ascii)) {
+            return b;
+          }
+        }
+      }
+      return null;
     },
     findConfirmButton(doc) {
       const root = doc || document;
       const turns = this.findModelTurns(root);
       const lastTurn = turns.length ? turns[turns.length - 1] : null;
       const excluded = '#rebound-autocontinue-host, [role="dialog"], mat-dialog-container, [class*="feedback"], [class*="rating"], [class*="thumbs"], [class*="consent"], [class*="cookie"], nav, header, aside, message-actions';
+      const isInEarlierTurn = el => {
+        if (!lastTurn || turns.length <= 1) return false;
+        const ownerTurn = el.closest('model-response, message-content.model-response-text, .model-response-text, [data-message-author-role="model"], [data-turn-role="model"]');
+        return Boolean(ownerTurn && ownerTurn !== lastTurn && !lastTurn.contains(ownerTurn));
+      };
       const scopes = [];
       if (lastTurn) {
         scopes.push(lastTurn);
         if (lastTurn.parentElement) scopes.push(lastTurn.parentElement);
       }
-      scopes.push(root);
+      const composer = this.findComposer(root);
+      const composerWrap = composer && composer.closest ? composer.closest('form, footer, .input-area, .bottom-container, [class*="input-area"]') : null;
+      if (composerWrap) scopes.push(composerWrap);
+      if (!scopes.length) scopes.push(root);
       const seen = new Set();
       for (let sIdx = 0; sIdx < scopes.length; sIdx++) {
         const scope = scopes[sIdx];
-        const inLastTurnScope = sIdx < scopes.length - 1;
+        const inLastTurnScope = Boolean(lastTurn) && sIdx < 2;
         const btns = [...scope.querySelectorAll('button:not([disabled]), [role="button"]:not([aria-disabled="true"])')].filter(isVisible);
         for (const b of btns) {
           if (seen.has(b)) continue;
           seen.add(b);
-          if (b.closest(excluded) || b.getAttribute('aria-disabled') === 'true') continue;
+          if (b.closest(excluded) || b.getAttribute('aria-disabled') === 'true' || isInEarlierTurn(b)) continue;
           const lbl = cleanButtonLabel(b);
           const allowBareYes = inLastTurnScope && !hasNegativeSiblingButton(b);
           if (isConfirmButtonLabel(lbl, allowBareYes)) {
@@ -537,20 +607,37 @@
       }
       return null;
     },
-    async submitPrompt(doc, text) {
+    async submitPrompt(doc, text, opts) {
       const root = doc || document;
+      const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
+      if (this.isGenerating(root)) return false;
       const composer = this.findComposer(root);
       if (!composer) return false;
+      const existing = getEditableText(composer);
+      if (!allowNonEmpty && existing) {
+        // Never overwrite text already in the composer (user typing or stale unsent draft).
+        return false;
+      }
       setEditableValue(composer, text);
       let sendBtn = null;
       const deadline = Date.now() + 700;
       while (Date.now() < deadline) {
         await new Promise(r => setTimeout(r, 35));
+        if (this.isGenerating(root)) return false;
         sendBtn = this.findSendButton(root);
         if (sendBtn) break;
       }
+      if (this.isGenerating(root)) return false;
       if (sendBtn) {
         sendBtn.click();
+        // Wait briefly to confirm submission cleared the composer or started streaming.
+        const confirmEnd = Date.now() + 650;
+        while (Date.now() < confirmEnd) {
+          await new Promise(r => setTimeout(r, 45));
+          if (this.isGenerating(root) || !getEditableText(composer)) {
+            return true;
+          }
+        }
         return true;
       }
       composer.dispatchEvent(new KeyboardEvent('keydown', {
@@ -597,9 +684,24 @@
   // ---- Browser Runtime & Floating Shadow DOM Cockpit (per-tab, OFF by default) ----
 
   function mountAutoContinueUI(adapter) {
+    const docRoot = document.documentElement;
+    const existingVer = docRoot && docRoot.dataset ? docRoot.dataset.reboundAcVersion : '';
+    const existingOwner = docRoot && docRoot.dataset ? docRoot.dataset.reboundAcOwner : '';
+    if (existingOwner && existingVer === AUTOCONTINUE_VERSION && document.getElementById('rebound-autocontinue-host')) {
+      return;
+    }
     if (window.__reboundAutoContinueMounted && window.__reboundAutoContinueVersion === AUTOCONTINUE_VERSION) return;
     if (typeof window.__reboundAutoContinueUnmount === 'function') {
       try { window.__reboundAutoContinueUnmount(); } catch { /* ignore */ }
+    }
+    const instanceId = `ac_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+    // Notify any instance running in another JS world (Extension ISOLATED vs CDP MAIN) to unmount cleanly.
+    try {
+      document.dispatchEvent(new CustomEvent('rebound-autocontinue-takeover', { detail: { instanceId, version: AUTOCONTINUE_VERSION } }));
+    } catch { /* ignore */ }
+    if (docRoot && docRoot.dataset) {
+      docRoot.dataset.reboundAcOwner = instanceId;
+      docRoot.dataset.reboundAcVersion = AUTOCONTINUE_VERSION;
     }
     window.__reboundAutoContinueMounted = true;
     window.__reboundAutoContinueVersion = AUTOCONTINUE_VERSION;
@@ -626,6 +728,7 @@
     const seenTurnKeys = new Set();
     let lastProcessedEl = null;
     let lastProcessedRaw = '';
+    let pendingSettleSig = '';
     let settleTimer = null;
     let mutationTimer = null;
     let watchTimer = null;
@@ -803,7 +906,10 @@
       }
 
       // Dedicated settle timer after streaming finishes so DOM text is 100% stable before classifying.
-      if (!settleTimer) {
+      const currentSig = `${lastIdx}:${fnv1aHex(cleanText)}:${Boolean(continueBtn)}:${Boolean(confirmBtn)}:${Boolean(retryBtn)}`;
+      if (!settleTimer || pendingSettleSig !== currentSig) {
+        if (settleTimer) clearTimeout(settleTimer);
+        pendingSettleSig = currentSig;
         state.status = 'waiting';
         state.statusReason = 'Checking turn state...';
         render();
@@ -817,6 +923,7 @@
     async function actAfterSettle() {
       if (!state.enabled || state.inFlight) return;
       if (adapter.isGenerating(document)) {
+        pendingSettleSig = '';
         state.status = 'generating';
         state.statusReason = 'Model responding...';
         render();
@@ -833,6 +940,17 @@
       const confirmBtn = typeof adapter.findConfirmButton === 'function' ? adapter.findConfirmButton(document) : null;
       const retryBtn = adapter.findRetryButton(document);
       const errorText = adapter.detectErrorText(document);
+      const settledSig = `${lastIdx}:${fnv1aHex(cleanText)}:${Boolean(continueBtn)}:${Boolean(confirmBtn)}:${Boolean(retryBtn)}`;
+      if (pendingSettleSig && settledSig !== pendingSettleSig) {
+        // Content or controls changed during settleMs -> still streaming; wait another settle window.
+        pendingSettleSig = settledSig;
+        settleTimer = setTimeout(() => {
+          settleTimer = null;
+          actAfterSettle().catch(() => {});
+        }, state.settleMs);
+        return;
+      }
+      pendingSettleSig = '';
 
       const snapshot = {
         isGenerating: false,
@@ -866,7 +984,9 @@
           state.statusReason = decision.reason === 'explicit_completion'
             ? 'Task marked complete'
             : 'Turn complete (no continue cue / button)';
-          state.consecutiveCount = 0;
+          if (decision.reason === 'explicit_completion') {
+            state.consecutiveCount = 0;
+          }
           state.consecutiveRetries = 0;
           addLog('done', state.statusReason, true);
           render();
@@ -940,6 +1060,18 @@
           const prompt = buildContinuationPrompt(snapshot, state, nextNum);
           const sent = await adapter.submitPrompt(document, prompt);
           if (!sent) {
+            if (adapter.isGenerating(document)) {
+              state.status = 'generating';
+              state.statusReason = 'Model responding...';
+              return;
+            }
+            const comp = adapter.findComposer(document);
+            if (comp && getEditableText(comp)) {
+              state.status = 'watching';
+              state.statusReason = 'Paused — composer has unsent text';
+              addLog('info', 'Skipped auto-continue: composer is not empty', true);
+              return;
+            }
             stopNow('Could not locate chat composer', true);
             return;
           }
@@ -963,13 +1095,16 @@
       }
     }
 
-    // Reset counters when user manually sends a prompt
+    // Reset counters only when user manually submits from the chat composer
     const onDocKeydown = ev => {
-      if (ev.isTrusted && ev.key === 'Enter' && !ev.shiftKey) {
-        state.consecutiveCount = 0;
-        state.consecutiveRetries = 0;
-        state.previousTexts = [];
-      }
+      if (!ev.isTrusted || ev.key !== 'Enter' || ev.shiftKey) return;
+      const target = ev.target;
+      if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
+      const composer = adapter.findComposer(document);
+      if (!composer || (target !== composer && !composer.contains(target))) return;
+      state.consecutiveCount = 0;
+      state.consecutiveRetries = 0;
+      state.previousTexts = [];
     };
     const onDocClick = ev => {
       if (ev.isTrusted && ev.target && ev.target.closest && ev.target.closest('button.send-button')) {
@@ -1105,6 +1240,21 @@
 
       drawer.hidden = !state.drawerOpen;
       if (!state.drawerOpen) return;
+      // Preserve active form input focus while the user is typing in the drawer (heartbeat / state updates).
+      const activeInDrawer = shadow.activeElement;
+      if (
+        activeInDrawer &&
+        drawer.contains(activeInDrawer) &&
+        (activeInDrawer.tagName === 'TEXTAREA' || activeInDrawer.tagName === 'INPUT')
+      ) {
+        const liveStatus = drawer.querySelector('[data-rebound-status-line]');
+        if (liveStatus) {
+          liveStatus.textContent = state.statusReason
+            ? `Status: ${state.status} — ${state.statusReason} (${state.consecutiveCount}/${state.maxConsecutive})`
+            : `Status: ${state.status} (${state.consecutiveCount}/${state.maxConsecutive})`;
+        }
+        return;
+      }
       drawer.replaceChildren();
 
       const head = document.createElement('div');
@@ -1146,6 +1296,7 @@
 
       const statusLine = document.createElement('div');
       statusLine.className = 'muted';
+      statusLine.setAttribute('data-rebound-status-line', '1');
       statusLine.textContent = state.statusReason
         ? `Status: ${state.status} — ${state.statusReason} (${state.consecutiveCount}/${state.maxConsecutive})`
         : `Status: ${state.status} (${state.consecutiveCount}/${state.maxConsecutive})`;
@@ -1188,7 +1339,7 @@
         const turns = adapter.findModelTurns(document);
         const lastTurn = turns[turns.length - 1];
         const snap = { lastTurnText: lastTurn ? adapter.extractTurnText(lastTurn) : '' };
-        const sent = await adapter.submitPrompt(document, buildContinuationPrompt(snap, state, state.consecutiveCount + 1));
+        const sent = await adapter.submitPrompt(document, buildContinuationPrompt(snap, state, state.consecutiveCount + 1), { allowNonEmpty: true });
         addLog('manual', sent ? 'Sent continuation prompt' : 'Composer not found', sent);
       });
       const bReset = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Reset counter' });
@@ -1232,23 +1383,42 @@
 
     snapshotCurrentTurns();
     render();
+    const onTakeover = ev => {
+      const otherId = ev && ev.detail && ev.detail.instanceId;
+      if (otherId && otherId !== instanceId) {
+        unmountSelf();
+      }
+    };
+    document.addEventListener('rebound-autocontinue-takeover', onTakeover);
+
     // Lightweight host re-mount guard only (zero DOM polling when disabled)
     const hostGuardTimer = setInterval(() => {
+      if (docRoot && docRoot.dataset && docRoot.dataset.reboundAcOwner && docRoot.dataset.reboundAcOwner !== instanceId) {
+        unmountSelf();
+        return;
+      }
       mountHost();
       if (state.enabled && location.href !== state.lastUrl) {
         evaluatePage().catch(() => {});
       }
     }, 3000);
 
-    window.__reboundAutoContinueUnmount = () => {
+    function unmountSelf() {
       clearTimers();
       disconnectObserver();
       clearInterval(hostGuardTimer);
       document.removeEventListener('keydown', onDocKeydown, true);
       document.removeEventListener('click', onDocClick, true);
+      document.removeEventListener('rebound-autocontinue-takeover', onTakeover);
       if (host.isConnected) host.remove();
+      if (docRoot && docRoot.dataset && docRoot.dataset.reboundAcOwner === instanceId) {
+        delete docRoot.dataset.reboundAcOwner;
+        delete docRoot.dataset.reboundAcVersion;
+      }
       window.__reboundAutoContinueMounted = false;
-    };
+    }
+
+    window.__reboundAutoContinueUnmount = unmountSelf;
   }
 
   function autoBoot() {

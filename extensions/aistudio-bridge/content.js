@@ -1470,7 +1470,8 @@
         });
       }
 
-      if (hadError) {
+      const hadParseError = calls.some(c => !c || !c.valid);
+      if (hadError || hadParseError) {
         consecutiveSmoothTurns = 0;
       } else {
         consecutiveSmoothTurns += 1;
@@ -1480,6 +1481,7 @@
         const suggestion = PWR.suggestThinkingLevel({
           currentLevel: curProf ? curProf.thinking : 'medium',
           hadToolError: hadError,
+          hadParseError,
           finishReason: liveTelemetry.finishReason,
           consecutiveSmoothTurns,
         });

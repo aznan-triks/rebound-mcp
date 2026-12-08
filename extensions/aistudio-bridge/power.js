@@ -338,14 +338,39 @@
             const parsed = JSON.parse(jsonMatch[0]);
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
               args = parsed;
+            } else {
+              return {
+                valid: false,
+                native: true,
+                tool: nameHint,
+                project: '',
+                arguments: {},
+                error: `Invalid JSON object arguments for native function call "${nameHint}"`,
+              };
             }
-          } catch {
-            // keep empty args if malformed
+          } catch (err) {
+            return {
+              valid: false,
+              native: true,
+              tool: nameHint,
+              project: '',
+              arguments: {},
+              error: `Malformed JSON arguments for native function call "${nameHint}": ${err && err.message ? err.message : String(err)}`,
+            };
           }
+        } else if (/[{[\]}":]/.test(text)) {
+          return {
+            valid: false,
+            native: true,
+            tool: nameHint,
+            project: '',
+            arguments: {},
+            error: `Malformed or truncated arguments for native function call "${nameHint}"`,
+          };
         }
       }
-      const project = typeof args.project === 'string' ? args.project : '';
-      if (project) delete args.project;
+      const project = typeof args.project === 'string' ? args.project.trim() : '';
+      if (Object.prototype.hasOwnProperty.call(args, 'project')) delete args.project;
       return {
         valid: true,
         native: true,
@@ -361,11 +386,18 @@
     if (cm) {
       try {
         const args = JSON.parse(cm[2]);
-        const project = typeof args.project === 'string' ? args.project : '';
-        if (project) delete args.project;
+        const project = typeof args.project === 'string' ? args.project.trim() : '';
+        if (Object.prototype.hasOwnProperty.call(args, 'project')) delete args.project;
         return { valid: true, native: true, tool: cm[1], project, arguments: args };
-      } catch {
-        return null;
+      } catch (err) {
+        return {
+          valid: false,
+          native: true,
+          tool: cm[1],
+          project: '',
+          arguments: {},
+          error: `Malformed JSON arguments for native function call "${cm[1]}": ${err && err.message ? err.message : String(err)}`,
+        };
       }
     }
 
@@ -378,7 +410,7 @@
             ? Object.assign({}, obj.arguments)
             : {};
         const project = String(obj.project || args.project || '').trim();
-        if (args.project) delete args.project;
+        if (Object.prototype.hasOwnProperty.call(args, 'project')) delete args.project;
         return {
           valid: true,
           native: true,
@@ -607,18 +639,33 @@
       applied.push(`Thinking budget: ${val}`);
     }
 
-    // 3. Thinking level dropdown (Low / Medium / High) if present
+    // 3. Thinking level dropdown (Low / Medium / High) — supports native <select> and Angular Material <mat-select>
     const thinkSel = [...root.querySelectorAll('mat-select, select')].find(el => {
       if (el.closest('#rebound-aistudio-host') || !isVisible(el)) return false;
       const ctx = `${el.getAttribute('aria-label') || ''} ${(el.closest('div')?.textContent || '')}`;
       return /thinking\s*level/i.test(ctx);
     });
-    if (thinkSel && thinkSel.tagName === 'SELECT') {
-      const opt = [...thinkSel.options].find(o => o.value.toLowerCase().includes(profile.thinking) || o.textContent.toLowerCase().includes(profile.thinking));
-      if (opt) {
-        thinkSel.value = opt.value;
-        thinkSel.dispatchEvent(new Event('change', { bubbles: true }));
-        applied.push(`Thinking level: ${profile.thinking}`);
+    if (thinkSel) {
+      const targetLvl = String(profile.thinking || '').toLowerCase();
+      if (thinkSel.tagName === 'SELECT') {
+        const opt = [...thinkSel.options].find(o => o.value.toLowerCase().includes(targetLvl) || o.textContent.toLowerCase().includes(targetLvl));
+        if (opt) {
+          thinkSel.value = opt.value;
+          thinkSel.dispatchEvent(new Event('change', { bubbles: true }));
+          applied.push(`Thinking level: ${profile.thinking}`);
+        }
+      } else {
+        thinkSel.click();
+        await new Promise(r => setTimeout(r, 180));
+        const matOpts = [...root.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"]')].filter(isVisible);
+        const hit = matOpts.find(o => (o.textContent || '').trim().toLowerCase().includes(targetLvl));
+        if (hit) {
+          hit.click();
+          await new Promise(r => setTimeout(r, 120));
+          applied.push(`Thinking level: ${profile.thinking}`);
+        } else if (typeof KeyboardEvent === 'function') {
+          root.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        }
       }
     }
 
@@ -628,12 +675,29 @@
   /**
    * Installs a passive fetch/Response tee on AI Studio API responses to capture
    * real usageMetadata (token counts) and finishReason with zero impact on streaming.
+   * Also receives samples posted from the MV3 MAIN-world telemetry-main.js bridge.
    */
   function installPassiveNetworkTelemetry(onTelemetry) {
-    if (typeof window === 'undefined' || typeof window.fetch !== 'function') return false;
+    if (typeof window === 'undefined') return false;
     if (window.__reboundTelemetryInstalled) return true;
     window.__reboundTelemetryInstalled = true;
 
+    const emitFromRaw = rawText => {
+      if (typeof onTelemetry !== 'function' || !rawText) return;
+      const parsed = parseUsageTelemetry(rawText);
+      if (parsed) onTelemetry(parsed);
+    };
+
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('message', ev => {
+        if (!ev || ev.source !== window || !ev.data || ev.data.__reboundTelemetryBridge !== 1) return;
+        emitFromRaw(ev.data.rawText);
+      });
+    }
+
+    if (typeof window.fetch !== 'function' || window.__reboundTelemetryMainInstalled) return true;
+
+    const MAX_CAPTURE_CHARS = 512 * 1024;
     const origFetch = window.fetch.bind(window);
     window.fetch = function (...args) {
       const reqUrl = typeof args[0] === 'string'
@@ -642,14 +706,31 @@
       const isInteresting = /GenerateContent|CountTokens|alkalimakersuite|generativelanguage/i.test(reqUrl);
       const promise = origFetch(...args);
       if (isInteresting && typeof onTelemetry === 'function') {
-        promise.then(resp => {
+        promise.then(async resp => {
           try {
             if (!resp || !resp.clone || resp.bodyUsed) return;
             const cloned = resp.clone();
-            cloned.text().then(bodyText => {
-              const parsed = parseUsageTelemetry(bodyText);
-              if (parsed) onTelemetry(parsed);
-            }).catch(() => {});
+            if (cloned.body && typeof cloned.body.getReader === 'function' && typeof TextDecoder === 'function') {
+              const reader = cloned.body.getReader();
+              const decoder = new TextDecoder('utf-8', { fatal: false });
+              let buf = '';
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (value) {
+                  const chunk = decoder.decode(value, { stream: !done });
+                  buf += chunk;
+                  if (buf.length > MAX_CAPTURE_CHARS) buf = buf.slice(-MAX_CAPTURE_CHARS);
+                  if (/(?:usageMetadata|usage_metadata|finishReason)/i.test(chunk)) {
+                    emitFromRaw(buf.slice(-32768));
+                  }
+                }
+                if (done) break;
+              }
+              emitFromRaw(buf.slice(-65536));
+              return;
+            }
+            const bodyText = await cloned.text();
+            emitFromRaw(bodyText);
           } catch {
             // never disrupt page fetch
           }
