@@ -1,4 +1,4 @@
-# LLM Guide — Installing, Configuring, and Operating `rebound-mcp` (v3.20.1)
+# LLM Guide — Installing, Configuring, and Operating `rebound-mcp` (v3.21.0)
 
 Authoritative reference for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) delegated setup, configuration, verification, or project work through **`rebound-mcp`** (hardened MIT fork of `mrkaylabs/easy-mcp`). Compact index: [llms.txt](llms.txt).
 
@@ -38,7 +38,7 @@ Verify every **Done when** check from real command output, never by assumption.
 - **Windows:** download `rebound-mcp-windows-x64.exe` + `SHA256SUMS.txt` from GitHub Releases (or run `INSTALLER.cmd`).
 - **Build from source:** `cd rust && cargo build --release` (Debian/Ubuntu deps: `pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev bubblewrap`).
 
-**Done when:** `rebound-mcp --version` prints `rebound-mcp 3.20.1` (or `node --version` >= 18).
+**Done when:** `rebound-mcp --version` prints `rebound-mcp 3.21.0` (or `node --version` >= 18).
 
 ### Step 2 — Golden One-Shot Setup (`doctor` + `init`)
 

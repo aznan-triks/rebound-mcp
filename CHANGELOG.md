@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.21.0] - 2026-12-08
+
+### Improved
+
+**Plain words**:
+- **Streamlined 3-Tab Navigation (Session Integrated into Studio)**: removed the standalone **Session** top-level tab (`Alt+1..3` now covers **Projects**, **Studio**, **Settings**). Live permissions, session KPIs, running jobs, and connected AI sessions now live in a slide-over **Controls** drawer directly inside **Studio** (with an active/warning status dot on the topbar button). Recent agent calls are accessible directly in the Studio **Activity** inspector via a **Feed | Calls** toggle, and **Undo all** sits in the **Changes** inspector sub-bar. Embed widgets (`kpis`, `permissions`, `calls`) remain fully supported.
+- **Cleaner Projects Page**: moved the add/launch folder form into a collapsible **+ Add project** drawer (auto-opened when your project list is empty), separated search/filter/sort into a compact toolbar (hidden when fewer than 2 projects exist), and decluttered project cards by grouping secondary actions (Session & Controls, Restart, Settings, Open folder, Rename, Autostart, Pin/Unpin, Remove) into a `⋯` **More actions** menu while keeping primary actions (`Copy link`, `Studio`, `Stop` / `Start`, `Sandbox`) and `★` / `↻ auto` badges visible at a glance.
+- **Scroll Preservation & Version Alignment**: prevented scroll jumps when project cards or settings re-render, promoted the release series to minor version **`3.21.0`** (consolidating the feature additions accumulated since `3.20.0`), and synced all published documentation headers and the extension manifest to `3.21.0`.
+
+**Technical**:
+- Updated `interface/index.html`, `interface/app.js`, `interface/app.css`, `interface/textes.json` (`ORDRE_ONGLETS`, `ouvrirSeanceTiroir`, `setActiviteVue`, `ouvrirAjoutProjet`, `fermerMenusCartes`, `getScrollPanneauActif`/`restaurerScrollPanneau`/`preserverScrollPanneau`, `.proj-header`/`.proj-toolbar`/`.proj-add-drawer`, `.perm-more-pop`, `.studio-seance-drawer`, `.insp-subbar`, and modular embed widget rules).
+- Synced versions to `3.21.0` across `package.json`, `publish.json`, `rust/Cargo.toml`, `extensions/aistudio-bridge/manifest.json`, `extensions/aistudio-bridge/autocontinue.js`, and all 7 published docs (`README.md`, `LISEZ-MOI.txt`, `README-WINDOWS.txt`, `LLM-GUIDE.md`, `llms.txt`, `GUIDE-AGENT-bac-a-sable.md`, `extensions/aistudio-bridge/README.md`).
+
 ## [3.20.10] - 2026-12-08
 
 ### Improved

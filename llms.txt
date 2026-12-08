@@ -1,4 +1,4 @@
-# rebound-mcp (v3.20.1)
+# rebound-mcp (v3.21.0)
 
 > Hardened cross-platform Rust fork of `mrkaylabs/easy-mcp` (MIT) connecting local project folders to web and desktop AIs (Claude.ai, Claude Desktop, Claude Code, Gemini Web, Google AI Studio, Gemini CLI, ChatGPT, Mistral Le Chat, Perplexity, Cursor, VS Code, Codex) over standard MCP connectors — with or without Docker. Features Direct mode (`none`) and multi-engine sandboxes (`auto`, Docker, Podman, nerdctl, Linux `bwrap`, Windows WSL2+`bwrap`, custom CLI), native Solo/Multi Studio UI, 1-click Undo, multimodal `read_file` (images/audio/video/PDF), Google AI Studio Direct CDP bridge + 7-pillar Power Suite + Gemini Web Auto-Continuation, `rules.autoApproveRequests`, persistent LSP `code_intel`, per-session Git worktrees, custom config dir, Debug mode, 3-step Factory Reset, modular embed widgets, and an Agent Harness (`apply_patch`, `plan_manage`, `run_task`, `ext_search`/`ext_call`, OCR screenshot bridge, `/skills`).
 

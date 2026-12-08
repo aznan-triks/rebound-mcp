@@ -33,11 +33,6 @@
         <span data-t="ui.tab.studio">Studio</span>
         <span class="tab-dot" id="badge-studio" hidden></span>
       </button>
-      <button type="button" role="tab" data-onglet="seance" aria-selected="false">
-        <span class="tab-ico" aria-hidden="true">⚡</span>
-        <span data-t="ui.tab.session">Session</span>
-        <span class="tab-badge" id="badge-seance" hidden>0</span>
-      </button>
       <button type="button" role="tab" data-onglet="reglages" aria-selected="false">
         <span class="tab-ico" aria-hidden="true">⚙</span>
         <span data-t="ui.tab.settings">Settings</span>
@@ -109,20 +104,29 @@
   <!-- Dynamic modular composition grid (?modules=kpis,activity,terminal) -->
   <section class="embed-composer-grid" id="embed-composer-grid" hidden></section>
 
-  <!-- Projects: single project list first, compact add/launch bar below, and sandbox maintenance drawer -->
+  <!-- Projects: header with collapsible add drawer, unified project cards, and sandbox maintenance drawer -->
   <section class="panneau" data-panneau="lancer" hidden>
     <div class="sans-docker-bandeau" id="bandeau-sans-docker" hidden>
       <span data-t="ui.proj.nodocker_banner">No Docker installed? No problem: rebound-mcp works without Docker in Direct mode, or with Podman / nerdctl / WSL2.</span>
       <button type="button" class="mini-btn principal" id="btn-nodocker-guide" data-t="ui.proj.nodocker_btn">Open guide</button>
     </div>
     <div class="carte carte-permanentes" id="carte-permanentes">
-      <div class="entete-carte-inline">
-        <div class="perm-titre-wrap">
-          <h2 data-t="ui.proj.list_title">My projects</h2>
-          <span class="compte-pill" id="permanentes-compte">0</span>
-          <span class="proj-actifs-pill" id="projets-actifs-pill" hidden></span>
+      <div class="proj-header">
+        <div class="proj-header-top">
+          <div class="perm-titre-wrap">
+            <h2 data-t="ui.proj.list_title">My projects</h2>
+            <span class="compte-pill" id="permanentes-compte">0</span>
+            <span class="proj-actifs-pill" id="projets-actifs-pill" hidden></span>
+          </div>
+          <div class="proj-header-primary">
+            <button type="button" class="mini-btn" id="btn-proj-multi" hidden data-t="ui.proj.open_multi" data-t-title="ui.proj.open_multi_title" title="Open all running projects side by side in Studio (Ctrl+M)">✦ Multi Studio</button>
+            <button type="button" class="mini-btn" id="btn-perm-all" data-action="demarrer-toutes-permanentes" data-t="ui.perm.start_all" hidden>Start all</button>
+            <button type="button" class="mini-btn danger" id="btn-perm-stop-all" data-action="arreter-toutes-permanentes" data-t="ui.perm.stop_all" hidden>Stop all</button>
+            <button type="button" class="mini-btn principal" id="btn-toggle-ajout-projet" aria-expanded="false" aria-controls="carte-ajout-projet" data-t="ui.proj.add_toggle_btn">+ Add project</button>
+          </div>
         </div>
-        <div class="proj-entete-actions">
+        <div class="proj-toolbar" id="proj-toolbar">
+          <input type="search" id="filtre-projets" class="input-compact proj-search" hidden data-t-placeholder="ui.proj.filter_placeholder" placeholder="Filter projects…" autocomplete="off">
           <div class="seg-group" id="filtre-projets-etat" hidden role="group">
             <button type="button" class="mini-btn seg-btn" data-proj-filtre="tous" aria-pressed="true" data-t="ui.proj.filter_all">All</button>
             <button type="button" class="mini-btn seg-btn" data-proj-filtre="actifs" aria-pressed="false" data-t="ui.proj.filter_running">Active</button>
@@ -135,36 +139,38 @@
             <option value="port" data-t="ui.proj.sort_port">Sort: Port</option>
             <option value="ajout" data-t="ui.proj.sort_added">Sort: Added order</option>
           </select>
-          <input type="search" id="filtre-projets" class="input-compact" hidden data-t-placeholder="ui.proj.filter_placeholder" placeholder="Filter projects…" autocomplete="off">
-          <button type="button" class="mini-btn" id="btn-proj-multi" hidden data-t="ui.proj.open_multi" data-t-title="ui.proj.open_multi_title" title="Open all running projects side by side in Studio (Ctrl+M)">✦ Multi Studio</button>
-          <button type="button" class="mini-btn" id="btn-perm-all" data-action="demarrer-toutes-permanentes" data-t="ui.perm.start_all" hidden>Start all</button>
-          <button type="button" class="mini-btn danger" id="btn-perm-stop-all" data-action="arreter-toutes-permanentes" data-t="ui.perm.stop_all" hidden>Stop all</button>
         </div>
       </div>
-      <div class="liste-permanentes" id="liste-permanentes"></div>
-    </div>
 
-    <div class="carte carte-ajout-projet" id="carte-ajout-projet">
-      <h2 data-t="ui.proj.add_title">Add or launch a folder</h2>
-      <p class="aide doux instances-aide" data-t="ui.proj.add_hint">Add a folder to your projects (permanent MCP link …/name/mcp/…) or launch it once without saving it.</p>
-      <div class="perm-form perm-form-inputs">
-        <input id="perm-dos" type="text" autocomplete="off" data-t-placeholder="ui.perm.folder_placeholder" placeholder="Project folder path…">
-        <button type="button" id="parcourir-perm" data-t="ui.launch.browse">Browse…</button>
-        <div class="perm-slug-wrap">
-          <span class="perm-slug-prefix">/</span>
-          <input id="perm-slug" type="text" autocomplete="off" data-t-placeholder="ui.perm.slug_placeholder" placeholder="link-name (auto)">
+      <div class="carte-ajout-projet proj-add-drawer" id="carte-ajout-projet" hidden>
+        <div class="proj-add-head">
+          <div>
+            <h3 data-t="ui.proj.add_title">Add or launch a folder</h3>
+            <p class="aide doux instances-aide" data-t="ui.proj.add_hint">Add a folder to your projects (permanent MCP link …/name/mcp/…) or launch it once without saving it.</p>
+          </div>
+          <button type="button" class="mini-btn mini-ico" id="btn-fermer-ajout-projet" aria-label="Close">✕</button>
+        </div>
+        <div class="perm-form perm-form-inputs">
+          <input id="perm-dos" type="text" autocomplete="off" data-t-placeholder="ui.perm.folder_placeholder" placeholder="Project folder path…">
+          <button type="button" id="parcourir-perm" data-t="ui.launch.browse">Browse…</button>
+          <div class="perm-slug-wrap">
+            <span class="perm-slug-prefix">/</span>
+            <input id="perm-slug" type="text" autocomplete="off" data-t-placeholder="ui.perm.slug_placeholder" placeholder="link-name (auto)">
+          </div>
+        </div>
+        <div class="proj-form-actions">
+          <button type="button" class="principal" id="btn-ajouter-demarrer-perm" data-t="ui.proj.add_start_btn" data-t-title="ui.proj.add_start_title" title="Add this folder to permanent projects and start it right away">+ Add &amp; start</button>
+          <button type="button" id="btn-ajouter-perm" data-t="ui.proj.add_btn" data-t-title="ui.proj.add_only_title" title="Add this folder to permanent projects without starting it">+ Add</button>
+          <button type="button" id="btn-lancer-temp" data-action="simple" data-t="ui.proj.quick_temp" data-t-title="ui.proj.quick_temp_title" title="Start this folder now without saving it to permanent projects">⚡ Quick launch</button>
+          <button type="button" id="btn-lancer-sandbox" data-action="allumer" data-t="ui.proj.quick_sandbox" data-t-title="ui.proj.quick_sandbox_title" title="Launch this folder in the isolated Linux Docker container (safe shell + Drive sync)">🛡 Sandbox</button>
+        </div>
+        <div class="bloc-recents" id="bloc-favoris" hidden>
+          <span class="etiquette-section doux" data-t="ui.launch.favorites">Pinned folders</span>
+          <div class="puces-recents" id="favoris-chips"></div>
         </div>
       </div>
-      <div class="proj-form-actions">
-        <button type="button" class="principal" id="btn-ajouter-demarrer-perm" data-t="ui.proj.add_start_btn" data-t-title="ui.proj.add_start_title" title="Add this folder to permanent projects and start it right away">+ Add &amp; start</button>
-        <button type="button" id="btn-ajouter-perm" data-t="ui.proj.add_btn" data-t-title="ui.proj.add_only_title" title="Add this folder to permanent projects without starting it">+ Add</button>
-        <button type="button" id="btn-lancer-temp" data-action="simple" data-t="ui.proj.quick_temp" data-t-title="ui.proj.quick_temp_title" title="Start this folder now without saving it to permanent projects">⚡ Quick launch</button>
-        <button type="button" id="btn-lancer-sandbox" data-action="allumer" data-t="ui.proj.quick_sandbox" data-t-title="ui.proj.quick_sandbox_title" title="Launch this folder in the isolated Linux Docker container (safe shell + Drive sync)">🛡 Sandbox</button>
-      </div>
-      <div class="bloc-recents" id="bloc-favoris" hidden>
-        <span class="etiquette-section doux" data-t="ui.launch.favorites">Pinned folders</span>
-        <div class="puces-recents" id="favoris-chips"></div>
-      </div>
+
+      <div class="liste-permanentes" id="liste-permanentes"></div>
     </div>
 
     <details class="carte tiroir-outils">
@@ -257,6 +263,12 @@
             <button type="button" id="filmer-pause" hidden data-t="ui.studio.pause_record">Pause</button>
             <button type="button" id="filmer-stop" class="danger" data-t="ui.studio.stop_record">Stop</button>
           </div>
+
+          <button type="button" class="btn-toggle studio-seance-btn" id="studio-seance-btn" aria-expanded="false" aria-controls="studio-seance-drawer" data-t-title="ui.studio.session_drawer_title" title="Live permissions, session KPIs &amp; running jobs">
+            <span aria-hidden="true">⚡</span>
+            <span data-t="ui.studio.session_btn">Controls</span>
+            <span class="seance-btn-dot" id="studio-seance-dot" hidden aria-hidden="true"></span>
+          </button>
 
           <div class="studio-menu-wrap">
             <button type="button" class="btn-toggle" id="studio-menu-btn" aria-expanded="false" aria-haspopup="true" data-t="ui.studio.display_btn" data-t-title="ui.studio.display_menu" title="Display &amp; camera">⚙ Display</button>
@@ -433,7 +445,7 @@
                     <div class="mini-stat"><strong id="stat-modifies">0</strong><span data-t="ui.studio.stat_edited">Edited</span></div>
                     <div class="mini-stat"><strong id="stat-cmds">0</strong><span data-t="ui.studio.stat_cmds">Commands</span></div>
                   </div>
-                  <small class="doux" data-t="ui.studio.shortcuts_hint">Shortcuts: Ctrl+K (Palette) · Ctrl+P (Files) · Ctrl+B (Tree) · Ctrl+J (Terminal) · Alt+1..4</small>
+                  <small class="doux" data-t="ui.studio.shortcuts_hint">Shortcuts: Ctrl+K (Palette) · Ctrl+P (Files) · Ctrl+B (Tree) · Ctrl+J (Terminal) · Alt+1..3</small>
                 </div>
                 <div id="ed-code"></div>
               </div>
@@ -496,10 +508,38 @@
             </div>
 
             <div class="insp-panneau" data-insp-panneau="activite">
+              <div class="insp-subbar">
+                <div class="seg-group" role="group">
+                  <button type="button" class="mini-btn seg-btn" id="activite-vue-fil" aria-pressed="true" data-t="ui.studio.activity_feed">Feed</button>
+                  <button type="button" class="mini-btn seg-btn" id="activite-vue-appels" aria-pressed="false">
+                    <span data-t="ui.studio.activity_calls">Calls</span>
+                    <span class="compte-pill" id="appels-compte">0</span>
+                  </button>
+                </div>
+              </div>
               <div class="fil-liste" id="fil-liste"></div>
+              <div class="seance-bloc-appels insp-appels-wrap" id="bloc-seance-appels" hidden>
+                <div class="filtre-appels-barre">
+                  <div class="seg-group" role="group">
+                    <button type="button" class="mini-btn seg-btn" id="appels-tous" aria-pressed="true" data-t="ui.session.filter_all">All</button>
+                    <button type="button" class="mini-btn seg-btn" id="appels-erreurs" aria-pressed="false" data-t="ui.session.filter_errors">Errors</button>
+                    <button type="button" class="mini-btn seg-btn" id="appels-lecture" aria-pressed="false" data-t="ui.session.filter_read">Read</button>
+                    <button type="button" class="mini-btn seg-btn" id="appels-ecriture" aria-pressed="false" data-t="ui.session.filter_write">Write</button>
+                  </div>
+                  <div class="filtre-appels-row2">
+                    <input type="search" id="filtre-appels" class="input-compact" data-t-placeholder="ui.session.filter_placeholder" placeholder="Tool or path..." autocomplete="off">
+                    <button type="button" class="mini-btn" id="btn-export-appels" data-t="ui.session.export_calls" data-t-title="ui.session.export_calls_title" title="Download filtered call log as JSON">⬇ JSON</button>
+                  </div>
+                </div>
+                <ul class="details liste-appels" id="mcp-appels"></ul>
+              </div>
             </div>
 
             <div class="insp-panneau" data-insp-panneau="changements" hidden>
+              <div class="insp-subbar insp-chg-bar" id="insp-chg-bar" hidden>
+                <span class="doux" data-t="ui.session.changes">Recent file changes</span>
+                <button type="button" class="mini-btn danger" id="btn-annuler-tout" hidden data-t="ui.session.undo_all" data-t-title="ui.session.undo_all_title" title="Undo all recent file changes in reverse order">↩ Undo all</button>
+              </div>
               <div class="chg-liste" id="chg-liste"></div>
             </div>
           </aside>
@@ -540,141 +580,102 @@
       <!-- Autonomous multi-agent cursors & click ripples (living Studio) -->
       <div class="agent-curseurs" id="agent-curseurs" aria-hidden="true"></div>
       <div class="agent-ondes" id="agent-ondes" aria-hidden="true"></div>
-    </div>
-  </section>
 
-  <!-- Session: KPIs, live permissions, jobs, history -->
-  <section class="panneau" data-panneau="seance" hidden>
-    <div class="sans-mcp carte vide-carte">
-      <div class="vide-ico" aria-hidden="true">⚡</div>
-      <h2 data-t="ui.empty.title">rebound-mcp is stopped</h2>
-      <p class="doux" data-t="ui.studio.no_mcp">No active project: start one in the "Projects" tab.</p>
-      <div class="vide-quick-wrap" data-vide-quick hidden>
-        <small class="doux" data-t="ui.empty.quick_start">Or start a project directly:</small>
-        <div class="vide-quick-list"></div>
-      </div>
-      <button type="button" class="principal" data-aller="lancer" data-t="ui.empty.go_launch">Open Projects</button>
-    </div>
+      <!-- Integrated Session & Live Controls drawer (replaces former standalone Session tab) -->
+      <div class="studio-seance-backdrop" id="studio-seance-backdrop" hidden></div>
+      <aside class="studio-seance-drawer" id="studio-seance-drawer" hidden role="dialog" aria-labelledby="studio-seance-titre">
+        <div class="studio-seance-head">
+          <div class="studio-seance-head-left">
+            <h2 id="studio-seance-titre" data-t="ui.studio.session_drawer_heading">Session &amp; Live Controls</h2>
+            <span class="health-pill ok" id="seance-health-pill">
+              <span class="pill-dot" aria-hidden="true"></span>
+              <span id="seance-health-txt">-</span>
+            </span>
+          </div>
+          <button type="button" class="mini-btn mini-ico" id="studio-seance-fermer" aria-label="Close">✕</button>
+        </div>
+        <div class="studio-seance-body">
+          <div class="kpi-grille kpi-grille-compact" id="mcp-kpis">
+            <div class="kpi-carte">
+              <div class="kpi-top-row">
+                <span class="kpi-label doux" data-t="ui.session.kpi_folder">Active folder</span>
+                <button type="button" class="mini-btn mini-ico" id="kpi-ouvrir-dos" data-t-title="ui.launch.open_folder" title="Open folder">📂</button>
+              </div>
+              <strong class="kpi-val" id="kpi-dossier">-</strong>
+              <small class="kpi-sub doux" id="kpi-mode"></small>
+            </div>
+            <div class="kpi-carte" id="kpi-carte-tunnel">
+              <div class="kpi-top-row">
+                <span class="kpi-label doux" data-t="ui.session.kpi_tunnel">Tunnel</span>
+                <button type="button" class="mini-btn" id="kpi-copier-lien" data-action="lien" data-t="ui.integrate.copy" hidden>Copy</button>
+              </div>
+              <strong class="kpi-val" id="kpi-tunnel">-</strong>
+              <small class="kpi-sub doux" id="kpi-lien"></small>
+            </div>
+            <div class="kpi-carte">
+              <span class="kpi-label doux" data-t="ui.session.kpi_uptime">Uptime</span>
+              <strong class="kpi-val" id="kpi-duree">-</strong>
+            </div>
+            <div class="kpi-carte">
+              <span class="kpi-label doux" data-t="ui.session.kpi_calls">Calls</span>
+              <strong class="kpi-val" id="kpi-appels">0</strong>
+              <small class="kpi-sub doux" id="kpi-erreurs"></small>
+              <div class="kpi-ratio-track" id="kpi-ratio-track" hidden>
+                <span class="kpi-ratio-ok" id="kpi-ratio-ok"></span>
+                <span class="kpi-ratio-err" id="kpi-ratio-err"></span>
+              </div>
+            </div>
+          </div>
 
-    <div class="si-mcp seance-wrap">
-      <div class="seance-health-bar">
-        <span class="health-pill ok" id="seance-health-pill">
-          <span class="pill-dot" aria-hidden="true"></span>
-          <span id="seance-health-txt">-</span>
-        </span>
-      </div>
-      <div class="kpi-grille" id="mcp-kpis">
-        <div class="kpi-carte">
-          <div class="kpi-top-row">
-            <span class="kpi-label doux" data-t="ui.session.kpi_folder">Active folder</span>
-            <button type="button" class="mini-btn mini-ico" id="kpi-ouvrir-dos" data-t-title="ui.launch.open_folder" title="Open folder">📂</button>
-          </div>
-          <strong class="kpi-val" id="kpi-dossier">-</strong>
-          <small class="kpi-sub doux" id="kpi-mode"></small>
-        </div>
-        <div class="kpi-carte" id="kpi-carte-tunnel">
-          <div class="kpi-top-row">
-            <span class="kpi-label doux" data-t="ui.session.kpi_tunnel">Tunnel</span>
-            <button type="button" class="mini-btn" id="kpi-copier-lien" data-action="lien" data-t="ui.integrate.copy" hidden>Copy</button>
-          </div>
-          <strong class="kpi-val" id="kpi-tunnel">-</strong>
-          <small class="kpi-sub doux" id="kpi-lien"></small>
-        </div>
-        <div class="kpi-carte">
-          <span class="kpi-label doux" data-t="ui.session.kpi_uptime">Uptime</span>
-          <strong class="kpi-val" id="kpi-duree">-</strong>
-        </div>
-        <div class="kpi-carte">
-          <span class="kpi-label doux" data-t="ui.session.kpi_calls">Calls</span>
-          <strong class="kpi-val" id="kpi-appels">0</strong>
-          <small class="kpi-sub doux" id="kpi-erreurs"></small>
-          <div class="kpi-ratio-track" id="kpi-ratio-track" hidden>
-            <span class="kpi-ratio-ok" id="kpi-ratio-ok"></span>
-            <span class="kpi-ratio-err" id="kpi-ratio-err"></span>
-          </div>
-        </div>
-      </div>
-
-      <div class="grille-2" id="seance-grille">
-        <div class="carte" id="carte-seance-perms">
-          <h2 data-t="ui.session.permissions">Live permissions</h2>
-          <div class="ligne ligne-toggle ligne-info" id="ligne-lecture">
-            <label for="mcp-lecture" data-t="ui.session.read_only">Read-only</label>
-            <input type="checkbox" class="interrupteur" id="mcp-lecture" data-mcp="readOnly">
-            <span></span>
-            <p class="aide doux" data-t="ui.session.read_only_help">The agent reads without modifying anything.</p>
-          </div>
-          <div class="ligne ligne-toggle ligne-warn" id="ligne-shell">
-            <label for="mcp-shell" data-t="ui.session.shell">Commands (shell)</label>
-            <input type="checkbox" class="interrupteur" id="mcp-shell" data-mcp="disableShell" data-inverse="1">
-            <span></span>
-            <p class="aide doux" data-t="ui.session.shell_help">Always enabled inside the sandbox (isolated).</p>
-          </div>
-          <div class="ligne ligne-toggle ligne-danger" id="ligne-hors">
-            <label for="mcp-hors" data-t="ui.session.skip_jail">Leave folder</label>
-            <input type="checkbox" class="interrupteur" id="mcp-hors" data-mcp="skipJail">
-            <span></span>
-            <p class="aide doux" data-t="ui.session.skip_jail_help">Dangerous: the agent can access the whole computer. Applies to this session only.</p>
-          </div>
-          <div class="ligne ligne-toggle ligne-warn" id="ligne-reseau">
-            <label for="mcp-reseau" data-t="ui.session.private_net">Local network (fetch_url)</label>
-            <input type="checkbox" class="interrupteur" id="mcp-reseau" data-mcp="allowPrivateNetwork">
-            <span></span>
-            <p class="aide doux" data-t="ui.session.private_net_help">Allow HTTP/HTTPS requests to LAN IPs (192.168.x.x, localhost, Tailscale).</p>
-          </div>
-          <div class="ligne ligne-toggle ligne-info" id="ligne-auto-approve">
-            <label for="mcp-auto-approve" data-t="ui.session.auto_approve">Auto-approve requests</label>
-            <select id="mcp-auto-approve" class="input-compact" data-mcp-select="autoApproveRequests">
-              <option value="off" data-t="cfg.auto_approve.off">Manual (ask for every request)</option>
-              <option value="safe" data-t="cfg.auto_approve.safe">Smart (read-only tools, safe folders, declared tasks)</option>
-              <option value="session" data-t="cfg.auto_approve.session">Auto for this session (respects blocked paths &amp; deny)</option>
-            </select>
-            <span></span>
-            <p class="aide doux" data-t="ui.session.auto_approve_help">Automatically accepts agent access requests for this session without modifying permanent rules.</p>
-          </div>
-          <div class="section-titre-badge">
-            <h3 data-t="ui.session.jobs">Running jobs</h3>
-            <span class="compte-pill" id="taches-compte">0</span>
-          </div>
-          <ul class="details liste-actions" id="mcp-taches"></ul>
-          <div class="section-titre-badge">
-            <h3 data-t="ui.session.sessions_title">Connected AI sessions</h3>
-            <span class="compte-pill" id="sessions-compte">0</span>
-          </div>
-          <div class="liste-sessions" id="mcp-sessions"></div>
-        </div>
-
-        <div class="carte" id="carte-seance-historique">
-          <h2 data-t="ui.session.history">History</h2>
-          <div class="seance-bloc-changements" id="bloc-seance-changements">
+          <div class="carte studio-seance-perms-card" id="carte-seance-perms">
+            <h3 data-t="ui.session.permissions">Live permissions</h3>
+            <div class="ligne ligne-toggle ligne-info" id="ligne-lecture">
+              <label for="mcp-lecture" data-t="ui.session.read_only">Read-only</label>
+              <input type="checkbox" class="interrupteur" id="mcp-lecture" data-mcp="readOnly">
+              <span></span>
+              <p class="aide doux" data-t="ui.session.read_only_help">The agent reads without modifying anything.</p>
+            </div>
+            <div class="ligne ligne-toggle ligne-warn" id="ligne-shell">
+              <label for="mcp-shell" data-t="ui.session.shell">Commands (shell)</label>
+              <input type="checkbox" class="interrupteur" id="mcp-shell" data-mcp="disableShell" data-inverse="1">
+              <span></span>
+              <p class="aide doux" data-t="ui.session.shell_help">Always enabled inside the sandbox (isolated).</p>
+            </div>
+            <div class="ligne ligne-toggle ligne-danger" id="ligne-hors">
+              <label for="mcp-hors" data-t="ui.session.skip_jail">Leave folder</label>
+              <input type="checkbox" class="interrupteur" id="mcp-hors" data-mcp="skipJail">
+              <span></span>
+              <p class="aide doux" data-t="ui.session.skip_jail_help">Dangerous: the agent can access the whole computer. Applies to this session only.</p>
+            </div>
+            <div class="ligne ligne-toggle ligne-warn" id="ligne-reseau">
+              <label for="mcp-reseau" data-t="ui.session.private_net">Local network (fetch_url)</label>
+              <input type="checkbox" class="interrupteur" id="mcp-reseau" data-mcp="allowPrivateNetwork">
+              <span></span>
+              <p class="aide doux" data-t="ui.session.private_net_help">Allow HTTP/HTTPS requests to LAN IPs (192.168.x.x, localhost, Tailscale).</p>
+            </div>
+            <div class="ligne ligne-toggle ligne-info" id="ligne-auto-approve">
+              <label for="mcp-auto-approve" data-t="ui.session.auto_approve">Auto-approve requests</label>
+              <select id="mcp-auto-approve" class="input-compact" data-mcp-select="autoApproveRequests">
+                <option value="off" data-t="cfg.auto_approve.off">Manual (ask for every request)</option>
+                <option value="safe" data-t="cfg.auto_approve.safe">Smart (read-only tools, safe folders, declared tasks)</option>
+                <option value="session" data-t="cfg.auto_approve.session">Auto for this session (respects blocked paths &amp; deny)</option>
+              </select>
+              <span></span>
+              <p class="aide doux" data-t="ui.session.auto_approve_help">Automatically accepts agent access requests for this session without modifying permanent rules.</p>
+            </div>
             <div class="section-titre-badge">
-              <h3 data-t="ui.session.changes">Recent file changes</h3>
-              <span class="compte-pill" id="changements-compte">0</span>
-              <button type="button" class="mini-btn danger" id="btn-annuler-tout" hidden data-t="ui.session.undo_all" data-t-title="ui.session.undo_all_title" title="Undo all recent file changes in reverse order">↩ Undo all</button>
+              <h3 data-t="ui.session.jobs">Running jobs</h3>
+              <span class="compte-pill" id="taches-compte">0</span>
             </div>
-            <ul class="details liste-actions" id="mcp-changements"></ul>
-          </div>
-          <div class="seance-bloc-appels" id="bloc-seance-appels">
-            <div class="entete-filtre-appels">
-              <div class="perm-titre-wrap">
-                <h3 data-t="ui.session.calls">Recent agent calls</h3>
-                <span class="compte-pill" id="appels-compte">0</span>
-              </div>
-              <div class="filtre-appels-barre">
-                <div class="seg-group" role="group">
-                  <button type="button" class="mini-btn seg-btn" id="appels-tous" aria-pressed="true" data-t="ui.session.filter_all">All</button>
-                  <button type="button" class="mini-btn seg-btn" id="appels-erreurs" aria-pressed="false" data-t="ui.session.filter_errors">Errors</button>
-                  <button type="button" class="mini-btn seg-btn" id="appels-lecture" aria-pressed="false" data-t="ui.session.filter_read">Read</button>
-                  <button type="button" class="mini-btn seg-btn" id="appels-ecriture" aria-pressed="false" data-t="ui.session.filter_write">Write</button>
-                </div>
-                <input type="search" id="filtre-appels" class="input-compact" data-t-placeholder="ui.session.filter_placeholder" placeholder="Tool or path..." autocomplete="off">
-                <button type="button" class="mini-btn" id="btn-export-appels" data-t="ui.session.export_calls" data-t-title="ui.session.export_calls_title" title="Download filtered call log as JSON">⬇ JSON</button>
-              </div>
+            <ul class="details liste-actions" id="mcp-taches"></ul>
+            <div class="section-titre-badge">
+              <h3 data-t="ui.session.sessions_title">Connected AI sessions</h3>
+              <span class="compte-pill" id="sessions-compte">0</span>
             </div>
-            <ul class="details liste-appels" id="mcp-appels"></ul>
+            <div class="liste-sessions" id="mcp-sessions"></div>
           </div>
         </div>
-      </div>
+      </aside>
     </div>
   </section>
 
@@ -1174,7 +1175,7 @@
       <li><kbd>Ctrl+K</kbd> <span data-t="ui.shortcuts.palette">Open universal command palette</span></li>
       <li><kbd>Ctrl+P</kbd> <span data-t="ui.shortcuts.quick_open">Quick-open any project file (Studio)</span></li>
       <li><kbd>?</kbd> <span data-t="ui.shortcuts.help_open">Show this shortcuts dialog</span></li>
-      <li><kbd>Alt+1..4</kbd> <span data-t="ui.shortcuts.tabs">Switch tab (Projects -&gt; Settings)</span></li>
+      <li><kbd>Alt+1..3</kbd> <span data-t="ui.shortcuts.tabs">Switch tab (Projects -&gt; Settings)</span></li>
       <li><kbd>Ctrl+M</kbd> <span data-t="ui.shortcuts.multi">Toggle Multi-Studio grid (2+ active projects)</span></li>
       <li><kbd>Alt+↑ / ↓</kbd> <span data-t="ui.shortcuts.hunks">Jump to previous / next diff change (Studio)</span></li>
       <li><kbd>Alt+D</kbd> <span data-t="ui.shortcuts.diff_mode">Switch Diff / Code view (Studio)</span></li>

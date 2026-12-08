@@ -1,4 +1,4 @@
-rebound-mcp -- WINDOWS QUICK GUIDE (v3.20.1)
+rebound-mcp -- WINDOWS QUICK GUIDE (v3.21.0)
 ============================================
 
 What rebound-mcp does

@@ -38,6 +38,30 @@ if (/^#[0-9a-f]{3,8}$/i.test(URL_ACCENT)) {
   document.documentElement.style.setProperty('--pri-fond', URL_ACCENT);
   document.documentElement.style.setProperty('--pri-bord', URL_ACCENT);
 }
+
+function getScrollPanneauActif() {
+  const pan = document.querySelector('.panneau:not([hidden])');
+  if (pan && pan.scrollHeight > pan.clientHeight + 2) return { el: pan, top: pan.scrollTop };
+  return { el: window, top: window.scrollY || document.documentElement.scrollTop || 0 };
+}
+function restaurerScrollPanneau(snap) {
+  if (!snap) return;
+  const apply = () => {
+    if (snap.el === window) window.scrollTo(0, snap.top);
+    else if (snap.el && snap.el.isConnected) snap.el.scrollTop = snap.top;
+  };
+  apply();
+  requestAnimationFrame(apply);
+}
+function preserverScrollPanneau(fn) {
+  const snap = getScrollPanneauActif();
+  const res = fn();
+  if (res && typeof res.then === 'function') {
+    return res.finally(() => restaurerScrollPanneau(snap));
+  }
+  restaurerScrollPanneau(snap);
+  return res;
+}
 if (/^\d+(px|rem|em|%)$/.test(URL_RADIUS)) {
   document.documentElement.style.setProperty('--embed-radius', URL_RADIUS);
   document.documentElement.style.setProperty('--carte-rayon', URL_RADIUS);
@@ -899,8 +923,27 @@ function afficherDirect(m) {
 }
 
 // ---- Tabs, keyboard shortcuts, in-window fullscreen, recording ----
-const ORDRE_ONGLETS = ['lancer', 'studio', 'seance', 'reglages'];
+const ORDRE_ONGLETS = ['lancer', 'studio', 'reglages'];
 let ongletActuel = localStorage.getItem('onglet') || '';
+function fermerMenusCartes(saufPop = null) {
+  for (const pop of document.querySelectorAll('.perm-more-pop:not([hidden])')) {
+    if (pop === saufPop) continue;
+    pop.hidden = true;
+    const wrap = pop.closest('.perm-more-wrap');
+    wrap?.querySelector('.perm-more-btn')?.setAttribute('aria-expanded', 'false');
+    pop.closest('.perm-card')?.classList.remove('menu-ouvert');
+  }
+}
+function ouvrirSeanceTiroir(ouvert = true) {
+  const drawer = $('#studio-seance-drawer');
+  const backdrop = $('#studio-seance-backdrop');
+  const btn = $('#studio-seance-btn');
+  if (!drawer) return;
+  if (ouvert) fermerTousMenus('seance-drawer');
+  drawer.hidden = !ouvert;
+  if (backdrop) backdrop.hidden = !ouvert;
+  btn?.setAttribute('aria-expanded', String(!!ouvert));
+}
 function fermerTousMenus(sauf = '') {
   if (sauf !== 'instances' && $('#instances-menu-pop') && !$('#instances-menu-pop').hidden) {
     $('#instances-menu-pop').hidden = true;
@@ -915,6 +958,10 @@ function fermerTousMenus(sauf = '') {
     agPop.hidden = true;
     $('#sessions-pilules .sessions-menu-btn')?.setAttribute('aria-expanded', 'false');
   }
+  if (sauf !== 'perm-more') fermerMenusCartes();
+  if (sauf !== 'seance-drawer' && $('#studio-seance-drawer') && !$('#studio-seance-drawer').hidden) {
+    ouvrirSeanceTiroir(false);
+  }
 }
 function positionnerPopover(pop) {
   if (!pop || pop.hidden) return;
@@ -928,10 +975,12 @@ function positionnerPopover(pop) {
 }
 
 function ouvrirOnglet(nom, memoriserChoix = true) {
-  fermerTousMenus();
+  const wantSeance = nom === 'seance';
   const wantCredits = nom === 'credits';
+  if (wantSeance) nom = 'studio';
   if (wantCredits) nom = 'reglages';
   if (!ORDRE_ONGLETS.includes(nom)) nom = 'lancer';
+  fermerTousMenus(wantSeance ? 'seance-drawer' : '');
   ongletActuel = nom;
   document.body.classList.toggle('vue-studio', nom === 'studio');
   for (const b of document.querySelectorAll('[data-onglet]')) b.setAttribute('aria-selected', b.dataset.onglet === nom);
@@ -939,6 +988,9 @@ function ouvrirOnglet(nom, memoriserChoix = true) {
   if (memoriserChoix) {
     localStorage.setItem('onglet', nom);
     sauverPrefs({ activeTab: nom });
+  }
+  if (wantSeance) {
+    ouvrirSeanceTiroir(true);
   }
   if (wantCredits && typeof selectSettingsCategory === 'function') {
     selectSettingsCategory('diagnostics', { clearSearch: true, scrollTop: false });
@@ -970,6 +1022,8 @@ addEventListener('keydown', e => {
     if ($('#modal-sans-bac') && !$('#modal-sans-bac').hidden) { $('#modal-sans-bac').hidden = true; return; }
     if ($('#modal-integrer') && !$('#modal-integrer').hidden) { $('#modal-integrer').hidden = true; return; }
     if ($('#modal-raccourcis') && !$('#modal-raccourcis').hidden) { $('#modal-raccourcis').hidden = true; return; }
+    if ($('#studio-seance-drawer') && !$('#studio-seance-drawer').hidden) { ouvrirSeanceTiroir(false); $('#studio-seance-btn')?.focus({ preventScroll: true }); return; }
+    if (document.querySelector('.perm-more-pop:not([hidden])')) { fermerMenusCartes(); return; }
     if ($('#instances-menu-pop') && !$('#instances-menu-pop').hidden) { fermerTousMenus(); $('#btn-instances-menu')?.focus(); return; }
     const agPop = $('#sessions-pilules .sessions-menu-pop');
     if (agPop && !agPop.hidden) { fermerTousMenus(); $('#sessions-pilules .sessions-menu-btn')?.focus(); return; }
@@ -993,7 +1047,7 @@ addEventListener('keydown', e => {
     pleinEcran(!document.body.classList.contains('plein'));
     return;
   }
-  if (e.altKey && !e.ctrlKey && !e.shiftKey && /^[1-4]$/.test(e.key)) {
+  if (e.altKey && !e.ctrlKey && !e.shiftKey && /^[1-3]$/.test(e.key)) {
     e.preventDefault();
     ouvrirOnglet(ORDRE_ONGLETS[Number(e.key) - 1]);
   }
@@ -6690,7 +6744,7 @@ function afficherMcp(m) {
   mcpEtaitEnMarche = !!m.enMarche;
   if (typeof majEmbedMiniBar === 'function') majEmbedMiniBar(m);
 
-  const badgeSeance = $('#badge-seance');
+  const badgeSeanceDot = $('#studio-seance-dot');
   const badgeProjets = $('#badge-projets');
   const instBarre = $('#instances-barre'), instPop = $('#instances-menu-pop'), singleLbl = $('#inst-single-label'), countPill = $('#inst-count-pill'), sessPilules = $('#sessions-pilules');
   const insts = m.instances || [];
@@ -6711,7 +6765,7 @@ function afficherMcp(m) {
       btnLien.disabled = true;
       btnLien.title = t('ui.link.not_ready');
     }
-    badgeSeance.hidden = true;
+    if (badgeSeanceDot) badgeSeanceDot.hidden = true;
     $('#badge-studio').hidden = true;
     if ($('#barre-tunnel-pill')) $('#barre-tunnel-pill').hidden = true;
     if ($('#barre-agents-pill')) $('#barre-agents-pill').hidden = true;
@@ -6889,8 +6943,12 @@ function afficherMcp(m) {
     btnLien.disabled = !lienOk;
     btnLien.title = lienOk ? '' : (m.tunnelErreur || t('ui.link.not_ready'));
   }
-  badgeSeance.textContent = String(m.appels);
-  badgeSeance.hidden = !m.appels;
+  if (badgeSeanceDot) {
+    const hasSpecial = !!m.lectureSeule || (!m.sandbox && !!m.shell) || !!m.horsDossier || !!m.reseauLocal || (m.autoApproveRequests && m.autoApproveRequests !== 'off') || (m.taches && m.taches.length > 0);
+    const hasWarn = (!m.sandbox && !!m.shell) || !!m.horsDossier || (m.autoApproveRequests === 'session') || Number(m.erreurs) > 0;
+    badgeSeanceDot.hidden = !hasSpecial && !hasWarn;
+    badgeSeanceDot.classList.toggle('warn', hasWarn);
+  }
 
   // Session KPIs
   $('#kpi-dossier').textContent = nomDossier(m.dossier);
@@ -6981,12 +7039,15 @@ function afficherMcp(m) {
     $('#btn-annuler-tout').hidden = activeChangesCount < 2;
     $('#btn-annuler-tout').dataset.count = String(activeChangesCount);
   }
+  if ($('#insp-chg-bar')) {
+    $('#insp-chg-bar').hidden = activeChangesCount < 2;
+  }
   majTitreFenetre();
   evaluerAlertesBlocage(m);
 
   const ulTaches = $('#mcp-taches');
   const sigTaches = m.taches.map(j => `${j.id}:${j.commande}`).join('|') + '|' + langue;
-  if (ulTaches.dataset.sig !== sigTaches) {
+  if (ulTaches && ulTaches.dataset.sig !== sigTaches) {
     ulTaches.dataset.sig = sigTaches;
     ulTaches.replaceChildren(...(m.taches.length ? m.taches.map(job => {
       const l = li(''); const sp = Object.assign(document.createElement('span'), { textContent: job.commande });
@@ -7000,23 +7061,25 @@ function afficherMcp(m) {
   }
 
   const ulChg = $('#mcp-changements');
-  const sigChg = m.changements.map(c => `${c.id}:${c.annule ? 1 : 0}:${c.heure}:${c.resume}`).join('|') + '|' + langue;
-  if (ulChg.dataset.sig !== sigChg) {
-    ulChg.dataset.sig = sigChg;
-    ulChg.replaceChildren(...(m.changements.length ? m.changements.map(c => {
-      const l = li('', c.annule ? 'doux' : '');
-      const sp = Object.assign(document.createElement('span'), { textContent: `${c.heure} #${c.id} ${c.resume}${c.annule ? t('ui.session.undone') : ''}` });
-      l.append(sp);
-      if (!c.annule) {
-        const b = Object.assign(document.createElement('button'), { type: 'button', textContent: t('ui.session.undo') });
-        b.addEventListener('click', () => avecChargement(b, async () => {
-          const r = await api('mcp-annuler', { id: c.id, port: instancePort }).catch(e => ({ ok: false, message: e.message }));
-          toast(r.message, !r.ok); await sonder();
-        }));
-        l.append(b);
-      }
-      return l;
-    }) : [li(t('ui.session.none_yet'), 'doux')]));
+  if (ulChg) {
+    const sigChg = m.changements.map(c => `${c.id}:${c.annule ? 1 : 0}:${c.heure}:${c.resume}`).join('|') + '|' + langue;
+    if (ulChg.dataset.sig !== sigChg) {
+      ulChg.dataset.sig = sigChg;
+      ulChg.replaceChildren(...(m.changements.length ? m.changements.map(c => {
+        const l = li('', c.annule ? 'doux' : '');
+        const sp = Object.assign(document.createElement('span'), { textContent: `${c.heure} #${c.id} ${c.resume}${c.annule ? t('ui.session.undone') : ''}` });
+        l.append(sp);
+        if (!c.annule) {
+          const b = Object.assign(document.createElement('button'), { type: 'button', textContent: t('ui.session.undo') });
+          b.addEventListener('click', () => avecChargement(b, async () => {
+            const r = await api('mcp-annuler', { id: c.id, port: instancePort }).catch(e => ({ ok: false, message: e.message }));
+            toast(r.message, !r.ok); await sonder();
+          }));
+          l.append(b);
+        }
+        return l;
+      }) : [li(t('ui.session.none_yet'), 'doux')]));
+    }
   }
 
   afficherDirect(m);
@@ -7075,6 +7138,17 @@ function slugifierDossier(chemin) {
 const PROJ_TRIS = ['actif', 'nom-asc', 'nom-desc', 'port', 'ajout'];
 let projEtatFiltre = 'tous';
 let projTri = PROJ_TRIS.includes(localStorage.getItem('proj_tri')) ? localStorage.getItem('proj_tri') : 'actif';
+let ajoutProjetTouched = false;
+function ouvrirAjoutProjet(ouvert = true, focusChamp = true) {
+  const box = $('#carte-ajout-projet');
+  const btn = $('#btn-toggle-ajout-projet');
+  if (!box) return;
+  box.hidden = !ouvert;
+  btn?.setAttribute('aria-expanded', String(!!ouvert));
+  if (ouvert && focusChamp) {
+    requestAnimationFrame(() => $('#perm-dos')?.focus({ preventScroll: true }));
+  }
+}
 function majCartePermanentes(perms, insts = [], actifPort = 0) {
   const cont = $('#liste-permanentes'), cpt = $('#permanentes-compte');
   const actifsPill = $('#projets-actifs-pill'), btnMulti = $('#btn-proj-multi');
@@ -7201,6 +7275,14 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
     if (filtreEl.hidden && filtreEl.value) filtreEl.value = '';
   }
 
+  const toolbarEl = $('#proj-toolbar');
+  if (toolbarEl) {
+    toolbarEl.hidden = entries.length < 2;
+  }
+  const ajoutCard = $('#carte-ajout-projet');
+  if (ajoutCard && !ajoutProjetTouched && entries.length === 0) {
+    ouvrirAjoutProjet(true, false);
+  }
   const q = (filtreEl && !filtreEl.hidden ? filtreEl.value : '').trim().toLowerCase();
   const visibles = entries.filter(e => {
     if (projEtatFiltre === 'actifs' && !e.actif) return false;
@@ -7214,8 +7296,10 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
   const sig = visibles.map(e => `${e.key}:${e.slug}:${e.dossier}:${e.port}:${e.actif ? 1 : 0}:${e.isSandbox ? 1 : 0}:${e.isSelected ? 1 : 0}:${e.tunnelOk ? 1 : 0}:${e.tunnelRepairing ? 1 : 0}:${e.linkReady ? 1 : 0}:${e.autostart ? 1 : 0}:${e.lienApercu}:${e.overrideCount}:${(e.overrideBadges || []).join(',')}:${e.gitBranch}:${favNormSet.has(normPath(e.dossier)) ? 1 : 0}`).join('|') + '|' + (sandboxCanStart ? 1 : 0) + '|' + q + '|' + projEtatFiltre + '|' + projTri + '|' + langue + '|' + transSig;
   if (cont.dataset.sig === sig) return;
   cont.dataset.sig = sig;
+  const scrollSnap = getScrollPanneauActif();
   if (!visibles.length) {
     cont.replaceChildren(Object.assign(document.createElement('p'), { className: 'doux perm-vide', textContent: (q || projEtatFiltre !== 'tous') ? t('ui.settings.no_match') : t('ui.proj.empty') }));
+    restaurerScrollPanneau(scrollSnap);
     return;
   }
   const setCardTransition = (key, phase) => {
@@ -7336,18 +7420,28 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
     const mainActs = Object.assign(document.createElement('div'), { className: 'perm-foot-main' });
     const utilActs = Object.assign(document.createElement('div'), { className: 'perm-foot-utils' });
 
-    const bOpen = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '📂', title: t('ui.launch.open_folder') });
-    bOpen.addEventListener('click', () => avecChargement(bOpen, async () => {
-      const r = await api('action', { nom: 'ouvrir-dossier', dossier: p.dossier }).catch(e => ({ ok: false, message: e.message }));
-      toast(r.message, !r.ok);
-    }));
-    const bCfg = Object.assign(document.createElement('button'), {
-      type: 'button',
-      className: 'mini-btn mini-ico',
-      textContent: t('ui.proj.settings_btn'),
-      title: t('ui.proj.settings_title')
-    });
-    bCfg.addEventListener('click', () => ouvrirReglagesProjet(p.dossier));
+    const estFav = favNormSet.has(normPath(p.dossier));
+    if (estFav) {
+      tags.append(Object.assign(document.createElement('span'), { className: 'badge-mode badge-fav-pin', textContent: '★', title: t('ui.launch.favorites') }));
+    }
+    if (p.isPerm && p.autostart) {
+      tags.append(Object.assign(document.createElement('span'), { className: 'badge-mode badge-auto-tag', textContent: '↻ ' + t('ui.proj.auto_badge'), title: t('ui.perm.auto_title') }));
+    }
+
+    const menuItems = [];
+    const addMenuBtn = (ico, label, cls, onClick) => {
+      const btn = Object.assign(document.createElement('button'), { type: 'button', className: 'perm-more-item' + (cls ? ' ' + cls : ''), role: 'menuitem' });
+      btn.append(
+        Object.assign(document.createElement('span'), { className: 'perm-more-ico', textContent: ico }),
+        Object.assign(document.createElement('span'), { textContent: label })
+      );
+      btn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        fermerMenusCartes();
+        onClick(btn);
+      });
+      menuItems.push(btn);
+    };
 
     if (p.actif) {
       const bCopy = Object.assign(document.createElement('button'), {
@@ -7364,35 +7458,13 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
         toast(r.message, !r.ok);
       }));
 
-      const bStudio = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.launch.view_studio') });
+      const bStudio = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn btn-perm-studio', textContent: t('ui.launch.view_studio') });
       bStudio.addEventListener('click', () => {
         if (instancePort !== p.port) { instancePort = p.port; localStorage.setItem('instance_port', String(instancePort)); sauverPrefs({ selectedPort: instancePort }); sessionFiltre = ''; resetVueStudio(); }
         ouvrirOnglet('studio'); sonder(); sonderScene();
       });
 
-      const bSession = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.proj.view_session'), title: t('ui.proj.view_session_title') });
-      bSession.addEventListener('click', () => {
-        if (instancePort !== p.port) { instancePort = p.port; localStorage.setItem('instance_port', String(instancePort)); sauverPrefs({ selectedPort: instancePort }); sessionFiltre = ''; resetVueStudio(); }
-        ouvrirOnglet('seance'); sonder(); sonderScene();
-      });
-
-      mainActs.append(bCopy, bStudio, bSession);
-      if (p.isPerm && !p.isSandbox) {
-        const bRestart = Object.assign(document.createElement('button'), {
-          type: 'button',
-          className: 'mini-btn mini-ico',
-          textContent: t('ui.perm.restart'),
-          title: t('ui.perm.restart_title')
-        });
-        bRestart.addEventListener('click', () => avecChargement(bRestart, async () => {
-          setCardTransition(p.key, 'restarting');
-          try {
-            const r = await api('action', { nom: 'redemarrer-permanente', id: p.id }).catch(e => ({ ok: false, message: e.message }));
-            toast(r.message, !r.ok); await sonder();
-          } finally { setCardTransition(p.key, ''); }
-        }));
-        utilActs.append(bRestart);
-      }
+      mainActs.append(bCopy, bStudio);
       if (p.isPerm && !p.tunnelOk && !p.tunnelRepairing) {
         const bRepair = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.perm.repair_tunnel') });
         bRepair.addEventListener('click', () => avecChargement(bRepair, async () => {
@@ -7404,18 +7476,42 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
         }));
         mainActs.append(bRepair);
       }
-      if (!p.isPerm) {
-        const bSave = Object.assign(document.createElement('button'), {
-          type: 'button',
-          className: 'mini-btn',
-          textContent: t('ui.proj.save_perm'),
-          title: t('ui.proj.save_perm_title')
+
+      const bStop = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: 'mini-btn danger',
+        textContent: p.isSandbox ? t('ui.proj.stop_sandbox') : t('ui.perm.stop')
+      });
+      bStop.addEventListener('click', () => avecChargement(bStop, async () => {
+        setCardTransition(p.key, 'stopping');
+        try {
+          const payload = p.isSandbox
+            ? { nom: 'eteindre' }
+            : (p.isPerm ? { nom: 'arreter-permanente', id: p.id } : { nom: 'arreter-instance', port: p.port });
+          const r = await api('action', payload).catch(e => ({ ok: false, message: e.message }));
+          toast(r.message, !r.ok); await sonder();
+        } finally { setCardTransition(p.key, ''); }
+      }));
+      utilActs.append(bStop);
+
+      addMenuBtn('⚡', t('ui.studio.session_drawer_heading'), 'btn-perm-session', () => {
+        if (instancePort !== p.port) { instancePort = p.port; localStorage.setItem('instance_port', String(instancePort)); sauverPrefs({ selectedPort: instancePort }); sessionFiltre = ''; resetVueStudio(); }
+        ouvrirOnglet('seance'); sonder(); sonderScene();
+      });
+      if (p.isPerm && !p.isSandbox) {
+        addMenuBtn('↻', t('ui.perm.restart_title'), '', () => {
+          setCardTransition(p.key, 'restarting');
+          api('action', { nom: 'redemarrer-permanente', id: p.id })
+            .catch(e => ({ ok: false, message: e.message }))
+            .then(async r => { toast(r.message, !r.ok); await sonder(); })
+            .finally(() => setCardTransition(p.key, ''));
         });
-        bSave.addEventListener('click', () => avecChargement(bSave, async () => {
+      }
+      if (!p.isPerm) {
+        addMenuBtn('📌', t('ui.proj.save_perm'), '', async () => {
           const r = await api('action', { nom: 'ajouter-permanente', dossier: p.dossier, slug: '', demarrer: false, autostart: true }).catch(e => ({ ok: false, message: e.message }));
           toast(r.message, !r.ok); await sonder();
-        }));
-        mainActs.append(bSave);
+        });
       }
     } else {
       const bStart = Object.assign(document.createElement('button'), {
@@ -7443,80 +7539,67 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       mainActs.append(bStart, bSandbox);
     }
 
+    addMenuBtn('⚙', t('ui.proj.settings_title'), '', () => ouvrirReglagesProjet(p.dossier));
+    addMenuBtn('📂', t('ui.launch.open_folder'), '', async () => {
+      const r = await api('action', { nom: 'ouvrir-dossier', dossier: p.dossier }).catch(e => ({ ok: false, message: e.message }));
+      toast(r.message, !r.ok);
+    });
     if (p.isPerm) {
-      const lblAuto = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl', title: t('ui.perm.auto_title') });
+      addMenuBtn('✎', t('ui.perm.rename_title'), '', () => ouvrirRenommer(p));
+      const lblAuto = Object.assign(document.createElement('label'), { className: 'perm-more-item perm-more-check', title: t('ui.perm.auto_title') });
       const cbAuto = Object.assign(document.createElement('input'), { type: 'checkbox', checked: p.autostart });
       cbAuto.addEventListener('change', async () => {
         const r = await api('action', { nom: 'basculer-autostart', id: p.id, autostart: cbAuto.checked }).catch(e => ({ ok: false, message: e.message }));
         toast(r.message, !r.ok); await sonder();
       });
-      lblAuto.append(cbAuto, Object.assign(document.createElement('span'), { textContent: t('ui.perm.auto') }));
-      utilActs.append(lblAuto);
-
-      const bRename = Object.assign(document.createElement('button'), {
-        type: 'button',
-        className: 'mini-btn mini-ico',
-        textContent: t('ui.perm.rename'),
-        title: t('ui.perm.rename_title')
-      });
-      bRename.addEventListener('click', () => ouvrirRenommer(p));
-      utilActs.append(bRename);
+      lblAuto.append(cbAuto, Object.assign(document.createElement('span'), { textContent: t('ui.perm.auto_title') }));
+      menuItems.push(lblAuto);
     }
-
-    const estFav = favNormSet.has(normPath(p.dossier));
-    const bPin = Object.assign(document.createElement('button'), {
-      type: 'button',
-      className: 'mini-btn mini-ico btn-pin-fav' + (estFav ? ' est-fav' : ''),
-      textContent: estFav ? '★' : '☆',
-      title: t(estFav ? 'ui.launch.unpin' : 'ui.launch.pin')
-    });
-    bPin.addEventListener('click', () => {
+    addMenuBtn(estFav ? '★' : '☆', t(estFav ? 'ui.launch.unpin' : 'ui.launch.pin'), estFav ? 'est-fav' : '', () => {
       basculerFavori(p.dossier);
       if (dernierMcp) majCartePermanentes(dernierMcp.permanentes || [], dernierMcp.instances || [], dernierMcp.port || 0);
     });
-    utilActs.append(bPin, bCfg, bOpen);
-
-    if (p.actif) {
-      const bStop = Object.assign(document.createElement('button'), {
-        type: 'button',
-        className: 'mini-btn danger',
-        textContent: p.isSandbox ? t('ui.proj.stop_sandbox') : t('ui.perm.stop')
-      });
-      bStop.addEventListener('click', () => avecChargement(bStop, async () => {
-        setCardTransition(p.key, 'stopping');
-        try {
-          const payload = p.isSandbox
-            ? { nom: 'eteindre' }
-            : (p.isPerm ? { nom: 'arreter-permanente', id: p.id } : { nom: 'arreter-instance', port: p.port });
-          const r = await api('action', payload).catch(e => ({ ok: false, message: e.message }));
-          toast(r.message, !r.ok); await sonder();
-        } finally { setCardTransition(p.key, ''); }
-      }));
-      utilActs.append(bStop);
-    }
-
     if (p.isPerm) {
-      const bDel = Object.assign(document.createElement('button'), {
-        type: 'button',
-        className: 'mini-btn mini-ico btn-suppr-ico',
-        textContent: '✕',
-        title: t('ui.perm.remove'),
-        'aria-label': t('ui.perm.remove')
-      });
-      bDel.addEventListener('click', () => {
-        confirmerAction(t('ui.perm.remove_confirm', { slug: p.slug }), () => avecChargement(bDel, async () => {
+      menuItems.push(Object.assign(document.createElement('div'), { className: 'perm-more-sep', role: 'separator' }));
+      addMenuBtn('✕', t('ui.perm.remove'), 'danger', () => {
+        confirmerAction(t('ui.perm.remove_confirm', { slug: p.slug }), async () => {
           const r = await api('action', { nom: 'supprimer-permanente', id: p.id }).catch(e => ({ ok: false, message: e.message }));
           toast(r.message, !r.ok); await sonder();
-        }));
+        });
       });
-      utilActs.append(bDel);
     }
+
+    const moreWrap = Object.assign(document.createElement('div'), { className: 'perm-more-wrap' });
+    const bMore = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn mini-ico perm-more-btn',
+      textContent: '⋯',
+      title: t('ui.proj.more_actions'),
+      'aria-label': t('ui.proj.more_actions'),
+      'aria-expanded': 'false',
+      'aria-haspopup': 'menu'
+    });
+    const morePop = Object.assign(document.createElement('div'), { className: 'perm-more-pop', hidden: true, role: 'menu' });
+    morePop.append(...menuItems);
+    bMore.addEventListener('click', ev => {
+      ev.stopPropagation();
+      const willOpen = morePop.hidden;
+      fermerTousMenus('perm-more');
+      fermerMenusCartes(morePop);
+      morePop.hidden = !willOpen;
+      bMore.setAttribute('aria-expanded', String(willOpen));
+      card.classList.toggle('menu-ouvert', willOpen);
+      if (willOpen) positionnerPopover(morePop);
+    });
+    moreWrap.append(bMore, morePop);
+    utilActs.append(moreWrap);
 
     foot.append(mainActs, utilActs);
     if (tags.childElementCount > 0) card.append(top, meta, tags, foot);
     else card.append(top, meta, foot);
     return card;
   }));
+  restaurerScrollPanneau(scrollSnap);
 }
 function majSessionsSeance(sessList) {
   const cont = $('#mcp-sessions');
@@ -7717,7 +7800,7 @@ document.addEventListener('click', async ev => {
     return;
   }
   if ((b.dataset.action === 'allumer' || b.dataset.action === 'simple') && !($('#perm-dos')?.value || '').trim()) {
-    $('#perm-dos')?.focus();
+    ouvrirAjoutProjet(true, true);
     toast(t('srv.err.folder_missing'), true);
     return;
   }
@@ -7769,6 +7852,15 @@ $('#btn-proj-multi')?.addEventListener('click', () => {
   ouvrirOnglet('studio');
   basculerVueMulti(true);
 });
+$('#btn-toggle-ajout-projet')?.addEventListener('click', () => {
+  ajoutProjetTouched = true;
+  const box = $('#carte-ajout-projet');
+  ouvrirAjoutProjet(box ? box.hidden : true, true);
+});
+$('#btn-fermer-ajout-projet')?.addEventListener('click', () => {
+  ajoutProjetTouched = true;
+  ouvrirAjoutProjet(false, false);
+});
 async function ajouterProjetsPermanents(btn, demarrer) {
   // Several folders at once: separated by ";" or new lines (link name is then automatic for each).
   const dossiers = ($('#perm-dos').value || '').split(/[;\r\n]+/).map(s => s.trim().replace(/^"|"$/g, '')).filter(Boolean);
@@ -7787,6 +7879,8 @@ async function ajouterProjetsPermanents(btn, demarrer) {
         $('#perm-dos').value = '';
         $('#perm-slug').value = '';
         $('#perm-slug').dataset.auto = '1';
+        ajoutProjetTouched = true;
+        ouvrirAjoutProjet(false, false);
       }
       await sonder();
     } catch (e) { toast(e.message, true); }
@@ -8208,9 +8302,9 @@ function construireFormulaire(champs) {
         bReset.addEventListener('click', (ev) => {
           ev.preventDefault();
           avecChargement(bReset, async () => {
-            const sy = window.scrollY;
+            const scrollSnap = getScrollPanneauActif();
             const r = await api('reglages', { _project: reglagesProjet, _resetKey: c.k }).catch(e => ({ ok: false, erreurs: [e.message] }));
-            if (r.ok) { etatSauve('✓ ' + r.message); await chargerConfig(); window.scrollTo(0, sy); sonder(); }
+            if (r.ok) { etatSauve('✓ ' + r.message); await chargerConfig(); restaurerScrollPanneau(scrollSnap); sonder(); }
             else toast((r.erreurs || [r.message]).join(' — '), true);
           });
         });
@@ -8285,10 +8379,10 @@ async function enregistrerChamp(el, ligne) {
         rendreDiagnosticMoteurs('#sandbox-env-box', false);
       }
       if (reglagesProjet) {
-        const sy = window.scrollY;
+        const scrollSnap = getScrollPanneauActif();
         const fid = el.id;
         await chargerConfig();
-        window.scrollTo(0, sy);
+        restaurerScrollPanneau(scrollSnap);
         const nextEl = fid ? document.getElementById(fid) : null;
         if (nextEl && nextEl.tagName !== 'INPUT' || (nextEl && nextEl.type === 'checkbox')) {
           try { nextEl.focus({ preventScroll: true }); } catch {}
@@ -9968,7 +10062,7 @@ function activerCompositionModules(mods) {
     activity: { el: '[data-insp-panneau="activite"]', title: 'ui.integrate.w_activity', cls: '', unhide: true },
     changes: { el: '[data-insp-panneau="changements"]', title: 'ui.integrate.w_changes', cls: '', unhide: true },
     permissions: { el: '#carte-seance-perms', title: 'ui.integrate.w_permissions', cls: '' },
-    calls: { el: '#bloc-seance-appels', title: 'ui.integrate.w_calls', cls: '' },
+    calls: { el: '#bloc-seance-appels', title: 'ui.integrate.w_calls', cls: '', unhide: true },
   };
   const frag = document.createDocumentFragment();
   for (const id of mods) {
@@ -10013,8 +10107,15 @@ function appliquerModeEmbedModulaire() {
     return;
   }
   if (sessionWidgets.has(URL_WIDGET)) {
-    ouvrirOnglet('seance', false);
+    ouvrirOnglet('studio', false);
     document.body.classList.add('widget-single', `widget-${URL_WIDGET}`);
+    if (URL_WIDGET === 'calls') {
+      ongletInspecteur = 'activite';
+      window.setActiviteVue?.('appels', false);
+      majDispositionStudio();
+    } else {
+      ouvrirSeanceTiroir(true);
+    }
     return;
   }
   if (studioWidgets.has(URL_WIDGET)) {
@@ -10847,6 +10948,7 @@ function majBarrePorteeReglages(cfg) {
 }
 
 async function chargerConfig() {
+  const scrollSnap = getScrollPanneauActif();
   const endpoint = reglagesProjet ? `config?project=${encodeURIComponent(reglagesProjet)}` : 'config';
   const cfg = await api(endpoint);
   if (cfg && cfg.readOnlyAuth) {
@@ -11020,6 +11122,7 @@ async function chargerConfig() {
   afficherServeursMcp();
   afficherServeursLsp();
   filtrerReglages();
+  restaurerScrollPanneau(scrollSnap);
 }
 (async () => {
   try {
@@ -11043,6 +11146,29 @@ async function chargerConfig() {
       pop.hidden = open;
       $('#btn-instances-menu').setAttribute('aria-expanded', String(!open));
       if (!open) positionnerPopover(pop);
+    });
+    $('#studio-seance-btn')?.addEventListener('click', ev => {
+      ev.stopPropagation();
+      const drawer = $('#studio-seance-drawer');
+      ouvrirSeanceTiroir(drawer ? drawer.hidden : true);
+    });
+    $('#studio-seance-fermer')?.addEventListener('click', () => ouvrirSeanceTiroir(false));
+    $('#studio-seance-backdrop')?.addEventListener('click', () => ouvrirSeanceTiroir(false));
+    let activiteVue = localStorage.getItem('studio_act_vue') === 'appels' ? 'appels' : 'fil';
+    function setActiviteVue(vue, memoriser = true) {
+      activiteVue = vue === 'appels' ? 'appels' : 'fil';
+      if (memoriser) localStorage.setItem('studio_act_vue', activiteVue);
+      $('#activite-vue-fil')?.setAttribute('aria-pressed', String(activiteVue === 'fil'));
+      $('#activite-vue-appels')?.setAttribute('aria-pressed', String(activiteVue === 'appels'));
+      if ($('#fil-liste')) $('#fil-liste').hidden = activiteVue !== 'fil';
+      if ($('#bloc-seance-appels')) $('#bloc-seance-appels').hidden = activiteVue !== 'appels';
+    }
+    window.setActiviteVue = setActiviteVue;
+    $('#activite-vue-fil')?.addEventListener('click', () => setActiviteVue('fil'));
+    $('#activite-vue-appels')?.addEventListener('click', () => setActiviteVue('appels'));
+    setActiviteVue(activiteVue, false);
+    document.addEventListener('click', ev => {
+      if (!ev.target.closest('.perm-more-wrap')) fermerMenusCartes();
     });
     $('#studio-reset-panes')?.addEventListener('click', () => {
       localStorage.removeItem('studio_arbre_w');
@@ -11893,8 +12019,8 @@ async function chargerConfig() {
       items.push(
         { group: t('ui.palette.grp_nav'), ico: '📁', title: t('ui.tab.projects'), sub: '', kbd: 'Alt+1', run: () => ouvrirOnglet('lancer') },
         { group: t('ui.palette.grp_nav'), ico: '✦', title: t('ui.tab.studio'), sub: '', kbd: 'Alt+2', run: () => ouvrirOnglet('studio') },
-        { group: t('ui.palette.grp_nav'), ico: '⚡', title: t('ui.tab.session'), sub: '', kbd: 'Alt+3', run: () => ouvrirOnglet('seance') },
-        { group: t('ui.palette.grp_nav'), ico: '⚙', title: t('ui.tab.settings'), sub: '', kbd: 'Alt+4', run: () => ouvrirOnglet('reglages') },
+        { group: t('ui.palette.grp_nav'), ico: '⚡', title: t('ui.studio.session_drawer_heading'), sub: t('ui.tab.studio'), run: () => ouvrirOnglet('seance') },
+        { group: t('ui.palette.grp_nav'), ico: '⚙', title: t('ui.tab.settings'), sub: '', kbd: 'Alt+3', run: () => ouvrirOnglet('reglages') },
         {
           group: t('ui.palette.grp_nav'),
           ico: '🌐',
@@ -12025,6 +12151,7 @@ async function chargerConfig() {
       if (!Array.isArray(dirs) || !dirs.length) return;
       ouvrirOnglet('lancer');
       if (dirs.length === 1) {
+        ouvrirAjoutProjet(true, true);
         if ($('#perm-dos')) {
           $('#perm-dos').value = dirs[0];
           $('#perm-dos').dispatchEvent(new Event('change'));
