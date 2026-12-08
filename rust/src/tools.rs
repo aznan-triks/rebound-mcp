@@ -588,7 +588,7 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, allow_private_network: b
         tool_def_with_trust(name, description, input_schema, read_only_hint, destructive_hint, sandbox, &tm)
     };
     let all = vec![
-        def("read_file", "Read a UTF-8 text file from the project folder. Returns line-numbered content. For big files, pass offset (first line, 1-based) and limit (number of lines). An image (png, jpg, gif, webp) is returned as an image you can look at.",
+        def("read_file", "Read a UTF-8 text file from the project folder. Returns line-numbered content. For big files, pass offset (first line, 1-based) and limit (number of lines). Images (png, jpg, gif, webp), audio (mp3, wav, ogg, m4a, flac), video (mp4, webm, mov), and PDF files are returned as multimodal attachments.",
             json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"number"}},"required":["path"]}), true, false),
         def("read_files", "Read several text files at once.",
             json!({"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}}},"required":["paths"]}), true, false),
@@ -1706,6 +1706,22 @@ fn image_mime_for_path(path: &Path) -> Option<&'static str> {
     }
 }
 
+fn multimodal_media_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "ogg" => Some("audio/ogg"),
+        "m4a" => Some("audio/mp4"),
+        "flac" => Some("audio/flac"),
+        "mp4" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mov" => Some("video/quicktime"),
+        "pdf" => Some("application/pdf"),
+        _ => None,
+    }
+}
+
 /// Pushes the image as an MCP image block and returns the text line that describes it.
 fn attach_image(
     rel: &str,
@@ -1726,6 +1742,37 @@ fn attach_image(
     out_images.push((mime.to_string(), crate::icon::base64_encode(bytes)));
     Ok(format!(
         "Image: {rel} ({mime}{dims}, {} bytes), attached to this result as an image.",
+        bytes.len()
+    ))
+}
+
+/// Pushes an audio, video, or PDF file as an MCP multimodal attachment (up to 4x imageMaxBytes, min 32 MB).
+fn attach_media(
+    rel: &str,
+    mime: &str,
+    bytes: &[u8],
+    image_max_bytes: u64,
+    out_images: &mut Vec<(String, String)>,
+) -> Result<String> {
+    let max_bytes = image_max_bytes.saturating_mul(4).max(32 * 1024 * 1024);
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "Media {rel} ({mime}) is {} bytes, over the {max_bytes}-byte multimodal limit; not attached",
+            bytes.len()
+        );
+    }
+    let kind = if mime.starts_with("video/") {
+        "Video"
+    } else if mime.starts_with("audio/") {
+        "Audio"
+    } else if mime == "application/pdf" {
+        "PDF"
+    } else {
+        "Media"
+    };
+    out_images.push((mime.to_string(), crate::icon::base64_encode(bytes)));
+    Ok(format!(
+        "{kind}: {rel} ({mime}, {} bytes), attached to this result as multimodal media.",
         bytes.len()
     ))
 }
@@ -1760,6 +1807,12 @@ async fn execute_single_tool(
             if let Some(mime) = image_mime_for_path(&abs) {
                 let bytes = fs::read(&abs).with_context(|| format!("Failed to read {p}"))?;
                 let text = attach_image(&rel, mime, &bytes, rules.image_max_bytes, out_images)?;
+                let warn = read_rule_warning(&rules, &rel, &abs);
+                return Ok(with_hook_note(format!("{text}{warn}\n"), hook_note));
+            }
+            if let Some(mime) = multimodal_media_mime_for_path(&abs) {
+                let bytes = fs::read(&abs).with_context(|| format!("Failed to read {p}"))?;
+                let text = attach_media(&rel, mime, &bytes, rules.image_max_bytes, out_images)?;
                 let warn = read_rule_warning(&rules, &rel, &abs);
                 return Ok(with_hook_note(format!("{text}{warn}\n"), hook_note));
             }
@@ -3859,6 +3912,28 @@ mod edit_hint_tests {
         let err = attach_image("big.png", "image/png", &png, 10, &mut imgs).unwrap_err();
         assert!(err.to_string().contains("imageMaxBytes"));
         assert_eq!(imgs.len(), 1, "an oversized image is never attached");
+    }
+
+    #[test]
+    fn read_file_attaches_multimodal_video_audio_and_pdf() {
+        assert_eq!(multimodal_media_mime_for_path(Path::new("clip.MP4")), Some("video/mp4"));
+        assert_eq!(multimodal_media_mime_for_path(Path::new("rec.webm")), Some("video/webm"));
+        assert_eq!(multimodal_media_mime_for_path(Path::new("voice.mp3")), Some("audio/mpeg"));
+        assert_eq!(multimodal_media_mime_for_path(Path::new("voice.wav")), Some("audio/wav"));
+        assert_eq!(multimodal_media_mime_for_path(Path::new("spec.pdf")), Some("application/pdf"));
+        assert_eq!(multimodal_media_mime_for_path(Path::new("notes.txt")), None);
+
+        let mut media = Vec::new();
+        let t_vid = attach_media("demo.mp4", "video/mp4", b"fake-mp4", 8 * 1024 * 1024, &mut media).unwrap();
+        let t_aud = attach_media("clip.mp3", "audio/mpeg", b"fake-mp3", 8 * 1024 * 1024, &mut media).unwrap();
+        let t_pdf = attach_media("doc.pdf", "application/pdf", b"%PDF-1.7", 8 * 1024 * 1024, &mut media).unwrap();
+        assert!(t_vid.contains("Video: demo.mp4 (video/mp4"));
+        assert!(t_aud.contains("Audio: clip.mp3 (audio/mpeg"));
+        assert!(t_pdf.contains("PDF: doc.pdf (application/pdf"));
+        assert_eq!(media.len(), 3);
+        assert_eq!(media[0].0, "video/mp4");
+        assert_eq!(media[1].0, "audio/mpeg");
+        assert_eq!(media[2].0, "application/pdf");
     }
 
     #[test]

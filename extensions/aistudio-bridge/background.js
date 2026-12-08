@@ -168,6 +168,10 @@ function extractMcpText(resultObj) {
         if (!block || typeof block !== 'object') return String(block || '');
         if (typeof block.text === 'string') return block.text;
         if (block.type === 'image') return `[image: ${block.mimeType || 'image/png'}, attached to this message]`;
+        if (block.type === 'audio') return `[audio: ${block.mimeType || 'audio/mpeg'}, attached to this message]`;
+        if (block.type === 'resource' && block.resource && block.resource.blob) {
+          return `[media: ${block.resource.mimeType || 'application/octet-stream'}, attached to this message]`;
+        }
         return JSON.stringify(block);
       })
       .join('\n');
@@ -211,7 +215,9 @@ async function callProjectTool(project, toolName, args, retryOnExpired) {
     const resultObj = (resp.body && resp.body.result) || {};
     const isErr = Boolean(resultObj.isError);
     const text = extractMcpText(resultObj);
-    const images = isErr ? [] : ReboundProtocol.extractMcpImages(resultObj);
+    const images = isErr ? [] : (typeof ReboundProtocol.extractMcpMedia === 'function'
+      ? ReboundProtocol.extractMcpMedia(resultObj)
+      : ReboundProtocol.extractMcpImages(resultObj));
     return { ok: !isErr, ms, text, error: isErr ? text : '', images };
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
@@ -396,11 +402,16 @@ async function handleMessage(msg) {
 
     case 'GET_GEMINI_SCHEMA': {
       const { projects } = await loadStore();
-      const enabled = projects.filter(p => p.enabled);
+      const wantedIds = Array.isArray(msg.projectIds) && msg.projectIds.length ? new Set(msg.projectIds) : null;
+      const enabled = projects.filter(p => p.enabled && (!wantedIds || wantedIds.has(p.id)));
       await Promise.all(enabled.map(p => connectProject(p, false)));
-      const first = enabled.find(p => getRuntime(p.id).connected);
-      if (!first) return { ok: false, error: 'No connected project.' };
-      const decls = ReboundProtocol.toGeminiFunctionDeclarations(getRuntime(first.id).tools);
+      const connected = enabled.filter(p => getRuntime(p.id).connected);
+      if (!connected.length) return { ok: false, error: 'No connected project.' };
+      const toolsByProject = {};
+      for (const p of connected) toolsByProject[p.id] = getRuntime(p.id).tools;
+      const decls = typeof ReboundProtocol.buildGeminiFunctionDeclarationsForProjects === 'function'
+        ? ReboundProtocol.buildGeminiFunctionDeclarationsForProjects(connected, toolsByProject)
+        : ReboundProtocol.toGeminiFunctionDeclarations(getRuntime(connected[0].id).tools);
       return { ok: true, schemaJson: JSON.stringify(decls, null, 2), count: decls.length };
     }
 

@@ -816,11 +816,35 @@ pub async fn handle_rpc(
                 Ok(out) => {
                     let mut content = vec![json!({ "type": "text", "text": out.text })];
                     for (mime, data) in out.images {
-                        content.push(json!({
-                            "type": "image",
-                            "mimeType": mime,
-                            "data": data
-                        }));
+                        if mime.starts_with("image/") {
+                            content.push(json!({
+                                "type": "image",
+                                "mimeType": mime,
+                                "data": data
+                            }));
+                        } else if mime.starts_with("audio/") {
+                            content.push(json!({
+                                "type": "audio",
+                                "mimeType": mime,
+                                "data": data
+                            }));
+                        } else {
+                            let ext = match mime.as_str() {
+                                "video/mp4" => "mp4",
+                                "video/webm" => "webm",
+                                "video/quicktime" => "mov",
+                                "application/pdf" => "pdf",
+                                _ => "bin",
+                            };
+                            content.push(json!({
+                                "type": "resource",
+                                "resource": {
+                                    "uri": format!("rebound-media://attachment.{ext}"),
+                                    "mimeType": mime,
+                                    "blob": data
+                                }
+                            }));
+                        }
                     }
                     reply(json!({
                         "content": content,

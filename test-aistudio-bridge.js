@@ -6,6 +6,7 @@ const path = require('path');
 const http = require('http');
 const { spawn } = require('child_process');
 const P = require('./extensions/aistudio-bridge/protocol.js');
+const PWR = require('./extensions/aistudio-bridge/power.js');
 const AC = require('./extensions/aistudio-bridge/autocontinue.js');
 
 const ROOT = __dirname;
@@ -77,6 +78,25 @@ function freePort() {
     imgs.length === 2 && imgs[0].data === 'iVBOR' && imgs[1].mimeType === 'image/png' &&
       P.extractMcpImages({ content: 'x' }).length === 0 && P.extractMcpImages(null).length === 0,
     JSON.stringify(imgs)
+  );
+
+  // 2c. Full multimodal media extraction (image, audio, video, PDF)
+  const multiMedia = P.extractMcpMedia({ content: [
+    { type: 'text', text: 'Attached media' },
+    { type: 'image', mimeType: 'image/png', data: 'iVBOR' },
+    { type: 'audio', mimeType: 'audio/mpeg', data: 'SUQz' },
+    { type: 'resource', resource: { uri: 'rebound-media://demo.mp4', mimeType: 'video/mp4', blob: 'AAAA' } },
+    { type: 'resource', resource: { uri: 'rebound-media://spec.pdf', mimeType: 'application/pdf', blob: 'JVBER' } },
+  ] });
+  ok(
+    'extractMcpMedia extracts image, audio, video, and PDF multimodal blocks',
+    multiMedia.length === 4 &&
+      multiMedia[0].kind === 'image' &&
+      multiMedia[1].kind === 'audio' &&
+      multiMedia[2].kind === 'video' &&
+      multiMedia[2].filename === 'demo.mp4' &&
+      multiMedia[3].kind === 'pdf',
+    JSON.stringify(multiMedia)
   );
 
   // 3. System instructions builder, exact config matching, profile naming & idempotent merge
@@ -257,6 +277,54 @@ function freePort() {
       frPrompt.includes('relance auto #2') &&
       enPrompt.includes('auto-continue #2'),
     JSON.stringify({ stGen, stBtn, stCue, stChecklist, stFence, stDone, stStag, stErrRetry, stErrCap, stMaxCap })
+  );
+
+  // 3d. AI Studio Power Suite (Profiles, Dynamic Thinking, Telemetry, Context Health, Compaction/Handoff, Native FC, Build/Live, Swarm)
+  const profArch = PWR.getAgentProfile('architect');
+  const profFast = PWR.getAgentProfile('fast_exec');
+  const thinkErr = PWR.suggestThinkingLevel({ currentLevel: 'low', hadToolError: true });
+  const thinkSmooth = PWR.suggestThinkingLevel({ currentLevel: 'high', consecutiveSmoothTurns: 4 });
+  const telJson = PWR.parseUsageTelemetry({
+    usageMetadata: { promptTokenCount: 15000, candidatesTokenCount: 1200, thoughtsTokenCount: 2800, totalTokenCount: 19000 },
+    candidates: [{ finishReason: 'STOP' }],
+    modelVersion: 'gemini-2.5-pro',
+  });
+  const telStream = PWR.parseUsageTelemetry('data: {"usageMetadata":{"totalTokenCount":42000},"candidates":[{"finishReason":"MAX_TOKENS"}]}');
+  const domCnt = PWR.parseDomTokenCounter('650,000 / 1,048,576 tokens');
+  const healthWarn = PWR.evaluateContextHealth(650000, 1048576);
+  const healthCrit = PWR.evaluateContextHealth(900000, 1048576);
+  const compacted = PWR.compactOldToolResultsText('<rebound_results><result tool="read_file" status="ok">Line 1\n' + 'X'.repeat(500) + '</result></rebound_results>');
+  const handoff = PWR.buildHandoffPrompt({ projects: [impBundle[0]], activityLog: [{ ok: true, label: 'edit_file' }], telemetry: telJson });
+  const nativeCall = PWR.parseNativeFunctionCallBlock('{"project":"alpha","path":"README.md"}', 'read_file');
+  const buildFiles = PWR.extractBuildExportFiles('```tsx\n// file: src/App.tsx\nexport default function App() {}\n```\n```js\n// file: ../escape.js\nbad\n```');
+  const surfBuild = PWR.detectAiStudioSurface('https://aistudio.google.com/apps/demo');
+  const surfLive = PWR.detectAiStudioSurface('https://aistudio.google.com/live');
+  const surfCmp = PWR.detectAiStudioSurface('https://aistudio.google.com/prompts/new_chat?compare=true');
+  const liveTrig = PWR.parseLiveVoiceTrigger('Rebound: run tests now');
+  const multiDecls = P.buildGeminiFunctionDeclarationsForProjects(impBundle, {
+    [impBundle[0].id]: fakeTools,
+    [impBundle[1].id]: fakeTools,
+  });
+  const swarmPrompt = PWR.buildSwarmWorkerPrompt({ role: 'Worker-1', project: 'alpha', branch: 'rebound-swarm-w1', task: 'Add tests' }, 'Ship v3.20');
+  const comparePrompt = PWR.buildCompareReviewPrompt([{ role: 'Worker-1', project: 'alpha', branch: 'rebound-swarm-w1', task: 'Add tests' }], 'Ship v3.20');
+  ok(
+    'ReboundAiStudioPower covers profiles, dynamic thinking, telemetry, compaction/handoff, native FC, Build/Live & Swarm',
+    profArch && profArch.googleSearch === true &&
+      profFast && profFast.thinking === 'low' &&
+      thinkErr.level === 'high' && thinkSmooth.level === 'low' &&
+      telJson && telJson.totalTokens === 19000 && telJson.finishReason === 'STOP' &&
+      telStream && telStream.totalTokens === 42000 && telStream.finishReason === 'MAX_TOKENS' &&
+      domCnt && domCnt.totalTokens === 650000 &&
+      healthWarn.level === 'warn' && healthCrit.level === 'critical' &&
+      compacted.includes('compacted="true"') && compacted.length < 250 &&
+      handoff.includes('Rebound Handoff') &&
+      nativeCall && nativeCall.tool === 'read_file' && nativeCall.project === 'alpha' && nativeCall.arguments.path === 'README.md' &&
+      buildFiles.length === 1 && buildFiles[0].path === 'src/App.tsx' &&
+      surfBuild === 'build' && surfLive === 'live' && surfCmp === 'compare' &&
+      liveTrig && liveTrig.command === 'run tests now' &&
+      multiDecls.length === 2 && multiDecls[0].parameters.properties.project.enum.length === 2 &&
+      swarmPrompt.includes('rebound-swarm-w1') && comparePrompt.includes('merge verdict'),
+    JSON.stringify({ thinkErr, thinkSmooth, telJson, telStream, domCnt, healthWarn, healthCrit, nativeCall, buildFiles, surfBuild, surfLive, surfCmp, liveTrig })
   );
 
   // 4. Tool call extraction: multi-call, fenced JSON, trailing comma, raw control chars, stray lang label, ignores results & templates, surfaces parse errors

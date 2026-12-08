@@ -5961,6 +5961,28 @@ body.geo-portrait .map-lbl { display: none; }
   margin: 2px 0 0 !important;
   font-size: 11.5px;
 }
+.aistudio-power-box {
+  margin-top: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--carte-bord));
+  background: color-mix(in srgb, var(--accent) 6%, var(--fond));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.aistudio-swarm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.aistudio-swarm-ta {
+  width: 100%;
+  resize: vertical;
+  min-height: 48px;
+  font-size: 12px;
+  font-family: inherit;
+}
 
 /* ---- Factory Reset: high-visibility red DANGER zone & 3-step modal ---- */
 .carte-factory-danger {

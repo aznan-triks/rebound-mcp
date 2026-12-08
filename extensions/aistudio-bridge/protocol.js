@@ -873,6 +873,34 @@
       .map(b => ({ mimeType: b.mimeType || 'image/png', data: b.data }));
   }
 
+  // Full multimodal media extractor: images, audio, and embedded binary resources (video/mp4, video/webm, application/pdf).
+  function extractMcpMedia(resultObj) {
+    if (!resultObj || !Array.isArray(resultObj.content)) return [];
+    const out = [];
+    for (const b of resultObj.content) {
+      if (!b || typeof b !== 'object') continue;
+      if ((b.type === 'image' || b.type === 'audio') && typeof b.data === 'string' && b.data) {
+        out.push({
+          kind: b.type,
+          mimeType: b.mimeType || (b.type === 'audio' ? 'audio/mpeg' : 'image/png'),
+          data: b.data,
+          filename: typeof b.filename === 'string' ? b.filename : '',
+        });
+      } else if (b.type === 'resource' && b.resource && typeof b.resource.blob === 'string' && b.resource.blob) {
+        const mime = b.resource.mimeType || 'application/octet-stream';
+        const uri = String(b.resource.uri || '');
+        const fname = uri ? decodeURIComponent(uri.split('/').pop() || '') : '';
+        out.push({
+          kind: mime.startsWith('video/') ? 'video' : mime.startsWith('audio/') ? 'audio' : mime === 'application/pdf' ? 'pdf' : 'file',
+          mimeType: mime,
+          data: b.resource.blob,
+          filename: fname,
+        });
+      }
+    }
+    return out;
+  }
+
   function formatToolResults(results, opts) {
     const list = Array.isArray(results) ? results : [];
     const explicitMaxPer = opts && opts.maxCharsPerResult ? Number(opts.maxCharsPerResult) : 0;
@@ -942,19 +970,55 @@
     return out;
   }
 
-  function toGeminiFunctionDeclarations(tools) {
+  function toGeminiFunctionDeclarations(tools, opts) {
+    const projectNames = opts && Array.isArray(opts.projectNames) ? opts.projectNames.filter(Boolean) : [];
+    const multiProject = projectNames.length > 1;
     return (tools || []).map(t => {
       const decl = {
         name: String(t.name || '').trim(),
         description: String(t.description || '').replace(/\s+/g, ' ').trim().slice(0, 300),
       };
-      const schema = t.inputSchema || {};
-      const hasProps = schema.properties && Object.keys(schema.properties).length > 0;
-      if (hasProps) {
-        decl.parameters = sanitizeGeminiSchema(schema);
+      const schema = (t && t.inputSchema) || {};
+      const rawProps = (schema.properties && typeof schema.properties === 'object') ? schema.properties : {};
+      const filteredProps = {};
+      for (const [k, v] of Object.entries(rawProps)) {
+        if (k === 'idempotency_key') continue;
+        filteredProps[k] = v;
+      }
+      const reqList = Array.isArray(schema.required) ? schema.required.filter(k => k !== 'idempotency_key') : [];
+      if (multiProject && !filteredProps.project) {
+        filteredProps.project = {
+          type: 'string',
+          enum: projectNames,
+          description: 'Target connected rebound-mcp project name',
+        };
+        if (!reqList.includes('project')) reqList.unshift('project');
+      }
+      if (Object.keys(filteredProps).length > 0) {
+        decl.parameters = sanitizeGeminiSchema({
+          type: 'object',
+          properties: filteredProps,
+          required: reqList,
+        });
       }
       return decl;
     });
+  }
+
+  function buildGeminiFunctionDeclarationsForProjects(projects, toolsByProject) {
+    const active = (Array.isArray(projects) ? projects : []).filter(p => p && p.enabled !== false && p.connected !== false);
+    const map = toolsByProject || {};
+    const projectNames = active.map(p => String(p.name || '').trim()).filter(Boolean);
+    const byName = new Map();
+    for (const p of active) {
+      const list = Array.isArray(map[p.id]) ? map[p.id] : [];
+      for (const tool of list) {
+        if (tool && tool.name && !byName.has(tool.name)) {
+          byName.set(tool.name, tool);
+        }
+      }
+    }
+    return toGeminiFunctionDeclarations([...byName.values()], { projectNames });
   }
 
   return {
@@ -979,6 +1043,8 @@
     extractToolCalls,
     formatToolResults,
     extractMcpImages,
+    extractMcpMedia,
     toGeminiFunctionDeclarations,
+    buildGeminiFunctionDeclarationsForProjects,
   };
 });

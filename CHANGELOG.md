@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.20.0] - 2026-12-08
+
+### Added
+
+**Plain words**:
+- **AI Studio Power Suite (all 7 levers unlocked)**:
+  - **Native Function Calling**: sync multi-project Gemini Function Calling JSON declarations directly into AI Studio in 1 click (or copy fallback), plus hybrid detection & inline response filling for native AI Studio function call widgets alongside `<rebound_call>`.
+  - **Live Context & Token Telemetry**: passive non-intrusive capture of AI Studio token usage (`promptTokens`, `outputTokens`, `thoughtsTokens`, `totalTokens`), model version, and `finishReason`, displayed as a live context-pressure gauge in both the AI Studio cockpit and the Rebound dashboard (with 60% / 80% alerts).
+  - **Repo Context Pack + Clean Tab Branching**: 1-click secret-free `.md` Context Pack generator (respects `.gitignore`, excludes `.env`/secrets, prioritizes `AGENTS.md`/`README.md`/manifests/entrypoints) attached straight to the AI Studio composer, plus 1-click **Branch Tab** that opens a fresh AI Studio tab pre-seeded with a clean handoff summary and `compactOldToolResultsText` helper.
+  - **Full Multimodal Loop (Video, Audio, PDF, Images + Studio Media)**: `read_file` now attaches audio (`.mp3`, `.wav`, `.ogg`, `.m4a`, `.flac`), video (`.mp4`, `.webm`, `.mov`), and `.pdf` files in addition to images, and the AI Studio cockpit adds a 1-click **Studio Media** button to attach the latest Studio H.264 recording or capture.
+  - **Agent Run-Settings Profiles & Dynamic Thinking**: 1-click profiles (**Architect**, **Fast Exec**, **Analyst**, **Multimodal**) configuring AI Studio's Run Settings (Thinking, Google Search, URL Context, Code Execution, Function Calling) plus optional **Dynamic Thinking** that automatically boosts Thinking on errors and lowers it on smooth edit streaks.
+  - **Multi-Tab Swarm + Git Worktrees + Compare Reviewer**: launch parallel AI Studio Worker tabs from either the cockpit or Rebound dashboard, each optionally backed by an isolated `.claude/worktrees/rebound-swarm-*` git branch, plus an optional side-by-side **Compare** reviewer tab and 1-click **Stop Swarm**.
+  - **Build / Apps & Live Surfaces**: 1-click launchers for AI Studio **Compare**, **Build / Apps**, and **Live (Stream Realtime)** tabs, plus **Sync Build Code -> Local** writing file-tagged generated code safely through `write_files` (with full `undo_change` safety).
+
+**Technical**:
+- Added `extensions/aistudio-bridge/power.js` (profiles, `suggestThinkingLevel`, `parseUsageTelemetry`, `parseDomTokenCounter`, `evaluateContextHealth`, `buildHandoffPrompt`, `compactOldToolResultsText`, `parseNativeFunctionCallBlock`, `extractBuildExportFiles`, `detectAiStudioSurface`, `parseLiveVoiceTrigger`, `buildSwarmWorkerPrompt`, `buildCompareReviewPrompt`, and DOM helpers), wired into `manifest.json`, `publish.json`, `content.js`, and `rust/src/aistudio.rs` (`EMBED_POWER_JS`).
+- Extended `rust/src/tools.rs` (`multimodal_media_mime_for_path`, `attach_media`), `rust/src/mcp.rs` (`audio` and binary `resource` MCP content blocks), `extensions/aistudio-bridge/protocol.js` (`extractMcpMedia`, `buildGeminiFunctionDeclarationsForProjects`), and `extensions/aistudio-bridge/background.js`.
+- Extended `rust/src/aistudio.rs` (`TelemetrySnapshot`, `SwarmWorkerInfo`, `CdpControlCmd`, `build_repo_context_pack`, `collect_latest_studio_media`, `create_swarm_worktree`, `spawn_swarm_via_ctrl`, `GET_GEMINI_SCHEMA` multi-project, `BUILD_CONTEXT_PACK`, `GET_LATEST_STUDIO_MEDIA`, `REPORT_TELEMETRY`, `OPEN_HANDOFF_TAB`, `OPEN_COMPARE_TAB`, `OPEN_SURFACE_TAB`, `SPAWN_SWARM`, `STOP_SWARM`, `SYNC_BUILD_FILES`), `rust/src/ui.rs` (`aistudio-open-surface`, `aistudio-swarm-spawn`, `aistudio-swarm-stop`), `interface/app.js`, `interface/app.css`, `interface/textes.json` (FR/EN), `test-aistudio-bridge.js`, and Rust unit tests.
+
 ## [3.19.0] - 2026-12-08
 
 ### Added & Changed

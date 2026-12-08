@@ -6,6 +6,7 @@
   window.__reboundAiStudioBridgeLoaded = true;
 
   const P = window.ReboundProtocol;
+  const PWR = window.ReboundAiStudioPower || null;
   if (!P) return;
 
   let bridgeState = {
@@ -20,6 +21,14 @@
   let executing = false;
   let aborted = false;
   let consecutiveAutoTurns = 0;
+  let consecutiveSmoothTurns = 0;
+  let activeProfileId = '';
+  let dynamicThinkingEnabled = false;
+  let liveTelemetry = { promptTokens: 0, outputTokens: 0, thoughtsTokens: 0, totalTokens: 0, contextWindow: 1048576, finishReason: '', model: '' };
+  let lastReportedTelemetryAt = 0;
+  let swarmTasksText = '';
+  let swarmUseWorktrees = true;
+  let swarmOpenCompare = true;
   let lastUrl = location.href;
   let lastSyncedChatTitle = '';
   let lastTitleCheckAt = 0;
@@ -936,13 +945,40 @@
     return '';
   }
 
-  function base64ToFile(img, idx) {
-    const bin = atob(img.data);
+  function base64ToFile(item, idx) {
+    const bin = atob(item.data);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const mime = img.mimeType || 'image/png';
-    const ext = (mime.split('/')[1] || 'png').replace('jpeg', 'jpg');
-    return new File([bytes], `rebound-image-${idx + 1}.${ext}`, { type: mime });
+    const mime = item.mimeType || 'image/png';
+    const mimeExtMap = {
+      'image/jpeg': 'jpg',
+      'image/png': 'png',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'video/mp4': 'mp4',
+      'video/webm': 'webm',
+      'video/quicktime': 'mov',
+      'audio/mpeg': 'mp3',
+      'audio/wav': 'wav',
+      'audio/ogg': 'ogg',
+      'audio/mp4': 'm4a',
+      'audio/flac': 'flac',
+      'application/pdf': 'pdf',
+      'text/markdown': 'md',
+      'text/plain': 'txt',
+    };
+    const ext = mimeExtMap[mime] || (mime.split('/')[1] || 'bin').replace(/[^a-z0-9]/gi, '') || 'bin';
+    const prefix = mime.startsWith('video/')
+      ? 'rebound-video'
+      : mime.startsWith('audio/')
+        ? 'rebound-audio'
+        : mime === 'application/pdf'
+          ? 'rebound-doc'
+          : mime.startsWith('text/')
+            ? 'rebound-context'
+            : 'rebound-image';
+    const fname = (item.filename && String(item.filename).trim()) || `${prefix}-${idx + 1}.${ext}`;
+    return new File([bytes], fname, { type: mime });
   }
 
   function waitForCondition(check, timeoutMs) {
@@ -957,11 +993,11 @@
     });
   }
 
-  // Attach tool images to the composer the way a person would (paste, then drop, then the page's file input),
-  // stopping at the first way that makes the composer change.
-  async function attachImagesToComposer(input, images) {
-    if (!images || !images.length) return { attached: 0, via: '' };
-    const files = images.map(base64ToFile);
+  // Attach multimodal files (images, video, audio, PDF, context markdown) to the AI Studio composer
+  // via paste, drop, or the page's file input, stopping at the first method that mutates the composer.
+  async function attachImagesToComposer(input, items) {
+    if (!items || !items.length) return { attached: 0, via: '' };
+    const files = items.map(base64ToFile);
     const zone = input.closest('ms-prompt-input-wrapper, ms-prompt-box, footer, form') || input.parentElement || input;
     let changed = false;
     const obs = new MutationObserver(muts => {
@@ -969,28 +1005,36 @@
     });
     obs.observe(zone, { childList: true, subtree: true });
     const makeDt = () => { const dt = new DataTransfer(); files.forEach(f => dt.items.add(f)); return dt; };
-    const ways = [
-      ['paste', () => input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: makeDt(), bubbles: true, cancelable: true }))],
-      ['drop', () => {
-        const dt = makeDt();
-        for (const type of ['dragenter', 'dragover', 'drop']) {
-          zone.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
-        }
-      }],
-      ['file-input', () => {
-        const fi = [...document.querySelectorAll('input[type="file"]')].find(i => !i.accept || /image|\*/.test(i.accept));
-        if (!fi) return;
-        fi.files = makeDt().files;
-        fi.dispatchEvent(new Event('change', { bubbles: true }));
-      }],
-    ];
+    const isMediaOnly = files.every(f => f.type.startsWith('image/'));
+    const ways = [];
+    if (isMediaOnly) {
+      ways.push(['paste', () => input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: makeDt(), bubbles: true, cancelable: true }))]);
+    }
+    ways.push(['drop', () => {
+      const dt = makeDt();
+      for (const type of ['dragenter', 'dragover', 'drop']) {
+        zone.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
+      }
+    }]);
+    ways.push(['file-input', () => {
+      const allFi = [...document.querySelectorAll('input[type="file"]')];
+      const fi = allFi.find(i => !i.accept || i.accept === '*' || i.accept.includes('*/*'))
+        || allFi.find(i => !i.accept || /image|video|audio|pdf|text|\*/.test(i.accept))
+        || allFi[0];
+      if (!fi) return;
+      fi.files = makeDt().files;
+      fi.dispatchEvent(new Event('change', { bubbles: true }));
+    }]);
+    if (!isMediaOnly) {
+      ways.push(['paste', () => input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: makeDt(), bubbles: true, cancelable: true }))]);
+    }
     try {
       for (const [via, run] of ways) {
         changed = false;
         run();
-        if (await waitForCondition(() => changed, 4000)) {
-          // Wait for the upload to finish: Run comes back enabled.
-          await waitForCondition(() => !!findRunButton(), 30000);
+        if (await waitForCondition(() => changed, 4500)) {
+          // Wait for media/video upload to finish: Run comes back enabled.
+          await waitForCondition(() => !!findRunButton(), 45000);
           return { attached: files.length, via };
         }
       }
@@ -1000,17 +1044,21 @@
     }
   }
 
-  async function submitPromptToAiStudio(text, images) {
+  async function submitPromptToAiStudio(text, mediaItems) {
     const input = findPromptInput();
     if (!input) {
       showToast('Could not locate AI Studio chat input box.', true);
       return false;
     }
-    if (images && images.length) {
-      const res = await attachImagesToComposer(input, images);
-      addLog({ kind: res.attached ? 'info' : 'error', label: res.attached ? `${res.attached} image(s) attached (${res.via})` : 'Images could not be attached', ok: !!res.attached });
+    if (mediaItems && mediaItems.length) {
+      const res = await attachImagesToComposer(input, mediaItems);
+      addLog({
+        kind: res.attached ? 'info' : 'error',
+        label: res.attached ? `${res.attached} attachment(s) added (${res.via})` : 'Media attachment failed',
+        ok: !!res.attached,
+      });
       if (!res.attached) {
-        text += `\n[rebound-mcp: ${images.length} image(s) from the tools could not be attached in this browser.]`;
+        text += `\n[rebound-mcp: ${mediaItems.length} attachment(s) from the tools could not be attached in this browser.]`;
       }
     }
     setNativeInputValue(input, text);
@@ -1035,6 +1083,193 @@
       cancelable: true,
     }));
     return true;
+  }
+
+  function updateTelemetry(sample) {
+    if (!sample) return;
+    liveTelemetry = Object.assign({}, liveTelemetry, sample);
+    const now = Date.now();
+    if (now - lastReportedTelemetryAt >= 1500) {
+      lastReportedTelemetryAt = now;
+      sendBg({ type: 'REPORT_TELEMETRY', telemetry: liveTelemetry }).catch(() => {});
+    }
+    if (drawerOpen) renderUI();
+  }
+
+  async function syncNativeFunctionDeclarations() {
+    const bundle = getTargetInstructionBundle();
+    const projectIds = bundle.projects.map(p => p.id);
+    if (!projectIds.length) {
+      showToast('Select at least one connected project first.', true);
+      return false;
+    }
+    const resp = await sendBg({ type: 'GET_GEMINI_SCHEMA', projectIds });
+    if (!resp || !resp.ok || !resp.schemaJson) {
+      showToast((resp && resp.error) || 'Failed to build Gemini Function Calling schema.', true);
+      return false;
+    }
+    if (PWR && typeof PWR.syncNativeFunctionDeclarationsDom === 'function') {
+      const domRes = await PWR.syncNativeFunctionDeclarationsDom(document, resp.schemaJson);
+      if (domRes && domRes.ok) {
+        showToast(`Synced ${resp.count} native Function Declarations into AI Studio.`, false);
+        addLog({ kind: 'info', label: `Native FC synced (${resp.count} tools)`, ok: true });
+        return true;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(resp.schemaJson);
+      showToast(`Copied ${resp.count} Gemini Function Declarations to clipboard — paste into AI Studio Function Calling -> Edit.`, false);
+      addLog({ kind: 'info', label: `Native FC copied (${resp.count} tools)`, ok: true });
+      return true;
+    } catch {
+      showToast('Open Function Calling -> Edit in AI Studio and retry.', true);
+      return false;
+    }
+  }
+
+  async function attachRepoContextPack() {
+    const bundle = getTargetInstructionBundle();
+    const projectIds = bundle.projects.map(p => p.id);
+    if (!projectIds.length) {
+      showToast('Select at least one connected project first.', true);
+      return false;
+    }
+    showToast('Building secret-free Repo Context Pack...', false);
+    const resp = await sendBg({ type: 'BUILD_CONTEXT_PACK', projectIds, maxChars: 180000 });
+    if (!resp || !resp.ok) {
+      showToast((resp && resp.error) || 'Context Pack build failed.', true);
+      return false;
+    }
+    const input = findPromptInput();
+    if (input && resp.data) {
+      const att = await attachImagesToComposer(input, [{
+        filename: resp.filename || 'rebound-context.md',
+        mimeType: resp.mimeType || 'text/markdown',
+        data: resp.data,
+      }]);
+      if (att.attached) {
+        showToast(`Attached ${resp.filename} (${resp.filesIncluded}/${resp.totalFiles} files, ${Math.round(resp.chars / 1000)}k chars).`, false);
+        addLog({ kind: 'info', label: `Context Pack attached (${resp.filesIncluded} files)`, ok: true });
+        return true;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(resp.content || '');
+      showToast(`Context Pack copied to clipboard (${resp.filesIncluded} files, ${Math.round(resp.chars / 1000)}k chars).`, false);
+      addLog({ kind: 'info', label: `Context Pack copied (${resp.filesIncluded} files)`, ok: true });
+      return true;
+    } catch {
+      showToast('Could not attach or copy Context Pack.', true);
+      return false;
+    }
+  }
+
+  async function attachLatestStudioMedia() {
+    const resp = await sendBg({ type: 'GET_LATEST_STUDIO_MEDIA' });
+    if (!resp || !resp.ok || !resp.data) {
+      showToast((resp && resp.error) || 'No recent Studio recording or capture found.', true);
+      return false;
+    }
+    const input = findPromptInput();
+    if (!input) {
+      showToast('Open an AI Studio chat before attaching Studio media.', true);
+      return false;
+    }
+    const att = await attachImagesToComposer(input, [{
+      filename: resp.filename || 'studio-media',
+      mimeType: resp.mimeType || 'video/mp4',
+      data: resp.data,
+    }]);
+    if (att.attached) {
+      showToast(`Attached Studio media: ${resp.filename} (${Math.round((resp.size || 0) / 1024)} KB).`, false);
+      addLog({ kind: 'info', label: `Studio media: ${resp.filename}`, ok: true });
+      return true;
+    }
+    showToast(`Could not attach ${resp.filename} automatically.`, true);
+    return false;
+  }
+
+  async function branchToCleanHandoffTab() {
+    if (!PWR || typeof PWR.buildHandoffPrompt !== 'function') return false;
+    const turns = findModelTurns();
+    const lastText = turns.length ? extractCleanTurnText(turns[turns.length - 1]) : '';
+    const bundle = getTargetInstructionBundle();
+    const prompt = PWR.buildHandoffPrompt({
+      projects: bundle.projects,
+      activityLog,
+      lastModelText: lastText,
+      telemetry: liveTelemetry,
+    });
+    const resp = await sendBg({ type: 'OPEN_HANDOFF_TAB', prompt });
+    if (resp && resp.ok) {
+      showToast('Opened clean handoff tab in AI Studio with context summary.', false);
+      addLog({ kind: 'info', label: 'Branched clean handoff tab', ok: true });
+      return true;
+    }
+    try {
+      await navigator.clipboard.writeText(prompt);
+      showToast('Handoff prompt copied to clipboard — paste into a fresh AI Studio chat.', false);
+      return true;
+    } catch {
+      showToast((resp && resp.error) || 'Could not branch tab.', true);
+      return false;
+    }
+  }
+
+  async function applyAgentProfile(profileId) {
+    if (!PWR || typeof PWR.applyRunSettingsProfileDom !== 'function') return false;
+    const res = await PWR.applyRunSettingsProfileDom(document, profileId);
+    if (res && res.ok) {
+      activeProfileId = res.profile;
+      const summary = res.applied.length ? res.applied.join(', ') : 'Open Run Settings panel to apply toggles';
+      showToast(`Profile "${res.label}": ${summary}`, false);
+      addLog({ kind: 'info', label: `Profile: ${res.label}`, ok: true });
+      renderUI();
+      return true;
+    }
+    showToast((res && res.error) || 'Failed to apply profile.', true);
+    return false;
+  }
+
+  async function syncBuildCodeToLocal() {
+    if (!PWR || typeof PWR.extractBuildExportFiles !== 'function') return false;
+    const bundle = getTargetInstructionBundle();
+    const targetProj = bundle.projects[0];
+    if (!targetProj) {
+      showToast('Select a target project before syncing Build files.', true);
+      return false;
+    }
+    // Inspect Build/Apps code editors or latest model turn markdown code blocks
+    const codeTexts = [];
+    const turns = findModelTurns();
+    if (turns.length) codeTexts.push(extractCleanTurnText(turns[turns.length - 1]));
+    const docFiles = PWR.extractBuildExportFiles(codeTexts.join('\n\n'));
+    if (!docFiles.length) {
+      showToast('No file-tagged code blocks found (e.g. ```tsx // file: src/App.tsx).', true);
+      return false;
+    }
+    const resp = await sendBg({ type: 'SYNC_BUILD_FILES', project: targetProj.name, files: docFiles });
+    if (resp && resp.ok) {
+      showToast(`Synced ${docFiles.length} file(s) to ${targetProj.name} (undoable via Undo).`, false);
+      addLog({ kind: 'info', label: `Build sync: ${docFiles.length} file(s) -> ${targetProj.name}`, ok: true });
+      return true;
+    }
+    showToast((resp && resp.error) || 'Build sync failed.', true);
+    return false;
+  }
+
+  async function deliverPendingSeedPrompt() {
+    const seed = window.__reboundPendingSeedPrompt;
+    if (!seed || typeof seed !== 'string' || !seed.trim()) return;
+    delete window.__reboundPendingSeedPrompt;
+    const ready = await waitForCondition(() => Boolean(findPromptInput()), 12000);
+    if (!ready) return;
+    const inp = findPromptInput();
+    if (inp) {
+      setNativeInputValue(inp, seed);
+      showToast('Loaded Rebound handoff / swarm prompt into composer.', false);
+      addLog({ kind: 'info', label: 'Seeded prompt in new tab', ok: true });
+    }
   }
 
   // ---- Turn Observation & Full-Auto Execution Loop ----
@@ -1086,7 +1321,10 @@
         return;
       }
 
-      for (const r of resp.results || []) {
+      const resultsList = resp.results || [];
+      let hadError = false;
+      for (const r of resultsList) {
+        if (!r.ok) hadError = true;
         addLog({
           kind: 'tool',
           label: `${r.project ? r.project + ':' : ''}${r.tool}`,
@@ -1094,6 +1332,27 @@
           ok: r.ok,
           detail: r.ok ? '' : (r.error || '').slice(0, 90),
         });
+      }
+
+      if (hadError) {
+        consecutiveSmoothTurns = 0;
+      } else {
+        consecutiveSmoothTurns += 1;
+      }
+      if (dynamicThinkingEnabled && PWR && typeof PWR.suggestThinkingLevel === 'function') {
+        const curProf = PWR.getAgentProfile(activeProfileId);
+        const suggestion = PWR.suggestThinkingLevel({
+          currentLevel: curProf ? curProf.thinking : 'medium',
+          hadToolError: hadError,
+          finishReason: liveTelemetry.finishReason,
+          consecutiveSmoothTurns,
+        });
+        if (suggestion.changed) {
+          const targetId = suggestion.level === 'high' ? 'architect' : suggestion.level === 'low' ? 'fast_exec' : 'analyst';
+          await PWR.applyRunSettingsProfileDom(document, targetId);
+          activeProfileId = targetId;
+          addLog({ kind: 'info', label: `Dynamic thinking -> ${suggestion.level} (${suggestion.reason})`, ok: true });
+        }
       }
 
       const rawDelay = bridgeState.settings && typeof bridgeState.settings.turnDelayMs === 'number'
@@ -1105,7 +1364,29 @@
       }
       if (aborted) return;
 
-      const sent = await submitPromptToAiStudio(resp.formatted, resp.images || []);
+      // If calls originated from AI Studio Native Function Calling widgets with inline response boxes, fill them directly.
+      const nativeWidgets = calls.filter(c => c && c.native && c.responseInput && c.responseInput.isConnected);
+      let sent = false;
+      if (nativeWidgets.length && nativeWidgets.length === resultsList.length) {
+        for (let i = 0; i < nativeWidgets.length; i++) {
+          const w = nativeWidgets[i];
+          const r = resultsList[i];
+          const payload = JSON.stringify({
+            status: r.ok ? 'ok' : 'error',
+            project: r.project || '',
+            output: r.ok ? (r.text || '') : (r.error || ''),
+          });
+          setNativeInputValue(w.responseInput, payload);
+          if (w.submitButton && w.submitButton.isConnected) {
+            w.submitButton.click();
+          }
+        }
+        const runBtn = findRunButton();
+        if (runBtn) runBtn.click();
+        sent = true;
+      } else {
+        sent = await submitPromptToAiStudio(resp.formatted, resp.images || []);
+      }
       if (sent) {
         consecutiveAutoTurns += 1;
       }
@@ -1187,14 +1468,25 @@
 
     // Fast O(1) idle skip: avoids cloning and hashing unchanged turns on every tick.
     if (lastTurn === lastProcessedTurnEl && rawText === lastProcessedRaw) return;
-    if (!rawText || !rawText.includes('<rebound_call')) {
+    if (PWR && typeof PWR.readDomTokenCount === 'function') {
+      const domTok = PWR.readDomTokenCount(document);
+      if (domTok && domTok.totalTokens > 0) {
+        updateTelemetry({ totalTokens: domTok.totalTokens, contextWindow: domTok.contextWindow });
+      }
+    }
+
+    const nativeCalls = (PWR && typeof PWR.findNativeFunctionCallWidgets === 'function')
+      ? PWR.findNativeFunctionCallWidgets(lastTurn)
+      : [];
+    const hasTagCall = Boolean(rawText && rawText.includes('<rebound_call'));
+    if (!hasTagCall && !nativeCalls.length) {
       lastProcessedTurnEl = lastTurn;
       lastProcessedRaw = rawText;
       return;
     }
 
-    const txt = extractCleanTurnText(lastTurn);
-    if (!txt || !txt.includes('<rebound_call')) {
+    const txt = hasTagCall ? extractCleanTurnText(lastTurn) : JSON.stringify(nativeCalls.map(c => ({ t: c.tool, a: c.arguments })));
+    if (hasTagCall && (!txt || !txt.includes('<rebound_call'))) {
       lastProcessedTurnEl = lastTurn;
       lastProcessedRaw = rawText;
       return;
@@ -1208,7 +1500,7 @@
     }
 
     // Dedicated stability timer instead of waiting for the slow fallback interval.
-    const waitMs = /<\/rebound_call>\s*$/i.test(txt) ? 180 : 320;
+    const waitMs = (nativeCalls.length || /<\/rebound_call>\s*$/i.test(txt)) ? 180 : 320;
     const stabKey = `turn_${lastIdx}`;
     const prev = textStability.get(stabKey);
     if (!prev || prev.text !== txt) {
@@ -1235,7 +1527,9 @@
       stabilityTimer = null;
     }
 
-    const calls = P.extractToolCalls(txt);
+    const calls = nativeCalls.length
+      ? nativeCalls.map(c => Object.assign({}, c, { isWrite: P.isWriteTool(c.tool), hash: P.fnv1aHex(`${c.project}|${c.tool}|${JSON.stringify(c.arguments)}`) }))
+      : P.extractToolCalls(txt);
     if (!calls.length) {
       seenTurnSignatures.add(turnSig);
       lastProcessedTurnEl = lastTurn;
@@ -1371,6 +1665,16 @@
     .log { display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; }
     .log-item { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; padding: 4px 6px; border-radius: 6px; background: #0d121b; color: #cbd5e1; }
     .log-item.err { color: #fca5a5; }
+    .meter-wrap { display: flex; flex-direction: column; gap: 4px; }
+    .meter-bar { width: 100%; height: 6px; border-radius: 999px; background: #0b0f17; overflow: hidden; border: 1px solid #243044; }
+    .meter-fill { height: 100%; background: #22c55e; transition: width .2s; }
+    .meter-fill.warn { background: #f59e0b; }
+    .meter-fill.critical { background: #ef4444; }
+    .prof-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; }
+    .prof-btn { background: #0e131d; color: #cbd5e1; border: 1px solid #243044; border-radius: 7px; padding: 5px 7px; font-size: 11px; font-weight: 600; cursor: pointer; text-align: left; }
+    .prof-btn:hover { border-color: #4f8cff; color: #fff; }
+    .prof-btn.active { background: #172554; border-color: #3b82f6; color: #eff6ff; }
+    .act-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; }
     .muted { color: #94a3b8; font-size: 11.5px; }
     .toast { position: fixed; right: 18px; bottom: 64px; z-index: 2147483001; background: #14532d; color: #dcfce7; border: 1px solid #22c55e; padding: 8px 12px; border-radius: 9px; font-size: 12px; font-weight: 600; box-shadow: 0 8px 20px rgba(0,0,0,0.45); max-width: 340px; }
     .toast.err { background: #7f1d1d; color: #fee2e2; border-color: #ef4444; }
@@ -1809,6 +2113,199 @@
     ctrlCard.append(modeRow);
     drawer.append(ctrlCard);
 
+    // AI Studio Power Suite Card: Telemetry, Agent Profiles, Native FC, Context Pack, Multimodal, Swarm & Surfaces
+    if (PWR) {
+      const surface = typeof PWR.detectAiStudioSurface === 'function' ? PWR.detectAiStudioSurface(location.href) : 'chat';
+      const health = typeof PWR.evaluateContextHealth === 'function'
+        ? PWR.evaluateContextHealth(liveTelemetry.totalTokens, liveTelemetry.contextWindow)
+        : { used: 0, limit: 1048576, pct: 0, level: 'ok', recommendation: '' };
+
+      const pwrCard = document.createElement('div');
+      pwrCard.className = 'card';
+      const pwrHead = document.createElement('div');
+      pwrHead.className = 'card-head';
+      const pwrTitle = document.createElement('strong');
+      pwrTitle.textContent = 'AI Studio Power Suite';
+      const surfPill = document.createElement('span');
+      surfPill.className = 'status-pill' + (health.level === 'critical' ? ' warn' : '');
+      surfPill.textContent = surface.toUpperCase() + (liveTelemetry.finishReason ? ' · ' + liveTelemetry.finishReason : '');
+      pwrHead.append(pwrTitle, surfPill);
+      pwrCard.append(pwrHead);
+
+      // Context & Token Telemetry Gauge
+      const mWrap = document.createElement('div');
+      mWrap.className = 'meter-wrap';
+      const mInfo = document.createElement('div');
+      mInfo.className = 'sel-head';
+      const mLeft = document.createElement('span');
+      mLeft.textContent = health.used > 0
+        ? `Context: ${health.used.toLocaleString('en-US')} / ${Math.round(health.limit / 1000)}k (${health.pct}%)`
+        : 'Context telemetry: waiting for turn';
+      const mRight = document.createElement('span');
+      mRight.textContent = liveTelemetry.model ? liveTelemetry.model.replace(/^models\//, '') : '';
+      mInfo.append(mLeft, mRight);
+      const mBar = document.createElement('div');
+      mBar.className = 'meter-bar';
+      const mFill = document.createElement('div');
+      mFill.className = 'meter-fill' + (health.level === 'critical' ? ' critical' : health.level === 'warn' ? ' warn' : '');
+      mFill.style.width = `${Math.max(health.used > 0 ? 2 : 0, Math.min(100, health.pct))}%`;
+      mBar.append(mFill);
+      mWrap.append(mInfo, mBar);
+      if (health.recommendation) {
+        const mRec = document.createElement('div');
+        mRec.className = 'plan-desc';
+        mRec.textContent = health.recommendation;
+        mWrap.append(mRec);
+      }
+      pwrCard.append(mWrap);
+
+      // Agent Profiles (Run Settings presets) + Dynamic Thinking toggle
+      const profGrid = document.createElement('div');
+      profGrid.className = 'prof-grid';
+      for (const prof of PWR.listAgentProfiles()) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'prof-btn' + (activeProfileId === prof.id ? ' active' : '');
+        b.textContent = prof.short;
+        b.title = prof.description;
+        b.addEventListener('click', () => applyAgentProfile(prof.id));
+        profGrid.append(b);
+      }
+      pwrCard.append(profGrid);
+
+      const dynRow = document.createElement('label');
+      dynRow.className = 'row muted';
+      dynRow.style.cursor = 'pointer';
+      const dynCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: dynamicThinkingEnabled });
+      dynCb.addEventListener('change', () => {
+        dynamicThinkingEnabled = dynCb.checked;
+        showToast(dynamicThinkingEnabled ? 'Dynamic Thinking enabled (auto-adjusts on errors/streaks).' : 'Dynamic Thinking disabled.', false);
+        renderUI();
+      });
+      const dynTxt = document.createElement('span');
+      dynTxt.textContent = 'Dynamic Thinking (boost on error, lower on smooth edits)';
+      dynRow.append(dynCb, dynTxt);
+      pwrCard.append(dynRow);
+
+      // Core Power Actions: Native FC, Repo Context Pack, Studio Media, Branch Handoff, Build Sync
+      const actGrid = document.createElement('div');
+      actGrid.className = 'act-grid';
+      const mkAct = (label, title, disabled, fn) => {
+        const b = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: label, title, disabled });
+        b.addEventListener('click', fn);
+        return b;
+      };
+      actGrid.append(
+        mkAct('Sync Native FC', 'Push Gemini Function Calling JSON declarations into AI Studio', !selectedProjects.length, () => syncNativeFunctionDeclarations()),
+        mkAct('Context Pack', 'Generate secret-free repo digest (.md) & attach to composer', !selectedProjects.length, () => attachRepoContextPack()),
+        mkAct('Studio Media', 'Attach latest Rebound Studio H.264 video or capture', false, () => attachLatestStudioMedia()),
+        mkAct('Branch Tab', 'Open a fresh AI Studio tab pre-seeded with a clean handoff summary', !isDirect, () => branchToCleanHandoffTab())
+      );
+      pwrCard.append(actGrid);
+
+      if (surface === 'build' || selectedProjects.length) {
+        const buildRow = document.createElement('div');
+        buildRow.className = 'row';
+        const bSyncBuild = mkAct(
+          'Sync Build Code -> Local',
+          'Extract file-tagged code blocks from latest response and write locally via write_files (undoable)',
+          !selectedProjects.length,
+          () => syncBuildCodeToLocal()
+        );
+        bSyncBuild.style.flex = '1';
+        buildRow.append(bSyncBuild);
+        pwrCard.append(buildRow);
+      }
+
+      // Collapsible Multi-Tab Swarm & AI Studio Surfaces (Compare / Build / Live)
+      if (isDirect) {
+        const swDet = document.createElement('details');
+        swDet.className = 'preview-box';
+        const swSum = document.createElement('summary');
+        swSum.textContent = 'Swarm (Worktrees) & Surfaces (Compare / Build / Live)';
+        const swBody = document.createElement('div');
+        swBody.style.display = 'flex';
+        swBody.style.flexDirection = 'column';
+        swBody.style.gap = '6px';
+        swBody.style.marginTop = '6px';
+
+        const surfRow = document.createElement('div');
+        surfRow.className = 'row';
+        surfRow.append(
+          mkAct('Compare', 'Open AI Studio Compare mode tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'compare' }).then(() => showToast('Opened Compare tab.', false))),
+          mkAct('Build / Apps', 'Open AI Studio Build / Apps tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'build' }).then(() => showToast('Opened Build / Apps tab.', false))),
+          mkAct('Live', 'Open AI Studio Stream Realtime (Live) tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'live' }).then(() => showToast('Opened Live Realtime tab.', false)))
+        );
+        swBody.append(surfRow);
+
+        const swTa = Object.assign(document.createElement('textarea'), {
+          placeholder: 'Parallel worker tasks (1 per line):\nWorker 1: implement backend\nWorker 2: add unit tests',
+          value: swarmTasksText,
+        });
+        swTa.addEventListener('input', () => { swarmTasksText = swTa.value; });
+        const swOpts = document.createElement('div');
+        swOpts.className = 'row muted';
+        const wtLbl = document.createElement('label');
+        wtLbl.className = 'row';
+        const wtCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: swarmUseWorktrees });
+        wtCb.addEventListener('change', () => { swarmUseWorktrees = wtCb.checked; });
+        wtLbl.append(wtCb, document.createTextNode('Git worktrees'));
+        const cmpLbl = document.createElement('label');
+        cmpLbl.className = 'row';
+        const cmpCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: swarmOpenCompare });
+        cmpCb.addEventListener('change', () => { swarmOpenCompare = cmpCb.checked; });
+        cmpLbl.append(cmpCb, document.createTextNode('+ Compare tab'));
+        swOpts.append(wtLbl, cmpLbl);
+
+        const swBtns = document.createElement('div');
+        swBtns.className = 'row';
+        const bLaunchSwarm = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn primary sm',
+          textContent: 'Launch Swarm',
+          disabled: !selectedProjects.length,
+        });
+        bLaunchSwarm.style.flex = '1';
+        bLaunchSwarm.addEventListener('click', async () => {
+          const lines = swarmTasksText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+          if (!lines.length) {
+            showToast('Enter at least 1 worker task (one per line).', true);
+            return;
+          }
+          const targetProj = selectedProjects[0] ? selectedProjects[0].name : '';
+          const resp = await sendBg({
+            type: 'SPAWN_SWARM',
+            project: targetProj,
+            goal: detectChatTitle() || `Swarm on ${targetProj}`,
+            tasks: lines,
+            useWorktrees: swarmUseWorktrees,
+            openCompare: swarmOpenCompare,
+          });
+          if (resp && resp.ok) {
+            showToast(`Spawned ${resp.count} Swarm worker tab(s)${resp.compareOpened ? ' + Compare reviewer' : ''}.`, false);
+            addLog({ kind: 'info', label: `Swarm launched (${resp.count} workers)`, ok: true });
+          } else {
+            showToast((resp && resp.error) || 'Swarm launch failed.', true);
+          }
+        });
+        const bStopSwarm = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn danger sm',
+          textContent: 'Stop',
+        });
+        bStopSwarm.addEventListener('click', async () => {
+          await sendBg({ type: 'STOP_SWARM' });
+          showToast('Closed Swarm worker tabs.', false);
+          addLog({ kind: 'info', label: 'Swarm stopped', ok: true });
+        });
+        swBtns.append(bLaunchSwarm, bStopSwarm);
+        swBody.append(swTa, swOpts, swBtns);
+        swDet.append(swSum, swBody);
+        pwrCard.append(swDet);
+      }
+      drawer.append(pwrCard);
+    }
+
     // Extension-only connection card (never shown in Direct CDP mode)
     if (!isDirect) {
       const extCard = document.createElement('div');
@@ -1908,12 +2405,16 @@
     }
     mountHost();
     snapshotExistingHistory();
+    if (PWR && typeof PWR.installPassiveNetworkTelemetry === 'function') {
+      PWR.installPassiveNetworkTelemetry(updateTelemetry);
+    }
     const r = await sendBg({ type: 'GET_STATE', autoConnect: true });
     if (r && r.state) {
       bridgeState = r.state;
     }
     lastStateRefreshAt = Date.now();
     renderUI();
+    deliverPendingSeedPrompt().catch(() => {});
     if (bridgeState.systemPrompt && bridgeState.settings && bridgeState.settings.autoInject) {
       ensurePersistentInjection().catch(() => {});
       setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 1500);

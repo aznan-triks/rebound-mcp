@@ -6183,6 +6183,78 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                 Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
             }
         }
+        "aistudio-open-surface" => {
+            let surface = b.get("surface").and_then(|v| v.as_str()).unwrap_or("chat").trim();
+            let prompt = b
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            match state.aistudio.open_surface_tab(surface, prompt).await {
+                Ok(res) => Json(json!({ "ok": true, "result": res, "status": state.aistudio.status_json().await })).into_response(),
+                Err(e) => Json(json!({ "ok": false, "error": e.to_string(), "status": state.aistudio.status_json().await })).into_response(),
+            }
+        }
+        "aistudio-swarm-spawn" => {
+            let project_req = b.get("project").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let goal = b.get("goal").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let use_worktrees = b.get("useWorktrees").and_then(|v| v.as_bool()).unwrap_or(true);
+            let open_compare = b.get("openCompare").and_then(|v| v.as_bool()).unwrap_or(true);
+            let raw_tasks = b.get("tasks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let mut tasks: Vec<(String, String)> = Vec::new();
+            for (idx, item) in raw_tasks.iter().take(6).enumerate() {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    tasks.push((format!("Worker-{}", idx + 1), s.to_string()));
+                } else if let Some(obj) = item.as_object() {
+                    if let Some(t) = obj.get("task").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                        let role = obj
+                            .get("role")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("Worker-{}", idx + 1));
+                        tasks.push((role, t.to_string()));
+                    }
+                }
+            }
+            let running = state.list_instances();
+            let target_rec = if project_req.is_empty() {
+                running.first()
+            } else {
+                running.iter().find(|r| {
+                    let nm = Path::new(&r.project).file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    nm.eq_ignore_ascii_case(project_req) || r.project.eq_ignore_ascii_case(project_req)
+                })
+            };
+            let (proj_name, proj_folder) = match target_rec {
+                Some(r) => {
+                    let nm = Path::new(&r.project)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("project")
+                        .to_string();
+                    (nm, r.project.clone())
+                }
+                None => (
+                    if project_req.is_empty() { "project".to_string() } else { project_req.to_string() },
+                    String::new(),
+                ),
+            };
+            match state
+                .aistudio
+                .spawn_swarm(&proj_name, &proj_folder, goal, tasks, use_worktrees, open_compare)
+                .await
+            {
+                Ok(res) => Json(json!({ "ok": res["ok"].as_bool().unwrap_or(true), "result": res, "status": state.aistudio.status_json().await })).into_response(),
+                Err(e) => Json(json!({ "ok": false, "error": e.to_string(), "status": state.aistudio.status_json().await })).into_response(),
+            }
+        }
+        "aistudio-swarm-stop" => {
+            let res = state.aistudio.stop_swarm();
+            Json(json!({ "ok": true, "result": res, "status": state.aistudio.status_json().await })).into_response()
+        }
         _ => Json(json!({ "ok": false, "message": state.t("srv.err.unknown_action", &[("name", nom.to_string())]) })).into_response(),
     }
 }

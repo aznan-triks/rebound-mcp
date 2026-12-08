@@ -8931,7 +8931,76 @@ async function ouvrirModalIntegrer() {
       const bDisc = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', hidden: true, textContent: t('ui.integrate.aistudio_disconnect_btn') });
       const dErr = Object.assign(document.createElement('p'), { className: 'aide', hidden: true });
       dActions.append(bAttach, bDisc);
-      directCard.append(dTop, dDesc, dOpts, dWins, dActions, dErr);
+
+      // Power Suite live telemetry + Surfaces (Compare / Build / Live) + Multi-Tab Swarm controls
+      const pwrBox = Object.assign(document.createElement('div'), { className: 'aistudio-power-box', hidden: true });
+      const pwrTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
+      const pwrTitle = Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.aistudio_power_title') });
+      const pwrTel = Object.assign(document.createElement('span'), { className: 'doux', textContent: '' });
+      pwrTop.append(pwrTitle, pwrTel);
+      const pwrSurfs = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
+      const mkSurfBtn = (surf, key) => {
+        const b = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t(key) });
+        b.addEventListener('click', async () => {
+          b.disabled = true;
+          try {
+            const r = await api('action', { nom: 'aistudio-open-surface', surface: surf });
+            if (r && r.status) paintStatus(r.status);
+            toast(r && r.ok ? t('ui.integrate.aistudio_surface_opened') : ((r && r.error) || 'Error'), !(r && r.ok));
+          } finally { b.disabled = false; }
+        });
+        return b;
+      };
+      pwrSurfs.append(
+        mkSurfBtn('compare', 'ui.integrate.aistudio_open_compare'),
+        mkSurfBtn('build', 'ui.integrate.aistudio_open_build'),
+        mkSurfBtn('live', 'ui.integrate.aistudio_open_live')
+      );
+      const swRow = Object.assign(document.createElement('div'), { className: 'aistudio-swarm-box' });
+      const swTa = Object.assign(document.createElement('textarea'), {
+        className: 'aistudio-swarm-ta',
+        rows: 2,
+        placeholder: t('ui.integrate.aistudio_swarm_ph'),
+      });
+      const swCtrl = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
+      const swWtLbl = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
+      const swWtCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: true });
+      swWtLbl.append(swWtCb, Object.assign(document.createElement('span'), { textContent: t('ui.integrate.aistudio_swarm_wt') }));
+      const swCmpLbl = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
+      const swCmpCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: true });
+      swCmpLbl.append(swCmpCb, Object.assign(document.createElement('span'), { textContent: t('ui.integrate.aistudio_swarm_cmp') }));
+      const bSwarmGo = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.aistudio_swarm_launch') });
+      const bSwarmStop = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn danger', hidden: true, textContent: t('ui.integrate.aistudio_swarm_stop') });
+      swCtrl.append(swWtLbl, swCmpLbl, bSwarmGo, bSwarmStop);
+      const swList = Object.assign(document.createElement('div'), { className: 'doux aistudio-win-note', hidden: true });
+      swRow.append(swTa, swCtrl, swList);
+      pwrBox.append(pwrTop, pwrSurfs, swRow);
+
+      bSwarmGo.addEventListener('click', async () => {
+        const tasks = swTa.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        if (!tasks.length) { toast(t('ui.integrate.aistudio_swarm_empty'), true); return; }
+        bSwarmGo.disabled = true;
+        try {
+          const r = await api('action', {
+            nom: 'aistudio-swarm-spawn',
+            tasks,
+            useWorktrees: !!swWtCb.checked,
+            openCompare: !!swCmpCb.checked,
+          });
+          if (r && r.status) paintStatus(r.status);
+          toast(r && r.ok ? t('ui.integrate.aistudio_swarm_ok', { count: String((r.result && r.result.count) || tasks.length) }) : ((r && r.error) || 'Error'), !(r && r.ok));
+        } finally { bSwarmGo.disabled = false; }
+      });
+      bSwarmStop.addEventListener('click', async () => {
+        bSwarmStop.disabled = true;
+        try {
+          const r = await api('action', { nom: 'aistudio-swarm-stop' });
+          if (r && r.status) paintStatus(r.status);
+          toast(t('ui.integrate.aistudio_swarm_stopped'));
+        } finally { bSwarmStop.disabled = false; }
+      });
+
+      directCard.append(dTop, dDesc, dOpts, dWins, dActions, pwrBox, dErr);
 
       const renderAttachedTabs = (st) => {
         const tabs = Array.isArray(st.attachedTabList) ? st.attachedTabList : [];
@@ -9000,6 +9069,22 @@ async function ouvrirModalIntegrer() {
         if (!st) return;
         syncBrowserSelect(st);
         renderAttachedTabs(st);
+        pwrBox.hidden = !st.connected;
+        if (st.connected) {
+          const tel = st.telemetry || {};
+          const used = Number(tel.totalTokens || 0);
+          const win = Number(tel.contextWindow || 1048576) || 1048576;
+          const pct = used > 0 ? Math.round((used / win) * 1000) / 10 : 0;
+          pwrTel.textContent = used > 0
+            ? `${used.toLocaleString()} / ${Math.round(win / 1000)}k (${pct}%)${tel.finishReason ? ' · ' + tel.finishReason : ''}`
+            : t('ui.integrate.aistudio_tel_idle');
+          const workers = Array.isArray(st.swarmWorkers) ? st.swarmWorkers : [];
+          bSwarmStop.hidden = workers.length === 0;
+          swList.hidden = workers.length === 0;
+          if (workers.length) {
+            swList.textContent = workers.map(w => `${w.role}${w.branch ? ' [' + w.branch + ']' : ''}`).join(' · ');
+          }
+        }
         const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
         const uniqDetNames = [...new Set(det.map(b => b.browser || 'Browser'))];
         if (st.connected) {

@@ -20,6 +20,7 @@ use crate::platform::command_exists;
 use crate::platform::{is_process_alive, listening_pid};
 
 const EMBED_PROTOCOL_JS: &str = include_str!("../../extensions/aistudio-bridge/protocol.js");
+const EMBED_POWER_JS: &str = include_str!("../../extensions/aistudio-bridge/power.js");
 const EMBED_CONTENT_JS: &str = include_str!("../../extensions/aistudio-bridge/content.js");
 const EMBED_AUTOCONTINUE_JS: &str = include_str!("../../extensions/aistudio-bridge/autocontinue.js");
 
@@ -1281,6 +1282,8 @@ struct LocalMcpBridge {
     last_synced_title: String,
     last_refresh_at: Option<Instant>,
     total_calls: Arc<AtomicU64>,
+    status: Option<Arc<Mutex<AiStudioStatus>>>,
+    ctrl_tx: Option<mpsc::UnboundedSender<CdpControlCmd>>,
 }
 
 async fn mcp_post_with_client(
@@ -1382,7 +1385,16 @@ fn sanitize_mcp_error(msg: &str) -> String {
 }
 
 impl LocalMcpBridge {
+    #[cfg(test)]
     fn new(total_calls: Arc<AtomicU64>) -> Self {
+        Self::with_controls(total_calls, None, None)
+    }
+
+    fn with_controls(
+        total_calls: Arc<AtomicU64>,
+        status: Option<Arc<Mutex<AiStudioStatus>>>,
+        ctrl_tx: Option<mpsc::UnboundedSender<CdpControlCmd>>,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
@@ -1399,6 +1411,8 @@ impl LocalMcpBridge {
             last_synced_title: String::new(),
             last_refresh_at: None,
             total_calls,
+            status,
+            ctrl_tx,
         }
     }
 
@@ -1852,11 +1866,250 @@ impl LocalMcpBridge {
             }
             "GET_GEMINI_SCHEMA" => {
                 self.refresh_projects_if_stale(Duration::from_secs(5)).await;
-                let first = self.projects.values().find(|p| p.enabled && p.connected);
-                let Some(p) = first else {
+                let wanted: Option<HashSet<String>> = msg
+                    .get("projectIds")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .filter(|s: &HashSet<String>| !s.is_empty());
+                let mut selected: Vec<&ConnectedProject> = self
+                    .projects
+                    .values()
+                    .filter(|p| {
+                        p.enabled
+                            && p.connected
+                            && wanted.as_ref().map(|w| w.contains(&p.id)).unwrap_or(true)
+                    })
+                    .collect();
+                selected.sort_by_key(|p| p.port);
+                if selected.is_empty() {
                     return json!({ "ok": false, "error": "No connected project." });
+                }
+                let project_names: Vec<String> = selected.iter().map(|p| p.name.clone()).collect();
+                let mut seen_names: HashSet<String> = HashSet::new();
+                let mut merged_tools: Vec<Value> = Vec::new();
+                for p in selected {
+                    for t in &p.tools {
+                        let nm = t["name"].as_str().unwrap_or("").to_string();
+                        if !nm.is_empty() && seen_names.insert(nm) {
+                            merged_tools.push(t.clone());
+                        }
+                    }
+                }
+                json!({
+                    "ok": true,
+                    "tools": merged_tools,
+                    "projectNames": project_names,
+                    "count": merged_tools.len(),
+                })
+            }
+            "BUILD_CONTEXT_PACK" => {
+                self.refresh_projects_if_stale(Duration::from_secs(5)).await;
+                let max_chars = msg
+                    .get("maxChars")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(16_000, 400_000))
+                    .unwrap_or(180_000);
+                let wanted_ids: Option<HashSet<String>> = msg
+                    .get("projectIds")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .filter(|s: &HashSet<String>| !s.is_empty());
+                let mut targets: Vec<(String, PathBuf)> = self
+                    .projects
+                    .values()
+                    .filter(|p| {
+                        p.enabled
+                            && p.connected
+                            && !p.folder.is_empty()
+                            && wanted_ids.as_ref().map(|w| w.contains(&p.id)).unwrap_or(true)
+                    })
+                    .map(|p| (p.name.clone(), PathBuf::from(&p.folder)))
+                    .collect();
+                targets.sort_by(|a, b| a.0.cmp(&b.0));
+                if targets.is_empty() {
+                    return json!({ "ok": false, "error": "No connected project selected for Context Pack." });
+                }
+                let res = tokio::task::spawn_blocking(move || build_multi_repo_context_pack(&targets, max_chars))
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow!("Context Pack task failed: {e}")));
+                match res {
+                    Ok(v) => v,
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                }
+            }
+            "GET_LATEST_STUDIO_MEDIA" => {
+                let res = tokio::task::spawn_blocking(collect_latest_studio_media)
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow!("Studio media lookup failed: {e}")));
+                match res {
+                    Ok(v) => v,
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                }
+            }
+            "REPORT_TELEMETRY" => {
+                if let Some(ref status_arc) = self.status {
+                    let mut st = status_arc.lock().unwrap();
+                    if let Some(t) = msg.get("telemetry") {
+                        let snap = TelemetrySnapshot {
+                            prompt_tokens: t["promptTokens"].as_u64().unwrap_or(st.telemetry.prompt_tokens),
+                            output_tokens: t["outputTokens"].as_u64().unwrap_or(st.telemetry.output_tokens),
+                            thoughts_tokens: t["thoughtsTokens"].as_u64().unwrap_or(st.telemetry.thoughts_tokens),
+                            total_tokens: t["totalTokens"].as_u64().unwrap_or(st.telemetry.total_tokens),
+                            context_window: t["contextWindow"].as_u64().filter(|&n| n > 0).unwrap_or(1_048_576),
+                            finish_reason: t["finishReason"].as_str().unwrap_or(&st.telemetry.finish_reason).to_string(),
+                            model: t["model"].as_str().unwrap_or(&st.telemetry.model).to_string(),
+                            updated_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+                        };
+                        st.telemetry = snap;
+                    }
+                }
+                json!({ "ok": true })
+            }
+            "OPEN_HANDOFF_TAB" => {
+                let prompt = msg["prompt"].as_str().unwrap_or("").to_string();
+                let url = msg
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.contains(AISTUDIO_HOST))
+                    .map(str::to_string)
+                    .unwrap_or_else(aistudio_new_chat_url);
+                let Some(ref tx) = self.ctrl_tx else {
+                    return json!({ "ok": false, "error": "CDP tab orchestration is only available in Direct CDP mode." });
                 };
-                json!({ "ok": true, "tools": p.tools, "count": p.tools.len() })
+                let (rtx, rrx) = tokio::sync::oneshot::channel();
+                let _ = tx.send(CdpControlCmd::OpenTab {
+                    url,
+                    seed_prompt: if prompt.trim().is_empty() { None } else { Some(prompt) },
+                    role: None,
+                    project: None,
+                    branch: None,
+                    task: None,
+                    reply: Some(rtx),
+                });
+                match tokio::time::timeout(Duration::from_secs(6), rrx).await {
+                    Ok(Ok(Ok(v))) => v,
+                    Ok(Ok(Err(e))) => json!({ "ok": false, "error": e.to_string() }),
+                    _ => json!({ "ok": false, "error": "Timed out opening new AI Studio tab." }),
+                }
+            }
+            "OPEN_COMPARE_TAB" => {
+                let prompt = msg["prompt"].as_str().unwrap_or("").to_string();
+                let url = format!("https://{AISTUDIO_HOST}/prompts/new_chat?compare=true");
+                let Some(ref tx) = self.ctrl_tx else {
+                    return json!({ "ok": false, "error": "CDP tab orchestration is only available in Direct CDP mode." });
+                };
+                let (rtx, rrx) = tokio::sync::oneshot::channel();
+                let _ = tx.send(CdpControlCmd::OpenTab {
+                    url,
+                    seed_prompt: if prompt.trim().is_empty() { None } else { Some(prompt) },
+                    role: Some("Compare / Reviewer".to_string()),
+                    project: None,
+                    branch: None,
+                    task: Some("Compare & review".to_string()),
+                    reply: Some(rtx),
+                });
+                match tokio::time::timeout(Duration::from_secs(6), rrx).await {
+                    Ok(Ok(Ok(v))) => v,
+                    Ok(Ok(Err(e))) => json!({ "ok": false, "error": e.to_string() }),
+                    _ => json!({ "ok": false, "error": "Timed out opening Compare tab." }),
+                }
+            }
+            "OPEN_SURFACE_TAB" => {
+                let surface = msg["surface"].as_str().unwrap_or("chat");
+                let url = match surface {
+                    "build" | "apps" => format!("https://{AISTUDIO_HOST}/apps"),
+                    "live" => format!("https://{AISTUDIO_HOST}/live"),
+                    "compare" => format!("https://{AISTUDIO_HOST}/prompts/new_chat?compare=true"),
+                    _ => aistudio_new_chat_url(),
+                };
+                let Some(ref tx) = self.ctrl_tx else {
+                    return json!({ "ok": false, "error": "Direct CDP mode required to open surface tabs." });
+                };
+                let (rtx, rrx) = tokio::sync::oneshot::channel();
+                let _ = tx.send(CdpControlCmd::OpenTab {
+                    url,
+                    seed_prompt: None,
+                    role: None,
+                    project: None,
+                    branch: None,
+                    task: None,
+                    reply: Some(rtx),
+                });
+                match tokio::time::timeout(Duration::from_secs(6), rrx).await {
+                    Ok(Ok(Ok(v))) => v,
+                    Ok(Ok(Err(e))) => json!({ "ok": false, "error": e.to_string() }),
+                    _ => json!({ "ok": false, "error": "Timed out opening AI Studio surface tab." }),
+                }
+            }
+            "SPAWN_SWARM" => {
+                self.refresh_projects_if_stale(Duration::from_secs(5)).await;
+                let Some(ref tx) = self.ctrl_tx else {
+                    return json!({ "ok": false, "error": "Multi-tab Swarm requires Direct CDP mode." });
+                };
+                let req_proj = msg["project"].as_str().unwrap_or("").trim();
+                let (proj_name, proj_folder) = match self.resolve_project_id(req_proj) {
+                    Ok((pid, pname)) => {
+                        let folder = self.projects.get(&pid).map(|p| p.folder.clone()).unwrap_or_default();
+                        (pname, folder)
+                    }
+                    Err(e) => return json!({ "ok": false, "error": e }),
+                };
+                let goal = msg["goal"].as_str().unwrap_or("").trim().to_string();
+                let use_worktrees = msg["useWorktrees"].as_bool().unwrap_or(true);
+                let open_compare = msg["openCompare"].as_bool().unwrap_or(false);
+                let raw_tasks = msg["tasks"].as_array().cloned().unwrap_or_default();
+                let mut tasks: Vec<(String, String)> = Vec::new();
+                for (idx, item) in raw_tasks.iter().take(6).enumerate() {
+                    if let Some(s) = item.as_str() {
+                        if !s.trim().is_empty() {
+                            tasks.push((format!("Worker-{}", idx + 1), s.trim().to_string()));
+                        }
+                    } else if let Some(obj) = item.as_object() {
+                        let t = obj.get("task").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if !t.is_empty() {
+                            let role = obj
+                                .get("role")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("Worker-{}", idx + 1));
+                            tasks.push((role, t.to_string()));
+                        }
+                    }
+                }
+                if tasks.is_empty() {
+                    return json!({ "ok": false, "error": "Provide at least one worker task for Swarm." });
+                }
+                spawn_swarm_via_ctrl(tx, &proj_name, &proj_folder, &goal, tasks, use_worktrees, open_compare).await
+            }
+            "STOP_SWARM" => {
+                if let Some(ref tx) = self.ctrl_tx {
+                    let _ = tx.send(CdpControlCmd::CloseSwarmTabs);
+                }
+                if let Some(ref status_arc) = self.status {
+                    status_arc.lock().unwrap().swarm_workers.clear();
+                }
+                json!({ "ok": true })
+            }
+            "SYNC_BUILD_FILES" => {
+                self.refresh_projects_if_stale(Duration::from_secs(5)).await;
+                let req_proj = msg["project"].as_str().unwrap_or("").trim();
+                let (pid, pname) = match self.resolve_project_id(req_proj) {
+                    Ok(v) => v,
+                    Err(e) => return json!({ "ok": false, "error": e }),
+                };
+                let files = msg["files"].as_array().cloned().unwrap_or_default();
+                if files.is_empty() {
+                    return json!({ "ok": false, "error": "No files detected to sync." });
+                }
+                let args = json!({ "files": files });
+                let (ok, ms, text, error) = self.call_tool(&pid, "write_files", args).await;
+                json!({ "ok": ok, "project": pname, "ms": ms, "count": files.len(), "text": text, "error": error })
             }
             "EXECUTE_CALLS" => {
                 self.refresh_projects_if_stale(Duration::from_secs(10)).await;
@@ -2136,6 +2389,16 @@ fn extract_mcp_text(result_obj: &Value) -> String {
             } else if block.get("type").and_then(|v| v.as_str()) == Some("image") {
                 let mime = block.get("mimeType").and_then(|v| v.as_str()).unwrap_or("image/png");
                 parts.push(format!("[image: {mime}, attached to this message]"));
+            } else if block.get("type").and_then(|v| v.as_str()) == Some("audio") {
+                let mime = block.get("mimeType").and_then(|v| v.as_str()).unwrap_or("audio/mpeg");
+                parts.push(format!("[audio: {mime}, attached to this message]"));
+            } else if block.get("type").and_then(|v| v.as_str()) == Some("resource")
+                && block.get("resource").and_then(|r| r.get("blob")).and_then(|v| v.as_str()).is_some()
+            {
+                let mime = block["resource"]["mimeType"]
+                    .as_str()
+                    .unwrap_or("application/octet-stream");
+                parts.push(format!("[media: {mime}, attached to this message]"));
             } else {
                 parts.push(block.to_string());
             }
@@ -2145,20 +2408,52 @@ fn extract_mcp_text(result_obj: &Value) -> String {
     serde_json::to_string_pretty(result_obj).unwrap_or_default()
 }
 
-/// Image blocks of an MCP result, as `{mimeType, data}` (base64) for the page to attach.
+/// Extracts all multimodal media blocks (images, audio, and binary video/PDF resources)
+/// of an MCP result as `{mimeType, data, kind?, filename?}` for the page to attach.
 fn extract_mcp_images(result_obj: &Value) -> Vec<Value> {
     result_obj
         .get("content")
         .and_then(|v| v.as_array())
         .map(|arr| {
-            arr.iter()
-                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("image"))
-                .filter_map(|b| {
-                    let data = b.get("data").and_then(|v| v.as_str()).filter(|d| !d.is_empty())?;
-                    let mime = b.get("mimeType").and_then(|v| v.as_str()).unwrap_or("image/png");
-                    Some(json!({ "mimeType": mime, "data": data }))
-                })
-                .collect()
+            let mut out = Vec::new();
+            for b in arr {
+                let btype = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if btype == "image" {
+                    if let Some(data) = b.get("data").and_then(|v| v.as_str()).filter(|d| !d.is_empty()) {
+                        let mime = b.get("mimeType").and_then(|v| v.as_str()).unwrap_or("image/png");
+                        out.push(json!({ "mimeType": mime, "data": data }));
+                    }
+                } else if btype == "audio" {
+                    if let Some(data) = b.get("data").and_then(|v| v.as_str()).filter(|d| !d.is_empty()) {
+                        let mime = b.get("mimeType").and_then(|v| v.as_str()).unwrap_or("audio/mpeg");
+                        out.push(json!({ "kind": "audio", "mimeType": mime, "data": data }));
+                    }
+                } else if btype == "resource" {
+                    if let Some(res) = b.get("resource") {
+                        if let Some(blob) = res.get("blob").and_then(|v| v.as_str()).filter(|d| !d.is_empty()) {
+                            let mime = res.get("mimeType").and_then(|v| v.as_str()).unwrap_or("application/octet-stream");
+                            let uri = res.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+                            let fname = uri.rsplit('/').next().unwrap_or("");
+                            let kind = if mime.starts_with("video/") {
+                                "video"
+                            } else if mime.starts_with("audio/") {
+                                "audio"
+                            } else if mime == "application/pdf" {
+                                "pdf"
+                            } else {
+                                "file"
+                            };
+                            out.push(json!({
+                                "kind": kind,
+                                "mimeType": mime,
+                                "data": blob,
+                                "filename": fname,
+                            }));
+                        }
+                    }
+                }
+            }
+            out
         })
         .unwrap_or_default()
 }
@@ -2327,7 +2622,7 @@ fn build_cdp_injected_script() -> String {
           }
         }
         if (msg && msg.type === 'GET_GEMINI_SCHEMA' && resp && resp.ok && !resp.schemaJson && Array.isArray(resp.tools) && window.ReboundProtocol) {
-          const decls = window.ReboundProtocol.toGeminiFunctionDeclarations(resp.tools);
+          const decls = window.ReboundProtocol.toGeminiFunctionDeclarations(resp.tools, { projectNames: resp.projectNames || [] });
           resp.schemaJson = JSON.stringify(decls, null, 2);
           resp.count = decls.length;
         }
@@ -2343,10 +2638,477 @@ fn build_cdp_injected_script() -> String {
   };
 })();
 "#;
-    format!("{shim}\n{EMBED_PROTOCOL_JS}\n{EMBED_CONTENT_JS}\n")
+    format!("{shim}\n{EMBED_PROTOCOL_JS}\n{EMBED_POWER_JS}\n{EMBED_CONTENT_JS}\n")
+}
+
+// ---- Repo Context Pack, Studio Media & Swarm Orchestration Helpers ----
+
+fn is_context_pack_priority_file(rel: &str) -> u8 {
+    let low = rel.to_ascii_lowercase();
+    let fname = low.rsplit('/').next().unwrap_or(&low);
+    match fname {
+        "agents.md" | "claude.md" | "next_session.md" => 0,
+        "readme.md" | "package.json" | "cargo.toml" | "pyproject.toml" | "go.mod" | "tsconfig.json" => 1,
+        "main.rs" | "lib.rs" | "index.ts" | "index.js" | "app.tsx" | "app.js" | "server.js" => 2,
+        _ if low.ends_with(".md") || low.ends_with(".toml") || low.ends_with(".json") => 3,
+        _ => 4,
+    }
+}
+
+fn is_context_pack_text_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "md" | "txt"
+            | "rs"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "cs"
+            | "cpp"
+            | "c"
+            | "h"
+            | "hpp"
+            | "lua"
+            | "luau"
+            | "html"
+            | "css"
+            | "scss"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "sql"
+            | "sh"
+            | "ps1"
+            | "xml"
+            | "vue"
+            | "svelte"
+    )
+}
+
+pub fn build_repo_context_pack(folder: &Path, max_chars: usize) -> Result<Value> {
+    if !folder.is_dir() {
+        bail!("Project folder not found: {}", folder.display());
+    }
+    let proj_name = folder
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project")
+        .to_string();
+    let mut all_files: Vec<(String, PathBuf, u64)> = Vec::new();
+    let walker = ignore::WalkBuilder::new(folder)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .filter_entry(|ent| {
+            let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            !matches!(
+                name.as_str(),
+                ".git"
+                    | "node_modules"
+                    | "target"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | ".obsidian"
+                    | "dist"
+                    | "build"
+                    | ".next"
+                    | ".claude-archives"
+            )
+        })
+        .build();
+
+    for entry in walker.flatten() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let abs = entry.path();
+        let Ok(rel_p) = abs.strip_prefix(folder) else {
+            continue;
+        };
+        let rel = rel_p.to_string_lossy().replace('\\', "/");
+        if rel.is_empty() || crate::security::is_secret_rel_path(&rel) {
+            continue;
+        }
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        all_files.push((rel, abs.to_path_buf(), size));
+        if all_files.len() >= 1500 {
+            break;
+        }
+    }
+    all_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = String::with_capacity(max_chars.min(200_000));
+    out.push_str(&format!("# Rebound Context Pack — {proj_name}\n\n"));
+    out.push_str(&format!(
+        "- Root: `{}`\n- Indexed files: {} (secrets & ignored paths excluded)\n\n",
+        folder.display(),
+        all_files.len()
+    ));
+    out.push_str("## Project Tree\n```\n");
+    for (rel, _, size) in all_files.iter().take(400) {
+        out.push_str(&format!("{rel} ({size} B)\n"));
+    }
+    if all_files.len() > 400 {
+        out.push_str(&format!("... (+{} more files)\n", all_files.len() - 400));
+    }
+    out.push_str("```\n\n## Key File Snapshots\n");
+
+    let mut ranked: Vec<&(String, PathBuf, u64)> = all_files
+        .iter()
+        .filter(|(_, abs, size)| *size > 0 && *size <= 96_000 && is_context_pack_text_ext(abs))
+        .collect();
+    ranked.sort_by(|a, b| {
+        is_context_pack_priority_file(&a.0)
+            .cmp(&is_context_pack_priority_file(&b.0))
+            .then_with(|| a.0.len().cmp(&b.0.len()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut files_included = 0usize;
+    let per_file_cap = (max_chars / 8).clamp(4_000, 18_000);
+    for (rel, abs, _) in ranked {
+        if out.len() + 256 >= max_chars {
+            break;
+        }
+        let Ok(raw) = fs::read_to_string(abs) else {
+            continue;
+        };
+        let remaining = max_chars.saturating_sub(out.len() + 160);
+        let cap = remaining.min(per_file_cap);
+        if cap < 300 {
+            break;
+        }
+        let body = if raw.chars().count() > cap {
+            truncate_smart(&raw, cap)
+        } else {
+            raw
+        };
+        let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
+        out.push_str(&format!("\n### `{rel}`\n```{ext}\n{body}\n```\n"));
+        files_included += 1;
+    }
+
+    let safe_slug: String = proj_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let filename = format!("rebound-context-{}.md", if safe_slug.is_empty() { "project" } else { &safe_slug });
+    let data_b64 = base64_encode(out.as_bytes());
+    Ok(json!({
+        "ok": true,
+        "project": proj_name,
+        "filename": filename,
+        "mimeType": "text/markdown",
+        "chars": out.len(),
+        "filesIncluded": files_included,
+        "totalFiles": all_files.len(),
+        "content": out,
+        "data": data_b64,
+    }))
+}
+
+fn build_multi_repo_context_pack(targets: &[(String, PathBuf)], max_chars: usize) -> Result<Value> {
+    if targets.len() == 1 {
+        return build_repo_context_pack(&targets[0].1, max_chars);
+    }
+    let per_budget = (max_chars / targets.len().max(1)).max(16_000);
+    let mut combined = String::new();
+    let mut total_included = 0usize;
+    let mut total_files = 0usize;
+    let mut names = Vec::new();
+    for (name, dir) in targets {
+        if let Ok(pack) = build_repo_context_pack(dir, per_budget) {
+            if let Some(txt) = pack["content"].as_str() {
+                if !combined.is_empty() {
+                    combined.push_str("\n\n---\n\n");
+                }
+                combined.push_str(txt);
+                total_included += pack["filesIncluded"].as_u64().unwrap_or(0) as usize;
+                total_files += pack["totalFiles"].as_u64().unwrap_or(0) as usize;
+                names.push(name.clone());
+            }
+        }
+    }
+    if combined.is_empty() {
+        bail!("Could not build Context Pack from selected project folders.");
+    }
+    let filename = format!("rebound-context-{}-projects.md", names.len());
+    let data_b64 = base64_encode(combined.as_bytes());
+    Ok(json!({
+        "ok": true,
+        "project": names.join(" + "),
+        "filename": filename,
+        "mimeType": "text/markdown",
+        "chars": combined.len(),
+        "filesIncluded": total_included,
+        "totalFiles": total_files,
+        "content": combined,
+        "data": data_b64,
+    }))
+}
+
+fn media_mime_from_ext(ext: &str) -> Option<&'static str> {
+    match ext {
+        "mp4" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mov" => Some("video/quicktime"),
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "ogg" => Some("audio/ogg"),
+        "pdf" => Some("application/pdf"),
+        _ => None,
+    }
+}
+
+fn collect_latest_media_in_dirs(dirs: &[PathBuf]) -> Result<Value> {
+    let mut best: Option<(std::time::SystemTime, PathBuf, &'static str, u64)> = None;
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for ent in walkdir::WalkDir::new(dir).max_depth(3).into_iter().flatten() {
+            if !ent.file_type().is_file() {
+                continue;
+            }
+            let p = ent.path();
+            let Some(ext) = p.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()) else {
+                continue;
+            };
+            let Some(mime) = media_mime_from_ext(&ext) else {
+                continue;
+            };
+            let Ok(meta) = ent.metadata() else {
+                continue;
+            };
+            let len = meta.len();
+            if len == 0 || len > 32 * 1024 * 1024 {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().map(|b| mtime > b.0).unwrap_or(true) {
+                best = Some((mtime, p.to_path_buf(), mime, len));
+            }
+        }
+    }
+    let Some((_, path, mime, size)) = best else {
+        bail!("No recent Studio capture or video recording found.");
+    };
+    let bytes = fs::read(&path)?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("studio-media")
+        .to_string();
+    Ok(json!({
+        "ok": true,
+        "filename": fname,
+        "mimeType": mime,
+        "size": size,
+        "path": path.to_string_lossy(),
+        "data": base64_encode(&bytes),
+    }))
+}
+
+fn collect_latest_studio_media() -> Result<Value> {
+    let dirs = vec![
+        crate::config::captures_dir(),
+        easy_mcp_home().join("recordings"),
+        std::env::temp_dir().join("rebound-recordings"),
+    ];
+    collect_latest_media_in_dirs(&dirs)
+}
+
+fn create_swarm_worktree(project_folder: &str, role: &str) -> Option<String> {
+    let root = Path::new(project_folder);
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let slug: String = role
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let suffix = format!("{:04x}", rand::random::<u16>());
+    let branch = format!("rebound-swarm-{}-{suffix}", if slug.is_empty() { "worker" } else { &slug });
+    let wt_dir = root.join(".claude").join("worktrees").join(&branch);
+    if let Some(parent) = wt_dir.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let out = StdCommand::new("git")
+        .current_dir(root)
+        .args(["worktree", "add", "-b", &branch])
+        .arg(&wt_dir)
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(branch)
+    } else {
+        None
+    }
+}
+
+async fn spawn_swarm_via_ctrl(
+    tx: &mpsc::UnboundedSender<CdpControlCmd>,
+    proj_name: &str,
+    proj_folder: &str,
+    goal: &str,
+    tasks: Vec<(String, String)>,
+    use_worktrees: bool,
+    open_compare: bool,
+) -> Value {
+    let mut spawned = Vec::new();
+    for (role, task) in tasks {
+        let branch = if use_worktrees && !proj_folder.is_empty() {
+            let f = proj_folder.to_string();
+            let r = role.clone();
+            tokio::task::spawn_blocking(move || create_swarm_worktree(&f, &r))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let branch_line = branch
+            .as_ref()
+            .map(|b| format!("- Isolated git worktree branch: `{b}`\n"))
+            .unwrap_or_default();
+        let goal_block = if goal.is_empty() {
+            String::new()
+        } else {
+            format!("\n## Overall objective\n{goal}\n")
+        };
+        let prompt = format!(
+            "# Rebound Swarm Worker — {role}\n\n- Target project: **{proj_name}**\n{branch_line}{goal_block}\n## Your assigned task\n{task}\n\n## Swarm discipline\n1. Stay within your assigned scope.\n2. Verify your changes with tests before finishing.\n3. End with a short summary of changed files and verification results."
+        );
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(CdpControlCmd::OpenTab {
+            url: aistudio_new_chat_url(),
+            seed_prompt: Some(prompt),
+            role: Some(role.clone()),
+            project: Some(proj_name.to_string()),
+            branch: branch.clone(),
+            task: Some(task.clone()),
+            reply: Some(rtx),
+        });
+        if let Ok(Ok(Ok(val))) = tokio::time::timeout(Duration::from_secs(6), rrx).await {
+            spawned.push(json!({
+                "role": role,
+                "project": proj_name,
+                "branch": branch.unwrap_or_default(),
+                "task": task,
+                "targetId": val["targetId"].as_str().unwrap_or(""),
+                "url": val["url"].as_str().unwrap_or(""),
+            }));
+        }
+    }
+
+    if open_compare && !spawned.is_empty() {
+        let mut review_lines = vec![
+            "# Rebound Swarm Reviewer / Compare".to_string(),
+            String::new(),
+            if goal.is_empty() {
+                "Compare and review the parallel worker changes below.".to_string()
+            } else {
+                format!("Overall objective: {goal}")
+            },
+            String::new(),
+            "## Active Workers".to_string(),
+        ];
+        for w in &spawned {
+            review_lines.push(format!(
+                "- **{}** ({}{}) — {}",
+                w["role"].as_str().unwrap_or("Worker"),
+                w["project"].as_str().unwrap_or(proj_name),
+                w["branch"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|b| format!(", branch `{b}`"))
+                    .unwrap_or_default(),
+                w["task"].as_str().unwrap_or("")
+            ));
+        }
+        review_lines.push(String::new());
+        review_lines.push("Use `git_status` and `git_diff` to inspect worker changes and issue a clear merge verdict.".to_string());
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(CdpControlCmd::OpenTab {
+            url: format!("https://{AISTUDIO_HOST}/prompts/new_chat?compare=true"),
+            seed_prompt: Some(review_lines.join("\n")),
+            role: Some("Reviewer (Compare)".to_string()),
+            project: Some(proj_name.to_string()),
+            branch: None,
+            task: Some("Review & merge verdict".to_string()),
+            reply: Some(rtx),
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(6), rrx).await;
+    }
+
+    json!({
+        "ok": !spawned.is_empty(),
+        "count": spawned.len(),
+        "workers": spawned,
+        "compareOpened": open_compare,
+    })
 }
 
 // ---- Public Manager for UI & CLI ----
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySnapshot {
+    pub prompt_tokens: u64,
+    pub output_tokens: u64,
+    pub thoughts_tokens: u64,
+    pub total_tokens: u64,
+    pub context_window: u64,
+    pub finish_reason: String,
+    pub model: String,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmWorkerInfo {
+    pub id: String,
+    pub role: String,
+    pub project: String,
+    pub branch: String,
+    pub task: String,
+    pub status: String,
+    pub target_id: String,
+    pub url: String,
+}
+
+enum CdpControlCmd {
+    OpenTab {
+        url: String,
+        seed_prompt: Option<String>,
+        role: Option<String>,
+        project: Option<String>,
+        branch: Option<String>,
+        task: Option<String>,
+        reply: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
+    },
+    CloseSwarmTabs,
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2365,12 +3127,15 @@ pub struct AiStudioStatus {
     pub tab_url: String,
     pub error: String,
     pub total_calls: u64,
+    pub telemetry: TelemetrySnapshot,
+    pub swarm_workers: Vec<SwarmWorkerInfo>,
 }
 
 #[derive(Clone)]
 pub struct AiStudioManager {
     status: Arc<Mutex<AiStudioStatus>>,
     stop_notify: Arc<Mutex<Option<Arc<Notify>>>>,
+    ctrl_tx: Arc<Mutex<Option<mpsc::UnboundedSender<CdpControlCmd>>>>,
     total_calls: Arc<AtomicU64>,
 }
 
@@ -2383,9 +3148,14 @@ impl Default for AiStudioManager {
                 selected_browser: prefs.browser,
                 persistent: prefs.persistent,
                 auto_approve_cdp_prompt: prefs.auto_approve_cdp_prompt,
+                telemetry: TelemetrySnapshot {
+                    context_window: 1_048_576,
+                    ..Default::default()
+                },
                 ..Default::default()
             })),
             stop_notify: Arc::new(Mutex::new(None)),
+            ctrl_tx: Arc::new(Mutex::new(None)),
             total_calls: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -2430,10 +3200,73 @@ impl AiStudioManager {
             "tabUrl": st.tab_url,
             "error": st.error,
             "totalCalls": st.total_calls,
+            "telemetry": st.telemetry,
+            "swarmWorkers": st.swarm_workers,
             "detectedBrowsers": detected,
             "openWindows": open_windows,
             "installedBrowsers": installed,
         })
+    }
+
+    pub async fn open_surface_tab(&self, surface: &str, seed_prompt: Option<String>) -> Result<Value> {
+        let tx = self
+            .ctrl_tx
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow!("Connect the Direct CDP bridge first before opening AI Studio tabs."))?;
+        let url = match surface {
+            "compare" => format!("https://{AISTUDIO_HOST}/prompts/new_chat?compare=true"),
+            "build" | "apps" => format!("https://{AISTUDIO_HOST}/apps"),
+            "live" => format!("https://{AISTUDIO_HOST}/live"),
+            _ => aistudio_new_chat_url(),
+        };
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        tx.send(CdpControlCmd::OpenTab {
+            url,
+            seed_prompt,
+            role: None,
+            project: None,
+            branch: None,
+            task: None,
+            reply: Some(rtx),
+        })
+        .map_err(|_| anyhow!("AI Studio bridge channel closed."))?;
+        match tokio::time::timeout(Duration::from_secs(6), rrx).await {
+            Ok(Ok(res)) => res,
+            _ => bail!("Timed out opening AI Studio tab."),
+        }
+    }
+
+    pub async fn spawn_swarm(
+        &self,
+        project_name: &str,
+        project_folder: &str,
+        goal: &str,
+        tasks: Vec<(String, String)>,
+        use_worktrees: bool,
+        open_compare: bool,
+    ) -> Result<Value> {
+        let tx = self
+            .ctrl_tx
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow!("Connect the Direct CDP bridge first before launching a Swarm."))?;
+        if tasks.is_empty() {
+            bail!("At least one worker task is required.");
+        }
+        Ok(spawn_swarm_via_ctrl(&tx, project_name, project_folder, goal, tasks, use_worktrees, open_compare).await)
+    }
+
+    pub fn stop_swarm(&self) -> Value {
+        if let Some(tx) = self.ctrl_tx.lock().unwrap().clone() {
+            let _ = tx.send(CdpControlCmd::CloseSwarmTabs);
+        }
+        let mut st = self.status.lock().unwrap();
+        let closed = st.swarm_workers.len();
+        st.swarm_workers.clear();
+        json!({ "ok": true, "closed": closed })
     }
 
     pub async fn focus_window(
@@ -2479,11 +3312,13 @@ impl AiStudioManager {
         if let Some(n) = self.stop_notify.lock().unwrap().take() {
             n.notify_waiters();
         }
+        *self.ctrl_tx.lock().unwrap() = None;
         let mut st = self.status.lock().unwrap();
         st.running = false;
         st.connected = false;
         st.attached_tabs = 0;
         st.attached_tab_list.clear();
+        st.swarm_workers.clear();
         st.phase = "idle".to_string();
         st.tab_title.clear();
         st.tab_url.clear();
@@ -2633,6 +3468,7 @@ impl AiStudioManager {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
         let status_arc = self.status.clone();
         let total_calls = self.total_calls.clone();
+        let ctrl_slot = self.ctrl_tx.clone();
         let mut current_ep = ep.clone();
         tokio::spawn(async move {
             let mut ready_opt = Some(ready_tx);
@@ -2651,6 +3487,7 @@ impl AiStudioManager {
                     stop.clone(),
                     status_arc.clone(),
                     total_calls.clone(),
+                    ctrl_slot.clone(),
                     &mut ready_opt,
                 )
                 .await;
@@ -2780,6 +3617,7 @@ async fn run_cdp_bridge_loop(
     stop: Arc<Notify>,
     status: Arc<Mutex<AiStudioStatus>>,
     total_calls: Arc<AtomicU64>,
+    ctrl_slot: Arc<Mutex<Option<mpsc::UnboundedSender<CdpControlCmd>>>>,
     ready_tx: &mut Option<tokio::sync::oneshot::Sender<Result<()>>>,
 ) -> Result<()> {
     let approver = if auto_approve_cdp_prompt && ep.source == "DevToolsActivePort" {
@@ -3030,7 +3868,13 @@ async fn run_cdp_bridge_loop(
 
     // 4. Event loop: forward Runtime.bindingCalled -> LocalMcpBridge -> window.__reboundCdpReply
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-    let bridge = Arc::new(tokio::sync::Mutex::new(LocalMcpBridge::new(total_calls)));
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<CdpControlCmd>();
+    *ctrl_slot.lock().unwrap() = Some(ctrl_tx.clone());
+    let bridge = Arc::new(tokio::sync::Mutex::new(LocalMcpBridge::with_controls(
+        total_calls,
+        Some(status.clone()),
+        Some(ctrl_tx.clone()),
+    )));
     {
         let b = bridge.clone();
         tokio::spawn(async move {
@@ -3038,11 +3882,65 @@ async fn run_cdp_bridge_loop(
         });
     }
 
+    struct PendingCreateTab {
+        url: String,
+        seed_prompt: Option<String>,
+        role: Option<String>,
+        project: Option<String>,
+        branch: Option<String>,
+        task: Option<String>,
+        reply: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
+    }
+    let mut pending_creates: HashMap<u64, PendingCreateTab> = HashMap::new();
+    let mut pending_seed_prompts: HashMap<String, String> = HashMap::new(); // targetId -> seed prompt
+    let mut swarm_target_ids: HashSet<String> = HashSet::new();
+
     loop {
         tokio::select! {
             _ = stop.notified() => {
                 let _ = ws_tx.send_close().await;
                 break;
+            }
+            Some(ctrl_cmd) = ctrl_rx.recv() => {
+                match ctrl_cmd {
+                    CdpControlCmd::OpenTab { url, seed_prompt, role, project, branch, task, reply } => {
+                        let cid = next_id();
+                        pending_creates.insert(cid, PendingCreateTab {
+                            url: url.clone(),
+                            seed_prompt,
+                            role,
+                            project,
+                            branch,
+                            task,
+                            reply,
+                        });
+                        let req = json!({
+                            "id": cid,
+                            "method": "Target.createTarget",
+                            "params": { "url": url }
+                        });
+                        if ws_tx.send_text(&req.to_string()).await.is_err() {
+                            if let Some(pc) = pending_creates.remove(&cid) {
+                                if let Some(tx) = pc.reply {
+                                    let _ = tx.send(Err(anyhow!("CDP WebSocket closed.")));
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    CdpControlCmd::CloseSwarmTabs => {
+                        let targets: Vec<String> = swarm_target_ids.drain().collect();
+                        for tid in targets {
+                            let close_req = json!({
+                                "id": next_id(),
+                                "method": "Target.closeTarget",
+                                "params": { "targetId": tid }
+                            });
+                            let _ = ws_tx.send_text(&close_req.to_string()).await;
+                        }
+                        status.lock().unwrap().swarm_workers.clear();
+                    }
+                }
             }
             Some(msg_str) = out_rx.recv() => {
                 if ws_tx.send_text(&msg_str).await.is_err() {
@@ -3060,11 +3958,55 @@ async fn run_cdp_bridge_loop(
                     Ok(WsEvent::Text(raw)) => {
                         let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue; };
 
-                        // Handle async Target.attachToTarget replies for newly opened AI Studio / Gemini Web tabs
+                        // Handle async replies for Target.createTarget & Target.attachToTarget
                         if let Some(resp_id) = v.get("id").and_then(|x| x.as_u64()) {
+                            if let Some(pc) = pending_creates.remove(&resp_id) {
+                                let tid = v["result"]["targetId"].as_str().unwrap_or("").to_string();
+                                if tid.is_empty() {
+                                    if let Some(tx) = pc.reply {
+                                        let _ = tx.send(Err(anyhow!("Browser did not return targetId for new tab.")));
+                                    }
+                                    continue;
+                                }
+                                if let Some(seed) = pc.seed_prompt {
+                                    pending_seed_prompts.insert(tid.clone(), seed);
+                                }
+                                if let Some(role) = pc.role {
+                                    swarm_target_ids.insert(tid.clone());
+                                    let worker = SwarmWorkerInfo {
+                                        id: format!("w-{}", tid.chars().take(8).collect::<String>()),
+                                        role,
+                                        project: pc.project.unwrap_or_default(),
+                                        branch: pc.branch.unwrap_or_default(),
+                                        task: pc.task.unwrap_or_default(),
+                                        status: "active".to_string(),
+                                        target_id: tid.clone(),
+                                        url: pc.url.clone(),
+                                    };
+                                    status.lock().unwrap().swarm_workers.push(worker);
+                                }
+                                if let Some(kind) = classify_cdp_target_url(&pc.url) {
+                                    if !attached_targets.contains(&tid) {
+                                        attached_targets.insert(tid.clone());
+                                        let aid = next_id();
+                                        pending_attaches.insert(aid, (tid.clone(), "Google AI Studio".to_string(), pc.url.clone(), kind));
+                                        let _ = ws_tx
+                                            .send_text(&json!({
+                                                "id": aid,
+                                                "method": "Target.attachToTarget",
+                                                "params": { "targetId": tid, "flatten": true }
+                                            }).to_string())
+                                            .await;
+                                    }
+                                }
+                                if let Some(tx) = pc.reply {
+                                    let _ = tx.send(Ok(json!({ "ok": true, "targetId": tid, "url": pc.url })));
+                                }
+                                continue;
+                            }
                             if let Some((tid, title, url, kind)) = pending_attaches.remove(&resp_id) {
                                 if let Some(sid) = v["result"]["sessionId"].as_str().filter(|s| !s.is_empty()) {
-                                    attached_sessions.insert(sid.to_string(), tid);
+                                    attached_sessions.insert(sid.to_string(), tid.clone());
                                     attached_tab_meta.insert(
                                         sid.to_string(),
                                         AttachedTabInfo {
@@ -3083,8 +4025,14 @@ async fn run_cdp_bridge_loop(
                                     if kind == CdpTargetKind::AiStudio {
                                         cmds.push(json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }));
                                     }
-                                    cmds.push(json!({ "id": next_id(), "sessionId": sid, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": target_script } }));
-                                    cmds.push(json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.evaluate", "params": { "expression": target_script, "silent": false } }));
+                                    let final_script = if let Some(seed) = pending_seed_prompts.remove(&tid) {
+                                        let seed_js = serde_json::to_string(&seed).unwrap_or_else(|_| "\"\"".to_string());
+                                        format!("window.__reboundPendingSeedPrompt = {seed_js};\n{target_script}")
+                                    } else {
+                                        target_script.clone()
+                                    };
+                                    cmds.push(json!({ "id": next_id(), "sessionId": sid, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": final_script } }));
+                                    cmds.push(json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.evaluate", "params": { "expression": final_script, "silent": false } }));
                                     for c in cmds {
                                         let _ = ws_tx.send_text(&c.to_string()).await;
                                     }
@@ -3189,10 +4137,12 @@ async fn run_cdp_bridge_loop(
     }
 
     {
+        *ctrl_slot.lock().unwrap() = None;
         let mut st = status.lock().unwrap();
         st.connected = false;
         st.attached_tabs = 0;
         st.attached_tab_list.clear();
+        st.swarm_workers.clear();
         if !persistent {
             st.running = false;
             if st.phase == "connected" {
@@ -3886,5 +4836,96 @@ mod tests {
             .unwrap();
         assert!(ok, "Gemini Web tab should receive ReboundAutoContinue without __reboundCdpCall binding");
         mgr.disconnect();
+    }
+
+    #[test]
+    fn repo_context_pack_excludes_secrets_and_prioritizes_key_files() {
+        let base = std::env::temp_dir().join(format!("rebound-ctx-pack-{}", rand::random::<u32>()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::write(base.join("AGENTS.md"), "# Agent Rules\nFollow tests.").unwrap();
+        fs::write(base.join("README.md"), "# Demo Project").unwrap();
+        fs::write(base.join("src").join("main.rs"), "fn main() { println!(\"hi\"); }").unwrap();
+        fs::write(base.join(".env"), "API_KEY=SUPER_SECRET_NEVER_LEAK").unwrap();
+
+        let pack = build_repo_context_pack(&base, 32_000).unwrap();
+        assert_eq!(pack["ok"], true);
+        let content = pack["content"].as_str().unwrap();
+        assert!(content.contains("AGENTS.md"));
+        assert!(content.contains("src/main.rs"));
+        assert!(!content.contains("SUPER_SECRET_NEVER_LEAK"));
+        assert!(!content.contains(".env"));
+        assert!(!pack["data"].as_str().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multimodal_mcp_extractor_handles_image_audio_video_and_pdf() {
+        let res = json!({
+            "content": [
+                { "type": "text", "text": "Attached media" },
+                { "type": "image", "mimeType": "image/png", "data": "iVBOR" },
+                { "type": "audio", "mimeType": "audio/mpeg", "data": "SUQz" },
+                { "type": "resource", "resource": { "uri": "rebound-media://clip.mp4", "mimeType": "video/mp4", "blob": "AAAA" } },
+                { "type": "resource", "resource": { "uri": "rebound-media://spec.pdf", "mimeType": "application/pdf", "blob": "JVBER" } }
+            ]
+        });
+        let media = extract_mcp_images(&res);
+        assert_eq!(media.len(), 4);
+        assert_eq!(media[0]["mimeType"], "image/png");
+        assert_eq!(media[1]["mimeType"], "audio/mpeg");
+        assert_eq!(media[2]["mimeType"], "video/mp4");
+        assert_eq!(media[2]["kind"], "video");
+        assert_eq!(media[3]["mimeType"], "application/pdf");
+        assert_eq!(media[3]["kind"], "pdf");
+
+        let txt = extract_mcp_text(&res);
+        assert!(txt.contains("[image: image/png"));
+        assert!(txt.contains("[audio: audio/mpeg"));
+        assert!(txt.contains("[media: video/mp4"));
+        assert!(txt.contains("[media: application/pdf"));
+    }
+
+    #[test]
+    fn latest_studio_media_picks_newest_supported_file() {
+        let base = std::env::temp_dir().join(format!("rebound-studio-media-{}", rand::random::<u32>()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("old.png"), b"pngdata").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        fs::write(base.join("latest.mp4"), b"mp4video").unwrap();
+
+        let out = collect_latest_media_in_dirs(&[base.clone()]).unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["filename"], "latest.mp4");
+        assert_eq!(out["mimeType"], "video/mp4");
+        assert!(!out["data"].as_str().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn report_telemetry_updates_status_snapshot() {
+        let total = Arc::new(AtomicU64::new(0));
+        let status = Arc::new(Mutex::new(AiStudioStatus::default()));
+        let mut bridge = LocalMcpBridge::with_controls(total, Some(status.clone()), None);
+        let r = bridge
+            .handle_ui_msg(&json!({
+                "type": "REPORT_TELEMETRY",
+                "telemetry": {
+                    "promptTokens": 12000,
+                    "outputTokens": 1500,
+                    "thoughtsTokens": 3000,
+                    "totalTokens": 16500,
+                    "contextWindow": 1048576,
+                    "finishReason": "STOP",
+                    "model": "gemini-2.5-pro"
+                }
+            }))
+            .await;
+        assert_eq!(r["ok"], true);
+        let st = status.lock().unwrap();
+        assert_eq!(st.telemetry.total_tokens, 16500);
+        assert_eq!(st.telemetry.finish_reason, "STOP");
+        assert_eq!(st.telemetry.model, "gemini-2.5-pro");
     }
 }
