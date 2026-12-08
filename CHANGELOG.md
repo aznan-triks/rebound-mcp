@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.20.9] - 2026-12-08
+
+### Improved
+
+**Plain words**:
+- **Auto-Continue Preserves & Appends Chat Bar Text (`autocontinue.js`)**: when Auto-Continue is enabled and there is text typed in the Gemini Web chat bar, it no longer skips or overwrites your draft. Instead, it keeps the default continuation prompt and appends your chat bar message at the end (while waiting briefly if you are mid-keystroke and preventing duplicate pastes of stale auto-continue prompts). Also triggers cleanly when text is already in the chat bar as you turn Auto-Continue ON or typed while Gemini is streaming, improves multiline Quill editor verification (`normalizeForCompare` + `<p>` line fallback), adds `mat-icon[fonticon="send"]` fallback for Send buttons, and recognizes French `"vas-y"` continuation cues.
+
+**Technical**:
+- Updated `extensions/aistudio-bridge/autocontinue.js` (`AUTOCONTINUE_VERSION` `3.20.9`, `isStaleAutoContinueText`, `mergePromptWithComposerDraft`, `composerDraftArmed`, `lastComposerInputAt` 1800 ms typing pause guard, `lastSubmittedPrompt` dedup, `innerText` multiline reading in `getEditableText`, whitespace-normalized `execCommand('insertText')` check + multiline `<p>` fallback in `setEditableValue`, `mat-icon` send button fallback, `"vas-y"` cue) and `test-aistudio-bridge.js`.
+
 ## [3.20.8] - 2026-12-08
 
 ### Improved

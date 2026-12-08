@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.20.7';
+  const AUTOCONTINUE_VERSION = '3.20.9';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -111,6 +111,7 @@
       /\bdis\s*[\u00ab"']?\s*continue\s*[\u00bb"']?/i,
       /\breponds?\s*[\u00ab"']?\s*continue\s*[\u00bb"']?/i,
       /\b(?:send|reply|say|type)\s*[\u00ab"']?\s*continue\s*[\u00bb"']?/i,
+      /\b(?:reponds?|dis|envoie)\s+(?:simplement\s+)?[\u00ab"']?\s*(?:vas-y|go)\s*[\u00bb"']?/i,
       /\bto continue\b[\s\S]{0,60}$/i,
       /\bpour continuer\b[\s\S]{0,60}$/i,
       /\bsuite immediate\b/i,
@@ -354,6 +355,29 @@
       : `Continue (auto-continue #${stepNum}): complete the remaining steps in progress (tests, verification, commit/release if applicable) without repeating completed work. Once the task is fully finished, state clearly "All done".`;
   }
 
+  function isStaleAutoContinueText(draftText, basePrompt, lastSubmittedPrompt) {
+    const draft = String(draftText || '').trim();
+    if (!draft) return true;
+    const normDraft = normalizeForCompare(draft);
+    if (!normDraft) return true;
+    if (basePrompt && normDraft === normalizeForCompare(basePrompt)) return true;
+    if (lastSubmittedPrompt && normDraft === normalizeForCompare(lastSubmittedPrompt)) return true;
+    if (/^continue\s*\((?:relance auto|auto-continue)\s*#\d+\)/i.test(draft)) return true;
+    return false;
+  }
+
+  function mergePromptWithComposerDraft(basePrompt, draftText, lastSubmittedPrompt) {
+    const base = String(basePrompt || '').trim();
+    const draft = String(draftText || '').trim();
+    if (!draft || isStaleAutoContinueText(draft, base, lastSubmittedPrompt)) {
+      return { text: base, mergedDraft: false, draft: '' };
+    }
+    if (!base) {
+      return { text: draft, mergedDraft: true, draft };
+    }
+    return { text: `${base}\n\n${draft}`, mergedDraft: true, draft };
+  }
+
   // ---- Site Adapters (extensible: Gemini Web first, ready for Claude / ChatGPT / Le Chat) ----
 
   const ADAPTERS = new Map();
@@ -390,7 +414,12 @@
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
       return String(el.value || '').trim();
     }
-    return String(el.textContent || '').replace(/\u200b/g, '').trim();
+    if (el.classList && el.classList.contains('ql-blank')) {
+      const rawBlank = String(el.textContent || '').replace(/\u200b/g, '').trim();
+      if (!rawBlank) return '';
+    }
+    const raw = typeof el.innerText === 'string' ? el.innerText : (el.textContent || '');
+    return String(raw).replace(/\u200b/g, '').replace(/\r\n/g, '\n').trim();
   }
 
   function setEditableValue(el, text) {
@@ -419,7 +448,7 @@
           sel.addRange(range);
           document.execCommand('delete', false);
           const inserted = document.execCommand('insertText', false, text);
-          if (inserted && getEditableText(el) === String(text || '').trim()) {
+          if (inserted && normalizeForCompare(getEditableText(el)) === normalizeForCompare(text)) {
             return true;
           }
         }
@@ -427,10 +456,15 @@
         // fall through to DOM fallback
       }
       el.replaceChildren();
-      const p = document.createElement('p');
-      p.textContent = text;
-      el.appendChild(p);
+      const lines = String(text || '').split('\n');
+      for (const line of lines) {
+        const p = document.createElement('p');
+        if (line) p.textContent = line;
+        else p.appendChild(document.createElement('br'));
+        el.appendChild(p);
+      }
       el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
       return true;
     }
     return false;
@@ -734,6 +768,7 @@
         'button[aria-label*="Send message" i]:not([disabled])',
         'button[aria-label*="Envoyer" i]:not([disabled])',
         'button[aria-label="Send"]:not([disabled])',
+        'button[aria-label*="Submit" i]:not([disabled])',
       ];
       for (const sel of selectors) {
         const btn = [...root.querySelectorAll(sel)].find(b => {
@@ -743,6 +778,13 @@
           return !/\b(stop|arr\u00eat|interrompre|feedback|commentaire|signaler)\b/i.test(lbl);
         });
         if (btn) return btn;
+      }
+      const sendIcons = root.querySelectorAll('mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"]');
+      for (const ico of sendIcons) {
+        const btn = ico.closest('button:not([disabled])');
+        if (!btn || btn.closest('#rebound-autocontinue-host') || !isVisible(btn)) continue;
+        if (btn.getAttribute('aria-disabled') === 'true') continue;
+        return btn;
       }
       return null;
     },
@@ -867,6 +909,9 @@
       inFlight: false,
       lastActionAt: 0,
       lastAllowAt: 0,
+      lastComposerInputAt: 0,
+      composerDraftArmed: false,
+      lastSubmittedPrompt: '',
       lastUrl: location.href,
       previousTexts: [],
       log: [],
@@ -976,6 +1021,9 @@
         state.statusReason = 'Watching for turn end';
         lastProcessedEl = null;
         lastProcessedRaw = '';
+        const compNow = adapter.findComposer(document);
+        const draftNow = compNow ? getEditableText(compNow) : '';
+        state.composerDraftArmed = Boolean(draftNow && !isStaleAutoContinueText(draftNow, '', state.lastSubmittedPrompt));
         // Allow immediate evaluation of the currently visible last turn (e.g. already showing a "Yes, Please" or continue cue).
         const turnsNow = adapter.findModelTurns(document);
         if (turnsNow.length) {
@@ -1062,15 +1110,22 @@
       const retryBtn = adapter.findRetryButton(document);
       const errorText = adapter.detectErrorText(document);
 
-      // O(1) idle skip when nothing changed and no continue/confirm/retry control appeared
-      if (!continueBtn && !confirmBtn && !retryBtn && !errorText && lastTurn === lastProcessedEl && rawText === lastProcessedRaw) {
+      const compForSkip = adapter.findComposer(document);
+      const hasArmedDraft = Boolean(
+        state.composerDraftArmed &&
+        compForSkip &&
+        !isStaleAutoContinueText(getEditableText(compForSkip), '', state.lastSubmittedPrompt)
+      );
+
+      // O(1) idle skip when nothing changed and no continue/confirm/retry control or armed draft is pending
+      if (!continueBtn && !confirmBtn && !retryBtn && !errorText && !hasArmedDraft && lastTurn === lastProcessedEl && rawText === lastProcessedRaw) {
         return;
       }
 
       const cleanText = lastTurn ? adapter.extractTurnText(lastTurn) : '';
       const turnKey = `${lastIdx}:${fnv1aHex(cleanText)}`;
 
-      if (!continueBtn && !confirmBtn && !retryBtn && !errorText && seenTurnKeys.has(turnKey)) {
+      if (!continueBtn && !confirmBtn && !retryBtn && !errorText && !hasArmedDraft && seenTurnKeys.has(turnKey)) {
         lastProcessedEl = lastTurn;
         lastProcessedRaw = rawText;
         return;
@@ -1177,23 +1232,35 @@
         maxRetries: state.maxRetries,
       });
 
-      if (decision.action === 'wait') {
+      const compNow = adapter.findComposer(document);
+      const rawComposerDraft = compNow ? getEditableText(compNow) : '';
+      const hasUserDraft = Boolean(rawComposerDraft && !isStaleAutoContinueText(rawComposerDraft, '', state.lastSubmittedPrompt));
+      if (!hasUserDraft) state.composerDraftArmed = false;
+
+      let effectiveDecision = decision;
+      if (hasUserDraft && state.composerDraftArmed && decision.state === 'done') {
+        effectiveDecision = { state: 'needs_continue_prompt', action: 'send_prompt', reason: 'queued_composer_draft' };
+      } else if (hasUserDraft && (decision.action === 'click_continue' || decision.action === 'click_confirm')) {
+        effectiveDecision = { state: 'needs_continue_prompt', action: 'send_prompt', reason: `${decision.reason}+composer_draft` };
+      }
+
+      if (effectiveDecision.action === 'wait') {
         state.status = 'watching';
-        state.statusReason = decision.reason;
+        state.statusReason = effectiveDecision.reason;
         render();
         return;
       }
 
-      if (decision.action === 'stop') {
+      if (effectiveDecision.action === 'stop') {
         lastProcessedEl = lastTurn;
         lastProcessedRaw = rawText;
         if (cleanText) seenTurnKeys.add(turnKey);
-        if (decision.state === 'done') {
+        if (effectiveDecision.state === 'done') {
           state.status = 'done';
-          state.statusReason = decision.reason === 'explicit_completion'
+          state.statusReason = effectiveDecision.reason === 'explicit_completion'
             ? 'Task marked complete'
             : 'Turn complete (no continue cue / button)';
-          if (decision.reason === 'explicit_completion') {
+          if (effectiveDecision.reason === 'explicit_completion') {
             state.consecutiveCount = 0;
           }
           state.consecutiveRetries = 0;
@@ -1201,13 +1268,30 @@
           render();
           return;
         }
-        stopNow(`Auto-stopped: ${decision.reason}`, true);
+        stopNow(`Auto-stopped: ${effectiveDecision.reason}`, true);
+        return;
+      }
+
+      // If the user is actively typing in the composer right now, wait briefly before grabbing & appending their draft.
+      if (
+        hasUserDraft &&
+        (effectiveDecision.action === 'send_prompt' || effectiveDecision.action === 'send_retry') &&
+        state.lastComposerInputAt &&
+        Date.now() - state.lastComposerInputAt < 1800
+      ) {
+        state.status = 'waiting';
+        state.statusReason = 'Waiting for composer input to pause...';
+        render();
+        settleTimer = setTimeout(() => {
+          settleTimer = null;
+          actAfterSettle().catch(() => {});
+        }, 1200);
         return;
       }
 
       state.inFlight = true;
       try {
-        if (decision.action === 'click_retry' && retryBtn) {
+        if (effectiveDecision.action === 'click_retry' && retryBtn) {
           state.consecutiveRetries += 1;
           state.lastActionAt = Date.now();
           retryBtn.click();
@@ -1216,20 +1300,28 @@
           addLog('retry', `Clicked Retry (${state.consecutiveRetries}/${state.maxRetries})`, true);
           return;
         }
-        if (decision.action === 'send_retry') {
+        if (effectiveDecision.action === 'send_retry') {
           state.consecutiveRetries += 1;
           state.lastActionAt = Date.now();
-          const sent = await adapter.submitPrompt(document, buildContinuationPrompt(snapshot, state, state.consecutiveCount + 1));
+          const basePrompt = buildContinuationPrompt(snapshot, state, state.consecutiveCount + 1);
+          const merged = mergePromptWithComposerDraft(basePrompt, rawComposerDraft, state.lastSubmittedPrompt);
+          const sent = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
           if (sent) {
+            state.lastSubmittedPrompt = merged.text;
+            state.composerDraftArmed = false;
             state.status = 'sent';
-            state.statusReason = `Retry prompt #${state.consecutiveRetries}/${state.maxRetries}`;
-            addLog('retry', `Sent retry prompt (${state.consecutiveRetries}/${state.maxRetries})`, true);
+            state.statusReason = merged.mergedDraft
+              ? `Retry prompt #${state.consecutiveRetries}/${state.maxRetries} (+ composer text)`
+              : `Retry prompt #${state.consecutiveRetries}/${state.maxRetries}`;
+            addLog('retry', merged.mergedDraft
+              ? `Sent retry prompt + composer text (${state.consecutiveRetries}/${state.maxRetries})`
+              : `Sent retry prompt (${state.consecutiveRetries}/${state.maxRetries})`, true);
           } else {
             stopNow('Could not locate composer for retry', true);
           }
           return;
         }
-        if (decision.action === 'click_continue' && continueBtn) {
+        if (effectiveDecision.action === 'click_continue' && continueBtn) {
           state.consecutiveCount += 1;
           state.consecutiveRetries = 0;
           state.lastActionAt = Date.now();
@@ -1246,7 +1338,7 @@
           addLog('continue', `Clicked Continue (${state.consecutiveCount}/${state.maxConsecutive})`, true);
           return;
         }
-        if (decision.action === 'click_confirm' && confirmBtn) {
+        if (effectiveDecision.action === 'click_confirm' && confirmBtn) {
           const btnLabel = cleanButtonLabel(confirmBtn) || 'Yes';
           state.consecutiveCount += 1;
           state.consecutiveRetries = 0;
@@ -1264,26 +1356,22 @@
           addLog('continue', `Clicked "${btnLabel}" (${state.consecutiveCount}/${state.maxConsecutive})`, true);
           return;
         }
-        if (decision.action === 'send_prompt') {
+        if (effectiveDecision.action === 'send_prompt') {
           const nextNum = state.consecutiveCount + 1;
-          const prompt = buildContinuationPrompt(snapshot, state, nextNum);
-          const sent = await adapter.submitPrompt(document, prompt);
+          const basePrompt = buildContinuationPrompt(snapshot, state, nextNum);
+          const merged = mergePromptWithComposerDraft(basePrompt, rawComposerDraft, state.lastSubmittedPrompt);
+          const sent = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
           if (!sent) {
             if (adapter.isGenerating(document)) {
               state.status = 'generating';
               state.statusReason = 'Model responding...';
               return;
             }
-            const comp = adapter.findComposer(document);
-            if (comp && getEditableText(comp)) {
-              state.status = 'watching';
-              state.statusReason = 'Paused — composer has unsent text';
-              addLog('info', 'Skipped auto-continue: composer is not empty', true);
-              return;
-            }
             stopNow('Could not locate chat composer', true);
             return;
           }
+          state.lastSubmittedPrompt = merged.text;
+          state.composerDraftArmed = false;
           state.consecutiveCount = nextNum;
           state.consecutiveRetries = 0;
           state.lastActionAt = Date.now();
@@ -1295,8 +1383,12 @@
           lastProcessedEl = lastTurn;
           lastProcessedRaw = rawText;
           state.status = 'sent';
-          state.statusReason = `Auto-continued #${state.consecutiveCount}/${state.maxConsecutive} (${decision.reason})`;
-          addLog('continue', `Auto-continued #${state.consecutiveCount} (${decision.reason})`, true);
+          state.statusReason = merged.mergedDraft
+            ? `Auto-continued #${state.consecutiveCount}/${state.maxConsecutive} (+ composer text)`
+            : `Auto-continued #${state.consecutiveCount}/${state.maxConsecutive} (${effectiveDecision.reason})`;
+          addLog('continue', merged.mergedDraft
+            ? `Auto-continued #${state.consecutiveCount} + composer text (${effectiveDecision.reason})`
+            : `Auto-continued #${state.consecutiveCount} (${effectiveDecision.reason})`, true);
         }
       } finally {
         state.inFlight = false;
@@ -1304,13 +1396,28 @@
       }
     }
 
-    // Reset counters only when user manually submits from the chat composer
+    // Track user typing inside the chat composer & reset counters on manual submit
+    const onDocInput = ev => {
+      if (!ev.isTrusted) return;
+      const target = ev.target;
+      if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
+      const composer = adapter.findComposer(document);
+      if (!composer || (target !== composer && !composer.contains(target))) return;
+      state.lastComposerInputAt = Date.now();
+      const draft = getEditableText(composer);
+      if (!draft) {
+        state.composerDraftArmed = false;
+      } else if (state.enabled && adapter.isGenerating(document)) {
+        state.composerDraftArmed = true;
+      }
+    };
     const onDocKeydown = ev => {
       if (!ev.isTrusted || ev.key !== 'Enter' || ev.shiftKey) return;
       const target = ev.target;
       if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
       const composer = adapter.findComposer(document);
       if (!composer || (target !== composer && !composer.contains(target))) return;
+      state.composerDraftArmed = false;
       state.consecutiveCount = 0;
       state.consecutiveRetries = 0;
       state.allowCount = 0;
@@ -1318,12 +1425,14 @@
     };
     const onDocClick = ev => {
       if (ev.isTrusted && ev.target && ev.target.closest && ev.target.closest('button.send-button')) {
+        state.composerDraftArmed = false;
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
         state.allowCount = 0;
         state.previousTexts = [];
       }
     };
+    document.addEventListener('input', onDocInput, true);
     document.addEventListener('keydown', onDocKeydown, true);
     document.addEventListener('click', onDocClick, true);
 
@@ -1578,8 +1687,16 @@
         const turns = adapter.findModelTurns(document);
         const lastTurn = turns[turns.length - 1];
         const snap = { lastTurnText: lastTurn ? adapter.extractTurnText(lastTurn) : '' };
-        const sent = await adapter.submitPrompt(document, buildContinuationPrompt(snap, state, state.consecutiveCount + 1), { allowNonEmpty: true });
-        addLog('manual', sent ? 'Sent continuation prompt' : 'Composer not found', sent);
+        const comp = adapter.findComposer(document);
+        const draft = comp ? getEditableText(comp) : '';
+        const basePrompt = buildContinuationPrompt(snap, state, state.consecutiveCount + 1);
+        const merged = mergePromptWithComposerDraft(basePrompt, draft, state.lastSubmittedPrompt);
+        const sent = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
+        if (sent) {
+          state.lastSubmittedPrompt = merged.text;
+          state.composerDraftArmed = false;
+        }
+        addLog('manual', sent ? (merged.mergedDraft ? 'Sent continuation + composer text' : 'Sent continuation prompt') : 'Composer not found', sent);
       });
       const bReset = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Reset counter' });
       bReset.addEventListener('click', () => {
@@ -1647,6 +1764,7 @@
       clearTimers();
       disconnectObserver();
       clearInterval(hostGuardTimer);
+      document.removeEventListener('input', onDocInput, true);
       document.removeEventListener('keydown', onDocKeydown, true);
       document.removeEventListener('click', onDocClick, true);
       document.removeEventListener('rebound-autocontinue-takeover', onTakeover);
@@ -1692,6 +1810,8 @@
     isToolPermissionContextText,
     classifyTurnState,
     buildContinuationPrompt,
+    isStaleAutoContinueText,
+    mergePromptWithComposerDraft,
     formatPillSummary,
     autoBoot,
   };

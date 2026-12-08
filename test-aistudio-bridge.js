@@ -297,6 +297,14 @@ function freePort() {
     { isGenerating: false, lastTurnText: '\u00c9tape 1 termin\u00e9e. On continue ?' },
     { consecutiveCount: 0, maxConsecutive: 8 }
   );
+  const stFrVasy = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: 'R\u00e9ponds simplement \u00ab vas-y \u00bb pour que je lance la suite.' },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
+  const mergedDraft = AC.mergePromptWithComposerDraft(frPrompt, 'Ajoute aussi un test pour Brave.', '');
+  const mergedEmpty = AC.mergePromptWithComposerDraft(frPrompt, '   ', '');
+  const mergedStale = AC.mergePromptWithComposerDraft(frPrompt, frPrompt, frPrompt);
+  const mergedStalePrev = AC.mergePromptWithComposerDraft(enPrompt, 'Continue (relance auto #1) : termine les etapes.', '');
   const stFrRemaining = AC.classifyTurnState(
     {
       isGenerating: false,
@@ -357,6 +365,16 @@ function freePort() {
       stFrAsk.action === 'send_prompt' &&
       stEnAsk.action === 'send_prompt' &&
       stFrShort.action === 'send_prompt' &&
+      stFrVasy.action === 'send_prompt' &&
+      mergedDraft.mergedDraft === true &&
+      mergedDraft.text.startsWith(frPrompt) &&
+      mergedDraft.text.endsWith('Ajoute aussi un test pour Brave.') &&
+      mergedEmpty.mergedDraft === false &&
+      mergedEmpty.text === frPrompt &&
+      mergedStale.mergedDraft === false &&
+      mergedStale.text === frPrompt &&
+      mergedStalePrev.mergedDraft === false &&
+      mergedStalePrev.text === enPrompt &&
       stFrRemaining.action === 'send_prompt' &&
       stEnRemaining.action === 'send_prompt' &&
       stEnShort.action === 'send_prompt' &&
