@@ -429,6 +429,14 @@
     return `${s.slice(0, headLen)}\n\n... [truncated ${omitted} chars by rebound-mcp bridge] ...\n\n${s.slice(s.length - tailLen)}`;
   }
 
+  // Image blocks of an MCP result as { mimeType, data } (base64), for the page to attach to the reply.
+  function extractMcpImages(resultObj) {
+    if (!resultObj || !Array.isArray(resultObj.content)) return [];
+    return resultObj.content
+      .filter(b => b && b.type === 'image' && typeof b.data === 'string' && b.data)
+      .map(b => ({ mimeType: b.mimeType || 'image/png', data: b.data }));
+  }
+
   function formatToolResults(results, opts) {
     const maxPer = (opts && opts.maxCharsPerResult) || 36000;
     const maxTotal = (opts && opts.maxTotalChars) || 120000;
@@ -522,6 +530,7 @@
     detectRunawayLoop,
     extractToolCalls,
     formatToolResults,
+    extractMcpImages,
     toGeminiFunctionDeclarations,
   };
 });

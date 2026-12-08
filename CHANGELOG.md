@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.18.0] - 2026-12-08
+
+### Added
+
+**Plain words**:
+- **Agents can look at images**: `read_file` on a `.png`, `.jpg`, `.gif` or `.webp` file now returns the picture itself (as an MCP image) instead of failing on binary content, up to `rules.imageMaxBytes` (8 MB by default). Clients that show tool images to the model (Claude, Google AI Studio through the bridge) can now see screenshots, renders and photos from the project.
+- **Google AI Studio bridge attaches tool images**: images returned by a tool are attached to the reply in the AI Studio composer (paste, then drop, then the page's file input, stopping at the first that works) instead of being replaced by an `[image: …]` placeholder; if no way works, the reply says so in words.
+
+**Technical**:
+- Added `image_mime_for_path` and `attach_image` in `rust/src/tools.rs` (read_file branch, `rules.imageMaxBytes` in `rust/src/config.rs`, `icon::base64_encode` made public), `call_tool_rich` and `extract_mcp_images` in `rust/src/aistudio.rs` (`images` field on `EXECUTE_CALLS` replies), `extractMcpImages` in `extensions/aistudio-bridge/protocol.js` (used by `background.js`), and `attachImagesToComposer` in `extensions/aistudio-bridge/content.js`; covered by Rust unit tests and `test-aistudio-bridge.js`.
+
 ## [3.17.1] - 2026-12-08
 
 ### Added

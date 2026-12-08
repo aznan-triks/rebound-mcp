@@ -65,6 +65,20 @@ function freePort() {
     JSON.stringify({ impBundle, impRaw, impClaude })
   );
 
+  // 2b. Tool images travel to the page as { mimeType, data } (never inside the text reply)
+  const imgs = P.extractMcpImages({ content: [
+    { type: 'text', text: 'Image: a.png' },
+    { type: 'image', mimeType: 'image/png', data: 'iVBOR' },
+    { type: 'image', data: 'R0lG' },
+    { type: 'image', mimeType: 'image/png', data: '' },
+  ] });
+  ok(
+    'extractMcpImages keeps non-empty image blocks with their type',
+    imgs.length === 2 && imgs[0].data === 'iVBOR' && imgs[1].mimeType === 'image/png' &&
+      P.extractMcpImages({ content: 'x' }).length === 0 && P.extractMcpImages(null).length === 0,
+    JSON.stringify(imgs)
+  );
+
   // 3. System instructions builder, profile naming & idempotent merge
   const profSingle = P.buildInstructionProfileName([impBundle[0]]);
   const profMulti = P.buildInstructionProfileName(impBundle);

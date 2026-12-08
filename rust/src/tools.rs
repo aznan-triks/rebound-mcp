@@ -588,7 +588,7 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, allow_private_network: b
         tool_def_with_trust(name, description, input_schema, read_only_hint, destructive_hint, sandbox, &tm)
     };
     let all = vec![
-        def("read_file", "Read a UTF-8 text file from the project folder. Returns line-numbered content. For big files, pass offset (first line, 1-based) and limit (number of lines).",
+        def("read_file", "Read a UTF-8 text file from the project folder. Returns line-numbered content. For big files, pass offset (first line, 1-based) and limit (number of lines). An image (png, jpg, gif, webp) is returned as an image you can look at.",
             json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"number"}},"required":["path"]}), true, false),
         def("read_files", "Read several text files at once.",
             json!({"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}}},"required":["paths"]}), true, false),
@@ -1695,6 +1695,41 @@ fn assert_write_allowed_with_overrides(
     assert_write_allowed(rules, rel, abs, shown)
 }
 
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Pushes the image as an MCP image block and returns the text line that describes it.
+fn attach_image(
+    rel: &str,
+    mime: &str,
+    bytes: &[u8],
+    max_bytes: u64,
+    out_images: &mut Vec<(String, String)>,
+) -> Result<String> {
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "Image {rel} is {} bytes, over the {max_bytes}-byte limit (rules.imageMaxBytes); not attached",
+            bytes.len()
+        );
+    }
+    let dims = crate::mcp_hub::image_dimensions_from_bytes(bytes)
+        .map(|(w, h)| format!(", {w}x{h}"))
+        .unwrap_or_default();
+    out_images.push((mime.to_string(), crate::icon::base64_encode(bytes)));
+    Ok(format!(
+        "Image: {rel} ({mime}{dims}, {} bytes), attached to this result as an image.",
+        bytes.len()
+    ))
+}
+
 async fn execute_single_tool(
     ctx: &ToolContext,
     name: &str,
@@ -1722,6 +1757,12 @@ async fn execute_single_tool(
                 session_id,
             )
             .await?;
+            if let Some(mime) = image_mime_for_path(&abs) {
+                let bytes = fs::read(&abs).with_context(|| format!("Failed to read {p}"))?;
+                let text = attach_image(&rel, mime, &bytes, rules.image_max_bytes, out_images)?;
+                let warn = read_rule_warning(&rules, &rel, &abs);
+                return Ok(with_hook_note(format!("{text}{warn}\n"), hook_note));
+            }
             let content = fs::read_to_string(&abs)
                 .with_context(|| format!("Failed to read {p}"))?;
             let lines: Vec<&str> = content.lines().collect();
@@ -3799,6 +3840,26 @@ fn closest_line_hint(text: &str, old: &str) -> String {
 #[cfg(test)]
 mod edit_hint_tests {
     use super::*;
+
+    #[test]
+    fn read_file_attaches_images_within_the_limit() {
+        assert_eq!(image_mime_for_path(Path::new("a/b.PNG")), Some("image/png"));
+        assert_eq!(image_mime_for_path(Path::new("c.jpeg")), Some("image/jpeg"));
+        assert_eq!(image_mime_for_path(Path::new("d.webp")), Some("image/webp"));
+        assert_eq!(image_mime_for_path(Path::new("e.svg")), None);
+        assert_eq!(image_mime_for_path(Path::new("noext")), None);
+
+        let png = crate::mcp_hub::decode_base64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==").unwrap();
+        let mut imgs = Vec::new();
+        let text = attach_image("img/one.png", "image/png", &png, 1024, &mut imgs).unwrap();
+        assert!(text.contains("img/one.png") && text.contains("1x1") && text.contains("attached"));
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0], ("image/png".to_string(), "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".to_string()));
+
+        let err = attach_image("big.png", "image/png", &png, 10, &mut imgs).unwrap_err();
+        assert!(err.to_string().contains("imageMaxBytes"));
+        assert_eq!(imgs.len(), 1, "an oversized image is never attached");
+    }
 
     #[test]
     fn crlf_file_matches_lf_snippet() {

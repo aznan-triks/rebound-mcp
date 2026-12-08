@@ -167,7 +167,7 @@ function extractMcpText(resultObj) {
       .map(block => {
         if (!block || typeof block !== 'object') return String(block || '');
         if (typeof block.text === 'string') return block.text;
-        if (block.type === 'image') return `[image: ${block.mimeType || 'image/png'}]`;
+        if (block.type === 'image') return `[image: ${block.mimeType || 'image/png'}, attached to this message]`;
         return JSON.stringify(block);
       })
       .join('\n');
@@ -211,7 +211,8 @@ async function callProjectTool(project, toolName, args, retryOnExpired) {
     const resultObj = (resp.body && resp.body.result) || {};
     const isErr = Boolean(resultObj.isError);
     const text = extractMcpText(resultObj);
-    return { ok: !isErr, ms, text, error: isErr ? text : '' };
+    const images = isErr ? [] : ReboundProtocol.extractMcpImages(resultObj);
+    return { ok: !isErr, ms, text, error: isErr ? text : '', images };
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
     if (retryOnExpired && /HTTP 404|Failed to fetch|NetworkError|session/i.test(msg)) {
@@ -434,6 +435,7 @@ async function handleMessage(msg) {
           ms: res.ms || 0,
           text: res.text || '',
           error: res.error || '',
+          images: res.images || [],
         };
       };
 
@@ -447,8 +449,10 @@ async function handleMessage(msg) {
         }
       }
 
+      const images = results.flatMap(r => r.images || []);
+      results.forEach(r => { delete r.images; });
       const formatted = ReboundProtocol.formatToolResults(results);
-      return { ok: true, results, formatted };
+      return { ok: true, results, formatted, images };
     }
 
     default:

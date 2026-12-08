@@ -1426,6 +1426,12 @@ impl LocalMcpBridge {
     }
 
     async fn call_tool(&mut self, proj_id: &str, tool_name: &str, args: Value) -> (bool, u64, String, String) {
+        let (ok, ms, text, error, _images) = self.call_tool_rich(proj_id, tool_name, args).await;
+        (ok, ms, text, error)
+    }
+
+    /// Same as `call_tool`, plus the image blocks of the result (`{mimeType, data}`), attached to the AI Studio reply.
+    async fn call_tool_rich(&mut self, proj_id: &str, tool_name: &str, args: Value) -> (bool, u64, String, String, Vec<Value>) {
         let t0 = Instant::now();
         let (url, sid) = match self.projects.get(proj_id) {
             Some(p) if p.connected => (p.url.clone(), p.session_id.clone()),
@@ -1433,11 +1439,11 @@ impl LocalMcpBridge {
                 self.connect_project(proj_id).await;
                 match self.projects.get(proj_id) {
                     Some(p) if p.connected => (p.url.clone(), p.session_id.clone()),
-                    Some(p) => return (false, 0, String::new(), format!("Disconnected: {}", p.last_error)),
-                    None => return (false, 0, String::new(), "Project not found".to_string()),
+                    Some(p) => return (false, 0, String::new(), format!("Disconnected: {}", p.last_error), Vec::new()),
+                    None => return (false, 0, String::new(), "Project not found".to_string(), Vec::new()),
                 }
             }
-            None => return (false, 0, String::new(), "Project not found".to_string()),
+            None => return (false, 0, String::new(), "Project not found".to_string(), Vec::new()),
         };
 
         let call_id = self.rpc_seq.fetch_add(1, Ordering::Relaxed);
@@ -1470,18 +1476,18 @@ impl LocalMcpBridge {
                 }
                 if let Some(err) = body.get("error") {
                     let msg = err["message"].as_str().unwrap_or("MCP error").to_string();
-                    return (false, ms, String::new(), msg);
+                    return (false, ms, String::new(), msg, Vec::new());
                 }
                 let result_obj = &body["result"];
                 let is_err = result_obj["isError"].as_bool().unwrap_or(false);
                 let text = extract_mcp_text(result_obj);
                 if is_err {
-                    (false, ms, String::new(), text)
+                    (false, ms, String::new(), text, Vec::new())
                 } else {
-                    (true, ms, text, String::new())
+                    (true, ms, text, String::new(), extract_mcp_images(result_obj))
                 }
             }
-            Err(e) => (false, ms, String::new(), e.to_string()),
+            Err(e) => (false, ms, String::new(), e.to_string(), Vec::new()),
         }
     }
 
@@ -1644,6 +1650,7 @@ impl LocalMcpBridge {
                 let calls = msg.get("calls").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                 let turn_id = msg.get("turnId").and_then(|v| v.as_str()).unwrap_or("0");
                 let mut results = Vec::with_capacity(calls.len());
+                let mut images: Vec<Value> = Vec::new();
 
                 for (idx, call) in calls.iter().enumerate() {
                     let valid = call["valid"].as_bool().unwrap_or(false);
@@ -1681,7 +1688,8 @@ impl LocalMcpBridge {
                             obj.insert("idempotency_key".to_string(), Value::String(key));
                         }
                     }
-                    let (ok, ms, text, error) = self.call_tool(&pid, &tool, args).await;
+                    let (ok, ms, text, error, imgs) = self.call_tool_rich(&pid, &tool, args).await;
+                    images.extend(imgs);
                     results.push(json!({
                         "ok": ok,
                         "tool": tool,
@@ -1693,7 +1701,7 @@ impl LocalMcpBridge {
                 }
 
                 let formatted = format_tool_results_xml(&results);
-                json!({ "ok": true, "results": results, "formatted": formatted })
+                json!({ "ok": true, "results": results, "formatted": formatted, "images": images })
             }
             _ => json!({ "ok": false, "error": format!("Unknown message type: {kind}") }),
         }
@@ -1731,7 +1739,7 @@ fn extract_mcp_text(result_obj: &Value) -> String {
                 parts.push(t.to_string());
             } else if block.get("type").and_then(|v| v.as_str()) == Some("image") {
                 let mime = block.get("mimeType").and_then(|v| v.as_str()).unwrap_or("image/png");
-                parts.push(format!("[image: {mime}]"));
+                parts.push(format!("[image: {mime}, attached to this message]"));
             } else {
                 parts.push(block.to_string());
             }
@@ -1739,6 +1747,24 @@ fn extract_mcp_text(result_obj: &Value) -> String {
         return parts.join("\n");
     }
     serde_json::to_string_pretty(result_obj).unwrap_or_default()
+}
+
+/// Image blocks of an MCP result, as `{mimeType, data}` (base64) for the page to attach.
+fn extract_mcp_images(result_obj: &Value) -> Vec<Value> {
+    result_obj
+        .get("content")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("image"))
+                .filter_map(|b| {
+                    let data = b.get("data").and_then(|v| v.as_str()).filter(|d| !d.is_empty())?;
+                    let mime = b.get("mimeType").and_then(|v| v.as_str()).unwrap_or("image/png");
+                    Some(json!({ "mimeType": mime, "data": data }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn truncate_smart(s: &str, max_chars: usize) -> String {
@@ -2641,6 +2667,21 @@ mod tests {
         assert_eq!(med[1], 0x80 | 126);
         assert_eq!(u16::from_be_bytes([med[2], med[3]]), 300);
         assert_eq!(med.len(), 4 + 4 + 300);
+    }
+
+    #[test]
+    fn tool_images_are_extracted_for_the_page() {
+        let result = json!({ "content": [
+            { "type": "text", "text": "Image: a.png" },
+            { "type": "image", "mimeType": "image/png", "data": "iVBOR" },
+            { "type": "image", "mimeType": "image/png", "data": "" }
+        ]});
+        let imgs = extract_mcp_images(&result);
+        assert_eq!(imgs, vec![json!({ "mimeType": "image/png", "data": "iVBOR" })]);
+        let text = extract_mcp_text(&result);
+        assert!(text.contains("[image: image/png, attached to this message]"));
+        assert!(!text.contains("iVBOR"), "base64 must not leak into the text reply");
+        assert!(extract_mcp_images(&json!({ "content": "x" })).is_empty());
     }
 
     #[test]

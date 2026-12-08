@@ -532,11 +532,82 @@
     return '';
   }
 
-  async function submitPromptToAiStudio(text) {
+  function base64ToFile(img, idx) {
+    const bin = atob(img.data);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const mime = img.mimeType || 'image/png';
+    const ext = (mime.split('/')[1] || 'png').replace('jpeg', 'jpg');
+    return new File([bytes], `rebound-image-${idx + 1}.${ext}`, { type: mime });
+  }
+
+  function waitForCondition(check, timeoutMs) {
+    return new Promise(resolve => {
+      const t0 = Date.now();
+      const tick = () => {
+        if (check()) return resolve(true);
+        if (Date.now() - t0 >= timeoutMs) return resolve(false);
+        setTimeout(tick, 150);
+      };
+      tick();
+    });
+  }
+
+  // Attach tool images to the composer the way a person would (paste, then drop, then the page's file input),
+  // stopping at the first way that makes the composer change.
+  async function attachImagesToComposer(input, images) {
+    if (!images || !images.length) return { attached: 0, via: '' };
+    const files = images.map(base64ToFile);
+    const zone = input.closest('ms-prompt-input-wrapper, ms-prompt-box, footer, form') || input.parentElement || input;
+    let changed = false;
+    const obs = new MutationObserver(muts => {
+      if (muts.some(m => [...m.addedNodes].some(n => n.nodeType === 1))) changed = true;
+    });
+    obs.observe(zone, { childList: true, subtree: true });
+    const makeDt = () => { const dt = new DataTransfer(); files.forEach(f => dt.items.add(f)); return dt; };
+    const ways = [
+      ['paste', () => input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: makeDt(), bubbles: true, cancelable: true }))],
+      ['drop', () => {
+        const dt = makeDt();
+        for (const type of ['dragenter', 'dragover', 'drop']) {
+          zone.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
+        }
+      }],
+      ['file-input', () => {
+        const fi = [...document.querySelectorAll('input[type="file"]')].find(i => !i.accept || /image|\*/.test(i.accept));
+        if (!fi) return;
+        fi.files = makeDt().files;
+        fi.dispatchEvent(new Event('change', { bubbles: true }));
+      }],
+    ];
+    try {
+      for (const [via, run] of ways) {
+        changed = false;
+        run();
+        if (await waitForCondition(() => changed, 4000)) {
+          // Wait for the upload to finish: Run comes back enabled.
+          await waitForCondition(() => !!findRunButton(), 30000);
+          return { attached: files.length, via };
+        }
+      }
+      return { attached: 0, via: '' };
+    } finally {
+      obs.disconnect();
+    }
+  }
+
+  async function submitPromptToAiStudio(text, images) {
     const input = findPromptInput();
     if (!input) {
       showToast('Could not locate AI Studio chat input box.', true);
       return false;
+    }
+    if (images && images.length) {
+      const res = await attachImagesToComposer(input, images);
+      addLog({ kind: res.attached ? 'info' : 'error', label: res.attached ? `${res.attached} image(s) attached (${res.via})` : 'Images could not be attached', ok: !!res.attached });
+      if (!res.attached) {
+        text += `\n[rebound-mcp: ${images.length} image(s) from the tools could not be attached in this browser.]`;
+      }
     }
     setNativeInputValue(input, text);
     await new Promise(r => setTimeout(r, 180));
@@ -613,7 +684,7 @@
       await new Promise(r => setTimeout(r, delay));
       if (aborted) return;
 
-      const sent = await submitPromptToAiStudio(resp.formatted);
+      const sent = await submitPromptToAiStudio(resp.formatted, resp.images || []);
       if (sent) {
         consecutiveAutoTurns += 1;
       }

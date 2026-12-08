@@ -834,6 +834,10 @@ fn default_auto_approve() -> String {
     "off".to_string()
 }
 
+fn default_image_max_bytes() -> u64 {
+    8 * 1024 * 1024
+}
+
 pub fn save_config_patch(patch: Map<String, Value>) -> Result<()> {
     let path = config_file();
     if let Some(parent) = path.parent() {
@@ -1191,6 +1195,9 @@ pub struct RulesConfig {
     pub ocr_external_images: bool,
     #[serde(default)]
     pub pass_external_images: bool,
+    /// read_file on an image (png, jpg, gif, webp) returns it as an MCP image block up to this size.
+    #[serde(default = "default_image_max_bytes")]
+    pub image_max_bytes: u64,
     #[serde(default)]
     pub extra_instructions: String,
     #[serde(default)]
@@ -1220,6 +1227,7 @@ impl Default for RulesConfig {
             mcp_config_files: Vec::new(),
             ocr_external_images: true,
             pass_external_images: false,
+            image_max_bytes: default_image_max_bytes(),
             extra_instructions: String::new(),
             instructions_file: String::new(),
             pre_tool_hook: String::new(),
