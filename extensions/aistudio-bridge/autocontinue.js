@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.21.1';
+  const AUTOCONTINUE_VERSION = '3.22.0';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -224,13 +224,21 @@
     return /\b(mcp|rebound|tool|outil|connector|connecteur|extension|app|server|serveur|permission|autoris\w*|allow|approve|approuver|execute|executer|run\s+this|access\s+to|acces\s+a|file|fichier|command|commande|workspace|folder|dossier)\b/i.test(ascii);
   }
 
+  function stripQuotedProtocolTags(text) {
+    return String(text || '')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/`[^`\n]*`/g, ' ')
+      .replace(/[\u00ab"']\s*\[REBOUND_(?:DONE|ASK|CONTINUE)\]\s*[\u00bb"']/gi, ' ');
+  }
+
   function hasExplicitCompletionCue(text) {
     const raw = String(text || '');
     if (!raw.trim()) return false;
+    const unquotedTail = stripQuotedProtocolTags(raw).slice(-900);
+    if (/\[REBOUND_DONE\]/i.test(unquotedTail)) return true;
     const tail = raw.slice(-900);
     const ascii = tail.normalize ? tail.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : tail;
     const patterns = [
-      /\[REBOUND_DONE\]/i,
       /\b(?:tache|travail|migration|release|deploiement)\s+(?:est\s+)?(?:entierement\s+|completement\s+)?termine[es]?\b/i,
       /\btout est (?:termine|fini|pret|verifie|pousse|publie)\b/i,
       /\bc['’]est\s+(?:maintenant\s+)?(?:entierement\s+|completement\s+)?(?:termine|fini)\b(?!\s+pour\b)/i,
@@ -245,6 +253,8 @@
   function hasBlockingUserQuestion(text) {
     const raw = String(text || '');
     if (!raw.trim()) return false;
+    const unquotedTail = stripQuotedProtocolTags(raw).slice(-900);
+    if (/\[REBOUND_ASK\]/i.test(unquotedTail)) return true;
     if (hasExplicitContinueCue(raw)) return false;
     const tail = raw.slice(-900);
     const ascii = tail.normalize ? tail.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : tail;
@@ -311,6 +321,29 @@
       return { state: 'generating', action: 'wait', reason: 'model_streaming' };
     }
 
+    // Server ground truth (live MCP jobs, active tool calls, pending access approvals, plan_manage state)
+    const gt = snap.groundTruth && Number(snap.groundTruth.connectedServers || 0) > 0 ? snap.groundTruth : null;
+    if (gt) {
+      const runningJobs = Number(gt.runningJobs || 0);
+      const activeCalls = Number(gt.activeCalls || 0);
+      if (runningJobs > 0 || activeCalls > 0) {
+        return {
+          state: 'mcp_busy',
+          action: 'wait',
+          reason: runningJobs > 0 ? `mcp_jobs_running (${runningJobs})` : `mcp_calls_active (${activeCalls})`,
+        };
+      }
+      const pendingAccess = Number(gt.pendingAccessCount || 0);
+      if (pendingAccess > 0) {
+        return {
+          state: 'done',
+          action: 'stop',
+          reason: 'mcp_access_pending',
+          detail: String(gt.pendingAccessSummary || ''),
+        };
+      }
+    }
+
     const errText = String(snap.errorText || '').trim();
     if (snap.hasRetryButton || isTransientErrorText(errText)) {
       if (retries >= maxRetries) {
@@ -327,8 +360,9 @@
       return { state: 'limit_reached', action: 'stop', reason: `max_consecutive_reached (${maxConsecutive})` };
     }
 
+    const hasRemainingPlan = Boolean(gt && gt.hasPlan && Number(gt.remainingSteps || 0) > Number(gt.blockedSteps || 0));
     const text = String(snap.lastTurnText || '').trim();
-    if (!text && !snap.hasContinueButton) {
+    if (!text && !snap.hasContinueButton && !hasRemainingPlan) {
       return { state: 'idle', action: 'wait', reason: 'no_turn_text' };
     }
 
@@ -369,6 +403,26 @@
       return { state: 'done', action: 'stop', reason: 'needs_user_input' };
     }
 
+    if (gt && gt.hasPlan) {
+      const totalSteps = Number(gt.totalSteps || 0);
+      const remainingSteps = Number(gt.remainingSteps || 0);
+      const blockedSteps = Number(gt.blockedSteps || 0);
+      if (remainingSteps > 0) {
+        if (blockedSteps > 0 && remainingSteps === blockedSteps) {
+          return { state: 'done', action: 'stop', reason: 'mcp_plan_blocked' };
+        }
+        return {
+          state: 'needs_continue_prompt',
+          action: 'send_prompt',
+          reason: 'mcp_plan_remaining',
+          nextStepTitle: String(gt.nextStepTitle || ''),
+        };
+      }
+      if (totalSteps > 0 && remainingSteps === 0) {
+        return { state: 'done', action: 'stop', reason: 'mcp_plan_complete' };
+      }
+    }
+
     if (continueMode !== 'cues_only') {
       return { state: 'needs_continue_prompt', action: 'send_prompt', reason: 'until_done_active' };
     }
@@ -382,25 +436,29 @@
 
     const preset = String((config && config.promptPreset) || DEFAULT_CONFIG.promptPreset).toLowerCase();
     const text = String((snapshot && snapshot.lastTurnText) || '');
+    const gt = snapshot && snapshot.groundTruth ? snapshot.groundTruth : null;
+    const nextStep = gt && gt.nextStepTitle ? String(gt.nextStepTitle).trim() : '';
     const isFrench = /\b(etape|suite|termine|verification|fichier|continuer|reprendre|envoie|prochaine|reponse|section|partie|tableau|resume)\b/i.test(
       text.normalize ? text.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : text
     );
 
     if (hasUnclosedCodeFence(text)) {
       return isFrench
-        ? 'Continue exactement l\u00e0 o\u00f9 tu t\u2019es arr\u00eat\u00e9 pour terminer le bloc et poursuivre les \u00e9tapes restantes. Quand tout est fini, conclus clairement par \u00ab Tout est termin\u00e9 \u00bb.'
-        : 'Continue right where you left off to finish the truncated block and complete the remaining steps. When fully done, state clearly "All done".';
+        ? 'Continue exactement l\u00e0 o\u00f9 tu t\u2019es arr\u00eat\u00e9 pour terminer le bloc et poursuivre les \u00e9tapes restantes. D\u00e8s que tout est fini, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).'
+        : 'Continue right where you left off to finish the truncated block and complete the remaining steps. Once everything is finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).';
     }
 
     const stepNum = Number(nextIndex || 1);
+    const stepHintFr = nextStep ? ` Prochaine \u00e9tape du plan : \u00ab ${nextStep} \u00bb.` : '';
+    const stepHintEn = nextStep ? ` Next plan step: "${nextStep}".` : '';
     if (preset === 'dev') {
       return isFrench
-        ? `Continue (relance auto #${stepNum}) : termine les \u00e9tapes restantes en cours (tests, v\u00e9rification, commit/livraison si pr\u00e9vu) sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait. D\u00e8s que la t\u00e2che est compl\u00e8tement termin\u00e9e, indique clairement \u00ab Tout est termin\u00e9 \u00bb.`
-        : `Continue (auto-continue #${stepNum}): complete the remaining steps in progress (tests, verification, commit/release if applicable) without repeating completed work. Once the task is fully finished, state clearly "All done".`;
+        ? `Continue (relance auto #${stepNum}) : termine les \u00e9tapes restantes en cours (tests, v\u00e9rification, commit/livraison si pr\u00e9vu) sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait.${stepHintFr} D\u00e8s que la t\u00e2che est compl\u00e8tement termin\u00e9e, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).`
+        : `Continue (auto-continue #${stepNum}): complete the remaining steps in progress (tests, verification, commit/release if applicable) without repeating completed work.${stepHintEn} Once the task is fully finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).`;
     }
     return isFrench
-      ? `Continue (relance auto #${stepNum}) : poursuis exactement o\u00f9 tu t\u2019es arr\u00eat\u00e9 et termine les \u00e9tapes restantes sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait. D\u00e8s que tout est termin\u00e9, indique clairement \u00ab Tout est termin\u00e9 \u00bb.`
-      : `Continue (auto-continue #${stepNum}): pick up right where you left off and complete the remaining steps without repeating completed work. Once everything is finished, state clearly "All done".`;
+      ? `Continue (relance auto #${stepNum}) : poursuis exactement o\u00f9 tu t\u2019es arr\u00eat\u00e9 et termine les \u00e9tapes restantes sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait.${stepHintFr} D\u00e8s que tout est termin\u00e9, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).`
+      : `Continue (auto-continue #${stepNum}): pick up right where you left off and complete the remaining steps without repeating completed work.${stepHintEn} Once everything is finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).`;
   }
 
   function isStaleAutoContinueText(draftText, basePrompt, lastSubmittedPrompt) {
@@ -839,52 +897,61 @@
     async submitPrompt(doc, text, opts) {
       const root = doc || document;
       const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
-      if (this.isGenerating(root)) return false;
+      if (this.isGenerating(root)) return { ok: false, reason: 'Model is currently generating' };
       const composer = this.findComposer(root);
-      if (!composer) return false;
+      if (!composer) return { ok: false, reason: 'Chat composer not found' };
       const existing = getEditableText(composer);
       if (!allowNonEmpty && existing) {
         // Never overwrite text already in the composer (user typing or stale unsent draft).
-        return false;
+        return { ok: false, reason: 'Composer not empty' };
       }
-      setEditableValue(composer, text);
+      if (!setEditableValue(composer, text)) {
+        return { ok: false, reason: 'Failed to write prompt into composer' };
+      }
       let sendBtn = null;
       const deadline = Date.now() + 1200;
       while (Date.now() < deadline) {
         await new Promise(r => setTimeout(r, 35));
-        if (this.isGenerating(root)) return false;
+        if (this.isGenerating(root)) return { ok: true };
         sendBtn = this.findSendButton(root);
         if (sendBtn) break;
       }
-      if (this.isGenerating(root)) return false;
+      if (this.isGenerating(root)) return { ok: true };
       if (sendBtn) {
         sendBtn.click();
-        // Wait briefly to confirm submission cleared the composer or started streaming.
-        const confirmEnd = Date.now() + 750;
+        const confirmEnd = Date.now() + 850;
         while (Date.now() < confirmEnd) {
           await new Promise(r => setTimeout(r, 45));
           if (this.isGenerating(root) || !getEditableText(composer)) {
-            return true;
+            return { ok: true };
           }
         }
-        // Fallback: if click did not submit, dispatch Enter on the composer.
-        if (!this.isGenerating(root) && getEditableText(composer)) {
-          composer.dispatchEvent(new KeyboardEvent('keydown', {
-            key: 'Enter',
-            code: 'Enter',
-            bubbles: true,
-            cancelable: true,
-          }));
-        }
-        return true;
       }
-      composer.dispatchEvent(new KeyboardEvent('keydown', {
-        key: 'Enter',
-        code: 'Enter',
-        bubbles: true,
-        cancelable: true,
-      }));
-      return true;
+      // Fallback: focus composer and dispatch Enter key sequence.
+      if (typeof composer.focus === 'function') composer.focus();
+      for (const type of ['keydown', 'keypress', 'keyup']) {
+        composer.dispatchEvent(new KeyboardEvent(type, {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        }));
+      }
+      const enterEnd = Date.now() + 850;
+      while (Date.now() < enterEnd) {
+        await new Promise(r => setTimeout(r, 45));
+        if (this.isGenerating(root) || !getEditableText(composer)) {
+          return { ok: true };
+        }
+      }
+      return {
+        ok: false,
+        reason: sendBtn
+          ? 'Send click and Enter did not submit prompt'
+          : 'Send button not found and Enter did not submit prompt',
+      };
     },
   });
 
@@ -904,17 +971,19 @@
       ? 'Allow'
       : s.status === 'generating'
         ? 'Live'
-        : s.status === 'waiting'
-          ? 'Check'
-          : s.status === 'sent'
-            ? 'Sent'
-            : s.status === 'done'
-              ? (s.statusReason === 'Task marked complete'
-                ? 'Done'
-                : s.statusReason === 'Waiting for your answer / choice'
-                  ? 'Ask'
-                  : 'Idle')
-              : 'Watch';
+        : s.status === 'mcp_busy'
+          ? 'Busy'
+          : s.status === 'waiting'
+            ? 'Check'
+            : s.status === 'sent'
+              ? 'Sent'
+              : s.status === 'done'
+                ? (s.statusReason === 'Task marked complete' || s.statusReason === 'All plan steps completed'
+                  ? 'Done'
+                  : s.statusReason === 'Waiting for your answer / choice' || String(s.statusReason || '').startsWith('MCP approval needed')
+                    ? 'Ask'
+                    : 'Idle')
+                : 'Watch';
     return {
       label: `Rebound · Auto (${count}/${max})`,
       shortState,
@@ -976,9 +1045,24 @@
       composerDraftArmed: false,
       lastSubmittedPrompt: '',
       lastUrl: location.href,
+      groundTruth: null,
       previousTexts: [],
       log: [],
     };
+
+    async function fetchGroundTruth() {
+      if (typeof window.__reboundCdpSend !== 'function') return null;
+      try {
+        const resp = await window.__reboundCdpSend({ type: 'GET_AUTOCONTINUE_GROUND_TRUTH' });
+        if (resp && resp.ok && resp.groundTruth && typeof resp.groundTruth === 'object') {
+          state.groundTruth = resp.groundTruth;
+          return resp.groundTruth;
+        }
+      } catch {
+        // ignore bridge errors; fall back to DOM + protocol tags
+      }
+      return null;
+    }
 
     const seenTurnKeys = new Set();
     const clickedAllowButtons = new WeakMap();
@@ -1180,15 +1264,32 @@
         !isStaleAutoContinueText(getEditableText(compForSkip), '', state.lastSubmittedPrompt)
       );
 
-      // O(1) idle skip when nothing changed and no continue/confirm/retry control or armed draft is pending
-      if (!continueBtn && !confirmBtn && !retryBtn && !errorText && !hasArmedDraft && lastTurn === lastProcessedEl && rawText === lastProcessedRaw) {
+      // O(1) idle skip when nothing changed and no continue/confirm/retry control, busy MCP job, or armed draft is pending
+      if (
+        state.status !== 'mcp_busy' &&
+        !continueBtn &&
+        !confirmBtn &&
+        !retryBtn &&
+        !errorText &&
+        !hasArmedDraft &&
+        lastTurn === lastProcessedEl &&
+        rawText === lastProcessedRaw
+      ) {
         return;
       }
 
       const cleanText = lastTurn ? adapter.extractTurnText(lastTurn) : '';
       const turnKey = `${lastIdx}:${fnv1aHex(cleanText)}`;
 
-      if (!continueBtn && !confirmBtn && !retryBtn && !errorText && !hasArmedDraft && seenTurnKeys.has(turnKey)) {
+      if (
+        state.status !== 'mcp_busy' &&
+        !continueBtn &&
+        !confirmBtn &&
+        !retryBtn &&
+        !errorText &&
+        !hasArmedDraft &&
+        seenTurnKeys.has(turnKey)
+      ) {
         lastProcessedEl = lastTurn;
         lastProcessedRaw = rawText;
         return;
@@ -1279,6 +1380,7 @@
       }
       pendingSettleSig = '';
 
+      const groundTruth = await fetchGroundTruth();
       const snapshot = {
         isGenerating: false,
         hasContinueButton: Boolean(continueBtn),
@@ -1286,6 +1388,7 @@
         hasRetryButton: Boolean(retryBtn),
         errorText,
         lastTurnText: cleanText,
+        groundTruth,
       };
       const decision = classifyTurnState(snapshot, {
         previousTexts: state.previousTexts,
@@ -1309,7 +1412,7 @@
       }
 
       if (effectiveDecision.action === 'wait') {
-        state.status = 'watching';
+        state.status = effectiveDecision.state === 'mcp_busy' ? 'mcp_busy' : 'watching';
         state.statusReason = effectiveDecision.reason;
         render();
         return;
@@ -1323,10 +1426,16 @@
           state.status = 'done';
           state.statusReason = effectiveDecision.reason === 'explicit_completion'
             ? 'Task marked complete'
-            : effectiveDecision.reason === 'needs_user_input'
-              ? 'Waiting for your answer / choice'
-              : 'Turn complete (no continue cue / button)';
-          if (effectiveDecision.reason === 'explicit_completion') {
+            : effectiveDecision.reason === 'mcp_plan_complete'
+              ? 'All plan steps completed'
+              : effectiveDecision.reason === 'mcp_access_pending'
+                ? (effectiveDecision.detail ? `MCP approval needed: ${effectiveDecision.detail}` : 'MCP approval needed in rebound-mcp')
+                : effectiveDecision.reason === 'mcp_plan_blocked'
+                  ? 'Remaining plan steps are blocked'
+                  : effectiveDecision.reason === 'needs_user_input'
+                    ? 'Waiting for your answer / choice'
+                    : 'Turn complete (no continue cue / button)';
+          if (effectiveDecision.reason === 'explicit_completion' || effectiveDecision.reason === 'mcp_plan_complete') {
             state.consecutiveCount = 0;
           }
           state.consecutiveRetries = 0;
@@ -1371,8 +1480,9 @@
           state.lastActionAt = Date.now();
           const basePrompt = buildContinuationPrompt(snapshot, state, state.consecutiveCount + 1);
           const merged = mergePromptWithComposerDraft(basePrompt, rawComposerDraft, state.lastSubmittedPrompt);
-          const sent = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
-          if (sent) {
+          const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
+          const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
+          if (sentOk) {
             state.lastSubmittedPrompt = merged.text;
             state.composerDraftArmed = false;
             state.status = 'sent';
@@ -1383,7 +1493,7 @@
               ? `Sent retry prompt + composer text (${state.consecutiveRetries}/${state.maxRetries})`
               : `Sent retry prompt (${state.consecutiveRetries}/${state.maxRetries})`, true);
           } else {
-            stopNow('Could not locate composer for retry', true);
+            stopNow((sendRes && sendRes.reason) || 'Could not submit retry prompt', true);
           }
           return;
         }
@@ -1426,14 +1536,15 @@
           const nextNum = state.consecutiveCount + 1;
           const basePrompt = buildContinuationPrompt(snapshot, state, nextNum);
           const merged = mergePromptWithComposerDraft(basePrompt, rawComposerDraft, state.lastSubmittedPrompt);
-          const sent = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
-          if (!sent) {
+          const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
+          const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
+          if (!sentOk) {
             if (adapter.isGenerating(document)) {
               state.status = 'generating';
               state.statusReason = 'Model responding...';
               return;
             }
-            stopNow('Could not locate chat composer', true);
+            stopNow((sendRes && sendRes.reason) || 'Could not submit continuation prompt', true);
             return;
           }
           state.lastSubmittedPrompt = merged.text;
@@ -1582,7 +1693,7 @@
     function render() {
       const dotCls = !state.enabled
         ? ''
-        : state.status === 'generating' || state.status === 'waiting' || state.status === 'allowing'
+        : state.status === 'generating' || state.status === 'waiting' || state.status === 'allowing' || state.status === 'mcp_busy'
           ? 'busy'
           : state.status === 'stopped'
             ? 'warn'
@@ -1652,7 +1763,7 @@
       tSpan.textContent = 'Rebound Auto-Continue';
       const tBadge = document.createElement('span');
       tBadge.className = 'badge';
-      tBadge.textContent = adapter.label;
+      tBadge.textContent = `${adapter.label} · v${AUTOCONTINUE_VERSION}`;
       title.append(tSpan, tBadge);
       const bClose = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: '×' });
       bClose.addEventListener('click', () => { state.drawerOpen = false; render(); });
@@ -1716,6 +1827,22 @@
         ? `Status: ${state.status} — ${state.statusReason} (${state.consecutiveCount}/${state.maxConsecutive})`
         : `Status: ${state.status} (${state.consecutiveCount}/${state.maxConsecutive})`;
       ctrl.append(statusLine);
+
+      const gtLine = document.createElement('div');
+      gtLine.className = 'muted';
+      const gt = state.groundTruth;
+      if (gt && Number(gt.connectedServers || 0) > 0) {
+        const srv = Number(gt.connectedServers);
+        const planTxt = gt.hasPlan
+          ? `Plan ${gt.doneSteps || 0}/${gt.totalSteps || 0} done${gt.nextStepTitle ? ` (next: ${gt.nextStepTitle})` : ''}`
+          : 'No active plan';
+        gtLine.textContent = `MCP ground truth: ${srv} server${srv > 1 ? 's' : ''} · ${planTxt}`;
+      } else if (typeof window.__reboundCdpSend === 'function') {
+        gtLine.textContent = 'MCP ground truth: CDP bridge ready (no running MCP server)';
+      } else {
+        gtLine.textContent = 'Bridge: DOM + [REBOUND_DONE]/[REBOUND_ASK] tags';
+      }
+      ctrl.append(gtLine);
 
       const maxRow = document.createElement('div');
       maxRow.className = 'row';
@@ -1806,17 +1933,25 @@
       bManual.addEventListener('click', async () => {
         const turns = adapter.findModelTurns(document);
         const lastTurn = turns[turns.length - 1];
-        const snap = { lastTurnText: lastTurn ? adapter.extractTurnText(lastTurn) : '' };
+        const gtNow = await fetchGroundTruth();
+        const snap = { lastTurnText: lastTurn ? adapter.extractTurnText(lastTurn) : '', groundTruth: gtNow };
         const comp = adapter.findComposer(document);
         const draft = comp ? getEditableText(comp) : '';
         const basePrompt = buildContinuationPrompt(snap, state, state.consecutiveCount + 1);
         const merged = mergePromptWithComposerDraft(basePrompt, draft, state.lastSubmittedPrompt);
-        const sent = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
-        if (sent) {
+        const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
+        const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
+        if (sentOk) {
           state.lastSubmittedPrompt = merged.text;
           state.composerDraftArmed = false;
         }
-        addLog('manual', sent ? (merged.mergedDraft ? 'Sent continuation + composer text' : 'Sent continuation prompt') : 'Composer not found', sent);
+        addLog(
+          'manual',
+          sentOk
+            ? (merged.mergedDraft ? 'Sent continuation + composer text' : 'Sent continuation prompt')
+            : ((sendRes && sendRes.reason) || 'Composer not found'),
+          sentOk
+        );
       });
       const bReset = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Reset counter' });
       bReset.addEventListener('click', () => {

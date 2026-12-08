@@ -302,6 +302,28 @@ impl AppState {
 
         let eff_rules = crate::config::current_rules_for_project(&root);
         let auto_approve = self.tool_ctx.active_auto_approve_mode(&eff_rules);
+        let plan_summary = self.tool_ctx.plans.lock().unwrap().summary_json();
+        let pending_access: Vec<Value> = self
+            .tool_ctx
+            .access
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|r| {
+                r.status == "pending"
+                    && (session_filter.is_empty() || r.session_id == session_filter)
+            })
+            .map(|r| {
+                json!({
+                    "id": r.id,
+                    "kind": r.kind,
+                    "target": r.target,
+                    "reason": r.reason,
+                    "sessionId": r.session_id,
+                })
+            })
+            .collect();
 
         json!({
             "status": "online",
@@ -330,6 +352,8 @@ impl AppState {
             "totalCalls": total_calls,
             "totalErrors": total_errors,
             "jobs": jobs,
+            "plan": plan_summary,
+            "pendingAccessRequests": pending_access,
             "publicUrl": if pub_url.is_empty() { Value::Null } else { json!(pub_url) },
             "tunnelMode": tunnel_mode,
             "tunnelError": if tunnel_err.is_empty() { Value::Null } else { json!(tunnel_err) },

@@ -349,10 +349,90 @@ function freePort() {
     { isGenerating: false, lastTurnText: '0 clips restants, tout est termin\u00e9.' },
     { consecutiveCount: 1, maxConsecutive: 8 }
   );
+  const stQuotedTagsIgnored = AC.classifyTurnState(
+    {
+      isGenerating: false,
+      lastTurnText: 'Note: when finished, end with `[REBOUND_DONE]` or `[REBOUND_ASK]`. Step 1 done, proceeding to step 2.',
+    },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
+  const stExplicitAskTag = AC.classifyTurnState(
+    {
+      isGenerating: false,
+      lastTurnText: 'Which environment should I target?\n[REBOUND_ASK]',
+    },
+    { consecutiveCount: 1, maxConsecutive: 8 }
+  );
+  const stMcpBusy = AC.classifyTurnState(
+    {
+      isGenerating: false,
+      lastTurnText: 'Started background render.',
+      groundTruth: { connectedServers: 1, runningJobs: 1, activeCalls: 0, pendingAccessCount: 0, hasPlan: false },
+    },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
+  const stMcpAccessPending = AC.classifyTurnState(
+    {
+      isGenerating: false,
+      lastTurnText: 'Requesting folder access.',
+      groundTruth: {
+        connectedServers: 1,
+        runningJobs: 0,
+        activeCalls: 0,
+        pendingAccessCount: 1,
+        pendingAccessSummary: 'folder: D:/extra',
+        hasPlan: true,
+        totalSteps: 3,
+        doneSteps: 1,
+        remainingSteps: 2,
+      },
+    },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
+  const gtPlanRemaining = {
+    connectedServers: 1,
+    runningJobs: 0,
+    activeCalls: 0,
+    pendingAccessCount: 0,
+    hasPlan: true,
+    totalSteps: 4,
+    doneSteps: 2,
+    remainingSteps: 2,
+    blockedSteps: 0,
+    nextStepTitle: 'Upload remaining 4 files',
+  };
+  const stMcpPlanRemaining = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: 'Uploaded batch 1.', groundTruth: gtPlanRemaining },
+    { consecutiveCount: 0, maxConsecutive: 8, continueMode: 'cues_only' }
+  );
+  const planStepPrompt = AC.buildContinuationPrompt(
+    { lastTurnText: 'Etape 1 terminee.', groundTruth: gtPlanRemaining },
+    {},
+    2
+  );
+  const stMcpPlanComplete = AC.classifyTurnState(
+    {
+      isGenerating: false,
+      lastTurnText: 'All files uploaded and verified.',
+      groundTruth: { connectedServers: 1, runningJobs: 0, activeCalls: 0, pendingAccessCount: 0, hasPlan: true, totalSteps: 4, doneSteps: 4, remainingSteps: 0, blockedSteps: 0 },
+    },
+    { consecutiveCount: 2, maxConsecutive: 8 }
+  );
+  const stMcpPlanBlocked = AC.classifyTurnState(
+    {
+      isGenerating: false,
+      lastTurnText: 'Waiting for credentials.',
+      groundTruth: { connectedServers: 1, runningJobs: 0, activeCalls: 0, pendingAccessCount: 0, hasPlan: true, totalSteps: 4, doneSteps: 2, remainingSteps: 2, blockedSteps: 2 },
+    },
+    { consecutiveCount: 2, maxConsecutive: 8 }
+  );
   const pillOff = AC.formatPillSummary({ enabled: false, maxConsecutive: 8 });
   const pillIdle = AC.formatPillSummary({ enabled: true, status: 'done', statusReason: 'Turn complete (no continue cue / button)', consecutiveCount: 0, maxConsecutive: 8 });
   const pillAsk = AC.formatPillSummary({ enabled: true, status: 'done', statusReason: 'Waiting for your answer / choice', consecutiveCount: 0, maxConsecutive: 8 });
+  const pillMcpAsk = AC.formatPillSummary({ enabled: true, status: 'done', statusReason: 'MCP approval needed: folder: D:/extra', consecutiveCount: 0, maxConsecutive: 8 });
   const pillDone = AC.formatPillSummary({ enabled: true, status: 'done', statusReason: 'Task marked complete', consecutiveCount: 2, maxConsecutive: 8 });
+  const pillPlanDone = AC.formatPillSummary({ enabled: true, status: 'done', statusReason: 'All plan steps completed', consecutiveCount: 3, maxConsecutive: 8 });
+  const pillBusy = AC.formatPillSummary({ enabled: true, status: 'mcp_busy', statusReason: 'mcp_jobs_running (1)', consecutiveCount: 1, maxConsecutive: 8 });
   const pillLive = AC.formatPillSummary({ enabled: true, status: 'generating', consecutiveCount: 1, maxConsecutive: 8 });
   const pillAllow = AC.formatPillSummary({ enabled: true, status: 'allowing', consecutiveCount: 0, maxConsecutive: 8 });
   const stAllowMidTurn = AC.classifyTurnState(
@@ -409,6 +489,21 @@ function freePort() {
       stGenericUntilDone.reason === 'until_done_active' &&
       stGenericCuesOnly.state === 'done' &&
       stZeroRemaining.state === 'done' &&
+      stQuotedTagsIgnored.action === 'send_prompt' &&
+      stExplicitAskTag.state === 'done' &&
+      stExplicitAskTag.reason === 'needs_user_input' &&
+      stMcpBusy.state === 'mcp_busy' &&
+      stMcpBusy.action === 'wait' &&
+      stMcpAccessPending.state === 'done' &&
+      stMcpAccessPending.reason === 'mcp_access_pending' &&
+      stMcpPlanRemaining.action === 'send_prompt' &&
+      stMcpPlanRemaining.reason === 'mcp_plan_remaining' &&
+      planStepPrompt.includes('Upload remaining 4 files') &&
+      planStepPrompt.includes('[REBOUND_DONE]') &&
+      stMcpPlanComplete.state === 'done' &&
+      stMcpPlanComplete.reason === 'mcp_plan_complete' &&
+      stMcpPlanBlocked.state === 'done' &&
+      stMcpPlanBlocked.reason === 'mcp_plan_blocked' &&
       stChecklist.action === 'send_prompt' &&
       stFence.action === 'send_prompt' &&
       stDone.state === 'done' &&
@@ -420,7 +515,10 @@ function freePort() {
       pillIdle.quickAction === 'STOP' &&
       pillIdle.shortState === 'Idle' &&
       pillAsk.shortState === 'Ask' &&
+      pillMcpAsk.shortState === 'Ask' &&
       pillDone.shortState === 'Done' &&
+      pillPlanDone.shortState === 'Done' &&
+      pillBusy.shortState === 'Busy' &&
       pillLive.shortState === 'Live' &&
       pillAllow.shortState === 'Allow' &&
       AC.isConfirmButtonLabel('Yes, Please', false) === true &&

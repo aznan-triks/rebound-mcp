@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.22.0] - 2026-12-08
+
+### Added & Improved
+
+**Plain words**:
+- **Server-Grounded Auto-Continue & Deterministic Protocol Tags (`autocontinue.js`, `aistudio.rs`, `server.rs`)**: replaced fragile text-guessing heuristics with a 3-tier hybrid architecture:
+  1. **Live MCP Server Ground Truth**: Gemini Web tabs attached via the direct CDP bridge now receive the `__reboundCdpCall` RPC bridge and query `GET_AUTOCONTINUE_GROUND_TRUTH` across running MCP servers. Auto-Continue automatically waits (`Busy` badge) while background jobs or active tool calls are running, pauses cleanly (`Ask` badge) when an inline `request_access` approval banner awaits the owner, continues automatically with the next step title whenever `plan_manage` has pending/in-progress steps, and stops (`Done` badge) as soon as all plan steps are marked complete.
+  2. **Explicit Protocol Tags (`[REBOUND_DONE]` / `[REBOUND_ASK]`)**: MCP `server_instructions` and continuation prompts now instruct the model to end with `[REBOUND_DONE]` when finished or `[REBOUND_ASK]` when waiting for human choice/credentials, with anti-quotation filtering so backticked or fenced examples never trigger false stops.
+  3. **Strict Submission Verification & Cockpit Diagnostics**: `submitPrompt` now verifies composer clearing or streaming start after Send click and `Enter` fallback, surfacing explicit diagnostic errors and live MCP ground-truth status (`v3.22.0`) inside the cockpit drawer instead of failing silently on `Idle`.
+
+**Technical**:
+- Updated `rust/src/harness.rs` (`PlanStore::summary_json`), `rust/src/server.rs` (`plan` and `pendingAccessRequests` in `/api/dashboard`), `rust/src/mcp.rs` & `server.js` (`[REBOUND_DONE]`/`[REBOUND_ASK]` + `plan_manage` guidance in `server_instructions`), `rust/src/aistudio.rs` (`build_cdp_rpc_shim`, `build_cdp_gemini_script` binding `__reboundCdpCall`, `fetch_autocontinue_ground_truth`, `GET_AUTOCONTINUE_GROUND_TRUTH`, unit tests), `extensions/aistudio-bridge/autocontinue.js` (`AUTOCONTINUE_VERSION` `3.22.0`, `stripQuotedProtocolTags`, `[REBOUND_ASK]` support, ground-truth precedence in `classifyTurnState`, step-aware `buildContinuationPrompt`, verified `submitPrompt`, cockpit version + ground-truth line), `extensions/aistudio-bridge/manifest.json`, `test-aistudio-bridge.js`, and aligned all 7 published docs to `3.22.0`.
+
 ## [3.21.1] - 2026-12-08
 
 ### Fixed

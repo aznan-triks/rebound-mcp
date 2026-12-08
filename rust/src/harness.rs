@@ -181,6 +181,61 @@ impl PlanStore {
         self.plans.remove(&Self::key(scope));
     }
 
+    pub fn summary_json(&self) -> Value {
+        let mut total_steps = 0usize;
+        let mut done_steps = 0usize;
+        let mut remaining_steps = 0usize;
+        let mut pending_steps = 0usize;
+        let mut in_progress_steps = 0usize;
+        let mut blocked_steps = 0usize;
+        let mut next_step_title = String::new();
+        let mut goals = Vec::new();
+        let mut scopes: Vec<&String> = self.plans.keys().collect();
+        scopes.sort();
+        for k in scopes {
+            if let Some(plan) = self.plans.get(k) {
+                if !plan.goal.trim().is_empty() {
+                    goals.push(plan.goal.trim().to_string());
+                }
+                for st in &plan.steps {
+                    total_steps += 1;
+                    match st.status.as_str() {
+                        "done" => done_steps += 1,
+                        "in_progress" => {
+                            remaining_steps += 1;
+                            in_progress_steps += 1;
+                            if next_step_title.is_empty() {
+                                next_step_title = st.title.clone();
+                            }
+                        }
+                        "blocked" => {
+                            remaining_steps += 1;
+                            blocked_steps += 1;
+                        }
+                        _ => {
+                            remaining_steps += 1;
+                            pending_steps += 1;
+                            if next_step_title.is_empty() {
+                                next_step_title = st.title.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        serde_json::json!({
+            "hasPlan": !self.plans.is_empty(),
+            "totalSteps": total_steps,
+            "doneSteps": done_steps,
+            "remainingSteps": remaining_steps,
+            "pendingSteps": pending_steps,
+            "inProgressSteps": in_progress_steps,
+            "blockedSteps": blocked_steps,
+            "nextStepTitle": next_step_title,
+            "goals": goals,
+        })
+    }
+
     pub fn format_plan(plan: &SessionPlan) -> String {
         let mut out = String::new();
         if !plan.goal.is_empty() {

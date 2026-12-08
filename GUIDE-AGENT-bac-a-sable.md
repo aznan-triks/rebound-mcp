@@ -1,4 +1,4 @@
-# AI Agent Guide — Windows Sandbox & Google Drive Sync (`rebound-mcp` v3.21.0)
+# AI Agent Guide — Windows Sandbox & Google Drive Sync (`rebound-mcp` v3.22.0)
 
 Specialized walkthrough for setting up, verifying, and troubleshooting the **isolated Windows sandbox** and optional **Google Drive (`rclone`) sync**. For general installation, Direct mode (no Docker), `config.json` schema, and CLI reference, see [LLM-GUIDE.md](LLM-GUIDE.md).
 

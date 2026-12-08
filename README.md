@@ -32,7 +32,7 @@ Paste into Claude Code, Codex, Gemini CLI, or Cursor:
 
 ---
 
-## Key Capabilities (v3.21.0)
+## Key Capabilities (v3.22.0)
 
 | Area | What you get |
 | :--- | :--- |

@@ -45,8 +45,152 @@ fn classify_cdp_target_url(url: &str) -> Option<CdpTargetKind> {
     }
 }
 
+fn build_cdp_rpc_shim() -> &'static str {
+    r#"(function() {
+  if (window.__reboundCdpShimInstalled) return;
+  window.__reboundCdpShimInstalled = true;
+  let seq = 1;
+  const pending = new Map();
+  window.__reboundCdpReply = function(id, payload) {
+    const fn = pending.get(id);
+    if (fn) {
+      pending.delete(id);
+      fn(payload);
+    }
+  };
+  window.__reboundCdpSend = function(msg) {
+    return new Promise(function(resolve) {
+      const id = 'cdp_' + (seq++);
+      pending.set(id, function(resp) {
+        if (resp && resp.state && !resp.state.systemPrompt && resp.state.toolsByProject && window.ReboundProtocol) {
+          const enabled = (resp.state.projects || []).filter(function(p) { return p.enabled && p.connected; });
+          if (enabled.length) {
+            const instOpts = {
+              projects: enabled,
+              toolsByProject: resp.state.toolsByProject,
+              instructionsByProject: resp.state.instructionsByProject || {},
+            };
+            resp.state.instructionConfig = typeof window.ReboundProtocol.buildInstructionConfig === 'function'
+              ? window.ReboundProtocol.buildInstructionConfig(instOpts)
+              : null;
+            resp.state.systemPrompt = window.ReboundProtocol.buildSystemInstructions(instOpts);
+          }
+        }
+        if (msg && msg.type === 'GET_GEMINI_SCHEMA' && resp && resp.ok && !resp.schemaJson && Array.isArray(resp.tools) && window.ReboundProtocol) {
+          const decls = window.ReboundProtocol.toGeminiFunctionDeclarations(resp.tools, { projectNames: resp.projectNames || [] });
+          resp.schemaJson = JSON.stringify(decls, null, 2);
+          resp.count = decls.length;
+        }
+        resolve(resp);
+      });
+      try {
+        window.__reboundCdpCall(JSON.stringify({ id: id, msg: msg }));
+      } catch (err) {
+        pending.delete(id);
+        resolve({ ok: false, error: String(err) });
+      }
+    });
+  };
+})();
+"#
+}
+
 fn build_cdp_gemini_script() -> String {
-    format!("{EMBED_AUTOCONTINUE_JS}\n")
+    let shim = build_cdp_rpc_shim();
+    format!("{shim}\n{EMBED_AUTOCONTINUE_JS}\n")
+}
+
+async fn fetch_autocontinue_ground_truth(
+    client: &reqwest::Client,
+    endpoints: Vec<(String, String)>,
+) -> Value {
+    let mut set: tokio::task::JoinSet<Option<Value>> = tokio::task::JoinSet::new();
+    for (dash_url, admin_secret) in endpoints {
+        let c = client.clone();
+        set.spawn(async move {
+            let resp = c
+                .get(&dash_url)
+                .header("X-Easy-Mcp-Admin", &admin_secret)
+                .timeout(Duration::from_millis(700))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            resp.json::<Value>().await.ok()
+        });
+    }
+
+    let mut connected_servers = 0usize;
+    let mut running_jobs = 0usize;
+    let mut active_calls = 0usize;
+    let mut pending_access_count = 0usize;
+    let mut pending_access_summary = String::new();
+    let mut has_plan = false;
+    let mut total_steps = 0usize;
+    let mut done_steps = 0usize;
+    let mut remaining_steps = 0usize;
+    let mut blocked_steps = 0usize;
+    let mut next_step_title = String::new();
+
+    while let Some(joined) = set.join_next().await {
+        let Ok(Some(dash)) = joined else {
+            continue;
+        };
+        connected_servers += 1;
+        if let Some(jobs) = dash.get("jobs").and_then(|v| v.as_array()) {
+            running_jobs += jobs
+                .iter()
+                .filter(|j| j.get("status").and_then(|s| s.as_str()) == Some("running"))
+                .count();
+        }
+        if let Some(calls) = dash.get("activeCalls").and_then(|v| v.as_array()) {
+            active_calls += calls.len();
+        }
+        if let Some(reqs) = dash.get("pendingAccessRequests").and_then(|v| v.as_array()) {
+            pending_access_count += reqs.len();
+            if pending_access_summary.is_empty() {
+                if let Some(first) = reqs.first() {
+                    let kind = first.get("kind").and_then(|v| v.as_str()).unwrap_or("access");
+                    let target = first.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                    pending_access_summary = if target.is_empty() {
+                        kind.to_string()
+                    } else {
+                        format!("{kind}: {target}")
+                    };
+                }
+            }
+        }
+        if let Some(plan) = dash.get("plan").and_then(|v| v.as_object()) {
+            if plan.get("hasPlan").and_then(|v| v.as_bool()).unwrap_or(false) {
+                has_plan = true;
+                total_steps += plan.get("totalSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                done_steps += plan.get("doneSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                remaining_steps += plan.get("remainingSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                blocked_steps += plan.get("blockedSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if next_step_title.is_empty() {
+                    if let Some(nxt) = plan.get("nextStepTitle").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        next_step_title = nxt.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    json!({
+        "connectedServers": connected_servers,
+        "runningJobs": running_jobs,
+        "activeCalls": active_calls,
+        "pendingAccessCount": pending_access_count,
+        "pendingAccessSummary": pending_access_summary,
+        "hasPlan": has_plan,
+        "totalSteps": total_steps,
+        "doneSteps": done_steps,
+        "remainingSteps": remaining_steps,
+        "blockedSteps": blocked_steps,
+        "nextStepTitle": next_step_title,
+    })
 }
 const LOOPBACK_SCHEME: &str = "http";
 const LOOPBACK_HOST: &str = "127.0.0.1";
@@ -1834,6 +1978,14 @@ impl LocalMcpBridge {
     async fn handle_ui_msg_for_tab(&mut self, cdp_sid: &str, msg: &Value) -> Value {
         let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
+            "GET_AUTOCONTINUE_GROUND_TRUTH" => {
+                let endpoints: Vec<(String, String)> = Self::list_live_admin_records()
+                    .into_iter()
+                    .map(|rec| (loopback_url(rec.port, "/api/dashboard"), rec.admin))
+                    .collect();
+                let gt = fetch_autocontinue_ground_truth(&self.client, endpoints).await;
+                json!({ "ok": true, "groundTruth": gt })
+            }
             "GET_STATE" => {
                 self.refresh_projects_if_stale(Duration::from_secs(2)).await;
                 let known = msg.get("knownVersion").and_then(|v| v.as_str()).unwrap_or("");
@@ -2677,53 +2829,7 @@ fn format_tool_results_xml(results: &[Value]) -> String {
 }
 
 fn build_cdp_injected_script() -> String {
-    let shim = r#"(function() {
-  if (window.__reboundCdpShimInstalled) return;
-  window.__reboundCdpShimInstalled = true;
-  let seq = 1;
-  const pending = new Map();
-  window.__reboundCdpReply = function(id, payload) {
-    const fn = pending.get(id);
-    if (fn) {
-      pending.delete(id);
-      fn(payload);
-    }
-  };
-  window.__reboundCdpSend = function(msg) {
-    return new Promise(function(resolve) {
-      const id = 'cdp_' + (seq++);
-      pending.set(id, function(resp) {
-        if (resp && resp.state && !resp.state.systemPrompt && resp.state.toolsByProject && window.ReboundProtocol) {
-          const enabled = (resp.state.projects || []).filter(function(p) { return p.enabled && p.connected; });
-          if (enabled.length) {
-            const instOpts = {
-              projects: enabled,
-              toolsByProject: resp.state.toolsByProject,
-              instructionsByProject: resp.state.instructionsByProject || {},
-            };
-            resp.state.instructionConfig = typeof window.ReboundProtocol.buildInstructionConfig === 'function'
-              ? window.ReboundProtocol.buildInstructionConfig(instOpts)
-              : null;
-            resp.state.systemPrompt = window.ReboundProtocol.buildSystemInstructions(instOpts);
-          }
-        }
-        if (msg && msg.type === 'GET_GEMINI_SCHEMA' && resp && resp.ok && !resp.schemaJson && Array.isArray(resp.tools) && window.ReboundProtocol) {
-          const decls = window.ReboundProtocol.toGeminiFunctionDeclarations(resp.tools, { projectNames: resp.projectNames || [] });
-          resp.schemaJson = JSON.stringify(decls, null, 2);
-          resp.count = decls.length;
-        }
-        resolve(resp);
-      });
-      try {
-        window.__reboundCdpCall(JSON.stringify({ id: id, msg: msg }));
-      } catch (err) {
-        pending.delete(id);
-        resolve({ ok: false, error: String(err) });
-      }
-    });
-  };
-})();
-"#;
+    let shim = build_cdp_rpc_shim();
     format!("{shim}\n{EMBED_PROTOCOL_JS}\n{EMBED_POWER_JS}\n{EMBED_CONTENT_JS}\n")
 }
 
@@ -3932,20 +4038,18 @@ async fn run_cdp_bridge_loop(
             bail!("Missing CDP sessionId after attaching to browser tab.");
         }
 
-        // 3. Enable Page + Runtime, register binding (for AI Studio), persist across reloads, and inject live script
+        // 3. Enable Page + Runtime, register RPC binding, persist across reloads, and inject live script
         let target_script = match first_kind {
             CdpTargetKind::AiStudio => &script,
             CdpTargetKind::GeminiWeb => &gemini_script,
         };
-        let mut setup_cmds = vec![
+        let setup_cmds = vec![
             json!({ "id": next_id(), "sessionId": first_session_id, "method": "Page.enable", "params": {} }),
             json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.enable", "params": {} }),
+            json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }),
+            json!({ "id": next_id(), "sessionId": first_session_id, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": target_script } }),
+            json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.evaluate", "params": { "expression": target_script, "silent": false } }),
         ];
-        if first_kind == CdpTargetKind::AiStudio {
-            setup_cmds.push(json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }));
-        }
-        setup_cmds.push(json!({ "id": next_id(), "sessionId": first_session_id, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": target_script } }));
-        setup_cmds.push(json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.evaluate", "params": { "expression": target_script, "silent": false } }));
         for cmd in setup_cmds {
             ws_tx.send_text(&cmd.to_string()).await?;
         }
@@ -4185,10 +4289,8 @@ async fn run_cdp_bridge_loop(
                                     let mut cmds = vec![
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Page.enable", "params": {} }),
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.enable", "params": {} }),
+                                        json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }),
                                     ];
-                                    if kind == CdpTargetKind::AiStudio {
-                                        cmds.push(json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }));
-                                    }
                                     let final_script = if let Some(seed) = pending_seed_prompts.remove(&tid) {
                                         let seed_js = serde_json::to_string(&seed).unwrap_or_else(|_| "\"\"".to_string());
                                         format!("window.__reboundPendingSeedPrompt = {seed_js};\n{target_script}")
@@ -4954,24 +5056,22 @@ mod tests {
             )
             .await;
 
-            // Expect 4 commands (Page.enable, Runtime.enable, Page.addScriptToEvaluateOnNewDocument, Runtime.evaluate)
+            // Expect 5 commands (Page.enable, Runtime.enable, Runtime.addBinding, Page.addScriptToEvaluateOnNewDocument, Runtime.evaluate)
             let mut saw_autocontinue = false;
             let mut saw_binding = false;
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
-                if m["method"] == "Runtime.addBinding" {
+                if m["method"] == "Runtime.addBinding" && m["params"]["name"] == "__reboundCdpCall" {
                     saw_binding = true;
                 }
-                if m["method"] == "Runtime.evaluate"
-                    && m["params"]["expression"]
-                        .as_str()
-                        .unwrap_or("")
-                        .contains("ReboundAutoContinue")
-                {
-                    saw_autocontinue = true;
+                if m["method"] == "Runtime.evaluate" {
+                    let expr = m["params"]["expression"].as_str().unwrap_or("");
+                    if expr.contains("ReboundAutoContinue") && expr.contains("__reboundCdpSend") {
+                        saw_autocontinue = true;
+                    }
                 }
             }
-            let _ = done_tx.send(saw_autocontinue && !saw_binding);
+            let _ = done_tx.send(saw_autocontinue && saw_binding);
         });
 
         let mgr = AiStudioManager::default();
@@ -5001,8 +5101,82 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(ok, "Gemini Web tab should receive ReboundAutoContinue without __reboundCdpCall binding");
+        assert!(ok, "Gemini Web tab should receive ReboundAutoContinue + __reboundCdpCall ground-truth bridge");
         mgr.disconnect();
+    }
+
+    #[tokio::test]
+    async fn autocontinue_ground_truth_aggregates_live_dashboard_state() {
+        let l1 = TcpListener::bind(format!("{LOOPBACK_HOST}:0")).await.unwrap();
+        let p1 = l1.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = l1.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = json!({
+                    "jobs": [{ "id": "job-1", "status": "running" }],
+                    "activeCalls": [],
+                    "pendingAccessRequests": [],
+                    "plan": {
+                        "hasPlan": true,
+                        "totalSteps": 4,
+                        "doneSteps": 2,
+                        "remainingSteps": 2,
+                        "blockedSteps": 0,
+                        "nextStepTitle": "Upload remaining 4 files"
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let l2 = TcpListener::bind(format!("{LOOPBACK_HOST}:0")).await.unwrap();
+        let p2 = l2.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = l2.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = json!({
+                    "jobs": [],
+                    "activeCalls": [{ "id": 9 }],
+                    "pendingAccessRequests": [{ "id": "req-1", "kind": "folder", "target": "D:/extra" }],
+                    "plan": { "hasPlan": false }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let gt = fetch_autocontinue_ground_truth(
+            &client,
+            vec![
+                (loopback_url(p1, "/api/dashboard"), "tok1".to_string()),
+                (loopback_url(p2, "/api/dashboard"), "tok2".to_string()),
+            ],
+        )
+        .await;
+        assert_eq!(gt["connectedServers"], 2);
+        assert_eq!(gt["runningJobs"], 1);
+        assert_eq!(gt["activeCalls"], 1);
+        assert_eq!(gt["pendingAccessCount"], 1);
+        assert_eq!(gt["pendingAccessSummary"], "folder: D:/extra");
+        assert_eq!(gt["hasPlan"], true);
+        assert_eq!(gt["totalSteps"], 4);
+        assert_eq!(gt["doneSteps"], 2);
+        assert_eq!(gt["remainingSteps"], 2);
+        assert_eq!(gt["nextStepTitle"], "Upload remaining 4 files");
     }
 
     #[test]
