@@ -11788,10 +11788,10 @@ async function chargerConfig() {
         },
       );
 
-      if (!ql) return items.slice(0, 45);
+      if (!ql) return items.slice(0, 60);
       return items
         .filter(it => `${it.title} ${it.sub} ${it.group}`.toLowerCase().includes(ql))
-        .slice(0, 45);
+        .slice(0, 60);
     }
 
     function rendrePalette() {
@@ -11824,55 +11824,81 @@ async function chargerConfig() {
         main.append(ico, txt);
         btn.append(main);
         if (it.kbd) btn.append(Object.assign(document.createElement('span'), { className: 'palette-item-kbd', textContent: it.kbd }));
-        btn.addEventListener('mouseenter', () => { paletteIdx = idx; majSelectionPalette(); });
+        btn.addEventListener('mouseenter', () => { paletteIdx = idx; majSelectionPalette(false); });
         btn.addEventListener('click', () => executerPalette(idx));
         frag.append(btn);
       });
       listEl.replaceChildren(frag);
     }
 
-    function majSelectionPalette() {
+    let palettePrevFocus = null;
+    function majSelectionPalette(scroll = true) {
       const items = [...document.querySelectorAll('#palette-list .palette-item')];
       items.forEach((el, i) => {
         const actif = i === paletteIdx;
         el.classList.toggle('actif', actif);
         el.setAttribute('aria-selected', String(actif));
-        if (actif) scrollDansConteneur(el, $('#palette-list'), 'nearest', false);
+        if (actif && scroll) scrollDansConteneur(el, $('#palette-list'), 'nearest', false);
       });
     }
 
     function ouvrirPalette(mode = 'cmd') {
+      const modal = $('#modal-palette'), inp = $('#palette-input');
+      if (!modal || !inp) return;
+      if (!modal.hidden && paletteMode === mode) {
+        fermerPalette(true);
+        return;
+      }
+      if (modal.hidden) {
+        palettePrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      }
       fermerTousMenus();
       paletteMode = mode;
       paletteIdx = 0;
-      const modal = $('#modal-palette'), inp = $('#palette-input');
-      if (!modal || !inp) return;
       modal.hidden = false;
       inp.value = '';
       rendrePalette();
+      const listEl = $('#palette-list');
+      if (listEl) listEl.scrollTop = 0;
       setTimeout(() => inp.focus(), 10);
     }
-    function fermerPalette() {
+    function fermerPalette(restoreFocus = false) {
       if ($('#modal-palette')) $('#modal-palette').hidden = true;
+      if (restoreFocus && palettePrevFocus && palettePrevFocus.isConnected) {
+        try { palettePrevFocus.focus(); } catch {}
+      }
+      palettePrevFocus = null;
     }
     window.ouvrirPalette = ouvrirPalette;
-    window.fermerPalette = fermerPalette;
+    window.fermerPalette = () => fermerPalette(true);
     function executerPalette(idx) {
       const it = paletteItems[idx];
       if (!it) return;
-      fermerPalette();
+      fermerPalette(false);
       Promise.resolve(it.run()).catch(e => toast(e.message, true));
     }
 
     $('#btn-palette')?.addEventListener('click', () => ouvrirPalette('cmd'));
-    $('#palette-fermer')?.addEventListener('click', fermerPalette);
-    $('#modal-palette')?.addEventListener('click', ev => { if (ev.target === ev.currentTarget) fermerPalette(); });
+    $('#palette-mode-pill')?.addEventListener('click', () => {
+      const next = paletteMode === 'files' ? 'cmd' : 'files';
+      paletteMode = next;
+      paletteIdx = 0;
+      const inp = $('#palette-input');
+      if (inp) {
+        inp.value = inp.value.replace(/^[>@]\s*/, '');
+        inp.focus();
+      }
+      rendrePalette();
+      if ($('#palette-list')) $('#palette-list').scrollTop = 0;
+    });
+    $('#palette-fermer')?.addEventListener('click', () => fermerPalette(true));
+    $('#modal-palette')?.addEventListener('click', ev => { if (ev.target === ev.currentTarget) fermerPalette(true); });
     $('#palette-input')?.addEventListener('input', () => { paletteIdx = 0; rendrePalette(); });
     $('#palette-input')?.addEventListener('keydown', e => {
-      if (e.key === 'ArrowDown') { e.preventDefault(); if (paletteItems.length) { paletteIdx = (paletteIdx + 1) % paletteItems.length; majSelectionPalette(); } }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); if (paletteItems.length) { paletteIdx = (paletteIdx - 1 + paletteItems.length) % paletteItems.length; majSelectionPalette(); } }
+      if (e.key === 'ArrowDown') { e.preventDefault(); if (paletteItems.length) { paletteIdx = (paletteIdx + 1) % paletteItems.length; majSelectionPalette(true); } }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); if (paletteItems.length) { paletteIdx = (paletteIdx - 1 + paletteItems.length) % paletteItems.length; majSelectionPalette(true); } }
       else if (e.key === 'Enter') { e.preventDefault(); executerPalette(paletteIdx); }
-      else if (e.key === 'Escape') { e.preventDefault(); fermerPalette(); }
+      else if (e.key === 'Escape') { e.preventDefault(); fermerPalette(true); }
     });
 
     // Native desktop window hooks (drag & drop real OS folders + tray "Open Studio")

@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.20.5] - 2026-12-08
+
+### Fixed
+
+**Plain words**:
+- **Fixed Ctrl+K Command Palette Layout & Scrolling**: fixed a CSS flexbox bug where `.palette-item` rows (which inherit `overflow: hidden` from global `button`) were vertically crushed instead of scrolling inside `#palette-list`; removed the unintended 12 px gaps inherited from `.film-modal`, anchored the palette near the top of the window so it stops jumping while filtering, disabled global button scale/glow artifacts on palette rows, made the `Commands / Files` pill clickable to switch modes, toggled close on repeated `Ctrl+K` / `Ctrl+P`, restored previous focus on Escape, and stopped mouse hover from triggering scroll jumps.
+
+**Technical**:
+- Updated `interface/app.css` (`.palette-fond` top-anchored alignment, `gap: 0` on `.palette-modal`, `flex: 0 0 auto` on `.palette-head`/`.palette-foot`/`.palette-group`/`.palette-item`, `min-height: 0` on `.palette-list`, `min-width: 0` on `.palette-head input[type=search]`, suppressed button hover shadow & active scale on `.palette-item`), `interface/index.html` (`palette-fond` + clickable `<button id="palette-mode-pill">`), and `interface/app.js` (toggle on repeated shortcut, clickable mode pill, `scroll=false` on `mouseenter`, focus restore, 60-item cap).
+
 ## [3.20.4] - 2026-12-08
 
 ### Changed & Fixed
