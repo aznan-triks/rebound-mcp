@@ -1,34 +1,30 @@
-# rebound-mcp
+# rebound-mcp (v3.20.1)
 
-> Hardened MIT fork of `mrkaylabs/easy-mcp` (v3.12.0) connecting a local project folder to web AI clients (Gemini Web, Claude.ai, ChatGPT, Mistral Le Chat, Perplexity, Cursor, VS Code) over standard MCP connectors — **with or without Docker** — featuring a built-in 4-step Setup Guide, clarified Essential/All Settings, verified-only MCP link copying, undo history, native multi-project Studio UI, per-project overrides, persistent LSP `code_intel`, per-session Git worktree isolation, multiple sandbox engines (Direct/`none`, `auto`, Docker/OrbStack/Colima, Podman, nerdctl, native Linux `bwrap`, Windows WSL2+`bwrap`, or custom CLI), and an Agent Harness (idempotent retries, `apply_patch`, `plan_manage`, typed shell-free `run_task`, MCP Resources, local OCR screenshot bridge, and progressive `ext_search`/`ext_call` proxying).
+> Hardened cross-platform Rust fork of `mrkaylabs/easy-mcp` (MIT) connecting local project folders to web and desktop AIs (Claude.ai, Claude Desktop, Claude Code, Gemini Web, Google AI Studio, Gemini CLI, ChatGPT, Mistral Le Chat, Perplexity, Cursor, VS Code, Codex) over standard MCP connectors — with or without Docker. Features Direct mode (`none`) and multi-engine sandboxes (`auto`, Docker, Podman, nerdctl, Linux `bwrap`, Windows WSL2+`bwrap`, custom CLI), native Solo/Multi Studio UI, 1-click Undo, multimodal `read_file` (images/audio/video/PDF), Google AI Studio Direct CDP bridge + 7-pillar Power Suite + Gemini Web Auto-Continuation, `rules.autoApproveRequests`, persistent LSP `code_intel`, per-session Git worktrees, custom config dir, Debug mode, 3-step Factory Reset, modular embed widgets, and an Agent Harness (`apply_patch`, `plan_manage`, `run_task`, `ext_search`/`ext_call`, OCR screenshot bridge, `/skills`).
 
-## Primary Guides for AI Agents
+## Documentation Index
 
-- [LLM-GUIDE.md](LLM-GUIDE.md): Complete end-to-end guide for AI agents delegated installation, configuration (`~/.easy-mcp/config.json`), troubleshooting, or operating inside a project connected via `rebound-mcp`.
-- [GUIDE-AGENT-bac-a-sable.md](GUIDE-AGENT-bac-a-sable.md): Step-by-step agent walkthrough for installing and verifying the isolated Windows Docker sandbox and optional Google Drive (`rclone`) sync.
-- [README.md](README.md): Project overview, security hardening summary, quick start, rules/hooks reference, and test commands.
-- [CHANGELOG.md](CHANGELOG.md): Release history (plain-words and technical notes).
-
-## Configuration & Templates
-
-- [bac-a-sable/config.exemple.json](bac-a-sable/config.exemple.json): Template for Windows Docker sandbox settings (CPU/RAM caps, shared folder, tools cache, Drive sync).
-- User config (hot-reloaded without restart): `~/.easy-mcp/config.json` (`%USERPROFILE%\.easy-mcp\config.json` on Windows) for `trustMode`, `lecture` read-only folders, `rules` (`blockedPaths`, `readOnlyFiles`, `warnOnRead`, `blockedCommands`, `blockUnsafeGit`, `preToolHook`, `postToolHook`, `tasks`), `mcpServers`, and per-project overrides under `projects`.
+- [LLM-GUIDE.md](LLM-GUIDE.md): Complete agent guide — CLI, `config.json` schema, verification suite, connected-LLM rules, and troubleshooting.
+- [README.md](README.md): Project overview, quick start, capabilities table, and build commands.
+- [GUIDE-AGENT-bac-a-sable.md](GUIDE-AGENT-bac-a-sable.md): Windows sandbox isolation verification and optional Google Drive (`rclone`) sync.
+- [extensions/aistudio-bridge/README.md](extensions/aistudio-bridge/README.md): Google AI Studio Direct CDP bridge, Power Suite, MV3 extension, and Gemini Web Auto-Continuation.
+- [LISEZ-MOI.txt](LISEZ-MOI.txt) / [README-WINDOWS.txt](README-WINDOWS.txt): 1-page Windows quick guides (FR / EN).
+- [CHANGELOG.md](CHANGELOG.md): Release history.
 
 ## Key CLI Commands
 
-- `rebound-mcp` / `rebound-mcp ui`: Launch native Studio desktop window with built-in 4-step Setup Guide (or `rebound-mcp ui --web` for browser mode).
-- `rebound-mcp doctor [--json]`: Inspect OS, runtimes (Docker, Podman, nerdctl, WSL2+bwrap, bwrap), tunnels (Tailscale Funnel health, Cloudflare), desktop shortcut, OCR/ffmpeg, and config.
-- `rebound-mcp init --engine <auto|none|docker|podman|nerdctl|wsl-bwrap|bwrap|custom> --tunnel <cloudflare|funnel|none> --trust <undoable|standard|full> --shortcut --add-project <dir> [--json]`: One-shot idempotent golden setup for humans and AI agents.
-- `rebound-mcp serve <folder> --funnel [--path-slug <slug>]`: Expose a project folder via Tailscale Funnel.
-- `rebound-mcp serve <folder> --cloudflare`: Expose a project folder via Cloudflare Quick Tunnel.
-- `rebound-mcp serve <folder> --no-tunnel`: Run local-only MCP server.
-- `rebound-mcp sandbox start|stop|rotate-key|check-wsl|setup-wsl|check-bwrap`: Manage the isolated sandbox (Docker, Podman, nerdctl, custom CLI, WSL2+bwrap, or native Linux bwrap).
-- `node easy-mcp.js <folder>`: Node.js fallback launcher (Node 18+).
+- `rebound-mcp` / `rebound-mcp ui [--web | --no-browser --port N]`: Native Studio window or headless widget server.
+- `rebound-mcp doctor [--json]`: Inspect OS, sandbox engines, tunnels, shortcut, OCR, ffmpeg, and config.
+- `rebound-mcp init --engine <auto|none|docker|podman|nerdctl|wsl-bwrap|bwrap|custom> --tunnel <cloudflare|funnel|none> --trust <undoable|standard|full> --shortcut --add-project <dir> [--mark-onboarded] [--json]`: Idempotent setup.
+- `rebound-mcp serve <dir> --cloudflare | --funnel [--path-slug <slug>] | --no-tunnel`: Headless MCP server.
+- `rebound-mcp aistudio [--browser <name>] [--cdp-port N] [--launch] [--auto-approve-prompt]`: Zero-extension Google AI Studio & Gemini Web CDP bridge.
+- `rebound-mcp sandbox start|stop|rotate-key|check-bwrap|check-wsl|setup-wsl`: Sandbox lifecycle & checks.
+- Global flags: `--config-dir <dir>` (process override), `--debug` (`debug.log` with token redaction).
 
 ## Operating Rules for Connected LLMs
 
-- Read `AGENTS.md` at the project root first if present, and call `use_skill(name)` when the user invokes `/skill-name`.
-- Always bundle multiple read-only calls into `batch_read` (up to 50 in parallel, zero confirmation prompts); never use `batch` for pure reads.
-- Bundle multiple writes into `write_files`, `edit_file` (`edits[]`), `apply_patch` (atomic multi-file diff), or a single `batch`, always passing a unique `idempotency_key`.
-- Respect the ~15 s server reply budget (20 s web client cutoff): check `get_recent_calls`, `list_changes`, `git_status`, or `list_jobs` after any apparent timeout before retrying.
-- Never print, log, or commit `~/.easy-mcp/token` or the full `/mcp/<token>` URL.
+- Read `AGENTS.md` first if present; load `/skill` via `use_skill(name)`.
+- Bundle reads in `batch_read` (up to 50 parallel, zero prompts); never use `batch` for pure reads.
+- Bundle writes via `write_files`, multi-edit `edit_file`, `apply_patch`, or one `batch`, always passing a unique `idempotency_key`.
+- Respect the ~15 s reply budget: check `get_recent_calls`, `list_changes`, `git_status`, or `list_jobs` after any timeout before retrying.
+- Never print, log, or commit `~/.easy-mcp/token` or full `/mcp/<token>` URLs.

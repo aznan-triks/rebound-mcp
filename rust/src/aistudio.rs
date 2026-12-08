@@ -3376,11 +3376,11 @@ impl AiStudioManager {
         if endpoints.is_empty() {
             if !pref_str.eq_ignore_ascii_case("auto") {
                 return Err(anyhow!(
-                    "Browser '{pref_str}' does not have remote debugging active. Enable {pref_str}://inspect/#remote-debugging (or click \"Open AI Studio window (1-click)\" with '{pref_str}' selected)."
+                    "Browser '{pref_str}' does not have remote debugging active. Enable {pref_str}://inspect/#remote-debugging (or run `rebound-mcp aistudio --launch --browser {pref_str}` for a dedicated window)."
                 ));
             }
             return Err(anyhow!(
-                "No browser with remote debugging found. Open chrome://inspect/#remote-debugging (or edge://inspect/#remote-debugging / brave://inspect/#remote-debugging) and enable \"Allow remote debugging\", or click \"Open AI Studio window (1-click)\"."
+                "No browser with remote debugging found. Open chrome://inspect/#remote-debugging (or edge://inspect/#remote-debugging / brave://inspect/#remote-debugging) and enable \"Allow remote debugging\", or run `rebound-mcp aistudio --launch` for a dedicated window."
             ));
         }
         // When multiple browsers (Chrome, Edge, Brave...) expose CDP at once,

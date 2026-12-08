@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.20.1] - 2026-12-08
+
+### Changed & Fixed
+
+**Plain words**:
+- **Streamlined, Up-to-Date Documentation (`3.20.1`)**: rewrote and deduplicated all 7 published docs (`README.md`, `LISEZ-MOI.txt`, `README-WINDOWS.txt`, `LLM-GUIDE.md`, `llms.txt`, `GUIDE-AGENT-bac-a-sable.md`, `extensions/aistudio-bridge/README.md`) around a single clear role per file, covering all additions through `3.20.0` (AI Studio Power Suite, multimodal `read_file`, Gemini Web Auto-Continuation, 3-step Factory Reset, `rules.autoApproveRequests`, custom config dir, Debug mode) and fixing outdated versions, tab names, and Windows installer log paths (`%LOCALAPPDATA%\rebound-mcp\installation.log`).
+- **Removed Stale AI Studio Button Hints**: updated CDP connection error messages and Settings help text (FR/EN) that still referenced the removed "Open AI Studio window (1-click)" button to point to `rebound-mcp aistudio --launch`.
+
+**Technical**:
+- Updated `rust/src/aistudio.rs` (missing-CDP error hints) and `interface/textes.json` (`cfg.aistudio_auto_approve.help` FR/EN).
+- Replaced redundant prose across `README.md`, `LISEZ-MOI.txt`, `README-WINDOWS.txt`, `LLM-GUIDE.md`, `llms.txt`, `GUIDE-AGENT-bac-a-sable.md`, and `extensions/aistudio-bridge/README.md`.
+
 ## [3.20.0] - 2026-12-08
 
 ### Added

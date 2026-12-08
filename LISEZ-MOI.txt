@@ -1,125 +1,65 @@
-rebound-mcp — GUIDE WINDOWS (AVEC OU SANS DOCKER)
-==================================================
+rebound-mcp — GUIDE WINDOWS RAPIDE (v3.20.1)
+============================================
 
-Ce que c'est
-------------
-rebound-mcp (fork durci d'Easy MCP par Anh Phong, licence MIT) relie tes dossiers locaux
-à ton IA web ou bureau (Gemini Web, Claude.ai, ChatGPT, Mistral Le Chat, Cursor, VS Code…)
-via le connecteur MCP officiel, avec un Studio temps réel et une annulation en 1 clic.
+Ce que fait rebound-mcp
+-----------------------
+Relie tes dossiers locaux à tes IA web ou bureau (Claude, Gemini Web, Google AI Studio,
+ChatGPT, Mistral Le Chat, Cursor, VS Code…) avec Studio temps réel et annulation en 1 clic.
+- Mode direct (sans Docker) : fonctionne sur tout PC Windows 10/11 64 bits (lecture, écriture,
+  Git, images/audio/vidéo/PDF, tâches autorisées, MCP externes ; shell local coupé par défaut).
+- Mode bac à sable (facultatif) : shell Linux isolé du PC et du réseau local via Docker, Podman,
+  nerdctl (Rancher Desktop), WSL2+bubblewrap ou CLI personnalisée.
 
-Deux façons de l'utiliser (au choix dans l'installateur ou dans le Guide intégré en 4 étapes) :
-1. MODE DIRECT (sans Docker — fonctionne sur n'importe quel PC) :
-   L'IA lit, cherche, écrit, modifie, utilise Git, lance des tâches autorisées et appelle tes
-   autres serveurs MCP. Chaque modification est annulable en 1 clic. Le shell local reste coupé par défaut.
-2. MODE BAC À SABLE (facultatif — Docker, Podman, nerdctl, WSL2+bubblewrap ou CLI personnalisée) :
-   Donne à l'IA un shell Linux libre isolé de ton PC et de ton réseau local (prouvé à l'allumage).
-   Fonctionne avec Docker Desktop, Rancher Desktop (docker/nerdctl), Podman, WSL2+bubblewrap
-   (léger, sans Docker Desktop) ou toute autre CLI compatible Docker.
+Démarrer en 3 minutes
+---------------------
+1. Application autonome (le plus simple) : télécharge `rebound-mcp-windows-x64.exe` depuis les
+   GitHub Releases et double-clique dessus. Le Guide intégré en 4 étapes s'ouvre tout seul
+   (rejouable via « Guide » en haut à droite).
+2. OU Installateur guidé : extrais le zip et lance `INSTALLER.cmd` (bilingue FR/EN, vérifie
+   SHA-256, choisit le dossier d'install/config ; `INSTALLER.cmd -Verifier` fait un diagnostic seul).
+3. OU Via une IA (Claude Code, Codex, Gemini CLI, Cursor) : montre-lui `LLM-GUIDE.md` et
+   demande-lui de lancer `rebound-mcp doctor --json` puis `rebound-mcp init ...`.
 
-Ce qu'il te faut
-----------------
-- Mode direct (sans Docker) : Windows 10 ou 11 (64 bits). Rien d'autre !
-  - Télécharge rebound-mcp-windows-x64.exe (application autonome, ni Node, ni Docker, ni Tailscale requis), OU
-  - Lance INSTALLER.cmd (bilingue Français/Anglais, te laisse sauter les étapes facultatives ou continuer à tes risques et périls).
-- Mode bac à sable (facultatif) : Windows 10 22H2+ ou Windows 11 (64 bits), virtualisation activée,
-  et un moteur au choix : Docker, Podman, nerdctl (Rancher Desktop), WSL2+bubblewrap ou CLI personnalisée.
-- Tunnel (pour les IA web) :
-  - Cloudflare Quick Tunnel : aucun compte requis, marche tout de suite (l'adresse change au redémarrage).
-  - Tailscale Funnel : compte gratuit, une adresse fixe permanente par projet (…/mon-projet/mcp/…).
-  - Local seulement (127.0.0.1) : aucun tunnel pour Claude Desktop, Cursor, VS Code ou un client local.
-Aucun abonnement payant n'est nécessaire.
+Brancher ton IA
+---------------
+A. Connecteur MCP classique (Claude.ai, Gemini Web, ChatGPT, Cursor, VS Code…)
+   1. Dans l'onglet « Projets », démarre ton dossier et attends le voyant tunnel vert :
+      - Cloudflare : zéro compte (lien renouvelé à chaque lancement).
+      - Tailscale Funnel : compte gratuit, lien fixe permanent par projet (1re propagation : jusqu'à 10 min).
+      - Local (127.0.0.1) : pour Claude Desktop, Cursor ou VS Code.
+   2. Clique « Copier le lien MCP » (le lien est vérifié actif) ou « Intégrer » pour les JSON prêts.
+   3. Colle le lien dans ton IA avec Authentification = Aucune.
+   Note Gemini Web : compte personnel 18+, langue anglaise (myaccount.google.com/language) et
+   activité Gemini activée requis pour voir « Add custom app » dans gemini.google.com/customize/connectors.
 
-Avant tout : si tu utilises Gemini Web, vérifie l'accès aux connecteurs
------------------------------------------------------------------------
-(Passe cette partie si tu utilises Claude.ai, ChatGPT, Cursor, VS Code ou un autre client MCP.)
-Google ne propose « Add custom app » (connecteur MCP) que sur les comptes personnels éligibles :
-1. Langue du compte en anglais : https://myaccount.google.com/language → « English ».
-2. Activité Gemini activée : https://myactivity.google.com/product/gemini → « Turn on » si coupée.
-3. Ouvre https://gemini.google.com → Settings → Connected apps (ou https://gemini.google.com/customize/connectors)
-   et vérifie la présence du bouton « Add custom app » / « Add connector ».
+B. Google AI Studio (Mode direct zéro extension + Suite Puissance) & Auto-continuation Gemini Web
+   1. Active le débogage distant dans Chrome/Edge/Brave (`chrome://inspect/#remote-debugging`).
+   2. Dans rebound-mcp : « Intégrer → Google AI Studio », choisis ton navigateur (bouton « Montrer »
+      pour vérifier la fenêtre) et clique « Attacher au navigateur choisi ».
+   3. Sur aistudio.google.com : clique la pastille Rebound, coche tes projets et injecte les outils
+      (Function Calling natif, Context Pack 1 clic, Studio Media, profils Run Settings, Essaim,
+      Compare, Build/Live). Sur gemini.google.com : cockpit d'auto-continuation opt-in (OFF par défaut).
+   Alternative : extension Chrome/Edge dans `extensions/aistudio-bridge/` (voir son README).
 
-Installer (2 parcours : sans IA en 3 min, ou avec une IA en 1 prompt)
----------------------------------------------------------------------
-Option A — Application native autonome sans IA (le plus simple, recommandé) :
-1. Télécharge rebound-mcp-windows-x64.exe depuis les GitHub Releases et double-clique dessus.
-2. Au premier lancement, le Guide intégré en 4 étapes s'ouvre tout seul :
-   - Étape 1 : Analyse ta machine (Docker, Podman, nerdctl, WSL2, Tailscale, Cloudflare) et ta langue.
-   - Étape 2 : Choisis Mode direct (sans Docker), Auto, WSL2+bubblewrap ou Docker/Podman/nerdctl/Autre.
-   - Étape 3 : Choisis ton tunnel (Cloudflare / Tailscale Funnel avec vérif en 1 clic / Local) et
-     le confort des confirmations (« Écritures annulables » recommandé pour éviter les redemandes).
-   - Étape 4 : Clique « Créer le raccourci bureau », choisis ton premier dossier et démarre tout de suite !
-   Tu peux relancer ce guide à tout moment via le bouton « Guide » en haut à droite (ou dans Réglages).
-
-Option B — Installateur guidé du dépôt (INSTALLER.cmd) :
-1. Décompresse ce dossier où tu veux (clic droit sur le .zip → Extraire tout).
-2. Double-clique INSTALLER.cmd.
-   Si Windows affiche « Windows a protégé votre ordinateur » : « Informations complémentaires » → « Exécuter quand même ».
-3. Choisis ta langue (Français / English), ton mode (Direct / WSL2+bwrap / Docker / Podman /
-   nerdctl / Autre) et ton tunnel (Cloudflare / Tailscale / Local).
-   - Propose de télécharger automatiquement l'application native vérifiée (SHA-256) et règle le confort
-     par défaut (trustMode : undoable, icône tray activée).
-   - Détecte Docker partout (PATH, Rancher Desktop, Scoop, Chocolatey, dossiers standards et Registre).
-   - Si un contrôle échoue ou qu'un outil manque, tu peux reprendre plus tard OU continuer à tes risques et périls.
-   - Lance « INSTALLER.cmd -Verifier » pour diagnostiquer ton PC sans rien modifier.
-
-Option C — Laisser une IA tout installer pour toi (Claude Code, Codex, Gemini CLI, Cursor) :
-1. Montre LLM-GUIDE.md à ton IA et demande-lui de lancer :
-   - `rebound-mcp doctor --json` (diagnostique moteurs, tunnels, raccourci, OCR, ffmpeg)
-   - `rebound-mcp init --engine auto --tunnel cloudflare --trust undoable --tray true --shortcut --add-project "C:\chemin\projet" --mark-onboarded --json`
-2. L'IA configure tout proprement et ne te sollicite que pour tes actions personnelles (connexion Tailscale,
-   collage du lien MCP dans Gemini/Claude).
-
-Les outils extérieurs, pas à pas (facultatif)
----------------------------------------------
-A. Moteur de conteneurs (seulement en mode Bac à sable)
-   - Docker Desktop : clique « Accept », puis « Skip » sur la connexion (aucun compte Docker requis).
-   - Podman : installe Podman puis lance une fois `podman machine init && podman machine start`.
-   - Rancher Desktop : fournit `docker` et `nerdctl` — rebound-mcp détecte les deux automatiquement.
-   - WSL2 + bubblewrap : zéro Docker Desktop ; clique « Installer WSL2+bwrap » dans Réglages ou le Guide.
-
-B. Tailscale Funnel (seulement si tu veux des liens fixes permanents au lieu de Cloudflare)
-   1. Connecte-toi à Tailscale (offre gratuite « Personal » avec Google, Microsoft, GitHub ou Apple).
-   2. Autorise ce PC (« Connect »).
-   3. Active « Funnel » (+ certificats HTTPS) quand Tailscale le propose la première fois.
-   ⚠️ La toute première fois, un lien « .ts.net » neuf peut mettre jusqu'à 10 minutes à répondre.
-   ⚠️ Le lien MCP contient une clé secrète : ne le partage avec personne, colle-le uniquement dans ton IA.
-
-C. Brancher ton IA
-   1. Démarre un projet dans l'onglet « Projets » (Mode direct ou Bac à sable).
-   2. Attends que le voyant tunnel passe au vert, puis clique « Copier le lien MCP » (ou « Intégrer »
-      pour les configurations JSON prêtes pour Claude Desktop, Cursor et VS Code).
-      Note : rebound-mcp refuse de copier un lien mort ou arrêté pour éviter toute erreur silencieuse.
-   3. Dans Gemini / Claude / ChatGPT : ajoute un connecteur MCP, colle le lien, laisse Authentification = Aucune.
-
-D. Copie automatique vers Google Drive (facultatif, rclone)
-   1. Crée gratuitement un Client ID + Client secret « Desktop app » sur https://console.cloud.google.com
-      (active Google Drive API, règle l'écran OAuth sur External puis clique Publish app).
-   2. Lance `rclone config create bac drive scope=drive config_is_local=true` avec ton ID et ton secret.
-   3. Renseigne `bac:bac-a-sable` dans Réglages → Automatisation & Drive.
-
-S'en servir
------------
-- Guide intégré : clique « Guide » en haut à droite à tout moment pour re-scanner ton PC ou changer de mode.
-- Réglages clarifiés : ouverts sur « Essentiel » par défaut (~12 réglages clés) ; passe sur « Tous les réglages »
-  ou utilise la recherche pour tout voir. Les champs inutiles se masquent automatiquement selon le moteur/tunnel.
-- Filet de sécurité : chaque écriture, édition, patch, déplacement ou suppression est annulable via « Annuler » dans Studio ou Séance.
-- Dossiers prêtés en lecture : ajoute des dossiers (@nom/chemin) dans Réglages → Sécurité & permissions (secrets filtrés).
-- Tâches autorisées & MCP externes : exécute des commandes précises sans ouvrir le shell local, et relie tes
-  serveurs MCP locaux (Playwright, Blender, Obsidian…) avec validation en direct.
-- Extinction auto : en mode Bac à sable, 15 minutes d'inactivité coupent tout automatiquement pour libérer la RAM.
+Réglages utiles & sécurité
+--------------------------
+- Annulation : chaque modification est annulable en 1 clic dans « Studio » ou « Séance ».
+- Auto-approbation (`rules.autoApproveRequests`) : `off` (manuel), `safe` (lectures/tâches sûres),
+  ou `session` (tout sauf règles interdites).
+- Dossier config personnalisable : modifiable dans le Guide, dans Réglages ou via `--config-dir`.
+- Mode Debug : active `debug.log` (jetons masqués `[REDACTED]`) dans Réglages.
+- Remise à zéro d'usine : carte rouge DANGER dans Réglages (3 confirmations successives ; ne
+  touche jamais à tes dossiers de code).
+- Sauvegarde Google Drive (facultatif) : voir `GUIDE-AGENT-bac-a-sable.md` (rclone).
+- Clé secrète : ne partage jamais le lien MCP ; change-la via « Changer la clé » si besoin.
 
 Si ça coince
 ------------
-- Relance INSTALLER.cmd -Verifier (ou clique « Redétecter » dans Réglages → Bac à sable & moteurs).
-- Le bouton Copier le lien MCP est grisé : le projet est arrêté ou le tunnel (Funnel/Cloudflare) est coupé ;
-  regarde la pastille tunnel en haut, clique « Réparer tunnel », ou passe sur Cloudflare dans Réglages.
-- Pas de Docker sur ton PC : choisis Mode direct (sans Docker), Podman, nerdctl ou WSL2+bubblewrap dans le Guide.
-- Sites bloqués par un filtre DNS (Pi-hole, AdGuard) : autorise tailscale.com / docker.io / github.com.
-- Journal détaillé de l'installateur : %LOCALAPPDATA%\BacASable\installation.log
+- Relance `INSTALLER.cmd -Verifier` ou clique « Redétecter » dans Réglages → Bac à sable & moteurs.
+- Bouton « Copier le lien MCP » grisé : projet arrêté ou tunnel coupé (clique « Réparer tunnel »
+  ou passe sur Cloudflare).
+- Filtre DNS (Pi-hole, AdGuard) : autorise `tailscale.com`, `docker.io` et `github.com`.
+- Journal détaillé de l'installateur : `%LOCALAPPDATA%\rebound-mcp\installation.log`
 
-Pour un agent IA (Claude Code, Codex…) : voir LLM-GUIDE.md et GUIDE-AGENT-bac-a-sable.md.
-
-Crédits & Origine
------------------
-- rebound-mcp est un fork durci d'Easy MCP (https://github.com/mrkaylabs/easy-mcp), créé par Anh Phong (licence MIT).
-- Merci à Anh Phong (mrkaylabs) ainsi qu'aux projets open source Rust, Node.js, Docker, Podman, bubblewrap, Tailscale, Cloudflare et rclone.
+Pour aller plus loin : `README.md`, `LLM-GUIDE.md` et `GUIDE-AGENT-bac-a-sable.md`.
+Crédits : fork durci d'Easy MCP (mrkaylabs/easy-mcp) par Anh Phong — licence MIT.
