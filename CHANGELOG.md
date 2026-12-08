@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.20.8] - 2026-12-08
+
+### Improved
+
+**Plain words**:
+- **Smoother Studio & Multi-Studio Animations**: upgraded the live agent cursor trajectory to 12 sub-pixel Bezier steps (eliminating polygonal motion on long curved jumps), added a concentric double-ring click ripple and mode-tinted cursor glow, added a crisp leading laser edge with sub-pixel glide to the editor reading scan beam, turned deleted diff lines into a smooth slide-and-collapse transition (instead of an abrupt pop-out on removal), restored lightweight GPU-composited micro-transitions across activity feed entries, terminal blocks, file tree items, diff stats, folder reveals, and map nodes, and switched the live-editing top sweep bar to GPU `transform` animation while honoring `prefers-reduced-motion`.
+
+**Technical**:
+- Updated `interface/app.js` (`animerTrajectoireCurseur` 12-step sub-pixel quadratic Bezier frames, `animerDefilementLecture` sub-pixel `ed-scan-beam` positioning, `ondeClic`/`ondeClicTuile` 460 ms ripple lifecycle) and `interface/app.css` (`.ed-scan-beam::after`, `.agent-onde::after`, `.agent-fleche` mode-tinted drop-shadow, `.agent-curseur.clic`, smooth `@keyframes efface` collapse on `#ed-code` and `.multi-tile-code`, punchier `@keyframes ligne-ecrite` & `.curseur` glow, GPU `flux-direct` sweep on `.en-edition-live`, restored `transform` micro-animations on `entree`, `secoue`, `stats-pop`, `neuf`, `parti`, `fil-entree`, `term-entree`, `ed-code-entree`, `dossier-revele`, `map-node-pop`, and updated `@media (prefers-reduced-motion: reduce)`).
+
 ## [3.20.7] - 2026-12-08
 
 ### Added

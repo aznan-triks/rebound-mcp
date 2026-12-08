@@ -2360,7 +2360,7 @@ function ondeClic(x, y, couleur = '') {
   o.style.left = x + 'px'; o.style.top = y + 'px';
   if (couleur) o.style.setProperty('--agent-c', couleur);
   cont.append(o);
-  setTimeout(() => o.remove(), 380);
+  setTimeout(() => o.remove(), 460);
 }
 function animerTrajectoireCurseur(cur, prevX, prevY, x, y, durMs, courbe) {
   if (cur._arcAnim) {
@@ -2376,12 +2376,15 @@ function animerTrajectoireCurseur(cur, prevX, prevY, x, y, durMs, courbe) {
     const lift = Math.min(34, Math.max(12, dist * 0.09));
     const cx = (prevX + x) * 0.5 + nx * lift;
     const cy = (prevY + y) * 0.5 + ny * lift;
-    const frames = [0, 0.25, 0.5, 0.75, 1].map(t => {
+    const steps = 12;
+    const frames = [];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
       const u = 1 - t;
-      const px = Math.round(u * u * prevX + 2 * u * t * cx + t * t * x);
-      const py = Math.round(u * u * prevY + 2 * u * t * cy + t * t * y);
-      return { transform: `translate3d(${px}px, ${py}px, 0)` };
-    });
+      const px = u * u * prevX + 2 * u * t * cx + t * t * x;
+      const py = u * u * prevY + 2 * u * t * cy + t * t * y;
+      frames.push({ transform: `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0)` });
+    }
     cur.style.transition = 'none';
     cur.style.transform = `translate3d(${rx}px, ${ry}px, 0)`;
     const anim = cur.animate(frames, { duration: durMs, easing: 'cubic-bezier(.22, 1, .36, 1)' });
@@ -2488,7 +2491,7 @@ function animerDefilementLecture(scrollBox, linesContainer, lignes, opts = {}) {
 
     const beam = Object.assign(document.createElement('div'), { className: 'ed-scan-beam' });
     beam.style.opacity = '1';
-    beam.style.transform = `translate3d(0, ${Math.round(startY)}px, 0)`;
+    beam.style.transform = `translate3d(0, ${startY.toFixed(2)}px, 0)`;
     linesContainer.append(beam);
 
     let activeLine = null;
@@ -2527,7 +2530,7 @@ function animerDefilementLecture(scrollBox, linesContainer, lignes, opts = {}) {
           : 0.06 + ((raw - 0.08) / 0.84) * 0.88;
 
       const curY = startY + (endY - startY) * p;
-      beam.style.transform = `translate3d(0, ${Math.round(curY)}px, 0)`;
+      beam.style.transform = `translate3d(0, ${curY.toFixed(2)}px, 0)`;
       beam.style.opacity = raw < 0.06 ? String((raw / 0.06).toFixed(2)) : raw > 0.92 ? String(((1 - raw) / 0.08).toFixed(2)) : '1';
 
       // Smoothly scroll the container so the scanned line glides through the reading band
@@ -4989,7 +4992,7 @@ function ondeClicTuile(refs, x, y) {
   o.style.left = Math.round(x) + 'px';
   o.style.top = Math.round(y) + 'px';
   refs.ondes.append(o);
-  setTimeout(() => o.remove(), 380);
+  setTimeout(() => o.remove(), 460);
 }
 
 function cacherCurseurTuile(refs, st) {
