@@ -678,7 +678,7 @@
     </div>
   </section>
 
-  <!-- Settings: sticky scope banner + searchable grouped cards + flat jump pills -->
+  <!-- Settings: sticky scope banner + compact toolbar + 2-column category layout -->
   <section class="panneau" data-panneau="reglages" id="panneau-reglages" hidden>
     <div class="carte reglages-scope-banner" id="reglages-scope-banner" data-scope="global">
       <div class="reglages-scope-head">
@@ -703,21 +703,8 @@
       </div>
       <p id="scope-hint" class="doux reglages-scope-hint" data-t="ui.settings.scope_hint_global">These defaults apply to every project unless overridden per project.</p>
     </div>
+
     <div class="carte barre-reglages">
-      <div class="reglages-project-tools" id="reglages-project-tools">
-        <div class="reglages-presets">
-          <span class="doux" data-t="ui.settings.presets_label">Quick presets:</span>
-          <button type="button" class="mini-btn" data-preset="audit" data-t="ui.settings.preset_audit">🔒 Audit (RO)</button>
-          <button type="button" class="mini-btn" data-preset="dev" data-t="ui.settings.preset_dev">↺ Dev auto</button>
-          <button type="button" class="mini-btn" data-preset="full" data-t="ui.settings.preset_full">⚡ Full trust</button>
-          <button type="button" class="mini-btn" data-preset="unrestricted" data-t="ui.settings.preset_unrestricted">🔓 Unrestricted</button>
-          <button type="button" class="mini-btn" data-preset="inherit" data-t="ui.settings.preset_inherit">Inherit global</button>
-        </div>
-        <div class="reglages-clone" id="reglages-clone">
-          <select id="select-clone-projet" aria-label="Clone from"></select>
-          <button type="button" class="mini-btn" id="btn-clone-projet" data-t="ui.settings.clone_btn">Copy</button>
-        </div>
-      </div>
       <div class="barre-reglages-top">
         <div class="seg-group" id="reglages-niveau-switch" role="group">
           <button type="button" class="mini-btn seg-btn" id="btn-reglages-essentiel" aria-pressed="true" data-t="ui.settings.view_essential">Essential</button>
@@ -726,329 +713,428 @@
         <input type="search" id="filtre-reglages" data-t-placeholder="ui.settings.search_placeholder" placeholder="Search settings..." autocomplete="off">
         <div class="pied-reglages">
           <span id="sauve" class="doux" role="status" data-t="ui.settings.auto_save">Changes are saved automatically.</span>
-          <span id="bandeau-non-enregistre" class="pill-unsaved" hidden data-t="ui.settings.unsaved">Saving pending changes…</span>
+          <span id="bandeau-non-enregistre" class="pill-unsaved" hidden data-t="ui.settings.unsaved">Saving pending changes...</span>
           <button type="button" class="mini-btn" id="btn-reglages-deplier" data-t="ui.settings.expand_all">Expand all</button>
           <button type="button" class="mini-btn" id="btn-reglages-replier" data-t="ui.settings.collapse_all">Collapse all</button>
           <button type="button" class="mini-btn" id="btn-restaurer-global" data-action="restaurer" data-t="ui.settings.restore">Restore initial settings</button>
         </div>
       </div>
-      <div class="reglages-sauts" id="reglages-sauts"></div>
     </div>
-    <div class="carte carte-apparence" id="carte-apparence">
-      <div class="entete-carte-inline">
-        <h2 data-t="ui.settings.appearance_title">Appearance &amp; interface</h2>
-        <div class="mini-actions">
-          <button type="button" class="mini-btn" id="btn-doctor" data-t="ui.doctor.open_btn">🩺 Health check</button>
-          <button type="button" class="mini-btn" id="btn-backup-cfg" data-t="ui.settings.backup_btn" data-t-title="ui.settings.backup_title" title="Export settings and projects without tokens">⬇ Backup</button>
-          <button type="button" class="mini-btn" id="btn-restore-cfg" data-t="ui.settings.restore_btn" data-t-title="ui.settings.restore_title" title="Restore settings and projects from a JSON backup">⬆ Restore</button>
-          <input type="file" id="input-restore-cfg" accept=".json,application/json" hidden>
-          <button type="button" class="mini-btn" id="btn-creer-raccourci" data-t="ui.settings.create_shortcut">📌 Create Desktop shortcut</button>
-          <button type="button" class="mini-btn" id="btn-relancer-guide" data-t="ui.settings.replay_guide">🧭 Replay setup guide</button>
-          <button type="button" class="mini-btn" id="btn-raccourcis" data-t="ui.settings.shortcuts_btn">Shortcuts (?)</button>
+
+    <div class="reglages-layout" id="reglages-layout">
+      <aside class="carte reglages-nav" id="reglages-nav" role="tablist" aria-orientation="vertical" data-t-aria-label="ui.settings.nav_label" aria-label="Settings categories">
+        <button type="button" class="reglages-nav-btn" role="tab" data-reg-cat="general" data-cat-global="1" aria-selected="true">
+          <span class="reglages-nav-ico" aria-hidden="true">🎨</span>
+          <span class="reglages-nav-lbl" data-t="ui.settings.cat_general">General &amp; Interface</span>
+        </button>
+        <button type="button" class="reglages-nav-btn" role="tab" data-reg-cat="security" aria-selected="false">
+          <span class="reglages-nav-ico" aria-hidden="true">🛡</span>
+          <span class="reglages-nav-lbl" data-t="ui.settings.cat_security">Connection &amp; Security</span>
+          <span class="reglages-nav-ov" data-cat-ov="security" hidden>0</span>
+        </button>
+        <button type="button" class="reglages-nav-btn" role="tab" data-reg-cat="sandbox" aria-selected="false">
+          <span class="reglages-nav-ico" aria-hidden="true">📦</span>
+          <span class="reglages-nav-lbl" data-t="ui.settings.cat_sandbox">Sandbox &amp; Engines</span>
+          <span class="reglages-nav-ov" data-cat-ov="sandbox" hidden>0</span>
+        </button>
+        <button type="button" class="reglages-nav-btn" role="tab" data-reg-cat="integrations" aria-selected="false">
+          <span class="reglages-nav-ico" aria-hidden="true">🔌</span>
+          <span class="reglages-nav-lbl" data-t="ui.settings.cat_integrations">AI, MCP &amp; Tools</span>
+          <span class="reglages-nav-ov" data-cat-ov="integrations" hidden>0</span>
+        </button>
+        <button type="button" class="reglages-nav-btn" role="tab" data-reg-cat="system" data-cat-global="1" aria-selected="false">
+          <span class="reglages-nav-ico" aria-hidden="true">💾</span>
+          <span class="reglages-nav-lbl" data-t="ui.settings.cat_system">Automation &amp; Data</span>
+        </button>
+        <button type="button" class="reglages-nav-btn" role="tab" data-reg-cat="diagnostics" data-cat-global="1" aria-selected="false">
+          <span class="reglages-nav-ico" aria-hidden="true">🩺</span>
+          <span class="reglages-nav-lbl" data-t="ui.settings.cat_diagnostics">Updates &amp; Debug</span>
+          <span class="reglages-nav-dot" id="reglages-nav-upd-dot" hidden aria-hidden="true"></span>
+        </button>
+        <div class="reglages-nav-sep" role="separator"></div>
+        <button type="button" class="reglages-nav-btn" role="tab" data-reg-cat="all" aria-selected="false">
+          <span class="reglages-nav-ico" aria-hidden="true">☰</span>
+          <span class="reglages-nav-lbl" data-t="ui.settings.cat_all">All sections</span>
+          <span class="reglages-nav-ov" data-cat-ov="all" hidden>0</span>
+        </button>
+        <button type="button" class="reglages-nav-btn reglages-nav-danger" role="tab" data-reg-cat="danger" data-cat-global="1" aria-selected="false">
+          <span class="reglages-nav-ico" aria-hidden="true">⚠</span>
+          <span class="reglages-nav-lbl" data-t="ui.settings.cat_danger">Danger Zone</span>
+        </button>
+      </aside>
+
+      <div class="reglages-contenu" id="reglages-contenu">
+        <div class="carte reglages-search-banner" id="reglages-search-banner" hidden>
+          <span id="reglages-search-txt"></span>
+          <button type="button" class="mini-btn" id="btn-clear-reglages-search" data-t="ui.settings.clear_search">Clear</button>
         </div>
-      </div>
-      <div class="apparence-grille">
-        <label class="apparence-item">
-          <span class="doux" data-t="ui.bar.theme">Theme</span>
-          <select id="theme" data-t-aria-label="ui.bar.theme" aria-label="Theme"></select>
-        </label>
-        <div class="apparence-item">
-          <span class="doux" data-t="ui.bar.language">Language</span>
-          <div class="seg-group" role="group">
-            <button type="button" class="mini-btn seg-btn" id="btn-lang-fr" data-lang-choice="fr" aria-pressed="false" data-t="ui.lang.fr">French</button>
-            <button type="button" class="mini-btn seg-btn" id="btn-lang-en" data-lang-choice="en" aria-pressed="true" data-t="ui.lang.en">English</button>
+
+        <div class="carte carte-apparence" id="carte-apparence" data-reg-cat="general" style="order:10">
+          <div class="entete-carte-inline">
+            <h2 data-t="ui.settings.appearance_title">Appearance &amp; interface</h2>
+            <div class="mini-actions">
+              <button type="button" class="mini-btn" id="btn-relancer-guide" data-t="ui.settings.replay_guide">🧭 Replay setup guide</button>
+              <button type="button" class="mini-btn" id="btn-raccourcis" data-t="ui.settings.shortcuts_btn">Shortcuts (?)</button>
+            </div>
+          </div>
+          <div class="apparence-grille">
+            <label class="apparence-item">
+              <span class="doux" data-t="ui.bar.theme">Theme</span>
+              <select id="theme" data-t-aria-label="ui.bar.theme" aria-label="Theme"></select>
+            </label>
+            <div class="apparence-item">
+              <span class="doux" data-t="ui.bar.language">Language</span>
+              <div class="seg-group" role="group">
+                <button type="button" class="mini-btn seg-btn" id="btn-lang-fr" data-lang-choice="fr" aria-pressed="false" data-t="ui.lang.fr">French</button>
+                <button type="button" class="mini-btn seg-btn" id="btn-lang-en" data-lang-choice="en" aria-pressed="true" data-t="ui.lang.en">English</button>
+              </div>
+            </div>
+            <div class="apparence-item">
+              <span class="doux" data-t="ui.bar.density">Density</span>
+              <div class="seg-group" role="group">
+                <button type="button" class="mini-btn seg-btn" id="btn-densite-confort" aria-pressed="true" data-t="ui.settings.density_comfort">Comfort</button>
+                <button type="button" class="mini-btn seg-btn" id="btn-densite-compact" aria-pressed="false" data-t="ui.settings.density_compact">Compact</button>
+              </div>
+            </div>
           </div>
         </div>
-        <div class="apparence-item">
-          <span class="doux" data-t="ui.bar.density">Density</span>
-          <div class="seg-group" role="group">
-            <button type="button" class="mini-btn seg-btn" id="btn-densite-confort" aria-pressed="true" data-t="ui.settings.density_comfort">Comfort</button>
-            <button type="button" class="mini-btn seg-btn" id="btn-densite-compact" aria-pressed="false" data-t="ui.settings.density_compact">Compact</button>
+
+        <div class="carte carte-confort" id="carte-confort" data-reg-cat="general" style="order:11">
+          <div class="entete-carte-inline">
+            <h2 data-t="ui.settings.comfort_title">Comfort &amp; fewer confirmation prompts</h2>
+            <button type="button" class="mini-btn si-mcp" data-aller="seance" data-t="ui.settings.open_permissions">Live permissions →</button>
+          </div>
+          <p class="doux" data-t="ui.settings.comfort_desc">rebound-mcp marks read-only tools as safe/idempotent and instructs AI clients to group reads (batch_read) and writes (batch / write_files) to minimize repeated prompts. In Claude Web, Gemini Web, and other MCP clients, clicking "Always allow" once per tool eliminates repetitive confirmations.</p>
+          <div class="confort-badges" id="confort-badges"></div>
+        </div>
+
+        <div class="carte carte-profils-rapides" id="carte-profils-rapides" data-reg-cat="security" style="order:20">
+          <h2 data-t="ui.settings.presets_card_title">Quick presets &amp; cloning</h2>
+          <p class="doux groupe-aide" data-t="ui.settings.presets_card_desc">Apply a predefined security profile in one click or copy overrides from another project.</p>
+          <div class="reglages-project-tools" id="reglages-project-tools">
+            <div class="reglages-presets">
+              <span class="doux" data-t="ui.settings.presets_label">Quick presets:</span>
+              <button type="button" class="mini-btn" data-preset="audit" data-t="ui.settings.preset_audit">🔒 Audit (RO)</button>
+              <button type="button" class="mini-btn" data-preset="dev" data-t="ui.settings.preset_dev">↺ Dev auto</button>
+              <button type="button" class="mini-btn" data-preset="full" data-t="ui.settings.preset_full">⚡ Full trust</button>
+              <button type="button" class="mini-btn" data-preset="unrestricted" data-t="ui.settings.preset_unrestricted">🔓 Unrestricted</button>
+              <button type="button" class="mini-btn" data-preset="inherit" data-t="ui.settings.preset_inherit">Inherit global</button>
+            </div>
+            <div class="reglages-clone" id="reglages-clone">
+              <select id="select-clone-projet" aria-label="Clone from"></select>
+              <button type="button" class="mini-btn" id="btn-clone-projet" data-t="ui.settings.clone_btn">Copy</button>
+            </div>
           </div>
         </div>
+
+        <form id="formulaire" class="reglages-groupes" autocomplete="off"></form>
+
+        <details class="carte groupe-reglages" id="carte-mcp-externes" data-reg-cat="integrations" style="order:41" open>
+          <summary>
+            <h2 data-t="ui.settings.mcp_title">External MCP servers (hub &amp; machine discovery)</h2>
+            <span class="compte-pill" id="mcp-ext-compte">0</span>
+            <span class="badge-mode badge-proj-ov" id="mcp-disc-compte" hidden>0</span>
+          </summary>
+          <p class="doux" data-t="ui.settings.mcp_help">Connect MCP servers installed on your machine (Blender, Roblox, Azgaar, Obsidian, etc.) via live approval or 1-click import. Inherits global defaults unless overridden per project.</p>
+
+          <div class="mcp-ext-section">
+            <div class="mcp-ext-subhead">
+              <h3 data-t="ui.settings.mcp_configured_title">Configured servers</h3>
+            </div>
+            <div id="liste-mcp-configures" class="liste-mcp-ext"></div>
+          </div>
+
+          <div class="mcp-ext-section" id="section-mcp-presets">
+            <div class="mcp-ext-subhead">
+              <h3 data-t="ui.settings.mcp_presets_title">Computer Use &amp; Browser presets (1-click)</h3>
+              <span class="badge-mode" id="mcp-cua-env" hidden></span>
+            </div>
+            <p class="doux" data-t="ui.settings.mcp_presets_help">Universal desktop &amp; browser automation presets (always added in Ask mode for safety). Captures from external tools are automatically saved and read via local OS OCR for web AIs without native MCP vision.</p>
+            <div id="liste-mcp-presets" class="liste-mcp-ext"></div>
+          </div>
+
+          <div class="mcp-ext-section">
+            <div class="mcp-ext-subhead">
+              <h3 data-t="ui.settings.mcp_discovered_title">Discovered on this machine (all harnesses)</h3>
+              <div class="mcp-ext-head-acts">
+                <input type="search" id="filtre-mcp-decouverts" class="mcp-disc-search" data-t-placeholder="ui.settings.mcp_filter_placeholder" placeholder="Filter discovered MCPs..." autocomplete="off">
+                <button type="button" class="mini-btn" id="btn-mcp-rescan" data-t="ui.settings.mcp_rescan">↻ Rescan</button>
+                <button type="button" class="mini-btn principal" id="btn-mcp-import-all" hidden data-t="ui.settings.mcp_import_all">Import all</button>
+              </div>
+            </div>
+            <div id="mcp-harness-pills" class="mcp-harness-pills"></div>
+            <div id="liste-mcp-decouverts" class="liste-mcp-ext"></div>
+          </div>
+
+          <details class="mcp-add-details" id="mcp-add-details">
+            <summary data-t="ui.settings.mcp_add_title">+ Add manually (form or JSON / TOML)</summary>
+            <div class="mcp-add-tabs" role="tablist">
+              <button type="button" class="mini-btn seg-btn" id="tab-mcp-form" aria-pressed="true" data-t="ui.settings.mcp_tab_form">Form</button>
+              <button type="button" class="mini-btn seg-btn" id="tab-mcp-json" aria-pressed="false" data-t="ui.settings.mcp_tab_json">Paste JSON / TOML</button>
+            </div>
+            <div id="pane-mcp-form" class="mcp-add-form">
+              <div class="mcp-form-row">
+                <input id="mcp-in-name" type="text" data-t-placeholder="ui.settings.mcp_name_ph" placeholder="Name (e.g. blender, azgaar-mcp)" autocomplete="off">
+                <select id="mcp-in-transport">
+                  <option value="stdio">stdio</option>
+                  <option value="http">HTTP</option>
+                </select>
+                <select id="mcp-in-policy">
+                  <option value="ask" data-t="ui.settings.mcp_policy_ask">Ask (UI approval)</option>
+                  <option value="auto" data-t="ui.settings.mcp_policy_auto">Auto</option>
+                  <option value="deny" data-t="ui.settings.mcp_policy_deny">Deny</option>
+                </select>
+                <input id="mcp-in-timeout" type="number" min="1000" max="60000" value="10000" title="Timeout (ms)">
+              </div>
+              <div id="mcp-stdio-fields" class="mcp-form-row">
+                <input id="mcp-in-cmd" type="text" data-t-placeholder="ui.settings.mcp_cmd_ph" placeholder="Command (e.g. npx, uvx, node)" autocomplete="off">
+                <input id="mcp-in-args" type="text" data-t-placeholder="ui.settings.mcp_args_ph" placeholder="Arguments (e.g. -y blender-mcp)" autocomplete="off">
+                <input id="mcp-in-cwd" type="text" data-t-placeholder="ui.settings.mcp_cwd_ph" placeholder="Working directory (optional)" autocomplete="off">
+              </div>
+              <div id="mcp-http-fields" class="mcp-form-row" hidden>
+                <input id="mcp-in-url" type="url" data-t-placeholder="ui.settings.mcp_url_ph" placeholder="Streamable HTTP URL (e.g. http://127.0.0.1:8080/mcp)" autocomplete="off">
+              </div>
+              <div class="mcp-form-row">
+                <input id="mcp-in-allow" type="text" data-t-placeholder="ui.settings.mcp_allow_tools" placeholder="Allowed tools (patterns, e.g. read_*, *)" autocomplete="off">
+                <input id="mcp-in-deny" type="text" data-t-placeholder="ui.settings.mcp_deny_tools" placeholder="Blocked tools (e.g. delete_*)" autocomplete="off">
+                <input id="mcp-in-auto" type="text" data-t-placeholder="ui.settings.mcp_auto_tools" placeholder="Auto-approved tools (e.g. get_*)" autocomplete="off">
+              </div>
+              <textarea id="mcp-in-env" rows="2" data-t-placeholder="ui.settings.mcp_env_ph" placeholder="Environment variables (one per line: KEY=VALUE)" spellcheck="false"></textarea>
+              <textarea id="mcp-in-headers" rows="2" hidden data-t-placeholder="ui.settings.mcp_headers_ph" placeholder="HTTP headers (one per line: Authorization=Bearer ...)" spellcheck="false"></textarea>
+              <div class="mcp-form-foot">
+                <button type="button" class="mini-btn principal" id="btn-mcp-save-form" data-t="ui.settings.mcp_add_btn">+ Save server</button>
+              </div>
+            </div>
+            <div id="pane-mcp-json" class="mcp-add-form" hidden>
+              <textarea id="mcp-in-json" rows="6" data-t-placeholder="ui.settings.mcp_json_ph" placeholder="Paste JSON (Claude, Cursor, VS Code, Windsurf, OpenCode, Zed) or TOML (Codex) snippet..." spellcheck="false"></textarea>
+              <div class="mcp-form-foot">
+                <select id="mcp-json-policy">
+                  <option value="ask" data-t="ui.settings.mcp_policy_ask">Ask (UI approval)</option>
+                  <option value="auto" data-t="ui.settings.mcp_policy_auto">Auto</option>
+                  <option value="deny" data-t="ui.settings.mcp_policy_deny">Deny</option>
+                </select>
+                <button type="button" class="mini-btn principal" id="btn-mcp-import-json" data-t="ui.settings.mcp_json_import_btn">Import snippet</button>
+              </div>
+            </div>
+          </details>
+        </details>
+
+        <details class="carte groupe-reglages" id="carte-lsp-serveurs" data-reg-cat="integrations" style="order:42">
+          <summary>
+            <h2 data-t="ui.settings.lsp_title">LSP servers (code_intel per language)</h2>
+            <span class="compte-pill" id="lsp-srv-compte">0</span>
+          </summary>
+          <p class="doux" data-t="ui.settings.lsp_help">Configure Language Server Protocol servers (diagnostics, definitions, references, hover) globally or per project. Binaries on PATH are auto-detected by default.</p>
+
+          <div class="mcp-ext-section">
+            <div class="mcp-ext-subhead">
+              <h3 data-t="ui.settings.lsp_configured_title">Configured LSP servers</h3>
+            </div>
+            <div id="liste-lsp-configures" class="liste-mcp-ext"></div>
+          </div>
+
+          <div class="mcp-ext-section">
+            <div class="mcp-ext-subhead">
+              <h3 data-t="ui.settings.lsp_detected_title">Auto-detected on PATH</h3>
+            </div>
+            <div id="liste-lsp-detectes" class="liste-mcp-ext"></div>
+          </div>
+
+          <details class="mcp-add-details" id="lsp-add-details">
+            <summary data-t="ui.settings.lsp_add_title">+ Add / override an LSP server</summary>
+            <div class="mcp-add-form">
+              <div class="mcp-form-row">
+                <input id="lsp-in-name" type="text" data-t-placeholder="ui.settings.lsp_name_ph" placeholder="Name (e.g. rust, typescript, python, custom)" autocomplete="off">
+                <input id="lsp-in-cmd" type="text" data-t-placeholder="ui.settings.lsp_cmd_ph" placeholder="Command (e.g. rust-analyzer, typescript-language-server)" autocomplete="off">
+                <input id="lsp-in-args" type="text" data-t-placeholder="ui.settings.lsp_args_ph" placeholder="Arguments (e.g. --stdio)" autocomplete="off">
+                <input id="lsp-in-timeout" type="number" min="1000" max="60000" value="12000" title="Timeout (ms)">
+              </div>
+              <div class="mcp-form-row">
+                <input id="lsp-in-ext" type="text" data-t-placeholder="ui.settings.lsp_ext_ph" placeholder="Extensions (e.g. .rs, .ts, .py)" autocomplete="off">
+                <input id="lsp-in-lang" type="text" data-t-placeholder="ui.settings.lsp_lang_ph" placeholder="Language IDs (e.g. rust, typescript)" autocomplete="off">
+                <input id="lsp-in-cwd" type="text" data-t-placeholder="ui.settings.lsp_cwd_ph" placeholder="Working directory (optional)" autocomplete="off">
+              </div>
+              <div class="mcp-form-foot">
+                <button type="button" class="mini-btn principal" id="btn-lsp-save" data-t="ui.settings.lsp_add_btn">+ Save LSP</button>
+              </div>
+            </div>
+          </details>
+        </details>
+
+        <details class="carte groupe-reglages" id="carte-taches-hote" data-reg-cat="integrations" style="order:43">
+          <summary><h2 data-t="ui.settings.tasks_title">Windows host tasks (allowlisted commands)</h2><span class="compte-pill" id="taches-hote-compte">0</span></summary>
+          <p class="doux" data-t="ui.settings.tasks_help">Declare Windows programs or scripts the agent is allowed to run via run_host_task.</p>
+          <div class="taches-hote-form">
+            <input id="tache-nom" type="text" data-t-placeholder="ui.settings.task_name" placeholder="Name (e.g. tests)" autocomplete="off">
+            <input id="tache-prog" type="text" data-t-placeholder="ui.settings.task_program" placeholder="Program (e.g. pwsh)" autocomplete="off">
+            <input id="tache-args" type="text" data-t-placeholder="ui.settings.task_args" placeholder="Arguments" autocomplete="off">
+            <label class="perm-auto-lbl">
+              <input type="checkbox" id="tache-auto">
+              <span data-t="ui.settings.task_auto">Auto</span>
+            </label>
+            <button type="button" class="mini-btn principal" id="btn-ajouter-tache" data-t="ui.settings.task_add">+ Add</button>
+          </div>
+          <div id="liste-taches-hote" class="liste-taches-hote"></div>
+        </details>
+
+        <div class="carte carte-maintenance" id="carte-maintenance" data-reg-cat="system" style="order:51">
+          <h2 data-t="ui.settings.maintenance_title">Maintenance, backup &amp; shortcut</h2>
+          <p class="doux groupe-aide" data-t="ui.settings.maintenance_desc">Check system health, export or restore your configuration (tokens are never exported), or create a Desktop shortcut.</p>
+          <div class="maintenance-grid">
+            <div class="maintenance-row">
+              <p class="doux" data-t="ui.settings.maint_doctor_desc">Diagnose engines, tunnels, tools, and permissions on this machine.</p>
+              <div class="mini-actions">
+                <button type="button" class="mini-btn" id="btn-doctor" data-t="ui.doctor.open_btn">🩺 Health check</button>
+              </div>
+            </div>
+            <div class="maintenance-row">
+              <p class="doux" data-t="ui.settings.maint_backup_desc">Export or import your settings and project list as JSON (no secrets included).</p>
+              <div class="mini-actions">
+                <button type="button" class="mini-btn" id="btn-backup-cfg" data-t="ui.settings.backup_btn" data-t-title="ui.settings.backup_title" title="Export settings and projects without tokens">⬇ Backup</button>
+                <button type="button" class="mini-btn" id="btn-restore-cfg" data-t="ui.settings.restore_btn" data-t-title="ui.settings.restore_title" title="Restore settings and projects from a JSON backup">⬆ Restore</button>
+                <input type="file" id="input-restore-cfg" accept=".json,application/json" hidden>
+              </div>
+            </div>
+            <div class="maintenance-row">
+              <p class="doux" data-t="ui.settings.maint_shortcut_desc">Create or verify the rebound-mcp shortcut on your Desktop.</p>
+              <div class="mini-actions">
+                <button type="button" class="mini-btn" id="btn-creer-raccourci" data-t="ui.settings.create_shortcut">📌 Create Desktop shortcut</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <details class="carte groupe-reglages" id="carte-dossier-config" data-reg-cat="system" style="order:52">
+          <summary>
+            <h2 data-t="ui.datadir.card_title">Config &amp; data folder</h2>
+            <span class="badge-mode" id="datadir-summary-badge">-</span>
+          </summary>
+          <p class="doux" data-t="ui.datadir.card_desc">Choose where rebound-mcp stores its config, projects list, tokens, undo history, and logs. Useful if your default user profile is restricted or on a full drive.</p>
+          <div class="perm-form perm-form-inputs">
+            <input id="datadir-inp" type="text" autocomplete="off" data-t-placeholder="ui.datadir.path_ph" placeholder="Config folder path (default: ~/.easy-mcp)">
+            <button type="button" class="mini-btn" id="datadir-browse" data-t="ui.launch.browse">Browse...</button>
+          </div>
+          <div class="integrer-ro-row">
+            <label class="perm-auto-lbl">
+              <input type="checkbox" id="datadir-migrate" checked>
+              <span data-t="ui.datadir.migrate_lbl">Migrate existing config files</span>
+            </label>
+            <div class="mini-actions">
+              <button type="button" class="mini-btn principal" id="datadir-apply" data-t="ui.datadir.apply_btn">Apply</button>
+              <button type="button" class="mini-btn" id="datadir-reset" data-t="ui.datadir.reset_btn">Default</button>
+              <button type="button" class="mini-btn" id="datadir-open" data-t="ui.datadir.open_btn">Open folder</button>
+            </div>
+          </div>
+          <p class="doux" id="datadir-status-txt"></p>
+        </details>
+
+        <details class="carte groupe-reglages" id="carte-mises-a-jour" data-reg-cat="diagnostics" style="order:60">
+          <summary>
+            <h2 data-t="ui.upd.card_title">Updates (GitHub Releases)</h2>
+            <span class="badge-mode" id="upd-summary-badge">v-</span>
+          </summary>
+          <div class="upd-card-row">
+            <div>
+              <strong id="upd-current-ver">v-</strong>
+              <p class="doux" id="upd-status-txt">-</p>
+            </div>
+            <div class="upd-card-actions">
+              <a id="upd-notes-link" class="mini-btn" href="#" target="_blank" rel="noopener" hidden data-t="ui.upd.release_notes">Release notes</a>
+              <button type="button" class="mini-btn" id="btn-upd-check" data-t="ui.upd.check">Check</button>
+              <button type="button" class="mini-btn principal" id="btn-upd-install" hidden data-t="ui.upd.install">Install now</button>
+            </div>
+          </div>
+          <div class="upd-stepper" id="upd-progress" hidden>
+            <div class="sb-step" data-upd-step="0"><span class="sb-dot"></span><span data-t="ui.upd.step_download">Download</span></div>
+            <div class="sb-step" data-upd-step="1"><span class="sb-dot"></span><span data-t="ui.upd.step_verify">SHA-256</span></div>
+            <div class="sb-step" data-upd-step="2"><span class="sb-dot"></span><span data-t="ui.upd.step_install">Install</span></div>
+          </div>
+          <pre class="upd-notes-pre" id="upd-notes-pre" hidden></pre>
+        </details>
+
+        <details class="carte groupe-reglages" id="carte-debug" data-reg-cat="diagnostics" style="order:61">
+          <summary>
+            <h2 data-t="ui.debug.card_title">Debug mode &amp; traces</h2>
+            <span class="badge-mode" id="debug-summary-badge">OFF</span>
+          </summary>
+          <p class="doux" data-t="ui.debug.card_desc">Trace actions, startup logs, and errors into debug.log (tokens are always redacted). Warnings and errors are always captured even when debug mode is off.</p>
+          <div class="integrer-ro-row">
+            <label class="perm-auto-lbl">
+              <input type="checkbox" id="debug-toggle">
+              <span data-t="ui.debug.toggle_lbl">Enable verbose debug tracing</span>
+            </label>
+            <div class="mini-actions">
+              <select id="debug-level">
+                <option value="DEBUG" data-t="ui.debug.level_all">All</option>
+                <option value="WARN" data-t="ui.debug.level_warn">Warnings+</option>
+                <option value="ERROR" data-t="ui.debug.level_err">Errors</option>
+              </select>
+              <button type="button" class="mini-btn" id="debug-refresh" data-t="ui.debug.refresh_btn">Refresh</button>
+              <button type="button" class="mini-btn principal" id="debug-copy" data-t="ui.debug.copy_btn">Copy report</button>
+              <button type="button" class="mini-btn" id="debug-open" data-t="ui.debug.open_btn">Open debug.log</button>
+              <button type="button" class="mini-btn" id="debug-clear" data-t="ui.debug.clear_btn">Clear</button>
+            </div>
+          </div>
+          <p class="doux" id="debug-meta-txt"></p>
+          <pre class="upd-notes-pre" id="debug-log-pre"></pre>
+        </details>
+
+        <details class="carte groupe-reglages" id="carte-credits" data-reg-cat="diagnostics" style="order:62">
+          <summary><h2 data-t="ui.credits.title">Credits &amp; Origins</h2></summary>
+          <div class="credits-hero-top">
+            <img class="credits-logo" src="./icone.svg" alt="" width="44" height="44">
+            <div class="credits-hero-txt">
+              <div class="credits-title-row">
+                <span class="badge-mode" data-t="ui.credits.badge">Hardened fork · MIT License</span>
+                <span class="badge-mode" id="credits-version">v-</span>
+              </div>
+              <p class="doux" data-t="ui.credits.subtitle">rebound-mcp comes from Easy MCP, created by Anh Phong (mrkaylabs). It builds on that original foundation with security hardening, an undo safety net, an isolated Linux sandbox, a live multi-agent Studio, and a native Rust engine.</p>
+            </div>
+          </div>
+          <div class="credits-links">
+            <a class="btn-lien principal" href="https://github.com/mrkaylabs/easy-mcp" target="_blank" rel="noopener" data-t="ui.credits.origin_link">View Easy MCP on GitHub (mrkaylabs/easy-mcp) ↗</a>
+            <a class="btn-lien" href="https://github.com/aznan-triks/rebound-mcp" target="_blank" rel="noopener" data-t="ui.credits.fork_link">rebound-mcp repository (aznan-triks/rebound-mcp) ↗</a>
+          </div>
+          <div class="grille-2 credits-details-grille">
+            <div>
+              <h3 data-t="ui.credits.diff_title">What rebound-mcp builds on top</h3>
+              <ul class="credits-list">
+                <li data-t="ui.credits.diff_1">Comprehensive security hardening: unauthenticated OAuth flow disabled, full SSRF protection, internal .git write locks, cloudflared Authenticode signature checks, and secret-file filtering.</li>
+                <li data-t="ui.credits.diff_2">Undo safety net &amp; batching: reversible file history (undo_change), batch / batch_read to reduce confirmation prompts, and external read-only folders (@name).</li>
+                <li data-t="ui.credits.diff_3">Isolated Linux Docker sandbox: container cut off from the host PC and local network by a dedicated firewall guard, rclone Google Drive sync, and idle auto-shutdown.</li>
+                <li data-t="ui.credits.diff_4">Live Studio &amp; native Rust runtime: real-time multi-agent and multi-folder visualization, isolated web preview, video recording, and a cross-platform single binary.</li>
+              </ul>
+            </div>
+            <div>
+              <h3 data-t="ui.credits.thanks_title">Acknowledgments &amp; Thanks</h3>
+              <p class="doux credits-p" data-t="ui.credits.thanks_upstream_desc">Warm thanks to Anh Phong for designing, building, and open-sourcing Easy MCP under the MIT License. Without that clean, direct vision for web MCP connectors, rebound-mcp would not exist.</p>
+              <p class="doux credits-p" data-t="ui.credits.thanks_oss_desc">Thanks to the maintainers and contributors of Rust (Tokio, Axum, Serde, ignore, sysinfo), Node.js, Docker, Tailscale Funnel, Cloudflare Tunnel, rclone, and Python.</p>
+              <p class="doux credits-p" data-t="ui.credits.license_desc">Licensed under the MIT License. Original work Copyright (c) 2026 Anh Phong (mrkaylabs/easy-mcp), extended and maintained in rebound-mcp.</p>
+            </div>
+          </div>
+        </details>
+
+        <details class="carte groupe-reglages carte-factory-danger" id="carte-factory-reset" data-reg-cat="danger" style="order:70">
+          <summary>
+            <h2 data-t="ui.factory.card_title">⚠ DANGER — Factory Reset</h2>
+            <span class="badge-mode badge-danger-vif" data-t="ui.factory.card_badge">DANGER</span>
+          </summary>
+          <div class="fr-card-body">
+            <p class="fr-card-warn" data-t="ui.factory.card_desc">Completely wipes all rebound-mcp configuration, project list, tokens, undo history, sandbox settings, logs, and custom data-dir pointers, and stops all running servers. Your actual project code folders are never touched.</p>
+            <div class="mini-actions">
+              <button type="button" class="btn-danger-vif" id="btn-factory-reset-open" data-t="ui.factory.open_btn">⚠ Factory Reset (Reset everything)</button>
+            </div>
+          </div>
+        </details>
+
+        <div class="carte reglages-adv-banner" id="reglages-advanced-banner" hidden style="order:90">
+          <span class="doux" id="reglages-adv-txt"></span>
+          <button type="button" class="mini-btn" id="btn-reglages-show-all" data-t="ui.settings.show_all_btn">Show all settings</button>
+        </div>
+
+        <p id="reglages-vide" class="carte doux vide" hidden style="order:95" data-t="ui.settings.no_match">No settings match your search.</p>
       </div>
     </div>
-    <div class="carte carte-confort">
-      <div class="entete-carte-inline">
-        <h2 data-t="ui.settings.comfort_title">Comfort &amp; fewer confirmation prompts</h2>
-        <button type="button" class="mini-btn si-mcp" data-aller="seance" data-t="ui.settings.open_permissions">Live permissions →</button>
-      </div>
-      <p class="doux" data-t="ui.settings.comfort_desc">rebound-mcp marks read-only tools as safe/idempotent and instructs AI clients to group reads (batch_read) and writes (batch / write_files) to minimize repeated prompts. In Claude Web, Gemini Web, and other MCP clients, clicking "Always allow" once per tool eliminates repetitive confirmations.</p>
-      <div class="confort-badges" id="confort-badges"></div>
-    </div>
-    <form id="formulaire" class="reglages-groupes" autocomplete="off"></form>
-    <p id="reglages-vide" class="carte doux vide" hidden data-t="ui.settings.no_match">No settings match your search.</p>
-
-    <details class="carte groupe-reglages" id="carte-mcp-externes" open>
-      <summary>
-        <h2 data-t="ui.settings.mcp_title">External MCP servers (hub &amp; machine discovery)</h2>
-        <span class="compte-pill" id="mcp-ext-compte">0</span>
-        <span class="badge-mode badge-proj-ov" id="mcp-disc-compte" hidden>0</span>
-      </summary>
-      <p class="doux" data-t="ui.settings.mcp_help">Connect MCP servers installed on your machine (Blender, Roblox, Azgaar, Obsidian, etc.) via live approval or 1-click import. Inherits global defaults unless overridden per project.</p>
-
-      <div class="mcp-ext-section">
-        <div class="mcp-ext-subhead">
-          <h3 data-t="ui.settings.mcp_configured_title">Configured servers</h3>
-        </div>
-        <div id="liste-mcp-configures" class="liste-mcp-ext"></div>
-      </div>
-
-      <div class="mcp-ext-section" id="section-mcp-presets">
-        <div class="mcp-ext-subhead">
-          <h3 data-t="ui.settings.mcp_presets_title">Computer Use &amp; Browser presets (1-click)</h3>
-          <span class="badge-mode" id="mcp-cua-env" hidden></span>
-        </div>
-        <p class="doux" data-t="ui.settings.mcp_presets_help">Universal desktop &amp; browser automation presets (always added in Ask mode for safety). Captures from external tools are automatically saved and read via local OS OCR for web AIs without native MCP vision.</p>
-        <div id="liste-mcp-presets" class="liste-mcp-ext"></div>
-      </div>
-
-      <div class="mcp-ext-section">
-        <div class="mcp-ext-subhead">
-          <h3 data-t="ui.settings.mcp_discovered_title">Discovered on this machine (all harnesses)</h3>
-          <div class="mcp-ext-head-acts">
-            <input type="search" id="filtre-mcp-decouverts" class="mcp-disc-search" data-t-placeholder="ui.settings.mcp_filter_placeholder" placeholder="Filter discovered MCPs…" autocomplete="off">
-            <button type="button" class="mini-btn" id="btn-mcp-rescan" data-t="ui.settings.mcp_rescan">↻ Rescan</button>
-            <button type="button" class="mini-btn principal" id="btn-mcp-import-all" hidden data-t="ui.settings.mcp_import_all">Import all</button>
-          </div>
-        </div>
-        <div id="mcp-harness-pills" class="mcp-harness-pills"></div>
-        <div id="liste-mcp-decouverts" class="liste-mcp-ext"></div>
-      </div>
-
-      <details class="mcp-add-details" id="mcp-add-details">
-        <summary data-t="ui.settings.mcp_add_title">+ Add manually (form or JSON / TOML)</summary>
-        <div class="mcp-add-tabs" role="tablist">
-          <button type="button" class="mini-btn seg-btn" id="tab-mcp-form" aria-pressed="true" data-t="ui.settings.mcp_tab_form">Form</button>
-          <button type="button" class="mini-btn seg-btn" id="tab-mcp-json" aria-pressed="false" data-t="ui.settings.mcp_tab_json">Paste JSON / TOML</button>
-        </div>
-        <div id="pane-mcp-form" class="mcp-add-form">
-          <div class="mcp-form-row">
-            <input id="mcp-in-name" type="text" data-t-placeholder="ui.settings.mcp_name_ph" placeholder="Name (e.g. blender, azgaar-mcp)" autocomplete="off">
-            <select id="mcp-in-transport">
-              <option value="stdio">stdio</option>
-              <option value="http">HTTP</option>
-            </select>
-            <select id="mcp-in-policy">
-              <option value="ask" data-t="ui.settings.mcp_policy_ask">Ask (UI approval)</option>
-              <option value="auto" data-t="ui.settings.mcp_policy_auto">Auto</option>
-              <option value="deny" data-t="ui.settings.mcp_policy_deny">Deny</option>
-            </select>
-            <input id="mcp-in-timeout" type="number" min="1000" max="60000" value="10000" title="Timeout (ms)">
-          </div>
-          <div id="mcp-stdio-fields" class="mcp-form-row">
-            <input id="mcp-in-cmd" type="text" data-t-placeholder="ui.settings.mcp_cmd_ph" placeholder="Command (e.g. npx, uvx, node)" autocomplete="off">
-            <input id="mcp-in-args" type="text" data-t-placeholder="ui.settings.mcp_args_ph" placeholder="Arguments (e.g. -y blender-mcp)" autocomplete="off">
-            <input id="mcp-in-cwd" type="text" data-t-placeholder="ui.settings.mcp_cwd_ph" placeholder="Working directory (optional)" autocomplete="off">
-          </div>
-          <div id="mcp-http-fields" class="mcp-form-row" hidden>
-            <input id="mcp-in-url" type="url" data-t-placeholder="ui.settings.mcp_url_ph" placeholder="Streamable HTTP URL (e.g. http://127.0.0.1:8080/mcp)" autocomplete="off">
-          </div>
-          <div class="mcp-form-row">
-            <input id="mcp-in-allow" type="text" data-t-placeholder="ui.settings.mcp_allow_tools" placeholder="Allowed tools (patterns, e.g. read_*, *)" autocomplete="off">
-            <input id="mcp-in-deny" type="text" data-t-placeholder="ui.settings.mcp_deny_tools" placeholder="Blocked tools (e.g. delete_*)" autocomplete="off">
-            <input id="mcp-in-auto" type="text" data-t-placeholder="ui.settings.mcp_auto_tools" placeholder="Auto-approved tools (e.g. get_*)" autocomplete="off">
-          </div>
-          <textarea id="mcp-in-env" rows="2" data-t-placeholder="ui.settings.mcp_env_ph" placeholder="Environment variables (one per line: KEY=VALUE)" spellcheck="false"></textarea>
-          <textarea id="mcp-in-headers" rows="2" hidden data-t-placeholder="ui.settings.mcp_headers_ph" placeholder="HTTP headers (one per line: Authorization=Bearer ...)" spellcheck="false"></textarea>
-          <div class="mcp-form-foot">
-            <button type="button" class="mini-btn principal" id="btn-mcp-save-form" data-t="ui.settings.mcp_add_btn">+ Save server</button>
-          </div>
-        </div>
-        <div id="pane-mcp-json" class="mcp-add-form" hidden>
-          <textarea id="mcp-in-json" rows="6" data-t-placeholder="ui.settings.mcp_json_ph" placeholder="Paste JSON (Claude, Cursor, VS Code, Windsurf, OpenCode, Zed) or TOML (Codex) snippet…" spellcheck="false"></textarea>
-          <div class="mcp-form-foot">
-            <select id="mcp-json-policy">
-              <option value="ask" data-t="ui.settings.mcp_policy_ask">Ask (UI approval)</option>
-              <option value="auto" data-t="ui.settings.mcp_policy_auto">Auto</option>
-              <option value="deny" data-t="ui.settings.mcp_policy_deny">Deny</option>
-            </select>
-            <button type="button" class="mini-btn principal" id="btn-mcp-import-json" data-t="ui.settings.mcp_json_import_btn">Import snippet</button>
-          </div>
-        </div>
-      </details>
-    </details>
-
-    <details class="carte groupe-reglages" id="carte-lsp-serveurs">
-      <summary>
-        <h2 data-t="ui.settings.lsp_title">LSP servers (code_intel per language)</h2>
-        <span class="compte-pill" id="lsp-srv-compte">0</span>
-      </summary>
-      <p class="doux" data-t="ui.settings.lsp_help">Configure Language Server Protocol servers (diagnostics, definitions, references, hover) globally or per project. Binaries on PATH are auto-detected by default.</p>
-
-      <div class="mcp-ext-section">
-        <div class="mcp-ext-subhead">
-          <h3 data-t="ui.settings.lsp_configured_title">Configured LSP servers</h3>
-        </div>
-        <div id="liste-lsp-configures" class="liste-mcp-ext"></div>
-      </div>
-
-      <div class="mcp-ext-section">
-        <div class="mcp-ext-subhead">
-          <h3 data-t="ui.settings.lsp_detected_title">Auto-detected on PATH</h3>
-        </div>
-        <div id="liste-lsp-detectes" class="liste-mcp-ext"></div>
-      </div>
-
-      <details class="mcp-add-details" id="lsp-add-details">
-        <summary data-t="ui.settings.lsp_add_title">+ Add / override an LSP server</summary>
-        <div class="mcp-add-form">
-          <div class="mcp-form-row">
-            <input id="lsp-in-name" type="text" data-t-placeholder="ui.settings.lsp_name_ph" placeholder="Name (e.g. rust, typescript, python, custom)" autocomplete="off">
-            <input id="lsp-in-cmd" type="text" data-t-placeholder="ui.settings.lsp_cmd_ph" placeholder="Command (e.g. rust-analyzer, typescript-language-server)" autocomplete="off">
-            <input id="lsp-in-args" type="text" data-t-placeholder="ui.settings.lsp_args_ph" placeholder="Arguments (e.g. --stdio)" autocomplete="off">
-            <input id="lsp-in-timeout" type="number" min="1000" max="60000" value="12000" title="Timeout (ms)">
-          </div>
-          <div class="mcp-form-row">
-            <input id="lsp-in-ext" type="text" data-t-placeholder="ui.settings.lsp_ext_ph" placeholder="Extensions (e.g. .rs, .ts, .py)" autocomplete="off">
-            <input id="lsp-in-lang" type="text" data-t-placeholder="ui.settings.lsp_lang_ph" placeholder="Language IDs (e.g. rust, typescript)" autocomplete="off">
-            <input id="lsp-in-cwd" type="text" data-t-placeholder="ui.settings.lsp_cwd_ph" placeholder="Working directory (optional)" autocomplete="off">
-          </div>
-          <div class="mcp-form-foot">
-            <button type="button" class="mini-btn principal" id="btn-lsp-save" data-t="ui.settings.lsp_add_btn">+ Save LSP</button>
-          </div>
-        </div>
-      </details>
-    </details>
-
-    <details class="carte groupe-reglages" id="carte-taches-hote">
-      <summary><h2 data-t="ui.settings.tasks_title">Windows host tasks (allowlisted commands)</h2><span class="compte-pill" id="taches-hote-compte">0</span></summary>
-      <p class="doux" data-t="ui.settings.tasks_help">Declare Windows programs or scripts the agent is allowed to run via run_host_task.</p>
-      <div class="taches-hote-form">
-        <input id="tache-nom" type="text" data-t-placeholder="ui.settings.task_name" placeholder="Name (e.g. tests)" autocomplete="off">
-        <input id="tache-prog" type="text" data-t-placeholder="ui.settings.task_program" placeholder="Program (e.g. pwsh)" autocomplete="off">
-        <input id="tache-args" type="text" data-t-placeholder="ui.settings.task_args" placeholder="Arguments" autocomplete="off">
-        <label class="perm-auto-lbl">
-          <input type="checkbox" id="tache-auto">
-          <span data-t="ui.settings.task_auto">Auto</span>
-        </label>
-        <button type="button" class="mini-btn principal" id="btn-ajouter-tache" data-t="ui.settings.task_add">+ Add</button>
-      </div>
-      <div id="liste-taches-hote" class="liste-taches-hote"></div>
-    </details>
-
-    <details class="carte groupe-reglages" id="carte-dossier-config">
-      <summary>
-        <h2 data-t="ui.datadir.card_title">Config &amp; data folder</h2>
-        <span class="badge-mode" id="datadir-summary-badge">-</span>
-      </summary>
-      <p class="doux" data-t="ui.datadir.card_desc">Choose where rebound-mcp stores its config, projects list, tokens, undo history, and logs. Useful if your default user profile is restricted or on a full drive.</p>
-      <div class="perm-form perm-form-inputs">
-        <input id="datadir-inp" type="text" autocomplete="off" data-t-placeholder="ui.datadir.path_ph" placeholder="Config folder path (default: ~/.easy-mcp)">
-        <button type="button" class="mini-btn" id="datadir-browse" data-t="ui.launch.browse">Browse...</button>
-      </div>
-      <div class="integrer-ro-row">
-        <label class="perm-auto-lbl">
-          <input type="checkbox" id="datadir-migrate" checked>
-          <span data-t="ui.datadir.migrate_lbl">Migrate existing config files</span>
-        </label>
-        <div class="mini-actions">
-          <button type="button" class="mini-btn principal" id="datadir-apply" data-t="ui.datadir.apply_btn">Apply</button>
-          <button type="button" class="mini-btn" id="datadir-reset" data-t="ui.datadir.reset_btn">Default</button>
-          <button type="button" class="mini-btn" id="datadir-open" data-t="ui.datadir.open_btn">Open folder</button>
-        </div>
-      </div>
-      <p class="doux" id="datadir-status-txt"></p>
-    </details>
-
-    <details class="carte groupe-reglages carte-factory-danger" id="carte-factory-reset">
-      <summary>
-        <h2 data-t="ui.factory.card_title">⚠ DANGER — Factory Reset</h2>
-        <span class="badge-mode badge-danger-vif" data-t="ui.factory.card_badge">DANGER</span>
-      </summary>
-      <div class="fr-card-body">
-        <p class="fr-card-warn" data-t="ui.factory.card_desc">Completely wipes all rebound-mcp configuration, project list, tokens, undo history, sandbox settings, logs, and custom data-dir pointers, and stops all running servers. Your actual project code folders are never touched.</p>
-        <div class="mini-actions">
-          <button type="button" class="btn-danger-vif" id="btn-factory-reset-open" data-t="ui.factory.open_btn">⚠ Factory Reset (Reset everything)</button>
-        </div>
-      </div>
-    </details>
-
-    <details class="carte groupe-reglages" id="carte-debug">
-      <summary>
-        <h2 data-t="ui.debug.card_title">Debug mode &amp; traces</h2>
-        <span class="badge-mode" id="debug-summary-badge">OFF</span>
-      </summary>
-      <p class="doux" data-t="ui.debug.card_desc">Trace actions, startup logs, and errors into debug.log (tokens are always redacted). Warnings and errors are always captured even when debug mode is off.</p>
-      <div class="integrer-ro-row">
-        <label class="perm-auto-lbl">
-          <input type="checkbox" id="debug-toggle">
-          <span data-t="ui.debug.toggle_lbl">Enable verbose debug tracing</span>
-        </label>
-        <div class="mini-actions">
-          <select id="debug-level">
-            <option value="DEBUG" data-t="ui.debug.level_all">All</option>
-            <option value="WARN" data-t="ui.debug.level_warn">Warnings+</option>
-            <option value="ERROR" data-t="ui.debug.level_err">Errors</option>
-          </select>
-          <button type="button" class="mini-btn" id="debug-refresh" data-t="ui.debug.refresh_btn">Refresh</button>
-          <button type="button" class="mini-btn principal" id="debug-copy" data-t="ui.debug.copy_btn">Copy report</button>
-          <button type="button" class="mini-btn" id="debug-open" data-t="ui.debug.open_btn">Open debug.log</button>
-          <button type="button" class="mini-btn" id="debug-clear" data-t="ui.debug.clear_btn">Clear</button>
-        </div>
-      </div>
-      <p class="doux" id="debug-meta-txt"></p>
-      <pre class="upd-notes-pre" id="debug-log-pre"></pre>
-    </details>
-
-    <details class="carte groupe-reglages" id="carte-mises-a-jour">
-      <summary>
-        <h2 data-t="ui.upd.card_title">Updates (GitHub Releases)</h2>
-        <span class="badge-mode" id="upd-summary-badge">v-</span>
-      </summary>
-      <div class="upd-card-row">
-        <div>
-          <strong id="upd-current-ver">v-</strong>
-          <p class="doux" id="upd-status-txt">-</p>
-        </div>
-        <div class="upd-card-actions">
-          <a id="upd-notes-link" class="mini-btn" href="#" target="_blank" rel="noopener" hidden data-t="ui.upd.release_notes">Release notes</a>
-          <button type="button" class="mini-btn" id="btn-upd-check" data-t="ui.upd.check">Check</button>
-          <button type="button" class="mini-btn principal" id="btn-upd-install" hidden data-t="ui.upd.install">Install now</button>
-        </div>
-      </div>
-      <div class="upd-stepper" id="upd-progress" hidden>
-        <div class="sb-step" data-upd-step="0"><span class="sb-dot"></span><span data-t="ui.upd.step_download">Download</span></div>
-        <div class="sb-step" data-upd-step="1"><span class="sb-dot"></span><span data-t="ui.upd.step_verify">SHA-256</span></div>
-        <div class="sb-step" data-upd-step="2"><span class="sb-dot"></span><span data-t="ui.upd.step_install">Install</span></div>
-      </div>
-      <pre class="upd-notes-pre" id="upd-notes-pre" hidden></pre>
-    </details>
-
-    <details class="carte groupe-reglages" id="carte-credits">
-      <summary><h2 data-t="ui.credits.title">Credits &amp; Origins</h2></summary>
-      <div class="credits-hero-top">
-        <img class="credits-logo" src="./icone.svg" alt="" width="44" height="44">
-        <div class="credits-hero-txt">
-          <div class="credits-title-row">
-            <span class="badge-mode" data-t="ui.credits.badge">Hardened fork · MIT License</span>
-            <span class="badge-mode" id="credits-version">v-</span>
-          </div>
-          <p class="doux" data-t="ui.credits.subtitle">rebound-mcp comes from Easy MCP, created by Anh Phong (mrkaylabs). It builds on that original foundation with security hardening, an undo safety net, an isolated Linux sandbox, a live multi-agent Studio, and a native Rust engine.</p>
-        </div>
-      </div>
-      <div class="credits-links">
-        <a class="btn-lien principal" href="https://github.com/mrkaylabs/easy-mcp" target="_blank" rel="noopener" data-t="ui.credits.origin_link">View Easy MCP on GitHub (mrkaylabs/easy-mcp) ↗</a>
-        <a class="btn-lien" href="https://github.com/aznan-triks/rebound-mcp" target="_blank" rel="noopener" data-t="ui.credits.fork_link">rebound-mcp repository (aznan-triks/rebound-mcp) ↗</a>
-      </div>
-      <div class="grille-2 credits-details-grille">
-        <div>
-          <h3 data-t="ui.credits.diff_title">What rebound-mcp builds on top</h3>
-          <ul class="credits-list">
-            <li data-t="ui.credits.diff_1">Comprehensive security hardening: unauthenticated OAuth flow disabled, full SSRF protection, internal .git write locks, cloudflared Authenticode signature checks, and secret-file filtering.</li>
-            <li data-t="ui.credits.diff_2">Undo safety net &amp; batching: reversible file history (undo_change), batch / batch_read to reduce confirmation prompts, and external read-only folders (@name).</li>
-            <li data-t="ui.credits.diff_3">Isolated Linux Docker sandbox: container cut off from the host PC and local network by a dedicated firewall guard, rclone Google Drive sync, and idle auto-shutdown.</li>
-            <li data-t="ui.credits.diff_4">Live Studio &amp; native Rust runtime: real-time multi-agent and multi-folder visualization, isolated web preview, video recording, and a cross-platform single binary.</li>
-          </ul>
-        </div>
-        <div>
-          <h3 data-t="ui.credits.thanks_title">Acknowledgments &amp; Thanks</h3>
-          <p class="doux credits-p" data-t="ui.credits.thanks_upstream_desc">Warm thanks to Anh Phong for designing, building, and open-sourcing Easy MCP under the MIT License. Without that clean, direct vision for web MCP connectors, rebound-mcp would not exist.</p>
-          <p class="doux credits-p" data-t="ui.credits.thanks_oss_desc">Thanks to the maintainers and contributors of Rust (Tokio, Axum, Serde, ignore, sysinfo), Node.js, Docker, Tailscale Funnel, Cloudflare Tunnel, rclone, and Python.</p>
-          <p class="doux credits-p" data-t="ui.credits.license_desc">Licensed under the MIT License. Original work Copyright (c) 2026 Anh Phong (mrkaylabs/easy-mcp), extended and maintained in rebound-mcp.</p>
-        </div>
-      </div>
-    </details>
   </section>
 </main>
 <div id="toast" role="status" aria-live="polite" hidden></div>

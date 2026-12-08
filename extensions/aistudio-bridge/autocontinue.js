@@ -13,6 +13,8 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
+  const AUTOCONTINUE_VERSION = '3.20.3';
+
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
     maxConsecutive: 8,
@@ -116,6 +118,11 @@
       /\bcontinue\s+from\s+here\b/i,
       /\b(?:tu\s+veux|veux-tu|souhaites-tu|est-ce\s+que\s+tu\s+veux)\s+que\s+j(?:e\s+(?:continue|poursuive|lance|fasse|corrige|modifie|passe|commence|cree|publie|commit|verifie|teste)|['’](?:applique|execute|enchaine|implemente|envoie))\b/i,
       /\b(?:want\s+me\s+to|would\s+you\s+like\s+me\s+to|shall\s+i|should\s+i)\s+(?:continue|proceed|go\s+ahead|apply|run|fix|implement|execute|start|commit|publish|test|verify)\b/i,
+      /\b(?:on\s+(?:continue|enchaine|passe\s+a\s+la\s+suite)|je\s+(?:continue|lance|poursuis|passe\s+a\s+la\s+suite)|pret\s+pour\s+la\s+suite)\s*\?/i,
+      /\b(?:shall\s+we\s+continue|ready\s+to\s+(?:continue|proceed)|ready\s+for\s+the\s+next\s+step|should\s+we\s+proceed)\s*\?/i,
+      /\b(?:tu\s+veux|veux-tu|souhaites-tu)\s+que\s+je\s+m['’]en\s+occupe\b/i,
+      /\bdis-moi\s+si\s+tu\s+veux\s+que\s+j(?:e\s+(?:continue|lance|fasse|corrige|passe|publie)|['’](?:applique|enchaine|implemente))\b/i,
+      /\blet\s+me\s+know\s+if\s+you\s+(?:want|would\s+like)\s+me\s+to\s+(?:continue|proceed|apply|run|fix|implement|go\s+ahead)\b/i,
       /\[REBOUND_CONTINUE\]/i,
     ];
     return patterns.some(re => re.test(ascii));
@@ -326,6 +333,7 @@
       p.textContent = text;
       el.appendChild(p);
       el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
       return true;
     }
     return false;
@@ -535,7 +543,7 @@
       if (!composer) return false;
       setEditableValue(composer, text);
       let sendBtn = null;
-      const deadline = Date.now() + 450;
+      const deadline = Date.now() + 700;
       while (Date.now() < deadline) {
         await new Promise(r => setTimeout(r, 35));
         sendBtn = this.findSendButton(root);
@@ -555,11 +563,46 @@
     },
   });
 
+  function formatPillSummary(st) {
+    const s = st || {};
+    const max = Number(s.maxConsecutive || DEFAULT_CONFIG.maxConsecutive);
+    const count = Number(s.consecutiveCount || 0);
+    if (!s.enabled) {
+      return {
+        label: 'Rebound · Auto OFF',
+        shortState: '',
+        quickAction: 'ON',
+        tooltip: s.statusReason ? `Auto-Continue OFF — ${s.statusReason}` : 'Auto-Continue OFF — click ON to enable',
+      };
+    }
+    const shortState = s.status === 'generating'
+      ? 'Live'
+      : s.status === 'waiting'
+        ? 'Check'
+        : s.status === 'sent'
+          ? 'Sent'
+          : s.status === 'done'
+            ? (s.statusReason === 'Task marked complete' ? 'Done' : 'Idle')
+            : 'Watch';
+    return {
+      label: `Rebound · Auto (${count}/${max})`,
+      shortState,
+      quickAction: 'STOP',
+      tooltip: s.statusReason
+        ? `Auto-Continue ON (${count}/${max}) — ${s.statusReason}`
+        : `Auto-Continue ON (${count}/${max})`,
+    };
+  }
+
   // ---- Browser Runtime & Floating Shadow DOM Cockpit (per-tab, OFF by default) ----
 
   function mountAutoContinueUI(adapter) {
-    if (window.__reboundAutoContinueMounted) return;
+    if (window.__reboundAutoContinueMounted && window.__reboundAutoContinueVersion === AUTOCONTINUE_VERSION) return;
+    if (typeof window.__reboundAutoContinueUnmount === 'function') {
+      try { window.__reboundAutoContinueUnmount(); } catch { /* ignore */ }
+    }
     window.__reboundAutoContinueMounted = true;
+    window.__reboundAutoContinueVersion = AUTOCONTINUE_VERSION;
 
     const state = {
       enabled: false, // Always starts OFF per tab
@@ -585,6 +628,7 @@
     let lastProcessedRaw = '';
     let settleTimer = null;
     let mutationTimer = null;
+    let watchTimer = null;
     let observer = null;
 
     function addLog(kind, label, ok) {
@@ -631,22 +675,35 @@
         observer.disconnect();
         observer = null;
       }
+      if (watchTimer) {
+        clearInterval(watchTimer);
+        watchTimer = null;
+      }
     }
 
     function connectObserver() {
-      if (observer) return;
-      const target = document.body || document.documentElement;
-      if (!target) return;
-      observer = new MutationObserver(muts => {
-        if (!state.enabled) return;
-        if (muts.every(m => m.target && host.contains(m.target))) return;
-        if (mutationTimer) clearTimeout(mutationTimer);
-        mutationTimer = setTimeout(() => {
-          mutationTimer = null;
+      if (!observer) {
+        const target = document.body || document.documentElement;
+        if (target) {
+          observer = new MutationObserver(muts => {
+            if (!state.enabled) return;
+            if (muts.every(m => m.target && host.contains(m.target))) return;
+            if (mutationTimer) clearTimeout(mutationTimer);
+            mutationTimer = setTimeout(() => {
+              mutationTimer = null;
+              evaluatePage().catch(() => {});
+            }, 160);
+          });
+          observer.observe(target, { childList: true, subtree: true, characterData: true });
+        }
+      }
+      if (!watchTimer) {
+        // Lightweight heartbeat ONLY while enabled: catches Stop->Send attribute flips and late buttons without observing attributes globally.
+        watchTimer = setInterval(() => {
+          if (!state.enabled) return;
           evaluatePage().catch(() => {});
-        }, 160);
-      });
-      observer.observe(target, { childList: true, subtree: true, characterData: true });
+        }, 850);
+      }
     }
 
     function setEnabled(next) {
@@ -806,7 +863,9 @@
         if (cleanText) seenTurnKeys.add(turnKey);
         if (decision.state === 'done') {
           state.status = 'done';
-          state.statusReason = decision.reason === 'explicit_completion' ? 'Task marked complete' : 'Turn complete';
+          state.statusReason = decision.reason === 'explicit_completion'
+            ? 'Task marked complete'
+            : 'Turn complete (no continue cue / button)';
           state.consecutiveCount = 0;
           state.consecutiveRetries = 0;
           addLog('done', state.statusReason, true);
@@ -905,25 +964,30 @@
     }
 
     // Reset counters when user manually sends a prompt
-    document.addEventListener('keydown', ev => {
+    const onDocKeydown = ev => {
       if (ev.isTrusted && ev.key === 'Enter' && !ev.shiftKey) {
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
         state.previousTexts = [];
       }
-    }, true);
-    document.addEventListener('click', ev => {
+    };
+    const onDocClick = ev => {
       if (ev.isTrusted && ev.target && ev.target.closest && ev.target.closest('button.send-button')) {
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
         state.previousTexts = [];
       }
-    }, true);
+    };
+    document.addEventListener('keydown', onDocKeydown, true);
+    document.addEventListener('click', onDocClick, true);
 
     // ---- Shadow DOM UI (pure DOM, zero innerHTML) ----
     const host = document.createElement('div');
     host.id = 'rebound-autocontinue-host';
     function mountHost() {
+      document.querySelectorAll('#rebound-autocontinue-host').forEach(el => {
+        if (el !== host) el.remove();
+      });
       if (host.isConnected) return;
       const root = document.documentElement || document.body;
       if (root) root.appendChild(host);
@@ -944,6 +1008,9 @@
       @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
       .stop-mini { background: #dc2626; color: #fff; border: 0; border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 700; cursor: pointer; }
       .stop-mini:hover { background: #b91c1c; }
+      .toggle-mini { background: #16a34a; color: #fff; border: 0; border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 700; cursor: pointer; }
+      .toggle-mini:hover { background: #15803d; }
+      .state-tag { color: #94a3b8; font-size: 11px; font-weight: 500; }
       .drawer { width: 340px; max-width: calc(100vw - 28px); max-height: 74vh; overflow-y: auto; background: #111620; border: 1px solid #273245; border-radius: 14px; box-shadow: 0 18px 44px rgba(0,0,0,0.55); padding: 12px; display: flex; flex-direction: column; gap: 9px; font-size: 12px; }
       .drawer[hidden] { display: none; }
       .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid #222c3c; padding-bottom: 7px; }
@@ -998,26 +1065,42 @@
           : state.status === 'stopped'
             ? 'warn'
             : 'on';
-      const pillLabel = !state.enabled
-        ? 'Rebound · Auto-continue OFF'
-        : `Rebound · Auto (${state.consecutiveCount}/${state.maxConsecutive})`;
-
+      const summary = formatPillSummary(state);
+      pill.title = summary.tooltip;
       pill.replaceChildren();
       const dot = document.createElement('span');
       dot.className = 'dot ' + dotCls;
       const lbl = document.createElement('span');
-      lbl.textContent = pillLabel;
+      lbl.textContent = summary.label;
       pill.append(dot, lbl);
+      if (summary.shortState) {
+        const tag = document.createElement('span');
+        tag.className = 'state-tag';
+        tag.textContent = '· ' + summary.shortState;
+        pill.append(tag);
+      }
       if (state.enabled) {
         const stopBtn = document.createElement('button');
         stopBtn.type = 'button';
         stopBtn.className = 'stop-mini';
         stopBtn.textContent = 'STOP';
+        stopBtn.title = 'Stop Auto-Continue immediately';
         stopBtn.addEventListener('click', ev => {
           ev.stopPropagation();
           stopNow('Stopped immediately by user', false);
         });
         pill.append(stopBtn);
+      } else {
+        const onBtn = document.createElement('button');
+        onBtn.type = 'button';
+        onBtn.className = 'toggle-mini';
+        onBtn.textContent = 'ON';
+        onBtn.title = 'Enable Auto-Continue on this tab';
+        onBtn.addEventListener('click', ev => {
+          ev.stopPropagation();
+          setEnabled(true);
+        });
+        pill.append(onBtn);
       }
 
       drawer.hidden = !state.drawerOpen;
@@ -1150,12 +1233,22 @@
     snapshotCurrentTurns();
     render();
     // Lightweight host re-mount guard only (zero DOM polling when disabled)
-    setInterval(() => {
+    const hostGuardTimer = setInterval(() => {
       mountHost();
       if (state.enabled && location.href !== state.lastUrl) {
         evaluatePage().catch(() => {});
       }
     }, 3000);
+
+    window.__reboundAutoContinueUnmount = () => {
+      clearTimers();
+      disconnectObserver();
+      clearInterval(hostGuardTimer);
+      document.removeEventListener('keydown', onDocKeydown, true);
+      document.removeEventListener('click', onDocClick, true);
+      if (host.isConnected) host.remove();
+      window.__reboundAutoContinueMounted = false;
+    };
   }
 
   function autoBoot() {
@@ -1171,6 +1264,7 @@
   }
 
   return {
+    AUTOCONTINUE_VERSION,
     DEFAULT_CONFIG,
     ADAPTERS,
     registerAdapter,
@@ -1185,6 +1279,7 @@
     isConfirmButtonLabel,
     classifyTurnState,
     buildContinuationPrompt,
+    formatPillSummary,
     autoBoot,
   };
 });

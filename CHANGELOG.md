@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.20.3] - 2026-12-08
+
+### Added & Fixed
+
+**Plain words**:
+- **Quick 1-Click `ON` / `STOP` Toggle on the Gemini Auto-Continue Pill**: you can now turn Auto-Continue **ON** directly from the floating pill (green `ON` button, symmetric to the red `STOP` button) without opening the drawer, and see the live short state (`Live`, `Check`, `Sent`, `Idle`, `Done`, `Watch`) + hover tooltip explaining why it waited or paused.
+- **Fixed Missed End-of-Stream & Broader Continuation Cues**: added a lightweight 850 ms heartbeat active **only while Auto-Continue is ON** so Stop-to-Send attribute changes and late confirmation buttons (`Yes, Please`) are never missed after streaming ends; added natural FR/EN continuation prompts (`On continue ?`, `Shall we continue?`, `Tu veux que je m'en occupe ?`) and clean hot-upgrade replacement of the injected widget on already-open tabs.
+
+**Technical**:
+- Updated `extensions/aistudio-bridge/autocontinue.js` (`AUTOCONTINUE_VERSION`, `formatPillSummary`, `.toggle-mini` `ON` button + `.state-tag` pill badge, enabled-only `watchTimer` heartbeat in `connectObserver`/`disconnectObserver`, `__reboundAutoContinueUnmount` hot-upgrade cleanup, extended `hasExplicitContinueCue`, and `change` event + 700 ms Send wait in `submitPrompt`) and `test-aistudio-bridge.js`.
+
 ## [3.20.2] - 2026-12-08
 
 ### Fixed

@@ -293,9 +293,26 @@ function freePort() {
     { isGenerating: false, lastTurnText: 'Patch is ready. Want me to apply the fix and run the tests now?' },
     { consecutiveCount: 0, maxConsecutive: 8 }
   );
+  const stFrShort = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: '\u00c9tape 1 termin\u00e9e. On continue ?' },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
+  const stEnShort = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: 'Step 1 done. Shall we continue?' },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
+  const stOpenChoice = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: '1. Option A\n2. Option B\nSur lequel veux-tu encha\u00eener ?' },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
+  const pillOff = AC.formatPillSummary({ enabled: false, maxConsecutive: 8 });
+  const pillIdle = AC.formatPillSummary({ enabled: true, status: 'done', statusReason: 'Turn complete (no continue cue / button)', consecutiveCount: 0, maxConsecutive: 8 });
+  const pillDone = AC.formatPillSummary({ enabled: true, status: 'done', statusReason: 'Task marked complete', consecutiveCount: 2, maxConsecutive: 8 });
+  const pillLive = AC.formatPillSummary({ enabled: true, status: 'generating', consecutiveCount: 1, maxConsecutive: 8 });
   ok(
-    'ReboundAutoContinue detects generating/continue/confirm/error/done/stagnation/limits & new-chat transition accurately',
+    'ReboundAutoContinue detects generating/continue/confirm/error/done/stagnation/limits, quick ON/STOP pill & new-chat transition accurately',
     AC.DEFAULT_CONFIG.enabled === false &&
+      Boolean(AC.AUTOCONTINUE_VERSION) &&
       Boolean(gemAdapter) &&
       gemAdapter.id === 'gemini' &&
       otherAdapter === null &&
@@ -306,6 +323,9 @@ function freePort() {
       stCue.action === 'send_prompt' &&
       stFrAsk.action === 'send_prompt' &&
       stEnAsk.action === 'send_prompt' &&
+      stFrShort.action === 'send_prompt' &&
+      stEnShort.action === 'send_prompt' &&
+      stOpenChoice.state === 'done' &&
       stChecklist.action === 'send_prompt' &&
       stFence.action === 'send_prompt' &&
       stDone.state === 'done' &&
@@ -313,6 +333,11 @@ function freePort() {
       stErrRetry.action === 'click_retry' &&
       stErrCap.action === 'stop' &&
       stMaxCap.state === 'limit_reached' &&
+      pillOff.quickAction === 'ON' &&
+      pillIdle.quickAction === 'STOP' &&
+      pillIdle.shortState === 'Idle' &&
+      pillDone.shortState === 'Done' &&
+      pillLive.shortState === 'Live' &&
       AC.isConfirmButtonLabel('Yes, Please', false) === true &&
       AC.isConfirmButtonLabel("Oui, s'il vous pla\u00eet", false) === true &&
       AC.isConfirmButtonLabel('Yes', false) === false &&
@@ -322,7 +347,7 @@ function freePort() {
       AC.isNewChatUrlTransition('https://gemini.google.com/app/abc123', 'https://gemini.google.com/app/def456') === false &&
       frPrompt.includes('relance auto #2') &&
       enPrompt.includes('auto-continue #2'),
-    JSON.stringify({ stGen, stBtn, stConfirm, stConfirmDone, stCue, stFrAsk, stEnAsk, stChecklist, stFence, stDone, stStag, stErrRetry, stErrCap, stMaxCap })
+    JSON.stringify({ stGen, stBtn, stConfirm, stConfirmDone, stCue, stFrAsk, stEnAsk, stFrShort, stEnShort, stOpenChoice, stChecklist, stFence, stDone, stStag, stErrRetry, stErrCap, stMaxCap, pillOff, pillIdle, pillDone, pillLive })
   );
 
   // 3d. AI Studio Power Suite (Profiles, Dynamic Thinking, Telemetry, Context Health, Compaction/Handoff, Native FC, Build/Live, Swarm)
