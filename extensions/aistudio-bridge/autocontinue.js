@@ -13,11 +13,12 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.20.9';
+  const AUTOCONTINUE_VERSION = '3.20.10';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
     autoAllow: true, // Auto-accept Allow / Autoriser tool permission prompts while enabled
+    promptPreset: 'general', // 'general' (neutral default) | 'dev' (tests/verification/commit)
     maxConsecutive: 8,
     maxRetries: 2,
     maxAutoAllows: 40,
@@ -338,21 +339,27 @@
     const custom = String((config && config.customPrompt) || '').trim();
     if (custom) return custom;
 
+    const preset = String((config && config.promptPreset) || DEFAULT_CONFIG.promptPreset).toLowerCase();
     const text = String((snapshot && snapshot.lastTurnText) || '');
-    const isFrench = /\b(etape|suite|termine|verification|fichier|continuer|reprendre|envoie|prochaine)\b/i.test(
+    const isFrench = /\b(etape|suite|termine|verification|fichier|continuer|reprendre|envoie|prochaine|reponse|section|partie|tableau|resume)\b/i.test(
       text.normalize ? text.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : text
     );
 
     if (hasUnclosedCodeFence(text)) {
       return isFrench
-        ? 'Continue exactement l\u00e0 o\u00f9 tu t\u2019es arr\u00eat\u00e9 pour terminer le bloc et poursuivre les \u00e9tapes restantes jusqu\u2019\u00e0 la v\u00e9rification finale. Quand tout est fini, conclus clairement par \u00ab Tout est termin\u00e9 \u00bb.'
-        : 'Continue right where you left off to finish the truncated block and complete the remaining steps through final verification. When fully done, state clearly "All done".';
+        ? 'Continue exactement l\u00e0 o\u00f9 tu t\u2019es arr\u00eat\u00e9 pour terminer le bloc et poursuivre les \u00e9tapes restantes. Quand tout est fini, conclus clairement par \u00ab Tout est termin\u00e9 \u00bb.'
+        : 'Continue right where you left off to finish the truncated block and complete the remaining steps. When fully done, state clearly "All done".';
     }
 
     const stepNum = Number(nextIndex || 1);
+    if (preset === 'dev') {
+      return isFrench
+        ? `Continue (relance auto #${stepNum}) : termine les \u00e9tapes restantes en cours (tests, v\u00e9rification, commit/livraison si pr\u00e9vu) sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait. D\u00e8s que la t\u00e2che est compl\u00e8tement termin\u00e9e, indique clairement \u00ab Tout est termin\u00e9 \u00bb.`
+        : `Continue (auto-continue #${stepNum}): complete the remaining steps in progress (tests, verification, commit/release if applicable) without repeating completed work. Once the task is fully finished, state clearly "All done".`;
+    }
     return isFrench
-      ? `Continue (relance auto #${stepNum}) : termine les \u00e9tapes restantes en cours (tests, v\u00e9rification, commit/livraison si pr\u00e9vu) sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait. D\u00e8s que la t\u00e2che est compl\u00e8tement termin\u00e9e, indique clairement \u00ab Tout est termin\u00e9 \u00bb.`
-      : `Continue (auto-continue #${stepNum}): complete the remaining steps in progress (tests, verification, commit/release if applicable) without repeating completed work. Once the task is fully finished, state clearly "All done".`;
+      ? `Continue (relance auto #${stepNum}) : poursuis exactement o\u00f9 tu t\u2019es arr\u00eat\u00e9 et termine les \u00e9tapes restantes sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait. D\u00e8s que tout est termin\u00e9, indique clairement \u00ab Tout est termin\u00e9 \u00bb.`
+      : `Continue (auto-continue #${stepNum}): pick up right where you left off and complete the remaining steps without repeating completed work. Once everything is finished, state clearly "All done".`;
   }
 
   function isStaleAutoContinueText(draftText, basePrompt, lastSubmittedPrompt) {
@@ -892,6 +899,7 @@
     const state = {
       enabled: false, // Always starts OFF per tab
       autoAllow: DEFAULT_CONFIG.autoAllow,
+      promptPreset: DEFAULT_CONFIG.promptPreset,
       maxConsecutive: DEFAULT_CONFIG.maxConsecutive,
       maxRetries: DEFAULT_CONFIG.maxRetries,
       maxAutoAllows: DEFAULT_CONFIG.maxAutoAllows,
@@ -1478,8 +1486,9 @@
       .btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
       .btn.danger { background: #dc2626; border-color: #ef4444; color: #fff; }
       .btn.sm { padding: 4px 8px; font-size: 11px; }
-      input[type="number"], textarea { background: #0b0f17; color: #e2e8f0; border: 1px solid #2a3548; border-radius: 7px; padding: 5px 7px; font-size: 11.5px; font-family: inherit; }
+      input[type="number"], select, textarea { background: #0b0f17; color: #e2e8f0; border: 1px solid #2a3548; border-radius: 7px; padding: 5px 7px; font-size: 11.5px; font-family: inherit; }
       input[type="number"] { width: 64px; }
+      select { max-width: 155px; }
       textarea { width: 100%; min-height: 52px; resize: vertical; }
       .muted { color: #94a3b8; font-size: 11px; }
       .log { display: flex; flex-direction: column; gap: 4px; max-height: 130px; overflow-y: auto; }
@@ -1669,6 +1678,27 @@
       });
       maxRow.append(maxLbl, maxInp);
       ctrl.append(maxRow);
+
+      const presetRow = document.createElement('div');
+      presetRow.className = 'row';
+      const presetLbl = document.createElement('span');
+      presetLbl.className = 'muted';
+      presetLbl.textContent = 'Default prompt style';
+      const presetSel = document.createElement('select');
+      const optGen = document.createElement('option');
+      optGen.value = 'general';
+      optGen.textContent = 'General (default)';
+      const optDev = document.createElement('option');
+      optDev.value = 'dev';
+      optDev.textContent = 'Dev / Code';
+      presetSel.append(optGen, optDev);
+      presetSel.value = state.promptPreset || 'general';
+      presetSel.addEventListener('change', () => {
+        state.promptPreset = presetSel.value === 'dev' ? 'dev' : 'general';
+        render();
+      });
+      presetRow.append(presetLbl, presetSel);
+      ctrl.append(presetRow);
 
       const prLbl = document.createElement('span');
       prLbl.className = 'muted';

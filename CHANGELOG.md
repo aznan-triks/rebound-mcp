@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.20.10] - 2026-12-08
+
+### Improved
+
+**Plain words**:
+- **Multi-Browser CDP Diagnostics & Gemini Web Visibility**: renamed the integration tab to **Google AI Studio & Gemini Web** and added a live multi-browser diagnostic card for all supported Chromium browsers (**Chrome, Brave, Edge, Vivaldi, Chromium**). Each browser displays **CDP ready** (with port) or **CDP off** along with a 1-click **Copy URL** button for its exact `chrome://` / `brave://` / `edge://` / `vivaldi://inspect/#remote-debugging` address. Attached tabs are now badged by service (**AI Studio** vs **Gemini Web**), and a 1-click **Open Gemini Web** button was added alongside Compare, Build, and Live.
+- **General-Purpose Default Auto-Continue Prompt + Optional Dev Preset**: changed the default Gemini Web Auto-Continue prompt to be neutral for any workflow (writing, research, analysis, or code) instead of assuming Git/tests/commits, and added a **Default prompt style** selector (`General (default)` | `Dev / Code`) in the cockpit drawer. Synced `extensions/aistudio-bridge/manifest.json` version to `3.20.10`.
+
+**Technical**:
+- Updated `interface/app.js` (`renderBrowserDiag`, `inspectUrlForBrowser`, service-badged `renderAttachedTabs`, `gemini` surface button), `interface/app.css` (`.aistudio-cdp-pill`, `.aistudio-inspect-url`, `.aistudio-tab-chips`, `.aistudio-tab-chip`, `.aistudio-win-prof.gemini`), `interface/textes.json` (FR/EN keys), `rust/src/aistudio.rs` (`open_surface_tab` `"gemini"` route), `extensions/aistudio-bridge/autocontinue.js` (`AUTOCONTINUE_VERSION` `3.20.10`, `promptPreset: 'general' | 'dev'`, drawer selector), `extensions/aistudio-bridge/manifest.json`, and `test-aistudio-bridge.js`.
+
 ## [3.20.9] - 2026-12-08
 
 ### Improved

@@ -6241,6 +6241,55 @@ body.geo-portrait .map-lbl { display: none; }
   margin: 2px 0 0 !important;
   font-size: 11.5px;
 }
+.aistudio-cdp-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.aistudio-cdp-pill.ready {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ok) 45%, transparent);
+}
+.aistudio-cdp-pill.off {
+  color: var(--attente);
+  background: color-mix(in srgb, var(--attente) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--attente) 42%, transparent);
+}
+.aistudio-inspect-url {
+  font-family: 'Cascadia Code', Consolas, monospace;
+  font-size: 11px;
+  color: var(--doux);
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--carte-fond) 80%, transparent);
+  border: 1px solid var(--carte-bord);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+.aistudio-tab-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.aistudio-tab-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px 3px 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fond) 60%, transparent);
+  border: 1px solid var(--carte-bord);
+  max-width: 100%;
+}
+.aistudio-win-prof.gemini {
+  background: color-mix(in srgb, #38bdf8 18%, var(--carte-fond));
+  border-color: color-mix(in srgb, #38bdf8 48%, var(--carte-bord));
+}
 .aistudio-power-box {
   margin-top: 8px;
   padding: 9px 10px;

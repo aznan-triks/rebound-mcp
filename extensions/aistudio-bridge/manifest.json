@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "rebound-mcp for Google AI Studio",
-  "version": "1.0.0",
-  "description": "Connect Google AI Studio directly to local rebound-mcp project folders in full-auto mode (zero proxy, zero API key).",
+  "name": "rebound-mcp for Google AI Studio & Gemini Web",
+  "version": "3.20.10",
+  "description": "Connect Google AI Studio and Gemini Web directly to local rebound-mcp project folders (Full Auto + Auto-Continue, zero API key).",
   "permissions": [
     "storage",
     "clipboardWrite"

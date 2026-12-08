@@ -9048,6 +9048,7 @@ async function ouvrirModalIntegrer() {
       const aaTxt = Object.assign(document.createElement('span'), { textContent: t('ui.integrate.aistudio_auto_approve_label') });
       aaWrap.append(aaCb, aaTxt);
       dOpts.append(bLbl, bSel, bRefWins, pWrap, aaWrap);
+      const dDiag = Object.assign(document.createElement('div'), { className: 'aistudio-wins aistudio-diag', hidden: true });
       const dWins = Object.assign(document.createElement('div'), { className: 'aistudio-wins', hidden: true });
       const dActions = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
       const bAttach = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.aistudio_attach_btn') });
@@ -9075,6 +9076,7 @@ async function ouvrirModalIntegrer() {
         return b;
       };
       pwrSurfs.append(
+        mkSurfBtn('gemini', 'ui.integrate.aistudio_open_gemini'),
         mkSurfBtn('compare', 'ui.integrate.aistudio_open_compare'),
         mkSurfBtn('build', 'ui.integrate.aistudio_open_build'),
         mkSurfBtn('live', 'ui.integrate.aistudio_open_live')
@@ -9123,22 +9125,132 @@ async function ouvrirModalIntegrer() {
         } finally { bSwarmStop.disabled = false; }
       });
 
-      directCard.append(dTop, dDesc, dOpts, dWins, dActions, pwrBox, dErr);
+      directCard.append(dTop, dDesc, dOpts, dDiag, dWins, dActions, pwrBox, dErr);
+
+      const inspectUrlForBrowser = (fam) => {
+        if (fam === 'brave') return 'brave://inspect/#remote-debugging';
+        if (fam === 'edge') return 'edge://inspect/#remote-debugging';
+        if (fam === 'vivaldi') return 'vivaldi://inspect/#remote-debugging';
+        return 'chrome://inspect/#remote-debugging';
+      };
+
+      const renderBrowserDiag = (st) => {
+        const installed = Array.isArray(st.installedBrowsers) ? st.installedBrowsers : [];
+        const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
+        const seenFam = new Set();
+        const rows = [];
+        for (const b of installed) {
+          const fam = normalizeBrowserFamily(b.id || b.name);
+          if (!fam || seenFam.has(fam)) continue;
+          seenFam.add(fam);
+          const liveHit = det.find(d => normalizeBrowserFamily(d.browser) === fam);
+          rows.push({
+            name: b.name || fam,
+            fam,
+            ready: Boolean(liveHit),
+            port: liveHit ? liveHit.port : 0,
+            inspectUrl: inspectUrlForBrowser(fam),
+          });
+        }
+        for (const d of det) {
+          const fam = normalizeBrowserFamily(d.browser);
+          if (fam && seenFam.has(fam)) continue;
+          if (fam) seenFam.add(fam);
+          rows.push({
+            name: d.browser || 'Browser',
+            fam: fam || 'chrome',
+            ready: true,
+            port: d.port || 0,
+            inspectUrl: inspectUrlForBrowser(fam || 'chrome'),
+          });
+        }
+        dDiag.hidden = false;
+        dDiag.replaceChildren();
+        const hdr = Object.assign(document.createElement('div'), {
+          className: 'aistudio-wins-hdr',
+          textContent: t('ui.integrate.aistudio_diag_title'),
+        });
+        dDiag.append(hdr);
+        if (!rows.length) {
+          dDiag.append(Object.assign(document.createElement('p'), {
+            className: 'aide doux aistudio-win-note',
+            textContent: t('ui.integrate.aistudio_diag_none'),
+          }));
+          return;
+        }
+        let hasInactive = false;
+        for (const row of rows) {
+          const line = Object.assign(document.createElement('div'), { className: 'aistudio-win-row' });
+          const info = Object.assign(document.createElement('div'), { className: 'aistudio-win-info' });
+          const nameEl = Object.assign(document.createElement('strong'), { className: 'aistudio-win-title', textContent: row.name });
+          const badge = Object.assign(document.createElement('span'), {
+            className: 'aistudio-cdp-pill ' + (row.ready ? 'ready' : 'off'),
+            textContent: row.ready
+              ? t('ui.integrate.aistudio_cdp_ready') + (row.port ? ' :' + row.port : '')
+              : t('ui.integrate.aistudio_cdp_off'),
+          });
+          info.append(nameEl, badge);
+          line.append(info);
+          if (!row.ready) {
+            hasInactive = true;
+            const urlCode = Object.assign(document.createElement('code'), {
+              className: 'aistudio-inspect-url',
+              textContent: row.inspectUrl,
+            });
+            const bCopyUrl = Object.assign(document.createElement('button'), {
+              type: 'button',
+              className: 'mini-btn',
+              textContent: t('ui.integrate.aistudio_copy_inspect'),
+            });
+            bCopyUrl.addEventListener('click', () => copyText(row.inspectUrl, bCopyUrl));
+            line.append(urlCode, bCopyUrl);
+          }
+          dDiag.append(line);
+        }
+        if (hasInactive) {
+          dDiag.append(Object.assign(document.createElement('p'), {
+            className: 'aide doux aistudio-win-note',
+            textContent: t('ui.integrate.aistudio_diag_help'),
+          }));
+        }
+      };
 
       const renderAttachedTabs = (st) => {
         const tabs = Array.isArray(st.attachedTabList) ? st.attachedTabList : [];
-        if (!st.connected || !tabs.length) {
+        if (!st.connected) {
           dWins.hidden = true;
           dWins.replaceChildren();
           return;
         }
         dWins.hidden = false;
         dWins.replaceChildren();
-        const tNote = Object.assign(document.createElement('p'), {
-          className: 'aide doux aistudio-win-note',
-          textContent: t('ui.integrate.aistudio_attached_tabs_label') + ' ' + tabs.map(x => x.title || 'Google AI Studio').join(' · '),
+        if (!tabs.length) {
+          dWins.append(Object.assign(document.createElement('p'), {
+            className: 'aide doux aistudio-win-note',
+            textContent: t('ui.integrate.aistudio_no_tabs_hint'),
+          }));
+          return;
+        }
+        const hdr = Object.assign(document.createElement('div'), {
+          className: 'aistudio-wins-hdr',
+          textContent: t('ui.integrate.aistudio_attached_tabs_label'),
         });
-        dWins.append(tNote);
+        const list = Object.assign(document.createElement('div'), { className: 'aistudio-tab-chips' });
+        for (const tab of tabs) {
+          const isGemini = /gemini\.google\.com/i.test(String(tab.url || ''));
+          const chip = Object.assign(document.createElement('span'), { className: 'aistudio-tab-chip' });
+          const kind = Object.assign(document.createElement('span'), {
+            className: 'aistudio-win-prof ' + (isGemini ? 'gemini' : 'aistudio'),
+            textContent: isGemini ? 'Gemini Web' : 'AI Studio',
+          });
+          const ttl = Object.assign(document.createElement('span'), {
+            className: 'aistudio-win-title',
+            textContent: tab.title || (isGemini ? 'Gemini Web' : 'Google AI Studio'),
+          });
+          chip.append(kind, ttl);
+          list.append(chip);
+        }
+        dWins.append(hdr, list);
       };
 
       const normalizeBrowserFamily = (name) => {
@@ -9191,6 +9303,7 @@ async function ouvrirModalIntegrer() {
       const paintStatus = (st) => {
         if (!st) return;
         syncBrowserSelect(st);
+        renderBrowserDiag(st);
         renderAttachedTabs(st);
         pwrBox.hidden = !st.connected;
         if (st.connected) {

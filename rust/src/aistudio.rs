@@ -3349,6 +3349,7 @@ impl AiStudioManager {
             "compare" => format!("https://{AISTUDIO_HOST}/prompts/new_chat?compare=true"),
             "build" | "apps" => format!("https://{AISTUDIO_HOST}/apps"),
             "live" => format!("https://{AISTUDIO_HOST}/live"),
+            "gemini" => format!("https://{GEMINI_WEB_HOST}/app"),
             _ => aistudio_new_chat_url(),
         };
         let (rtx, rrx) = tokio::sync::oneshot::channel();

@@ -305,6 +305,8 @@ function freePort() {
   const mergedEmpty = AC.mergePromptWithComposerDraft(frPrompt, '   ', '');
   const mergedStale = AC.mergePromptWithComposerDraft(frPrompt, frPrompt, frPrompt);
   const mergedStalePrev = AC.mergePromptWithComposerDraft(enPrompt, 'Continue (relance auto #1) : termine les etapes.', '');
+  const frDevPrompt = AC.buildContinuationPrompt({ lastTurnText: '\u00c9tape 1 termin\u00e9e.' }, { promptPreset: 'dev' }, 2);
+  const enDevPrompt = AC.buildContinuationPrompt({ lastTurnText: 'Step 1 done.' }, { promptPreset: 'dev' }, 2);
   const stFrRemaining = AC.classifyTurnState(
     {
       isGenerating: false,
@@ -421,7 +423,11 @@ function freePort() {
       AC.isNewChatUrlTransition('https://gemini.google.com/app', 'https://gemini.google.com/app/abc123') === true &&
       AC.isNewChatUrlTransition('https://gemini.google.com/app/abc123', 'https://gemini.google.com/app/def456') === false &&
       frPrompt.includes('relance auto #2') &&
-      enPrompt.includes('auto-continue #2'),
+      !frPrompt.includes('commit') &&
+      enPrompt.includes('auto-continue #2') &&
+      !enPrompt.includes('commit') &&
+      frDevPrompt.includes('commit/livraison') &&
+      enDevPrompt.includes('commit/release'),
     JSON.stringify({ stGen, stAllowMidTurn, stAllowOff, stAllowCap, stBtn, stConfirm, stConfirmDone, stCue, stFrAsk, stEnAsk, stFrShort, stEnShort, stOpenChoice, stChecklist, stFence, stDone, stStag, stErrRetry, stErrCap, stMaxCap, pillOff, pillIdle, pillDone, pillLive, pillAllow })
   );
 
