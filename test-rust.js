@@ -629,10 +629,35 @@ async function call(name, args, sessionId = '') {
     JSON.stringify({ rustExtInit: rustExtInit.status, rustWebBlocked: rustWebBlocked.status, rustAdminBlocked: rustAdminBlocked.status })
   );
   const aiStudioStatus = await fetch(`${uiBase}/api/aistudio/status`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const aiStudioPrefsRes = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'aistudio-prefs', browser: 'brave', persistent: true, autoApproveCdpPrompt: true }),
+  }).then(r => r.json());
+  const aiStudioPrefsReset = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'aistudio-prefs', browser: 'auto', persistent: false, autoApproveCdpPrompt: false }),
+  }).then(r => r.json());
   ok(
-    'UI /api/aistudio/status reports zero-extension CDP bridge state and detectedBrowsers array',
-    aiStudioStatus && aiStudioStatus.phase === 'idle' && aiStudioStatus.connected === false && Array.isArray(aiStudioStatus.detectedBrowsers),
-    JSON.stringify(aiStudioStatus)
+    'UI /api/aistudio/status reports zero-extension CDP bridge state, installedBrowsers & persists target browser/persistent/autoApproveCdpPrompt prefs',
+    aiStudioStatus &&
+      aiStudioStatus.phase === 'idle' &&
+      aiStudioStatus.connected === false &&
+      Array.isArray(aiStudioStatus.detectedBrowsers) &&
+      Array.isArray(aiStudioStatus.installedBrowsers) &&
+      aiStudioPrefsRes &&
+      aiStudioPrefsRes.ok === true &&
+      aiStudioPrefsRes.status &&
+      aiStudioPrefsRes.status.selectedBrowser === 'brave' &&
+      aiStudioPrefsRes.status.persistent === true &&
+      aiStudioPrefsRes.status.autoApproveCdpPrompt === true &&
+      aiStudioPrefsReset &&
+      aiStudioPrefsReset.status &&
+      aiStudioPrefsReset.status.selectedBrowser === 'auto' &&
+      aiStudioPrefsReset.status.persistent === false &&
+      aiStudioPrefsReset.status.autoApproveCdpPrompt === false,
+    JSON.stringify({ aiStudioStatus, aiStudioPrefsRes, aiStudioPrefsReset })
   );
   // Config/data directory API + Debug mode API (with token redaction)
   const dataDirGet = await fetch(`${uiBase}/api/data-dir`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
@@ -1143,6 +1168,49 @@ async function call(name, args, sessionId = '') {
   await fetch(`${B}/api/access-requests/decide`, { method: 'POST', headers: { ...admHdr, 'Content-Type': 'application/json' }, body: JSON.stringify({ id: reqRo.requestId, decision: 'session' }) });
   const wKanban = await call('write_file', { path: 'KANBAN.md', content: 'updated-kanban\n' }, s1);
   ok('session-approved read_only_override allows writing protected file', /Wrote KANBAN\.md/.test(wKanban), wKanban);
+
+  // Smart auto-approve requests: safe mode approves safe folders & drains pending read-only ext_tool, keeps write/ad-hoc/read_only_override manual; session mode approves all non-blocked
+  const autoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-autodir-'));
+  fs.writeFileSync(path.join(autoDir, 'auto.txt'), 'auto-folder-ok');
+  const pendingReadTool = JSON.parse(await call('request_access', { kind: 'ext_tool', target: 'demo/list_items', reason: 'inspect items' }, s1));
+  const pendingWriteTool = JSON.parse(await call('request_access', { kind: 'ext_tool', target: 'demo/delete_item', reason: 'delete item' }, s1));
+  const setSafeRes = await (await fetch(`${B}/api/settings`, {
+    method: 'POST',
+    headers: { ...admHdr, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ autoApproveRequests: 'safe', persist: false }),
+  })).json();
+  const chkReadAfterSafe = JSON.parse(await call('check_access_request', { id: pendingReadTool.requestId }, s1));
+  const chkWriteAfterSafe = JSON.parse(await call('check_access_request', { id: pendingWriteTool.requestId }, s1));
+  const autoFolderRes = JSON.parse(await call('request_access', { kind: 'folder', target: autoDir, reason: 'reference docs' }, s1));
+  const autoAdhocTaskRes = JSON.parse(await call('request_access', { kind: 'task', target: 'adhoc-test', program: 'node', args: ['-v'], reason: 'check node' }, s1));
+  const setSessRes = await (await fetch(`${B}/api/settings`, {
+    method: 'POST',
+    headers: { ...admHdr, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ autoApproveRequests: 'session', persist: false }),
+  })).json();
+  const chkWriteAfterSess = JSON.parse(await call('check_access_request', { id: pendingWriteTool.requestId }, s1));
+  const chkTaskAfterSess = JSON.parse(await call('check_access_request', { id: autoAdhocTaskRes.requestId }, s1));
+  await fetch(`${B}/api/settings`, {
+    method: 'POST',
+    headers: { ...admHdr, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ autoApproveRequests: 'off', persist: false }),
+  });
+  ok(
+    'autoApproveRequests: safe mode drains read-only & approves safe folder while holding writes/ad-hoc; session mode approves remaining',
+    pendingReadTool.status === 'pending' &&
+      setSafeRes.autoApproveRequests === 'safe' &&
+      setSafeRes.autoApprovedPending === 1 &&
+      chkReadAfterSafe.status === 'approved_session' &&
+      chkWriteAfterSafe.status === 'pending' &&
+      autoFolderRes.status === 'approved_session' &&
+      autoFolderRes.autoApproved === true &&
+      autoAdhocTaskRes.status === 'pending' &&
+      setSessRes.autoApproveRequests === 'session' &&
+      chkWriteAfterSess.status === 'approved_session' &&
+      chkTaskAfterSess.status === 'approved_session',
+    JSON.stringify({ setSafeRes, chkReadAfterSafe, chkWriteAfterSafe, autoFolderRes, autoAdhocTaskRes, setSessRes, chkWriteAfterSess, chkTaskAfterSess })
+  );
+  rmTemp(autoDir);
 
   // Harness features: idempotency_key, get_recent_calls, postToolHook, apply_patch, plan_manage, resources/read, parameterized run_task, external MCP hub (ext_search / ext_call)
   const wIdem1 = await call('write_file', { path: 'idem.txt', content: 'v1\n', idempotency_key: 'k-idem-1' }, s1);

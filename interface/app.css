@@ -1754,7 +1754,7 @@ body.en-veille *, body.en-veille *::before, body.en-veille *::after {
 .n { color: var(--code-nombre, #f78c6c); }
 .c { color: var(--code-commentaire, var(--doux)); font-style: italic; }
 
-/* Living Studio: active pane focus + autonomous Gemini cursor + click ripples */
+/* Living Studio: active pane focus + autonomous AI agent cursor + click ripples */
 .pane-focus {
   border-color: color-mix(in srgb, var(--pane-c, var(--champ-focus)) 72%, var(--champ-bord)) !important;
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--pane-c, var(--champ-focus)) 36%, transparent), 0 0 16px color-mix(in srgb, var(--pane-c, var(--champ-focus)) 12%, transparent);

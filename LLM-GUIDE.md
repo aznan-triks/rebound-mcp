@@ -33,8 +33,8 @@ Follow setup steps in order. Verify every **Done when** check by reading real co
 
 ### Step 0 — Verify Web AI Client Eligibility (Before Installing)
 
-- **Gemini Web (`gemini.google.com`):** custom connectors require a personal Google account (not school/work), 18+, language set to English (`myaccount.google.com/language`), Gemini activity enabled (`myactivity.google.com/product/gemini`), and may be limited to the United States. Ask the owner (preferably on a secondary/non-essential account) to open `https://gemini.google.com/customize/connectors` and confirm an "Add custom app" / "Add connector" button is visible. If missing, stop and inform the owner.
-- **Other supported clients:** Claude.ai, ChatGPT, Mistral Le Chat, Perplexity, Cursor, VS Code. `rebound-mcp` supports Streamable HTTP (`2025-11-25` / `2025-06-18`), `HEAD` probes, `POST` SSE streaming, `x-api-key`, and legacy SSE (`/sse/<token>`).
+- **Supported clients (multi-client MCP):** **Claude.ai**, **Claude Desktop**, **Claude Code**, **Gemini Web**, **Google AI Studio**, **Gemini CLI**, **ChatGPT**, **Mistral Le Chat**, **Perplexity**, **Cursor**, **VS Code**, and **Codex**. `rebound-mcp` supports Streamable HTTP (`2025-11-25` / `2025-06-18`), `HEAD` probes, `POST` SSE streaming, `x-api-key`, and legacy SSE (`/sse/<token>`).
+- **Gemini Web (`gemini.google.com`) note:** if the owner specifically plans to use Gemini Web, custom connectors require a personal Google account (not school/work), 18+, language set to English (`myaccount.google.com/language`), Gemini activity enabled (`myactivity.google.com/product/gemini`), and may be limited to the United States. Ask the owner (preferably on a secondary/non-essential account) to open `https://gemini.google.com/customize/connectors` and confirm an "Add custom app" / "Add connector" button is visible. If missing, suggest another client (Claude.ai, ChatGPT, Cursor, VS Code, Google AI Studio bridge) or inform the owner.
 
 **Done when:** the owner confirms their target AI client allows adding a custom MCP connector.
 
@@ -298,7 +298,7 @@ When a user delegates work inside a project exposed through `rebound-mcp`, follo
 | Symptom | Likely Cause | Fix |
 | :--- | :--- | :--- |
 | Web AI cannot reach `.ts.net` URL | Initial Funnel DNS propagation or server stopped | Wait up to 10 min on a brand-new tailnet; otherwise verify the server/sandbox is running and re-paste the URL in the connector. |
-| Starting a 2nd folder disconnects an active Gemini session | Tailscale Funnel collision on default port 443 | Use `--path-slug <slug>` (or permanent folders in the UI) or a separate Funnel port (e.g., `8443`). |
+| Starting a 2nd folder disconnects an active web AI session | Tailscale Funnel collision on default port 443 | Use `--path-slug <slug>` (or permanent folders in the UI) or a separate Funnel port (e.g., `8443`). |
 | `cloudflared rejected: invalid signature` (Windows) | Corrupted or unsigned `cloudflared.exe` | Delete `%USERPROFILE%\.easy-mcp\bin\cloudflared.exe` and restart to re-download a signed binary. |
 | `Resolve-DnsName pkgs.tailscale.com` returns `0.0.0.0` | Network DNS filter (Pi-hole, AdGuard, parental control) | Ask the owner to allow `tailscale.com` in their DNS filter. |
 | `edit_file` fails (`old_text not found`) | Line drift or whitespace mismatch | Read the numbered snippet returned by `closest_line_hint` or switch to `apply_patch`. |

@@ -822,6 +822,18 @@ pub fn current_trust_mode_for_project(project_root: &Path) -> String {
     fresh
 }
 
+pub fn normalize_auto_approve_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "safe" | "smart" => "safe".to_string(),
+        "session" | "all" | "auto" => "session".to_string(),
+        _ => "off".to_string(),
+    }
+}
+
+fn default_auto_approve() -> String {
+    "off".to_string()
+}
+
 pub fn save_config_patch(patch: Map<String, Value>) -> Result<()> {
     let path = config_file();
     if let Some(parent) = path.parent() {
@@ -829,7 +841,11 @@ pub fn save_config_patch(patch: Map<String, Value>) -> Result<()> {
     }
     let mut current = load_config();
     for (k, v) in patch {
-        current.insert(k, v);
+        if k.contains('.') {
+            set_nested_value(&mut current, &k, v);
+        } else {
+            current.insert(k, v);
+        }
     }
     let json = serde_json::to_string_pretty(&Value::Object(current))? + "\n";
     write_atomic(&path, json.as_bytes(), false)?;
@@ -1161,6 +1177,8 @@ pub struct RulesConfig {
     pub allow_secret_files: bool,
     #[serde(default)]
     pub allow_unsafe_host_git: bool,
+    #[serde(default = "default_auto_approve")]
+    pub auto_approve_requests: String,
     #[serde(default = "default_true")]
     pub auto_discover_skills: bool,
     #[serde(default)]
@@ -1195,6 +1213,7 @@ impl Default for RulesConfig {
             block_unsafe_git: true,
             allow_secret_files: false,
             allow_unsafe_host_git: false,
+            auto_approve_requests: "off".to_string(),
             auto_discover_skills: true,
             skill_dirs: Vec::new(),
             auto_discover_mcp: true,
@@ -1229,6 +1248,7 @@ fn parse_rules_value(raw_val: Option<Value>) -> RulesConfig {
     cfg.blocked_commands = clean_rule_list(cfg.blocked_commands);
     cfg.skill_dirs = clean_rule_list(cfg.skill_dirs);
     cfg.mcp_config_files = clean_rule_list(cfg.mcp_config_files);
+    cfg.auto_approve_requests = normalize_auto_approve_mode(&cfg.auto_approve_requests);
     cfg.extra_instructions = cfg.extra_instructions.trim().to_string();
     cfg.instructions_file = cfg.instructions_file.trim().to_string();
     cfg.pre_tool_hook = cfg.pre_tool_hook.trim().to_string();

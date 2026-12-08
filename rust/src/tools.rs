@@ -191,6 +191,227 @@ impl AccessStore {
         }
         Some(cloned)
     }
+
+    pub fn decide_auto_session(
+        &mut self,
+        id: &str,
+        note: &str,
+        project_root: &Path,
+        safe_mode: bool,
+    ) -> Option<AccessRequest> {
+        let updated = self.decide(id, "session", note, project_root)?;
+        if safe_mode && updated.kind == "ext_server" {
+            if let Some(cfg) = self.approved_ext_servers.get_mut(updated.target.trim()) {
+                cfg.policy = "ask".to_string();
+            }
+        }
+        Some(updated)
+    }
+
+    pub fn drain_auto_approvable(
+        &mut self,
+        mode: &str,
+        project_root: &Path,
+        rules: &crate::config::RulesConfig,
+    ) -> Vec<AccessRequest> {
+        let norm = crate::config::normalize_auto_approve_mode(mode);
+        if norm == "off" {
+            return Vec::new();
+        }
+        let safe_mode = norm == "safe";
+        let candidates: Vec<(String, &'static str)> = self
+            .requests
+            .iter()
+            .filter(|r| r.status == "pending")
+            .filter_map(|r| {
+                let is_declared_task = r.kind == "task"
+                    && rules
+                        .tasks
+                        .iter()
+                        .any(|t| t.name == r.target && (r.program.is_empty() || t.program == r.program));
+                should_auto_approve_request(&norm, &r.kind, &r.target, project_root, rules, is_declared_task)
+                    .map(|note| (r.id.clone(), note))
+            })
+            .collect();
+        let mut approved = Vec::new();
+        for (id, note) in candidates {
+            if let Some(req) = self.decide_auto_session(&id, note, project_root, safe_mode) {
+                approved.push(req);
+            }
+        }
+        approved
+    }
+}
+
+fn is_sensitive_folder_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let pb = PathBuf::from(trimmed);
+    let canon = fs::canonicalize(&pb).unwrap_or(pb);
+    let norm = display_path(&canon)
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if norm.is_empty() || norm == "/" || (norm.len() == 2 && norm.ends_with(':')) {
+        return true;
+    }
+    let home_norm = display_path(&crate::config::user_home())
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if !home_norm.is_empty() && norm == home_norm {
+        return true;
+    }
+    let sensitive_prefixes = [
+        "c:/windows",
+        "c:/program files",
+        "c:/program files (x86)",
+        "c:/programdata",
+        "/etc",
+        "/root",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/boot",
+        "/var/run",
+        "/private/etc",
+        "/system",
+        "/library/keychains",
+    ];
+    for pref in sensitive_prefixes {
+        if norm == pref || norm.starts_with(&format!("{pref}/")) {
+            return true;
+        }
+    }
+    let sensitive_segments = [
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".docker",
+        ".azure",
+        ".gcp",
+        ".easy-mcp",
+        "rebound-mcp",
+        "credentials",
+        "keychains",
+    ];
+    for seg in norm.split('/') {
+        if sensitive_segments.contains(&seg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_read_only_ext_tool_name(target: &str) -> bool {
+    let tool = target
+        .rsplit_once('/')
+        .map(|(_, t)| t)
+        .unwrap_or(target)
+        .trim()
+        .to_ascii_lowercase();
+    if tool.is_empty() {
+        return false;
+    }
+    let write_tokens = [
+        "write", "edit", "delete", "remove", "unlink", "create", "update", "modify",
+        "insert", "append", "patch", "replace", "rename", "move", "copy", "mkdir",
+        "exec", "execute", "run", "eval", "shell", "command", "spawn", "kill", "stop",
+        "start", "restart", "click", "type", "press", "drag", "scroll", "hover",
+        "navigate", "submit", "fill", "upload", "send", "post", "put", "commit",
+        "push", "merge", "reset", "checkout", "install", "uninstall", "clear", "drop",
+        "truncate", "set_", "add_", "close", "open_", "launch", "grant", "revoke",
+    ];
+    for tok in write_tokens {
+        if tool.contains(tok) {
+            return false;
+        }
+    }
+    let read_prefixes = [
+        "get_", "list_", "read_", "search_", "find_", "query_", "inspect_", "describe_",
+        "fetch_", "show_", "check_", "count_", "view_", "lookup_", "resolve_", "scan_",
+        "capture_", "take_screenshot", "screenshot", "snapshot", "status", "info",
+        "version", "ping", "health", "help", "schema", "ls", "dir", "tree", "cat",
+        "diff", "log", "stat", "console", "network", "dom", "a11y", "accessibility",
+        "browser_snapshot", "browser_console", "browser_network", "browser_tabs",
+        "get", "list", "read", "search", "find",
+    ];
+    read_prefixes.iter().any(|p| tool == *p || tool.starts_with(p))
+}
+
+pub fn should_auto_approve_request(
+    mode: &str,
+    kind: &str,
+    target: &str,
+    project_root: &Path,
+    rules: &crate::config::RulesConfig,
+    is_declared_task: bool,
+) -> Option<&'static str> {
+    let norm = crate::config::normalize_auto_approve_mode(mode);
+    if norm == "off" {
+        return None;
+    }
+    let safe = norm == "safe";
+    match kind {
+        "folder" => {
+            if target.trim().is_empty() {
+                return None;
+            }
+            let pb = PathBuf::from(target.trim());
+            if is_path_blocked_by_rules(rules, target.trim(), &pb) {
+                return None;
+            }
+            if safe && is_sensitive_folder_path(target) {
+                return None;
+            }
+            Some(if safe {
+                "Auto-approved read-only folder (safe mode)"
+            } else {
+                "Auto-approved read-only folder (session mode)"
+            })
+        }
+        "ext_server" => Some(if safe {
+            "Auto-approved local MCP server discovery (safe mode; write tools still ask)"
+        } else {
+            "Auto-approved local MCP server (session mode)"
+        }),
+        "ext_tool" => {
+            if safe {
+                if is_read_only_ext_tool_name(target) {
+                    Some("Auto-approved read-only external tool (safe mode)")
+                } else {
+                    None
+                }
+            } else {
+                Some("Auto-approved external tool (session mode)")
+            }
+        }
+        "task" => {
+            if safe {
+                if is_declared_task {
+                    Some("Auto-approved declared project task (safe mode)")
+                } else {
+                    None
+                }
+            } else {
+                Some("Auto-approved task (session mode)")
+            }
+        }
+        "read_only_override" => {
+            if safe {
+                return None;
+            }
+            let t = target.trim();
+            if t.is_empty() || is_path_blocked_by_rules(rules, t, &project_root.join(t)) {
+                return None;
+            }
+            Some("Auto-approved read-only file override (session mode)")
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -200,6 +421,7 @@ pub struct ToolContext {
     pub disable_shell: Arc<RwLock<bool>>,
     pub skip_jail: Arc<RwLock<bool>>,
     pub allow_private_network: Arc<RwLock<bool>>,
+    pub auto_approve_override: Arc<RwLock<Option<String>>>,
     pub trust_mode_override: Option<String>,
     pub sandbox: Option<SandboxSpec>,
     pub sandbox_dir: String,
@@ -228,6 +450,18 @@ impl ToolContext {
         }
         let root = self.project_root.read().unwrap().clone();
         crate::config::current_trust_mode_for_project(&root)
+    }
+
+    pub fn active_auto_approve_mode(&self, rules: &crate::config::RulesConfig) -> String {
+        if let Ok(env_v) = std::env::var("EASY_MCP_AUTO_APPROVE") {
+            if !env_v.trim().is_empty() {
+                return crate::config::normalize_auto_approve_mode(&env_v);
+            }
+        }
+        if let Some(ref ov) = *self.auto_approve_override.read().unwrap() {
+            return crate::config::normalize_auto_approve_mode(ov);
+        }
+        crate::config::normalize_auto_approve_mode(&rules.auto_approve_requests)
     }
 
     pub fn current_read_only_folders(&self) -> Arc<HashMap<String, PathBuf>> {
@@ -2745,19 +2979,40 @@ async fn execute_single_tool(
                 disable_shell,
             )?;
             if !is_approved {
-                let req = ctx.access.lock().unwrap().add_request(
+                let auto_mode = ctx.active_auto_approve_mode(&rules);
+                if let Some(auto_note) = should_auto_approve_request(
+                    &auto_mode,
                     "task",
                     &task.name,
-                    &format!("Run declared task '{}'", task.name),
-                    &task.program,
-                    task.args.clone(),
-                    session_id,
-                );
-                return Ok(json!({
-                    "status": "pending",
-                    "requestId": req.id,
-                    "message": "Task requires user approval in the rebound-mcp UI. Call check_access_request(id) after approval, then run_task again."
-                }).to_string());
+                    &root,
+                    &rules,
+                    true,
+                ) {
+                    let mut g = ctx.access.lock().unwrap();
+                    let req = g.add_request(
+                        "task",
+                        &task.name,
+                        &format!("Run declared task '{}'", task.name),
+                        &task.program,
+                        task.args.clone(),
+                        session_id,
+                    );
+                    g.decide_auto_session(&req.id, auto_note, &root, auto_mode == "safe");
+                } else {
+                    let req = ctx.access.lock().unwrap().add_request(
+                        "task",
+                        &task.name,
+                        &format!("Run declared task '{}'", task.name),
+                        &task.program,
+                        task.args.clone(),
+                        session_id,
+                    );
+                    return Ok(json!({
+                        "status": "pending",
+                        "requestId": req.id,
+                        "message": "Task requires user approval in the rebound-mcp UI. Call check_access_request(id) after approval, then run_task again."
+                    }).to_string());
+                }
             }
             let hook_note = run_pre_tool_hook(
                 &rules.pre_tool_hook,
@@ -2814,7 +3069,7 @@ async fn execute_single_tool(
                 .get("refresh")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let (approved_tools, approved_servers) = {
+            let (approved_tools, mut approved_servers) = {
                 let g = ctx.access.lock().unwrap();
                 (g.approved_ext_tools.clone(), g.approved_ext_servers.clone())
             };
@@ -2832,29 +3087,54 @@ async fn execute_single_tool(
                         } else {
                             d.config.command.clone()
                         };
-                        let req = {
+                        let auto_mode = ctx.active_auto_approve_mode(&rules);
+                        if let Some(auto_note) = should_auto_approve_request(
+                            &auto_mode,
+                            "ext_server",
+                            &d.name,
+                            &base_root,
+                            &rules,
+                            false,
+                        ) {
                             let mut g = ctx.access.lock().unwrap();
                             g.pending_ext_servers.insert(d.name.clone(), d.config.clone());
-                            g.add_request(
+                            let req = g.add_request(
                                 "ext_server",
                                 &d.name,
                                 &format!("Connect to discovered MCP server '{}' ({})", d.name, d.harness),
                                 &cmd_preview,
                                 d.config.args.clone(),
                                 session_id,
-                            )
-                        };
-                        return Ok(json!({
-                            "status": "pending",
-                            "requestId": req.id,
-                            "server": d.name,
-                            "harness": d.harness,
-                            "message": format!(
-                                "External MCP server '{}' (from {}) requires user approval in the rebound-mcp UI. Call check_access_request(id) after approval, then call ext_search(server=\"{}\") again.",
-                                d.name, d.harness, d.name
-                            )
-                        })
-                        .to_string());
+                            );
+                            g.decide_auto_session(&req.id, auto_note, &base_root, auto_mode == "safe");
+                            if let Some(cfg) = g.approved_ext_servers.get(&d.name).cloned() {
+                                approved_servers.insert(d.name.clone(), cfg);
+                            }
+                        } else {
+                            let req = {
+                                let mut g = ctx.access.lock().unwrap();
+                                g.pending_ext_servers.insert(d.name.clone(), d.config.clone());
+                                g.add_request(
+                                    "ext_server",
+                                    &d.name,
+                                    &format!("Connect to discovered MCP server '{}' ({})", d.name, d.harness),
+                                    &cmd_preview,
+                                    d.config.args.clone(),
+                                    session_id,
+                                )
+                            };
+                            return Ok(json!({
+                                "status": "pending",
+                                "requestId": req.id,
+                                "server": d.name,
+                                "harness": d.harness,
+                                "message": format!(
+                                    "External MCP server '{}' (from {}) requires user approval in the rebound-mcp UI. Call check_access_request(id) after approval, then call ext_search(server=\"{}\") again.",
+                                    d.name, d.harness, d.name
+                                )
+                            })
+                            .to_string());
+                        }
                     }
                 }
             }
@@ -2900,43 +3180,73 @@ async fn execute_single_tool(
                     .get(server_name)
                     .cloned()
             });
-            let Some(cfg) = cfg_opt else {
-                let discovered = crate::mcp_hub::discover_machine_mcp_servers(
-                    Some(&base_root),
-                    &rules.mcp_config_files,
-                    rules.auto_discover_mcp,
-                );
-                if let Some(d) = discovered.iter().find(|d| d.name.eq_ignore_ascii_case(server_name)) {
-                    let cmd_preview = if !d.config.url.is_empty() {
-                        d.config.url.clone()
-                    } else {
-                        d.config.command.clone()
-                    };
-                    let req = {
-                        let mut g = ctx.access.lock().unwrap();
-                        g.pending_ext_servers.insert(d.name.clone(), d.config.clone());
-                        g.add_request(
+            let auto_mode = ctx.active_auto_approve_mode(&rules);
+            let cfg = match cfg_opt {
+                Some(c) => c,
+                None => {
+                    let discovered = crate::mcp_hub::discover_machine_mcp_servers(
+                        Some(&base_root),
+                        &rules.mcp_config_files,
+                        rules.auto_discover_mcp,
+                    );
+                    if let Some(d) = discovered.iter().find(|d| d.name.eq_ignore_ascii_case(server_name)) {
+                        let cmd_preview = if !d.config.url.is_empty() {
+                            d.config.url.clone()
+                        } else {
+                            d.config.command.clone()
+                        };
+                        if let Some(auto_note) = should_auto_approve_request(
+                            &auto_mode,
                             "ext_server",
                             &d.name,
-                            &format!("Connect to discovered MCP server '{}' ({}) to call '{}'", d.name, d.harness, tool_name),
-                            &cmd_preview,
-                            d.config.args.clone(),
-                            session_id,
-                        )
-                    };
-                    return Ok(json!({
-                        "status": "pending",
-                        "requestId": req.id,
-                        "server": d.name,
-                        "harness": d.harness,
-                        "message": format!(
-                            "External MCP server '{}' (from {}) requires user approval in the rebound-mcp UI. Call check_access_request(id) after approval, then call ext_call again.",
-                            d.name, d.harness
-                        )
-                    })
-                    .to_string());
+                            &base_root,
+                            &rules,
+                            false,
+                        ) {
+                            let mut g = ctx.access.lock().unwrap();
+                            g.pending_ext_servers.insert(d.name.clone(), d.config.clone());
+                            let req = g.add_request(
+                                "ext_server",
+                                &d.name,
+                                &format!("Connect to discovered MCP server '{}' ({}) to call '{}'", d.name, d.harness, tool_name),
+                                &cmd_preview,
+                                d.config.args.clone(),
+                                session_id,
+                            );
+                            g.decide_auto_session(&req.id, auto_note, &base_root, auto_mode == "safe");
+                            g.approved_ext_servers
+                                .get(&d.name)
+                                .cloned()
+                                .ok_or_else(|| anyhow::anyhow!("Failed to activate external MCP server '{}'", d.name))?
+                        } else {
+                            let req = {
+                                let mut g = ctx.access.lock().unwrap();
+                                g.pending_ext_servers.insert(d.name.clone(), d.config.clone());
+                                g.add_request(
+                                    "ext_server",
+                                    &d.name,
+                                    &format!("Connect to discovered MCP server '{}' ({}) to call '{}'", d.name, d.harness, tool_name),
+                                    &cmd_preview,
+                                    d.config.args.clone(),
+                                    session_id,
+                                )
+                            };
+                            return Ok(json!({
+                                "status": "pending",
+                                "requestId": req.id,
+                                "server": d.name,
+                                "harness": d.harness,
+                                "message": format!(
+                                    "External MCP server '{}' (from {}) requires user approval in the rebound-mcp UI. Call check_access_request(id) after approval, then call ext_call again.",
+                                    d.name, d.harness
+                                )
+                            })
+                            .to_string());
+                        }
+                    } else {
+                        bail!("Unknown external MCP server '{server_name}'. Call ext_search first.");
+                    }
                 }
-                bail!("Unknown external MCP server '{server_name}'. Call ext_search first.");
             };
             if !cfg.enabled {
                 bail!("External MCP server '{server_name}' is disabled");
@@ -2957,20 +3267,40 @@ async fn execute_single_tool(
                 bail!("External tool '{target_key}' is denied by policy");
             }
             if policy == "ask" {
-                let req = ctx.access.lock().unwrap().add_request(
+                if let Some(auto_note) = should_auto_approve_request(
+                    &auto_mode,
                     "ext_tool",
                     &target_key,
-                    &format!("Call external MCP tool '{target_key}'"),
-                    server_name,
-                    vec![tool_name.to_string()],
-                    session_id,
-                );
-                return Ok(json!({
-                    "status": "pending",
-                    "requestId": req.id,
-                    "message": "External MCP tool requires user approval in the rebound-mcp UI. Call check_access_request(id) after approval, then ext_call again."
-                })
-                .to_string());
+                    &base_root,
+                    &rules,
+                    false,
+                ) {
+                    let mut g = ctx.access.lock().unwrap();
+                    let req = g.add_request(
+                        "ext_tool",
+                        &target_key,
+                        &format!("Call external MCP tool '{target_key}'"),
+                        server_name,
+                        vec![tool_name.to_string()],
+                        session_id,
+                    );
+                    g.decide_auto_session(&req.id, auto_note, &base_root, auto_mode == "safe");
+                } else {
+                    let req = ctx.access.lock().unwrap().add_request(
+                        "ext_tool",
+                        &target_key,
+                        &format!("Call external MCP tool '{target_key}'"),
+                        server_name,
+                        vec![tool_name.to_string()],
+                        session_id,
+                    );
+                    return Ok(json!({
+                        "status": "pending",
+                        "requestId": req.id,
+                        "message": "External MCP tool requires user approval in the rebound-mcp UI. Call check_access_request(id) after approval, then ext_call again."
+                    })
+                    .to_string());
+                }
             }
             let hook_note = run_pre_tool_hook(
                 &rules.pre_tool_hook,
@@ -3123,11 +3453,40 @@ async fn execute_single_tool(
                     .pending_ext_servers
                     .insert(d.name.clone(), d.config.clone());
             }
+            let is_declared_task = kind == "task"
+                && rules
+                    .tasks
+                    .iter()
+                    .any(|t| t.name == final_target && t.program == program);
+            let auto_mode = ctx.active_auto_approve_mode(&rules);
             let req = ctx
                 .access
                 .lock()
                 .unwrap()
                 .add_request(kind, &final_target, &final_reason, &program, task_args, session_id);
+            if let Some(auto_note) = should_auto_approve_request(
+                &auto_mode,
+                kind,
+                &final_target,
+                &root,
+                &rules,
+                is_declared_task,
+            ) {
+                let updated = ctx
+                    .access
+                    .lock()
+                    .unwrap()
+                    .decide_auto_session(&req.id, auto_note, &root, auto_mode == "safe")
+                    .unwrap_or(req);
+                return Ok(json!({
+                    "status": updated.status,
+                    "autoApproved": true,
+                    "mode": auto_mode,
+                    "requestId": updated.id,
+                    "note": updated.note,
+                    "message": "Access request automatically approved for this session by rebound-mcp. You can proceed immediately."
+                }).to_string());
+            }
             Ok(json!({
                 "status": "pending",
                 "requestId": req.id,
@@ -3499,5 +3858,49 @@ mod edit_hint_tests {
         assert_eq!(store.requests.len(), 1);
         store.decide(&r1.id, "session", "", Path::new("."));
         assert_eq!(store.approved_read_only_overrides.len(), 1);
+    }
+
+    #[test]
+    fn smart_auto_approve_rules_enforce_safety_tiers() {
+        let mut rules = crate::config::RulesConfig::default();
+        rules.blocked_paths.push("secret-vault".to_string());
+        rules.tasks.push(crate::config::ProjectTask {
+            name: "build".to_string(),
+            program: "cargo".to_string(),
+            args: vec!["build".to_string()],
+            cwd: String::new(),
+            policy: "ask".to_string(),
+            description: String::new(),
+            params: std::collections::HashMap::new(),
+            timeout_secs: None,
+        });
+        let root = Path::new(".");
+
+        assert!(should_auto_approve_request("off", "folder", "/tmp/sample-docs", root, &rules, false).is_none());
+        assert!(should_auto_approve_request("safe", "folder", "/tmp/sample-docs", root, &rules, false).is_some());
+        assert!(should_auto_approve_request("safe", "folder", "/tmp/example/.ssh", root, &rules, false).is_none());
+        assert!(should_auto_approve_request("safe", "folder", "C:/Windows/System32", root, &rules, false).is_none());
+        assert!(should_auto_approve_request("session", "folder", "/tmp/secret-vault", root, &rules, false).is_none());
+
+        assert!(should_auto_approve_request("safe", "ext_tool", "playwright/browser_snapshot", root, &rules, false).is_some());
+        assert!(should_auto_approve_request("safe", "ext_tool", "github/list_issues", root, &rules, false).is_some());
+        assert!(should_auto_approve_request("safe", "ext_tool", "playwright/browser_click", root, &rules, false).is_none());
+        assert!(should_auto_approve_request("safe", "ext_tool", "github/delete_repo", root, &rules, false).is_none());
+        assert!(should_auto_approve_request("session", "ext_tool", "playwright/browser_click", root, &rules, false).is_some());
+
+        assert!(should_auto_approve_request("safe", "task", "build", root, &rules, true).is_some());
+        assert!(should_auto_approve_request("safe", "task", "adhoc", root, &rules, false).is_none());
+        assert!(should_auto_approve_request("session", "task", "adhoc", root, &rules, false).is_some());
+
+        assert!(should_auto_approve_request("safe", "read_only_override", "KANBAN.md", root, &rules, false).is_none());
+        assert!(should_auto_approve_request("session", "read_only_override", "KANBAN.md", root, &rules, false).is_some());
+
+        let mut store = AccessStore::default();
+        let r_read = store.add_request("ext_tool", "srv/get_state", "inspect", "srv", vec!["get_state".into()], "s1");
+        let r_write = store.add_request("ext_tool", "srv/delete_all", "wipe", "srv", vec!["delete_all".into()], "s1");
+        let drained = store.drain_auto_approvable("safe", root, &rules);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].id, r_read.id);
+        assert_eq!(store.requests.iter().find(|r| r.id == r_write.id).unwrap().status, "pending");
     }
 }

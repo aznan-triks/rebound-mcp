@@ -1015,6 +1015,7 @@ async fn run_ui_server_inner(
             *st.update_info.write().unwrap() = info;
         });
     }
+    state.aistudio.start_persistent_background();
 
     // Resolve Tailscale DNS name once in background, autostart permanent folders,
     // and repair missing Funnel path routes for already-running permanents.
@@ -2244,6 +2245,13 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
                 { "v": "full", "l": state.t("cfg.trust_mode.full", &[]) }
             ]
         })),
+        field("easy:rules.autoApproveRequests", "cfg.group.security", "cfg.auto_approve.label", &state.t("cfg.auto_approve.help", &[]), "choix", with_default(get_val(&easy, "rules.autoApproveRequests"), "off"), Some(with_default(get_val(&global_easy, "rules.autoApproveRequests"), "off")), "essentiel", json!({
+            "choix": [
+                { "v": "off", "l": state.t("cfg.auto_approve.off", &[]) },
+                { "v": "safe", "l": state.t("cfg.auto_approve.safe", &[]) },
+                { "v": "session", "l": state.t("cfg.auto_approve.session", &[]) }
+            ]
+        })),
         field("easy:readOnly", "cfg.group.security", "cfg.read_only.label", &state.t("cfg.read_only.help", &[]), "oui-non", with_default(get_val(&easy, "readOnly"), "False"), Some(with_default(get_val(&global_easy, "readOnly"), "False")), "essentiel", json!({})),
         field("easy:disableShell", "cfg.group.security", "cfg.disable_shell.label", &state.t("cfg.disable_shell.help", &[]), "oui-non", with_default(get_val(&easy, "disableShell"), "True"), Some(with_default(get_val(&global_easy, "disableShell"), "True")), "essentiel", json!({})),
         field("easy:lecture", "cfg.group.security", "cfg.read_folders.label", &state.t("cfg.read_folders.help", &[]), "dossiers-map", get_lecture_json(&easy), Some(get_lecture_json(&global_easy)), "essentiel", json!({})),
@@ -2334,6 +2342,20 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
         field("easy:registre", "cfg.group.rules", "cfg.registry.label", &state.t("cfg.registry.help", &[]), "fichier", get_val(&easy, "registre"), Some(get_val(&global_easy, "registre")), "avance", json!({})),
         field("easy:driveGemini", "cfg.group.rules", "cfg.drive_gemini.label", &state.t("cfg.drive_gemini.help", &[]), "texte", get_val(&easy, "driveGemini"), Some(get_val(&global_easy, "driveGemini")), "avance", json!({})),
     ]);
+
+    if !is_project_scope {
+        champs.push(field(
+            "easy:aistudio.autoApproveCdpPrompt",
+            "cfg.group.rules",
+            "cfg.aistudio_auto_approve.label",
+            &state.t("cfg.aistudio_auto_approve.help", &[]),
+            "oui-non",
+            with_default(get_val(&easy, "aistudio.autoApproveCdpPrompt"), "False"),
+            None,
+            "essentiel",
+            json!({}),
+        ));
+    }
 
     // 5. Automation & Drive Sync (global only)
     if !is_project_scope {
@@ -2637,6 +2659,7 @@ async fn sync_live_project_settings(state: &UiState, target_project: Option<&Pat
             patch.insert("skipJail".to_string(), Value::Bool(sj));
         }
         patch.insert("persist".to_string(), Value::Bool(false));
+        patch.insert("syncFromConfig".to_string(), Value::Bool(true));
         let _ = state
             .call_mcp_admin("settings", Some(Value::Object(patch)), rec.port)
             .await;
@@ -2686,6 +2709,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                             | "allowPrivateNetwork"
                             | "budgetAppelMs"
                             | "worktreeIsolation"
+                            | "rules.autoApproveRequests"
                     ),
                 )
             };
@@ -2718,6 +2742,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                     m.insert("readOnly".into(), Value::Bool(true));
                     m.insert("disableShell".into(), Value::Bool(true));
                     m.insert("trustMode".into(), Value::String("standard".into()));
+                    crate::config::set_nested_value(m, "rules.autoApproveRequests", Value::String("off".into()));
                 }
                 "dev" => {
                     m.insert("readOnly".into(), Value::Bool(false));
@@ -2736,6 +2761,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                     crate::config::set_nested_value(m, "rules.blockUnsafeGit", Value::Bool(false));
                     crate::config::set_nested_value(m, "rules.allowSecretFiles", Value::Bool(true));
                     crate::config::set_nested_value(m, "rules.allowUnsafeHostGit", Value::Bool(true));
+                    crate::config::set_nested_value(m, "rules.autoApproveRequests", Value::String("session".into()));
                 }
                 _ => {}
             });
@@ -2782,6 +2808,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                 g.insert("readOnly".into(), Value::Bool(true));
                 g.insert("disableShell".into(), Value::Bool(true));
                 g.insert("trustMode".into(), Value::String("standard".into()));
+                set_nested(&mut g, "rules.autoApproveRequests", Value::String("off".into()));
             }
             "dev" => {
                 g.insert("readOnly".into(), Value::Bool(false));
@@ -2800,6 +2827,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                 set_nested(&mut g, "rules.blockUnsafeGit", Value::Bool(false));
                 set_nested(&mut g, "rules.allowSecretFiles", Value::Bool(true));
                 set_nested(&mut g, "rules.allowUnsafeHostGit", Value::Bool(true));
+                set_nested(&mut g, "rules.autoApproveRequests", Value::String("session".into()));
             }
             _ => {}
         }
@@ -2909,6 +2937,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                     | "allowPrivateNetwork"
                     | "budgetAppelMs"
                     | "worktreeIsolation"
+                    | "rules.autoApproveRequests"
             ) {
                 live_sync_needed = true;
             }
@@ -2963,6 +2992,14 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                 let raw = s.trim();
                 if !matches!(raw, "standard" | "undoable" | "full") {
                     let lbl = state.t("cfg.trust_mode.label", &[]);
+                    errors.push(state.t("err.field_unknown_choice", &[("label", lbl), ("val", raw.to_string())]));
+                    continue;
+                }
+                Value::String(raw.to_string())
+            } else if rest == "rules.autoApproveRequests" {
+                let raw = s.trim();
+                if !matches!(raw, "off" | "safe" | "session") {
+                    let lbl = state.t("cfg.auto_approve.label", &[]);
                     errors.push(state.t("err.field_unknown_choice", &[("label", lbl), ("val", raw.to_string())]));
                     continue;
                 }
@@ -3505,6 +3542,7 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>, read_on
         "shell": !d["disableShell"].as_bool().unwrap_or(true),
         "horsDossier": d["skipJail"],
         "reseauLocal": d["allowPrivateNetwork"],
+        "autoApproveRequests": d["autoApproveRequests"],
         "trustMode": d["trustMode"],
         "toolsHash": d["toolsHash"],
         "taches": taches,
@@ -3704,6 +3742,10 @@ async fn handle_ui_mcp_setting(state: &UiState, body: &Bytes) -> Response {
         if let Some(v) = b.get(k).and_then(|x| x.as_bool()) {
             patch.insert(k.into(), json!(v));
         }
+    }
+    if let Some(raw_aa) = b.get("autoApproveRequests").and_then(|x| x.as_str()) {
+        let norm = crate::config::normalize_auto_approve_mode(raw_aa);
+        patch.insert("autoApproveRequests".into(), json!(norm));
     }
     if patch.is_empty() {
         return Json(json!({ "ok": false, "message": state.t("srv.err.mcp_unknown", &[]) })).into_response();
@@ -6081,8 +6123,15 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                 .and_then(|v| v.as_u64())
                 .map(|n| n as u16)
                 .filter(|&p| p > 0);
+            let browser = b.get("browser").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
             let auto_open = b.get("autoOpen").and_then(|v| v.as_bool()).unwrap_or(true);
-            match state.aistudio.connect_auto(cdp_port, auto_open).await {
+            let persistent = b.get("persistent").and_then(|v| v.as_bool()).unwrap_or(true);
+            let auto_approve = b.get("autoApproveCdpPrompt").and_then(|v| v.as_bool());
+            match state
+                .aistudio
+                .connect_auto(cdp_port, browser, auto_open, persistent, auto_approve)
+                .await
+            {
                 Ok(st) => Json(json!({ "ok": true, "status": st })).into_response(),
                 Err(e) => Json(json!({ "ok": false, "error": e.to_string(), "status": state.aistudio.status_json().await })).into_response(),
             }
@@ -6093,13 +6142,27 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                 .and_then(|v| v.as_u64())
                 .map(|n| n as u16)
                 .filter(|&p| p > 0);
-            match state.aistudio.launch_and_connect(cdp_port).await {
+            let browser = b.get("browser").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let persistent = b.get("persistent").and_then(|v| v.as_bool()).unwrap_or(true);
+            let auto_approve = b.get("autoApproveCdpPrompt").and_then(|v| v.as_bool());
+            match state
+                .aistudio
+                .launch_and_connect(cdp_port, browser, persistent, auto_approve)
+                .await
+            {
                 Ok(st) => Json(json!({ "ok": true, "status": st })).into_response(),
                 Err(e) => Json(json!({ "ok": false, "error": e.to_string(), "status": state.aistudio.status_json().await })).into_response(),
             }
         }
+        "aistudio-prefs" => {
+            let browser = b.get("browser").and_then(|v| v.as_str());
+            let persistent = b.get("persistent").and_then(|v| v.as_bool());
+            let auto_approve = b.get("autoApproveCdpPrompt").and_then(|v| v.as_bool());
+            state.aistudio.update_prefs(browser, persistent, auto_approve);
+            Json(json!({ "ok": true, "status": state.aistudio.status_json().await })).into_response()
+        }
         "aistudio-disconnect" => {
-            state.aistudio.disconnect();
+            state.aistudio.disconnect_and_clear_persistent();
             Json(json!({ "ok": true, "status": state.aistudio.status_json().await })).into_response()
         }
         _ => Json(json!({ "ok": false, "message": state.t("srv.err.unknown_action", &[("name", nom.to_string())]) })).into_response(),

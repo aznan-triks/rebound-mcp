@@ -72,6 +72,9 @@ $Champs = @(
   @{ Fichier = 'easy'; Cle = 'trustMode'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.trust_mode.label'; Type = 'choix'; Requis = $true; Defaut = 'standard'
      Choix = [ordered]@{ standard = 'cfg.trust_mode.standard'; undoable = 'cfg.trust_mode.undoable'; full = 'cfg.trust_mode.full' }
      Aide = 'cfg.trust_mode.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.autoApproveRequests'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.auto_approve.label'; Type = 'choix'; Requis = $true; Defaut = 'off'
+     Choix = [ordered]@{ off = 'cfg.auto_approve.off'; safe = 'cfg.auto_approve.safe'; session = 'cfg.auto_approve.session' }
+     Aide = 'cfg.auto_approve.help' }
   @{ Fichier = 'easy'; Cle = 'allowOauth'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.allow_oauth.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
      Aide = 'cfg.allow_oauth.help' }
   @{ Fichier = 'easy'; Cle = 'allowPrivateNetwork'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.allow_private_net.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
@@ -90,6 +93,8 @@ $Champs = @(
      Aide = 'cfg.skill_dirs.help' }
   @{ Fichier = 'easy'; Cle = 'rules.autoDiscoverMcp'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.auto_mcp.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
      Aide = 'cfg.auto_mcp.help' }
+  @{ Fichier = 'easy'; Cle = 'aistudio.autoApproveCdpPrompt'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.aistudio_auto_approve.label'; Type = 'oui-non'; Requis = $false; Defaut = $false
+     Aide = 'cfg.aistudio_auto_approve.help' }
   @{ Fichier = 'easy'; Cle = 'rules.mcpConfigFiles'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.mcp_config_files.label'; Type = 'liste'; Requis = $false
      Aide = 'cfg.mcp_config_files.help' }
   @{ Fichier = 'easy'; Cle = 'rules.ocrExternalImages'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.ocr_ext_images.label'; Type = 'oui-non'; Requis = $true; Defaut = $true

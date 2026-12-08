@@ -175,14 +175,20 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Connect Google AI Studio directly via Chrome/Edge CDP (zero extension, zero API key, full auto)
+    /// Connect Google AI Studio directly via Chrome/Edge/Brave CDP (zero extension, zero API key, full auto)
     Aistudio {
-        /// Optional Chrome/Edge remote debugging port (auto-detected if omitted)
+        /// Optional remote debugging port (auto-detected if omitted)
         #[arg(long)]
         cdp_port: Option<u16>,
-        /// Launch a dedicated Chrome/Edge window with persistent profile instead of attaching to an existing browser
+        /// Target browser (auto | chrome | brave | edge | vivaldi | chromium | port:NNNN)
+        #[arg(long)]
+        browser: Option<String>,
+        /// Launch a dedicated browser window with persistent profile instead of attaching to an existing browser
         #[arg(long)]
         launch: bool,
+        /// Auto-click the browser "Allow remote debugging?" dialog (opt-in; Windows UI Automation)
+        #[arg(long)]
+        auto_approve_prompt: bool,
     },
 }
 
@@ -477,8 +483,14 @@ fn main() -> Result<()> {
                     Ok(())
                 }
             },
-            Some(Commands::Aistudio { cdp_port, launch }) => {
-                aistudio::run_cli(cdp_port, launch).await
+            Some(Commands::Aistudio {
+                cdp_port,
+                browser,
+                launch,
+                auto_approve_prompt,
+            }) => {
+                let opt_aa = if auto_approve_prompt { Some(true) } else { None };
+                aistudio::run_cli(cdp_port, browser, launch, opt_aa).await
             }
             Some(Commands::Serve {
                 project,

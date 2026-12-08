@@ -1,4 +1,4 @@
-// Studio "Gemini Live" logic (no DOM): line diff, syntax highlighting, visible window.
+// Studio live logic (no DOM): line diff, syntax highlighting, visible window.
 // Loaded by the page (classic script) and by Node (test-scene.js).
 (function (racine) {
   const LCS_MAX = 250000; // shortcut: above this n*m grid size, the changed middle is shown as all-removed then all-added; switch to Myers if needed

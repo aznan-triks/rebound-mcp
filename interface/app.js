@@ -2251,7 +2251,7 @@ const CURSEUR_SVG_HTML = `<svg class="agent-fleche" viewBox="0 0 24 24" width="2
       <g class="cur-shape cur-shape-cmd"><rect x="2.5" y="4.5" width="19" height="15" rx="3" fill="#030712" fill-opacity=".75" stroke="currentColor" stroke-width="1.7"/><path d="M6.5 9.5l3.2 2.5-3.2 2.5M12 14.5h5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></g>
       <g class="cur-shape cur-shape-access"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5" fill="currentColor" fill-opacity=".22" stroke="currentColor" stroke-width="1.8"/><path d="M8.5 10.5V7.8a3.5 3.5 0 0 1 7 0v2.7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></g>
       <g class="cur-shape cur-shape-think"><path d="M12 2.5l2.2 6.3 6.3 2.2-6.3 2.2L12 19.5l-2.2-6.3-6.3-2.2 6.3-2.2z" fill="currentColor" stroke="#030712" stroke-width="1.2" stroke-linejoin="round"/></g>
-    </svg><span class="agent-bulle"><span class="agent-bulle-ico">✦</span><span class="agent-bulle-sess" hidden></span><span class="agent-bulle-txt">Gemini</span><span class="agent-bulle-verdict" hidden></span></span>`;
+    </svg><span class="agent-bulle"><span class="agent-bulle-ico">✦</span><span class="agent-bulle-sess" hidden></span><span class="agent-bulle-txt">Agent</span><span class="agent-bulle-verdict" hidden></span></span>`;
 function modeCurseurPourOutil(outil = '') {
   if (/write|edit|delete|move/.test(outil)) return 'edit';
   if (/command|job|run_task/.test(outil)) return 'cmd';
@@ -6947,6 +6947,14 @@ function afficherMcp(m) {
     $('#ligne-hors').classList.toggle('actif', !!m.horsDossier);
   }
   if ($('#ligne-reseau')) $('#ligne-reseau').classList.toggle('actif', !!m.reseauLocal);
+  const aaMode = (m && m.autoApproveRequests) || 'off';
+  const selAa = $('#mcp-auto-approve');
+  if (selAa && document.activeElement !== selAa) selAa.value = aaMode;
+  if ($('#ligne-auto-approve')) {
+    $('#ligne-auto-approve').classList.toggle('actif', aaMode !== 'off');
+    $('#ligne-auto-approve').classList.toggle('ligne-warn', aaMode === 'session');
+    $('#ligne-auto-approve').classList.toggle('ligne-info', aaMode !== 'session');
+  }
   if ($('#taches-compte')) $('#taches-compte').textContent = String((m.taches || []).length);
   if ($('#sessions-compte')) $('#sessions-compte').textContent = String(sessList.length);
   const activeChangesCount = (m.changements || []).filter(c => !c.annule).length;
@@ -7518,7 +7526,8 @@ function majConfortBadges(m) {
   const cont = $('#confort-badges');
   if (!cont) return;
   const tm = (m && m.trustMode) || 'standard';
-  const sig = (m ? `${m.lectureSeule ? 1 : 0}:${m.shell ? 1 : 0}:${tm}` : 'off') + '|' + langue;
+  const aa = (m && m.autoApproveRequests) || 'off';
+  const sig = (m ? `${m.lectureSeule ? 1 : 0}:${m.shell ? 1 : 0}:${tm}:${aa}` : 'off') + '|' + langue;
   if (cont.dataset.sig === sig) return;
   cont.dataset.sig = sig;
   const pills = [
@@ -7528,6 +7537,9 @@ function majConfortBadges(m) {
   if (m) {
     const tmKey = tm === 'full' ? 'ui.settings.trust_badge_full' : (tm === 'undoable' ? 'ui.settings.trust_badge_undoable' : 'ui.settings.trust_badge_standard');
     pills.push({ txt: '🛡 ' + t(tmKey), ok: tm !== 'standard' });
+    if (aa !== 'off') {
+      pills.push({ txt: '🤖 ' + t(aa === 'session' ? 'ui.settings.auto_approve_badge_session' : 'ui.settings.auto_approve_badge_safe'), ok: true });
+    }
     pills.push({ txt: (m.lectureSeule ? '🔒 ' : '✏️ ') + t('ui.session.read_only') + ': ' + (m.lectureSeule ? 'ON' : 'OFF'), ok: !m.lectureSeule });
     pills.push({ txt: '⌨️ ' + t('ui.session.shell') + ': ' + (m.shell ? 'ON' : 'OFF'), ok: m.shell });
   }
@@ -7601,6 +7613,15 @@ for (const c of document.querySelectorAll('input[data-mcp]')) c.addEventListener
     return;
   }
   await execChange();
+});
+for (const s of document.querySelectorAll('select[data-mcp-select]')) s.addEventListener('change', async () => {
+  await avecChargement(s, async () => {
+    const r = await api('mcp-reglage', { port: instancePort, [s.dataset.mcpSelect]: s.value }).catch(e => ({ ok: false, message: e.message }));
+    toast(r.message, !r.ok);
+    dernierSigAcces = '';
+    await sonder();
+    sonderScene();
+  });
 });
 
 // ---- Pinned favorite folder chips ----
@@ -8882,26 +8903,74 @@ async function ouvrirModalIntegrer() {
       const dState = Object.assign(document.createElement('span'), { className: 'doux', textContent: '...' });
       dTop.append(dTitle, dState);
       const dDesc = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: t('ui.integrate.aistudio_direct_desc') });
+      const dOpts = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
+      const bLbl = Object.assign(document.createElement('label'), { className: 'doux', textContent: t('ui.integrate.aistudio_browser_label') });
+      const bSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_browser_label') });
+      bSel.add(new Option(t('ui.integrate.aistudio_browser_auto'), 'auto'));
+      const pWrap = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
+      const pCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: true });
+      const pTxt = Object.assign(document.createElement('span'), { textContent: t('ui.integrate.aistudio_persistent_label') });
+      pWrap.append(pCb, pTxt);
+      const aaWrap = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
+      const aaCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: false });
+      const aaTxt = Object.assign(document.createElement('span'), { textContent: t('ui.integrate.aistudio_auto_approve_label') });
+      aaWrap.append(aaCb, aaTxt);
+      dOpts.append(bLbl, bSel, pWrap, aaWrap);
       const dActions = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
       const bLaunch = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.aistudio_launch_btn') });
       const bAttach = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.aistudio_attach_btn') });
       const bDisc = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', hidden: true, textContent: t('ui.integrate.aistudio_disconnect_btn') });
       const dErr = Object.assign(document.createElement('p'), { className: 'aide', hidden: true });
       dActions.append(bLaunch, bAttach, bDisc);
-      directCard.append(dTop, dDesc, dActions, dErr);
+      directCard.append(dTop, dDesc, dOpts, dActions, dErr);
+
+      const syncBrowserSelect = (st) => {
+        const installed = Array.isArray(st.installedBrowsers) ? st.installedBrowsers : [];
+        const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
+        const wanted = st.selectedBrowser || bSel.value || 'auto';
+        const seen = new Set(['auto']);
+        const opts = [{ v: 'auto', l: t('ui.integrate.aistudio_browser_auto') }];
+        for (const b of installed) {
+          const id = String(b.id || '').toLowerCase();
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          const liveHit = det.find(d => String(d.browser || '').toLowerCase().includes(id));
+          opts.push({ v: id, l: liveHit ? `${b.name} (CDP :${liveHit.port})` : b.name });
+        }
+        for (const d of det) {
+          const val = `port:${d.port}`;
+          if (seen.has(val)) continue;
+          seen.add(val);
+          opts.push({ v: val, l: `${d.browser || 'CDP'} (port ${d.port})` });
+        }
+        const sig = opts.map(o => `${o.v}:${o.l}`).join('|');
+        if (bSel.dataset.sig !== sig) {
+          bSel.dataset.sig = sig;
+          bSel.replaceChildren(...opts.map(o => new Option(o.l, o.v)));
+        }
+        if ([...bSel.options].some(o => o.value === wanted)) bSel.value = wanted;
+        if (typeof st.persistent === 'boolean' && document.activeElement !== pCb) pCb.checked = st.persistent;
+        if (typeof st.autoApproveCdpPrompt === 'boolean' && document.activeElement !== aaCb) aaCb.checked = st.autoApproveCdpPrompt;
+      };
 
       const paintStatus = (st) => {
         if (!st) return;
+        syncBrowserSelect(st);
         const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
         if (st.connected) {
+          const baseTab = st.tabTitle || 'Google AI Studio';
+          const extraTabs = (Number(st.attachedTabs) || 1) > 1 ? ` (+${Number(st.attachedTabs) - 1})` : '';
           dState.textContent = t('ui.integrate.aistudio_status_connected', {
             browser: st.browser || 'Browser',
-            tab: st.tabTitle || 'Google AI Studio',
+            tab: `${baseTab}${extraTabs}`,
             calls: String(st.totalCalls || 0),
           });
           bDisc.hidden = false;
+        } else if (st.phase === 'reconnecting') {
+          dState.textContent = t('ui.integrate.aistudio_status_reconnecting', { browser: st.browser || st.selectedBrowser || 'Browser' });
+          bDisc.hidden = false;
         } else if (det.length) {
-          dState.textContent = t('ui.integrate.aistudio_status_ready', { browser: det.map(b => b.browser).join(', ') });
+          dState.textContent = t('ui.integrate.aistudio_status_ready', { browser: det.map(b => `${b.browser}:${b.port}`).join(', ') });
           bDisc.hidden = true;
         } else {
           dState.textContent = t('ui.integrate.aistudio_status_idle');
@@ -8921,13 +8990,31 @@ async function ouvrirModalIntegrer() {
         catch { dState.textContent = t('ui.integrate.aistudio_status_idle'); }
       };
 
+      const savePrefsOnly = () => {
+        api('action', {
+          nom: 'aistudio-prefs',
+          browser: bSel.value || 'auto',
+          persistent: !!pCb.checked,
+          autoApproveCdpPrompt: !!aaCb.checked,
+        }).catch(() => {});
+      };
+      bSel.addEventListener('change', savePrefsOnly);
+      pCb.addEventListener('change', savePrefsOnly);
+      aaCb.addEventListener('change', savePrefsOnly);
+
       const runDirectAction = async (nom, btn) => {
         bLaunch.disabled = true;
         bAttach.disabled = true;
         bDisc.disabled = true;
         dErr.hidden = true;
         try {
-          const r = await api('action', { nom });
+          const payload = {
+            nom,
+            browser: bSel.value || 'auto',
+            persistent: !!pCb.checked,
+            autoApproveCdpPrompt: !!aaCb.checked,
+          };
+          const r = await api('action', payload);
           if (r && r.status) paintStatus(r.status);
           if (r && r.ok) {
             toast(nom === 'aistudio-disconnect' ? t('ui.integrate.aistudio_disconnected_toast') : t('ui.integrate.aistudio_connected_toast'));

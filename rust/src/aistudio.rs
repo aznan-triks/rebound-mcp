@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -262,9 +262,9 @@ async fn connect_loopback_ws(port: u16, ws_path: &str) -> Result<(WsReader, WsWr
     let mut header_buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     let header_end = loop {
-        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+        let n = tokio::time::timeout(Duration::from_secs(25), stream.read(&mut tmp))
             .await
-            .context("Timeout waiting for CDP WebSocket handshake")??;
+            .context("Timeout waiting for CDP WebSocket handshake (if your browser displayed a remote-debugging approval dialog, click Allow and retry)")??;
         if n == 0 {
             bail!("CDP closed connection during WebSocket handshake");
         }
@@ -343,10 +343,15 @@ fn candidate_devtools_active_port_files() -> Vec<(&'static str, PathBuf)> {
             out.push(("Chromium", cfg.join("chromium/DevToolsActivePort")));
         }
     }
-    out.push((
-        "AI Studio Window",
-        easy_mcp_home().join("aistudio-browser").join("DevToolsActivePort"),
-    ));
+    for (label, folder) in [
+        ("AI Studio Window", "aistudio-browser"),
+        ("Brave (AI Studio)", "aistudio-browser-brave"),
+        ("Edge (AI Studio)", "aistudio-browser-edge"),
+        ("Vivaldi (AI Studio)", "aistudio-browser-vivaldi"),
+        ("Chromium (AI Studio)", "aistudio-browser-chromium"),
+    ] {
+        out.push((label, easy_mcp_home().join(folder).join("DevToolsActivePort")));
+    }
     out
 }
 
@@ -358,6 +363,48 @@ async fn tcp_port_open(port: u16) -> bool {
     .await
     .map(|r| r.is_ok())
     .unwrap_or(false)
+}
+
+fn is_likely_web_browser_targets(targets: &[Value]) -> bool {
+    let pages: Vec<&str> = targets
+        .iter()
+        .filter(|t| t["type"].as_str() == Some("page"))
+        .map(|t| t["url"].as_str().unwrap_or(""))
+        .collect();
+    if pages.is_empty() {
+        return true;
+    }
+    pages.iter().any(|u| {
+        let low = u.trim().to_ascii_lowercase();
+        low.is_empty()
+            || low.starts_with("http://")
+            || low.starts_with("https://")
+            || low.starts_with("chrome://")
+            || low.starts_with("chrome-extension://")
+            || low.starts_with("edge://")
+            || low.starts_with("brave://")
+            || low.starts_with("vivaldi://")
+            || low.starts_with("about:")
+            || low.starts_with("devtools://")
+            || low.starts_with("file://")
+    })
+}
+
+async fn probe_http_ws_path(client: &reqwest::Client, port: u16) -> Option<String> {
+    let url = loopback_url(port, "/json/version");
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_millis(350))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let ws_url = val.get("webSocketDebuggerUrl").and_then(|v| v.as_str())?;
+    let parsed = url::Url::parse(ws_url).ok()?;
+    Some(parsed.path().to_string())
 }
 
 async fn probe_http_cdp_port(client: &reqwest::Client, port: u16, label: &str) -> Option<CdpEndpoint> {
@@ -374,6 +421,21 @@ async fn probe_http_cdp_port(client: &reqwest::Client, port: u16, label: &str) -
     let val: Value = resp.json().await.ok()?;
     let ws_url = val.get("webSocketDebuggerUrl").and_then(|v| v.as_str())?;
     let parsed = url::Url::parse(ws_url).ok()?;
+    // Skip embedded Electron/CEF apps (e.g. TeamSpeak tsui://) whose pages are not web browser tabs
+    if let Ok(list_resp) = client
+        .get(&loopback_url(port, "/json/list"))
+        .timeout(Duration::from_millis(350))
+        .send()
+        .await
+    {
+        if list_resp.status().is_success() {
+            if let Ok(Value::Array(targets)) = list_resp.json::<Value>().await {
+                if !is_likely_web_browser_targets(&targets) {
+                    return None;
+                }
+            }
+        }
+    }
     let browser = val
         .get("Browser")
         .and_then(|v| v.as_str())
@@ -408,6 +470,14 @@ pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpo
         if let Ok(raw) = fs::read_to_string(&file_path) {
             if let Some((port, ws_path)) = parse_devtools_active_port(&raw) {
                 if !seen_ports.contains(&port) && tcp_port_open(port).await {
+                    // If an HTTP CDP /json/version endpoint responds on this port with a different
+                    // ws_path, the DevToolsActivePort file is stale (another app now owns the port).
+                    // Note: chrome://inspect/#remote-debugging does not serve /json/version -> None -> valid.
+                    if let Some(live_ws_path) = probe_http_ws_path(&client, port).await {
+                        if live_ws_path != ws_path {
+                            continue;
+                        }
+                    }
                     seen_ports.insert(port);
                     found.push(CdpEndpoint {
                         browser: browser.to_string(),
@@ -432,79 +502,346 @@ pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpo
     found
 }
 
-fn find_chromium_binary() -> Option<String> {
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledBrowser {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiStudioPrefs {
+    pub browser: String,
+    pub persistent: bool,
+    #[serde(default)]
+    pub auto_approve_cdp_prompt: bool,
+}
+
+impl Default for AiStudioPrefs {
+    fn default() -> Self {
+        Self {
+            browser: "auto".to_string(),
+            persistent: false,
+            auto_approve_cdp_prompt: false,
+        }
+    }
+}
+
+pub fn load_aistudio_prefs() -> AiStudioPrefs {
+    let cfg = crate::config::load_config();
+    let Some(obj) = cfg.get("aistudio").and_then(|v| v.as_object()) else {
+        return AiStudioPrefs::default();
+    };
+    let browser = obj
+        .get("browser")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_string();
+    let persistent = obj
+        .get("persistent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let auto_approve_cdp_prompt = obj
+        .get("autoApproveCdpPrompt")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    AiStudioPrefs {
+        browser,
+        persistent,
+        auto_approve_cdp_prompt,
+    }
+}
+
+pub fn save_aistudio_prefs(
+    browser: Option<&str>,
+    persistent: Option<bool>,
+    auto_approve_cdp_prompt: Option<bool>,
+) -> AiStudioPrefs {
+    let mut cur = load_aistudio_prefs();
+    if let Some(b) = browser {
+        let trimmed = b.trim();
+        cur.browser = if trimmed.is_empty() {
+            "auto".to_string()
+        } else {
+            trimmed.to_string()
+        };
+    }
+    if let Some(p) = persistent {
+        cur.persistent = p;
+    }
+    if let Some(a) = auto_approve_cdp_prompt {
+        cur.auto_approve_cdp_prompt = a;
+    }
+    let mut patch = serde_json::Map::new();
+    patch.insert("aistudio.browser".to_string(), json!(cur.browser));
+    patch.insert("aistudio.persistent".to_string(), json!(cur.persistent));
+    patch.insert(
+        "aistudio.autoApproveCdpPrompt".to_string(),
+        json!(cur.auto_approve_cdp_prompt),
+    );
+    let _ = crate::config::save_config_patch(patch);
+    cur
+}
+
+/// Builds the Windows UI Automation script that clicks "Allow" / "Autoriser"
+/// ONLY on Chromium's remote-debugging confirmation modal ("Allow remote debugging?"),
+/// identified by its unique "Turn off in settings" / "Desactiver dans les parametres" button
+/// or dialog title inside a Chromium browser window.
+pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
+    let proc_filter = match browser_hint.trim().to_ascii_lowercase().as_str() {
+        "chrome" | "chrome-beta" | "chrome-canary" | "chromium" => "^chrome$",
+        "brave" => "^brave$",
+        "edge" | "edge-beta" => "^msedge$",
+        "vivaldi" => "^vivaldi$",
+        _ => "^(chrome|brave|msedge|vivaldi|chromium)$",
+    };
+    format!(
+        concat!(
+            "$ErrorActionPreference='SilentlyContinue';",
+            "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;",
+            "$e=[char]0x00E9;$eg=[char]0x00E8;$a=[char]0x00E0;$o=[char]0x00F3;",
+            "$reProc='{proc_filter}';",
+            "$reOff=\"Turn off in settings|D${{e}}sactiver dans les param${{eg}}tres|In den Einstellungen deaktivieren|Desactivar en la configuraci${{o}}n|Disattiva nelle impostazioni\";",
+            "$reTitle=\"Allow remote debugging|Autoriser le d${{e}}bogage ${{a}} distance|Remote-Debugging zulassen|Permitir depuraci${{o}}n remota|Consentire il debug remoto\";",
+            "$reAllow='^(Allow|Autoriser|Zulassen|Permitir|Consenti)$';",
+            "$root=[System.Windows.Automation.AutomationElement]::RootElement;",
+            "$btnCond=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button);",
+            "$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker;",
+            "$deadline=[DateTime]::UtcNow.AddSeconds(14);",
+            "while([DateTime]::UtcNow -lt $deadline){{",
+            "  $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition);",
+            "  foreach($w in $wins){{",
+            "    $pn=''; try{{$pn=(Get-Process -Id $w.Current.ProcessId).ProcessName}}catch{{}};",
+            "    if($pn -notmatch $reProc){{continue}};",
+            "    $btns=$w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$btnCond);",
+            "    $offBtn=$null;",
+            "    foreach($b in $btns){{if($b.Current.Name -match $reOff){{$offBtn=$b;break}}}};",
+            "    $scope=$null;",
+            "    if($offBtn -ne $null){{",
+            "      $p1=$walker.GetParent($offBtn); $p2=if($p1){{$walker.GetParent($p1)}}else{{$null}};",
+            "      $scope=if($p2){{$p2}}elseif($p1){{$p1}}else{{$w}};",
+            "    }} else {{",
+            "      $all=$w.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition);",
+            "      foreach($el in $all){{if($el.Current.Name -match $reTitle){{$p=$walker.GetParent($el);$scope=if($p){{$p}}else{{$w}};break}}}};",
+            "    }}",
+            "    if($scope -ne $null){{",
+            "      $cands=$scope.FindAll([System.Windows.Automation.TreeScope]::Descendants,$btnCond);",
+            "      foreach($cb in $cands){{",
+            "        if($cb.Current.Name -match $reAllow){{",
+            "          $inv=$null;",
+            "          if($cb.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$inv)){{",
+            "            $inv.Invoke(); Write-Output 'APPROVED'; exit 0;",
+            "          }}",
+            "        }}",
+            "      }}",
+            "    }}",
+            "  }}",
+            "  Start-Sleep -Milliseconds 150;",
+            "}}"
+        ),
+        proc_filter = proc_filter
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_cdp_prompt_auto_approver(browser_hint: &str) -> Option<tokio::task::JoinHandle<()>> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = build_windows_cdp_approver_script(browser_hint);
+    let mut utf16 = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let encoded = base64_encode(&utf16);
+    Some(tokio::task::spawn_blocking(move || {
+        let _ = StdCommand::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Sta",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_cdp_prompt_auto_approver(_browser_hint: &str) -> Option<tokio::task::JoinHandle<()>> {
+    None
+}
+
+pub fn discover_installed_browsers() -> Vec<InstalledBrowser> {
+    let mut out = Vec::new();
+    let mut seen_ids: HashSet<&'static str> = HashSet::new();
     #[cfg(target_os = "windows")]
     {
-        let mut candidates = vec![
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
-            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".to_string(),
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string(),
-            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe".to_string(),
-            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe".to_string(),
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let candidates: Vec<(&'static str, &'static str, String)> = vec![
+            ("chrome", "Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()),
+            ("chrome", "Chrome", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".to_string()),
+            ("chrome", "Chrome", format!(r"{local}\Google\Chrome\Application\chrome.exe")),
+            ("brave", "Brave", r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe".to_string()),
+            ("brave", "Brave", r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe".to_string()),
+            ("brave", "Brave", format!(r"{local}\BraveSoftware\Brave-Browser\Application\brave.exe")),
+            ("edge", "Edge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string()),
+            ("edge", "Edge", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe".to_string()),
+            ("edge", "Edge", format!(r"{local}\Microsoft\Edge\Application\msedge.exe")),
+            ("vivaldi", "Vivaldi", format!(r"{local}\Vivaldi\Application\vivaldi.exe")),
+            ("vivaldi", "Vivaldi", r"C:\Program Files\Vivaldi\Application\vivaldi.exe".to_string()),
+            ("chromium", "Chromium", format!(r"{local}\Chromium\Application\chrome.exe")),
+            ("chrome-beta", "Chrome Beta", r"C:\Program Files\Google\Chrome Beta\Application\chrome.exe".to_string()),
+            ("chrome-canary", "Chrome Canary", format!(r"{local}\Google\Chrome SxS\Application\chrome.exe")),
+            ("edge-beta", "Edge Beta", r"C:\Program Files (x86)\Microsoft\Edge Beta\Application\msedge.exe".to_string()),
         ];
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            candidates.push(format!(r"{local}\Google\Chrome\Application\chrome.exe"));
-            candidates.push(format!(r"{local}\Microsoft\Edge\Application\msedge.exe"));
-            candidates.push(format!(r"{local}\BraveSoftware\Brave-Browser\Application\brave.exe"));
-        }
-        for c in candidates {
-            if Path::new(&c).is_file() {
-                return Some(c);
+        for (id, name, path) in candidates {
+            if !path.is_empty() && !seen_ids.contains(id) && Path::new(&path).is_file() {
+                seen_ids.insert(id);
+                out.push(InstalledBrowser {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    path,
+                });
             }
         }
-        None
     }
     #[cfg(target_os = "macos")]
     {
         let candidates = [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            ("chrome", "Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ("brave", "Brave", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+            ("edge", "Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ("vivaldi", "Vivaldi", "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"),
+            ("chromium", "Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
         ];
-        for c in candidates {
-            if Path::new(c).is_file() {
-                return Some(c.to_string());
+        for (id, name, path) in candidates {
+            if !seen_ids.contains(id) && Path::new(path).is_file() {
+                seen_ids.insert(id);
+                out.push(InstalledBrowser {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    path: path.to_string(),
+                });
             }
         }
-        None
     }
     #[cfg(target_os = "linux")]
     {
         let candidates = [
-            "google-chrome",
-            "chromium",
-            "chromium-browser",
-            "microsoft-edge",
-            "brave-browser",
-            "brave",
+            ("chrome", "Chrome", "google-chrome"),
+            ("brave", "Brave", "brave-browser"),
+            ("brave", "Brave", "brave"),
+            ("edge", "Edge", "microsoft-edge"),
+            ("vivaldi", "Vivaldi", "vivaldi"),
+            ("chromium", "Chromium", "chromium"),
+            ("chromium", "Chromium", "chromium-browser"),
         ];
-        for c in candidates {
-            if command_exists(c) {
-                return Some(c.to_string());
+        for (id, name, cmd) in candidates {
+            if !seen_ids.contains(id) && command_exists(cmd) {
+                seen_ids.insert(id);
+                out.push(InstalledBrowser {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    path: cmd.to_string(),
+                });
             }
         }
-        None
+    }
+    out
+}
+
+pub fn endpoint_matches_browser(ep: &CdpEndpoint, preferred: &str) -> bool {
+    let pref = preferred.trim().to_ascii_lowercase();
+    if pref.is_empty() || pref == "auto" {
+        return true;
+    }
+    if let Some(port_str) = pref.strip_prefix("port:") {
+        if let Ok(p) = port_str.trim().parse::<u16>() {
+            return ep.port == p;
+        }
+    }
+    let b = ep.browser.trim().to_ascii_lowercase();
+    if b == pref {
+        return true;
+    }
+    match pref.as_str() {
+        "chrome" => b == "chrome" || b == "google chrome",
+        "brave" => b.contains("brave"),
+        "edge" => b == "edge" || b == "msedge" || b.contains("microsoft edge"),
+        "vivaldi" => b.contains("vivaldi"),
+        "chromium" => b.contains("chromium"),
+        "chrome-beta" => b == "chrome beta",
+        "chrome-canary" => b == "chrome canary",
+        "edge-beta" => b == "edge beta",
+        "aistudio-window" | "dedicated" => b == "ai studio window",
+        _ => b.contains(&pref),
     }
 }
 
-pub async fn launch_dedicated_browser(cdp_port: u16) -> Result<CdpEndpoint> {
+fn find_chromium_binary(preferred_browser: Option<&str>) -> Result<InstalledBrowser> {
+    let installed = discover_installed_browsers();
+    if installed.is_empty() {
+        bail!("No Chrome, Edge, Brave, Vivaldi, or Chromium browser found on this machine.");
+    }
+    if let Some(pref) = preferred_browser.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) {
+        let low = pref.to_ascii_lowercase();
+        if let Some(hit) = installed.iter().find(|b| {
+            b.id.eq_ignore_ascii_case(&low)
+                || b.name.eq_ignore_ascii_case(&low)
+                || b.name.to_ascii_lowercase().contains(&low)
+        }) {
+            return Ok(hit.clone());
+        }
+        let avail: Vec<String> = installed.iter().map(|b| b.name.clone()).collect();
+        bail!("Requested browser '{pref}' is not installed. Available: {}.", avail.join(", "));
+    }
+    Ok(installed.into_iter().next().unwrap())
+}
+
+pub async fn launch_dedicated_browser(cdp_port: u16, preferred_browser: Option<&str>) -> Result<CdpEndpoint> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_millis(600))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    if let Some(existing) = probe_http_cdp_port(&client, cdp_port, "AI Studio Window").await {
-        return Ok(existing);
+    let pref_clean = preferred_browser
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+
+    if pref_clean.is_none() {
+        if let Some(existing) = probe_http_cdp_port(&client, cdp_port, "AI Studio Window").await {
+            return Ok(existing);
+        }
     }
 
-    let bin = find_chromium_binary()
-        .ok_or_else(|| anyhow!("No Chrome, Edge, Brave, or Chromium browser found on this machine."))?;
-    let profile_dir = easy_mcp_home().join("aistudio-browser");
+    let chosen = find_chromium_binary(pref_clean)?;
+    if let Some(mut existing) = probe_http_cdp_port(&client, cdp_port, &chosen.name).await {
+        if endpoint_matches_browser(&existing, &chosen.id) || existing.browser.eq_ignore_ascii_case("Chrome") {
+            existing.browser = format!("{} (AI Studio)", chosen.name);
+            return Ok(existing);
+        }
+    }
+
+    let profile_sub = if chosen.id == "chrome" || pref_clean.is_none() {
+        "aistudio-browser".to_string()
+    } else {
+        format!("aistudio-browser-{}", chosen.id)
+    };
+    let profile_dir = easy_mcp_home().join(profile_sub);
     let _ = fs::create_dir_all(&profile_dir);
 
-    StdCommand::new(&bin)
+    StdCommand::new(&chosen.path)
         .args([
             format!("--user-data-dir={}", profile_dir.display()),
             format!("--remote-debugging-port={cdp_port}"),
@@ -516,15 +853,16 @@ pub async fn launch_dedicated_browser(cdp_port: u16) -> Result<CdpEndpoint> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("Failed to launch browser: {bin}"))?;
+        .with_context(|| format!("Failed to launch browser: {}", chosen.path))?;
 
     for _ in 0..35 {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        if let Some(ep) = probe_http_cdp_port(&client, cdp_port, "AI Studio Window").await {
+        if let Some(mut ep) = probe_http_cdp_port(&client, cdp_port, &chosen.name).await {
+            ep.browser = format!("{} (AI Studio)", chosen.name);
             return Ok(ep);
         }
     }
-    bail!("Browser launched, but CDP port {cdp_port} did not become ready in time.");
+    bail!("Browser {} launched, but CDP port {cdp_port} did not become ready in time.", chosen.name);
 }
 
 // ---- Local MCP Auto-Discovery & Session Hub (Zero Copy-Paste) ----
@@ -1189,8 +1527,12 @@ fn build_cdp_injected_script() -> String {
 pub struct AiStudioStatus {
     pub running: bool,
     pub connected: bool,
-    pub phase: String, // "idle" | "connecting" | "connected" | "error"
+    pub phase: String, // "idle" | "connecting" | "connected" | "reconnecting" | "error"
     pub browser: String,
+    pub selected_browser: String,
+    pub persistent: bool,
+    pub auto_approve_cdp_prompt: bool,
+    pub attached_tabs: usize,
     pub cdp_port: u16,
     pub tab_title: String,
     pub tab_url: String,
@@ -1207,9 +1549,13 @@ pub struct AiStudioManager {
 
 impl Default for AiStudioManager {
     fn default() -> Self {
+        let prefs = load_aistudio_prefs();
         Self {
             status: Arc::new(Mutex::new(AiStudioStatus {
                 phase: "idle".to_string(),
+                selected_browser: prefs.browser,
+                persistent: prefs.persistent,
+                auto_approve_cdp_prompt: prefs.auto_approve_cdp_prompt,
                 ..Default::default()
             })),
             stop_notify: Arc::new(Mutex::new(None)),
@@ -1222,19 +1568,44 @@ impl AiStudioManager {
     pub async fn status_json(&self) -> Value {
         let mut st = self.status.lock().unwrap().clone();
         st.total_calls = self.total_calls.load(Ordering::Relaxed);
+        let prefs = load_aistudio_prefs();
+        if st.selected_browser.is_empty() {
+            st.selected_browser = prefs.browser;
+        }
+        st.auto_approve_cdp_prompt = prefs.auto_approve_cdp_prompt;
         let detected = discover_cdp_endpoints(None).await;
+        let installed = discover_installed_browsers();
         json!({
             "running": st.running,
             "connected": st.connected,
             "phase": st.phase,
             "browser": st.browser,
+            "selectedBrowser": st.selected_browser,
+            "persistent": st.persistent,
+            "autoApproveCdpPrompt": st.auto_approve_cdp_prompt,
+            "attachedTabs": st.attached_tabs,
             "cdpPort": st.cdp_port,
             "tabTitle": st.tab_title,
             "tabUrl": st.tab_url,
             "error": st.error,
             "totalCalls": st.total_calls,
             "detectedBrowsers": detected,
+            "installedBrowsers": installed,
         })
+    }
+
+    pub fn update_prefs(
+        &self,
+        browser: Option<&str>,
+        persistent: Option<bool>,
+        auto_approve_cdp_prompt: Option<bool>,
+    ) -> AiStudioPrefs {
+        let saved = save_aistudio_prefs(browser, persistent, auto_approve_cdp_prompt);
+        let mut st = self.status.lock().unwrap();
+        st.selected_browser = saved.browser.clone();
+        st.persistent = saved.persistent;
+        st.auto_approve_cdp_prompt = saved.auto_approve_cdp_prompt;
+        saved
     }
 
     pub fn disconnect(&self) {
@@ -1244,15 +1615,67 @@ impl AiStudioManager {
         let mut st = self.status.lock().unwrap();
         st.running = false;
         st.connected = false;
+        st.attached_tabs = 0;
         st.phase = "idle".to_string();
         st.tab_title.clear();
         st.tab_url.clear();
         st.error.clear();
     }
 
-    pub async fn connect_auto(&self, preferred_port: Option<u16>, auto_open_tab: bool) -> Result<Value> {
-        let endpoints = discover_cdp_endpoints(preferred_port).await;
+    pub fn disconnect_and_clear_persistent(&self) {
+        self.disconnect();
+        self.update_prefs(None, Some(false), None);
+    }
+
+    pub fn start_persistent_background(&self) {
+        let prefs = load_aistudio_prefs();
+        if !prefs.persistent {
+            return;
+        }
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let _ = mgr
+                .connect_auto(
+                    None,
+                    Some(&prefs.browser),
+                    false,
+                    true,
+                    Some(prefs.auto_approve_cdp_prompt),
+                )
+                .await;
+        });
+    }
+
+    pub async fn connect_auto(
+        &self,
+        preferred_port: Option<u16>,
+        preferred_browser: Option<&str>,
+        auto_open_tab: bool,
+        persistent: bool,
+        auto_approve_cdp_prompt: Option<bool>,
+    ) -> Result<Value> {
+        let pref_str = preferred_browser
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto");
+        let saved = self.update_prefs(Some(pref_str), Some(persistent), auto_approve_cdp_prompt);
+        let auto_approve = saved.auto_approve_cdp_prompt;
+
+        let all_endpoints = discover_cdp_endpoints(preferred_port).await;
+        let endpoints: Vec<CdpEndpoint> = if pref_str.eq_ignore_ascii_case("auto") {
+            all_endpoints
+        } else {
+            all_endpoints
+                .into_iter()
+                .filter(|ep| endpoint_matches_browser(ep, pref_str))
+                .collect()
+        };
         if endpoints.is_empty() {
+            if !pref_str.eq_ignore_ascii_case("auto") {
+                return Err(anyhow!(
+                    "Browser '{pref_str}' does not have remote debugging active. Enable {pref_str}://inspect/#remote-debugging (or click \"Open AI Studio window (1-click)\" with '{pref_str}' selected)."
+                ));
+            }
             return Err(anyhow!(
                 "No browser with remote debugging found. Open chrome://inspect/#remote-debugging (or edge://inspect/#remote-debugging / brave://inspect/#remote-debugging) and enable \"Allow remote debugging\", or click \"Open AI Studio window (1-click)\"."
             ));
@@ -1261,22 +1684,67 @@ impl AiStudioManager {
         // first try to attach to whichever browser already has an AI Studio tab open.
         if endpoints.len() > 1 {
             for ep in &endpoints {
-                if let Ok(st) = self.start_with_endpoint(ep.clone(), false).await {
+                if let Ok(st) = self
+                    .start_with_endpoint(
+                        ep.clone(),
+                        false,
+                        persistent,
+                        auto_approve,
+                        pref_str.to_string(),
+                        preferred_port,
+                    )
+                    .await
+                {
                     return Ok(st);
                 }
             }
         }
         let first = endpoints.into_iter().next().unwrap();
-        self.start_with_endpoint(first, auto_open_tab).await
+        self.start_with_endpoint(
+            first,
+            auto_open_tab,
+            persistent,
+            auto_approve,
+            pref_str.to_string(),
+            preferred_port,
+        )
+        .await
     }
 
-    pub async fn launch_and_connect(&self, cdp_port: Option<u16>) -> Result<Value> {
+    pub async fn launch_and_connect(
+        &self,
+        cdp_port: Option<u16>,
+        preferred_browser: Option<&str>,
+        persistent: bool,
+        auto_approve_cdp_prompt: Option<bool>,
+    ) -> Result<Value> {
+        let pref_str = preferred_browser
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto");
+        let saved = self.update_prefs(Some(pref_str), Some(persistent), auto_approve_cdp_prompt);
         let port = cdp_port.filter(|&p| p > 0).unwrap_or(DEFAULT_LAUNCH_CDP_PORT);
-        let ep = launch_dedicated_browser(port).await?;
-        self.start_with_endpoint(ep, true).await
+        let ep = launch_dedicated_browser(port, Some(pref_str)).await?;
+        self.start_with_endpoint(
+            ep,
+            true,
+            persistent,
+            saved.auto_approve_cdp_prompt,
+            pref_str.to_string(),
+            Some(port),
+        )
+        .await
     }
 
-    async fn start_with_endpoint(&self, ep: CdpEndpoint, auto_open_tab: bool) -> Result<Value> {
+    async fn start_with_endpoint(
+        &self,
+        ep: CdpEndpoint,
+        auto_open_tab: bool,
+        persistent: bool,
+        auto_approve_cdp_prompt: bool,
+        selected_browser: String,
+        preferred_port: Option<u16>,
+    ) -> Result<Value> {
         self.disconnect();
         let stop = Arc::new(Notify::new());
         *self.stop_notify.lock().unwrap() = Some(stop.clone());
@@ -1284,8 +1752,12 @@ impl AiStudioManager {
             let mut st = self.status.lock().unwrap();
             st.running = true;
             st.connected = false;
+            st.attached_tabs = 0;
             st.phase = "connecting".to_string();
             st.browser = ep.browser.clone();
+            st.selected_browser = selected_browser.clone();
+            st.persistent = persistent;
+            st.auto_approve_cdp_prompt = auto_approve_cdp_prompt;
             st.cdp_port = ep.port;
             st.error.clear();
         }
@@ -1293,39 +1765,93 @@ impl AiStudioManager {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
         let status_arc = self.status.clone();
         let total_calls = self.total_calls.clone();
-        let ep_clone = ep.clone();
+        let mut current_ep = ep.clone();
         tokio::spawn(async move {
             let mut ready_opt = Some(ready_tx);
-            if let Err(e) = run_cdp_bridge_loop(
-                ep_clone,
-                auto_open_tab,
-                stop,
-                status_arc.clone(),
-                total_calls,
-                &mut ready_opt,
-            )
-            .await
-            {
-                let msg = e.to_string();
+            let mut first_attempt = true;
+            loop {
+                let effective_auto_approve =
+                    auto_approve_cdp_prompt || load_aistudio_prefs().auto_approve_cdp_prompt;
+                let res = run_cdp_bridge_loop(
+                    current_ep.clone(),
+                    auto_open_tab && first_attempt,
+                    persistent,
+                    effective_auto_approve,
+                    stop.clone(),
+                    status_arc.clone(),
+                    total_calls.clone(),
+                    &mut ready_opt,
+                )
+                .await;
+
+                if let Err(e) = res {
+                    let msg = e.to_string();
+                    if let Some(tx) = ready_opt.take() {
+                        {
+                            let mut st = status_arc.lock().unwrap();
+                            st.running = false;
+                            st.connected = false;
+                            st.attached_tabs = 0;
+                            st.phase = "error".to_string();
+                            st.error = msg.clone();
+                        }
+                        let _ = tx.send(Err(anyhow!(msg)));
+                        break;
+                    }
+                    if !persistent {
+                        let mut st = status_arc.lock().unwrap();
+                        st.running = false;
+                        st.connected = false;
+                        st.attached_tabs = 0;
+                        st.phase = "error".to_string();
+                        st.error = msg;
+                        break;
+                    }
+                }
+                first_attempt = false;
+
+                if !persistent {
+                    break;
+                }
                 {
                     let mut st = status_arc.lock().unwrap();
-                    st.running = false;
+                    if !st.running {
+                        break;
+                    }
                     st.connected = false;
-                    st.phase = "error".to_string();
-                    st.error = msg.clone();
+                    st.attached_tabs = 0;
+                    st.phase = "reconnecting".to_string();
                 }
-                if let Some(tx) = ready_opt.take() {
-                    let _ = tx.send(Err(anyhow!(msg)));
+
+                // Wait 3s before re-discovering the target browser, or exit immediately if stopped.
+                tokio::select! {
+                    _ = stop.notified() => {
+                        let mut st = status_arc.lock().unwrap();
+                        st.running = false;
+                        st.connected = false;
+                        st.attached_tabs = 0;
+                        st.phase = "idle".to_string();
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
+
+                let found = discover_cdp_endpoints(preferred_port).await;
+                if let Some(next_ep) = found.into_iter().find(|e| endpoint_matches_browser(e, &selected_browser)) {
+                    current_ep = next_ep;
+                    let mut st = status_arc.lock().unwrap();
+                    st.browser = current_ep.browser.clone();
+                    st.cdp_port = current_ep.port;
                 }
             }
         });
 
-        match tokio::time::timeout(Duration::from_secs(12), ready_rx).await {
+        match tokio::time::timeout(Duration::from_secs(30), ready_rx).await {
             Ok(Ok(Ok(()))) => Ok(self.status_json().await),
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err(anyhow!("AI Studio bridge stopped unexpectedly.")),
             Err(_) => Err(anyhow!(
-                "Timed out waiting for Chrome/Edge to approve remote debugging or attach to AI Studio."
+                "Timed out waiting for Chrome/Edge/Brave to approve remote debugging or attach to AI Studio."
             )),
         }
     }
@@ -1334,12 +1860,23 @@ impl AiStudioManager {
 async fn run_cdp_bridge_loop(
     ep: CdpEndpoint,
     auto_open_tab: bool,
+    persistent: bool,
+    auto_approve_cdp_prompt: bool,
     stop: Arc<Notify>,
     status: Arc<Mutex<AiStudioStatus>>,
     total_calls: Arc<AtomicU64>,
     ready_tx: &mut Option<tokio::sync::oneshot::Sender<Result<()>>>,
 ) -> Result<()> {
-    let (mut ws_rx, mut ws_tx) = connect_loopback_ws(ep.port, &ep.ws_path).await?;
+    let approver = if auto_approve_cdp_prompt && ep.source == "DevToolsActivePort" {
+        spawn_cdp_prompt_auto_approver(&ep.browser)
+    } else {
+        None
+    };
+    let ws_res = connect_loopback_ws(ep.port, &ep.ws_path).await;
+    if let Some(h) = approver {
+        h.abort();
+    }
+    let (mut ws_rx, mut ws_tx) = ws_res?;
     let mut cdp_id: u64 = 1;
     let mut next_id = || {
         let cur = cdp_id;
@@ -1347,16 +1884,13 @@ async fn run_cdp_bridge_loop(
         cur
     };
 
-    // 1. Discover AI Studio tab via Target.getTargets
+    // 1. Discover all open AI Studio tabs via Target.getTargets
     let get_id = next_id();
     ws_tx
         .send_text(&json!({ "id": get_id, "method": "Target.getTargets", "params": {} }).to_string())
         .await?;
 
-    let mut target_id = String::new();
-    let mut tab_title = String::new();
-    let mut tab_url = String::new();
-
+    let mut initial_targets: Vec<(String, String, String)> = Vec::new();
     let wait_targets_until = Instant::now() + Duration::from_secs(8);
     while Instant::now() < wait_targets_until {
         match tokio::time::timeout(Duration::from_secs(4), ws_rx.next_event()).await {
@@ -1367,16 +1901,20 @@ async fn run_cdp_bridge_loop(
                             bail!("CDP Target.getTargets failed: {err}");
                         }
                         if let Some(infos) = v["result"]["targetInfos"].as_array() {
-                            if let Some(hit) = infos.iter().find(|t| {
-                                t["type"].as_str() == Some("page")
+                            for t in infos {
+                                if t["type"].as_str() == Some("page")
                                     && t["url"]
                                         .as_str()
                                         .map(|u| u.contains(AISTUDIO_HOST))
                                         .unwrap_or(false)
-                            }) {
-                                target_id = hit["targetId"].as_str().unwrap_or("").to_string();
-                                tab_title = hit["title"].as_str().unwrap_or("Google AI Studio").to_string();
-                                tab_url = hit["url"].as_str().unwrap_or("").to_string();
+                                {
+                                    let tid = t["targetId"].as_str().unwrap_or("").to_string();
+                                    let title = t["title"].as_str().unwrap_or("Google AI Studio").to_string();
+                                    let url = t["url"].as_str().unwrap_or("").to_string();
+                                    if !tid.is_empty() {
+                                        initial_targets.push((tid, title, url));
+                                    }
+                                }
                             }
                         }
                         break;
@@ -1390,7 +1928,7 @@ async fn run_cdp_bridge_loop(
         }
     }
 
-    if target_id.is_empty() {
+    if initial_targets.is_empty() {
         if !auto_open_tab {
             bail!("No open {AISTUDIO_HOST} tab found in {}.", ep.browser);
         }
@@ -1406,15 +1944,12 @@ async fn run_cdp_bridge_loop(
                 .to_string(),
             )
             .await?;
-        loop {
+        let created_tid = loop {
             match tokio::time::timeout(Duration::from_secs(5), ws_rx.next_event()).await {
                 Ok(Ok(WsEvent::Text(raw))) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                         if v.get("id").and_then(|x| x.as_u64()) == Some(create_id) {
-                            target_id = v["result"]["targetId"].as_str().unwrap_or("").to_string();
-                            tab_title = "Google AI Studio".to_string();
-                            tab_url = new_url.clone();
-                            break;
+                            break v["result"]["targetId"].as_str().unwrap_or("").to_string();
                         }
                     }
                 }
@@ -1423,26 +1958,33 @@ async fn run_cdp_bridge_loop(
                 }
                 _ => bail!("Failed to open AI Studio tab via CDP."),
             }
-        }
-        if target_id.is_empty() {
+        };
+        if created_tid.is_empty() {
             bail!("Browser did not return a targetId for the new AI Studio tab.");
         }
+        initial_targets.push((created_tid, "Google AI Studio".to_string(), new_url));
     }
 
-    // 2. Attach to AI Studio tab (flatten: true shares this single browser WebSocket)
+    let script = build_cdp_injected_script();
+    let mut attached_sessions: HashMap<String, String> = HashMap::new(); // sessionId -> targetId
+    let mut attached_targets: HashSet<String> = HashSet::new();
+    let mut pending_attaches: HashMap<u64, (String, String, String)> = HashMap::new();
+
+    // 2. Attach to the first AI Studio tab synchronously so ready_tx confirms real injection
+    let (first_tid, first_title, first_url) = initial_targets.remove(0);
     let attach_id = next_id();
     ws_tx
         .send_text(
             &json!({
                 "id": attach_id,
                 "method": "Target.attachToTarget",
-                "params": { "targetId": target_id, "flatten": true }
+                "params": { "targetId": first_tid, "flatten": true }
             })
             .to_string(),
         )
         .await?;
 
-    let session_id;
+    let first_session_id;
     loop {
         match tokio::time::timeout(Duration::from_secs(5), ws_rx.next_event()).await {
             Ok(Ok(WsEvent::Text(raw))) => {
@@ -1451,7 +1993,7 @@ async fn run_cdp_bridge_loop(
                         if let Some(err) = v.get("error") {
                             bail!("CDP Target.attachToTarget failed: {err}");
                         }
-                        session_id = v["result"]["sessionId"].as_str().unwrap_or("").to_string();
+                        first_session_id = v["result"]["sessionId"].as_str().unwrap_or("").to_string();
                         break;
                     }
                 }
@@ -1462,30 +2004,55 @@ async fn run_cdp_bridge_loop(
             _ => bail!("Browser closed CDP connection while attaching to AI Studio tab."),
         }
     }
-    if session_id.is_empty() {
+    if first_session_id.is_empty() {
         bail!("Missing CDP sessionId after attaching to AI Studio tab.");
     }
 
     // 3. Enable Page + Runtime, register binding, persist across reloads, and inject live cockpit
-    let script = build_cdp_injected_script();
     let setup_cmds = [
-        json!({ "id": next_id(), "sessionId": session_id, "method": "Page.enable", "params": {} }),
-        json!({ "id": next_id(), "sessionId": session_id, "method": "Runtime.enable", "params": {} }),
-        json!({ "id": next_id(), "sessionId": session_id, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }),
-        json!({ "id": next_id(), "sessionId": session_id, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": script } }),
-        json!({ "id": next_id(), "sessionId": session_id, "method": "Runtime.evaluate", "params": { "expression": script, "silent": false } }),
+        json!({ "id": next_id(), "sessionId": first_session_id, "method": "Page.enable", "params": {} }),
+        json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.enable", "params": {} }),
+        json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }),
+        json!({ "id": next_id(), "sessionId": first_session_id, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": script } }),
+        json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.evaluate", "params": { "expression": script, "silent": false } }),
     ];
     for cmd in setup_cmds {
         ws_tx.send_text(&cmd.to_string()).await?;
+    }
+    attached_sessions.insert(first_session_id.clone(), first_tid.clone());
+    attached_targets.insert(first_tid.clone());
+
+    // Enable live discovery of new or navigated AI Studio tabs when persistent mode is active
+    if persistent {
+        let disc_id = next_id();
+        let _ = ws_tx
+            .send_text(&json!({ "id": disc_id, "method": "Target.setDiscoverTargets", "params": { "discover": true } }).to_string())
+            .await;
+        // Attach to any other already-open AI Studio tabs in this browser
+        for (tid, title, url) in initial_targets {
+            if !attached_targets.contains(&tid) {
+                attached_targets.insert(tid.clone());
+                let aid = next_id();
+                pending_attaches.insert(aid, (tid.clone(), title, url));
+                let _ = ws_tx
+                    .send_text(&json!({
+                        "id": aid,
+                        "method": "Target.attachToTarget",
+                        "params": { "targetId": tid, "flatten": true }
+                    }).to_string())
+                    .await;
+            }
+        }
     }
 
     {
         let mut st = status.lock().unwrap();
         st.running = true;
         st.connected = true;
+        st.attached_tabs = attached_sessions.len();
         st.phase = "connected".to_string();
-        st.tab_title = tab_title;
-        st.tab_url = tab_url;
+        st.tab_title = first_title;
+        st.tab_url = first_url;
         st.error.clear();
     }
     if let Some(tx) = ready_tx.take() {
@@ -1523,15 +2090,86 @@ async fn run_cdp_bridge_loop(
                     Ok(WsEvent::Closed) | Err(_) => break,
                     Ok(WsEvent::Text(raw)) => {
                         let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue; };
+
+                        // Handle async Target.attachToTarget replies for newly opened AI Studio tabs
+                        if let Some(resp_id) = v.get("id").and_then(|x| x.as_u64()) {
+                            if let Some((tid, title, url)) = pending_attaches.remove(&resp_id) {
+                                if let Some(sid) = v["result"]["sessionId"].as_str().filter(|s| !s.is_empty()) {
+                                    attached_sessions.insert(sid.to_string(), tid);
+                                    let cmds = [
+                                        json!({ "id": next_id(), "sessionId": sid, "method": "Page.enable", "params": {} }),
+                                        json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.enable", "params": {} }),
+                                        json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }),
+                                        json!({ "id": next_id(), "sessionId": sid, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": script } }),
+                                        json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.evaluate", "params": { "expression": script, "silent": false } }),
+                                    ];
+                                    for c in cmds {
+                                        let _ = ws_tx.send_text(&c.to_string()).await;
+                                    }
+                                    let mut st = status.lock().unwrap();
+                                    st.attached_tabs = attached_sessions.len();
+                                    if !title.is_empty() {
+                                        st.tab_title = title;
+                                    }
+                                    if !url.is_empty() {
+                                        st.tab_url = url;
+                                    }
+                                } else {
+                                    attached_targets.remove(&tid);
+                                }
+                            }
+                            continue;
+                        }
+
                         let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
-                        if method == "Target.detachedFromTarget"
-                            && v["params"]["sessionId"].as_str() == Some(session_id.as_str())
-                        {
-                            break;
+                        if persistent && (method == "Target.targetCreated" || method == "Target.targetInfoChanged") {
+                            let info = &v["params"]["targetInfo"];
+                            if info["type"].as_str() == Some("page")
+                                && info["url"]
+                                    .as_str()
+                                    .map(|u| u.contains(AISTUDIO_HOST))
+                                    .unwrap_or(false)
+                            {
+                                let tid = info["targetId"].as_str().unwrap_or("").to_string();
+                                if !tid.is_empty() && !attached_targets.contains(&tid) {
+                                    attached_targets.insert(tid.clone());
+                                    let title = info["title"].as_str().unwrap_or("Google AI Studio").to_string();
+                                    let url = info["url"].as_str().unwrap_or("").to_string();
+                                    let aid = next_id();
+                                    pending_attaches.insert(aid, (tid.clone(), title, url));
+                                    let _ = ws_tx
+                                        .send_text(&json!({
+                                            "id": aid,
+                                            "method": "Target.attachToTarget",
+                                            "params": { "targetId": tid, "flatten": true }
+                                        }).to_string())
+                                        .await;
+                                }
+                            }
+                            continue;
+                        }
+                        if method == "Target.detachedFromTarget" {
+                            if let Some(sid) = v["params"]["sessionId"].as_str() {
+                                if let Some(tid) = attached_sessions.remove(sid) {
+                                    attached_targets.remove(&tid);
+                                    let mut st = status.lock().unwrap();
+                                    st.attached_tabs = attached_sessions.len();
+                                }
+                                if !persistent && attached_sessions.is_empty() {
+                                    break;
+                                }
+                            }
+                            continue;
                         }
                         if method == "Runtime.bindingCalled"
                             && v["params"]["name"].as_str() == Some("__reboundCdpCall")
                         {
+                            let ev_sid = v
+                                .get("sessionId")
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(first_session_id.as_str())
+                                .to_string();
                             let payload_str = v["params"]["payload"].as_str().unwrap_or("");
                             if let Ok(req) = serde_json::from_str::<Value>(payload_str) {
                                 let req_id = req["id"].as_str().unwrap_or("").to_string();
@@ -1539,7 +2177,6 @@ async fn run_cdp_bridge_loop(
                                 if !req_id.is_empty() {
                                     let b = bridge.clone();
                                     let tx = out_tx.clone();
-                                    let sid = session_id.clone();
                                     let eval_id = next_id();
                                     tokio::spawn(async move {
                                         let resp = b.lock().await.handle_ui_msg(&msg).await;
@@ -1550,7 +2187,7 @@ async fn run_cdp_bridge_loop(
                                         );
                                         let cmd = json!({
                                             "id": eval_id,
-                                            "sessionId": sid,
+                                            "sessionId": ev_sid,
                                             "method": "Runtime.evaluate",
                                             "params": { "expression": expr, "silent": true }
                                         });
@@ -1567,24 +2204,34 @@ async fn run_cdp_bridge_loop(
 
     {
         let mut st = status.lock().unwrap();
-        st.running = false;
         st.connected = false;
-        if st.phase == "connected" {
-            st.phase = "idle".to_string();
+        st.attached_tabs = 0;
+        if !persistent {
+            st.running = false;
+            if st.phase == "connected" {
+                st.phase = "idle".to_string();
+            }
         }
     }
     Ok(())
 }
 
-/// Standalone CLI entry point: `rebound-mcp aistudio [--cdp-port N] [--launch]`
-pub async fn run_cli(cdp_port: Option<u16>, launch: bool) -> Result<()> {
+/// Standalone CLI entry point: `rebound-mcp aistudio [--cdp-port N] [--browser chrome|brave|edge|auto] [--launch] [--auto-approve-prompt]`
+pub async fn run_cli(
+    cdp_port: Option<u16>,
+    browser: Option<String>,
+    launch: bool,
+    auto_approve_prompt: Option<bool>,
+) -> Result<()> {
     let mgr = AiStudioManager::default();
     let st = if launch {
-        println!("Launching dedicated Chrome/Edge window for Google AI Studio (zero extension)...");
-        mgr.launch_and_connect(cdp_port).await?
+        println!("Launching dedicated browser window for Google AI Studio (zero extension, persistent)...");
+        mgr.launch_and_connect(cdp_port, browser.as_deref(), true, auto_approve_prompt)
+            .await?
     } else {
-        println!("Connecting to open Chrome/Edge AI Studio tab via CDP (zero extension)...");
-        mgr.connect_auto(cdp_port, true).await?
+        println!("Connecting to open AI Studio tab via CDP (zero extension, persistent)...");
+        mgr.connect_auto(cdp_port, browser.as_deref(), true, true, auto_approve_prompt)
+            .await?
     };
     println!(
         "Connected: {} (CDP port {}) -> {} [{}]",
@@ -1593,7 +2240,7 @@ pub async fn run_cli(cdp_port: Option<u16>, launch: bool) -> Result<()> {
         st["tabTitle"].as_str().unwrap_or("Google AI Studio"),
         st["tabUrl"].as_str().unwrap_or("")
     );
-    println!("Full Auto bridge active. Press Ctrl+C to disconnect.");
+    println!("Persistent Full Auto bridge active across tabs & reloads. Press Ctrl+C to disconnect.");
     tokio::signal::ctrl_c().await?;
     mgr.disconnect();
     println!("Disconnected.");
@@ -1783,11 +2430,16 @@ mod tests {
                     source: "test".to_string(),
                 },
                 false,
+                false,
+                false,
+                "auto".to_string(),
+                None,
             )
             .await
             .unwrap();
         assert_eq!(st["connected"], true);
         assert_eq!(st["tabTitle"], "My AI Studio Chat");
+        assert_eq!(st["attachedTabs"], 1);
 
         let reply_expr = tokio::time::timeout(Duration::from_secs(3), reply_rx)
             .await
@@ -1796,5 +2448,206 @@ mod tests {
         assert!(reply_expr.contains("__reboundCdpReply(\"cdp_1\""));
         assert!(reply_expr.contains("\"transport\":\"cdp\""));
         mgr.disconnect();
+    }
+
+    #[test]
+    fn browser_endpoint_matching_supports_names_and_ports() {
+        let ep_chrome = CdpEndpoint {
+            browser: "Chrome".to_string(),
+            port: 9224,
+            ws_path: "/devtools/browser/1".to_string(),
+            source: "DevToolsActivePort".to_string(),
+        };
+        let ep_brave = CdpEndpoint {
+            browser: "Brave".to_string(),
+            port: 9225,
+            ws_path: "/devtools/browser/2".to_string(),
+            source: "DevToolsActivePort".to_string(),
+        };
+        assert!(endpoint_matches_browser(&ep_chrome, "auto"));
+        assert!(endpoint_matches_browser(&ep_chrome, "chrome"));
+        assert!(!endpoint_matches_browser(&ep_chrome, "brave"));
+        assert!(endpoint_matches_browser(&ep_brave, "brave"));
+        assert!(endpoint_matches_browser(&ep_chrome, "port:9224"));
+        assert!(!endpoint_matches_browser(&ep_brave, "port:9224"));
+    }
+
+    #[test]
+    fn non_browser_embedded_targets_are_filtered_out() {
+        let ts_targets = vec![json!({
+            "type": "page",
+            "title": "TeamSpeak Client UI",
+            "url": "tsui://default/index.html#/connection8/channel1"
+        })];
+        assert!(!is_likely_web_browser_targets(&ts_targets));
+
+        let chrome_targets = vec![json!({
+            "type": "page",
+            "title": "Google AI Studio",
+            "url": "https://aistudio.google.com/prompts/new_chat"
+        })];
+        assert!(is_likely_web_browser_targets(&chrome_targets));
+
+        let empty_targets: Vec<Value> = vec![];
+        assert!(is_likely_web_browser_targets(&empty_targets));
+    }
+
+    #[tokio::test]
+    async fn cdp_bridge_persistent_attaches_second_tab_dynamically() {
+        let listener = TcpListener::bind(format!("{LOOPBACK_HOST}:0")).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tab2_reply_tx, tab2_reply_rx) = tokio::sync::oneshot::channel::<(String, String)>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // 1. Target.getTargets -> 1 initial tab
+            let m1: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            assert_eq!(m1["method"], "Target.getTargets");
+            let tab1_url = format!("https://{AISTUDIO_HOST}/prompts/chat1");
+            write_ws_server_text(
+                &mut sock,
+                &json!({
+                    "id": m1["id"],
+                    "result": {
+                        "targetInfos": [{
+                            "targetId": "T1",
+                            "type": "page",
+                            "title": "Chat 1",
+                            "url": tab1_url
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .await;
+
+            // 2. Attach to T1
+            let m2: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            assert_eq!(m2["method"], "Target.attachToTarget");
+            write_ws_server_text(
+                &mut sock,
+                &json!({ "id": m2["id"], "result": { "sessionId": "S-TAB-1" } }).to_string(),
+            )
+            .await;
+
+            // 3. Read 5 setup commands + Target.setDiscoverTargets
+            let mut saw_discover = false;
+            for _ in 0..6 {
+                let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+                if m["method"] == "Target.setDiscoverTargets" && m["params"]["discover"] == true {
+                    saw_discover = true;
+                }
+            }
+            assert!(saw_discover);
+
+            // 4. Emit Target.targetInfoChanged for a newly navigated 2nd AI Studio tab
+            let tab2_url = format!("https://{AISTUDIO_HOST}/prompts/chat2");
+            write_ws_server_text(
+                &mut sock,
+                &json!({
+                    "method": "Target.targetInfoChanged",
+                    "params": {
+                        "targetInfo": {
+                            "targetId": "T2",
+                            "type": "page",
+                            "title": "Chat 2",
+                            "url": tab2_url
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .await;
+
+            // 5. Expect Target.attachToTarget for T2
+            let m_att2: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            assert_eq!(m_att2["method"], "Target.attachToTarget");
+            assert_eq!(m_att2["params"]["targetId"], "T2");
+            write_ws_server_text(
+                &mut sock,
+                &json!({ "id": m_att2["id"], "result": { "sessionId": "S-TAB-2" } }).to_string(),
+            )
+            .await;
+
+            // 6. Expect 5 setup commands targeting S-TAB-2
+            let mut saw_tab2_inject = false;
+            for _ in 0..5 {
+                let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+                assert_eq!(m["sessionId"], "S-TAB-2");
+                if m["method"] == "Page.addScriptToEvaluateOnNewDocument" {
+                    saw_tab2_inject = true;
+                }
+            }
+            assert!(saw_tab2_inject);
+
+            // 7. Invoke __reboundCdpCall on S-TAB-2 and verify reply routes to S-TAB-2
+            write_ws_server_text(
+                &mut sock,
+                &json!({
+                    "method": "Runtime.bindingCalled",
+                    "sessionId": "S-TAB-2",
+                    "params": {
+                        "name": "__reboundCdpCall",
+                        "payload": json!({ "id": "cdp_tab2", "msg": { "type": "GET_STATE" } }).to_string()
+                    }
+                })
+                .to_string(),
+            )
+            .await;
+            let reply_cmd: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            let sid = reply_cmd["sessionId"].as_str().unwrap_or("").to_string();
+            let expr = reply_cmd["params"]["expression"].as_str().unwrap_or("").to_string();
+            let _ = tab2_reply_tx.send((sid, expr));
+            let _ = done_rx.await;
+        });
+
+        let mgr = AiStudioManager::default();
+        let st = mgr
+            .start_with_endpoint(
+                CdpEndpoint {
+                    browser: "MockChrome".to_string(),
+                    port,
+                    ws_path: "/devtools/browser/mock".to_string(),
+                    source: "test".to_string(),
+                },
+                false,
+                true,
+                false,
+                "auto".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(st["connected"], true);
+
+        let (sid, expr) = tokio::time::timeout(Duration::from_secs(3), tab2_reply_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sid, "S-TAB-2");
+        assert!(expr.contains("__reboundCdpReply(\"cdp_tab2\""));
+
+        let st2 = mgr.status_json().await;
+        assert_eq!(st2["attachedTabs"], 2);
+        assert_eq!(st2["tabTitle"], "Chat 2");
+        let _ = done_tx.send(());
+        mgr.disconnect();
+    }
+
+    #[test]
+    fn windows_cdp_approver_script_targets_specific_browser_and_unique_dialog() {
+        let s_chrome = build_windows_cdp_approver_script("chrome");
+        assert!(s_chrome.contains("^chrome$"));
+        assert!(s_chrome.contains("Turn off in settings"));
+        assert!(s_chrome.contains("InvokePattern"));
+        assert!(s_chrome.contains("Autoriser"));
+        let s_auto = build_windows_cdp_approver_script("auto");
+        assert!(s_auto.contains("^(chrome|brave|msedge|vivaldi|chromium)$"));
     }
 }

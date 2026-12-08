@@ -505,11 +505,20 @@ function Download-NativeBinary([string]$destDir) {
 
     $sums = ''
     try {
-      $sums = (Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop).Content
+      $respSums = Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop
+      if ($respSums.Content -is [byte[]]) {
+        $sums = [Text.Encoding]::UTF8.GetString($respSums.Content)
+      } else {
+        $sums = [string]$respSums.Content
+      }
     } catch {
+      $sums = ''
+    }
+    if (-not $sums -or $sums -notmatch '[0-9a-fA-F]{64}') {
       $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
       if ($curl) { $sums = (& $curl.Source -fsSL --connect-timeout 15 "$baseUrl/SHA256SUMS.txt" 2>$null | Out-String) }
     }
+    $sums = ([string]$sums).TrimStart([char]0xFEFF)
     $expected = $null
     foreach ($ln in ($sums -split "`r?`n")) {
       if ($ln -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+)$') {
@@ -843,7 +852,7 @@ if (-not $Verifier) {
   Ok (Get-Texte 'inst.s9.ok')
 }
 
-# 10: Optional live Gemini test (only if Docker + Tailscale and user wants to test now)
+# 10: Optional live AI connector test (only if Docker + Tailscale and user wants to test now)
 if (-not $Verifier -and $ChosenEngine -eq 'docker' -and $ChosenTunnel -eq 'funnel' -and (Get-Command pwsh -ErrorAction SilentlyContinue)) {
   Titre (Get-Texte 'inst.s10.title')
   if (Fait 'gemini') { Ok (Get-Texte 'inst.s10.done') }
@@ -852,8 +861,10 @@ if (-not $Verifier -and $ChosenEngine -eq 'docker' -and $ChosenTunnel -eq 'funne
     & pwsh -NoProfile -File (Join-Path $App 'bac-a-sable\allumer.ps1') -SansPause
     if (-not (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) { [void](Echec (Get-Texte 'inst.s10.start_fail')) }
     else {
-      Attention (Get-Texte 'inst.s10.warn')
-      Start-Process 'https://gemini.google.com/customize/connectors'
+      if (Fait 'gemini-possible') {
+        Attention (Get-Texte 'inst.s10.warn')
+        Start-Process 'https://gemini.google.com/customize/connectors'
+      }
       Geste (Get-Texte 'inst.s10.gesture1')
       Info (Get-Texte 'inst.s10.wait_dns')
       Entree

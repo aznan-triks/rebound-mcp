@@ -22,6 +22,9 @@
   let lastSyncedChatTitle = '';
   let pendingManual = null; // { calls, turnId, turnSig }
   let activityLog = [];
+  let injectedForUrl = '';
+  let injectingNow = false;
+  let injectAttemptsForUrl = 0;
 
   // Track already-seen / already-executed model turn signatures so history never replays.
   const seenTurnSignatures = new Set();
@@ -271,11 +274,48 @@
 
     const merged = P.mergeSystemInstructions(ta.value || '', bridgeState.systemPrompt);
     setNativeInputValue(ta, merged);
+    injectedForUrl = location.href;
+    if (silent && openedPanel) {
+      await new Promise(r => setTimeout(r, 120));
+      const closeBtn = document.querySelector(
+        'mat-dialog-container button[aria-label*="Close" i], mat-dialog-container button[aria-label*="Fermer" i], ms-system-instructions button[aria-label*="Close" i], ms-system-instructions button[aria-label*="Collapse" i]'
+      );
+      if (closeBtn && isVisible(closeBtn)) {
+        closeBtn.click();
+      } else if (ta.closest('mat-dialog-container')) {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+      }
+    }
     if (!silent) {
       showToast('Rebound tools injected into System Instructions!', false);
       addLog({ kind: 'info', label: 'Injected tools into System Instructions', ok: true });
+    } else {
+      addLog({ kind: 'info', label: 'Auto-injected tools (persistent)', ok: true });
     }
     return true;
+  }
+
+  async function ensurePersistentInjection() {
+    if (injectingNow) return;
+    if (!bridgeState.systemPrompt) return;
+    if (!bridgeState.settings || bridgeState.settings.autoInject === false) return;
+    const hasConnected = bridgeState.projects.some(p => p.enabled && p.connected);
+    if (!hasConnected) return;
+    if (injectedForUrl === location.href) return;
+    if (injectAttemptsForUrl >= 6) return;
+    const ta = findSystemInstructionsTextarea();
+    if (ta && (ta.value || '').includes(P.MARKER_START)) {
+      injectedForUrl = location.href;
+      return;
+    }
+    if (!findPromptInput() && !ta) return;
+    injectingNow = true;
+    injectAttemptsForUrl += 1;
+    try {
+      await injectSystemInstructions(true);
+    } finally {
+      injectingNow = false;
+    }
   }
 
   function detectChatTitle() {
@@ -394,9 +434,15 @@
   async function scanLatestTurn() {
     if (location.href !== lastUrl) {
       lastUrl = location.href;
+      injectedForUrl = '';
+      injectAttemptsForUrl = 0;
       snapshotExistingHistory();
       renderUI();
+      setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 600);
       return;
+    }
+    if (injectedForUrl !== location.href && bridgeState.settings && bridgeState.settings.autoInject !== false) {
+      ensurePersistentInjection().catch(() => {});
     }
 
     const chatTitle = detectChatTitle();
@@ -495,7 +541,12 @@
 
   const host = document.createElement('div');
   host.id = 'rebound-aistudio-host';
-  document.documentElement.appendChild(host);
+  function mountHost() {
+    if (host.isConnected) return;
+    const root = document.documentElement || document.body;
+    if (root) root.appendChild(host);
+  }
+  mountHost();
   const shadow = host.attachShadow({ mode: 'open' });
 
   const CSS_TEXT = `
@@ -751,7 +802,27 @@
     });
 
     actRow.append(bInject, bUndo, bCopyPrompt, bCopyFc);
-    ctrlCard.append(modeRow, actRow);
+    const persistRow = document.createElement('label');
+    persistRow.className = 'row muted';
+    persistRow.style.cursor = 'pointer';
+    const persistCb = Object.assign(document.createElement('input'), {
+      type: 'checkbox',
+      checked: bridgeState.settings.autoInject !== false,
+    });
+    persistCb.addEventListener('change', async () => {
+      const r = await sendBg({ type: 'SET_SETTINGS', patch: { autoInject: persistCb.checked } });
+      if (r && r.state) bridgeState = r.state;
+      if (persistCb.checked) {
+        injectedForUrl = '';
+        injectAttemptsForUrl = 0;
+        ensurePersistentInjection().catch(() => {});
+      }
+      renderUI();
+    });
+    const persistTxt = document.createElement('span');
+    persistTxt.textContent = 'Persistent auto-inject (new chats & reloads)';
+    persistRow.append(persistCb, persistTxt);
+    ctrlCard.append(modeRow, actRow, persistRow);
     drawer.append(ctrlCard);
 
     // Projects card
@@ -870,27 +941,42 @@
   // ---- Boot ----
 
   async function init() {
+    if (document.readyState === 'loading' || !document.body) {
+      await new Promise(resolve => {
+        if (document.body) return resolve();
+        document.addEventListener('DOMContentLoaded', () => resolve(), { once: true });
+        const waitBody = setInterval(() => {
+          if (document.body) {
+            clearInterval(waitBody);
+            resolve();
+          }
+        }, 50);
+      });
+    }
+    mountHost();
     snapshotExistingHistory();
     const r = await sendBg({ type: 'GET_STATE', autoConnect: true });
     if (r && r.state) {
       bridgeState = r.state;
     }
     renderUI();
-    if (bridgeState.transport === 'cdp' && bridgeState.systemPrompt && bridgeState.settings && bridgeState.settings.autoInject !== false) {
-      const ta = findSystemInstructionsTextarea();
-      if (ta && !(ta.value || '').includes(P.MARKER_START)) {
-        injectSystemInstructions(true).catch(() => {});
-      }
+    if (bridgeState.systemPrompt && bridgeState.settings && bridgeState.settings.autoInject !== false) {
+      ensurePersistentInjection().catch(() => {});
+      setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 1500);
     }
 
     const observer = new MutationObserver(() => {
       if (scanTimer) clearTimeout(scanTimer);
       scanTimer = setTimeout(() => { scanLatestTurn().catch(() => {}); }, 220);
     });
-    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+    const observeTarget = document.body || document.documentElement;
+    if (observeTarget) {
+      observer.observe(observeTarget, { childList: true, subtree: true, characterData: true });
+    }
 
     // Light fallback interval for stability debounce & route transitions
     setInterval(() => {
+      mountHost();
       scanLatestTurn().catch(() => {});
     }, 700);
   }

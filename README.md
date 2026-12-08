@@ -26,7 +26,7 @@ Hardened fork of [mrkaylabs/easy-mcp](https://github.com/mrkaylabs/easy-mcp) (MI
 - Every write, edit, move, and delete keeps its previous state; `undo_change` restores it (latest change or by number), `list_changes` lists them, and an undo can itself be undone. Both the **Studio** and **Session** tabs have **Undo** buttons per change.
 
 **Built for Web AI limits & comfort**
-- Gemini cuts a tool call at 20 s: every answer leaves before 15 s; longer commands continue as background jobs (`job_status`), and `batch` stops cleanly and lists what was not run.
+- Web AI clients enforce strict per-call timeouts (e.g. 20 s on Gemini Web, tight cutoffs on Claude.ai and ChatGPT): every answer leaves before 15 s; longer commands continue as background jobs (`job_status`), and `batch` stops cleanly and lists what was not run.
 - `batch` (up to 50 calls in one) and `batch_read` (read-only, in parallel) minimize confirmation prompts.
 - `find_files` (`**/*.md`), regex `search_files`, `read_file` by range, multi-edit `edit_file` (all or nothing), `move_path`, `delete_path` (recoverable), and git tools that locate repositories in subfolders.
 - External read-only folders (`@name/path`) configurable dynamically in Settings without restarting.

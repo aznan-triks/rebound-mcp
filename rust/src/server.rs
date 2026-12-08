@@ -140,6 +140,7 @@ impl AppState {
         *self.tool_ctx.disable_shell.write().unwrap() = disable_shell;
         *self.tool_ctx.skip_jail.write().unwrap() = skip_jail;
         *self.tool_ctx.allow_private_network.write().unwrap() = allow_private_network;
+        *self.tool_ctx.auto_approve_override.write().unwrap() = None;
         *self.tool_ctx.budget_ms.write().unwrap() = budget_ms;
         self.tool_ctx.worktrees.lock().unwrap().enabled = worktree_isolation;
     }
@@ -299,6 +300,9 @@ impl AppState {
             (wt.enabled, wt.list_info(&root))
         };
 
+        let eff_rules = crate::config::current_rules_for_project(&root);
+        let auto_approve = self.tool_ctx.active_auto_approve_mode(&eff_rules);
+
         json!({
             "status": "online",
             "version": APP_VERSION,
@@ -313,6 +317,7 @@ impl AppState {
             "disableShell": ds,
             "skipJail": sj,
             "allowPrivateNetwork": apn,
+            "autoApproveRequests": auto_approve,
             "budgetAppelMs": self.tool_ctx.current_budget_ms(),
             "trustMode": tm,
             "toolsHash": tools_hash,
@@ -576,6 +581,7 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
             disable_shell: Arc::new(RwLock::new(disable_shell)),
             skip_jail: Arc::new(RwLock::new(skip_jail)),
             allow_private_network: Arc::new(RwLock::new(allow_private_network)),
+            auto_approve_override: Arc::new(RwLock::new(None)),
             trust_mode_override: opts.trust_mode,
             sandbox,
             sandbox_dir,
@@ -1389,11 +1395,16 @@ async fn handle_admin(
             let apn = *state.tool_ctx.allow_private_network.read().unwrap();
             let bm = state.tool_ctx.current_budget_ms();
             let wt = state.tool_ctx.worktrees.lock().unwrap().enabled;
+            let proj_root = state.tool_ctx.project_root.read().unwrap().clone();
+            let aa = state
+                .tool_ctx
+                .active_auto_approve_mode(&crate::config::current_rules_for_project(&proj_root));
             Json(json!({
                 "readOnly": ro,
                 "disableShell": ds,
                 "skipJail": sj,
                 "allowPrivateNetwork": apn,
+                "autoApproveRequests": aa,
                 "budgetAppelMs": bm,
                 "worktreeIsolation": wt,
             }))
@@ -1431,32 +1442,66 @@ async fn handle_admin(
                 state.tool_ctx.worktrees.lock().unwrap().enabled = v;
                 to_persist.insert("worktreeIsolation".into(), json!(v));
             }
+            let persist = b.get("persist").and_then(|x| x.as_bool()).unwrap_or(true);
+            let sync_from_config = b.get("syncFromConfig").and_then(|x| x.as_bool()).unwrap_or(false);
+            let mut auto_approve_touched = sync_from_config;
+            if sync_from_config {
+                *state.tool_ctx.auto_approve_override.write().unwrap() = None;
+                crate::config::invalidate_config_caches();
+            } else if let Some(raw_aa) = b.get("autoApproveRequests").and_then(|x| x.as_str()) {
+                let norm = crate::config::normalize_auto_approve_mode(raw_aa);
+                auto_approve_touched = true;
+                if persist {
+                    *state.tool_ctx.auto_approve_override.write().unwrap() = None;
+                    to_persist.insert("rules.autoApproveRequests".into(), json!(norm));
+                } else {
+                    *state.tool_ctx.auto_approve_override.write().unwrap() = Some(norm);
+                }
+            }
             let ro = *state.tool_ctx.read_only.read().unwrap();
             let ds = *state.tool_ctx.disable_shell.read().unwrap();
             let sj = *state.tool_ctx.skip_jail.read().unwrap();
             let apn = *state.tool_ctx.allow_private_network.read().unwrap();
             let bm = state.tool_ctx.current_budget_ms();
             let wt = state.tool_ctx.worktrees.lock().unwrap().enabled;
-            let persist = b.get("persist").and_then(|x| x.as_bool()).unwrap_or(true);
+            let proj_root = state.tool_ctx.project_root.read().unwrap().clone();
             if persist && !to_persist.is_empty() {
                 let is_global = b.get("scope").and_then(|x| x.as_str()) == Some("global");
                 if is_global {
                     let _ = save_config_patch(to_persist);
                 } else {
-                    let proj_root = state.tool_ctx.project_root.read().unwrap().clone();
                     let _ = crate::config::update_project_overrides(&proj_root, |m| {
                         for (k, v) in to_persist {
-                            m.insert(k, v);
+                            if k.contains('.') {
+                                crate::config::set_nested_value(m, &k, v);
+                            } else {
+                                m.insert(k, v);
+                            }
                         }
                     });
                 }
             }
+            let eff_rules = crate::config::current_rules_for_project(&proj_root);
+            let aa = state.tool_ctx.active_auto_approve_mode(&eff_rules);
+            let auto_approved_count = if auto_approve_touched && aa != "off" {
+                state
+                    .tool_ctx
+                    .access
+                    .lock()
+                    .unwrap()
+                    .drain_auto_approvable(&aa, &proj_root, &eff_rules)
+                    .len()
+            } else {
+                0
+            };
             Json(json!({
                 "success": true,
                 "readOnly": ro,
                 "disableShell": ds,
                 "skipJail": sj,
                 "allowPrivateNetwork": apn,
+                "autoApproveRequests": aa,
+                "autoApprovedPending": auto_approved_count,
                 "budgetAppelMs": bm,
                 "worktreeIsolation": wt,
             }))

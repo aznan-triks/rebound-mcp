@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.17.0] - 2026-12-08
+
+### Added
+
+**Plain words**:
+- **Smart Request Auto-Approval (`rules.autoApproveRequests`)**: choose between `off` (manual), `safe` (auto-approves read-only external tools, safe non-sensitive folders, local MCP server discovery, and declared tasks while holding write tools, ad-hoc tasks, and read-only overrides), or `session` (auto-approves remaining session requests while still enforcing blocked paths and deny rules), with live draining of pending requests.
+- **Persistent Multi-Tab Google AI Studio Bridge & Target Browser Selection**: pick the target browser (`auto`, Chrome, Brave, Edge, Vivaldi, Chromium, or `port:NNNN`), keep injection active across all open/new `aistudio.google.com` tabs and page reloads/new chats, auto-reconnect in the background when enabled, and optionally auto-approve the browser "Allow remote debugging?" dialog (`aistudio.autoApproveCdpPrompt` / `--auto-approve-prompt`) during connection handshakes.
+- **Multi-Client Experience Across UI, Guide, Installer & Docs**: generalized labels, setup links, and guides across Claude, Gemini, ChatGPT, Mistral Le Chat, Cursor, VS Code, and Codex.
+
+**Technical**:
+- Added `should_auto_approve_request`, `decide_auto_session`, and `drain_auto_approvable` in `rust/src/tools.rs`, `normalize_auto_approve_mode` in `rust/src/config.rs`, live `/api/settings` and `/api/mcp-reglage` handling in `rust/src/server.rs` and `rust/src/ui.rs`, `reglages/donnees.ps1`, and UI controls/badges in `interface/index.html`, `interface/app.js`, and `interface/textes.json`.
+- Updated `rust/src/aistudio.rs`, `rust/src/main.rs`, `rust/src/ui.rs`, `extensions/aistudio-bridge/content.js`, and `interface/app.js` for browser discovery/matching (`discover_installed_browsers`, `endpoint_matches_browser`), `Target.setDiscoverTargets` multi-tab attachment, reconnection loop, stale `DevToolsActivePort` / non-web target filtering, `DOMContentLoaded` mount safety at `document_start`, and opt-in UI Automation prompt approval (`build_windows_cdp_approver_script`).
+
+### Fixed
+
+**Plain words**:
+- **Windows PowerShell 5.1 `SHA256SUMS.txt` Verification**: decoded `byte[]` responses from `Invoke-WebRequest -UseBasicParsing` as UTF-8 and stripped UTF-8 BOM before checking release SHA-256 digests.
+
+**Technical**:
+- Updated `Download-NativeBinary` in `installer/installer.ps1` and expanded `test-rust.js` coverage (`autoApproveRequests`, `aistudio-prefs`, and `autoApproveCdpPrompt`).
+
 ## [3.16.0] - 2026-12-07
 
 ### Added

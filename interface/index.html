@@ -622,6 +622,16 @@
             <span></span>
             <p class="aide doux" data-t="ui.session.private_net_help">Allow HTTP/HTTPS requests to LAN IPs (192.168.x.x, localhost, Tailscale).</p>
           </div>
+          <div class="ligne ligne-toggle ligne-info" id="ligne-auto-approve">
+            <label for="mcp-auto-approve" data-t="ui.session.auto_approve">Auto-approve requests</label>
+            <select id="mcp-auto-approve" class="input-compact" data-mcp-select="autoApproveRequests">
+              <option value="off" data-t="cfg.auto_approve.off">Manual (ask for every request)</option>
+              <option value="safe" data-t="cfg.auto_approve.safe">Smart (read-only tools, safe folders, declared tasks)</option>
+              <option value="session" data-t="cfg.auto_approve.session">Auto for this session (respects blocked paths &amp; deny)</option>
+            </select>
+            <span></span>
+            <p class="aide doux" data-t="ui.session.auto_approve_help">Automatically accepts agent access requests for this session without modifying permanent rules.</p>
+          </div>
           <div class="section-titre-badge">
             <h3 data-t="ui.session.jobs">Running jobs</h3>
             <span class="compte-pill" id="taches-compte">0</span>
@@ -763,7 +773,7 @@
         <h2 data-t="ui.settings.comfort_title">Comfort &amp; fewer confirmation prompts</h2>
         <button type="button" class="mini-btn si-mcp" data-aller="seance" data-t="ui.settings.open_permissions">Live permissions →</button>
       </div>
-      <p class="doux" data-t="ui.settings.comfort_desc">rebound-mcp marks read-only tools as safe/idempotent and instructs AI clients to group reads (batch_read) and writes (batch / write_files) to minimize repeated prompts. In Gemini, clicking "Always allow" once per tool eliminates repetitive confirmations.</p>
+      <p class="doux" data-t="ui.settings.comfort_desc">rebound-mcp marks read-only tools as safe/idempotent and instructs AI clients to group reads (batch_read) and writes (batch / write_files) to minimize repeated prompts. In Claude Web, Gemini Web, and other MCP clients, clicking "Always allow" once per tool eliminates repetitive confirmations.</p>
       <div class="confort-badges" id="confort-badges"></div>
     </div>
     <form id="formulaire" class="reglages-groupes" autocomplete="off"></form>
@@ -1222,10 +1232,12 @@
         <div class="guide-connect-box">
           <strong data-t="ui.guide.s4_connect_title">Where to paste your MCP link next:</strong>
           <div class="guide-connect-links">
+            <a class="mini-btn" href="https://claude.ai/settings/connectors" target="_blank" rel="noopener">Claude.ai ↗</a>
             <a class="mini-btn" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener">Gemini Web ↗</a>
-            <span class="doux" data-t="ui.guide.s4_connect_gemini">Gemini Web (Auth: None, personal account set to English)</span>
+            <a class="mini-btn" href="https://chatgpt.com/#settings/Connectors" target="_blank" rel="noopener">ChatGPT ↗</a>
+            <span class="doux" data-t="ui.guide.s4_connect_gemini">Web AI clients (Claude.ai, Gemini Web, ChatGPT, Le Chat — Auth: None)</span>
           </div>
-          <p class="doux" data-t="ui.guide.s4_connect_other">Claude.ai / ChatGPT / Cursor / VS Code: click "Integrate" in the top bar for ready-to-paste JSON snippets.</p>
+          <p class="doux" data-t="ui.guide.s4_connect_other">Claude Desktop, Claude Code, Cursor, VS Code, Codex: click "Integrate" in the top bar for ready-to-paste JSON snippets.</p>
         </div>
       </div>
     </div>
