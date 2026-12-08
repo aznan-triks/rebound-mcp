@@ -1708,9 +1708,6 @@ impl LocalMcpBridge {
         {
             return Ok((p.id.clone(), p.name.clone()));
         }
-        if enabled.len() == 1 {
-            return Ok((enabled[0].id.clone(), enabled[0].name.clone()));
-        }
         let names: Vec<&str> = enabled.iter().map(|p| p.name.as_str()).collect();
         Err(format!("Unknown project \"{requested_name}\". Active projects: {}", names.join(", ")))
     }
@@ -1809,12 +1806,18 @@ impl LocalMcpBridge {
             }
             "SET_CHAT_TITLE" => {
                 let title = msg["title"].as_str().unwrap_or("").trim().chars().take(80).collect::<String>();
+                let req_proj = msg["project"].as_str().unwrap_or("").trim().to_ascii_lowercase();
                 if !title.is_empty() && title != self.last_synced_title {
                     self.last_synced_title = title.clone();
                     let targets: Vec<(String, String)> = self
                         .projects
                         .values()
-                        .filter(|p| p.enabled && p.connected && p.tools.iter().any(|t| t["name"] == "set_session_title"))
+                        .filter(|p| {
+                            p.enabled
+                                && p.connected
+                                && (req_proj.is_empty() || p.name.to_ascii_lowercase() == req_proj)
+                                && p.tools.iter().any(|t| t["name"] == "set_session_title")
+                        })
                         .map(|p| (p.url.clone(), p.session_id.clone()))
                         .collect();
                     // Fire-and-forget in background so title sync never stalls tool execution.
@@ -4927,5 +4930,34 @@ mod tests {
         assert_eq!(st.telemetry.total_tokens, 16500);
         assert_eq!(st.telemetry.finish_reason, "STOP");
         assert_eq!(st.telemetry.model, "gemini-2.5-pro");
+    }
+
+    #[test]
+    fn resolve_project_id_never_silently_routes_unknown_name_to_other_project() {
+        let mut bridge = LocalMcpBridge::new(Arc::new(AtomicU64::new(0)));
+        bridge.projects.insert(
+            "local_9101".to_string(),
+            ConnectedProject {
+                id: "local_9101".to_string(),
+                name: "world-of-trois".to_string(),
+                folder: "D:/dev/world-of-trois".to_string(),
+                port: 9101,
+                url: "http://127.0.0.1:9101/mcp/tok".to_string(),
+                enabled: true,
+                connected: true,
+                session_id: "sid1".to_string(),
+                tools: Vec::new(),
+                instructions: String::new(),
+                last_error: String::new(),
+            },
+        );
+        // Empty project falls back to active project
+        assert_eq!(
+            bridge.resolve_project_id("").unwrap().1,
+            "world-of-trois"
+        );
+        // Explicit mismatch must fail instead of mutating the wrong folder
+        let err = bridge.resolve_project_id("jeux-mobiles").unwrap_err();
+        assert!(err.contains("jeux-mobiles"), "expected unknown project error, got: {err}");
     }
 }

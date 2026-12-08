@@ -114,9 +114,36 @@
       /\bveux-tu que je continue\b/i,
       /\bwould you like me to continue\b/i,
       /\bcontinue\s+from\s+here\b/i,
+      /\b(?:tu\s+veux|veux-tu|souhaites-tu|est-ce\s+que\s+tu\s+veux)\s+que\s+j(?:e\s+(?:continue|poursuive|lance|fasse|corrige|modifie|passe|commence|cree|publie|commit|verifie|teste)|['’](?:applique|execute|enchaine|implemente|envoie))\b/i,
+      /\b(?:want\s+me\s+to|would\s+you\s+like\s+me\s+to|shall\s+i|should\s+i)\s+(?:continue|proceed|go\s+ahead|apply|run|fix|implement|execute|start|commit|publish|test|verify)\b/i,
       /\[REBOUND_CONTINUE\]/i,
     ];
     return patterns.some(re => re.test(ascii));
+  }
+
+  function isNewChatUrlTransition(prevUrl, nextUrl) {
+    try {
+      const p1 = new URL(String(prevUrl || '')).pathname.replace(/\/+$/, '');
+      const p2 = new URL(String(nextUrl || '')).pathname.replace(/\/+$/, '');
+      const wasNew = /^\/(?:u\/\d+\/)?app$/i.test(p1);
+      const isSaved = /^\/(?:u\/\d+\/)?app\/[^/]+$/i.test(p2);
+      return wasNew && isSaved;
+    } catch {
+      return false;
+    }
+  }
+
+  function isConfirmButtonLabel(rawText, allowBareYes) {
+    const raw = String(rawText || '').replace(/\s+/g, ' ').trim();
+    if (!raw || raw.length > 48) return false;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    if (/^(yes,?\s*please|yes,?\s*go\s*ahead|yes,?\s*do\s*it|go\s*ahead|proceed|oui,?\s*s['’]il\s*(?:vous|te)\s*plait|oui,?\s*(?:merci|vas-y|volontiers|continue|applique|lance|fais-le))$/i.test(ascii)) {
+      return true;
+    }
+    if (allowBareYes && /^(yes|oui)$/i.test(ascii)) {
+      return true;
+    }
+    return false;
   }
 
   function hasExplicitCompletionCue(text) {
@@ -207,6 +234,10 @@
 
     if (explicitDone && !explicitContinue && !unclosedFence && !openChecklist) {
       return { state: 'done', action: 'stop', reason: 'explicit_completion' };
+    }
+
+    if (snap.hasConfirmButton) {
+      return { state: 'needs_confirm_button', action: 'click_confirm', reason: 'confirm_button_visible' };
     }
 
     if (unclosedFence) {
@@ -323,6 +354,31 @@
     'button',
   ].join(', ');
 
+  function cleanButtonLabel(btn) {
+    if (!btn) return '';
+    try {
+      const clone = btn.cloneNode(true);
+      clone.querySelectorAll('mat-icon, .google-symbols, .material-symbols-outlined, .material-icons').forEach(n => n.remove());
+      const txt = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+      if (txt) return txt;
+    } catch {
+      // fall through
+    }
+    return String(btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function hasNegativeSiblingButton(btn) {
+    const parent = btn && btn.parentElement;
+    if (!parent) return false;
+    const sibs = [...parent.querySelectorAll('button, [role="button"]')];
+    return sibs.some(s => {
+      if (s === btn) return false;
+      const lbl = cleanButtonLabel(s);
+      const ascii = lbl.normalize ? lbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : lbl;
+      return /^(no|non|no,?\s*thanks|non,?\s*merci|cancel|annuler|dismiss|ignorer)$/i.test(ascii);
+    });
+  }
+
   registerAdapter('gemini', {
     label: 'Gemini Web',
     matchesHost(host) {
@@ -333,12 +389,14 @@
       const nodes = root.querySelectorAll(GEMINI_STOP_QUERY);
       for (const n of nodes) {
         const btn = n.tagName === 'BUTTON' ? n : n.closest('button');
-        if (btn && isVisible(btn)) return btn;
+        if (btn && !btn.closest('#rebound-autocontinue-host') && isVisible(btn)) return btn;
       }
-      const sendBtn = root.querySelector('button.send-button, button[aria-label*="Send" i], button[aria-label*="Envoyer" i]');
-      if (sendBtn && isVisible(sendBtn)) {
-        const lbl = `${sendBtn.getAttribute('aria-label') || ''} ${sendBtn.textContent || ''}`;
+      const sendBtns = root.querySelectorAll('button.send-button, button[aria-label*="Send" i], button[aria-label*="Envoyer" i]');
+      for (const sendBtn of sendBtns) {
+        if (sendBtn.closest('#rebound-autocontinue-host') || !isVisible(sendBtn)) continue;
+        const lbl = `${sendBtn.getAttribute('aria-label') || ''} ${cleanButtonLabel(sendBtn)}`;
         const ascii = lbl.normalize ? lbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : lbl;
+        if (/\b(feedback|commentaire|signaler)\b/i.test(ascii)) continue;
         if (/\b(stop|arreter|interrompre)\b/i.test(ascii)) return sendBtn;
         const iconTxt = (sendBtn.querySelector('mat-icon, .google-symbols')?.textContent || '').trim();
         if (/^stop(_circle)?$/i.test(iconTxt)) return sendBtn;
@@ -372,18 +430,47 @@
       const root = doc || document;
       const btns = [...root.querySelectorAll('button:not([disabled])')].filter(isVisible);
       return btns.find(b => {
-        if (b.closest('#rebound-autocontinue-host')) return false;
-        const txt = String(b.innerText || b.textContent || b.getAttribute('aria-label') || '').trim();
+        if (b.closest('#rebound-autocontinue-host') || b.getAttribute('aria-disabled') === 'true') return false;
+        const txt = cleanButtonLabel(b);
         const ascii = txt.normalize ? txt.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : txt;
         return /^(continue|continuer|continue generating|continuer la generation)$/i.test(ascii);
       }) || null;
+    },
+    findConfirmButton(doc) {
+      const root = doc || document;
+      const turns = this.findModelTurns(root);
+      const lastTurn = turns.length ? turns[turns.length - 1] : null;
+      const excluded = '#rebound-autocontinue-host, [role="dialog"], mat-dialog-container, [class*="feedback"], [class*="rating"], [class*="thumbs"], [class*="consent"], [class*="cookie"], nav, header, aside, message-actions';
+      const scopes = [];
+      if (lastTurn) {
+        scopes.push(lastTurn);
+        if (lastTurn.parentElement) scopes.push(lastTurn.parentElement);
+      }
+      scopes.push(root);
+      const seen = new Set();
+      for (let sIdx = 0; sIdx < scopes.length; sIdx++) {
+        const scope = scopes[sIdx];
+        const inLastTurnScope = sIdx < scopes.length - 1;
+        const btns = [...scope.querySelectorAll('button:not([disabled]), [role="button"]:not([aria-disabled="true"])')].filter(isVisible);
+        for (const b of btns) {
+          if (seen.has(b)) continue;
+          seen.add(b);
+          if (b.closest(excluded) || b.getAttribute('aria-disabled') === 'true') continue;
+          const lbl = cleanButtonLabel(b);
+          const allowBareYes = inLastTurnScope && !hasNegativeSiblingButton(b);
+          if (isConfirmButtonLabel(lbl, allowBareYes)) {
+            return b;
+          }
+        }
+      }
+      return null;
     },
     findRetryButton(doc) {
       const root = doc || document;
       const btns = [...root.querySelectorAll('button:not([disabled])')].filter(isVisible);
       return btns.find(b => {
-        if (b.closest('#rebound-autocontinue-host')) return false;
-        const txt = String(b.innerText || b.textContent || b.getAttribute('aria-label') || '').trim();
+        if (b.closest('#rebound-autocontinue-host') || b.getAttribute('aria-disabled') === 'true') return false;
+        const txt = cleanButtonLabel(b);
         const ascii = txt.normalize ? txt.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : txt;
         return /^(retry|reessayer|try again)$/i.test(ascii);
       }) || null;
@@ -435,8 +522,8 @@
         const btn = [...root.querySelectorAll(sel)].find(b => {
           if (b.closest('#rebound-autocontinue-host') || !isVisible(b)) return false;
           if (b.getAttribute('aria-disabled') === 'true') return false;
-          const lbl = `${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`;
-          return !/\b(stop|arr\u00eat|interrompre)\b/i.test(lbl);
+          const lbl = `${b.getAttribute('aria-label') || ''} ${cleanButtonLabel(b)}`;
+          return !/\b(stop|arr\u00eat|interrompre|feedback|commentaire|signaler)\b/i.test(lbl);
         });
         if (btn) return btn;
       }
@@ -575,6 +662,13 @@
         state.statusReason = 'Watching for turn end';
         lastProcessedEl = null;
         lastProcessedRaw = '';
+        // Allow immediate evaluation of the currently visible last turn (e.g. already showing a "Yes, Please" or continue cue).
+        const turnsNow = adapter.findModelTurns(document);
+        if (turnsNow.length) {
+          const li = turnsNow.length - 1;
+          const lt = adapter.extractTurnText(turnsNow[li]);
+          if (lt) seenTurnKeys.delete(`${li}:${fnv1aHex(lt)}`);
+        }
         connectObserver();
         addLog('info', `Enabled on ${adapter.label} (max ${state.maxConsecutive})`, true);
         evaluatePage().catch(() => {});
@@ -591,13 +685,16 @@
       if (!state.enabled || state.inFlight) return;
 
       if (location.href !== state.lastUrl) {
+        const prevUrl = state.lastUrl;
         state.lastUrl = location.href;
-        state.consecutiveCount = 0;
-        state.consecutiveRetries = 0;
-        state.previousTexts = [];
-        snapshotCurrentTurns();
-        render();
-        return;
+        if (!isNewChatUrlTransition(prevUrl, state.lastUrl)) {
+          state.consecutiveCount = 0;
+          state.consecutiveRetries = 0;
+          state.previousTexts = [];
+          snapshotCurrentTurns();
+          render();
+          return;
+        }
       }
 
       const generating = adapter.isGenerating(document);
@@ -619,18 +716,19 @@
       const lastTurn = lastIdx >= 0 ? turns[lastIdx] : null;
       const rawText = lastTurn ? (lastTurn.textContent || '') : '';
       const continueBtn = adapter.findContinueButton(document);
+      const confirmBtn = typeof adapter.findConfirmButton === 'function' ? adapter.findConfirmButton(document) : null;
       const retryBtn = adapter.findRetryButton(document);
       const errorText = adapter.detectErrorText(document);
 
-      // O(1) idle skip when nothing changed and no continue/retry control appeared
-      if (!continueBtn && !retryBtn && !errorText && lastTurn === lastProcessedEl && rawText === lastProcessedRaw) {
+      // O(1) idle skip when nothing changed and no continue/confirm/retry control appeared
+      if (!continueBtn && !confirmBtn && !retryBtn && !errorText && lastTurn === lastProcessedEl && rawText === lastProcessedRaw) {
         return;
       }
 
       const cleanText = lastTurn ? adapter.extractTurnText(lastTurn) : '';
       const turnKey = `${lastIdx}:${fnv1aHex(cleanText)}`;
 
-      if (!continueBtn && !retryBtn && !errorText && seenTurnKeys.has(turnKey)) {
+      if (!continueBtn && !confirmBtn && !retryBtn && !errorText && seenTurnKeys.has(turnKey)) {
         lastProcessedEl = lastTurn;
         lastProcessedRaw = rawText;
         return;
@@ -675,12 +773,14 @@
       const cleanText = lastTurn ? adapter.extractTurnText(lastTurn) : '';
       const turnKey = `${lastIdx}:${fnv1aHex(cleanText)}`;
       const continueBtn = adapter.findContinueButton(document);
+      const confirmBtn = typeof adapter.findConfirmButton === 'function' ? adapter.findConfirmButton(document) : null;
       const retryBtn = adapter.findRetryButton(document);
       const errorText = adapter.detectErrorText(document);
 
       const snapshot = {
         isGenerating: false,
         hasContinueButton: Boolean(continueBtn),
+        hasConfirmButton: Boolean(confirmBtn),
         hasRetryButton: Boolean(retryBtn),
         errorText,
         lastTurnText: cleanText,
@@ -756,6 +856,24 @@
           state.status = 'sent';
           state.statusReason = `Continue button #${state.consecutiveCount}/${state.maxConsecutive}`;
           addLog('continue', `Clicked Continue (${state.consecutiveCount}/${state.maxConsecutive})`, true);
+          return;
+        }
+        if (decision.action === 'click_confirm' && confirmBtn) {
+          const btnLabel = cleanButtonLabel(confirmBtn) || 'Yes';
+          state.consecutiveCount += 1;
+          state.consecutiveRetries = 0;
+          state.lastActionAt = Date.now();
+          if (cleanText) {
+            state.previousTexts.push(cleanText);
+            if (state.previousTexts.length > 6) state.previousTexts.shift();
+            seenTurnKeys.add(turnKey);
+          }
+          lastProcessedEl = lastTurn;
+          lastProcessedRaw = rawText;
+          confirmBtn.click();
+          state.status = 'sent';
+          state.statusReason = `Clicked "${btnLabel}" #${state.consecutiveCount}/${state.maxConsecutive}`;
+          addLog('continue', `Clicked "${btnLabel}" (${state.consecutiveCount}/${state.maxConsecutive})`, true);
           return;
         }
         if (decision.action === 'send_prompt') {
@@ -1063,6 +1181,8 @@
     hasExplicitContinueCue,
     hasExplicitCompletionCue,
     isTransientErrorText,
+    isNewChatUrlTransition,
+    isConfirmButtonLabel,
     classifyTurnState,
     buildContinuationPrompt,
     autoBoot,

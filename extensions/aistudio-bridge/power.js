@@ -644,7 +644,7 @@
       if (isInteresting && typeof onTelemetry === 'function') {
         promise.then(resp => {
           try {
-            if (!resp || !resp.clone) return;
+            if (!resp || !resp.clone || resp.bodyUsed) return;
             const cloned = resp.clone();
             cloned.text().then(bodyText => {
               const parsed = parseUsageTelemetry(bodyText);
@@ -684,16 +684,23 @@
    */
   function findNativeFunctionCallWidgets(turnEl) {
     if (!turnEl) return [];
-    const blocks = [...turnEl.querySelectorAll(
+    const thoughtSel = 'ms-thought-chunk, .thought-container, .thinking-container, [class*="thought-panel"], [class*="thought-chunk"]';
+    const rawBlocks = [...turnEl.querySelectorAll(
       'ms-function-call-chunk, [class*="function-call"], [data-test-id*="function-call" i]'
-    )].filter(el => !el.closest('#rebound-aistudio-host'));
+    )].filter(el => !el.closest('#rebound-aistudio-host') && !el.closest(thoughtSel));
+    const blocks = rawBlocks.filter(el => !rawBlocks.some(other => other !== el && other.contains(el)));
 
     const calls = [];
     for (const blk of blocks) {
       const nameEl = blk.querySelector('.function-name, [class*="function-name"], code, strong');
       const argsEl = blk.querySelector('pre, textarea[readonly], [class*="function-args"], [class*="arguments"]');
       const respTa = blk.querySelector('textarea:not([readonly]), [contenteditable="true"]');
-      const submitBtn = blk.querySelector('button[aria-label*="Submit" i], button[aria-label*="Send" i], button[aria-label*="Run" i]');
+      const submitBtn = [...blk.querySelectorAll('button:not([disabled])')].find(b => {
+        if (b.getAttribute('aria-disabled') === 'true') return false;
+        const lbl = `${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`;
+        if (/\b(rerun|re-run|stop|cancel|annuler|delete|supprimer)\b/i.test(lbl)) return false;
+        return /\b(submit|send|envoyer|run|executer)\b/i.test(lbl);
+      }) || null;
       const explicitName = nameEl ? (nameEl.textContent || '').trim() : '';
       const rawArgs = argsEl ? (argsEl.value || argsEl.textContent || '').trim() : (blk.textContent || '').trim();
       const parsed = parseNativeFunctionCallBlock(rawArgs, explicitName);

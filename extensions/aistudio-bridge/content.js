@@ -34,7 +34,7 @@
   let lastTitleCheckAt = 0;
   let pendingManual = null; // { calls, turnId, turnSig }
   let activityLog = [];
-  let lastInjection = { url: '', configKey: '', profileName: '', action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
+  let lastInjection = { url: '', configKey: '', profileName: '', projects: [], action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
   let injectingNow = false;
   let injectAttemptsForUrl = 0;
   let lastStateRefreshAt = 0;
@@ -123,29 +123,53 @@
     return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
   }
 
-  const STOP_BTN_QUERY = [
+  function isButtonDisabled(btn) {
+    if (!btn) return true;
+    return Boolean(
+      btn.disabled ||
+      btn.getAttribute('aria-disabled') === 'true' ||
+      btn.classList.contains('disabled') ||
+      btn.classList.contains('mat-mdc-button-disabled')
+    );
+  }
+
+  function cleanButtonText(btn) {
+    if (!btn) return '';
+    const clone = btn.cloneNode(true);
+    clone.querySelectorAll('mat-icon, .material-symbols-outlined, .material-icons, .google-symbols').forEach(n => n.remove());
+    return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  const STOP_BTN_SELECTORS = [
     'ms-run-button button.stoppable',
     'ms-run-button button[aria-label*="Stop" i]',
     'ms-run-button button[aria-label*="Arr\u00eat" i]',
     'ms-run-button button[aria-label*="Arret" i]',
-    'button[aria-label="Stop"]',
+    '.run-button.stoppable',
     'button[aria-label*="Stop generating" i]',
     'button[aria-label*="Arr\u00eater" i]',
     'button[aria-label*="Cancel" i][class*="run"]',
     'button[aria-label*="Annuler" i][class*="run"]',
     'button[mattooltip*="Stop" i]',
     'button[mattooltip*="Arr\u00eat" i]',
-    '.run-button.stoppable',
-  ].join(', ');
+    'button[aria-label="Stop"]',
+  ];
+
+  const NON_COMPOSER_ANCESTOR = '#rebound-aistudio-host, ms-chat-turn, .chat-turn-container, ms-system-instructions, [class*="system-instruction"], mat-dialog-container, header, nav, aside, ms-right-side-panel, [class*="run-settings"], [class*="right-panel"]';
 
   function findStopButton() {
-    const candidates = document.querySelectorAll(STOP_BTN_QUERY);
-    for (const btn of candidates) {
-      if (isVisible(btn)) return btn;
+    for (const sel of STOP_BTN_SELECTORS) {
+      const candidates = document.querySelectorAll(sel);
+      for (const btn of candidates) {
+        if (!isVisible(btn)) continue;
+        if (btn.closest('#rebound-aistudio-host, ms-chat-turn, .chat-turn-container, mat-dialog-container, audio, video')) continue;
+        return btn;
+      }
     }
-    const runBtn = document.querySelector('ms-run-button button, button.run-button');
-    if (runBtn && isVisible(runBtn)) {
-      const rawLbl = `${runBtn.getAttribute('aria-label') || ''} ${runBtn.textContent || ''}`.trim();
+    const runBtns = document.querySelectorAll('ms-run-button button, button.run-button');
+    for (const runBtn of runBtns) {
+      if (!isVisible(runBtn) || runBtn.closest(NON_COMPOSER_ANCESTOR)) continue;
+      const rawLbl = `${runBtn.getAttribute('aria-label') || ''} ${cleanButtonText(runBtn)}`.trim();
       const asciiLbl = rawLbl.normalize ? rawLbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : rawLbl;
       if (/\b(stop|arreter|arret|cancel|annuler)\b/i.test(asciiLbl)) return runBtn;
       const iconTxt = (runBtn.querySelector('mat-icon, .material-symbols-outlined, .material-icons')?.textContent || '').trim();
@@ -183,6 +207,8 @@
     '[class*="thought-panel"]',
     '[class*="thought-chunk"]',
     '[aria-label*="Thought" i]',
+    '[aria-label*="R\u00e9flexion" i]',
+    '[aria-label*="Pens\u00e9e" i]',
     'ms-code-block .code-block-header',
     '[class*="code-block-header"]',
     '[class*="code-header"]',
@@ -226,20 +252,61 @@
     return null;
   }
 
-  const RUN_BTN_QUERY = [
-    'ms-run-button button:not([disabled])',
-    'button.run-button:not([disabled])',
-    'button[aria-label="Run"]:not([disabled])',
-    'button[aria-label*="Run" i]:not([disabled])',
-    'button[type="submit"]:not([disabled])',
-  ].join(', ');
+  const COMPOSER_RUN_SELECTORS = [
+    'ms-run-button button',
+    'button.run-button',
+    'button[aria-label="Run"]',
+    'button[aria-label="Ex\u00e9cuter"]',
+    'button[aria-label^="Run " i]',
+    'button[aria-label^="Run(" i]',
+    'button[aria-label^="Ex\u00e9cuter " i]',
+    'button[type="submit"]',
+  ];
 
-  function findRunButton() {
-    const candidates = document.querySelectorAll(RUN_BTN_QUERY);
-    for (const btn of candidates) {
-      if (isVisible(btn)) {
-        const lbl = `${btn.getAttribute('aria-label') || ''} ${btn.textContent || ''}`;
-        if (!/\bstop\b/i.test(lbl)) return btn;
+  const GLOBAL_RUN_SELECTORS = [
+    'ms-run-button button',
+    'button.run-button',
+    'button[aria-label="Run"]',
+    'button[aria-label="Ex\u00e9cuter"]',
+    'button[aria-label^="Run " i]',
+    'button[aria-label^="Run(" i]',
+    'button[aria-label^="Ex\u00e9cuter " i]',
+  ];
+
+  function isValidComposerRunButton(btn) {
+    if (!btn || !isVisible(btn) || isButtonDisabled(btn)) return false;
+    if (btn.classList.contains('stoppable')) return false;
+    if (btn.closest(NON_COMPOSER_ANCESTOR)) return false;
+    const iconTxt = (btn.querySelector('mat-icon, .material-symbols-outlined, .material-icons')?.textContent || '').trim();
+    if (/^(stop|stop_circle|refresh|replay|restart_alt|autorenew|settings|tune)$/i.test(iconTxt)) return false;
+    const meta = [
+      btn.getAttribute('aria-label') || '',
+      btn.getAttribute('mattooltip') || '',
+      btn.getAttribute('title') || '',
+      cleanButtonText(btn),
+    ].join(' ');
+    if (typeof P.isDisallowedRunButtonMeta === 'function' && P.isDisallowedRunButtonMeta(meta)) {
+      return false;
+    }
+    return true;
+  }
+
+  function findRunButton(inputEl) {
+    // 1. Prefer Run button inside the active composer container (strict priority order, never DOM-order merged).
+    const composerRoot = inputEl && inputEl.closest
+      ? inputEl.closest('ms-prompt-input-wrapper, ms-prompt-box, footer, form')
+      : null;
+    if (composerRoot) {
+      for (const sel of COMPOSER_RUN_SELECTORS) {
+        for (const btn of composerRoot.querySelectorAll(sel)) {
+          if (isValidComposerRunButton(btn)) return btn;
+        }
+      }
+    }
+    // 2. Document-wide fallback in strict priority order, strictly excluding chat turns ("Rerun") and sidebars ("Run settings").
+    for (const sel of GLOBAL_RUN_SELECTORS) {
+      for (const btn of document.querySelectorAll(sel)) {
+        if (isValidComposerRunButton(btn)) return btn;
       }
     }
     return null;
@@ -258,13 +325,21 @@
       } else {
         el.value = value;
       }
-      el.dispatchEvent(new Event('input', { bubbles: true }));
+      try {
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+      } catch {
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return true;
     }
     if (el.isContentEditable) {
       el.textContent = value;
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
+      try {
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
+      } catch {
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
       return true;
     }
     return false;
@@ -846,6 +921,7 @@
       url: location.href,
       configKey: targetConfig.key,
       profileName: chosenName,
+      projects: bundle.projects.map(p => p.name).filter(Boolean),
       action,
       verified,
       verifyNote,
@@ -903,6 +979,7 @@
           url: location.href,
           configKey: targetConfig.key,
           profileName: targetConfig.profileName,
+          projects: bundle.projects.map(p => p.name).filter(Boolean),
           action: 'synced',
           verified: true,
           verifyNote: '',
@@ -1033,8 +1110,8 @@
         changed = false;
         run();
         if (await waitForCondition(() => changed, 4500)) {
-          // Wait for media/video upload to finish: Run comes back enabled.
-          await waitForCondition(() => !!findRunButton(), 45000);
+          // Wait for media/video upload to finish: composer Run comes back enabled.
+          await waitForCondition(() => !!findRunButton(input), 45000);
           return { attached: files.length, via };
         }
       }
@@ -1062,19 +1139,35 @@
       }
     }
     setNativeInputValue(input, text);
-    // Poll briefly so we click Run the instant Angular enables it (~25-50ms instead of a fixed 180ms sleep).
+    // Poll briefly so we click composer Run the instant Angular enables it (~25-50ms typical, up to 1.2s for large results).
     let runBtn = null;
-    const deadline = Date.now() + 260;
+    const deadline = Date.now() + 1200;
     while (Date.now() < deadline) {
       await new Promise(r => setTimeout(r, 25));
-      runBtn = findRunButton();
+      runBtn = findRunButton(input);
       if (runBtn) break;
     }
+    const readInputText = () => (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT')
+      ? String(input.value || '')
+      : String(input.textContent || '');
     if (runBtn) {
       runBtn.click();
+      // Verify composer cleared or generation started; if Angular ignored the click, fall back once to Ctrl+Enter.
+      await new Promise(r => setTimeout(r, 180));
+      if (!isGenerating() && readInputText().trim() === text.trim()) {
+        input.focus();
+        input.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Enter',
+          code: 'Enter',
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }));
+      }
       return true;
     }
     // Keyboard fallback (Ctrl+Enter submits in Google AI Studio)
+    input.focus();
     input.dispatchEvent(new KeyboardEvent('keydown', {
       key: 'Enter',
       code: 'Enter',
@@ -1258,10 +1351,48 @@
     return false;
   }
 
+  function resolveDefaultProjectName() {
+    // 1. Open System Instructions textarea meta takes top precedence (exact tab binding).
+    const ta = findSystemInstructionsTextarea();
+    if (ta && typeof P.parseInstructionMeta === 'function') {
+      const meta = P.parseInstructionMeta(ta.value || '');
+      if (meta.projects && meta.projects.length === 1 && meta.projects[0]) {
+        return String(meta.projects[0]).trim();
+      }
+    }
+    // 2. Last verified injection on this tab URL.
+    if (lastInjection.url === location.href && Array.isArray(lastInjection.projects) && lastInjection.projects.length === 1) {
+      return String(lastInjection.projects[0]).trim();
+    }
+    // 3. Visible System Instructions header/card button displaying a "Rebound · <project>" preset name.
+    const connected = getConnectedProjects();
+    if (connected.length > 1) {
+      const card = document.querySelector('button.system-instructions-card, [data-test-id*="system-instruction" i], ms-system-instructions');
+      if (card && isVisible(card)) {
+        const cardTxt = String(card.innerText || card.textContent || '').toLowerCase();
+        const matches = connected.filter(p => p.name && cardTxt.includes(`rebound · ${p.name.toLowerCase()}`));
+        if (matches.length === 1) return matches[0].name;
+      }
+    }
+    // 4. Current single selected project in the Rebound preset picker.
+    const selected = getSelectedPresetProjects();
+    if (selected.length === 1 && selected[0] && selected[0].name) {
+      return String(selected[0].name).trim();
+    }
+    return '';
+  }
+
   async function deliverPendingSeedPrompt() {
     const seed = window.__reboundPendingSeedPrompt;
     if (!seed || typeof seed !== 'string' || !seed.trim()) return;
     delete window.__reboundPendingSeedPrompt;
+    const seedKey = 'rebound_seed_delivered_' + P.fnv1aHex(seed);
+    try {
+      if (sessionStorage.getItem(seedKey)) return;
+      sessionStorage.setItem(seedKey, '1');
+    } catch {
+      // ignore storage errors
+    }
     const ready = await waitForCondition(() => Boolean(findPromptInput()), 12000);
     if (!ready) return;
     const inp = findPromptInput();
@@ -1304,13 +1435,18 @@
     renderUI();
 
     try {
+      const defaultProj = resolveDefaultProjectName();
+      const routedCalls = defaultProj
+        ? calls.map(c => (c && c.valid && !c.project ? Object.assign({}, c, { project: defaultProj }) : c))
+        : calls;
+
       const chatTitle = detectChatTitle();
       if (chatTitle && chatTitle !== lastSyncedChatTitle) {
         lastSyncedChatTitle = chatTitle;
-        sendBg({ type: 'SET_CHAT_TITLE', title: chatTitle }).catch(() => {});
+        sendBg({ type: 'SET_CHAT_TITLE', title: chatTitle, project: defaultProj || undefined }).catch(() => {});
       }
 
-      const resp = await sendBg({ type: 'EXECUTE_CALLS', calls, turnId });
+      const resp = await sendBg({ type: 'EXECUTE_CALLS', calls: routedCalls, turnId });
       if (aborted) {
         addLog({ kind: 'info', label: 'Stopped by user before replying', ok: false });
         return;
@@ -1381,11 +1517,14 @@
             w.submitButton.click();
           }
         }
-        const runBtn = findRunButton();
+        const runBtn = findRunButton(findPromptInput());
         if (runBtn) runBtn.click();
         sent = true;
       } else {
         sent = await submitPromptToAiStudio(resp.formatted, resp.images || []);
+        if (!sent) {
+          addLog({ kind: 'error', label: 'Failed to submit results to AI Studio composer', ok: false });
+        }
       }
       if (sent) {
         consecutiveAutoTurns += 1;
@@ -1398,16 +1537,28 @@
 
   async function scanLatestTurn() {
     if (location.href !== lastUrl) {
+      const prevUrl = lastUrl;
       lastUrl = location.href;
-      lastInjection = { url: '', configKey: '', profileName: '', action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
-      injectAttemptsForUrl = 0;
-      lastTitleCheckAt = 0;
-      snapshotExistingHistory();
-      renderUI();
-      if (bridgeState.settings && bridgeState.settings.autoInject) {
-        setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 600);
+      const isFirstSave = typeof P.isNewAiStudioChatSaveTransition === 'function'
+        && P.isNewAiStudioChatSaveTransition(prevUrl, lastUrl);
+      if (isFirstSave) {
+        // AI Studio just assigned a Drive prompt ID to this active new_chat:
+        // keep the live turn eligible for execution and preserve lastInjection.
+        if (lastInjection.url === prevUrl) {
+          lastInjection.url = lastUrl;
+        }
+        renderUI();
+      } else {
+        lastInjection = { url: '', configKey: '', profileName: '', projects: [], action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
+        injectAttemptsForUrl = 0;
+        lastTitleCheckAt = 0;
+        snapshotExistingHistory();
+        renderUI();
+        if (bridgeState.settings && bridgeState.settings.autoInject) {
+          setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 600);
+        }
+        return;
       }
-      return;
     }
     const targetCfg = getTargetInstructionConfig();
     if (
@@ -1565,6 +1716,7 @@
   // Reset consecutive auto-turn counter when the user manually types/sends a message.
   document.addEventListener('keydown', ev => {
     if (ev.isTrusted && (ev.key === 'Enter')) {
+      if (ev.target === host || (ev.target && host.contains(ev.target))) return;
       consecutiveAutoTurns = 0;
       aborted = false;
       runawayStoppedTurn = -1;
@@ -2051,7 +2203,7 @@
       const r = await sendBg({ type: 'SET_SETTINGS', patch: { autoInject: autoCb.checked } });
       if (r && r.state) bridgeState = r.state;
       if (autoCb.checked) {
-        lastInjection = { url: '', configKey: '', profileName: '', action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
+        lastInjection = { url: '', configKey: '', profileName: '', projects: [], action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
         injectAttemptsForUrl = 0;
         ensurePersistentInjection().catch(() => {});
       }

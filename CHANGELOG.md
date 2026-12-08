@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.20.2] - 2026-12-08
+
+### Fixed
+
+**Plain words**:
+- **Fixed Google AI Studio Rerun Loop & Composer Submit**: stopped the AI Studio bridge from clicking a chat turn's **Rerun this turn** button instead of the bottom **Run** button (`findRunButton` now searches the composer first in strict priority order, excludes chat turns/sidebars/disabled buttons/Rerun/Regenerate/Settings/Stop, waits up to 1.2 s for large results, and falls back to `Ctrl+Enter` if Angular ignores the click).
+- **Fixed Wrong-Project Routing & First-Turn Swallowing**: single-project presets now explicitly include `"project"` in instructions and auto-fill missing `"project"` from the active tab's `REBOUND_MCP_META` / preset; unknown explicit project names now return an error (and trigger fresh project discovery) instead of silently running on another open project; transitioning from `/prompts/new_chat` to a saved prompt ID no longer marks the live first turn as already seen.
+- **Hardened AI Studio Power Suite & Multimodal Waiting**: `attachImagesToComposer` now waits for the real composer Run button, native Function Calling widget detection ignores thought blocks and nested duplicates, seed prompts are delivered once per tab (`sessionStorage`), and passive network telemetry skips already-used bodies.
+- **Improved Gemini Web Auto-Continue (`autocontinue.js`)**: now detects and clicks follow-up confirmation buttons (`Yes, Please`, French polite `Oui` variants, and safe bare `Yes`/`Oui` outside feedback/modals) while still stopping when a task is marked complete, recognizes English/French action-confirmation prompts (`Want me to apply...`, `Tu veux que j'applique...`), evaluates the current last turn immediately when toggled ON, and preserves turn 1 when `/app` saves to `/app/<id>`.
+
+**Technical**:
+- Updated `extensions/aistudio-bridge/protocol.js` (`isDisallowedRunButtonMeta`, `isNewAiStudioChatSaveTransition`, explicit `"project"` in single-project `buildSystemInstructions`), `extensions/aistudio-bridge/content.js` (`findRunButton`, `findStopButton`, `submitPromptToAiStudio`, `resolveDefaultProjectName`, `scanLatestTurn` `new_chat` guard, `deliverPendingSeedPrompt` once-guard), `extensions/aistudio-bridge/power.js` (`findNativeFunctionCallWidgets`, `installPassiveNetworkTelemetry`), `extensions/aistudio-bridge/background.js` & `rust/src/aistudio.rs` (`resolve_project_id` / `resolveTargetProject` strict matching + scoped `SET_CHAT_TITLE`), `extensions/aistudio-bridge/autocontinue.js` (`isConfirmButtonLabel`, `findConfirmButton`, `click_confirm`, `isNewChatUrlTransition`, `hasExplicitContinueCue`, `setEnabled` last-turn unlock), `test-aistudio-bridge.js`, and Rust unit tests.
+
 ## [3.20.1] - 2026-12-08
 
 ### Changed & Fixed

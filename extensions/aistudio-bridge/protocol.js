@@ -524,9 +524,7 @@
       'Whenever you need to read, search, edit, run tests, or inspect git in the project, emit ONE <rebound_call> block with strict JSON (either a single object or a JSON array of calls):',
       '',
       '<rebound_call>',
-      multi
-        ? `{"project":"${primaryName}","tool":"batch_read","arguments":{"calls":[{"tool":"list_directory","arguments":{}},{"tool":"read_file","arguments":{"path":"AGENTS.md"}}]}}`
-        : '{"tool":"batch_read","arguments":{"calls":[{"tool":"list_directory","arguments":{}},{"tool":"read_file","arguments":{"path":"AGENTS.md"}}]}}',
+      `{"project":"${primaryName}","tool":"batch_read","arguments":{"calls":[{"tool":"list_directory","arguments":{}},{"tool":"read_file","arguments":{"path":"AGENTS.md"}}]}}`,
       '</rebound_call>',
       '',
       '## Strict execution rules',
@@ -540,6 +538,8 @@
 
     if (multi) {
       lines.push(`7. Multiple projects are connected. Always include "project" set to one of: ${projects.map(p => `"${p.name}"`).join(', ')}.`);
+    } else if (primaryName) {
+      lines.push(`7. Always include "project":"${primaryName}" in every call so calls always route to this folder even when multiple projects are active in rebound-mcp.`);
     }
 
     lines.push('', '## Connected projects');
@@ -1021,6 +1021,25 @@
     return toGeminiFunctionDeclarations([...byName.values()], { projectNames });
   }
 
+  function isDisallowedRunButtonMeta(rawMeta) {
+    const raw = String(rawMeta || '').trim();
+    if (!raw) return false;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    return /\b(stop|arreter|arret|cancel|annuler|rerun|re-run|regenerate|regenerer|retry|reessayer|settings|parametres|parametre|clear|effacer|reset|reinitialiser|delete|supprimer|feedback|commentaire)\b/i.test(ascii);
+  }
+
+  function isNewAiStudioChatSaveTransition(prevUrl, nextUrl) {
+    try {
+      const p1 = new URL(String(prevUrl || '')).pathname.replace(/\/+$/, '');
+      const p2 = new URL(String(nextUrl || '')).pathname.replace(/\/+$/, '');
+      const wasNew = /\/prompts\/new_chat$/i.test(p1);
+      const isSaved = /^\/(?:u\/\d+\/)?prompts\/[^/]+$/i.test(p2) && !/\/prompts\/new_chat$/i.test(p2);
+      return wasNew && isSaved;
+    } catch {
+      return false;
+    }
+  }
+
   return {
     MARKER_START,
     MARKER_END,
@@ -1039,6 +1058,8 @@
     filterSelectedProjects,
     planInstructionAction,
     mergeSystemInstructions,
+    isDisallowedRunButtonMeta,
+    isNewAiStudioChatSaveTransition,
     detectRunawayLoop,
     extractToolCalls,
     formatToolResults,

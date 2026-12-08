@@ -175,13 +175,32 @@ function freePort() {
   const merged1 = P.mergeSystemInstructions('Always reply concisely.', prompt);
   const merged2 = P.mergeSystemInstructions(merged1, prompt.replace('Read AGENTS.md first.', 'Updated rule.'));
   ok(
-    'buildSystemInstructions & mergeSystemInstructions preserve user text and replace cleanly on re-inject',
+    'buildSystemInstructions & mergeSystemInstructions preserve user text, include explicit project routing, and replace cleanly on re-inject',
     merged1.startsWith('Always reply concisely.') &&
       merged1.includes('read_file(path*:string, offset:number)') &&
+      merged1.includes('"project":"alpha"') &&
       merged2.includes('Updated rule.') &&
       !merged2.includes('Read AGENTS.md first.') &&
       merged2.split(P.MARKER_START).length === 2,
     merged2.slice(0, 240)
+  );
+
+  // 3a. Run button safety filter & new_chat -> saved prompt transition
+  ok(
+    'isDisallowedRunButtonMeta blocks Rerun/Regenerate/Settings/Stop and allows composer Run; new_chat transition preserved',
+    P.isDisallowedRunButtonMeta('Rerun this turn') === true &&
+      P.isDisallowedRunButtonMeta('Regenerate response') === true &&
+      P.isDisallowedRunButtonMeta('Run settings') === true &&
+      P.isDisallowedRunButtonMeta('Stop generating') === true &&
+      P.isDisallowedRunButtonMeta('Arr\u00eater') === true &&
+      P.isDisallowedRunButtonMeta('Run') === false &&
+      P.isDisallowedRunButtonMeta('Run (Ctrl+Enter)') === false &&
+      P.isDisallowedRunButtonMeta('Ex\u00e9cuter') === false &&
+      !/aria-label\*="Run"/i.test(ctSrc) &&
+      P.isNewAiStudioChatSaveTransition('https://aistudio.google.com/prompts/new_chat', 'https://aistudio.google.com/prompts/1a2b3c') === true &&
+      P.isNewAiStudioChatSaveTransition('https://aistudio.google.com/prompts/1a2b3c', 'https://aistudio.google.com/prompts/4d5e6f') === false &&
+      P.isNewAiStudioChatSaveTransition('https://aistudio.google.com/prompts/1a2b3c', 'https://aistudio.google.com/prompts/new_chat') === false,
+    'run button & new_chat save transition guard'
   );
 
   // 3b. Preset project subset selection & explicit Create vs Update planning
@@ -258,15 +277,35 @@ function freePort() {
   );
   const frPrompt = AC.buildContinuationPrompt({ lastTurnText: 'Etape 1 terminee, envoie continue.' }, {}, 2);
   const enPrompt = AC.buildContinuationPrompt({ lastTurnText: 'Step 1 finished, reply continue.' }, {}, 2);
+  const stConfirm = AC.classifyTurnState(
+    { isGenerating: false, hasConfirmButton: true, lastTurnText: 'Plan pr\u00eat.' },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
+  const stConfirmDone = AC.classifyTurnState(
+    { isGenerating: false, hasConfirmButton: true, lastTurnText: 'Tout est termin\u00e9, la release est publi\u00e9e.' },
+    { consecutiveCount: 1, maxConsecutive: 8 }
+  );
+  const stFrAsk = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: 'Plan pr\u00eat. Tu veux que j\u2019applique le correctif complet et publie la v3.20.2 maintenant ?' },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
+  const stEnAsk = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: 'Patch is ready. Want me to apply the fix and run the tests now?' },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
   ok(
-    'ReboundAutoContinue detects generating/continue/error/done/stagnation/limits accurately & defaults OFF',
+    'ReboundAutoContinue detects generating/continue/confirm/error/done/stagnation/limits & new-chat transition accurately',
     AC.DEFAULT_CONFIG.enabled === false &&
       Boolean(gemAdapter) &&
       gemAdapter.id === 'gemini' &&
       otherAdapter === null &&
       stGen.state === 'generating' &&
       stBtn.action === 'click_continue' &&
+      stConfirm.action === 'click_confirm' &&
+      stConfirmDone.action === 'stop' &&
       stCue.action === 'send_prompt' &&
+      stFrAsk.action === 'send_prompt' &&
+      stEnAsk.action === 'send_prompt' &&
       stChecklist.action === 'send_prompt' &&
       stFence.action === 'send_prompt' &&
       stDone.state === 'done' &&
@@ -274,9 +313,16 @@ function freePort() {
       stErrRetry.action === 'click_retry' &&
       stErrCap.action === 'stop' &&
       stMaxCap.state === 'limit_reached' &&
+      AC.isConfirmButtonLabel('Yes, Please', false) === true &&
+      AC.isConfirmButtonLabel("Oui, s'il vous pla\u00eet", false) === true &&
+      AC.isConfirmButtonLabel('Yes', false) === false &&
+      AC.isConfirmButtonLabel('Yes', true) === true &&
+      AC.isConfirmButtonLabel('No', true) === false &&
+      AC.isNewChatUrlTransition('https://gemini.google.com/app', 'https://gemini.google.com/app/abc123') === true &&
+      AC.isNewChatUrlTransition('https://gemini.google.com/app/abc123', 'https://gemini.google.com/app/def456') === false &&
       frPrompt.includes('relance auto #2') &&
       enPrompt.includes('auto-continue #2'),
-    JSON.stringify({ stGen, stBtn, stCue, stChecklist, stFence, stDone, stStag, stErrRetry, stErrCap, stMaxCap })
+    JSON.stringify({ stGen, stBtn, stConfirm, stConfirmDone, stCue, stFrAsk, stEnAsk, stChecklist, stFence, stDone, stStag, stErrRetry, stErrCap, stMaxCap })
   );
 
   // 3d. AI Studio Power Suite (Profiles, Dynamic Thinking, Telemetry, Context Health, Compaction/Handoff, Native FC, Build/Live, Swarm)

@@ -240,7 +240,6 @@ function resolveTargetProject(projects, requestedName) {
   if (exact) return { project: exact };
   const partial = enabled.find(p => p.name.toLowerCase().includes(req) || req.includes(p.name.toLowerCase()));
   if (partial) return { project: partial };
-  if (enabled.length === 1) return { project: enabled[0] };
   return {
     error: `Unknown project "${requestedName}". Active projects: ${enabled.map(p => p.name).join(', ')}`,
   };
@@ -289,12 +288,14 @@ async function buildFullState() {
   };
 }
 
-async function syncChatTitle(title) {
+async function syncChatTitle(title, targetProjectName) {
   const clean = String(title || '').trim().slice(0, 80);
   if (!clean) return;
+  const reqProj = String(targetProjectName || '').trim().toLowerCase();
   const { projects } = await loadStore();
   for (const p of projects) {
     if (!p.enabled) continue;
+    if (reqProj && p.name.toLowerCase() !== reqProj) continue;
     const st = getRuntime(p.id);
     if (!st.connected) continue;
     if (lastSyncedTitles.get(p.id) === clean) continue;
@@ -386,7 +387,7 @@ async function handleMessage(msg) {
     }
 
     case 'SET_CHAT_TITLE': {
-      await syncChatTitle(msg.title);
+      await syncChatTitle(msg.title, msg.project);
       return { ok: true };
     }
 
