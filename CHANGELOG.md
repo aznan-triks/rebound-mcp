@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.20.4] - 2026-12-08
+
+### Changed & Fixed
+
+**Plain words**:
+- **Reorganized Settings Page (2-Column Category Navigation)**: replaced the long single-column Settings stack with a clean 2-column layout (sticky left category sidebar collapsing to horizontal tabs on narrow screens + focused content column) organized into 7 logical categories (**General & Interface**, **Connection & Security**, **Sandbox & Engines**, **AI, MCP & Tools**, **Automation & Data**, **Updates & Debug**, **Danger Zone**) plus an **All sections** view.
+- **Decluttered Header & Dedicated Maintenance Card**: moved quick presets/project cloning into **Connection & Security**, stripped utility buttons out of **Appearance & interface** into a dedicated **Maintenance, backup & shortcut** card under **Automation & Data**, and isolated the red **Factory Reset** card at the bottom in **Danger Zone**.
+- **Smarter Search, Essential View Hint & Project Scope Parity**: search and "Overridden only" now scan across all categories with a clear summary banner, per-category override counters appear directly in the sidebar when editing a project, Essential view shows how many advanced settings are hidden with a 1-click reveal button, and Config folder / Debug / Maintenance / Factory Reset cards now properly hide in per-project scope and participate in Settings search.
+
+**Technical**:
+- Updated `interface/index.html` (`#reglages-layout`, `#reglages-nav`, `#reglages-contenu`, `#carte-profils-rapides`, `#carte-maintenance`, `#reglages-search-banner`, `#reglages-advanced-banner`, `data-reg-cat` & flex `order`), `interface/app.js` (`SETTINGS_GROUP_META`, `STATIC_SETTINGS_CARDS`, `selectSettingsCategory`, `majNavigationReglages`, updated `filtrerReglages`, `ouvrirOnglet('credits')`, update dot `#reglages-nav-upd-dot`), `interface/app.css` (2-column grid, sticky nav, responsive `<=920px` tabs, compact density, light-theme `bankdash` contrast), and `interface/textes.json` (21 balanced FR/EN keys).
+
 ## [3.20.3] - 2026-12-08
 
 ### Added & Fixed

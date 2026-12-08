@@ -119,6 +119,9 @@ let reglagesProjetsListe = [];
 let filtreModifiesSeulement = false;
 let envInfo = null;
 let settingsView = localStorage.getItem('settings_view') === 'all' ? 'all' : 'essential';
+const SETTINGS_VALID_CATS = new Set(['general', 'security', 'sandbox', 'integrations', 'system', 'diagnostics', 'all', 'danger']);
+const SETTINGS_GLOBAL_ONLY_CATS = new Set(['general', 'system', 'diagnostics', 'danger']);
+let settingsCategory = SETTINGS_VALID_CATS.has(localStorage.getItem('settings_cat')) ? localStorage.getItem('settings_cat') : 'general';
 let onboardingDone = localStorage.getItem('onboarding_done') === '1';
 let onboardingAutoChecked = false;
 let configuredSandboxEngine = 'docker';
@@ -926,7 +929,8 @@ function positionnerPopover(pop) {
 
 function ouvrirOnglet(nom, memoriserChoix = true) {
   fermerTousMenus();
-  if (nom === 'credits') nom = 'reglages';
+  const wantCredits = nom === 'credits';
+  if (wantCredits) nom = 'reglages';
   if (!ORDRE_ONGLETS.includes(nom)) nom = 'lancer';
   ongletActuel = nom;
   document.body.classList.toggle('vue-studio', nom === 'studio');
@@ -935,6 +939,14 @@ function ouvrirOnglet(nom, memoriserChoix = true) {
   if (memoriserChoix) {
     localStorage.setItem('onglet', nom);
     sauverPrefs({ activeTab: nom });
+  }
+  if (wantCredits && typeof selectSettingsCategory === 'function') {
+    selectSettingsCategory('diagnostics', { clearSearch: true, scrollTop: false });
+    const cred = $('#carte-credits');
+    if (cred) {
+      cred.open = true;
+      requestAnimationFrame(() => scrollDansConteneur(cred, $('[data-panneau="reglages"]'), 'start', ANIME));
+    }
   }
   if (nom === 'studio' && vueMultiActive) {
     if (typeof appliquerGeometrieMulti === 'function') requestAnimationFrame(appliquerGeometrieMulti);
@@ -7810,32 +7822,91 @@ function champ(c) {
   el.dataset.cle = c.k; el.dataset.type = c.type; el.id = 'c-' + c.k.replace(/\W/g, '_');
   return el;
 }
+const SETTINGS_GROUP_META = {
+  'cfg.group.connection': { cat: 'security', order: 21 },
+  'cfg.group.security': { cat: 'security', order: 22 },
+  'cfg.group.sandbox': { cat: 'sandbox', order: 30 },
+  'cfg.group.rules': { cat: 'integrations', order: 40 },
+  'cfg.group.auto': { cat: 'system', order: 50 },
+};
+const STATIC_SETTINGS_CARDS = [
+  { id: 'carte-apparence', cat: 'general', globalOnly: true },
+  { id: 'carte-confort', cat: 'general', globalOnly: true },
+  { id: 'carte-profils-rapides', cat: 'security', globalOnly: false, hideOnOnlyOv: true },
+  { id: 'carte-mcp-externes', cat: 'integrations', globalOnly: false, ovType: 'mcp' },
+  { id: 'carte-lsp-serveurs', cat: 'integrations', globalOnly: false, ovType: 'lsp' },
+  { id: 'carte-taches-hote', cat: 'integrations', globalOnly: false, ovType: 'tasks' },
+  { id: 'carte-maintenance', cat: 'system', globalOnly: true },
+  { id: 'carte-dossier-config', cat: 'system', globalOnly: true },
+  { id: 'carte-mises-a-jour', cat: 'diagnostics', globalOnly: true },
+  { id: 'carte-debug', cat: 'diagnostics', globalOnly: true },
+  { id: 'carte-credits', cat: 'diagnostics', globalOnly: true },
+  { id: 'carte-factory-reset', cat: 'danger', globalOnly: true },
+];
+function getEffectiveSettingsCategory() {
+  if (!SETTINGS_VALID_CATS.has(settingsCategory)) settingsCategory = 'general';
+  if (reglagesProjet && SETTINGS_GLOBAL_ONLY_CATS.has(settingsCategory)) return 'security';
+  return settingsCategory;
+}
+function majNavigationReglages(catOverrides = null, crossCat = false) {
+  const nav = $('#reglages-nav');
+  if (!nav) return;
+  const activeCat = getEffectiveSettingsCategory();
+  nav.classList.toggle('is-searching', !!crossCat);
+  for (const btn of nav.querySelectorAll('.reglages-nav-btn[data-reg-cat]')) {
+    const cat = btn.dataset.regCat;
+    const hideForProj = !!reglagesProjet && btn.dataset.catGlobal === '1';
+    btn.hidden = hideForProj;
+    btn.setAttribute('aria-selected', String(!crossCat && cat === activeCat));
+  }
+  if (catOverrides) {
+    for (const pill of nav.querySelectorAll('[data-cat-ov]')) {
+      const cat = pill.dataset.catOv;
+      const n = Number(catOverrides[cat] || 0);
+      pill.hidden = !reglagesProjet || n <= 0;
+      if (n > 0) pill.textContent = String(n);
+    }
+  }
+}
+function selectSettingsCategory(cat, opts = {}) {
+  if (!SETTINGS_VALID_CATS.has(cat)) return;
+  if (reglagesProjet && SETTINGS_GLOBAL_ONLY_CATS.has(cat)) cat = 'security';
+  settingsCategory = cat;
+  localStorage.setItem('settings_cat', cat);
+  if (opts.clearSearch) {
+    if ($('#filtre-reglages')) $('#filtre-reglages').value = '';
+    if (filtreModifiesSeulement) {
+      filtreModifiesSeulement = false;
+      if ($('#cb-filtre-modifies')) $('#cb-filtre-modifies').checked = false;
+    }
+  }
+  if (cat !== 'all') {
+    for (const d of document.querySelectorAll(`#formulaire details.groupe-reglages[data-reg-cat="${cat}"]`)) {
+      d.open = true;
+    }
+    if (cat === 'system') {
+      const dd = $('#carte-dossier-config');
+      if (dd) dd.open = true;
+      if (typeof chargerDataDirUI === 'function') chargerDataDirUI().catch(() => {});
+    } else if (cat === 'diagnostics') {
+      const upd = $('#carte-mises-a-jour');
+      const dbg = $('#carte-debug');
+      if (upd) upd.open = true;
+      if (dbg) dbg.open = true;
+      if (typeof chargerDebugUI === 'function') chargerDebugUI().catch(() => {});
+    } else if (cat === 'danger') {
+      const fr = $('#carte-factory-reset');
+      if (fr) fr.open = true;
+    }
+  }
+  filtrerReglages();
+  if (opts.scrollTop !== false) {
+    const pan = $('[data-panneau="reglages"]');
+    if (pan) pan.scrollTop = 0;
+  }
+}
 function construireSautsReglages() {
-  const cont = $('#reglages-sauts');
-  if (!cont) return;
-  const cibles = [];
-  if (!reglagesProjet) {
-    const app = $('#carte-apparence');
-    if (app) cibles.push({ el: app, label: app.querySelector('h2')?.textContent || '' });
-  }
-  for (const g of $('#formulaire').querySelectorAll('details.groupe-reglages')) {
-    cibles.push({ el: g, label: g.dataset.groupe || g.querySelector('h2')?.textContent || '' });
-  }
-  const extraIds = reglagesProjet
-    ? ['carte-mcp-externes', 'carte-lsp-serveurs', 'carte-taches-hote']
-    : ['carte-mcp-externes', 'carte-lsp-serveurs', 'carte-taches-hote', 'carte-mises-a-jour', 'carte-credits'];
-  for (const id of extraIds) {
-    const el = $('#' + id);
-    if (el) cibles.push({ el, label: el.querySelector('h2')?.textContent || '' });
-  }
-  cont.replaceChildren(...cibles.filter(c => c.label).map(c => {
-    const b = Object.assign(document.createElement('button'), { type: 'button', className: 'reglages-saut-btn', textContent: c.label });
-    b.addEventListener('click', () => {
-      if (c.el.tagName === 'DETAILS') c.el.open = true;
-      scrollDansConteneur(c.el, $('[data-panneau="reglages"]'), 'start', ANIME);
-    });
-    return b;
-  }));
+  majNavigationReglages();
 }
 function estChampMasqueParContexte(cle, moteur, tunnel) {
   const eng = (moteur || 'docker').toLowerCase();
@@ -7860,13 +7931,19 @@ function majBoutonsNiveauReglages() {
 function filtrerReglages() {
   const q = ($('#filtre-reglages').value || '').trim().toLowerCase();
   const onlyOv = !!reglagesProjet && filtreModifiesSeulement;
+  const crossCat = !!q || onlyOv;
+  const activeCat = getEffectiveSettingsCategory();
   const moteurCourant = ($('#c-bac_moteur')?.value || configuredSandboxEngine || 'docker').trim();
   const tunnelCourant = ($('#c-easy_tunnel')?.value || configuredTunnel || 'cloudflare').trim();
   majBoutonsNiveauReglages();
   let visibles = 0;
+  let hiddenAdvancedCount = 0;
+  const catOverrides = { security: 0, sandbox: 0, integrations: 0, all: 0 };
   for (const g of $('#formulaire').querySelectorAll('.groupe-reglages')) {
     const titre = (g.dataset.groupe || '').toLowerCase();
-    let dansGroupe = 0, ovDansGroupe = 0;
+    const gCat = g.dataset.regCat || 'security';
+    const inActiveCat = crossCat || activeCat === 'all' || gCat === activeCat;
+    let dansGroupe = 0, ovDansGroupe = 0, advHiddenInGroup = 0;
     for (const l of g.querySelectorAll('.ligne')) {
       const cle = l.dataset.cle || '';
       const niveau = l.dataset.niveau || 'essentiel';
@@ -7874,11 +7951,16 @@ function filtrerReglages() {
       const matchText = !q || titre.includes(q) || (l.dataset.recherche || '').includes(q);
       const matchOv = !onlyOv || l.dataset.overridden === '1';
       const matchNiveau = !!q || onlyOv || settingsView === 'all' || niveau === 'essentiel';
+      if (!crossCat && settingsView === 'essential' && niveau !== 'essentiel' && !masqueCtx) {
+        advHiddenInGroup++;
+      }
       const ok = matchText && matchOv && matchNiveau && (!!q || !masqueCtx);
       l.hidden = !ok;
-      if (ok) { dansGroupe++; visibles++; }
+      if (ok) dansGroupe++;
       if (l.dataset.overridden === '1') ovDansGroupe++;
     }
+    if (catOverrides[gCat] !== undefined) catOverrides[gCat] += ovDansGroupe;
+    catOverrides.all += ovDansGroupe;
     const cptEl = g.querySelector('summary .compte-pill');
     if (cptEl) cptEl.textContent = String(dansGroupe);
     const ovEl = g.querySelector('summary .groupe-ov-pill');
@@ -7888,43 +7970,77 @@ function filtrerReglages() {
     }
     g.classList.toggle('has-overrides', !!reglagesProjet && ovDansGroupe > 0);
     const hasEnvBox = g.dataset.groupeCle === 'cfg.group.sandbox' && !onlyOv && !q;
-    g.hidden = dansGroupe === 0 && !hasEnvBox;
-    if ((q || onlyOv) && dansGroupe > 0) g.open = true;
+    const showGroup = inActiveCat && (dansGroupe > 0 || hasEnvBox);
+    g.hidden = !showGroup;
+    if (showGroup) {
+      visibles += dansGroupe || (hasEnvBox ? 1 : 0);
+      if (q || onlyOv) g.open = true;
+    }
+    if (inActiveCat) hiddenAdvancedCount += advHiddenInGroup;
   }
-  const globalOnlyIds = new Set(['carte-apparence', 'carte-confort', 'carte-mises-a-jour', 'carte-credits']);
-  for (const id of ['carte-apparence', 'carte-confort', 'carte-mcp-externes', 'carte-lsp-serveurs', 'carte-taches-hote', 'carte-mises-a-jour', 'carte-credits']) {
-    const el = $('#' + id);
+  const mcpOvCount = reglagesProjet ? mcpServersListe.filter(s => !s.inherited).length : 0;
+  const lspOvCount = reglagesProjet ? lspServersListe.filter(s => !s.inherited).length : 0;
+  const taskOvCount = reglagesProjet ? hostTasksListe.filter(tk => !tk.inherited).length : 0;
+  catOverrides.integrations += mcpOvCount + lspOvCount + taskOvCount;
+  catOverrides.all += mcpOvCount + lspOvCount + taskOvCount;
+
+  for (const card of STATIC_SETTINGS_CARDS) {
+    const el = $('#' + card.id);
     if (!el) continue;
-    if (reglagesProjet && globalOnlyIds.has(id)) {
+    if (reglagesProjet && card.globalOnly) {
       el.hidden = true;
       continue;
     }
-    if (onlyOv && id === 'carte-mcp-externes') {
-      const hasProjMcp = mcpServersListe.some(s => !s.inherited);
+    if (onlyOv && card.hideOnOnlyOv) {
+      el.hidden = true;
+      continue;
+    }
+    if (onlyOv && card.ovType === 'mcp') {
+      const hasProjMcp = mcpOvCount > 0;
       el.hidden = !hasProjMcp;
-      if (hasProjMcp) visibles++;
+      if (hasProjMcp) { visibles++; if (el.tagName === 'DETAILS') el.open = true; }
       continue;
     }
-    if (onlyOv && id === 'carte-lsp-serveurs') {
-      const hasProjLsp = lspServersListe.some(s => !s.inherited);
+    if (onlyOv && card.ovType === 'lsp') {
+      const hasProjLsp = lspOvCount > 0;
       el.hidden = !hasProjLsp;
-      if (hasProjLsp) visibles++;
+      if (hasProjLsp) { visibles++; if (el.tagName === 'DETAILS') el.open = true; }
       continue;
     }
-    if (onlyOv && id === 'carte-taches-hote') {
-      const hasProjTask = hostTasksListe.some(tk => !tk.inherited);
+    if (onlyOv && card.ovType === 'tasks') {
+      const hasProjTask = taskOvCount > 0;
       el.hidden = !hasProjTask;
-      if (hasProjTask) visibles++;
+      if (hasProjTask) { visibles++; if (el.tagName === 'DETAILS') el.open = true; }
       continue;
     }
+    const inActiveCat = crossCat || activeCat === 'all' || card.cat === activeCat;
     const match = !q || (el.textContent || '').toLowerCase().includes(q);
-    el.hidden = !match;
-    if (match) {
+    const show = inActiveCat && match;
+    el.hidden = !show;
+    if (show) {
       visibles++;
       if (q && el.tagName === 'DETAILS') el.open = true;
     }
   }
-  if ($('#reglages-sauts')) $('#reglages-sauts').hidden = !!q || onlyOv;
+
+  const searchBanner = $('#reglages-search-banner');
+  if (searchBanner) {
+    searchBanner.hidden = !crossCat;
+    if (crossCat && $('#reglages-search-txt')) {
+      $('#reglages-search-txt').textContent = q
+        ? t('ui.settings.search_all_notice', { count: visibles })
+        : t('ui.settings.only_ov_notice', { count: visibles });
+    }
+  }
+  const advBanner = $('#reglages-advanced-banner');
+  if (advBanner) {
+    const showAdv = !crossCat && settingsView === 'essential' && hiddenAdvancedCount > 0;
+    advBanner.hidden = !showAdv;
+    if (showAdv && $('#reglages-adv-txt')) {
+      $('#reglages-adv-txt').textContent = t('ui.settings.advanced_hidden_hint', { count: hiddenAdvancedCount });
+    }
+  }
+  majNavigationReglages(catOverrides, crossCat);
   $('#reglages-vide').hidden = visibles > 0;
 }
 $('#filtre-reglages').addEventListener('input', filtrerReglages);
@@ -8030,6 +8146,9 @@ function construireFormulaire(champs) {
       carte = Object.assign(document.createElement('details'), { className: 'carte groupe-reglages', open: shouldOpen });
       carte.dataset.groupe = groupe;
       if (c.groupeCle) carte.dataset.groupeCle = c.groupeCle;
+      const gMeta = SETTINGS_GROUP_META[c.groupeCle] || { cat: 'security', order: 25 };
+      carte.dataset.regCat = gMeta.cat;
+      carte.style.order = String(gMeta.order);
       const sum = document.createElement('summary');
       sum.append(Object.assign(document.createElement('h2'), { textContent: groupe }));
       countPill = Object.assign(document.createElement('span'), { className: 'compte-pill', textContent: '0' });
@@ -8718,6 +8837,7 @@ function majAffichageUpdate(upd) {
       : `v${curVer || '?'} · ✓ ${t('ui.upd.badge_ok')}`;
   }
   if (avail && $('#carte-mises-a-jour')) $('#carte-mises-a-jour').open = true;
+  if ($('#reglages-nav-upd-dot')) $('#reglages-nav-upd-dot').hidden = !avail;
 }
 
 async function verifierMiseAJour(btn) {
@@ -10783,6 +10903,7 @@ async function chargerConfig() {
   majBarrePorteeReglages(cfg);
   afficherServeursMcp();
   afficherServeursLsp();
+  filtrerReglages();
 }
 (async () => {
   try {
@@ -10882,10 +11003,22 @@ async function chargerConfig() {
       });
     });
     const basculerTousGroupes = open => {
-      for (const d of document.querySelectorAll('[data-panneau="reglages"] details.groupe-reglages')) d.open = open;
+      for (const d of document.querySelectorAll('[data-panneau="reglages"] details.groupe-reglages:not([hidden])')) d.open = open;
     };
     $('#btn-reglages-deplier')?.addEventListener('click', () => basculerTousGroupes(true));
     $('#btn-reglages-replier')?.addEventListener('click', () => basculerTousGroupes(false));
+    for (const btn of document.querySelectorAll('#reglages-nav .reglages-nav-btn[data-reg-cat]')) {
+      btn.addEventListener('click', () => selectSettingsCategory(btn.dataset.regCat, { clearSearch: true }));
+    }
+    $('#btn-clear-reglages-search')?.addEventListener('click', () => {
+      if ($('#filtre-reglages')) $('#filtre-reglages').value = '';
+      if (filtreModifiesSeulement) {
+        filtreModifiesSeulement = false;
+        if ($('#cb-filtre-modifies')) $('#cb-filtre-modifies').checked = false;
+      }
+      filtrerReglages();
+    });
+    $('#btn-reglages-show-all')?.addEventListener('click', () => setSettingsView('all'));
     for (const id of ['#tache-nom', '#tache-prog', '#tache-args']) {
       $(id)?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('#btn-ajouter-tache')?.click(); } });
     }
