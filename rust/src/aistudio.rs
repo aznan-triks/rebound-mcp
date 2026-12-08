@@ -21,13 +21,35 @@ use crate::platform::{is_process_alive, listening_pid};
 
 const EMBED_PROTOCOL_JS: &str = include_str!("../../extensions/aistudio-bridge/protocol.js");
 const EMBED_CONTENT_JS: &str = include_str!("../../extensions/aistudio-bridge/content.js");
+const EMBED_AUTOCONTINUE_JS: &str = include_str!("../../extensions/aistudio-bridge/autocontinue.js");
 
 const AISTUDIO_HOST: &str = "aistudio.google.com";
+const GEMINI_WEB_HOST: &str = "gemini.google.com";
 const DEFAULT_LAUNCH_CDP_PORT: u16 = 9229;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CdpTargetKind {
+    AiStudio,
+    GeminiWeb,
+}
+
+fn classify_cdp_target_url(url: &str) -> Option<CdpTargetKind> {
+    let low = url.to_ascii_lowercase();
+    if low.contains(AISTUDIO_HOST) {
+        Some(CdpTargetKind::AiStudio)
+    } else if low.contains(GEMINI_WEB_HOST) {
+        Some(CdpTargetKind::GeminiWeb)
+    } else {
+        None
+    }
+}
+
+fn build_cdp_gemini_script() -> String {
+    format!("{EMBED_AUTOCONTINUE_JS}\n")
+}
 const LOOPBACK_SCHEME: &str = "http";
 const LOOPBACK_HOST: &str = "127.0.0.1";
 
-#[cfg(test)]
 const WRITE_TOOLS: &[&str] = &[
     "write_file",
     "write_files",
@@ -146,6 +168,7 @@ impl WsWriter {
 struct WsReader {
     rx: OwnedReadHalf,
     buf: Vec<u8>,
+    pos: usize,
 }
 
 enum WsEvent {
@@ -156,16 +179,28 @@ enum WsEvent {
 
 impl WsReader {
     async fn read_exact_buffered(&mut self, n: usize) -> Result<Vec<u8>> {
-        while self.buf.len() < n {
-            let mut tmp = [0u8; 4096];
+        while self.buf.len().saturating_sub(self.pos) < n {
+            if self.pos > 0 && self.pos == self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            } else if self.pos >= 65_536 {
+                self.buf.drain(..self.pos);
+                self.pos = 0;
+            }
+            let mut tmp = [0u8; 32_768];
             let got = self.rx.read(&mut tmp).await?;
             if got == 0 {
                 bail!("WebSocket EOF");
             }
             self.buf.extend_from_slice(&tmp[..got]);
         }
-        let out = self.buf[..n].to_vec();
-        self.buf.drain(..n);
+        let end = self.pos + n;
+        let out = self.buf[self.pos..end].to_vec();
+        self.pos = end;
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
         Ok(out)
     }
 
@@ -283,7 +318,7 @@ async fn connect_loopback_ws(port: u16, ws_path: &str) -> Result<(WsReader, WsWr
     }
     let leftover = header_buf[header_end..].to_vec();
     let (rx, tx) = stream.into_split();
-    Ok((WsReader { rx, buf: leftover }, WsWriter { tx }))
+    Ok((WsReader { rx, buf: leftover, pos: 0 }, WsWriter { tx }))
 }
 
 // ---- Browser CDP Discovery & Dedicated Window Launcher ----
@@ -383,7 +418,7 @@ fn candidate_devtools_active_port_files() -> Vec<(&'static str, PathBuf)> {
 
 async fn tcp_port_open(port: u16) -> bool {
     tokio::time::timeout(
-        Duration::from_millis(250),
+        Duration::from_millis(120),
         TcpStream::connect(format!("{LOOPBACK_HOST}:{port}")),
     )
     .await
@@ -420,7 +455,7 @@ async fn probe_http_ws_path(client: &reqwest::Client, port: u16) -> Option<Strin
     let url = loopback_url(port, "/json/version");
     let resp = client
         .get(&url)
-        .timeout(Duration::from_millis(350))
+        .timeout(Duration::from_millis(220))
         .send()
         .await
         .ok()?;
@@ -437,7 +472,7 @@ async fn probe_http_cdp_port(client: &reqwest::Client, port: u16, label: &str) -
     let url = loopback_url(port, "/json/version");
     let resp = client
         .get(&url)
-        .timeout(Duration::from_millis(400))
+        .timeout(Duration::from_millis(220))
         .send()
         .await
         .ok()?;
@@ -450,7 +485,7 @@ async fn probe_http_cdp_port(client: &reqwest::Client, port: u16, label: &str) -
     // Skip embedded Electron/CEF apps (e.g. TeamSpeak tsui://) whose pages are not web browser tabs
     if let Ok(list_resp) = client
         .get(&loopback_url(port, "/json/list"))
-        .timeout(Duration::from_millis(350))
+        .timeout(Duration::from_millis(220))
         .send()
         .await
     {
@@ -482,53 +517,77 @@ async fn probe_http_cdp_port(client: &reqwest::Client, port: u16, label: &str) -
 pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpoint> {
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_millis(600))
+        .timeout(Duration::from_millis(350))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    let mut found = Vec::new();
-    let mut seen_ports: HashSet<u16> = HashSet::new();
+    // Probe preferred port, DevToolsActivePort entries, and fallback HTTP ports concurrently.
+    let mut join_set: tokio::task::JoinSet<(usize, Option<CdpEndpoint>)> = tokio::task::JoinSet::new();
+    let mut priority: usize = 0;
 
     if let Some(p) = preferred_port.filter(|&p| p > 0) {
-        if let Some(ep) = probe_http_cdp_port(&client, p, "Custom").await {
-            seen_ports.insert(ep.port);
-            found.push(ep);
-        }
+        let idx = priority;
+        priority += 1;
+        let c = client.clone();
+        join_set.spawn(async move { (idx, probe_http_cdp_port(&c, p, "Custom").await) });
     }
 
     for (browser, file_path) in candidate_devtools_active_port_files() {
         if let Ok(raw) = fs::read_to_string(&file_path) {
             if let Some((port, ws_path)) = parse_devtools_active_port(&raw) {
-                if !seen_ports.contains(&port) && tcp_port_open(port).await {
+                let idx = priority;
+                priority += 1;
+                let c = client.clone();
+                let browser_name = browser.to_string();
+                join_set.spawn(async move {
+                    if !tcp_port_open(port).await {
+                        return (idx, None);
+                    }
                     // If an HTTP CDP /json/version endpoint responds on this port with a different
                     // ws_path, the DevToolsActivePort file is stale (another app now owns the port).
                     // Note: chrome://inspect/#remote-debugging does not serve /json/version -> None -> valid.
-                    if let Some(live_ws_path) = probe_http_ws_path(&client, port).await {
+                    if let Some(live_ws_path) = probe_http_ws_path(&c, port).await {
                         if live_ws_path != ws_path {
-                            continue;
+                            return (idx, None);
                         }
                     }
-                    seen_ports.insert(port);
-                    found.push(CdpEndpoint {
-                        browser: browser.to_string(),
-                        port,
-                        ws_path,
-                        source: "DevToolsActivePort".to_string(),
-                        pid: listening_pid(port),
-                        profiles: Vec::new(),
-                        window_titles: Vec::new(),
-                    });
-                }
+                    (
+                        idx,
+                        Some(CdpEndpoint {
+                            browser: browser_name,
+                            port,
+                            ws_path,
+                            source: "DevToolsActivePort".to_string(),
+                            pid: listening_pid(port),
+                            profiles: Vec::new(),
+                            window_titles: Vec::new(),
+                        }),
+                    )
+                });
             }
         }
     }
 
     for port in [9222u16, DEFAULT_LAUNCH_CDP_PORT, 9223] {
-        if !seen_ports.contains(&port) {
-            if let Some(ep) = probe_http_cdp_port(&client, port, "Chromium").await {
-                seen_ports.insert(ep.port);
-                found.push(ep);
-            }
+        let idx = priority;
+        priority += 1;
+        let c = client.clone();
+        join_set.spawn(async move { (idx, probe_http_cdp_port(&c, port, "Chromium").await) });
+    }
+
+    let mut ranked: Vec<(usize, CdpEndpoint)> = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((idx, Some(ep))) = res {
+            ranked.push((idx, ep));
+        }
+    }
+    ranked.sort_by_key(|(idx, _)| *idx);
+
+    let mut found = Vec::with_capacity(ranked.len());
+    let mut seen_ports: HashSet<u16> = HashSet::new();
+    for (_, ep) in ranked {
+        if seen_ports.insert(ep.port) {
+            found.push(ep);
         }
     }
 
@@ -749,6 +808,7 @@ fn browser_meta_from_proc_name(proc_name: &str) -> (&'static str, &'static str) 
     }
 }
 
+#[allow(dead_code)]
 pub fn build_windows_list_browsers_script() -> String {
     concat!(
         "$ErrorActionPreference='SilentlyContinue';",
@@ -772,6 +832,7 @@ pub fn build_windows_list_browsers_script() -> String {
     .to_string()
 }
 
+#[allow(dead_code)]
 pub fn parse_windows_browser_probe_output(raw: &str, endpoints: &[CdpEndpoint]) -> Vec<OpenBrowserWindow> {
     let mut out = Vec::new();
     let mut seen_hwnd = HashSet::new();
@@ -820,6 +881,7 @@ pub fn parse_windows_browser_probe_output(raw: &str, endpoints: &[CdpEndpoint]) 
     out
 }
 
+#[allow(dead_code)]
 pub fn enrich_endpoints_with_windows(endpoints: &mut [CdpEndpoint], windows: &[OpenBrowserWindow]) {
     for ep in endpoints.iter_mut() {
         ep.profiles.clear();
@@ -842,6 +904,7 @@ pub fn enrich_endpoints_with_windows(endpoints: &mut [CdpEndpoint], windows: &[O
 }
 
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 pub fn discover_open_browser_windows(endpoints: &[CdpEndpoint]) -> Vec<OpenBrowserWindow> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -875,6 +938,7 @@ pub fn discover_open_browser_windows(endpoints: &[CdpEndpoint]) -> Vec<OpenBrows
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
 pub fn discover_open_browser_windows(_endpoints: &[CdpEndpoint]) -> Vec<OpenBrowserWindow> {
     Vec::new()
 }
@@ -1201,9 +1265,9 @@ impl Default for BridgeSettings {
     fn default() -> Self {
         Self {
             mode: "full_auto".to_string(),
-            auto_inject: true,
+            auto_inject: false,
             max_consecutive_turns: 25,
-            turn_delay_ms: 650,
+            turn_delay_ms: 120,
         }
     }
 }
@@ -1213,16 +1277,117 @@ struct LocalMcpBridge {
     projects: HashMap<String, ConnectedProject>,
     disabled_ids: HashSet<String>,
     settings: BridgeSettings,
-    rpc_seq: AtomicU64,
+    rpc_seq: Arc<AtomicU64>,
     last_synced_title: String,
+    last_refresh_at: Option<Instant>,
     total_calls: Arc<AtomicU64>,
+}
+
+async fn mcp_post_with_client(
+    client: &reqwest::Client,
+    url: &str,
+    body: Value,
+    session_id: &str,
+) -> Result<(String, Value)> {
+    let mut req = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream");
+    if !session_id.is_empty() {
+        req = req.header("Mcp-Session-Id", session_id);
+    }
+    let resp = req.json(&body).send().await?;
+    let next_sid = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| session_id.to_string());
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        bail!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            text.chars().take(240).collect::<String>()
+        );
+    }
+    let parsed = parse_sse_or_json(&text)?;
+    Ok((next_sid, parsed))
+}
+
+async fn connect_project_http(
+    client: reqwest::Client,
+    rpc_seq: Arc<AtomicU64>,
+    url: String,
+) -> Result<(String, Vec<Value>, String)> {
+    let init_id = rpc_seq.fetch_add(1, Ordering::Relaxed);
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": init_id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "Google AI Studio",
+                "version": "1.0.0-direct"
+            }
+        }
+    });
+    let (sid, body) = mcp_post_with_client(&client, &url, init_body, "").await?;
+    if let Some(err) = body.get("error") {
+        bail!("{}", err["message"].as_str().unwrap_or("initialize error"));
+    }
+    let instructions = body["result"]["instructions"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let _ = mcp_post_with_client(
+        &client,
+        &url,
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
+        &sid,
+    )
+    .await;
+    let list_id = rpc_seq.fetch_add(1, Ordering::Relaxed);
+    let (sid2, list_body) = mcp_post_with_client(
+        &client,
+        &url,
+        json!({ "jsonrpc": "2.0", "id": list_id, "method": "tools/list", "params": {} }),
+        &sid,
+    )
+    .await?;
+    let tools = list_body["result"]["tools"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    Ok((sid2, tools, instructions))
+}
+
+fn sanitize_mcp_error(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(idx) = rest.find("/mcp/") {
+        out.push_str(&rest[..idx + 5]);
+        out.push_str("[REDACTED]");
+        let after = &rest[idx + 5..];
+        let skip = after
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .unwrap_or(after.len());
+        rest = &after[skip..];
+    }
+    out.push_str(rest);
+    out
 }
 
 impl LocalMcpBridge {
     fn new(total_calls: Arc<AtomicU64>) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(8)
+            .timeout(Duration::from_secs(180))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -1230,10 +1395,54 @@ impl LocalMcpBridge {
             projects: HashMap::new(),
             disabled_ids: HashSet::new(),
             settings: BridgeSettings::default(),
-            rpc_seq: AtomicU64::new(1),
+            rpc_seq: Arc::new(AtomicU64::new(1)),
             last_synced_title: String::new(),
+            last_refresh_at: None,
             total_calls,
         }
+    }
+
+    fn state_version(&self) -> String {
+        let mut list: Vec<&ConnectedProject> = self.projects.values().collect();
+        list.sort_by_key(|p| p.port);
+        let mut sig = format!(
+            "{}|{}|{}|{}",
+            self.settings.mode,
+            self.settings.auto_inject,
+            self.settings.max_consecutive_turns,
+            self.settings.turn_delay_ms
+        );
+        for p in list {
+            sig.push_str(&format!(
+                ";{}:{}:{}:{}:{}:{}:{}:{}",
+                p.id,
+                p.name,
+                p.folder,
+                p.enabled,
+                p.connected,
+                p.tools.len(),
+                p.instructions.len(),
+                p.last_error
+            ));
+        }
+        // FNV-1a 64-bit hex fingerprint
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in sig.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("{h:016x}")
+    }
+
+    async fn refresh_projects_if_stale(&mut self, max_age: Duration) {
+        if !self.projects.is_empty() {
+            if let Some(t) = self.last_refresh_at {
+                if t.elapsed() < max_age {
+                    return;
+                }
+            }
+        }
+        self.refresh_projects(false).await;
     }
 
     fn list_live_admin_records() -> Vec<AdminRecord> {
@@ -1262,26 +1471,39 @@ impl LocalMcpBridge {
 
     async fn refresh_projects(&mut self, force_reconnect: bool) {
         let live = Self::list_live_admin_records();
-        let mut live_ids = HashSet::new();
+
+        // Fetch /api/dashboard for all live instances concurrently.
+        let mut dash_set: tokio::task::JoinSet<(AdminRecord, Option<String>)> = tokio::task::JoinSet::new();
         for rec in live {
-            let dash_url = loopback_url(rec.port, "/api/dashboard");
-            let Ok(resp) = self
-                .client
-                .get(&dash_url)
-                .header("X-Easy-Mcp-Admin", &rec.admin)
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-            else {
+            let client = self.client.clone();
+            dash_set.spawn(async move {
+                let dash_url = loopback_url(rec.port, "/api/dashboard");
+                let local_url = match client
+                    .get(&dash_url)
+                    .header("X-Easy-Mcp-Admin", &rec.admin)
+                    .timeout(Duration::from_millis(1200))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .and_then(|val| val["localMcpUrl"].as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty()),
+                    Err(_) => None,
+                };
+                (rec, local_url)
+            });
+        }
+
+        let mut live_ids = HashSet::new();
+        let mut to_connect: Vec<(String, String)> = Vec::new();
+
+        while let Some(joined) = dash_set.join_next().await {
+            let Ok((rec, Some(local_url))) = joined else {
                 continue;
             };
-            let Ok(val) = resp.json::<Value>().await else {
-                continue;
-            };
-            let local_url = val["localMcpUrl"].as_str().unwrap_or("").trim().to_string();
-            if local_url.is_empty() {
-                continue;
-            }
             let name = Path::new(&rec.project)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -1312,112 +1534,66 @@ impl LocalMcpBridge {
             });
             entry.name = name;
             entry.folder = rec.project;
-            entry.url = local_url;
+            entry.url = local_url.clone();
             entry.enabled = enabled;
 
             if enabled && needs_connect {
-                let id_clone = id.clone();
-                self.connect_project(&id_clone).await;
+                to_connect.push((id, local_url));
             }
         }
         self.projects.retain(|k, _| live_ids.contains(k));
+
+        // Connect all newly discovered or stale projects in parallel.
+        if !to_connect.is_empty() {
+            let mut conn_set: tokio::task::JoinSet<(String, Result<(String, Vec<Value>, String)>)> =
+                tokio::task::JoinSet::new();
+            for (id, url) in to_connect {
+                let c = self.client.clone();
+                let seq = self.rpc_seq.clone();
+                conn_set.spawn(async move { (id, connect_project_http(c, seq, url).await) });
+            }
+            while let Some(res) = conn_set.join_next().await {
+                if let Ok((id, outcome)) = res {
+                    if let Some(p) = self.projects.get_mut(&id) {
+                        match outcome {
+                            Ok((sid, tools, instructions)) => {
+                                p.session_id = sid;
+                                p.tools = tools;
+                                p.instructions = instructions;
+                                p.connected = true;
+                                p.last_error.clear();
+                            }
+                            Err(e) => {
+                                p.connected = false;
+                                p.last_error = e.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.last_refresh_at = Some(Instant::now());
     }
 
     async fn mcp_post(&self, url: &str, body: Value, session_id: &str) -> Result<(String, Value)> {
-        let mut req = self
-            .client
-            .post(url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream");
-        if !session_id.is_empty() {
-            req = req.header("Mcp-Session-Id", session_id);
-        }
-        let resp = req.json(&body).send().await?;
-        let next_sid = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-            .unwrap_or_else(|| session_id.to_string());
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            bail!("HTTP {}: {}", status.as_u16(), text.chars().take(240).collect::<String>());
-        }
-        let parsed = parse_sse_or_json(&text)?;
-        Ok((next_sid, parsed))
+        mcp_post_with_client(&self.client, url, body, session_id).await
     }
 
     async fn connect_project(&mut self, id: &str) {
         let Some(url) = self.projects.get(id).map(|p| p.url.clone()) else {
             return;
         };
-        let init_id = self.rpc_seq.fetch_add(1, Ordering::Relaxed);
-        let init_body = json!({
-            "jsonrpc": "2.0",
-            "id": init_id,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "Google AI Studio",
-                    "version": "1.0.0-direct"
+        let outcome = connect_project_http(self.client.clone(), self.rpc_seq.clone(), url).await;
+        if let Some(p) = self.projects.get_mut(id) {
+            match outcome {
+                Ok((sid, tools, instructions)) => {
+                    p.session_id = sid;
+                    p.tools = tools;
+                    p.instructions = instructions;
+                    p.connected = true;
+                    p.last_error.clear();
                 }
-            }
-        });
-        match self.mcp_post(&url, init_body, "").await {
-            Ok((sid, body)) => {
-                if let Some(err) = body.get("error") {
-                    if let Some(p) = self.projects.get_mut(id) {
-                        p.connected = false;
-                        p.last_error = err["message"].as_str().unwrap_or("initialize error").to_string();
-                    }
-                    return;
-                }
-                let instructions = body["result"]["instructions"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
-                let _ = self
-                    .mcp_post(
-                        &url,
-                        json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
-                        &sid,
-                    )
-                    .await;
-                let list_id = self.rpc_seq.fetch_add(1, Ordering::Relaxed);
-                match self
-                    .mcp_post(
-                        &url,
-                        json!({ "jsonrpc": "2.0", "id": list_id, "method": "tools/list", "params": {} }),
-                        &sid,
-                    )
-                    .await
-                {
-                    Ok((sid2, list_body)) => {
-                        let tools = list_body["result"]["tools"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default();
-                        if let Some(p) = self.projects.get_mut(id) {
-                            p.session_id = sid2;
-                            p.tools = tools;
-                            p.instructions = instructions;
-                            p.connected = true;
-                            p.last_error.clear();
-                        }
-                    }
-                    Err(e) => {
-                        if let Some(p) = self.projects.get_mut(id) {
-                            p.connected = false;
-                            p.last_error = e.to_string();
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                if let Some(p) = self.projects.get_mut(id) {
+                Err(e) => {
                     p.connected = false;
                     p.last_error = e.to_string();
                 }
@@ -1458,10 +1634,18 @@ impl LocalMcpBridge {
         });
         let res = match self.mcp_post(&url, payload.clone(), &sid).await {
             Ok(v) => Ok(v),
-            Err(_) => {
-                self.connect_project(proj_id).await;
-                let sid2 = self.projects.get(proj_id).map(|p| p.session_id.clone()).unwrap_or_default();
-                self.mcp_post(&url, payload, &sid2).await
+            Err(first_err) => {
+                let err_txt = format!("{first_err:#}").to_ascii_lowercase();
+                let is_timeout = err_txt.contains("timed out") || err_txt.contains("timeout");
+                let is_write = WRITE_TOOLS.contains(&tool_name);
+                // Never replay a write/batch call after a timeout (it may still be executing on the server).
+                if is_timeout && is_write {
+                    Err(first_err)
+                } else {
+                    self.connect_project(proj_id).await;
+                    let sid2 = self.projects.get(proj_id).map(|p| p.session_id.clone()).unwrap_or_default();
+                    self.mcp_post(&url, payload, &sid2).await
+                }
             }
         };
         let ms = t0.elapsed().as_millis() as u64;
@@ -1475,19 +1659,19 @@ impl LocalMcpBridge {
                     }
                 }
                 if let Some(err) = body.get("error") {
-                    let msg = err["message"].as_str().unwrap_or("MCP error").to_string();
+                    let msg = sanitize_mcp_error(err["message"].as_str().unwrap_or("MCP error"));
                     return (false, ms, String::new(), msg, Vec::new());
                 }
                 let result_obj = &body["result"];
                 let is_err = result_obj["isError"].as_bool().unwrap_or(false);
                 let text = extract_mcp_text(result_obj);
                 if is_err {
-                    (false, ms, String::new(), text, Vec::new())
+                    (false, ms, String::new(), sanitize_mcp_error(&text), Vec::new())
                 } else {
                     (true, ms, text, String::new(), extract_mcp_images(result_obj))
                 }
             }
-            Err(e) => (false, ms, String::new(), e.to_string(), Vec::new()),
+            Err(e) => (false, ms, String::new(), sanitize_mcp_error(&e.to_string()), Vec::new()),
         }
     }
 
@@ -1544,6 +1728,7 @@ impl LocalMcpBridge {
 
         json!({
             "transport": "cdp",
+            "stateVersion": self.state_version(),
             "projects": proj_json,
             "toolsByProject": Value::Object(tools_map),
             "instructionsByProject": Value::Object(inst_map),
@@ -1561,7 +1746,12 @@ impl LocalMcpBridge {
         let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
             "GET_STATE" => {
-                self.refresh_projects(false).await;
+                self.refresh_projects_if_stale(Duration::from_secs(2)).await;
+                let known = msg.get("knownVersion").and_then(|v| v.as_str()).unwrap_or("");
+                let cur_ver = self.state_version();
+                if !known.is_empty() && known == cur_ver {
+                    return json!({ "ok": true, "unchanged": true, "stateVersion": cur_ver });
+                }
                 json!({ "ok": true, "state": self.build_state_json() })
             }
             "CONNECT_ALL" => {
@@ -1598,7 +1788,7 @@ impl LocalMcpBridge {
                         self.settings.max_consecutive_turns = mt.clamp(1, 100) as u32;
                     }
                     if let Some(td) = patch.get("turnDelayMs").and_then(|v| v.as_u64()) {
-                        self.settings.turn_delay_ms = td.clamp(150, 10_000);
+                        self.settings.turn_delay_ms = td.clamp(0, 10_000);
                     }
                 }
                 json!({ "ok": true, "state": self.build_state_json() })
@@ -1607,14 +1797,37 @@ impl LocalMcpBridge {
                 let title = msg["title"].as_str().unwrap_or("").trim().chars().take(80).collect::<String>();
                 if !title.is_empty() && title != self.last_synced_title {
                     self.last_synced_title = title.clone();
-                    let ids: Vec<String> = self
+                    let targets: Vec<(String, String)> = self
                         .projects
                         .values()
                         .filter(|p| p.enabled && p.connected && p.tools.iter().any(|t| t["name"] == "set_session_title"))
-                        .map(|p| p.id.clone())
+                        .map(|p| (p.url.clone(), p.session_id.clone()))
                         .collect();
-                    for id in ids {
-                        let _ = self.call_tool(&id, "set_session_title", json!({ "title": title })).await;
+                    // Fire-and-forget in background so title sync never stalls tool execution.
+                    if !targets.is_empty() {
+                        let client = self.client.clone();
+                        let seq = self.rpc_seq.clone();
+                        tokio::spawn(async move {
+                            let mut set = tokio::task::JoinSet::new();
+                            for (url, sid) in targets {
+                                let c = client.clone();
+                                let id = seq.fetch_add(1, Ordering::Relaxed);
+                                let t = title.clone();
+                                set.spawn(async move {
+                                    let payload = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "method": "tools/call",
+                                        "params": {
+                                            "name": "set_session_title",
+                                            "arguments": { "title": t },
+                                        }
+                                    });
+                                    let _ = mcp_post_with_client(&c, &url, payload, &sid).await;
+                                });
+                            }
+                            while set.join_next().await.is_some() {}
+                        });
                     }
                 }
                 json!({ "ok": true })
@@ -1638,7 +1851,7 @@ impl LocalMcpBridge {
                 json!({ "ok": ok, "project": pname, "ms": ms, "text": text, "error": error })
             }
             "GET_GEMINI_SCHEMA" => {
-                self.refresh_projects(false).await;
+                self.refresh_projects_if_stale(Duration::from_secs(5)).await;
                 let first = self.projects.values().find(|p| p.enabled && p.connected);
                 let Some(p) = first else {
                     return json!({ "ok": false, "error": "No connected project." });
@@ -1646,58 +1859,241 @@ impl LocalMcpBridge {
                 json!({ "ok": true, "tools": p.tools, "count": p.tools.len() })
             }
             "EXECUTE_CALLS" => {
-                self.refresh_projects(false).await;
+                self.refresh_projects_if_stale(Duration::from_secs(10)).await;
                 let calls = msg.get("calls").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                 let turn_id = msg.get("turnId").and_then(|v| v.as_str()).unwrap_or("0");
+
+                // If any call references a project not found in cache, do one fresh discovery pass.
+                let needs_fresh = calls.iter().any(|c| {
+                    c["valid"].as_bool().unwrap_or(false)
+                        && self.resolve_project_id(c["project"].as_str().unwrap_or("")).is_err()
+                });
+                if needs_fresh {
+                    self.refresh_projects(false).await;
+                }
+
+                let all_read_only = calls.len() > 1
+                    && calls.iter().all(|c| {
+                        let valid = c["valid"].as_bool().unwrap_or(false);
+                        let tool = c["tool"].as_str().unwrap_or("").trim();
+                        valid && !tool.is_empty() && !WRITE_TOOLS.contains(&tool)
+                    });
+
                 let mut results = Vec::with_capacity(calls.len());
                 let mut images: Vec<Value> = Vec::new();
 
-                for (idx, call) in calls.iter().enumerate() {
-                    let valid = call["valid"].as_bool().unwrap_or(false);
-                    let tool = call["tool"].as_str().unwrap_or("").trim().to_string();
-                    let req_proj = call["project"].as_str().unwrap_or("").trim().to_string();
-                    if !valid || tool.is_empty() {
-                        results.push(json!({
-                            "ok": false,
-                            "tool": if tool.is_empty() { "parse_error" } else { tool.as_str() },
-                            "project": req_proj,
-                            "ms": 0,
-                            "text": "",
-                            "error": call["error"].as_str().unwrap_or("Invalid call"),
-                        }));
-                        continue;
+                if all_read_only {
+                    // Ensure target projects are connected before spawning parallel read calls.
+                    let mut prepared: Vec<(usize, String, String, String, Value)> = Vec::with_capacity(calls.len());
+                    let mut slots: Vec<Option<(Value, Vec<Value>)>> = vec![None; calls.len()];
+                    for (idx, call) in calls.iter().enumerate() {
+                        let tool = call["tool"].as_str().unwrap_or("").trim().to_string();
+                        let req_proj = call["project"].as_str().unwrap_or("").trim().to_string();
+                        match self.resolve_project_id(&req_proj) {
+                            Ok((pid, pname)) => {
+                                let connected = self.projects.get(&pid).map(|p| p.connected).unwrap_or(false);
+                                if !connected {
+                                    self.connect_project(&pid).await;
+                                }
+                                let args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                                prepared.push((idx, pid, pname, tool, args));
+                            }
+                            Err(e) => {
+                                slots[idx] = Some((
+                                    json!({
+                                        "ok": false,
+                                        "tool": tool,
+                                        "project": req_proj,
+                                        "ms": 0,
+                                        "text": "",
+                                        "error": e,
+                                    }),
+                                    Vec::new(),
+                                ));
+                            }
+                        }
                     }
-                    let (pid, pname) = match self.resolve_project_id(&req_proj) {
-                        Ok(v) => v,
-                        Err(e) => {
+
+                    let mut join_set: tokio::task::JoinSet<(usize, String, Option<String>, Value, Vec<Value>)> =
+                        tokio::task::JoinSet::new();
+                    for (idx, pid, pname, tool, args) in prepared {
+                        let Some((url, sid, connected, last_err)) = self
+                            .projects
+                            .get(&pid)
+                            .map(|p| (p.url.clone(), p.session_id.clone(), p.connected, p.last_error.clone()))
+                        else {
+                            slots[idx] = Some((
+                                json!({
+                                    "ok": false,
+                                    "tool": tool,
+                                    "project": pname,
+                                    "ms": 0,
+                                    "text": "",
+                                    "error": "Project not found",
+                                }),
+                                Vec::new(),
+                            ));
+                            continue;
+                        };
+                        if !connected {
+                            slots[idx] = Some((
+                                json!({
+                                    "ok": false,
+                                    "tool": tool,
+                                    "project": pname,
+                                    "ms": 0,
+                                    "text": "",
+                                    "error": format!("Disconnected: {last_err}"),
+                                }),
+                                Vec::new(),
+                            ));
+                            continue;
+                        }
+                        let client = self.client.clone();
+                        let seq = self.rpc_seq.clone();
+                        let total_calls = self.total_calls.clone();
+                        join_set.spawn(async move {
+                            let t0 = Instant::now();
+                            let call_id = seq.fetch_add(1, Ordering::Relaxed);
+                            let payload = json!({
+                                "jsonrpc": "2.0",
+                                "id": call_id,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": tool,
+                                    "arguments": args,
+                                }
+                            });
+                            let res = match mcp_post_with_client(&client, &url, payload.clone(), &sid).await {
+                                Ok(v) => Ok(v),
+                                Err(_) => {
+                                    match connect_project_http(client.clone(), seq.clone(), url.clone()).await {
+                                        Ok((sid2, _, _)) => mcp_post_with_client(&client, &url, payload, &sid2).await,
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                            };
+                            let ms = t0.elapsed().as_millis() as u64;
+                            total_calls.fetch_add(1, Ordering::Relaxed);
+                            match res {
+                                Ok((next_sid, body)) => {
+                                    let new_sid = if next_sid.is_empty() { None } else { Some(next_sid) };
+                                    if let Some(err) = body.get("error") {
+                                        let msg = err["message"].as_str().unwrap_or("MCP error").to_string();
+                                        return (
+                                            idx,
+                                            pid,
+                                            new_sid,
+                                            json!({
+                                                "ok": false,
+                                                "tool": tool,
+                                                "project": pname,
+                                                "ms": ms,
+                                                "text": "",
+                                                "error": msg,
+                                            }),
+                                            Vec::new(),
+                                        );
+                                    }
+                                    let result_obj = &body["result"];
+                                    let is_err = result_obj["isError"].as_bool().unwrap_or(false);
+                                    let text = extract_mcp_text(result_obj);
+                                    let imgs = if is_err { Vec::new() } else { extract_mcp_images(result_obj) };
+                                    (
+                                        idx,
+                                        pid,
+                                        new_sid,
+                                        json!({
+                                            "ok": !is_err,
+                                            "tool": tool,
+                                            "project": pname,
+                                            "ms": ms,
+                                            "text": if is_err { "" } else { text.as_str() },
+                                            "error": if is_err { text.as_str() } else { "" },
+                                        }),
+                                        imgs,
+                                    )
+                                }
+                                Err(e) => (
+                                    idx,
+                                    pid,
+                                    None,
+                                    json!({
+                                        "ok": false,
+                                        "tool": tool,
+                                        "project": pname,
+                                        "ms": ms,
+                                        "text": "",
+                                        "error": sanitize_mcp_error(&e.to_string()),
+                                    }),
+                                    Vec::new(),
+                                ),
+                            }
+                        });
+                    }
+
+                    while let Some(joined) = join_set.join_next().await {
+                        if let Ok((idx, pid, new_sid, val, imgs)) = joined {
+                            if let Some(ns) = new_sid {
+                                if let Some(p) = self.projects.get_mut(&pid) {
+                                    p.session_id = ns;
+                                }
+                            }
+                            slots[idx] = Some((val, imgs));
+                        }
+                    }
+                    for slot in slots.into_iter().flatten() {
+                        results.push(slot.0);
+                        images.extend(slot.1);
+                    }
+                } else {
+                    for (idx, call) in calls.iter().enumerate() {
+                        let valid = call["valid"].as_bool().unwrap_or(false);
+                        let tool = call["tool"].as_str().unwrap_or("").trim().to_string();
+                        let req_proj = call["project"].as_str().unwrap_or("").trim().to_string();
+                        if !valid || tool.is_empty() {
                             results.push(json!({
                                 "ok": false,
-                                "tool": tool,
+                                "tool": if tool.is_empty() { "parse_error" } else { tool.as_str() },
                                 "project": req_proj,
                                 "ms": 0,
                                 "text": "",
-                                "error": e,
+                                "error": call["error"].as_str().unwrap_or("Invalid call"),
                             }));
                             continue;
                         }
-                    };
-                    let mut args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                    if let Some(obj) = args.as_object_mut() {
-                        if IDEMPOTENT_TOOLS.contains(&tool.as_str()) && !obj.contains_key("idempotency_key") {
-                            let key = format!("aistudio-cdp-{turn_id}-{idx}");
-                            obj.insert("idempotency_key".to_string(), Value::String(key));
+                        let (pid, pname) = match self.resolve_project_id(&req_proj) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                results.push(json!({
+                                    "ok": false,
+                                    "tool": tool,
+                                    "project": req_proj,
+                                    "ms": 0,
+                                    "text": "",
+                                    "error": e,
+                                }));
+                                continue;
+                            }
+                        };
+                        let mut args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                        if let Some(obj) = args.as_object_mut() {
+                            if IDEMPOTENT_TOOLS.contains(&tool.as_str()) && !obj.contains_key("idempotency_key") {
+                                let key = format!("aistudio-cdp-{turn_id}-{idx}");
+                                obj.insert("idempotency_key".to_string(), Value::String(key));
+                            }
                         }
+                        let (ok, ms, text, error, imgs) = self.call_tool_rich(&pid, &tool, args).await;
+                        images.extend(imgs);
+                        results.push(json!({
+                            "ok": ok,
+                            "tool": tool,
+                            "project": pname,
+                            "ms": ms,
+                            "text": text,
+                            "error": error,
+                        }));
                     }
-                    let (ok, ms, text, error, imgs) = self.call_tool_rich(&pid, &tool, args).await;
-                    images.extend(imgs);
-                    results.push(json!({
-                        "ok": ok,
-                        "tool": tool,
-                        "project": pname,
-                        "ms": ms,
-                        "text": text,
-                        "error": error,
-                    }));
                 }
 
                 let formatted = format_tool_results_xml(&results);
@@ -1768,22 +2164,105 @@ fn extract_mcp_images(result_obj: &Value) -> Vec<Value> {
 }
 
 fn truncate_smart(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
+    let total_chars = s.chars().count();
+    if total_chars <= max_chars {
         return s.to_string();
     }
-    let head_len = (max_chars as f64 * 0.72) as usize;
-    let tail_len = max_chars.saturating_sub(head_len + 120).max(200);
-    let omitted = chars.len().saturating_sub(head_len + tail_len);
-    let head: String = chars[..head_len].iter().collect();
-    let tail: String = chars[chars.len().saturating_sub(tail_len)..].iter().collect();
+    let head_chars = (max_chars as f64 * 0.72) as usize;
+    let tail_chars = max_chars.saturating_sub(head_chars + 120).max(200);
+    let tail_start_char = total_chars.saturating_sub(tail_chars);
+    let mut head_byte = s.len();
+    let mut tail_byte = s.len();
+    for (ci, (bi, _)) in s.char_indices().enumerate() {
+        if ci == head_chars {
+            head_byte = bi;
+        }
+        if ci == tail_start_char {
+            tail_byte = bi;
+            break;
+        }
+    }
+    let omitted = total_chars.saturating_sub(head_chars + tail_chars);
+    let head = &s[..head_byte];
+    let tail = &s[tail_byte..];
     format!("{head}\n\n... [truncated {omitted} chars by rebound-mcp bridge] ...\n\n{tail}")
+}
+
+/// Water-fill truncation for batch_read / batch outputs split by "===== [N] ... =====" headers,
+/// keeping small sub-results intact so middle files never vanish completely.
+fn truncate_batch_sections(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut starts: Vec<usize> = Vec::new();
+    let mut offset = 0usize;
+    for line in s.split_inclusive('\n') {
+        if line.starts_with("===== [") && line.trim_end().ends_with("=====") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    if starts.len() < 2 {
+        return truncate_smart(s, max_chars);
+    }
+    let prefix = if starts[0] > 0 { &s[..starts[0]] } else { "" };
+    let mut sections: Vec<&str> = Vec::with_capacity(starts.len());
+    for i in 0..starts.len() {
+        let end = if i + 1 < starts.len() { starts[i + 1] } else { s.len() };
+        sections.push(s[starts[i]..end].trim_end());
+    }
+    let sec_lens: Vec<usize> = sections.iter().map(|sec| sec.chars().count()).collect();
+    let overhead = prefix.chars().count() + sections.len() * 2;
+    let mut remaining_budget = max_chars.saturating_sub(overhead).max(sections.len() * 300);
+    let mut caps = vec![0usize; sections.len()];
+    let mut pending: Vec<usize> = (0..sections.len()).collect();
+
+    while !pending.is_empty() {
+        let share = (remaining_budget / pending.len()).max(300);
+        let mut settled_any = false;
+        let mut next_pending = Vec::with_capacity(pending.len());
+        for idx in pending {
+            if sec_lens[idx] <= share {
+                caps[idx] = sec_lens[idx];
+                remaining_budget = remaining_budget.saturating_sub(sec_lens[idx]);
+                settled_any = true;
+            } else {
+                next_pending.push(idx);
+            }
+        }
+        pending = next_pending;
+        if !settled_any {
+            if !pending.is_empty() {
+                let final_share = (remaining_budget / pending.len()).max(300);
+                for idx in pending {
+                    caps[idx] = final_share;
+                }
+            }
+            break;
+        }
+    }
+
+    let mut out = String::with_capacity(max_chars.min(s.len()) + 256);
+    out.push_str(prefix);
+    for (i, sec) in sections.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\n\n");
+        }
+        if sec_lens[i] <= caps[i] {
+            out.push_str(sec);
+        } else {
+            out.push_str(&truncate_smart(sec, caps[i]));
+        }
+    }
+    out
 }
 
 fn format_tool_results_xml(results: &[Value]) -> String {
     let mut parts = vec!["<rebound_results>".to_string()];
     let mut budget: usize = 119_800;
-    for r in results {
+    let total = results.len();
+    for (i, r) in results.iter().enumerate() {
+        let remaining = total.saturating_sub(i).max(1);
         let ok = r["ok"].as_bool().unwrap_or(false);
         let status = if ok { "ok" } else { "error" };
         let tool = r["tool"].as_str().unwrap_or("unknown").replace('"', "'");
@@ -1796,9 +2275,18 @@ fn format_tool_results_xml(results: &[Value]) -> String {
         } else {
             r["error"].as_str().unwrap_or("")
         };
-        let allowed = budget.min(36_000).max(400);
-        let body = truncate_smart(raw_body, allowed);
-        budget = budget.saturating_sub(body.len() + 100);
+        let dynamic_cap = if remaining == 1 {
+            budget.min(110_000)
+        } else {
+            (budget / remaining).max(36_000).min(60_000)
+        };
+        let allowed = budget.min(dynamic_cap).max(400);
+        let body = if raw_body.chars().count() > allowed {
+            truncate_batch_sections(raw_body, allowed)
+        } else {
+            raw_body.to_string()
+        };
+        budget = budget.saturating_sub(body.chars().count() + 100);
         parts.push(format!("<result tool=\"{tool}\"{proj_attr} status=\"{status}\"{ms_attr}>"));
         parts.push(body);
         parts.push("</result>".to_string());
@@ -1827,11 +2315,15 @@ fn build_cdp_injected_script() -> String {
         if (resp && resp.state && !resp.state.systemPrompt && resp.state.toolsByProject && window.ReboundProtocol) {
           const enabled = (resp.state.projects || []).filter(function(p) { return p.enabled && p.connected; });
           if (enabled.length) {
-            resp.state.systemPrompt = window.ReboundProtocol.buildSystemInstructions({
+            const instOpts = {
               projects: enabled,
               toolsByProject: resp.state.toolsByProject,
               instructionsByProject: resp.state.instructionsByProject || {},
-            });
+            };
+            resp.state.instructionConfig = typeof window.ReboundProtocol.buildInstructionConfig === 'function'
+              ? window.ReboundProtocol.buildInstructionConfig(instOpts)
+              : null;
+            resp.state.systemPrompt = window.ReboundProtocol.buildSystemInstructions(instOpts);
           }
         }
         if (msg && msg.type === 'GET_GEMINI_SCHEMA' && resp && resp.ok && !resp.schemaJson && Array.isArray(resp.tools) && window.ReboundProtocol) {
@@ -1899,6 +2391,18 @@ impl Default for AiStudioManager {
     }
 }
 
+fn is_cdp_handshake_rejection(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("websocket handshake rejected")
+        || low.contains("closed connection during websocket handshake")
+        || low.contains("timeout waiting for cdp websocket handshake")
+}
+
+fn cdp_reconnect_delay_secs(consecutive_failures: u32) -> u64 {
+    let shift = consecutive_failures.min(3);
+    (4u64.saturating_mul(1u64 << shift)).min(30)
+}
+
 impl AiStudioManager {
     pub async fn status_json(&self) -> Value {
         let mut st = self.status.lock().unwrap().clone();
@@ -1908,17 +2412,8 @@ impl AiStudioManager {
             st.selected_browser = prefs.browser;
         }
         st.auto_approve_cdp_prompt = prefs.auto_approve_cdp_prompt;
-        let mut detected = discover_cdp_endpoints(None).await;
-        let det_for_probe = detected.clone();
-        let open_windows = tokio::time::timeout(
-            Duration::from_millis(3500),
-            tokio::task::spawn_blocking(move || discover_open_browser_windows(&det_for_probe)),
-        )
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
-        enrich_endpoints_with_windows(&mut detected, &open_windows);
+        let detected = discover_cdp_endpoints(None).await;
+        let open_windows: Vec<OpenBrowserWindow> = Vec::new();
         let installed = discover_installed_browsers();
         json!({
             "running": st.running,
@@ -2142,9 +2637,12 @@ impl AiStudioManager {
         tokio::spawn(async move {
             let mut ready_opt = Some(ready_tx);
             let mut first_attempt = true;
+            let mut consecutive_failures: u32 = 0;
             loop {
                 let effective_auto_approve =
                     auto_approve_cdp_prompt || load_aistudio_prefs().auto_approve_cdp_prompt;
+                let is_prompted = current_ep.source == "DevToolsActivePort";
+                let started_at = Instant::now();
                 let res = run_cdp_bridge_loop(
                     current_ep.clone(),
                     auto_open_tab && first_attempt,
@@ -2157,33 +2655,61 @@ impl AiStudioManager {
                 )
                 .await;
 
-                if let Err(e) = res {
-                    let msg = e.to_string();
-                    if let Some(tx) = ready_opt.take() {
-                        {
+                match res {
+                    Ok(()) => {
+                        if started_at.elapsed() >= Duration::from_secs(5) {
+                            consecutive_failures = 0;
+                        } else {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if let Some(tx) = ready_opt.take() {
+                            {
+                                let mut st = status_arc.lock().unwrap();
+                                st.running = false;
+                                st.connected = false;
+                                st.attached_tabs = 0;
+                                st.phase = "error".to_string();
+                                st.error = msg.clone();
+                            }
+                            let _ = tx.send(Err(anyhow!(msg)));
+                            break;
+                        }
+                        if !persistent || (is_prompted && is_cdp_handshake_rejection(&msg)) {
                             let mut st = status_arc.lock().unwrap();
                             st.running = false;
                             st.connected = false;
                             st.attached_tabs = 0;
                             st.phase = "error".to_string();
-                            st.error = msg.clone();
+                            st.error = msg;
+                            break;
                         }
-                        let _ = tx.send(Err(anyhow!(msg)));
-                        break;
-                    }
-                    if !persistent {
-                        let mut st = status_arc.lock().unwrap();
-                        st.running = false;
-                        st.connected = false;
-                        st.attached_tabs = 0;
-                        st.phase = "error".to_string();
-                        st.error = msg;
-                        break;
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        let max_failures = if is_prompted { 2 } else { 6 };
+                        if consecutive_failures >= max_failures {
+                            let mut st = status_arc.lock().unwrap();
+                            st.running = false;
+                            st.connected = false;
+                            st.attached_tabs = 0;
+                            st.phase = "error".to_string();
+                            st.error = msg;
+                            break;
+                        }
                     }
                 }
                 first_attempt = false;
 
                 if !persistent {
+                    break;
+                }
+                if is_prompted && consecutive_failures >= 2 {
+                    let mut st = status_arc.lock().unwrap();
+                    st.running = false;
+                    st.connected = false;
+                    st.attached_tabs = 0;
+                    st.phase = "idle".to_string();
                     break;
                 }
                 {
@@ -2196,26 +2722,42 @@ impl AiStudioManager {
                     st.phase = "reconnecting".to_string();
                 }
 
-                // Wait 3s before re-discovering the target browser, or exit immediately if stopped.
-                tokio::select! {
-                    _ = stop.notified() => {
-                        let mut st = status_arc.lock().unwrap();
-                        st.running = false;
-                        st.connected = false;
-                        st.attached_tabs = 0;
-                        st.phase = "idle".to_string();
+                // Wait with exponential backoff until a live endpoint is found (never blindly
+                // reconnect to a stale DevToolsActivePort endpoint and spam Chrome's approval dialog).
+                let found_next: CdpEndpoint;
+                let mut wait_tries: u32 = 0;
+                loop {
+                    let delay = Duration::from_secs(cdp_reconnect_delay_secs(
+                        consecutive_failures.saturating_add(wait_tries),
+                    ));
+                    tokio::select! {
+                        _ = stop.notified() => {
+                            let mut st = status_arc.lock().unwrap();
+                            st.running = false;
+                            st.connected = false;
+                            st.attached_tabs = 0;
+                            st.phase = "idle".to_string();
+                            return;
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    {
+                        let st = status_arc.lock().unwrap();
+                        if !st.running {
+                            return;
+                        }
+                    }
+                    let found = discover_cdp_endpoints(preferred_port).await;
+                    if let Some(next_ep) = found.into_iter().find(|e| endpoint_matches_browser(e, &selected_browser)) {
+                        found_next = next_ep;
                         break;
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    wait_tries = wait_tries.saturating_add(1);
                 }
-
-                let found = discover_cdp_endpoints(preferred_port).await;
-                if let Some(next_ep) = found.into_iter().find(|e| endpoint_matches_browser(e, &selected_browser)) {
-                    current_ep = next_ep;
-                    let mut st = status_arc.lock().unwrap();
-                    st.browser = current_ep.browser.clone();
-                    st.cdp_port = current_ep.port;
-                }
+                current_ep = found_next;
+                let mut st = status_arc.lock().unwrap();
+                st.browser = current_ep.browser.clone();
+                st.cdp_port = current_ep.port;
             }
         });
 
@@ -2257,13 +2799,13 @@ async fn run_cdp_bridge_loop(
         cur
     };
 
-    // 1. Discover all open AI Studio tabs via Target.getTargets
+    // 1. Discover all open AI Studio and Gemini Web tabs via Target.getTargets
     let get_id = next_id();
     ws_tx
         .send_text(&json!({ "id": get_id, "method": "Target.getTargets", "params": {} }).to_string())
         .await?;
 
-    let mut initial_targets: Vec<(String, String, String)> = Vec::new();
+    let mut initial_targets: Vec<(String, String, String, CdpTargetKind)> = Vec::new();
     let wait_targets_until = Instant::now() + Duration::from_secs(8);
     while Instant::now() < wait_targets_until {
         match tokio::time::timeout(Duration::from_secs(4), ws_rx.next_event()).await {
@@ -2275,17 +2817,18 @@ async fn run_cdp_bridge_loop(
                         }
                         if let Some(infos) = v["result"]["targetInfos"].as_array() {
                             for t in infos {
-                                if t["type"].as_str() == Some("page")
-                                    && t["url"]
-                                        .as_str()
-                                        .map(|u| u.contains(AISTUDIO_HOST))
-                                        .unwrap_or(false)
-                                {
-                                    let tid = t["targetId"].as_str().unwrap_or("").to_string();
-                                    let title = t["title"].as_str().unwrap_or("Google AI Studio").to_string();
+                                if t["type"].as_str() == Some("page") {
                                     let url = t["url"].as_str().unwrap_or("").to_string();
-                                    if !tid.is_empty() {
-                                        initial_targets.push((tid, title, url));
+                                    if let Some(kind) = classify_cdp_target_url(&url) {
+                                        let tid = t["targetId"].as_str().unwrap_or("").to_string();
+                                        let default_title = match kind {
+                                            CdpTargetKind::AiStudio => "Google AI Studio",
+                                            CdpTargetKind::GeminiWeb => "Gemini Web",
+                                        };
+                                        let title = t["title"].as_str().unwrap_or(default_title).to_string();
+                                        if !tid.is_empty() {
+                                            initial_targets.push((tid, title, url, kind));
+                                        }
                                     }
                                 }
                             }
@@ -2301,9 +2844,9 @@ async fn run_cdp_bridge_loop(
         }
     }
 
-    if initial_targets.is_empty() {
+    if initial_targets.is_empty() && !persistent {
         if !auto_open_tab {
-            bail!("No open {AISTUDIO_HOST} tab found in {}.", ep.browser);
+            bail!("No open {AISTUDIO_HOST} or {GEMINI_WEB_HOST} tab found in {}.", ep.browser);
         }
         let create_id = next_id();
         let new_url = aistudio_new_chat_url();
@@ -2335,86 +2878,130 @@ async fn run_cdp_bridge_loop(
         if created_tid.is_empty() {
             bail!("Browser did not return a targetId for the new AI Studio tab.");
         }
-        initial_targets.push((created_tid, "Google AI Studio".to_string(), new_url));
+        initial_targets.push((created_tid, "Google AI Studio".to_string(), new_url, CdpTargetKind::AiStudio));
+    } else if initial_targets.is_empty() && auto_open_tab {
+        let create_id = next_id();
+        let new_url = aistudio_new_chat_url();
+        ws_tx
+            .send_text(
+                &json!({
+                    "id": create_id,
+                    "method": "Target.createTarget",
+                    "params": { "url": new_url }
+                })
+                .to_string(),
+            )
+            .await?;
+        let created_tid = loop {
+            match tokio::time::timeout(Duration::from_secs(5), ws_rx.next_event()).await {
+                Ok(Ok(WsEvent::Text(raw))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if v.get("id").and_then(|x| x.as_u64()) == Some(create_id) {
+                            break v["result"]["targetId"].as_str().unwrap_or("").to_string();
+                        }
+                    }
+                }
+                Ok(Ok(WsEvent::Ping(p))) => {
+                    let _ = ws_tx.send_pong(&p).await;
+                }
+                _ => bail!("Failed to open AI Studio tab via CDP."),
+            }
+        };
+        if !created_tid.is_empty() {
+            initial_targets.push((created_tid, "Google AI Studio".to_string(), new_url, CdpTargetKind::AiStudio));
+        }
     }
 
     let script = build_cdp_injected_script();
+    let gemini_script = build_cdp_gemini_script();
     let mut attached_sessions: HashMap<String, String> = HashMap::new(); // sessionId -> targetId
     let mut attached_tab_meta: HashMap<String, AttachedTabInfo> = HashMap::new(); // sessionId -> tab info
     let mut attached_targets: HashSet<String> = HashSet::new();
-    let mut pending_attaches: HashMap<u64, (String, String, String)> = HashMap::new();
+    let mut pending_attaches: HashMap<u64, (String, String, String, CdpTargetKind)> = HashMap::new();
 
-    // 2. Attach to the first AI Studio tab synchronously so ready_tx confirms real injection
-    let (first_tid, first_title, first_url) = initial_targets.remove(0);
-    let attach_id = next_id();
-    ws_tx
-        .send_text(
-            &json!({
-                "id": attach_id,
-                "method": "Target.attachToTarget",
-                "params": { "targetId": first_tid, "flatten": true }
-            })
-            .to_string(),
-        )
-        .await?;
+    // 2. Attach to the first supported tab synchronously (if one is open) so ready_tx confirms real injection
+    let mut first_session_id = String::new();
+    let mut first_title = String::new();
+    let mut first_url = String::new();
+    if !initial_targets.is_empty() {
+        let (first_tid, ft, fu, first_kind) = initial_targets.remove(0);
+        first_title = ft;
+        first_url = fu;
+        let attach_id = next_id();
+        ws_tx
+            .send_text(
+                &json!({
+                    "id": attach_id,
+                    "method": "Target.attachToTarget",
+                    "params": { "targetId": first_tid, "flatten": true }
+                })
+                .to_string(),
+            )
+            .await?;
 
-    let first_session_id;
-    loop {
-        match tokio::time::timeout(Duration::from_secs(5), ws_rx.next_event()).await {
-            Ok(Ok(WsEvent::Text(raw))) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if v.get("id").and_then(|x| x.as_u64()) == Some(attach_id) {
-                        if let Some(err) = v.get("error") {
-                            bail!("CDP Target.attachToTarget failed: {err}");
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), ws_rx.next_event()).await {
+                Ok(Ok(WsEvent::Text(raw))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if v.get("id").and_then(|x| x.as_u64()) == Some(attach_id) {
+                            if let Some(err) = v.get("error") {
+                                bail!("CDP Target.attachToTarget failed: {err}");
+                            }
+                            first_session_id = v["result"]["sessionId"].as_str().unwrap_or("").to_string();
+                            break;
                         }
-                        first_session_id = v["result"]["sessionId"].as_str().unwrap_or("").to_string();
-                        break;
                     }
                 }
+                Ok(Ok(WsEvent::Ping(p))) => {
+                    let _ = ws_tx.send_pong(&p).await;
+                }
+                _ => bail!("Browser closed CDP connection while attaching to browser tab."),
             }
-            Ok(Ok(WsEvent::Ping(p))) => {
-                let _ = ws_tx.send_pong(&p).await;
-            }
-            _ => bail!("Browser closed CDP connection while attaching to AI Studio tab."),
         }
-    }
-    if first_session_id.is_empty() {
-        bail!("Missing CDP sessionId after attaching to AI Studio tab.");
+        if first_session_id.is_empty() {
+            bail!("Missing CDP sessionId after attaching to browser tab.");
+        }
+
+        // 3. Enable Page + Runtime, register binding (for AI Studio), persist across reloads, and inject live script
+        let target_script = match first_kind {
+            CdpTargetKind::AiStudio => &script,
+            CdpTargetKind::GeminiWeb => &gemini_script,
+        };
+        let mut setup_cmds = vec![
+            json!({ "id": next_id(), "sessionId": first_session_id, "method": "Page.enable", "params": {} }),
+            json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.enable", "params": {} }),
+        ];
+        if first_kind == CdpTargetKind::AiStudio {
+            setup_cmds.push(json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }));
+        }
+        setup_cmds.push(json!({ "id": next_id(), "sessionId": first_session_id, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": target_script } }));
+        setup_cmds.push(json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.evaluate", "params": { "expression": target_script, "silent": false } }));
+        for cmd in setup_cmds {
+            ws_tx.send_text(&cmd.to_string()).await?;
+        }
+        attached_sessions.insert(first_session_id.clone(), first_tid.clone());
+        attached_tab_meta.insert(
+            first_session_id.clone(),
+            AttachedTabInfo {
+                title: first_title.clone(),
+                url: first_url.clone(),
+            },
+        );
+        attached_targets.insert(first_tid);
     }
 
-    // 3. Enable Page + Runtime, register binding, persist across reloads, and inject live cockpit
-    let setup_cmds = [
-        json!({ "id": next_id(), "sessionId": first_session_id, "method": "Page.enable", "params": {} }),
-        json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.enable", "params": {} }),
-        json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }),
-        json!({ "id": next_id(), "sessionId": first_session_id, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": script } }),
-        json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.evaluate", "params": { "expression": script, "silent": false } }),
-    ];
-    for cmd in setup_cmds {
-        ws_tx.send_text(&cmd.to_string()).await?;
-    }
-    attached_sessions.insert(first_session_id.clone(), first_tid.clone());
-    attached_tab_meta.insert(
-        first_session_id.clone(),
-        AttachedTabInfo {
-            title: first_title.clone(),
-            url: first_url.clone(),
-        },
-    );
-    attached_targets.insert(first_tid.clone());
-
-    // Enable live discovery of new or navigated AI Studio tabs when persistent mode is active
+    // Enable live discovery of new or navigated AI Studio / Gemini Web tabs when persistent mode is active
     if persistent {
         let disc_id = next_id();
         let _ = ws_tx
             .send_text(&json!({ "id": disc_id, "method": "Target.setDiscoverTargets", "params": { "discover": true } }).to_string())
             .await;
-        // Attach to any other already-open AI Studio tabs in this browser
-        for (tid, title, url) in initial_targets {
+        // Attach to any other already-open AI Studio / Gemini Web tabs in this browser
+        for (tid, title, url, kind) in initial_targets {
             if !attached_targets.contains(&tid) {
                 attached_targets.insert(tid.clone());
                 let aid = next_id();
-                pending_attaches.insert(aid, (tid.clone(), title, url));
+                pending_attaches.insert(aid, (tid.clone(), title, url, kind));
                 let _ = ws_tx
                     .send_text(&json!({
                         "id": aid,
@@ -2473,9 +3060,9 @@ async fn run_cdp_bridge_loop(
                     Ok(WsEvent::Text(raw)) => {
                         let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue; };
 
-                        // Handle async Target.attachToTarget replies for newly opened AI Studio tabs
+                        // Handle async Target.attachToTarget replies for newly opened AI Studio / Gemini Web tabs
                         if let Some(resp_id) = v.get("id").and_then(|x| x.as_u64()) {
-                            if let Some((tid, title, url)) = pending_attaches.remove(&resp_id) {
+                            if let Some((tid, title, url, kind)) = pending_attaches.remove(&resp_id) {
                                 if let Some(sid) = v["result"]["sessionId"].as_str().filter(|s| !s.is_empty()) {
                                     attached_sessions.insert(sid.to_string(), tid);
                                     attached_tab_meta.insert(
@@ -2485,13 +3072,19 @@ async fn run_cdp_bridge_loop(
                                             url: url.clone(),
                                         },
                                     );
-                                    let cmds = [
+                                    let target_script = match kind {
+                                        CdpTargetKind::AiStudio => &script,
+                                        CdpTargetKind::GeminiWeb => &gemini_script,
+                                    };
+                                    let mut cmds = vec![
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Page.enable", "params": {} }),
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.enable", "params": {} }),
-                                        json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }),
-                                        json!({ "id": next_id(), "sessionId": sid, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": script } }),
-                                        json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.evaluate", "params": { "expression": script, "silent": false } }),
                                     ];
+                                    if kind == CdpTargetKind::AiStudio {
+                                        cmds.push(json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }));
+                                    }
+                                    cmds.push(json!({ "id": next_id(), "sessionId": sid, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": target_script } }));
+                                    cmds.push(json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.evaluate", "params": { "expression": target_script, "silent": false } }));
                                     for c in cmds {
                                         let _ = ws_tx.send_text(&c.to_string()).await;
                                     }
@@ -2514,26 +3107,27 @@ async fn run_cdp_bridge_loop(
                         let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
                         if persistent && (method == "Target.targetCreated" || method == "Target.targetInfoChanged") {
                             let info = &v["params"]["targetInfo"];
-                            if info["type"].as_str() == Some("page")
-                                && info["url"]
-                                    .as_str()
-                                    .map(|u| u.contains(AISTUDIO_HOST))
-                                    .unwrap_or(false)
-                            {
-                                let tid = info["targetId"].as_str().unwrap_or("").to_string();
-                                if !tid.is_empty() && !attached_targets.contains(&tid) {
-                                    attached_targets.insert(tid.clone());
-                                    let title = info["title"].as_str().unwrap_or("Google AI Studio").to_string();
-                                    let url = info["url"].as_str().unwrap_or("").to_string();
-                                    let aid = next_id();
-                                    pending_attaches.insert(aid, (tid.clone(), title, url));
-                                    let _ = ws_tx
-                                        .send_text(&json!({
-                                            "id": aid,
-                                            "method": "Target.attachToTarget",
-                                            "params": { "targetId": tid, "flatten": true }
-                                        }).to_string())
-                                        .await;
+                            if info["type"].as_str() == Some("page") {
+                                let url = info["url"].as_str().unwrap_or("").to_string();
+                                if let Some(kind) = classify_cdp_target_url(&url) {
+                                    let tid = info["targetId"].as_str().unwrap_or("").to_string();
+                                    if !tid.is_empty() && !attached_targets.contains(&tid) {
+                                        attached_targets.insert(tid.clone());
+                                        let default_title = match kind {
+                                            CdpTargetKind::AiStudio => "Google AI Studio",
+                                            CdpTargetKind::GeminiWeb => "Gemini Web",
+                                        };
+                                        let title = info["title"].as_str().unwrap_or(default_title).to_string();
+                                        let aid = next_id();
+                                        pending_attaches.insert(aid, (tid.clone(), title, url, kind));
+                                        let _ = ws_tx
+                                            .send_text(&json!({
+                                                "id": aid,
+                                                "method": "Target.attachToTarget",
+                                                "params": { "targetId": tid, "flatten": true }
+                                            }).to_string())
+                                            .await;
+                                    }
                                 }
                             }
                             continue;
@@ -3102,5 +3696,195 @@ mod tests {
         let focus_script = build_windows_focus_browser_script(Some(18549292), None, "chrome");
         assert!(focus_script.contains("18549292"));
         assert!(focus_script.contains("SetForegroundWindow"));
+    }
+
+    #[test]
+    fn bridge_settings_default_disables_auto_inject() {
+        let def = BridgeSettings::default();
+        assert!(!def.auto_inject);
+        assert_eq!(def.mode, "full_auto");
+        assert_eq!(def.turn_delay_ms, 120);
+    }
+
+    #[test]
+    fn truncate_batch_sections_preserves_small_subresults() {
+        let batch = format!(
+            "===== [1] read_file =====\nSMALL_ONE\n\n===== [2] read_file =====\n{}\n\n===== [3] read_file =====\nSMALL_MID\n\n===== [4] read_file =====\nSMALL_END",
+            "X".repeat(5000)
+        );
+        let out = truncate_batch_sections(&batch, 1600);
+        assert!(out.contains("SMALL_ONE"));
+        assert!(out.contains("SMALL_MID"));
+        assert!(out.contains("SMALL_END"));
+        assert!(out.contains("truncated"));
+        assert!(out.chars().count() < 2000);
+    }
+
+    #[test]
+    fn format_tool_results_xml_scales_single_result_cap_above_36k() {
+        let big = "Y".repeat(50_000);
+        let xml = format_tool_results_xml(&[json!({
+            "ok": true,
+            "tool": "batch_read",
+            "project": "demo",
+            "ms": 42,
+            "text": big
+        })]);
+        assert!(!xml.contains("truncated"), "single 50k result should fit inside 110k dynamic cap");
+        assert!(xml.len() > 50_000);
+    }
+
+    #[tokio::test]
+    async fn get_state_returns_unchanged_when_known_version_matches() {
+        let total = Arc::new(AtomicU64::new(0));
+        let mut bridge = LocalMcpBridge::new(total);
+        bridge.last_refresh_at = Some(Instant::now());
+        bridge.projects.insert(
+            "local_9999".to_string(),
+            ConnectedProject {
+                id: "local_9999".to_string(),
+                name: "demo".to_string(),
+                folder: "C:/demo".to_string(),
+                port: 9999,
+                url: "http://127.0.0.1:9999/mcp/tok".to_string(),
+                enabled: true,
+                connected: true,
+                session_id: "sid".to_string(),
+                tools: vec![json!({"name": "read_file"})],
+                instructions: String::new(),
+                last_error: String::new(),
+            },
+        );
+        let r1 = bridge.handle_ui_msg(&json!({ "type": "GET_STATE" })).await;
+        let ver = r1["state"]["stateVersion"].as_str().unwrap_or("").to_string();
+        assert!(!ver.is_empty());
+
+        let r2 = bridge
+            .handle_ui_msg(&json!({ "type": "GET_STATE", "knownVersion": ver }))
+            .await;
+        assert_eq!(r2["ok"], true);
+        assert_eq!(r2["unchanged"], true);
+        assert!(r2.get("state").is_none());
+
+        bridge.settings.mode = "manual".to_string();
+        let r3 = bridge
+            .handle_ui_msg(&json!({ "type": "GET_STATE", "knownVersion": ver }))
+            .await;
+        assert_eq!(r3["ok"], true);
+        assert!(r3.get("unchanged").is_none());
+        assert_eq!(r3["state"]["settings"]["mode"], "manual");
+    }
+
+    #[test]
+    fn sanitize_mcp_error_redacts_secret_tokens() {
+        let raw = "error sending request for url (http://127.0.0.1:9502/mcp/99740925071f5c7f6c4b2caa1871091f6081b8ccb58ea462)";
+        let clean = sanitize_mcp_error(raw);
+        assert!(clean.contains("/mcp/[REDACTED]"));
+        assert!(!clean.contains("99740925071f5c7f"));
+    }
+
+    #[test]
+    fn classify_cdp_target_url_recognizes_aistudio_and_gemini_web() {
+        assert_eq!(
+            classify_cdp_target_url("https://aistudio.google.com/prompts/new_chat"),
+            Some(CdpTargetKind::AiStudio)
+        );
+        assert_eq!(
+            classify_cdp_target_url("https://gemini.google.com/app/abc123"),
+            Some(CdpTargetKind::GeminiWeb)
+        );
+        assert_eq!(classify_cdp_target_url("https://example.com"), None);
+    }
+
+    #[tokio::test]
+    async fn cdp_bridge_injects_autocontinue_into_gemini_web_tab() {
+        let listener = TcpListener::bind(format!("{LOOPBACK_HOST}:0")).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            let m1: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            assert_eq!(m1["method"], "Target.getTargets");
+            let mock_url = format!("https://{GEMINI_WEB_HOST}/app/session-1");
+            write_ws_server_text(
+                &mut sock,
+                &json!({
+                    "id": m1["id"],
+                    "result": {
+                        "targetInfos": [{
+                            "targetId": "G1",
+                            "type": "page",
+                            "title": "Gemini",
+                            "url": mock_url
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .await;
+
+            let m2: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            assert_eq!(m2["method"], "Target.attachToTarget");
+            write_ws_server_text(
+                &mut sock,
+                &json!({ "id": m2["id"], "result": { "sessionId": "S-GEM" } }).to_string(),
+            )
+            .await;
+
+            // Expect 4 commands (Page.enable, Runtime.enable, Page.addScriptToEvaluateOnNewDocument, Runtime.evaluate)
+            let mut saw_autocontinue = false;
+            let mut saw_binding = false;
+            for _ in 0..4 {
+                let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+                if m["method"] == "Runtime.addBinding" {
+                    saw_binding = true;
+                }
+                if m["method"] == "Runtime.evaluate"
+                    && m["params"]["expression"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("ReboundAutoContinue")
+                {
+                    saw_autocontinue = true;
+                }
+            }
+            let _ = done_tx.send(saw_autocontinue && !saw_binding);
+        });
+
+        let mgr = AiStudioManager::default();
+        let st = mgr
+            .start_with_endpoint(
+                CdpEndpoint {
+                    browser: "MockChrome".to_string(),
+                    port,
+                    ws_path: "/devtools/browser/mock".to_string(),
+                    source: "test".to_string(),
+                    pid: None,
+                    profiles: Vec::new(),
+                    window_titles: Vec::new(),
+                },
+                false,
+                false,
+                false,
+                "auto".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(st["connected"], true);
+        assert_eq!(st["attachedTabs"], 1);
+        assert!(st["tabUrl"].as_str().unwrap_or("").contains(GEMINI_WEB_HOST));
+        let ok = tokio::time::timeout(Duration::from_secs(3), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ok, "Gemini Web tab should receive ReboundAutoContinue without __reboundCdpCall binding");
+        mgr.disconnect();
     }
 }

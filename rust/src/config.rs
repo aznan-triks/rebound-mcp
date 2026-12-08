@@ -290,6 +290,117 @@ pub fn set_custom_data_dir(target_raw: &str, migrate: bool) -> Result<Value> {
     }))
 }
 
+/// Deletes all rebound-mcp configuration, state, history, logs, sandbox config, and pointer files
+/// in the given paths. Separated for deterministic unit testing without touching real user data.
+pub fn factory_reset_in_dir(
+    home_dir: &Path,
+    sandbox_cfg_path: Option<&Path>,
+    pointer_files: &[PathBuf],
+) -> Result<Value> {
+    let mut removed_files = 0usize;
+    let mut removed_dirs = 0usize;
+    let mut removed_pointers = 0usize;
+
+    let known_files = [
+        "config.json",
+        "permanent-instances.json",
+        "interface.json",
+        "recent-projects.json",
+        "token",
+        "sandbox.json",
+        "update-check.json",
+        "debug.log",
+        "debug.log.1",
+        "aistudio.json",
+    ];
+    for fname in known_files {
+        let p = home_dir.join(fname);
+        if p.is_file() && fs::remove_file(&p).is_ok() {
+            removed_files += 1;
+        }
+    }
+
+    if let Ok(rd) = fs::read_dir(home_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            if p.is_file()
+                && (name.starts_with("activite-")
+                    || name.starts_with("admin-")
+                    || name.ends_with(".log")
+                    || name.ends_with(".tmp"))
+                && fs::remove_file(&p).is_ok()
+            {
+                removed_files += 1;
+            }
+        }
+    }
+
+    for dname in ["historique", "captures", "logs"] {
+        let d = home_dir.join(dname);
+        if d.is_dir() && fs::remove_dir_all(&d).is_ok() {
+            removed_dirs += 1;
+        }
+    }
+
+    if let Some(sb) = sandbox_cfg_path {
+        if sb.is_file() && fs::remove_file(sb).is_ok() {
+            removed_files += 1;
+        }
+    }
+
+    for ptr in pointer_files {
+        if ptr.is_file() && fs::remove_file(ptr).is_ok() {
+            removed_pointers += 1;
+        }
+    }
+
+    Ok(json!({
+        "removedFiles": removed_files,
+        "removedDirs": removed_dirs,
+        "removedPointers": removed_pointers,
+    }))
+}
+
+/// Performs a full factory reset: removes all rebound-mcp configuration, tokens, undo history,
+/// logs, sandbox config, and custom data-dir pointers, then reloads default paths in-process.
+pub fn perform_factory_reset() -> Result<Value> {
+    let old_dir = easy_mcp_home();
+    let default_dir = default_easy_mcp_home();
+    let sb_cfg = sandbox_config_file();
+    let mut pointers = vec![data_dir_pointer_file()];
+    if let Some(pp) = portable_pointer_file() {
+        pointers.push(pp);
+    }
+
+    let mut report = factory_reset_in_dir(&old_dir, Some(&sb_cfg), &pointers)?;
+    // If the user had a custom data-dir, also clean stale config files in default_dir if different.
+    let same_dir = display_path(&old_dir).eq_ignore_ascii_case(&display_path(&default_dir));
+    if !same_dir && default_dir.is_dir() {
+        if let Ok(extra) = factory_reset_in_dir(&default_dir, None, &[]) {
+            if let Some(obj) = report.as_object_mut() {
+                let rf = obj["removedFiles"].as_u64().unwrap_or(0) + extra["removedFiles"].as_u64().unwrap_or(0);
+                let rd = obj["removedDirs"].as_u64().unwrap_or(0) + extra["removedDirs"].as_u64().unwrap_or(0);
+                obj.insert("removedFiles".into(), json!(rf));
+                obj.insert("removedDirs".into(), json!(rd));
+            }
+        }
+    }
+
+    if let Some(lock) = CUSTOM_HOME_OVERRIDE.get() {
+        *lock.write().unwrap() = None;
+    }
+    invalidate_config_caches();
+
+    let new_dir = easy_mcp_home();
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("oldDir".into(), json!(display_path(&old_dir)));
+        obj.insert("newDir".into(), json!(display_path(&new_dir)));
+        obj.insert("envLocked".into(), json!(is_env_home_locked()));
+    }
+    Ok(report)
+}
+
 /// Returns the platform-appropriate local state directory:
 /// - Windows: `%LOCALAPPDATA%`
 /// - Linux: `$XDG_DATA_HOME/easy-mcp` or `~/.local/share/easy-mcp`
@@ -1865,6 +1976,52 @@ mod tests {
         let copied = copy_dir_recursive_missing(&hist, &nested_new.join("historique"), Some(&nested_new));
         assert_eq!(copied, 1);
         assert!(nested_new.join("historique").join("a.txt").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn factory_reset_in_dir_wipes_all_state_and_pointers() {
+        let base = std::env::temp_dir().join(format!("rebound-factory-reset-{}", random_hex(6)));
+        let home = base.join("home");
+        let sb_dir = base.join("bac-a-sable");
+        let ptr_dir = base.join("pointers");
+        fs::create_dir_all(home.join("historique").join("proj1")).unwrap();
+        fs::create_dir_all(home.join("captures")).unwrap();
+        fs::create_dir_all(&sb_dir).unwrap();
+        fs::create_dir_all(&ptr_dir).unwrap();
+
+        for f in [
+            "config.json",
+            "permanent-instances.json",
+            "interface.json",
+            "recent-projects.json",
+            "token",
+            "sandbox.json",
+            "update-check.json",
+            "debug.log",
+            "activite-9100.json",
+            "admin-9100.json",
+        ] {
+            fs::write(home.join(f), b"data").unwrap();
+        }
+        fs::write(home.join("historique").join("proj1").join("c1.json"), b"{}").unwrap();
+        let sb_cfg = sb_dir.join("config.json");
+        fs::write(&sb_cfg, b"{\"moteur\":\"docker\"}").unwrap();
+        let ptr1 = ptr_dir.join("data-dir.txt");
+        let ptr2 = ptr_dir.join("rebound-home.txt");
+        fs::write(&ptr1, b"H:/custom\n").unwrap();
+        fs::write(&ptr2, b"H:/custom\n").unwrap();
+
+        let res = factory_reset_in_dir(&home, Some(&sb_cfg), &[ptr1.clone(), ptr2.clone()]).unwrap();
+        assert_eq!(res["removedFiles"].as_u64().unwrap(), 11);
+        assert_eq!(res["removedDirs"].as_u64().unwrap(), 2);
+        assert_eq!(res["removedPointers"].as_u64().unwrap(), 2);
+        assert!(!home.join("config.json").exists());
+        assert!(!home.join("token").exists());
+        assert!(!home.join("historique").exists());
+        assert!(!sb_cfg.exists());
+        assert!(!ptr1.exists());
+        assert!(!ptr2.exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

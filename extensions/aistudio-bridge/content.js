@@ -10,8 +10,10 @@
 
   let bridgeState = {
     projects: [],
-    settings: { mode: 'full_auto', autoInject: true, maxConsecutiveTurns: 25, turnDelayMs: 650 },
+    settings: { mode: 'full_auto', autoInject: false, maxConsecutiveTurns: 25, turnDelayMs: 120 },
     systemPrompt: '',
+    instructionConfig: null,
+    stateVersion: '',
   };
 
   let drawerOpen = false;
@@ -20,18 +22,58 @@
   let consecutiveAutoTurns = 0;
   let lastUrl = location.href;
   let lastSyncedChatTitle = '';
+  let lastTitleCheckAt = 0;
   let pendingManual = null; // { calls, turnId, turnSig }
   let activityLog = [];
-  let injectedForUrl = '';
-  let injectedProfileName = '';
+  let lastInjection = { url: '', configKey: '', profileName: '', action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
   let injectingNow = false;
   let injectAttemptsForUrl = 0;
+  let lastStateRefreshAt = 0;
+  let refreshInFlight = null;
+
+  const PRESET_SEL_STORAGE_KEY = 'rebound_aistudio_preset_projects_v1';
+  let selectedProjectIds = null; // null = default to all connected; Set<string> = explicit user subset
+  let userClearedSelection = false;
+
+  function loadSavedPresetSelection() {
+    try {
+      const raw = localStorage.getItem(PRESET_SEL_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.ids)) {
+        selectedProjectIds = new Set(parsed.ids.map(String));
+        userClearedSelection = Boolean(parsed.cleared);
+      }
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+
+  function savePresetSelection() {
+    try {
+      if (selectedProjectIds == null) {
+        localStorage.removeItem(PRESET_SEL_STORAGE_KEY);
+      } else {
+        localStorage.setItem(PRESET_SEL_STORAGE_KEY, JSON.stringify({
+          ids: [...selectedProjectIds],
+          cleared: userClearedSelection,
+        }));
+      }
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+
+  loadSavedPresetSelection();
 
   // Track already-seen / already-executed model turn signatures so history never replays.
   const seenTurnSignatures = new Set();
   const textStability = new Map(); // turnKey -> { text, since }
+  let lastProcessedTurnEl = null;
+  let lastProcessedRaw = '';
   let runawayStoppedTurn = -1;
   let scanTimer = null;
+  let stabilityTimer = null;
 
   function sendBg(msg) {
     if (typeof window.__reboundCdpSend === 'function') {
@@ -65,30 +107,32 @@
 
   function isVisible(el) {
     if (!el || !el.isConnected) return false;
+    if (el.getClientRects().length === 0) return false;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) return false;
     const style = getComputedStyle(el);
     return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
   }
 
+  const STOP_BTN_QUERY = [
+    'ms-run-button button.stoppable',
+    'ms-run-button button[aria-label*="Stop" i]',
+    'ms-run-button button[aria-label*="Arr\u00eat" i]',
+    'ms-run-button button[aria-label*="Arret" i]',
+    'button[aria-label="Stop"]',
+    'button[aria-label*="Stop generating" i]',
+    'button[aria-label*="Arr\u00eater" i]',
+    'button[aria-label*="Cancel" i][class*="run"]',
+    'button[aria-label*="Annuler" i][class*="run"]',
+    'button[mattooltip*="Stop" i]',
+    'button[mattooltip*="Arr\u00eat" i]',
+    '.run-button.stoppable',
+  ].join(', ');
+
   function findStopButton() {
-    const stopSelectors = [
-      'ms-run-button button.stoppable',
-      'ms-run-button button[aria-label*="Stop" i]',
-      'ms-run-button button[aria-label*="Arr\u00eat" i]',
-      'ms-run-button button[aria-label*="Arret" i]',
-      'button[aria-label="Stop"]',
-      'button[aria-label*="Stop generating" i]',
-      'button[aria-label*="Arr\u00eater" i]',
-      'button[aria-label*="Cancel" i][class*="run"]',
-      'button[aria-label*="Annuler" i][class*="run"]',
-      'button[mattooltip*="Stop" i]',
-      'button[mattooltip*="Arr\u00eat" i]',
-      '.run-button.stoppable',
-    ];
-    for (const sel of stopSelectors) {
-      const btn = document.querySelector(sel);
-      if (btn && isVisible(btn)) return btn;
+    const candidates = document.querySelectorAll(STOP_BTN_QUERY);
+    for (const btn of candidates) {
+      if (isVisible(btn)) return btn;
     }
     const runBtn = document.querySelector('ms-run-button button, button.run-button');
     if (runBtn && isVisible(runBtn)) {
@@ -123,25 +167,32 @@
     return [];
   }
 
+  const STRIP_TURN_CHROME_QUERY = [
+    'ms-thought-chunk',
+    '.thought-container',
+    '.thinking-container',
+    '[class*="thought-panel"]',
+    '[class*="thought-chunk"]',
+    '[aria-label*="Thought" i]',
+    'ms-code-block .code-block-header',
+    '[class*="code-block-header"]',
+    '[class*="code-header"]',
+    '.code-block-decoration',
+    '.material-symbols-outlined',
+    '.material-icons',
+    'mat-icon',
+    'button',
+    '.turn-footer',
+    'ms-turn-actions',
+  ].join(', ');
+
   function extractCleanTurnText(turnEl) {
     if (!turnEl) return '';
-    // Clone and strip Gemini thinking/thought blocks so draft <rebound_call> in thoughts never execute.
+    // Clone and strip Gemini thinking/thought blocks and code-block UI chrome so draft calls or icons never leak.
     const clone = turnEl.cloneNode(true);
-    const thoughtSelectors = [
-      'ms-thought-chunk',
-      '.thought-container',
-      '.thinking-container',
-      '[class*="thought-panel"]',
-      '[class*="thought-chunk"]',
-      '[aria-label*="Thought" i]',
-      'button',
-      '.turn-footer',
-      'ms-turn-actions',
-    ];
-    for (const sel of thoughtSelectors) {
-      clone.querySelectorAll(sel).forEach(n => n.remove());
-    }
-    return (clone.innerText || clone.textContent || '').trim();
+    clone.querySelectorAll(STRIP_TURN_CHROME_QUERY).forEach(n => n.remove());
+    clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+    return (clone.textContent || '').trim();
   }
 
   function findPromptInput() {
@@ -166,17 +217,18 @@
     return null;
   }
 
+  const RUN_BTN_QUERY = [
+    'ms-run-button button:not([disabled])',
+    'button.run-button:not([disabled])',
+    'button[aria-label="Run"]:not([disabled])',
+    'button[aria-label*="Run" i]:not([disabled])',
+    'button[type="submit"]:not([disabled])',
+  ].join(', ');
+
   function findRunButton() {
-    const selectors = [
-      'ms-run-button button:not([disabled])',
-      'button.run-button:not([disabled])',
-      'button[aria-label="Run"]:not([disabled])',
-      'button[aria-label*="Run" i]:not([disabled])',
-      'button[type="submit"]:not([disabled])',
-    ];
-    for (const sel of selectors) {
-      const btn = document.querySelector(sel);
-      if (btn && isVisible(btn)) {
+    const candidates = document.querySelectorAll(RUN_BTN_QUERY);
+    for (const btn of candidates) {
+      if (isVisible(btn)) {
         const lbl = `${btn.getAttribute('aria-label') || ''} ${btn.textContent || ''}`;
         if (!/\bstop\b/i.test(lbl)) return btn;
       }
@@ -209,12 +261,120 @@
     return false;
   }
 
-  function getDesiredProfileName() {
-    const active = (bridgeState.projects || []).filter(p => p && p.enabled && p.connected);
-    if (typeof P.buildInstructionProfileName === 'function') {
-      return P.buildInstructionProfileName(active);
+  function getConnectedProjects() {
+    return (bridgeState.projects || []).filter(p => p && p.enabled !== false && p.connected);
+  }
+
+  function getSelectedPresetProjects() {
+    const connected = getConnectedProjects();
+    if (!connected.length) return [];
+    if (selectedProjectIds == null) return connected;
+    if (typeof P.filterSelectedProjects === 'function') {
+      const filtered = P.filterSelectedProjects(connected, selectedProjectIds);
+      if (!filtered.length && !userClearedSelection && selectedProjectIds.size > 0) {
+        // Previously selected projects are no longer running; gracefully fall back to all connected.
+        selectedProjectIds = null;
+        savePresetSelection();
+        return connected;
+      }
+      return filtered;
     }
-    return active[0] ? String(active[0].name || '').trim() : '';
+    return connected.filter(p => selectedProjectIds.has(p.id));
+  }
+
+  function getTargetInstructionBundle() {
+    const selected = getSelectedPresetProjects();
+    const emptyCfg = { key: '', profileName: '', exactName: '', legacyName: '', projects: [], readOnly: false };
+    if (!selected.length) {
+      return { projects: [], config: emptyCfg, prompt: '', toolCount: 0 };
+    }
+    const toolsByProject = bridgeState.toolsByProject || {};
+    const instructionsByProject = bridgeState.instructionsByProject || {};
+    const hasToolsMap = Object.keys(toolsByProject).length > 0;
+    const allConnected = getConnectedProjects();
+    const isFullSet = selected.length === allConnected.length;
+
+    let config = emptyCfg;
+    if (typeof P.buildInstructionConfig === 'function') {
+      config = P.buildInstructionConfig({
+        projects: selected,
+        toolsByProject,
+        instructionsByProject,
+      });
+    } else if (isFullSet && bridgeState.instructionConfig && bridgeState.instructionConfig.key) {
+      config = bridgeState.instructionConfig;
+    } else {
+      const nm = selected[0] ? String(selected[0].name || '').trim() : '';
+      config = { key: nm, profileName: nm ? 'Rebound · ' + nm : '', exactName: nm, legacyName: nm, projects: selected, readOnly: false };
+    }
+
+    let prompt = '';
+    if (hasToolsMap && typeof P.buildSystemInstructions === 'function') {
+      prompt = P.buildSystemInstructions({
+        projects: selected,
+        toolsByProject,
+        instructionsByProject,
+      });
+    } else if (isFullSet && bridgeState.systemPrompt) {
+      prompt = bridgeState.systemPrompt;
+    } else if (typeof P.buildSystemInstructions === 'function') {
+      prompt = P.buildSystemInstructions({
+        projects: selected,
+        toolsByProject,
+        instructionsByProject,
+      });
+    }
+
+    const toolCount = selected.reduce((acc, p) => {
+      const arr = Array.isArray(toolsByProject[p.id]) ? toolsByProject[p.id] : null;
+      return acc + (arr ? arr.length : Number(p.toolCount || 0));
+    }, 0);
+
+    return { projects: selected, config, prompt, toolCount };
+  }
+
+  function getTargetInstructionConfig() {
+    return getTargetInstructionBundle().config;
+  }
+
+  function inspectAiStudioDomState() {
+    const ta = findSystemInstructionsTextarea();
+    const panel = findSystemInstructionsPanel(ta);
+    const panelOpen = Boolean(ta || panel);
+    const currentName = readCurrentInstructionProfileName(panel);
+    const visibleSavedNames = panel
+      ? findVisibleSavedInstructionItems(panel)
+          .map(el => String(el.innerText || el.textContent || '').split(/\r?\n/)[0].trim())
+          .filter(Boolean)
+      : [];
+    const hasProfileUi = Boolean(
+      panel && (findProfileSelector(panel) || findProfileNameInput(panel) || visibleSavedNames.length)
+    );
+    return {
+      panelOpen,
+      hasProfileUi,
+      currentText: ta ? String(ta.value || '') : '',
+      currentName,
+      visibleSavedNames,
+    };
+  }
+
+  function getInstructionStatus(targetConfig) {
+    if (!targetConfig || !targetConfig.key) return 'empty';
+    const ta = findSystemInstructionsTextarea();
+    if (ta) {
+      const panel = findSystemInstructionsPanel(ta);
+      const curName = readCurrentInstructionProfileName(panel);
+      if (typeof P.doesInstructionMatchConfig === 'function') {
+        const m = P.doesInstructionMatchConfig(ta.value || '', curName, targetConfig);
+        if (m.matches) return 'synced';
+        if (m.hasReboundBlock) return 'outdated';
+      }
+    }
+    if (lastInjection.url === location.href && lastInjection.configKey) {
+      return lastInjection.configKey === targetConfig.key ? 'synced' : 'outdated';
+    }
+    return 'not_injected';
   }
 
   function findSystemInstructionsTextarea() {
@@ -262,16 +422,52 @@
       if (!isVisible(el) || el.disabled || el.readOnly) return false;
       const tp = (el.getAttribute('type') || 'text').toLowerCase();
       if (!['text', 'search', ''].includes(tp)) return false;
-      const meta = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''} ${el.name || ''} ${el.id || ''}`;
+      const meta = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.name || '') + ' ' + (el.id || '');
       if (/\b(search|recherch|filter|filtr)\b/i.test(meta)) return false;
       return true;
     });
     if (!inputs.length) return null;
     const priority = inputs.find(el => {
-      const meta = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''} ${el.name || ''} ${el.className || ''}`;
+      const meta = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.name || '') + ' ' + (el.className || '');
       return /(name|title|nom|titre|profile|profil|preset|instruction)/i.test(meta);
     });
     return priority || (inputs.length === 1 ? inputs[0] : null);
+  }
+
+  function findProfileSelector(panelRoot) {
+    if (!panelRoot) return null;
+    return [...panelRoot.querySelectorAll('mat-select, [role="combobox"], button[aria-haspopup="listbox"], button[aria-haspopup="menu"], button')].find(el => {
+      if (!isVisible(el) || el.disabled) return false;
+      const meta = el.tagName + ' ' + (el.className || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.innerText || el.textContent || '');
+      if (/\b(close|fermer|delete|supprimer|cancel|annuler|save|enregistrer|copy|copier|create|creer|new|nouveau|nouvelle)\b/i.test(meta)) return false;
+      if (el.tagName === 'MAT-SELECT' || el.getAttribute('role') === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') {
+        return true;
+      }
+      return /(preset|profile|profil|saved instruction|select instruction|choose instruction|default instruction|par d[e\u00e9]faut)/i.test(meta);
+    }) || null;
+  }
+
+  function findVisibleSavedInstructionItems(panelRoot) {
+    if (!panelRoot) return [];
+    const sel = 'mat-list-item, [role="option"], [role="listitem"], [class*="instruction-item"], [class*="saved-instruction"]';
+    return [...panelRoot.querySelectorAll(sel)].filter(el => isVisible(el) && !el.closest('textarea'));
+  }
+
+  function readCurrentInstructionProfileName(panelRoot) {
+    if (!panelRoot) return '';
+    const nameInput = findProfileNameInput(panelRoot);
+    if (nameInput && String(nameInput.value || '').trim()) {
+      return String(nameInput.value || '').trim();
+    }
+    const sel = findProfileSelector(panelRoot);
+    if (sel) {
+      const raw = String(sel.innerText || sel.textContent || '').trim();
+      const firstLine = raw.split(/\r?\n/)[0] || '';
+      if (firstLine && !/^(select|choose|default|none|aucun|par d)/i.test(firstLine)) {
+        return firstLine.trim();
+      }
+    }
+    return '';
   }
 
   function findSaveProfileButton(root) {
@@ -279,106 +475,154 @@
     for (const scope of scopes) {
       const btns = [...scope.querySelectorAll('button:not([disabled]), [role="button"]:not([aria-disabled="true"])')].filter(isVisible);
       const hit = btns.find(b => {
-        const raw = `${b.getAttribute('aria-label') || ''} ${b.innerText || b.textContent || ''}`.trim();
+        const raw = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || b.textContent || '')).trim();
         const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
         if (/\b(cancel|annuler|close|fermer|delete|supprimer|reset)\b/i.test(ascii)) return false;
-        return /\b(save|enregistrer|sauvegarder|create|creer|apply|appliquer|done|valider)\b/i.test(ascii);
+        return /\b(save|enregistrer|sauvegarder|apply|appliquer|done|valider)\b/i.test(ascii);
       });
       if (hit) return hit;
     }
     return null;
   }
 
-  async function ensureSystemInstructionProfile(panelRoot, profileName) {
-    if (!panelRoot || !profileName) return { status: 'none', name: '' };
-    const norm = s => String(s || '').trim().toLowerCase();
-    const targetNorm = norm(profileName);
+  function itemMatchesCandidateName(el, candidateNames) {
+    const raw = String((el && (el.innerText || el.textContent)) || '').trim();
+    if (!raw) return '';
+    const firstLine = raw.split(/\r?\n/)[0].trim().toLowerCase();
+    const fullNorm = raw.replace(/\s+/g, ' ').trim().toLowerCase();
+    for (const cand of candidateNames) {
+      const c = String(cand || '').trim().toLowerCase();
+      if (!c) continue;
+      if (firstLine === c || fullNorm === c) return cand;
+    }
+    return '';
+  }
 
-    // 1. If a preset/profile selector dropdown exists inside the System Instructions panel,
-    // select the matching project profile or trigger "Create new".
-    const selectorEl = [...panelRoot.querySelectorAll('mat-select, [role="combobox"], button[aria-haspopup="listbox"], button[aria-haspopup="menu"], button')].find(el => {
-      if (!isVisible(el) || el.disabled) return false;
-      const meta = `${el.tagName} ${el.className || ''} ${el.getAttribute('aria-label') || ''} ${el.innerText || el.textContent || ''}`;
-      if (/\b(close|fermer|delete|supprimer|cancel|annuler|save|enregistrer|copy|copier)\b/i.test(meta)) return false;
-      if (el.tagName === 'MAT-SELECT' || el.getAttribute('role') === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') {
-        return true;
-      }
-      return /(preset|profile|profil|saved instruction|select instruction|choose instruction|default instruction|par d[e\u00e9]faut)/i.test(meta);
-    });
+  async function selectSavedInstructionByName(panelRoot, candidateNames) {
+    const cleanCandidates = (candidateNames || []).filter(Boolean);
+    if (!panelRoot || !cleanCandidates.length) return { found: false, matchedName: '', hadUi: false };
 
-    let profileAction = 'none';
-    if (selectorEl) {
-      const currentTxt = norm(selectorEl.innerText || selectorEl.textContent || selectorEl.getAttribute('aria-label') || '');
-      if (currentTxt === targetNorm || currentTxt.startsWith(`${targetNorm}\n`) || currentTxt.includes(` ${targetNorm}`)) {
-        profileAction = 'existing';
-      } else {
-        selectorEl.click();
-        await new Promise(r => setTimeout(r, 280));
-        const overlayItems = [...document.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')].filter(isVisible);
-        const exactOpt = overlayItems.find(it => {
-          const txt = norm(it.innerText || it.textContent || '');
-          return txt === targetNorm || txt.startsWith(`${targetNorm}\n`) || txt.startsWith(`${targetNorm} `);
-        });
-        if (exactOpt) {
-          exactOpt.click();
-          await new Promise(r => setTimeout(r, 280));
-          profileAction = 'selected';
-        } else {
-          const createOpt = overlayItems.find(it => {
-            const raw = `${it.getAttribute('aria-label') || ''} ${it.innerText || it.textContent || ''}`;
-            const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
-            return /\b(create|creer|new|nouveau|nouvelle|add|ajouter)\b/i.test(ascii);
-          });
-          if (createOpt) {
-            createOpt.click();
-            await new Promise(r => setTimeout(r, 320));
-            profileAction = 'created';
-          } else {
-            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-            await new Promise(r => setTimeout(r, 150));
-          }
+    const inlineItems = findVisibleSavedInstructionItems(panelRoot);
+    if (inlineItems.length) {
+      for (const item of inlineItems) {
+        const hit = itemMatchesCandidateName(item, cleanCandidates);
+        if (hit) {
+          item.click();
+          await new Promise(r => setTimeout(r, 300));
+          return { found: true, matchedName: hit, hadUi: true };
         }
       }
     }
 
-    // 2. If no dropdown created it, check for a standalone "+ Create / New" button inside the panel
-    // when no name input is currently visible.
-    let activePanel = findSystemInstructionsPanel(findSystemInstructionsTextarea()) || panelRoot;
-    let nameInput = findProfileNameInput(activePanel);
-    if (!nameInput && profileAction === 'none') {
-      const createBtn = [...activePanel.querySelectorAll('button:not([disabled]), [role="button"]')].filter(isVisible).find(b => {
-        const raw = `${b.getAttribute('aria-label') || ''} ${b.innerText || b.textContent || ''}`;
-        const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
-        return /(create new|new instruction|new preset|new profile|nouvelle instruction|nouveau profil|creer un profil|save as|enregistrer sous)/i.test(ascii);
-      });
-      if (createBtn) {
-        createBtn.click();
-        await new Promise(r => setTimeout(r, 320));
-        activePanel = findSystemInstructionsPanel(findSystemInstructionsTextarea()) || activePanel;
-        nameInput = findProfileNameInput(activePanel);
-        profileAction = 'created';
+    const selectorEl = findProfileSelector(panelRoot);
+    if (!selectorEl) {
+      return { found: false, matchedName: '', hadUi: inlineItems.length > 0 };
+    }
+    selectorEl.click();
+    await new Promise(r => setTimeout(r, 280));
+    const overlayItems = [...document.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')].filter(isVisible);
+    for (const item of overlayItems) {
+      const hit = itemMatchesCandidateName(item, cleanCandidates);
+      if (hit) {
+        item.click();
+        await new Promise(r => setTimeout(r, 300));
+        return { found: true, matchedName: hit, hadUi: true };
       }
     }
-
-    // 3. Fill the profile/instruction name input with the project name if present.
-    if (nameInput) {
-      const curVal = norm(nameInput.value || '');
-      if (curVal !== targetNorm) {
-        setNativeInputValue(nameInput, profileName);
-        await new Promise(r => setTimeout(r, 120));
-        if (profileAction === 'none') profileAction = 'named';
-      }
-    }
-
-    return { status: profileAction, name: profileName };
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+    await new Promise(r => setTimeout(r, 150));
+    return { found: false, matchedName: '', hadUi: true };
   }
 
-  async function injectSystemInstructions(silent) {
-    if (!bridgeState.systemPrompt) {
-      if (!silent) showToast('Connect at least one rebound-mcp project first.', true);
+  async function clickCreateNewInstruction(panelRoot) {
+    if (!panelRoot) return false;
+    const isCreateText = raw => {
+      const ascii = String(raw || '').normalize ? String(raw || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '') : String(raw || '');
+      return /(create new|new instruction|new preset|new profile|nouvelle instruction|nouveau profil|creer un profil|creer|add instruction|save as|enregistrer sous)/i.test(ascii);
+    };
+
+    const directBtn = [...panelRoot.querySelectorAll('button:not([disabled]), [role="button"]')].filter(isVisible).find(b => {
+      const raw = (b.getAttribute('aria-label') || '') + ' ' + (b.innerText || b.textContent || '');
+      return isCreateText(raw);
+    });
+    if (directBtn) {
+      directBtn.click();
+      await new Promise(r => setTimeout(r, 320));
+      return true;
+    }
+
+    const selectorEl = findProfileSelector(panelRoot);
+    if (!selectorEl) return false;
+    selectorEl.click();
+    await new Promise(r => setTimeout(r, 280));
+    const overlayItems = [...document.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')].filter(isVisible);
+    const createOpt = overlayItems.find(it => {
+      const raw = (it.getAttribute('aria-label') || '') + ' ' + (it.innerText || it.textContent || '');
+      const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+      return /\b(create|creer|new|nouveau|nouvelle|add|ajouter)\b/i.test(ascii);
+    });
+    if (createOpt) {
+      createOpt.click();
+      await new Promise(r => setTimeout(r, 320));
+      return true;
+    }
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+    await new Promise(r => setTimeout(r, 150));
+    return false;
+  }
+
+  async function refreshBridgeState(force) {
+    const now = Date.now();
+    if (!force && now - lastStateRefreshAt < 4000) return bridgeState;
+    if (refreshInFlight && !force) return refreshInFlight;
+    lastStateRefreshAt = now;
+    const req = {
+      type: force ? 'CONNECT_ALL' : 'GET_STATE',
+      autoConnect: true,
+    };
+    if (!force && bridgeState.stateVersion) {
+      req.knownVersion = bridgeState.stateVersion;
+    }
+    const p = sendBg(req).then(r => {
+      if (r && r.unchanged) {
+        return bridgeState;
+      }
+      if (r && r.state) {
+        bridgeState = r.state;
+        renderUI();
+      }
+      return bridgeState;
+    }).finally(() => {
+      if (refreshInFlight === p) refreshInFlight = null;
+    });
+    refreshInFlight = p;
+    return p;
+  }
+
+  async function injectSystemInstructions(silentOrOpts) {
+    const opts = typeof silentOrOpts === 'object' && silentOrOpts !== null
+      ? silentOrOpts
+      : { silent: Boolean(silentOrOpts), forceNew: false };
+    const silent = Boolean(opts.silent);
+    const forceNew = Boolean(opts.forceNew);
+
+    if (!silent) {
+      await refreshBridgeState(false);
+    }
+    const bundle = getTargetInstructionBundle();
+    const targetConfig = bundle.config;
+    const targetPrompt = bundle.prompt;
+    if (!targetPrompt || !bundle.projects.length) {
+      if (!silent) {
+        const msg = getConnectedProjects().length
+          ? 'Select at least one project in the Rebound menu before injecting.'
+          : 'Start at least one active project in rebound-mcp first.';
+        showToast(msg, true);
+      }
       return false;
     }
-    const desiredProfile = getDesiredProfileName();
+    const desiredProfile = targetConfig.profileName;
+
     let ta = findSystemInstructionsTextarea();
     let openedPanel = false;
     if (!ta) {
@@ -399,7 +643,7 @@
       }
       if (!openedPanel) {
         const allBtns = [...document.querySelectorAll('button, [role="button"]')].filter(isVisible);
-        const hit = allBtns.find(b => /system instructions|instructions syst/i.test(`${b.textContent || ''} ${b.getAttribute('aria-label') || ''}`));
+        const hit = allBtns.find(b => /system instructions|instructions syst/i.test((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')));
         if (hit) {
           hit.click();
           openedPanel = true;
@@ -412,18 +656,122 @@
     }
 
     let panelRoot = findSystemInstructionsPanel(ta);
-    let profileRes = { status: 'none', name: desiredProfile };
-    if (panelRoot && desiredProfile) {
-      profileRes = await ensureSystemInstructionProfile(panelRoot, desiredProfile);
+    if (!ta && !panelRoot) {
+      if (!silent) {
+        try {
+          await navigator.clipboard.writeText(targetPrompt);
+          showToast('System Instructions panel not found: copied instructions to clipboard.', false);
+        } catch {
+          showToast('Open System Instructions in AI Studio, then click Inject.', true);
+        }
+      }
+      return false;
+    }
+
+    const hasProfileUi = Boolean(
+      panelRoot && (findProfileSelector(panelRoot) || findProfileNameInput(panelRoot) || findVisibleSavedInstructionItems(panelRoot).length)
+    );
+    const currentName = readCurrentInstructionProfileName(panelRoot);
+    const currentMatch = typeof P.doesInstructionMatchConfig === 'function'
+      ? P.doesInstructionMatchConfig(ta ? ta.value : '', currentName, targetConfig)
+      : { matches: false, reason: 'empty', hasReboundBlock: Boolean(ta && (ta.value || '').includes(P.MARKER_START)) };
+
+    let action = 'injected';
+    let chosenName = desiredProfile;
+    let writeFresh = false;
+
+    if (forceNew) {
+      if (hasProfileUi) {
+        const created = await clickCreateNewInstruction(panelRoot);
+        ta = findSystemInstructionsTextarea() || ta;
+        panelRoot = findSystemInstructionsPanel(ta) || panelRoot;
+        if (created) {
+          action = 'created';
+          writeFresh = true;
+        } else if (currentMatch.reason === 'empty') {
+          action = 'created';
+          writeFresh = true;
+        } else {
+          if (!silent) {
+            try { await navigator.clipboard.writeText(targetPrompt); } catch {}
+            showToast('Could not trigger New instructions in AI Studio (existing profile preserved). Copied to clipboard.', true);
+          }
+          return false;
+        }
+      } else {
+        action = 'created';
+        writeFresh = true;
+      }
+    } else if (currentMatch.matches) {
+      action = 'updated';
+      chosenName = desiredProfile || currentName;
+    } else if (hasProfileUi) {
+      const primaryNames = [targetConfig.profileName, targetConfig.exactName, targetConfig.legacyName].filter(Boolean);
+      const selRes = await selectSavedInstructionByName(panelRoot, primaryNames);
       ta = findSystemInstructionsTextarea() || ta;
       panelRoot = findSystemInstructionsPanel(ta) || panelRoot;
+
+      if (selRes.found) {
+        const afterName = readCurrentInstructionProfileName(panelRoot) || selRes.matchedName;
+        const afterMatch = typeof P.doesInstructionMatchConfig === 'function'
+          ? P.doesInstructionMatchConfig(ta ? ta.value : '', afterName, targetConfig)
+          : { matches: true, reason: 'profile_name' };
+        if (afterMatch.matches) {
+          action = 'updated';
+          chosenName = targetConfig.profileName;
+        } else {
+          // Existing profile shares the base name but belongs to a different exact config: match exactName or create new.
+          const exactRes = targetConfig.exactName && targetConfig.exactName !== selRes.matchedName
+            ? await selectSavedInstructionByName(panelRoot, [targetConfig.exactName])
+            : { found: false };
+          ta = findSystemInstructionsTextarea() || ta;
+          panelRoot = findSystemInstructionsPanel(ta) || panelRoot;
+          if (exactRes.found) {
+            action = 'updated';
+            chosenName = targetConfig.exactName;
+          } else {
+            const created = await clickCreateNewInstruction(panelRoot);
+            ta = findSystemInstructionsTextarea() || ta;
+            panelRoot = findSystemInstructionsPanel(ta) || panelRoot;
+            if (!created) {
+              if (!silent) {
+                try { await navigator.clipboard.writeText(targetPrompt); } catch {}
+                showToast('Existing instructions belong to another config and were preserved. New instructions copied to clipboard.', true);
+              }
+              return false;
+            }
+            action = 'created';
+            chosenName = targetConfig.exactName || desiredProfile;
+            writeFresh = true;
+          }
+        }
+      } else if (currentMatch.reason === 'empty') {
+        action = 'created';
+        writeFresh = true;
+      } else {
+        const created = await clickCreateNewInstruction(panelRoot);
+        ta = findSystemInstructionsTextarea() || ta;
+        panelRoot = findSystemInstructionsPanel(ta) || panelRoot;
+        if (!created) {
+          if (!silent) {
+            try { await navigator.clipboard.writeText(targetPrompt); } catch {}
+            const label = currentName ? ' (' + currentName + ')' : '';
+            showToast('Existing instructions' + label + ' preserved. Click + New in AI Studio and paste (copied to clipboard).', true);
+          }
+          return false;
+        }
+        action = 'created';
+        writeFresh = true;
+      }
+    } else {
+      action = currentMatch.hasReboundBlock ? 'updated' : 'injected';
     }
 
     if (!ta) {
       if (!silent) {
         try {
-          await navigator.clipboard.writeText(bridgeState.systemPrompt);
-          showToast('System Instructions box not open: copied prompt to clipboard!', false);
+          await navigator.clipboard.writeText(targetPrompt);
+          showToast('System Instructions textarea not open: copied instructions to clipboard.', false);
         } catch {
           showToast('Open the System Instructions panel in AI Studio, then click Inject.', true);
         }
@@ -431,29 +779,71 @@
       return false;
     }
 
-    const merged = P.mergeSystemInstructions(ta.value || '', bridgeState.systemPrompt);
-    setNativeInputValue(ta, merged);
-
-    // If a name input appeared after filling or creating the profile, ensure it holds the project name.
-    if (desiredProfile && panelRoot) {
-      const lateNameInput = findProfileNameInput(panelRoot);
-      if (lateNameInput && String(lateNameInput.value || '').trim().toLowerCase() !== desiredProfile.toLowerCase()) {
-        setNativeInputValue(lateNameInput, desiredProfile);
+    if (chosenName && panelRoot) {
+      const nameInput = findProfileNameInput(panelRoot);
+      if (nameInput && String(nameInput.value || '').trim().toLowerCase() !== chosenName.toLowerCase()) {
+        setNativeInputValue(nameInput, chosenName);
+        await new Promise(r => setTimeout(r, 120));
       }
     }
 
-    // Persist the instruction profile if AI Studio shows a Save/Create button inside the panel.
+    const nextText = writeFresh
+      ? targetPrompt
+      : P.mergeSystemInstructions(ta.value || '', targetPrompt);
+    setNativeInputValue(ta, nextText);
+
+    if (chosenName && panelRoot) {
+      const lateNameInput = findProfileNameInput(panelRoot);
+      if (lateNameInput && String(lateNameInput.value || '').trim().toLowerCase() !== chosenName.toLowerCase()) {
+        setNativeInputValue(lateNameInput, chosenName);
+      }
+    }
+
+    let clickedSave = false;
     if (panelRoot) {
       await new Promise(r => setTimeout(r, 150));
       const saveBtn = findSaveProfileButton(panelRoot);
       if (saveBtn) {
         saveBtn.click();
-        await new Promise(r => setTimeout(r, 220));
+        clickedSave = true;
+        await new Promise(r => setTimeout(r, 240));
       }
     }
 
-    injectedForUrl = location.href;
-    injectedProfileName = desiredProfile;
+    // Verify actual DOM state after injection & save so the user knows with certainty what happened.
+    const verifyTa = findSystemInstructionsTextarea();
+    const verifyPanel = findSystemInstructionsPanel(verifyTa);
+    const verifyName = readCurrentInstructionProfileName(verifyPanel);
+    let verified = false;
+    let verifyNote = '';
+    if (verifyTa && verifyTa.isConnected) {
+      const val = String(verifyTa.value || '');
+      const hasMarker = val.includes(P.MARKER_START) && val.includes(targetConfig.key);
+      const nameMatches = !chosenName || !verifyName || verifyName.toLowerCase() === chosenName.toLowerCase();
+      verified = hasMarker && nameMatches;
+      if (hasMarker && !nameMatches) {
+        verifyNote = `Written, but AI Studio shows profile "${verifyName}" instead of "${chosenName}".`;
+      } else if (!hasMarker) {
+        verifyNote = 'AI Studio reset the textarea — paste from clipboard or retry.';
+      }
+    } else if (clickedSave) {
+      // Save button closed the dialog cleanly after we wrote the exact value.
+      verified = true;
+    } else {
+      verifyNote = 'Written to editor; confirm Save in AI Studio if prompted.';
+    }
+
+    lastInjection = {
+      url: location.href,
+      configKey: targetConfig.key,
+      profileName: chosenName,
+      action,
+      verified,
+      verifyNote,
+      projectCount: bundle.projects.length,
+      toolCount: bundle.toolCount,
+    };
+
     if (silent && openedPanel) {
       await new Promise(r => setTimeout(r, 120));
       const closeBtn = document.querySelector(
@@ -465,38 +855,52 @@
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
       }
     }
-    const profileSuffix = desiredProfile ? ` (${desiredProfile})` : '';
+
+    const labelVerb = action === 'created' ? 'Created' : action === 'updated' ? 'Updated' : 'Injected';
+    const suffix = chosenName ? ' "' + chosenName + '"' : '';
+    const scopeInfo = ` (${bundle.projects.length} proj, ${bundle.toolCount} tools)`;
     if (!silent) {
-      showToast(`Rebound tools injected${profileSuffix}!`, false);
-      addLog({ kind: 'info', label: `Profile${profileSuffix}: tools injected (${profileRes.status})`, ok: true });
+      if (verified) {
+        showToast('✓ Verified: ' + labelVerb + suffix + scopeInfo + '.', false);
+      } else {
+        showToast(labelVerb + suffix + ' — ' + (verifyNote || 'check AI Studio panel.'), true);
+      }
+      addLog({ kind: 'info', label: (verified ? 'Verified ' : '') + labelVerb + suffix, ok: verified, detail: verifyNote });
     } else {
-      addLog({ kind: 'info', label: `Auto-injected${profileSuffix} (${profileRes.status})`, ok: true });
+      addLog({ kind: 'info', label: 'Auto-' + action + suffix, ok: verified, detail: verifyNote });
     }
-    return true;
+    renderUI();
+    return verified;
   }
 
   async function ensurePersistentInjection() {
     if (injectingNow) return;
-    if (!bridgeState.systemPrompt) return;
-    if (!bridgeState.settings || bridgeState.settings.autoInject === false) return;
-    const hasConnected = bridgeState.projects.some(p => p.enabled && p.connected);
-    if (!hasConnected) return;
-    const desiredProfile = getDesiredProfileName();
-    const profileChanged = Boolean(desiredProfile && injectedProfileName && injectedProfileName !== desiredProfile);
-    if (injectedForUrl === location.href && !profileChanged) return;
-    if (profileChanged) injectAttemptsForUrl = 0;
+    if (!bridgeState.settings || !bridgeState.settings.autoInject) return;
+    const bundle = getTargetInstructionBundle();
+    if (!bundle.prompt || !bundle.projects.length) return;
+    const targetConfig = bundle.config;
+    if (!targetConfig.key) return;
+    const configChanged = Boolean(lastInjection.configKey && lastInjection.configKey !== targetConfig.key);
+    if (lastInjection.url === location.href && !configChanged) return;
+    if (configChanged) injectAttemptsForUrl = 0;
     if (injectAttemptsForUrl >= 6) return;
     const ta = findSystemInstructionsTextarea();
-    if (!profileChanged && ta && (ta.value || '').includes(P.MARKER_START)) {
-      if (!desiredProfile) {
-        injectedForUrl = location.href;
-        return;
-      }
+    if (!configChanged && ta && typeof P.doesInstructionMatchConfig === 'function') {
       const panel = findSystemInstructionsPanel(ta);
-      const nameInput = findProfileNameInput(panel);
-      if (!nameInput || String(nameInput.value || '').trim().toLowerCase() === desiredProfile.toLowerCase()) {
-        injectedForUrl = location.href;
-        injectedProfileName = desiredProfile;
+      const curName = readCurrentInstructionProfileName(panel);
+      const match = P.doesInstructionMatchConfig(ta.value || '', curName, targetConfig);
+      if (match.matches) {
+        lastInjection = {
+          url: location.href,
+          configKey: targetConfig.key,
+          profileName: targetConfig.profileName,
+          action: 'synced',
+          verified: true,
+          verifyNote: '',
+          projectCount: bundle.projects.length,
+          toolCount: bundle.toolCount,
+        };
+        renderUI();
         return;
       }
     }
@@ -504,7 +908,7 @@
     injectingNow = true;
     injectAttemptsForUrl += 1;
     try {
-      await injectSystemInstructions(true);
+      await injectSystemInstructions({ silent: true, forceNew: false });
     } finally {
       injectingNow = false;
     }
@@ -610,8 +1014,14 @@
       }
     }
     setNativeInputValue(input, text);
-    await new Promise(r => setTimeout(r, 180));
-    const runBtn = findRunButton();
+    // Poll briefly so we click Run the instant Angular enables it (~25-50ms instead of a fixed 180ms sleep).
+    let runBtn = null;
+    const deadline = Date.now() + 260;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 25));
+      runBtn = findRunButton();
+      if (runBtn) break;
+    }
     if (runBtn) {
       runBtn.click();
       return true;
@@ -632,6 +1042,12 @@
   function snapshotExistingHistory() {
     seenTurnSignatures.clear();
     textStability.clear();
+    lastProcessedTurnEl = null;
+    lastProcessedRaw = '';
+    if (stabilityTimer) {
+      clearTimeout(stabilityTimer);
+      stabilityTimer = null;
+    }
     pendingManual = null;
     consecutiveAutoTurns = 0;
     runawayStoppedTurn = -1;
@@ -680,8 +1096,13 @@
         });
       }
 
-      const delay = Math.max(200, Number(bridgeState.settings.turnDelayMs || 650));
-      await new Promise(r => setTimeout(r, delay));
+      const rawDelay = bridgeState.settings && typeof bridgeState.settings.turnDelayMs === 'number'
+        ? bridgeState.settings.turnDelayMs
+        : 120;
+      const delay = Math.max(0, rawDelay);
+      if (delay > 0) {
+        await new Promise(r => setTimeout(r, delay));
+      }
       if (aborted) return;
 
       const sent = await submitPromptToAiStudio(resp.formatted, resp.images || []);
@@ -697,23 +1118,34 @@
   async function scanLatestTurn() {
     if (location.href !== lastUrl) {
       lastUrl = location.href;
-      injectedForUrl = '';
-      injectedProfileName = '';
+      lastInjection = { url: '', configKey: '', profileName: '', action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
       injectAttemptsForUrl = 0;
+      lastTitleCheckAt = 0;
       snapshotExistingHistory();
       renderUI();
-      setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 600);
+      if (bridgeState.settings && bridgeState.settings.autoInject) {
+        setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 600);
+      }
       return;
     }
-    const desiredProf = getDesiredProfileName();
-    if ((injectedForUrl !== location.href || (desiredProf && injectedProfileName && injectedProfileName !== desiredProf)) && bridgeState.settings && bridgeState.settings.autoInject !== false) {
+    const targetCfg = getTargetInstructionConfig();
+    if (
+      bridgeState.settings &&
+      bridgeState.settings.autoInject &&
+      targetCfg.key &&
+      (lastInjection.url !== location.href || lastInjection.configKey !== targetCfg.key)
+    ) {
       ensurePersistentInjection().catch(() => {});
     }
 
-    const chatTitle = detectChatTitle();
-    if (chatTitle && chatTitle !== lastSyncedChatTitle) {
-      lastSyncedChatTitle = chatTitle;
-      sendBg({ type: 'SET_CHAT_TITLE', title: chatTitle }).catch(() => {});
+    const now = Date.now();
+    if (!lastSyncedChatTitle || now - lastTitleCheckAt >= 5000) {
+      lastTitleCheckAt = now;
+      const chatTitle = detectChatTitle();
+      if (chatTitle && chatTitle !== lastSyncedChatTitle) {
+        lastSyncedChatTitle = chatTitle;
+        sendBg({ type: 'SET_CHAT_TITLE', title: chatTitle }).catch(() => {});
+      }
     }
 
     if (executing || aborted) return;
@@ -724,40 +1156,90 @@
     if (!turns.length) return;
     const lastIdx = turns.length - 1;
     const lastTurn = turns[lastIdx];
-    const txt = extractCleanTurnText(lastTurn);
 
-    // Watchdog during streaming: auto-click Stop if Gemini enters a runaway </rebound_call> or <rebound_results> loop.
+    // Check streaming state BEFORE cloning the turn DOM.
     const stopBtn = findStopButton();
+    const rawText = lastTurn.textContent || '';
     if (stopBtn) {
-      if (txt && runawayStoppedTurn !== lastIdx && typeof P.detectRunawayLoop === 'function') {
-        const loop = P.detectRunawayLoop(txt);
-        if (loop.runaway) {
-          runawayStoppedTurn = lastIdx;
-          stopBtn.click();
-          showToast(`Auto-stopped runaway generation (${loop.reason}).`, true);
-          addLog({ kind: 'info', label: `Auto-stopped loop: ${loop.reason}`, ok: false });
+      if (stabilityTimer) {
+        clearTimeout(stabilityTimer);
+        stabilityTimer = null;
+      }
+      // Watchdog during streaming: only clone & check if closing/hallucinated tags actually appeared.
+      if (
+        runawayStoppedTurn !== lastIdx &&
+        typeof P.detectRunawayLoop === 'function' &&
+        (rawText.includes('</rebound_call') || rawText.includes('<rebound_results'))
+      ) {
+        const txt = extractCleanTurnText(lastTurn);
+        if (txt) {
+          const loop = P.detectRunawayLoop(txt);
+          if (loop.runaway) {
+            runawayStoppedTurn = lastIdx;
+            stopBtn.click();
+            showToast(`Auto-stopped runaway generation (${loop.reason}).`, true);
+            addLog({ kind: 'info', label: `Auto-stopped loop: ${loop.reason}`, ok: false });
+          }
         }
       }
       return;
     }
-    if (!txt || !txt.includes('<rebound_call')) return;
 
-    const turnSig = `${lastIdx}:${P.fnv1aHex(txt)}`;
-    if (seenTurnSignatures.has(turnSig)) return;
-
-    // Stability check: wait 550ms with identical text to be 100% sure streaming ended.
-    const stabKey = `turn_${lastIdx}`;
-    const prev = textStability.get(stabKey);
-    const now = Date.now();
-    if (!prev || prev.text !== txt) {
-      textStability.set(stabKey, { text: txt, since: now });
+    // Fast O(1) idle skip: avoids cloning and hashing unchanged turns on every tick.
+    if (lastTurn === lastProcessedTurnEl && rawText === lastProcessedRaw) return;
+    if (!rawText || !rawText.includes('<rebound_call')) {
+      lastProcessedTurnEl = lastTurn;
+      lastProcessedRaw = rawText;
       return;
     }
-    if (now - prev.since < 550) return;
+
+    const txt = extractCleanTurnText(lastTurn);
+    if (!txt || !txt.includes('<rebound_call')) {
+      lastProcessedTurnEl = lastTurn;
+      lastProcessedRaw = rawText;
+      return;
+    }
+
+    const turnSig = `${lastIdx}:${P.fnv1aHex(txt)}`;
+    if (seenTurnSignatures.has(turnSig)) {
+      lastProcessedTurnEl = lastTurn;
+      lastProcessedRaw = rawText;
+      return;
+    }
+
+    // Dedicated stability timer instead of waiting for the slow fallback interval.
+    const waitMs = /<\/rebound_call>\s*$/i.test(txt) ? 180 : 320;
+    const stabKey = `turn_${lastIdx}`;
+    const prev = textStability.get(stabKey);
+    if (!prev || prev.text !== txt) {
+      textStability.set(stabKey, { text: txt, since: now });
+      if (stabilityTimer) clearTimeout(stabilityTimer);
+      stabilityTimer = setTimeout(() => {
+        stabilityTimer = null;
+        scanLatestTurn().catch(() => {});
+      }, waitMs + 20);
+      return;
+    }
+    const elapsed = now - prev.since;
+    if (elapsed < waitMs) {
+      if (!stabilityTimer) {
+        stabilityTimer = setTimeout(() => {
+          stabilityTimer = null;
+          scanLatestTurn().catch(() => {});
+        }, Math.max(20, waitMs - elapsed + 15));
+      }
+      return;
+    }
+    if (stabilityTimer) {
+      clearTimeout(stabilityTimer);
+      stabilityTimer = null;
+    }
 
     const calls = P.extractToolCalls(txt);
     if (!calls.length) {
       seenTurnSignatures.add(turnSig);
+      lastProcessedTurnEl = lastTurn;
+      lastProcessedRaw = rawText;
       return;
     }
 
@@ -774,11 +1256,15 @@
           ? `Paused after ${maxTurns} consecutive auto turns`
           : (mode === 'read_auto' ? 'Write tool requires approval' : 'Manual approval mode'),
       };
+      lastProcessedTurnEl = lastTurn;
+      lastProcessedRaw = rawText;
       drawerOpen = true;
       renderUI();
       return;
     }
 
+    lastProcessedTurnEl = lastTurn;
+    lastProcessedRaw = rawText;
     await executeAndReply(calls, `${lastIdx}-${P.fnv1aHex(txt)}`, turnSig);
   }
 
@@ -839,11 +1325,44 @@
     .btn.primary:hover { background: #1d4ed8; }
     .btn.danger { background: #dc2626; border-color: #ef4444; color: #fff; }
     .btn.sm { padding: 4px 8px; font-size: 11px; }
+    .btn.full { width: 100%; text-align: center; padding: 8px 10px; }
     .btn:disabled { opacity: .45; cursor: not-allowed; }
     select, textarea { width: 100%; background: #0b0f17; color: #e2e8f0; border: 1px solid #2a3548; border-radius: 8px; padding: 7px 8px; font-size: 12px; font-family: inherit; }
     textarea { resize: vertical; min-height: 54px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
-    .card { background: #171e2b; border: 1px solid #243044; border-radius: 10px; padding: 9px; display: flex; flex-direction: column; gap: 6px; }
+    .card { background: #171e2b; border: 1px solid #243044; border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 7px; }
     .card.pending { border-color: #f59e0b; background: #221c10; }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .status-pill { font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: #1e293b; color: #94a3b8; white-space: nowrap; }
+    .status-pill.ok { background: #14532d; color: #86efac; }
+    .status-pill.warn { background: #451a03; color: #fcd34d; }
+    .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border-radius: 999px; background: #0e131d; border: 1px solid #243044; font-size: 11.5px; color: #e2e8f0; max-width: 100%; }
+    .chip.selectable { cursor: pointer; user-select: none; transition: border-color .12s, background .12s; }
+    .chip.selectable:hover { border-color: #4f8cff; }
+    .chip.selectable.selected { background: #172554; border-color: #3b82f6; color: #eff6ff; }
+    .chip.selectable.unselected { opacity: .55; }
+    .chip-chk { font-size: 11px; font-weight: 700; color: #60a5fa; }
+    .chip-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 170px; }
+    .chip-dot { width: 7px; height: 7px; border-radius: 50%; background: #22c55e; flex-shrink: 0; }
+    .chip-dot.err { background: #ef4444; }
+    .sel-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: #94a3b8; }
+    .sel-links { display: inline-flex; gap: 6px; }
+    .link-btn { background: none; border: 0; color: #60a5fa; font-size: 11px; font-weight: 600; cursor: pointer; padding: 0; }
+    .link-btn:hover { text-decoration: underline; }
+    .plan-box { background: #0e131d; border: 1px solid #243044; border-radius: 8px; padding: 7px 9px; display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; }
+    .plan-box.update { border-color: #2563eb; background: #0f1b33; }
+    .plan-box.create { border-color: #0891b2; background: #0b222c; }
+    .plan-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .plan-badge { font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; padding: 2px 6px; border-radius: 5px; background: #1e293b; color: #93c5fd; white-space: nowrap; }
+    .plan-badge.update { background: #1d4ed8; color: #dbeafe; }
+    .plan-badge.create { background: #0e7490; color: #cffafe; }
+    .plan-name { font-weight: 600; color: #f1f5f9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .plan-desc { font-size: 11px; color: #94a3b8; line-height: 1.35; }
+    .verify-line { font-size: 11px; padding: 5px 8px; border-radius: 7px; border: 1px solid #166534; background: #0f291a; color: #86efac; }
+    .verify-line.warn { border-color: #b45309; background: #2b1d0b; color: #fcd34d; }
+    details.preview-box { background: #0b0f17; border: 1px solid #202a3b; border-radius: 8px; padding: 5px 8px; }
+    details.preview-box summary { cursor: pointer; font-size: 11.5px; color: #93c5fd; font-weight: 600; user-select: none; }
+    .prompt-pre { margin: 6px 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10.5px; color: #cbd5e1; line-height: 1.35; }
     .proj { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 7px; border-radius: 7px; background: #0e131d; border: 1px solid #202a3b; }
     .proj-meta { display: flex; flex-direction: column; min-width: 0; flex: 1; }
     .proj-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -902,23 +1421,32 @@
 
   function renderUI() {
     const connectedProjects = bridgeState.projects.filter(p => p.enabled && p.connected);
-    const totalTools = connectedProjects.reduce((sum, p) => sum + (p.toolCount || 0), 0);
     const mode = bridgeState.settings.mode || 'full_auto';
-    const modeLbl = mode === 'full_auto' ? 'Full Auto' : mode === 'read_auto' ? 'Read Auto' : 'Manual';
+    const targetConfig = getTargetInstructionConfig();
+    const instStatus = getInstructionStatus(targetConfig);
+    const shortNames = connectedProjects.map(p => p.name).slice(0, 2).join(' + ') + (connectedProjects.length > 2 ? ' (+' + (connectedProjects.length - 2) + ')' : '');
 
     // Pill
-    const dotCls = executing ? 'busy' : pendingManual ? 'warn' : connectedProjects.length ? 'ok' : '';
+    const dotCls = executing
+      ? 'busy'
+      : pendingManual || instStatus === 'outdated'
+        ? 'warn'
+        : connectedProjects.length
+          ? 'ok'
+          : '';
     const statusText = executing
       ? 'Rebound · Running tools...'
       : pendingManual
-        ? `Rebound · Approve (${pendingManual.calls.length})`
-        : connectedProjects.length
-          ? `Rebound · ${modeLbl} · ${connectedProjects.length} proj (${totalTools})`
-          : 'Rebound · Connect';
+        ? 'Rebound · Approve (' + pendingManual.calls.length + ')'
+        : !connectedProjects.length
+          ? 'Rebound · No active project'
+          : instStatus === 'outdated'
+            ? 'Rebound · Update instructions'
+            : 'Rebound · ' + shortNames;
 
     pill.replaceChildren();
     const dot = document.createElement('span');
-    dot.className = `dot ${dotCls}`;
+    dot.className = 'dot ' + dotCls;
     const txt = document.createElement('span');
     txt.textContent = statusText;
     pill.append(dot, txt);
@@ -950,17 +1478,19 @@
     tName.textContent = 'rebound-mcp';
     const tBadge = document.createElement('span');
     const isDirect = bridgeState.transport === 'cdp';
-    tBadge.className = `badge${isDirect ? ' direct' : ''}`;
-    tBadge.textContent = isDirect ? 'AI Studio · Direct' : 'AI Studio';
+    tBadge.className = 'badge' + (isDirect ? ' direct' : '');
+    tBadge.textContent = isDirect ? 'Direct' : 'Extension';
     title.append(tName, tBadge);
     const headBtns = document.createElement('div');
     headBtns.className = 'row';
-    const bRefresh = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: 'Reconnect' });
+    const bRefresh = Object.assign(document.createElement('button'), {
+      className: 'btn sm',
+      textContent: '↻',
+      title: 'Refresh active projects from rebound-mcp',
+    });
     bRefresh.addEventListener('click', async () => {
-      const r = await sendBg({ type: 'CONNECT_ALL' });
-      if (r && r.state) bridgeState = r.state;
-      renderUI();
-      showToast('Reconnected to local rebound-mcp.', false);
+      await refreshBridgeState(true);
+      showToast('Synced active projects from rebound-mcp.', false);
     });
     const bClose = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: '×' });
     bClose.addEventListener('click', () => { drawerOpen = false; renderUI(); });
@@ -973,10 +1503,10 @@
       const pCard = document.createElement('div');
       pCard.className = 'card pending';
       const pTitle = document.createElement('strong');
-      pTitle.textContent = `${pendingManual.reason} (${pendingManual.calls.length} call${pendingManual.calls.length > 1 ? 's' : ''})`;
+      pTitle.textContent = pendingManual.reason + ' (' + pendingManual.calls.length + ' call' + (pendingManual.calls.length > 1 ? 's' : '') + ')';
       const pList = document.createElement('div');
       pList.className = 'muted';
-      pList.textContent = pendingManual.calls.map(c => `${c.tool}(${Object.keys(c.arguments || {}).join(', ')})`).join(' · ');
+      pList.textContent = pendingManual.calls.map(c => c.tool + '(' + Object.keys(c.arguments || {}).join(', ') + ')').join(' · ');
       const pRow = document.createElement('div');
       pRow.className = 'row';
       const bRun = Object.assign(document.createElement('button'), { className: 'btn primary sm', textContent: 'Run & reply' });
@@ -996,7 +1526,252 @@
       drawer.append(pCard);
     }
 
-    // Mode + quick actions card
+    // Main card: System Instructions (the core purpose of the AI Studio menu)
+    const bundle = getTargetInstructionBundle();
+    const selectedProjects = bundle.projects;
+    const selectedSet = new Set(selectedProjects.map(p => p.id));
+    const domSnap = inspectAiStudioDomState();
+    const plan = typeof P.planInstructionAction === 'function'
+      ? P.planInstructionAction(domSnap, targetConfig, { forceNew: false })
+      : { action: targetConfig.key ? 'match_or_create' : 'none', targetName: targetConfig.profileName || '', currentName: domSnap.currentName, summary: '' };
+
+    const instCard = document.createElement('div');
+    instCard.className = 'card';
+    const instHead = document.createElement('div');
+    instHead.className = 'card-head';
+    const instTitle = document.createElement('strong');
+    instTitle.textContent = 'System Instructions & Presets';
+    const stPill = document.createElement('span');
+    if (instStatus === 'synced') {
+      stPill.className = 'status-pill ok';
+      stPill.textContent = 'Up to date';
+    } else if (instStatus === 'outdated') {
+      stPill.className = 'status-pill warn';
+      stPill.textContent = 'Update needed';
+    } else if (selectedProjects.length) {
+      stPill.className = 'status-pill';
+      stPill.textContent = 'Ready';
+    } else {
+      stPill.className = 'status-pill';
+      stPill.textContent = connectedProjects.length ? 'Select project' : 'No project';
+    }
+    instHead.append(instTitle, stPill);
+    instCard.append(instHead);
+
+    // Explicit per-preset project picker (choose 1, several, or a subset before injecting)
+    if (bridgeState.projects.length) {
+      const selHead = document.createElement('div');
+      selHead.className = 'sel-head';
+      const selLbl = document.createElement('span');
+      selLbl.textContent = `Projects in preset (${selectedProjects.length}/${connectedProjects.length} active)`;
+      const selLinks = document.createElement('span');
+      selLinks.className = 'sel-links';
+      if (connectedProjects.length > 1) {
+        const bAll = Object.assign(document.createElement('button'), { type: 'button', className: 'link-btn', textContent: 'All' });
+        bAll.addEventListener('click', () => {
+          selectedProjectIds = null;
+          userClearedSelection = false;
+          savePresetSelection();
+          renderUI();
+        });
+        const bNone = Object.assign(document.createElement('button'), { type: 'button', className: 'link-btn', textContent: 'None' });
+        bNone.addEventListener('click', () => {
+          selectedProjectIds = new Set();
+          userClearedSelection = true;
+          savePresetSelection();
+          renderUI();
+        });
+        selLinks.append(bAll, bNone);
+      }
+      selHead.append(selLbl, selLinks);
+      instCard.append(selHead);
+
+      const chips = document.createElement('div');
+      chips.className = 'chips';
+      for (const p of bridgeState.projects) {
+        const isConn = Boolean(p.enabled !== false && p.connected);
+        const isSel = isConn && selectedSet.has(p.id);
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'chip' + (isConn ? (' selectable ' + (isSel ? 'selected' : 'unselected')) : '');
+        chip.disabled = !isConn;
+        chip.title = (p.folder || p.name) + (isConn ? ' — click to include/exclude from this preset' : ' (offline)');
+        if (isConn) {
+          const chk = document.createElement('span');
+          chk.className = 'chip-chk';
+          chk.textContent = isSel ? '☑' : '☐';
+          chip.append(chk);
+          chip.addEventListener('click', () => {
+            const next = new Set(selectedSet);
+            if (next.has(p.id)) {
+              next.delete(p.id);
+            } else {
+              next.add(p.id);
+            }
+            if (next.size === connectedProjects.length) {
+              selectedProjectIds = null;
+              userClearedSelection = false;
+            } else {
+              selectedProjectIds = next;
+              userClearedSelection = next.size === 0;
+            }
+            savePresetSelection();
+            renderUI();
+          });
+        } else {
+          const cDot = document.createElement('span');
+          cDot.className = 'chip-dot err';
+          chip.append(cDot);
+        }
+        const cName = document.createElement('span');
+        cName.className = 'chip-name';
+        cName.textContent = p.name;
+        const cMeta = document.createElement('span');
+        cMeta.className = 'muted';
+        cMeta.textContent = isConn ? String(p.toolCount || 0) : 'offline';
+        chip.append(cName, cMeta);
+        chips.append(chip);
+      }
+      instCard.append(chips);
+    } else {
+      const empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.textContent = isDirect
+        ? 'Active projects are managed in rebound-mcp. Start a folder there, then click Refresh.'
+        : 'Paste your Rebound bundle below to connect local project(s).';
+      instCard.append(empty);
+    }
+
+    // Clear Create vs Update action plan preview
+    if (selectedProjects.length && targetConfig.profileName) {
+      const planBox = document.createElement('div');
+      const kindCls = plan.action === 'update' ? ' update' : plan.action === 'create' ? ' create' : '';
+      planBox.className = 'plan-box' + kindCls;
+      const planTop = document.createElement('div');
+      planTop.className = 'plan-top';
+      const pName = document.createElement('span');
+      pName.className = 'plan-name';
+      pName.textContent = targetConfig.profileName;
+      pName.title = targetConfig.profileName;
+      const pBadge = document.createElement('span');
+      pBadge.className = 'plan-badge' + kindCls;
+      pBadge.textContent = plan.action === 'update'
+        ? 'UPDATE EXISTING'
+        : plan.action === 'create'
+          ? 'CREATE NEW'
+          : plan.action === 'inject'
+            ? 'INJECT'
+            : 'MATCH / CREATE';
+      planTop.append(pName, pBadge);
+      const pDesc = document.createElement('div');
+      pDesc.className = 'plan-desc';
+      const curNote = domSnap.panelOpen && domSnap.currentName
+        ? `Active in AI Studio: "${domSnap.currentName}". `
+        : '';
+      pDesc.textContent = curNote + plan.summary;
+      planBox.append(planTop, pDesc);
+      instCard.append(planBox);
+    } else if (connectedProjects.length && !selectedProjects.length) {
+      const noSel = document.createElement('div');
+      noSel.className = 'plan-box';
+      noSel.textContent = 'Click one or more projects above to build a preset.';
+      instCard.append(noSel);
+    }
+
+    // Last verified DOM injection feedback
+    if (lastInjection.url === location.href && lastInjection.configKey === targetConfig.key && lastInjection.action) {
+      const vLine = document.createElement('div');
+      vLine.className = 'verify-line' + (lastInjection.verified ? '' : ' warn');
+      const vVerb = lastInjection.action === 'created'
+        ? 'Created'
+        : lastInjection.action === 'updated'
+          ? 'Updated'
+          : lastInjection.action === 'synced'
+            ? 'Synced'
+            : 'Injected';
+      vLine.textContent = lastInjection.verified
+        ? `✓ Verified in AI Studio: ${vVerb} "${lastInjection.profileName || targetConfig.profileName}" (${lastInjection.projectCount} proj, ${lastInjection.toolCount} tools).`
+        : `⚠ ${vVerb} "${lastInjection.profileName || targetConfig.profileName}" — ${lastInjection.verifyNote || 'check AI Studio Save button.'}`;
+      instCard.append(vLine);
+    }
+
+    const primaryLabel = !selectedProjects.length
+      ? 'Select project(s) above'
+      : plan.action === 'update'
+        ? 'Update existing preset'
+        : plan.action === 'create'
+          ? 'Create new preset'
+          : 'Inject / Update preset';
+
+    const bInject = Object.assign(document.createElement('button'), {
+      className: 'btn primary full',
+      textContent: primaryLabel,
+      disabled: !selectedProjects.length,
+      title: plan.summary || 'Finds existing AI Studio instructions matching this exact preset and updates them, or creates a new preset.',
+    });
+    bInject.addEventListener('click', () => injectSystemInstructions({ silent: false, forceNew: false }));
+    instCard.append(bInject);
+
+    const subActRow = document.createElement('div');
+    subActRow.className = 'row';
+    const bNewInst = Object.assign(document.createElement('button'), {
+      className: 'btn sm',
+      textContent: '+ Create as new preset',
+      disabled: !selectedProjects.length,
+      title: 'Always create a brand-new System Instructions preset in AI Studio for the selected projects (keeps existing ones untouched)',
+    });
+    bNewInst.style.flex = '1';
+    bNewInst.addEventListener('click', () => injectSystemInstructions({ silent: false, forceNew: true }));
+
+    const bCopyPrompt = Object.assign(document.createElement('button'), {
+      className: 'btn sm',
+      textContent: 'Copy',
+      disabled: !bundle.prompt,
+      title: 'Copy generated System Instructions for selected projects to clipboard',
+    });
+    bCopyPrompt.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(bundle.prompt);
+      showToast(`Copied preset "${targetConfig.profileName}" (${selectedProjects.length} proj).`, false);
+    });
+    subActRow.append(bNewInst, bCopyPrompt);
+    instCard.append(subActRow);
+
+    const autoRow = document.createElement('label');
+    autoRow.className = 'row muted';
+    autoRow.style.cursor = 'pointer';
+    const autoCb = Object.assign(document.createElement('input'), {
+      type: 'checkbox',
+      checked: Boolean(bridgeState.settings && bridgeState.settings.autoInject),
+    });
+    autoCb.addEventListener('change', async () => {
+      const r = await sendBg({ type: 'SET_SETTINGS', patch: { autoInject: autoCb.checked } });
+      if (r && r.state) bridgeState = r.state;
+      if (autoCb.checked) {
+        lastInjection = { url: '', configKey: '', profileName: '', action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
+        injectAttemptsForUrl = 0;
+        ensurePersistentInjection().catch(() => {});
+      }
+      renderUI();
+    });
+    const autoTxt = document.createElement('span');
+    autoTxt.textContent = 'Auto-inject on new chats (off by default)';
+    autoRow.append(autoCb, autoTxt);
+    instCard.append(autoRow);
+
+    if (bundle.prompt) {
+      const prevBox = document.createElement('details');
+      prevBox.className = 'preview-box';
+      const prevSum = document.createElement('summary');
+      prevSum.textContent = `Preview instructions (${selectedProjects.length} proj · ${bundle.toolCount} tools · ${bundle.prompt.length} chars)`;
+      const prevPre = document.createElement('pre');
+      prevPre.className = 'prompt-pre';
+      prevPre.textContent = bundle.prompt;
+      prevBox.append(prevSum, prevPre);
+      instCard.append(prevBox);
+    }
+    drawer.append(instCard);
+
+    // Compact tool execution card
     const ctrlCard = document.createElement('div');
     ctrlCard.className = 'card';
     const modeRow = document.createElement('div');
@@ -1015,145 +1790,53 @@
       if (r && r.state) bridgeState = r.state;
       renderUI();
     });
-    modeRow.append(modeSel);
-
-    const actRow = document.createElement('div');
-    actRow.className = 'row';
-    const bInject = Object.assign(document.createElement('button'), {
-      className: 'btn primary',
-      textContent: 'Inject Tools into AI Studio',
-      disabled: !connectedProjects.length,
-    });
-    bInject.addEventListener('click', () => injectSystemInstructions(false));
-
     const bUndo = Object.assign(document.createElement('button'), {
-      className: 'btn',
-      textContent: 'Undo last edit',
+      className: 'btn sm',
+      textContent: 'Undo',
+      title: 'Undo last file edit in rebound-mcp',
       disabled: !connectedProjects.length,
     });
     bUndo.addEventListener('click', async () => {
       const r = await sendBg({ type: 'UNDO_LAST' });
       if (r && r.ok) {
-        showToast(`Undid last change in ${r.project || 'project'}.`, false);
-        addLog({ kind: 'info', label: `undo_change (${r.project || ''})`, ok: true });
+        showToast('Undid last change in ' + (r.project || 'project') + '.', false);
+        addLog({ kind: 'info', label: 'undo_change (' + (r.project || '') + ')', ok: true });
       } else {
         showToast((r && r.error) || 'Nothing to undo.', true);
       }
     });
-
-    const bCopyPrompt = Object.assign(document.createElement('button'), {
-      className: 'btn sm',
-      textContent: 'Copy prompt',
-      disabled: !bridgeState.systemPrompt,
-    });
-    bCopyPrompt.addEventListener('click', async () => {
-      await navigator.clipboard.writeText(bridgeState.systemPrompt);
-      showToast('Copied Rebound system instructions.', false);
-    });
-
-    const bCopyFc = Object.assign(document.createElement('button'), {
-      className: 'btn sm',
-      textContent: 'Copy Gemini FC JSON',
-      disabled: !connectedProjects.length,
-    });
-    bCopyFc.addEventListener('click', async () => {
-      const r = await sendBg({ type: 'GET_GEMINI_SCHEMA' });
-      if (r && r.ok && r.schemaJson) {
-        await navigator.clipboard.writeText(r.schemaJson);
-        showToast(`Copied ${r.count} Gemini Function Calling schemas.`, false);
-      } else {
-        showToast((r && r.error) || 'Failed to export schema.', true);
-      }
-    });
-
-    actRow.append(bInject, bUndo, bCopyPrompt, bCopyFc);
-    const persistRow = document.createElement('label');
-    persistRow.className = 'row muted';
-    persistRow.style.cursor = 'pointer';
-    const persistCb = Object.assign(document.createElement('input'), {
-      type: 'checkbox',
-      checked: bridgeState.settings.autoInject !== false,
-    });
-    persistCb.addEventListener('change', async () => {
-      const r = await sendBg({ type: 'SET_SETTINGS', patch: { autoInject: persistCb.checked } });
-      if (r && r.state) bridgeState = r.state;
-      if (persistCb.checked) {
-        injectedForUrl = '';
-        injectAttemptsForUrl = 0;
-        ensurePersistentInjection().catch(() => {});
-      }
-      renderUI();
-    });
-    const persistTxt = document.createElement('span');
-    const activeProfName = getDesiredProfileName();
-    persistTxt.textContent = activeProfName
-      ? `Auto-inject & profile "${activeProfName}" (new chats & reloads)`
-      : 'Persistent auto-inject (new chats & reloads)';
-    persistRow.append(persistCb, persistTxt);
-    ctrlCard.append(modeRow, actRow, persistRow);
+    modeRow.append(modeSel, bUndo);
+    ctrlCard.append(modeRow);
     drawer.append(ctrlCard);
 
-    // Projects card
-    const projCard = document.createElement('div');
-    projCard.className = 'card';
-    const projHead = document.createElement('strong');
-    projHead.textContent = `Projects (${bridgeState.projects.length})`;
-    projCard.append(projHead);
-
-    if (!bridgeState.projects.length) {
-      const empty = document.createElement('div');
-      empty.className = 'muted';
-      empty.textContent = isDirect
-        ? 'Start a project folder in rebound-mcp, then click Reconnect above (auto-synced, zero copy-paste).'
-        : 'Open rebound-mcp -> Integrate -> Google AI Studio, copy the bundle (or any local MCP URL), and paste below.';
-      projCard.append(empty);
-    } else {
-      if (isDirect) {
-        const autoNote = document.createElement('div');
-        autoNote.className = 'muted';
-        autoNote.textContent = 'Auto-synced from local rebound-mcp (zero extension, zero copy-paste).';
-        projCard.append(autoNote);
-      }
+    // Extension-only connection card (never shown in Direct CDP mode)
+    if (!isDirect) {
+      const extCard = document.createElement('div');
+      extCard.className = 'card';
+      const extHead = document.createElement('strong');
+      extHead.textContent = 'Extension connection';
+      extCard.append(extHead);
       for (const p of bridgeState.projects) {
         const item = document.createElement('div');
         item.className = 'proj';
-        const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: Boolean(p.enabled) });
-        cb.addEventListener('change', async () => {
-          const r = await sendBg({ type: 'TOGGLE_PROJECT', projectId: p.id, enabled: cb.checked });
-          if (r && r.state) bridgeState = r.state;
-          injectedForUrl = '';
-          injectAttemptsForUrl = 0;
-          renderUI();
-          if (bridgeState.settings && bridgeState.settings.autoInject !== false) {
-            ensurePersistentInjection().catch(() => {});
-          }
-        });
         const meta = document.createElement('div');
         meta.className = 'proj-meta';
         const nm = document.createElement('div');
         nm.className = 'proj-name';
         nm.textContent = p.name;
         const sub = document.createElement('div');
-        sub.className = `proj-sub${p.lastError ? ' err' : ''}`;
-        sub.textContent = p.connected
-          ? `Connected · ${p.toolCount} tools`
-          : (p.lastError || 'Disconnected');
+        sub.className = 'proj-sub' + (p.lastError ? ' err' : '');
+        sub.textContent = p.connected ? 'Connected · ' + p.toolCount + ' tools' : (p.lastError || 'Disconnected');
         meta.append(nm, sub);
-        item.append(cb, meta);
-        if (!isDirect) {
-          const bRm = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: '×', title: 'Remove' });
-          bRm.addEventListener('click', async () => {
-            const r = await sendBg({ type: 'REMOVE_PROJECT', projectId: p.id });
-            if (r && r.state) bridgeState = r.state;
-            renderUI();
-          });
-          item.append(bRm);
-        }
-        projCard.append(item);
+        const bRm = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: '×', title: 'Remove' });
+        bRm.addEventListener('click', async () => {
+          const r = await sendBg({ type: 'REMOVE_PROJECT', projectId: p.id });
+          if (r && r.state) bridgeState = r.state;
+          renderUI();
+        });
+        item.append(meta, bRm);
+        extCard.append(item);
       }
-    }
-
-    if (!isDirect) {
       const impInput = document.createElement('textarea');
       impInput.placeholder = 'Paste Rebound AI Studio bundle JSON or http://127.0.0.1:PORT/mcp/TOKEN';
       const impBtn = Object.assign(document.createElement('button'), { className: 'btn primary sm', textContent: '+ Connect project(s)' });
@@ -1167,20 +1850,14 @@
           bridgeState = r.state;
           impInput.value = '';
           renderUI();
-          const injected = await injectSystemInstructions(true);
-          showToast(
-            injected
-              ? `Connected ${r.importedCount} project(s) & injected tools!`
-              : `Connected ${r.importedCount} project(s)! Click "Inject Tools" in your chat.`,
-            false
-          );
+          showToast('Connected ' + r.importedCount + ' project(s). Click Inject / Update instructions when ready.', false);
         } else {
           showToast((r && r.error) || 'Invalid bundle or URL.', true);
         }
       });
-      projCard.append(impInput, impBtn);
+      extCard.append(impInput, impBtn);
+      drawer.append(extCard);
     }
-    drawer.append(projCard);
 
     // Recent tool log
     if (activityLog.length) {
@@ -1192,12 +1869,12 @@
       list.className = 'log';
       for (const entry of activityLog) {
         const row = document.createElement('div');
-        row.className = `log-item${entry.ok ? '' : ' err'}`;
+        row.className = 'log-item' + (entry.ok ? '' : ' err');
         const left = document.createElement('span');
-        left.textContent = `${entry.ok ? '✓' : '✕'} ${entry.label}${entry.detail ? ` — ${entry.detail}` : ''}`;
+        left.textContent = (entry.ok ? '✓ ' : '✕ ') + entry.label + (entry.detail ? ' — ' + entry.detail : '');
         const right = document.createElement('span');
         right.className = 'muted';
-        right.textContent = typeof entry.ms === 'number' ? `${entry.ms}ms` : entry.ts;
+        right.textContent = typeof entry.ms === 'number' ? entry.ms + 'ms' : entry.ts;
         row.append(left, right);
         list.append(row);
       }
@@ -1209,6 +1886,9 @@
   pill.addEventListener('click', () => {
     drawerOpen = !drawerOpen;
     renderUI();
+    if (drawerOpen) {
+      refreshBridgeState(false).catch(() => {});
+    }
   });
 
   // ---- Boot ----
@@ -1232,26 +1912,35 @@
     if (r && r.state) {
       bridgeState = r.state;
     }
+    lastStateRefreshAt = Date.now();
     renderUI();
-    if (bridgeState.systemPrompt && bridgeState.settings && bridgeState.settings.autoInject !== false) {
+    if (bridgeState.systemPrompt && bridgeState.settings && bridgeState.settings.autoInject) {
       ensurePersistentInjection().catch(() => {});
       setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 1500);
     }
 
-    const observer = new MutationObserver(() => {
+    window.addEventListener('focus', () => {
+      refreshBridgeState(false).catch(() => {});
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refreshBridgeState(false).catch(() => {});
+    });
+
+    const observer = new MutationObserver(muts => {
+      if (muts.every(m => m.target && host.contains(m.target))) return;
       if (scanTimer) clearTimeout(scanTimer);
-      scanTimer = setTimeout(() => { scanLatestTurn().catch(() => {}); }, 220);
+      scanTimer = setTimeout(() => { scanLatestTurn().catch(() => {}); }, 120);
     });
     const observeTarget = document.body || document.documentElement;
     if (observeTarget) {
       observer.observe(observeTarget, { childList: true, subtree: true, characterData: true });
     }
 
-    // Light fallback interval for stability debounce & route transitions
+    // Light fallback interval for route transitions & host re-mount
     setInterval(() => {
       mountHost();
       scanLatestTurn().catch(() => {});
-    }, 700);
+    }, 1500);
   }
 
   init().catch(() => {});

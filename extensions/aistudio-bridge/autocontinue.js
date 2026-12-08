@@ -1,0 +1,1070 @@
+/* global document, window, location, MutationObserver, CSSStyleSheet, getComputedStyle */
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) {
+    module.exports = api;
+  }
+  if (root) {
+    root.ReboundAutoContinue = api;
+    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+      api.autoBoot();
+    }
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  const DEFAULT_CONFIG = {
+    enabled: false, // Disabled by default per tab — explicit user opt-in
+    maxConsecutive: 8,
+    maxRetries: 2,
+    settleMs: 900,
+    cooldownMs: 1600,
+    customPrompt: '',
+  };
+
+  function fnv1aHex(str) {
+    let h = 0x811c9dc5;
+    const s = String(str || '');
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16).padStart(8, '0');
+  }
+
+  function normalizeForCompare(text) {
+    return String(text || '')
+      .toLowerCase()
+      .replace(/[`*_~#>[\](){}"'\u00ab\u00bb]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function tokenize(text) {
+    const norm = normalizeForCompare(text);
+    if (!norm) return new Set();
+    return new Set(norm.split(' ').filter(w => w.length > 2));
+  }
+
+  function jaccardSimilarity(a, b) {
+    const sa = tokenize(a);
+    const sb = tokenize(b);
+    if (!sa.size && !sb.size) return 1;
+    if (!sa.size || !sb.size) return 0;
+    let inter = 0;
+    for (const w of sa) {
+      if (sb.has(w)) inter++;
+    }
+    const union = sa.size + sb.size - inter;
+    return union > 0 ? inter / union : 0;
+  }
+
+  function detectStagnation(currentText, previousTexts) {
+    const list = Array.isArray(previousTexts) ? previousTexts : [];
+    const curNorm = normalizeForCompare(currentText);
+    if (!curNorm || !list.length) return { stagnated: false, reason: '' };
+    const lastNorm = normalizeForCompare(list[list.length - 1]);
+    if (curNorm === lastNorm) {
+      return { stagnated: true, reason: 'identical_response' };
+    }
+    if (curNorm.length >= 40 && lastNorm.length >= 40) {
+      const sim = jaccardSimilarity(curNorm, lastNorm);
+      if (sim >= 0.90) {
+        return { stagnated: true, reason: `repetitive_response (${Math.round(sim * 100)}%)` };
+      }
+    }
+    // Check repeating tail over last 2 turns (A -> B -> A loop)
+    if (list.length >= 2) {
+      const prev2Norm = normalizeForCompare(list[list.length - 2]);
+      if (curNorm === prev2Norm || (curNorm.length >= 40 && jaccardSimilarity(curNorm, prev2Norm) >= 0.90)) {
+        return { stagnated: true, reason: 'oscillating_loop' };
+      }
+    }
+    return { stagnated: false, reason: '' };
+  }
+
+  function hasUnclosedCodeFence(text) {
+    const matches = String(text || '').match(/^\s*```/gm);
+    return Boolean(matches && matches.length % 2 === 1);
+  }
+
+  function hasOpenChecklistItems(text) {
+    return /^\s*(?:[-*]\s+)?\[\s\]\s+\S/m.test(String(text || ''));
+  }
+
+  function hasExplicitContinueCue(text) {
+    const raw = String(text || '');
+    if (!raw.trim()) return false;
+    const tail = raw.slice(-1400);
+    const ascii = tail.normalize ? tail.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : tail;
+    const patterns = [
+      /\blimite d['’]appels d['’]outils\b/i,
+      /\btool[\s-]*call limit\b/i,
+      /\bturn limit\b/i,
+      /\benvoie\s*[\u00ab"']?\s*continue\s*[\u00bb"']?/i,
+      /\bdis\s*[\u00ab"']?\s*continue\s*[\u00bb"']?/i,
+      /\breponds?\s*[\u00ab"']?\s*continue\s*[\u00bb"']?/i,
+      /\b(?:send|reply|say|type)\s*[\u00ab"']?\s*continue\s*[\u00bb"']?/i,
+      /\bto continue\b[\s\S]{0,60}$/i,
+      /\bpour continuer\b[\s\S]{0,60}$/i,
+      /\bsuite immediate\b/i,
+      /\bprochaines? etapes?\b[\s\S]{0,400}\bcontinue/i,
+      /\bremaining steps?\b[\s\S]{0,400}\bcontinue/i,
+      /\bshall i continue\b/i,
+      /\bveux-tu que je continue\b/i,
+      /\bwould you like me to continue\b/i,
+      /\bcontinue\s+from\s+here\b/i,
+      /\[REBOUND_CONTINUE\]/i,
+    ];
+    return patterns.some(re => re.test(ascii));
+  }
+
+  function hasExplicitCompletionCue(text) {
+    const raw = String(text || '');
+    if (!raw.trim()) return false;
+    const tail = raw.slice(-900);
+    const ascii = tail.normalize ? tail.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : tail;
+    const patterns = [
+      /\[REBOUND_DONE\]/i,
+      /\b(?:tache|travail|migration|release|deploiement)\s+(?:est\s+)?(?:entierement\s+|completement\s+)?termine[es]?\b/i,
+      /\btout est (?:termine|pret|verifie|pousse|publie)\b/i,
+      /\b(?:all done|fully complete|task complete|everything is complete|all steps (?:are )?complete|nothing left to do)\b/i,
+      /\baucune action restante\b/i,
+    ];
+    return patterns.some(re => re.test(ascii));
+  }
+
+  function isTransientErrorText(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return false;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    return /(something went wrong|une erreur s'est produite|network error|erreur reseau|try again|reessayer|temporarily unavailable|rate limit|too many requests|connection lost|connexion perdue|failed to generate)/i.test(ascii);
+  }
+
+  /**
+   * Pure state classifier for any supported AI web UI turn snapshot.
+   * snapshot = {
+   *   isGenerating: boolean,
+   *   hasContinueButton: boolean,
+   *   hasRetryButton: boolean,
+   *   errorText: string,
+   *   lastTurnText: string,
+   * }
+   * history = {
+   *   previousTexts: string[],
+   *   consecutiveCount: number,
+   *   consecutiveRetries: number,
+   *   maxConsecutive: number,
+   *   maxRetries: number,
+   * }
+   */
+  function classifyTurnState(snapshot, history) {
+    const snap = snapshot || {};
+    const hist = history || {};
+    const maxConsecutive = Number(hist.maxConsecutive || DEFAULT_CONFIG.maxConsecutive);
+    const maxRetries = Number(hist.maxRetries != null ? hist.maxRetries : DEFAULT_CONFIG.maxRetries);
+    const count = Number(hist.consecutiveCount || 0);
+    const retries = Number(hist.consecutiveRetries || 0);
+
+    if (snap.isGenerating) {
+      return { state: 'generating', action: 'wait', reason: 'model_streaming' };
+    }
+
+    const errText = String(snap.errorText || '').trim();
+    if (snap.hasRetryButton || isTransientErrorText(errText)) {
+      if (retries >= maxRetries) {
+        return { state: 'error_limit', action: 'stop', reason: `max_retries_reached (${maxRetries})` };
+      }
+      return {
+        state: 'transient_error',
+        action: snap.hasRetryButton ? 'click_retry' : 'send_retry',
+        reason: errText ? errText.slice(0, 80) : 'transient_error',
+      };
+    }
+
+    if (count >= maxConsecutive) {
+      return { state: 'limit_reached', action: 'stop', reason: `max_consecutive_reached (${maxConsecutive})` };
+    }
+
+    const text = String(snap.lastTurnText || '').trim();
+    if (!text && !snap.hasContinueButton) {
+      return { state: 'idle', action: 'wait', reason: 'no_turn_text' };
+    }
+
+    const stag = detectStagnation(text, hist.previousTexts);
+    if (stag.stagnated) {
+      return { state: 'stagnated', action: 'stop', reason: stag.reason };
+    }
+
+    if (snap.hasContinueButton) {
+      return { state: 'needs_continue_button', action: 'click_continue', reason: 'continue_button_visible' };
+    }
+
+    const explicitContinue = hasExplicitContinueCue(text);
+    const unclosedFence = hasUnclosedCodeFence(text);
+    const openChecklist = hasOpenChecklistItems(text);
+    const explicitDone = hasExplicitCompletionCue(text);
+
+    if (explicitDone && !explicitContinue && !unclosedFence && !openChecklist) {
+      return { state: 'done', action: 'stop', reason: 'explicit_completion' };
+    }
+
+    if (unclosedFence) {
+      return { state: 'needs_continue_prompt', action: 'send_prompt', reason: 'unclosed_code_fence' };
+    }
+    if (explicitContinue) {
+      return { state: 'needs_continue_prompt', action: 'send_prompt', reason: 'explicit_continue_cue' };
+    }
+    if (openChecklist) {
+      return { state: 'needs_continue_prompt', action: 'send_prompt', reason: 'open_checklist_items' };
+    }
+
+    return { state: 'done', action: 'stop', reason: 'completed_turn' };
+  }
+
+  function buildContinuationPrompt(snapshot, config, nextIndex) {
+    const custom = String((config && config.customPrompt) || '').trim();
+    if (custom) return custom;
+
+    const text = String((snapshot && snapshot.lastTurnText) || '');
+    const isFrench = /\b(etape|suite|termine|verification|fichier|continuer|reprendre|envoie|prochaine)\b/i.test(
+      text.normalize ? text.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : text
+    );
+
+    if (hasUnclosedCodeFence(text)) {
+      return isFrench
+        ? 'Continue exactement l\u00e0 o\u00f9 tu t\u2019es arr\u00eat\u00e9 pour terminer le bloc et poursuivre les \u00e9tapes restantes jusqu\u2019\u00e0 la v\u00e9rification finale. Quand tout est fini, conclus clairement par \u00ab Tout est termin\u00e9 \u00bb.'
+        : 'Continue right where you left off to finish the truncated block and complete the remaining steps through final verification. When fully done, state clearly "All done".';
+    }
+
+    const stepNum = Number(nextIndex || 1);
+    return isFrench
+      ? `Continue (relance auto #${stepNum}) : termine les \u00e9tapes restantes en cours (tests, v\u00e9rification, commit/livraison si pr\u00e9vu) sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait. D\u00e8s que la t\u00e2che est compl\u00e8tement termin\u00e9e, indique clairement \u00ab Tout est termin\u00e9 \u00bb.`
+      : `Continue (auto-continue #${stepNum}): complete the remaining steps in progress (tests, verification, commit/release if applicable) without repeating completed work. Once the task is fully finished, state clearly "All done".`;
+  }
+
+  // ---- Site Adapters (extensible: Gemini Web first, ready for Claude / ChatGPT / Le Chat) ----
+
+  const ADAPTERS = new Map();
+
+  function registerAdapter(id, adapter) {
+    if (!id || !adapter) return;
+    ADAPTERS.set(id, Object.assign({ id }, adapter));
+  }
+
+  function getAdapterForHost(hostname) {
+    const host = String(hostname || '').toLowerCase();
+    for (const adapter of ADAPTERS.values()) {
+      if (typeof adapter.matchesHost === 'function' && adapter.matchesHost(host)) {
+        return adapter;
+      }
+    }
+    return null;
+  }
+
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
+    const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { width: 1, height: 1 };
+    if (rect.width === 0 && rect.height === 0) return false;
+    if (typeof getComputedStyle === 'function') {
+      const style = getComputedStyle(el);
+      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+    }
+    return true;
+  }
+
+  function setEditableValue(el, text) {
+    if (!el) return false;
+    if (typeof el.focus === 'function') el.focus();
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      const proto = el.tagName === 'TEXTAREA'
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) desc.set.call(el, text);
+      else el.value = text;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }
+    if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') {
+      // Quill / Angular rich-textarea expects a clean <p> or text node + InputEvent
+      el.replaceChildren();
+      const p = document.createElement('p');
+      p.textContent = text;
+      el.appendChild(p);
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+      return true;
+    }
+    return false;
+  }
+
+  const GEMINI_STOP_QUERY = [
+    'button[aria-label*="Stop response" i]',
+    'button[aria-label*="Stop generating" i]',
+    'button[aria-label*="Stop" i][class*="send"]',
+    'button[aria-label*="Arr\u00eater" i]',
+    'button[aria-label*="Interrompre" i]',
+    'button.stop-button',
+    '.send-button.stop',
+    'mat-icon[fonticon="stop"]',
+    'mat-icon[data-mat-icon-name="stop"]',
+  ].join(', ');
+
+  const GEMINI_CHROME_STRIP = [
+    'model-thoughts',
+    '.thoughts-container',
+    '.thought-panel',
+    'message-actions',
+    '.response-footer',
+    '.buttons-container',
+    'mat-icon',
+    'button',
+  ].join(', ');
+
+  registerAdapter('gemini', {
+    label: 'Gemini Web',
+    matchesHost(host) {
+      return host === 'gemini.google.com' || host.endsWith('.gemini.google.com');
+    },
+    findStopButton(doc) {
+      const root = doc || document;
+      const nodes = root.querySelectorAll(GEMINI_STOP_QUERY);
+      for (const n of nodes) {
+        const btn = n.tagName === 'BUTTON' ? n : n.closest('button');
+        if (btn && isVisible(btn)) return btn;
+      }
+      const sendBtn = root.querySelector('button.send-button, button[aria-label*="Send" i], button[aria-label*="Envoyer" i]');
+      if (sendBtn && isVisible(sendBtn)) {
+        const lbl = `${sendBtn.getAttribute('aria-label') || ''} ${sendBtn.textContent || ''}`;
+        const ascii = lbl.normalize ? lbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : lbl;
+        if (/\b(stop|arreter|interrompre)\b/i.test(ascii)) return sendBtn;
+        const iconTxt = (sendBtn.querySelector('mat-icon, .google-symbols')?.textContent || '').trim();
+        if (/^stop(_circle)?$/i.test(iconTxt)) return sendBtn;
+      }
+      return null;
+    },
+    isGenerating(doc) {
+      return Boolean(this.findStopButton(doc));
+    },
+    findModelTurns(doc) {
+      const root = doc || document;
+      const strategies = [
+        () => [...root.querySelectorAll('model-response')],
+        () => [...root.querySelectorAll('message-content.model-response-text, .model-response-text')],
+        () => [...root.querySelectorAll('[data-message-author-role="model"], [data-turn-role="model"]')],
+      ];
+      for (const fn of strategies) {
+        const list = fn().filter(el => el && el.isConnected);
+        if (list.length) return list;
+      }
+      return [];
+    },
+    extractTurnText(turnEl) {
+      if (!turnEl) return '';
+      const clone = turnEl.cloneNode(true);
+      clone.querySelectorAll(GEMINI_CHROME_STRIP).forEach(n => n.remove());
+      clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+      return (clone.textContent || '').trim();
+    },
+    findContinueButton(doc) {
+      const root = doc || document;
+      const btns = [...root.querySelectorAll('button:not([disabled])')].filter(isVisible);
+      return btns.find(b => {
+        if (b.closest('#rebound-autocontinue-host')) return false;
+        const txt = String(b.innerText || b.textContent || b.getAttribute('aria-label') || '').trim();
+        const ascii = txt.normalize ? txt.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : txt;
+        return /^(continue|continuer|continue generating|continuer la generation)$/i.test(ascii);
+      }) || null;
+    },
+    findRetryButton(doc) {
+      const root = doc || document;
+      const btns = [...root.querySelectorAll('button:not([disabled])')].filter(isVisible);
+      return btns.find(b => {
+        if (b.closest('#rebound-autocontinue-host')) return false;
+        const txt = String(b.innerText || b.textContent || b.getAttribute('aria-label') || '').trim();
+        const ascii = txt.normalize ? txt.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : txt;
+        return /^(retry|reessayer|try again)$/i.test(ascii);
+      }) || null;
+    },
+    detectErrorText(doc) {
+      const root = doc || document;
+      const selectors = [
+        '.error-message',
+        '[role="alert"]',
+        'snack-bar-container',
+        '.response-error',
+        '[class*="error-banner"]',
+      ];
+      for (const sel of selectors) {
+        for (const el of root.querySelectorAll(sel)) {
+          if (el.closest('#rebound-autocontinue-host')) continue;
+          if (!isVisible(el)) continue;
+          const txt = (el.textContent || '').trim();
+          if (isTransientErrorText(txt)) return txt;
+        }
+      }
+      return '';
+    },
+    findComposer(doc) {
+      const root = doc || document;
+      const selectors = [
+        'rich-textarea .ql-editor[contenteditable="true"]',
+        '.ql-editor[contenteditable="true"][role="textbox"]',
+        'div[contenteditable="true"][role="textbox"]',
+        'div[contenteditable="true"][aria-label*="prompt" i]',
+        'div[contenteditable="true"][aria-label*="Gemini" i]',
+        'textarea[aria-label*="prompt" i]',
+      ];
+      for (const sel of selectors) {
+        const el = [...root.querySelectorAll(sel)].find(e => !e.closest('#rebound-autocontinue-host') && isVisible(e));
+        if (el) return el;
+      }
+      return null;
+    },
+    findSendButton(doc) {
+      const root = doc || document;
+      const selectors = [
+        'button.send-button:not([disabled])',
+        'button[aria-label*="Send message" i]:not([disabled])',
+        'button[aria-label*="Envoyer" i]:not([disabled])',
+        'button[aria-label="Send"]:not([disabled])',
+      ];
+      for (const sel of selectors) {
+        const btn = [...root.querySelectorAll(sel)].find(b => {
+          if (b.closest('#rebound-autocontinue-host') || !isVisible(b)) return false;
+          if (b.getAttribute('aria-disabled') === 'true') return false;
+          const lbl = `${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`;
+          return !/\b(stop|arr\u00eat|interrompre)\b/i.test(lbl);
+        });
+        if (btn) return btn;
+      }
+      return null;
+    },
+    async submitPrompt(doc, text) {
+      const root = doc || document;
+      const composer = this.findComposer(root);
+      if (!composer) return false;
+      setEditableValue(composer, text);
+      let sendBtn = null;
+      const deadline = Date.now() + 450;
+      while (Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 35));
+        sendBtn = this.findSendButton(root);
+        if (sendBtn) break;
+      }
+      if (sendBtn) {
+        sendBtn.click();
+        return true;
+      }
+      composer.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        bubbles: true,
+        cancelable: true,
+      }));
+      return true;
+    },
+  });
+
+  // ---- Browser Runtime & Floating Shadow DOM Cockpit (per-tab, OFF by default) ----
+
+  function mountAutoContinueUI(adapter) {
+    if (window.__reboundAutoContinueMounted) return;
+    window.__reboundAutoContinueMounted = true;
+
+    const state = {
+      enabled: false, // Always starts OFF per tab
+      maxConsecutive: DEFAULT_CONFIG.maxConsecutive,
+      maxRetries: DEFAULT_CONFIG.maxRetries,
+      settleMs: DEFAULT_CONFIG.settleMs,
+      cooldownMs: DEFAULT_CONFIG.cooldownMs,
+      customPrompt: '',
+      consecutiveCount: 0,
+      consecutiveRetries: 0,
+      status: 'off', // off | watching | generating | waiting | sent | stopped | done
+      statusReason: '',
+      drawerOpen: false,
+      inFlight: false,
+      lastActionAt: 0,
+      lastUrl: location.href,
+      previousTexts: [],
+      log: [],
+    };
+
+    const seenTurnKeys = new Set();
+    let lastProcessedEl = null;
+    let lastProcessedRaw = '';
+    let settleTimer = null;
+    let mutationTimer = null;
+    let observer = null;
+
+    function addLog(kind, label, ok) {
+      state.log.unshift({ ts: new Date().toLocaleTimeString(), kind, label, ok: ok !== false });
+      if (state.log.length > 25) state.log.length = 25;
+      render();
+    }
+
+    function clearTimers() {
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      if (mutationTimer) {
+        clearTimeout(mutationTimer);
+        mutationTimer = null;
+      }
+    }
+
+    function snapshotCurrentTurns() {
+      seenTurnKeys.clear();
+      lastProcessedEl = null;
+      lastProcessedRaw = '';
+      const turns = adapter.findModelTurns(document);
+      turns.forEach((el, idx) => {
+        const txt = adapter.extractTurnText(el);
+        if (txt) seenTurnKeys.add(`${idx}:${fnv1aHex(txt)}`);
+      });
+    }
+
+    function stopNow(reason, isErr) {
+      state.enabled = false;
+      state.inFlight = false;
+      state.status = 'stopped';
+      state.statusReason = reason || 'Stopped by user';
+      clearTimers();
+      disconnectObserver();
+      addLog('stop', state.statusReason, !isErr);
+      render();
+    }
+
+    function disconnectObserver() {
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+    }
+
+    function connectObserver() {
+      if (observer) return;
+      const target = document.body || document.documentElement;
+      if (!target) return;
+      observer = new MutationObserver(muts => {
+        if (!state.enabled) return;
+        if (muts.every(m => m.target && host.contains(m.target))) return;
+        if (mutationTimer) clearTimeout(mutationTimer);
+        mutationTimer = setTimeout(() => {
+          mutationTimer = null;
+          evaluatePage().catch(() => {});
+        }, 160);
+      });
+      observer.observe(target, { childList: true, subtree: true, characterData: true });
+    }
+
+    function setEnabled(next) {
+      const want = Boolean(next);
+      if (want === state.enabled) return;
+      state.enabled = want;
+      clearTimers();
+      if (want) {
+        state.consecutiveCount = 0;
+        state.consecutiveRetries = 0;
+        state.previousTexts = [];
+        state.status = 'watching';
+        state.statusReason = 'Watching for turn end';
+        lastProcessedEl = null;
+        lastProcessedRaw = '';
+        connectObserver();
+        addLog('info', `Enabled on ${adapter.label} (max ${state.maxConsecutive})`, true);
+        evaluatePage().catch(() => {});
+      } else {
+        state.status = 'off';
+        state.statusReason = '';
+        disconnectObserver();
+        addLog('info', 'Paused by user', true);
+      }
+      render();
+    }
+
+    async function evaluatePage() {
+      if (!state.enabled || state.inFlight) return;
+
+      if (location.href !== state.lastUrl) {
+        state.lastUrl = location.href;
+        state.consecutiveCount = 0;
+        state.consecutiveRetries = 0;
+        state.previousTexts = [];
+        snapshotCurrentTurns();
+        render();
+        return;
+      }
+
+      const generating = adapter.isGenerating(document);
+      if (generating) {
+        if (settleTimer) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+        if (state.status !== 'generating') {
+          state.status = 'generating';
+          state.statusReason = 'Model responding...';
+          render();
+        }
+        return;
+      }
+
+      const turns = adapter.findModelTurns(document);
+      const lastIdx = turns.length - 1;
+      const lastTurn = lastIdx >= 0 ? turns[lastIdx] : null;
+      const rawText = lastTurn ? (lastTurn.textContent || '') : '';
+      const continueBtn = adapter.findContinueButton(document);
+      const retryBtn = adapter.findRetryButton(document);
+      const errorText = adapter.detectErrorText(document);
+
+      // O(1) idle skip when nothing changed and no continue/retry control appeared
+      if (!continueBtn && !retryBtn && !errorText && lastTurn === lastProcessedEl && rawText === lastProcessedRaw) {
+        return;
+      }
+
+      const cleanText = lastTurn ? adapter.extractTurnText(lastTurn) : '';
+      const turnKey = `${lastIdx}:${fnv1aHex(cleanText)}`;
+
+      if (!continueBtn && !retryBtn && !errorText && seenTurnKeys.has(turnKey)) {
+        lastProcessedEl = lastTurn;
+        lastProcessedRaw = rawText;
+        return;
+      }
+
+      const sinceLast = Date.now() - state.lastActionAt;
+      if (sinceLast < state.cooldownMs) {
+        if (!settleTimer) {
+          settleTimer = setTimeout(() => {
+            settleTimer = null;
+            evaluatePage().catch(() => {});
+          }, state.cooldownMs - sinceLast + 80);
+        }
+        return;
+      }
+
+      // Dedicated settle timer after streaming finishes so DOM text is 100% stable before classifying.
+      if (!settleTimer) {
+        state.status = 'waiting';
+        state.statusReason = 'Checking turn state...';
+        render();
+        settleTimer = setTimeout(() => {
+          settleTimer = null;
+          actAfterSettle().catch(() => {});
+        }, state.settleMs);
+      }
+    }
+
+    async function actAfterSettle() {
+      if (!state.enabled || state.inFlight) return;
+      if (adapter.isGenerating(document)) {
+        state.status = 'generating';
+        state.statusReason = 'Model responding...';
+        render();
+        return;
+      }
+
+      const turns = adapter.findModelTurns(document);
+      const lastIdx = turns.length - 1;
+      const lastTurn = lastIdx >= 0 ? turns[lastIdx] : null;
+      const rawText = lastTurn ? (lastTurn.textContent || '') : '';
+      const cleanText = lastTurn ? adapter.extractTurnText(lastTurn) : '';
+      const turnKey = `${lastIdx}:${fnv1aHex(cleanText)}`;
+      const continueBtn = adapter.findContinueButton(document);
+      const retryBtn = adapter.findRetryButton(document);
+      const errorText = adapter.detectErrorText(document);
+
+      const snapshot = {
+        isGenerating: false,
+        hasContinueButton: Boolean(continueBtn),
+        hasRetryButton: Boolean(retryBtn),
+        errorText,
+        lastTurnText: cleanText,
+      };
+      const decision = classifyTurnState(snapshot, {
+        previousTexts: state.previousTexts,
+        consecutiveCount: state.consecutiveCount,
+        consecutiveRetries: state.consecutiveRetries,
+        maxConsecutive: state.maxConsecutive,
+        maxRetries: state.maxRetries,
+      });
+
+      if (decision.action === 'wait') {
+        state.status = 'watching';
+        state.statusReason = decision.reason;
+        render();
+        return;
+      }
+
+      if (decision.action === 'stop') {
+        lastProcessedEl = lastTurn;
+        lastProcessedRaw = rawText;
+        if (cleanText) seenTurnKeys.add(turnKey);
+        if (decision.state === 'done') {
+          state.status = 'done';
+          state.statusReason = decision.reason === 'explicit_completion' ? 'Task marked complete' : 'Turn complete';
+          state.consecutiveCount = 0;
+          state.consecutiveRetries = 0;
+          addLog('done', state.statusReason, true);
+          render();
+          return;
+        }
+        stopNow(`Auto-stopped: ${decision.reason}`, true);
+        return;
+      }
+
+      state.inFlight = true;
+      try {
+        if (decision.action === 'click_retry' && retryBtn) {
+          state.consecutiveRetries += 1;
+          state.lastActionAt = Date.now();
+          retryBtn.click();
+          state.status = 'sent';
+          state.statusReason = `Retry #${state.consecutiveRetries}/${state.maxRetries}`;
+          addLog('retry', `Clicked Retry (${state.consecutiveRetries}/${state.maxRetries})`, true);
+          return;
+        }
+        if (decision.action === 'send_retry') {
+          state.consecutiveRetries += 1;
+          state.lastActionAt = Date.now();
+          const sent = await adapter.submitPrompt(document, buildContinuationPrompt(snapshot, state, state.consecutiveCount + 1));
+          if (sent) {
+            state.status = 'sent';
+            state.statusReason = `Retry prompt #${state.consecutiveRetries}/${state.maxRetries}`;
+            addLog('retry', `Sent retry prompt (${state.consecutiveRetries}/${state.maxRetries})`, true);
+          } else {
+            stopNow('Could not locate composer for retry', true);
+          }
+          return;
+        }
+        if (decision.action === 'click_continue' && continueBtn) {
+          state.consecutiveCount += 1;
+          state.consecutiveRetries = 0;
+          state.lastActionAt = Date.now();
+          if (cleanText) {
+            state.previousTexts.push(cleanText);
+            if (state.previousTexts.length > 6) state.previousTexts.shift();
+            seenTurnKeys.add(turnKey);
+          }
+          lastProcessedEl = lastTurn;
+          lastProcessedRaw = rawText;
+          continueBtn.click();
+          state.status = 'sent';
+          state.statusReason = `Continue button #${state.consecutiveCount}/${state.maxConsecutive}`;
+          addLog('continue', `Clicked Continue (${state.consecutiveCount}/${state.maxConsecutive})`, true);
+          return;
+        }
+        if (decision.action === 'send_prompt') {
+          const nextNum = state.consecutiveCount + 1;
+          const prompt = buildContinuationPrompt(snapshot, state, nextNum);
+          const sent = await adapter.submitPrompt(document, prompt);
+          if (!sent) {
+            stopNow('Could not locate chat composer', true);
+            return;
+          }
+          state.consecutiveCount = nextNum;
+          state.consecutiveRetries = 0;
+          state.lastActionAt = Date.now();
+          if (cleanText) {
+            state.previousTexts.push(cleanText);
+            if (state.previousTexts.length > 6) state.previousTexts.shift();
+            seenTurnKeys.add(turnKey);
+          }
+          lastProcessedEl = lastTurn;
+          lastProcessedRaw = rawText;
+          state.status = 'sent';
+          state.statusReason = `Auto-continued #${state.consecutiveCount}/${state.maxConsecutive} (${decision.reason})`;
+          addLog('continue', `Auto-continued #${state.consecutiveCount} (${decision.reason})`, true);
+        }
+      } finally {
+        state.inFlight = false;
+        render();
+      }
+    }
+
+    // Reset counters when user manually sends a prompt
+    document.addEventListener('keydown', ev => {
+      if (ev.isTrusted && ev.key === 'Enter' && !ev.shiftKey) {
+        state.consecutiveCount = 0;
+        state.consecutiveRetries = 0;
+        state.previousTexts = [];
+      }
+    }, true);
+    document.addEventListener('click', ev => {
+      if (ev.isTrusted && ev.target && ev.target.closest && ev.target.closest('button.send-button')) {
+        state.consecutiveCount = 0;
+        state.consecutiveRetries = 0;
+        state.previousTexts = [];
+      }
+    }, true);
+
+    // ---- Shadow DOM UI (pure DOM, zero innerHTML) ----
+    const host = document.createElement('div');
+    host.id = 'rebound-autocontinue-host';
+    function mountHost() {
+      if (host.isConnected) return;
+      const root = document.documentElement || document.body;
+      if (root) root.appendChild(host);
+    }
+    mountHost();
+    const shadow = host.attachShadow({ mode: 'open' });
+
+    const CSS = `
+      :host { all: initial; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #e6edf3; }
+      * { box-sizing: border-box; }
+      .wrap { position: fixed; right: 18px; bottom: 18px; z-index: 2147482900; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+      .pill { display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: 999px; background: #141923; border: 1px solid #2b3547; color: #e6edf3; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.42); user-select: none; }
+      .pill:hover { border-color: #4f8cff; }
+      .dot { width: 8px; height: 8px; border-radius: 50%; background: #64748b; flex-shrink: 0; }
+      .dot.on { background: #22c55e; box-shadow: 0 0 0 3px rgba(34,197,94,0.22); }
+      .dot.busy { background: #3b82f6; box-shadow: 0 0 0 3px rgba(59,130,246,0.3); animation: pulse 1s infinite; }
+      .dot.warn { background: #f59e0b; box-shadow: 0 0 0 3px rgba(245,158,11,0.25); }
+      @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
+      .stop-mini { background: #dc2626; color: #fff; border: 0; border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 700; cursor: pointer; }
+      .stop-mini:hover { background: #b91c1c; }
+      .drawer { width: 340px; max-width: calc(100vw - 28px); max-height: 74vh; overflow-y: auto; background: #111620; border: 1px solid #273245; border-radius: 14px; box-shadow: 0 18px 44px rgba(0,0,0,0.55); padding: 12px; display: flex; flex-direction: column; gap: 9px; font-size: 12px; }
+      .drawer[hidden] { display: none; }
+      .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid #222c3c; padding-bottom: 7px; }
+      .title { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+      .badge { font-size: 10px; padding: 2px 6px; border-radius: 6px; background: #14532d; color: #86efac; font-weight: 600; }
+      .card { background: #171e2b; border: 1px solid #243044; border-radius: 10px; padding: 9px; display: flex; flex-direction: column; gap: 7px; }
+      .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      .btn { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 6px 10px; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+      .btn:hover { background: #293548; }
+      .btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+      .btn.danger { background: #dc2626; border-color: #ef4444; color: #fff; }
+      .btn.sm { padding: 4px 8px; font-size: 11px; }
+      input[type="number"], textarea { background: #0b0f17; color: #e2e8f0; border: 1px solid #2a3548; border-radius: 7px; padding: 5px 7px; font-size: 11.5px; font-family: inherit; }
+      input[type="number"] { width: 64px; }
+      textarea { width: 100%; min-height: 52px; resize: vertical; }
+      .muted { color: #94a3b8; font-size: 11px; }
+      .log { display: flex; flex-direction: column; gap: 4px; max-height: 130px; overflow-y: auto; }
+      .log-item { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; padding: 4px 6px; border-radius: 6px; background: #0d121b; color: #cbd5e1; }
+      .log-item.err { color: #fca5a5; }
+    `;
+    try {
+      if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(CSS);
+        shadow.adoptedStyleSheets = [sheet];
+      } else {
+        const st = document.createElement('style');
+        st.textContent = CSS;
+        shadow.appendChild(st);
+      }
+    } catch {
+      const st = document.createElement('style');
+      st.textContent = CSS;
+      shadow.appendChild(st);
+    }
+
+    const wrap = document.createElement('div');
+    wrap.className = 'wrap';
+    const drawer = document.createElement('div');
+    drawer.className = 'drawer';
+    drawer.hidden = true;
+    const pill = document.createElement('div');
+    pill.className = 'pill';
+    wrap.append(drawer, pill);
+    shadow.appendChild(wrap);
+
+    function render() {
+      const dotCls = !state.enabled
+        ? ''
+        : state.status === 'generating' || state.status === 'waiting'
+          ? 'busy'
+          : state.status === 'stopped'
+            ? 'warn'
+            : 'on';
+      const pillLabel = !state.enabled
+        ? 'Rebound · Auto-continue OFF'
+        : `Rebound · Auto (${state.consecutiveCount}/${state.maxConsecutive})`;
+
+      pill.replaceChildren();
+      const dot = document.createElement('span');
+      dot.className = 'dot ' + dotCls;
+      const lbl = document.createElement('span');
+      lbl.textContent = pillLabel;
+      pill.append(dot, lbl);
+      if (state.enabled) {
+        const stopBtn = document.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'stop-mini';
+        stopBtn.textContent = 'STOP';
+        stopBtn.addEventListener('click', ev => {
+          ev.stopPropagation();
+          stopNow('Stopped immediately by user', false);
+        });
+        pill.append(stopBtn);
+      }
+
+      drawer.hidden = !state.drawerOpen;
+      if (!state.drawerOpen) return;
+      drawer.replaceChildren();
+
+      const head = document.createElement('div');
+      head.className = 'head';
+      const title = document.createElement('div');
+      title.className = 'title';
+      const tSpan = document.createElement('span');
+      tSpan.textContent = 'Rebound Auto-Continue';
+      const tBadge = document.createElement('span');
+      tBadge.className = 'badge';
+      tBadge.textContent = adapter.label;
+      title.append(tSpan, tBadge);
+      const bClose = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: '×' });
+      bClose.addEventListener('click', () => { state.drawerOpen = false; render(); });
+      head.append(title, bClose);
+      drawer.append(head);
+
+      const ctrl = document.createElement('div');
+      ctrl.className = 'card';
+      const togRow = document.createElement('div');
+      togRow.className = 'row';
+      const togLbl = document.createElement('label');
+      togLbl.style.display = 'inline-flex';
+      togLbl.style.alignItems = 'center';
+      togLbl.style.gap = '7px';
+      togLbl.style.cursor = 'pointer';
+      const togCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: state.enabled });
+      togCb.addEventListener('change', () => setEnabled(togCb.checked));
+      const togTxt = document.createElement('strong');
+      togTxt.textContent = state.enabled ? 'Active on this tab' : 'Enable on this tab (OFF by default)';
+      togLbl.append(togCb, togTxt);
+      togRow.append(togLbl);
+      if (state.enabled) {
+        const bStop = Object.assign(document.createElement('button'), { type: 'button', className: 'btn danger sm', textContent: 'STOP' });
+        bStop.addEventListener('click', () => stopNow('Stopped immediately by user', false));
+        togRow.append(bStop);
+      }
+      ctrl.append(togRow);
+
+      const statusLine = document.createElement('div');
+      statusLine.className = 'muted';
+      statusLine.textContent = state.statusReason
+        ? `Status: ${state.status} — ${state.statusReason} (${state.consecutiveCount}/${state.maxConsecutive})`
+        : `Status: ${state.status} (${state.consecutiveCount}/${state.maxConsecutive})`;
+      ctrl.append(statusLine);
+
+      const maxRow = document.createElement('div');
+      maxRow.className = 'row';
+      const maxLbl = document.createElement('span');
+      maxLbl.className = 'muted';
+      maxLbl.textContent = 'Max consecutive auto-continues';
+      const maxInp = Object.assign(document.createElement('input'), {
+        type: 'number',
+        min: '1',
+        max: '30',
+        value: String(state.maxConsecutive),
+      });
+      maxInp.addEventListener('change', () => {
+        const v = Math.max(1, Math.min(30, parseInt(maxInp.value, 10) || DEFAULT_CONFIG.maxConsecutive));
+        state.maxConsecutive = v;
+        maxInp.value = String(v);
+        render();
+      });
+      maxRow.append(maxLbl, maxInp);
+      ctrl.append(maxRow);
+
+      const prLbl = document.createElement('span');
+      prLbl.className = 'muted';
+      prLbl.textContent = 'Custom continuation prompt (leave blank for smart contextual prompt)';
+      const prTa = Object.assign(document.createElement('textarea'), {
+        placeholder: 'Optional override prompt...',
+        value: state.customPrompt,
+      });
+      prTa.addEventListener('input', () => { state.customPrompt = prTa.value; });
+      ctrl.append(prLbl, prTa);
+
+      const btnRow = document.createElement('div');
+      btnRow.className = 'row';
+      const bManual = Object.assign(document.createElement('button'), { type: 'button', className: 'btn primary sm', textContent: 'Continue once now' });
+      bManual.addEventListener('click', async () => {
+        const turns = adapter.findModelTurns(document);
+        const lastTurn = turns[turns.length - 1];
+        const snap = { lastTurnText: lastTurn ? adapter.extractTurnText(lastTurn) : '' };
+        const sent = await adapter.submitPrompt(document, buildContinuationPrompt(snap, state, state.consecutiveCount + 1));
+        addLog('manual', sent ? 'Sent continuation prompt' : 'Composer not found', sent);
+      });
+      const bReset = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Reset counter' });
+      bReset.addEventListener('click', () => {
+        state.consecutiveCount = 0;
+        state.consecutiveRetries = 0;
+        state.previousTexts = [];
+        render();
+      });
+      btnRow.append(bManual, bReset);
+      ctrl.append(btnRow);
+      drawer.append(ctrl);
+
+      if (state.log.length) {
+        const logCard = document.createElement('div');
+        logCard.className = 'card';
+        const lh = document.createElement('strong');
+        lh.textContent = 'Auto-continue log';
+        const list = document.createElement('div');
+        list.className = 'log';
+        for (const entry of state.log) {
+          const item = document.createElement('div');
+          item.className = 'log-item' + (entry.ok ? '' : ' err');
+          const l = document.createElement('span');
+          l.textContent = (entry.ok ? '✓ ' : '✕ ') + entry.label;
+          const r = document.createElement('span');
+          r.className = 'muted';
+          r.textContent = entry.ts;
+          item.append(l, r);
+          list.append(item);
+        }
+        logCard.append(lh, list);
+        drawer.append(logCard);
+      }
+    }
+
+    pill.addEventListener('click', () => {
+      state.drawerOpen = !state.drawerOpen;
+      render();
+    });
+
+    snapshotCurrentTurns();
+    render();
+    // Lightweight host re-mount guard only (zero DOM polling when disabled)
+    setInterval(() => {
+      mountHost();
+      if (state.enabled && location.href !== state.lastUrl) {
+        evaluatePage().catch(() => {});
+      }
+    }, 3000);
+  }
+
+  function autoBoot() {
+    if (typeof location === 'undefined' || typeof document === 'undefined') return false;
+    const adapter = getAdapterForHost(location.hostname);
+    if (!adapter) return false;
+    if (document.readyState === 'loading' || !document.body) {
+      document.addEventListener('DOMContentLoaded', () => mountAutoContinueUI(adapter), { once: true });
+    } else {
+      mountAutoContinueUI(adapter);
+    }
+    return true;
+  }
+
+  return {
+    DEFAULT_CONFIG,
+    ADAPTERS,
+    registerAdapter,
+    getAdapterForHost,
+    detectStagnation,
+    hasUnclosedCodeFence,
+    hasOpenChecklistItems,
+    hasExplicitContinueCue,
+    hasExplicitCompletionCue,
+    isTransientErrorText,
+    classifyTurnState,
+    buildContinuationPrompt,
+    autoBoot,
+  };
+});

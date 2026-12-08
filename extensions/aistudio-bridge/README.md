@@ -16,4 +16,4 @@ Direct, zero-proxy Manifest V3 bridge connecting **Google AI Studio** (`aistudio
 2. Click **Load unpacked** and select this folder (`extensions/aistudio-bridge`).
 3. In **rebound-mcp**, start your project folder(s), click **Integrate -> MCP Clients -> Google AI Studio (Chrome/Edge)**, and click **Copy**.
 4. Open [aistudio.google.com](https://aistudio.google.com/prompts/new_chat), click the **Rebound** pill in the bottom-right corner, paste the bundle, and click **+ Connect project(s)**.
-5. Click **Inject Tools into AI Studio** (updates System Instructions automatically) and start chatting!
+5. Click **Inject / Update instructions** (updates matching System Instructions for the exact config, or creates new ones) and start chatting!

@@ -43,6 +43,15 @@
         "overlay.css"
       ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "autocontinue.js"
+      ],
+      "run_at": "document_idle"
     }
   ]
 }

@@ -47,6 +47,7 @@ jobs:
           node test-batch.js
           node test-correctifs.js
           node test-scene.js
+          node test-aistudio-bridge.js
       - name: Build & test Rust binary (Linux)
         run: |
           cargo build --release --manifest-path rust/Cargo.toml
@@ -85,6 +86,7 @@ jobs:
           node test-batch.js
           node test-correctifs.js
           node test-scene.js
+          node test-aistudio-bridge.js
       - name: Build & test Rust binary (macOS)
         run: |
           cargo build --release --manifest-path rust/Cargo.toml
@@ -120,6 +122,7 @@ jobs:
           node test-batch.js
           node test-correctifs.js
           node test-scene.js
+          node test-aistudio-bridge.js
       - name: Build & test Rust binary (Windows)
         run: |
           cargo build --release --manifest-path rust/Cargo.toml

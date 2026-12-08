@@ -951,6 +951,19 @@
       <p class="doux" id="datadir-status-txt"></p>
     </details>
 
+    <details class="carte groupe-reglages carte-factory-danger" id="carte-factory-reset">
+      <summary>
+        <h2 data-t="ui.factory.card_title">⚠ DANGER — Factory Reset</h2>
+        <span class="badge-mode badge-danger-vif" data-t="ui.factory.card_badge">DANGER</span>
+      </summary>
+      <div class="fr-card-body">
+        <p class="fr-card-warn" data-t="ui.factory.card_desc">Completely wipes all rebound-mcp configuration, project list, tokens, undo history, sandbox settings, logs, and custom data-dir pointers, and stops all running servers. Your actual project code folders are never touched.</p>
+        <div class="mini-actions">
+          <button type="button" class="btn-danger-vif" id="btn-factory-reset-open" data-t="ui.factory.open_btn">⚠ Factory Reset (Reset everything)</button>
+        </div>
+      </div>
+    </details>
+
     <details class="carte groupe-reglages" id="carte-debug">
       <summary>
         <h2 data-t="ui.debug.card_title">Debug mode &amp; traces</h2>
@@ -1313,6 +1326,61 @@
       </div>
     </div>
     <div id="doctor-corps" class="doctor-corps"></div>
+  </div>
+</div>
+
+<div class="film-modal-fond" id="modal-factory-reset" hidden role="alertdialog" aria-modal="true" aria-labelledby="fr-modal-titre">
+  <div class="film-modal carte modal-factory-danger">
+    <div class="fr-banner">
+      <span class="fr-banner-tag" data-t="ui.factory.banner_tag">⚠ DANGER — IRREVERSIBLE ACTION</span>
+      <button type="button" class="mini-btn" id="fr-fermer" aria-label="Close">✕</button>
+    </div>
+    <h2 id="fr-modal-titre" class="fr-title" data-t="ui.factory.modal_title">Factory Reset — Wipe all settings</h2>
+    <div class="fr-steps" aria-live="polite">
+      <span class="fr-step" data-fr-ind="1" data-t="ui.factory.ind_1">1/3 · Warning</span>
+      <span class="fr-step" data-fr-ind="2" data-t="ui.factory.ind_2">2/3 · Impact</span>
+      <span class="fr-step" data-fr-ind="3" data-t="ui.factory.ind_3">3/3 · Final DANGER</span>
+    </div>
+
+    <div class="fr-stage" data-fr-stage="1">
+      <div class="fr-warn-box">
+        <strong data-t="ui.factory.s1_head">DANGER (1/3) — You are about to reset rebound-mcp to factory defaults</strong>
+        <p data-t="ui.factory.s1_body">This will permanently delete all rebound-mcp settings, active project entries, access tokens, undo history, sandbox config, and custom data-folder pointers.</p>
+      </div>
+      <p class="doux" data-t="ui.factory.s1_safe_note">Your source code folders themselves will NOT be modified or deleted.</p>
+    </div>
+
+    <div class="fr-stage" data-fr-stage="2" hidden>
+      <div class="fr-warn-box fr-warn-intense">
+        <strong data-t="ui.factory.s2_head">DANGER (2/3) — Running servers &amp; AI links will be cut immediately</strong>
+        <p data-t="ui.factory.s2_body">All running MCP project servers and browser bridges will be stopped, your current MCP connector URLs/tokens will stop working, and all saved rules, themes, external MCP servers, and undo snapshots will be erased.</p>
+      </div>
+      <label class="fr-check-row">
+        <input type="checkbox" id="fr-check-s2">
+        <span data-t="ui.factory.s2_check">I understand that all rebound-mcp settings, tokens, and undo history will be permanently wiped.</span>
+      </label>
+    </div>
+
+    <div class="fr-stage" data-fr-stage="3" hidden>
+      <div class="fr-warn-box fr-warn-extreme">
+        <strong data-t="ui.factory.s3_head">DANGER (3/3) — FINAL CONFIRMATION</strong>
+        <p data-t="ui.factory.s3_body">Last chance to cancel. Type the confirmation keyword below to permanently reset rebound-mcp to factory settings.</p>
+      </div>
+      <label class="fr-keyword-wrap">
+        <span data-t="ui.factory.s3_prompt">Type RESET (or REINITIALISER) to unlock:</span>
+        <input type="text" id="fr-keyword-inp" class="fr-keyword-input" autocomplete="off" spellcheck="false" placeholder="RESET">
+      </label>
+    </div>
+
+    <p class="fr-err" id="fr-err-txt" hidden></p>
+
+    <div class="film-modal-pied">
+      <button type="button" id="fr-annuler" data-t="ui.confirm.cancel">Cancel</button>
+      <div class="mini-actions">
+        <button type="button" class="btn-danger-vif" id="fr-next-btn" data-t="ui.factory.s1_next">DANGER: Continue to step 2/3 →</button>
+        <button type="button" class="btn-danger-vif" id="fr-exec-btn" hidden disabled data-t="ui.factory.s3_exec">⚠ DANGER: WIPE &amp; FACTORY RESET NOW</button>
+      </div>
+    </div>
   </div>
 </div>
 

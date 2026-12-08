@@ -5,9 +5,9 @@ importScripts('protocol.js');
 
 const DEFAULT_SETTINGS = {
   mode: 'full_auto', // 'full_auto' | 'read_auto' | 'manual'
-  autoInject: true,
+  autoInject: false,
   maxConsecutiveTurns: 25,
-  turnDelayMs: 650,
+  turnDelayMs: 120,
 };
 
 // Runtime in-memory MCP connection state per project ID (survives across tab messages while SW is alive).
@@ -258,6 +258,13 @@ async function buildFullState() {
   });
 
   const enabledConnected = enrichedProjects.filter(p => p.enabled && p.connected);
+  const instructionConfig = enabledConnected.length
+    ? ReboundProtocol.buildInstructionConfig({
+        projects: enabledConnected,
+        toolsByProject,
+        instructionsByProject,
+      })
+    : null;
   const systemPrompt = enabledConnected.length
     ? ReboundProtocol.buildSystemInstructions({
         projects: enabledConnected,
@@ -268,8 +275,11 @@ async function buildFullState() {
 
   return {
     projects: enrichedProjects,
+    toolsByProject,
+    instructionsByProject,
     settings,
     systemPrompt,
+    instructionConfig,
   };
 }
 

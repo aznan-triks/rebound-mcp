@@ -1780,6 +1780,7 @@ async fn handle_ui_request(
         "/api/snippets" => handle_ui_snippets(&state, &query).await,
         "/api/aistudio/status" => Json(state.aistudio.status_json().await).into_response(),
         "/api/data-dir" => handle_ui_data_dir(&state, &method, &body),
+        "/api/factory-reset" => handle_ui_factory_reset(&state, &method, &body).await,
         "/api/debug" => handle_ui_debug(&state, &method, &query, &body),
         "/api/update" => Json(state.update_info.read().unwrap().clone()).into_response(),
         "/api/update/check" => handle_ui_update_check(&state).await,
@@ -6509,6 +6510,89 @@ fn handle_ui_data_dir(state: &UiState, method: &Method, body: &Bytes) -> Respons
     }
 }
 
+fn validate_factory_reset_payload(b: &Value) -> Result<(), String> {
+    let s1 = b.get("confirmStep1").and_then(|v| v.as_bool()).unwrap_or(false);
+    let s2 = b.get("confirmStep2").and_then(|v| v.as_bool()).unwrap_or(false);
+    let s3 = b.get("confirmStep3").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !(s1 && s2 && s3) {
+        return Err("All 3 danger confirmations are required.".to_string());
+    }
+    let word = b
+        .get("confirmWord")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_uppercase();
+    let valid_word = matches!(word.as_str(), "RESET" | "REINITIALISER" | "R\u{00C9}INITIALISER" | "DANGER");
+    if !valid_word {
+        return Err("Confirmation keyword must be RESET or REINITIALISER.".to_string());
+    }
+    Ok(())
+}
+
+async fn handle_ui_factory_reset(state: &UiState, method: &Method, body: &Bytes) -> Response {
+    if *method != Method::POST {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            Json(json!({ "ok": false, "error": "POST required" })),
+        )
+            .into_response();
+    }
+    let b: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+    if let Err(msg) = validate_factory_reset_payload(&b) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": msg }))).into_response();
+    }
+
+    // 1. Disconnect AI Studio / Gemini Web browser bridge cleanly
+    state.aistudio.disconnect_and_clear_persistent();
+
+    // 2. Gracefully stop all running MCP server instances and clear Funnel routes
+    let running = list_running_instances();
+    let perms = load_permanent_instances();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let mut stopped_instances = 0usize;
+    for rec in &running {
+        let url = format!("http://127.0.0.1:{}/api/shutdown", rec.port);
+        if client.post(&url).header("X-Easy-Mcp-Admin", &rec.admin).send().await.is_ok() {
+            stopped_instances += 1;
+        }
+    }
+    for inst in perms {
+        let slug = inst.slug.clone();
+        let _ = tokio::task::spawn_blocking(move || remove_funnel_path(&slug)).await;
+    }
+
+    // 3. Disable runtime debug tracing before wiping logs and config
+    crate::debug_log::set_debug_runtime_enabled(false);
+
+    // 4. Perform full factory reset on disk and reset in-memory caches
+    match crate::config::perform_factory_reset() {
+        Ok(res) => {
+            *state.prefs.write().unwrap() = Map::new();
+            state.invalidate_instances_cache();
+            Json(json!({
+                "ok": true,
+                "stoppedInstances": stopped_instances,
+                "result": res,
+                "status": crate::config::data_dir_status(),
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "error": e.to_string(),
+                "status": crate::config::data_dir_status(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
 fn handle_ui_debug(
     _state: &UiState,
     method: &Method,
@@ -7198,5 +7282,38 @@ mod tests {
         );
         assert_eq!(cors_origin_for("https://other.example", &cors), None);
         assert_eq!(cors_origin_for("https://any.site", &["*".to_string()]).as_deref(), Some("*"));
+    }
+
+    #[test]
+    fn factory_reset_validation_requires_all_three_steps_and_keyword() {
+        assert!(validate_factory_reset_payload(&json!({})).is_err());
+        assert!(validate_factory_reset_payload(&json!({
+            "confirmStep1": true,
+            "confirmStep2": true,
+            "confirmStep3": false,
+            "confirmWord": "RESET"
+        }))
+        .is_err());
+        assert!(validate_factory_reset_payload(&json!({
+            "confirmStep1": true,
+            "confirmStep2": true,
+            "confirmStep3": true,
+            "confirmWord": "wrong"
+        }))
+        .is_err());
+        assert!(validate_factory_reset_payload(&json!({
+            "confirmStep1": true,
+            "confirmStep2": true,
+            "confirmStep3": true,
+            "confirmWord": "reset"
+        }))
+        .is_ok());
+        assert!(validate_factory_reset_payload(&json!({
+            "confirmStep1": true,
+            "confirmStep2": true,
+            "confirmStep3": true,
+            "confirmWord": "R\u{00C9}INITIALISER"
+        }))
+        .is_ok());
     }
 }

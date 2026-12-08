@@ -11,6 +11,8 @@
 
   const MARKER_START = '<!-- REBOUND_MCP_START -->';
   const MARKER_END = '<!-- REBOUND_MCP_END -->';
+  const META_PREFIX = '<!-- REBOUND_MCP_META:';
+  const META_SUFFIX = ' -->';
 
   const WRITE_TOOLS = new Set([
     'write_file',
@@ -179,28 +181,343 @@
   function compactToolLine(tool) {
     const name = String(tool && tool.name || '').trim();
     const desc = String(tool && tool.description || '')
+      .replace(/^\[[^\]]+\]\s*/, '')
       .replace(/\s+/g, ' ')
       .trim()
-      .slice(0, 140);
+      .slice(0, 96);
     const schema = (tool && tool.inputSchema) || {};
     const props = (schema.properties && typeof schema.properties === 'object') ? schema.properties : {};
     const req = new Set(Array.isArray(schema.required) ? schema.required : []);
-    const keys = Object.keys(props);
+    // Bridge injects idempotency_key automatically for idempotent tools; omit it from the prompt to save tokens.
+    const keys = Object.keys(props).filter(k => k !== 'idempotency_key');
     const argsSpec = keys.length
       ? keys.map(k => `${k}${req.has(k) ? '*' : ''}:${compactPropType(props[k])}`).join(', ')
       : '';
     return `- ${name}(${argsSpec})${desc ? ` — ${desc}` : ''}`;
   }
 
+  function normalizeFolderForConfig(folder) {
+    return String(folder || '').trim().split('\\').join('/').replace(/\/+$/, '').toLowerCase();
+  }
+
+  function extractReadOnlyFolders(instText) {
+    const m = String(instText || '').match(/Read-only folders:\s*([^\r\n.]+)/i);
+    if (!m) return [];
+    return m[1]
+      .split(',')
+      .map(s => s.trim().toLowerCase())
+      .filter(Boolean)
+      .sort();
+  }
+
+  function buildInstructionConfig(opts) {
+    const rawProjects = Array.isArray(opts)
+      ? opts
+      : (opts && Array.isArray(opts.projects) ? opts.projects : []);
+    const toolsByProject = (!Array.isArray(opts) && opts && opts.toolsByProject) || {};
+    const instructionsByProject = (!Array.isArray(opts) && opts && opts.instructionsByProject) || {};
+
+    const active = rawProjects
+      .filter(p => p && p.enabled !== false)
+      .map(p => {
+        const name = String(p.name || '').trim() || 'project';
+        const folder = String(p.folder || '').trim();
+        const pTools = Array.isArray(toolsByProject[p.id]) ? toolsByProject[p.id] : [];
+        const hasWrite = pTools.some(t => isWriteTool(t && t.name));
+        const readOnly = pTools.length > 0 && !hasWrite;
+        const roFolders = extractReadOnlyFolders(instructionsByProject[p.id]);
+        return {
+          id: p.id || '',
+          name,
+          folder,
+          folderNorm: normalizeFolderForConfig(folder),
+          toolCount: pTools.length,
+          readOnly,
+          roFolders,
+        };
+      })
+      .sort((a, b) => {
+        const cmpName = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+        if (cmpName !== 0) return cmpName;
+        return a.folderNorm.localeCompare(b.folderNorm);
+      });
+
+    if (!active.length) {
+      return {
+        key: '',
+        profileName: '',
+        exactName: '',
+        legacyName: '',
+        projects: [],
+        readOnly: false,
+      };
+    }
+
+    const canonical = active.map(p => ({
+      n: p.name.toLowerCase(),
+      f: p.folderNorm,
+      ro: p.readOnly ? 1 : 0,
+      rf: p.roFolders,
+    }));
+    const key = fnv1aHex(JSON.stringify(canonical));
+
+    const names = [];
+    const seen = new Set();
+    let hasDuplicateNames = false;
+    for (const p of active) {
+      const k = p.name.toLowerCase();
+      if (seen.has(k)) {
+        hasDuplicateNames = true;
+      } else {
+        seen.add(k);
+        names.push(p.name);
+      }
+    }
+
+    const allReadOnly = active.every(p => p.readOnly);
+    const flagSuffix = allReadOnly ? ' [RO]' : '';
+    const shortTag = ' #' + key.slice(0, 4);
+    const joined = names.join(' + ');
+    const baseName = 'Rebound · ' + joined + flagSuffix;
+
+    const fitWithTag = (bodyBase, suffix, tag) => {
+      const maxBody = 60 - suffix.length - tag.length;
+      const trimmedBody = bodyBase.length > maxBody
+        ? bodyBase.slice(0, Math.max(12, maxBody - 3)).trimEnd() + '...'
+        : bodyBase;
+      return trimmedBody + suffix + tag;
+    };
+
+    const exactName = fitWithTag('Rebound · ' + joined, flagSuffix, shortTag);
+    const profileName = (hasDuplicateNames || baseName.length > 60) ? exactName : baseName;
+
+    let legacyName = names[0];
+    if (names.length === 2) {
+      legacyName = names[0] + ' + ' + names[1];
+    } else if (names.length > 2) {
+      legacyName = names[0] + ' + ' + names[1] + ' (+' + (names.length - 2) + ')';
+    }
+    if (legacyName.length > 60) {
+      legacyName = legacyName.slice(0, 57).trimEnd() + '...';
+    }
+
+    return {
+      key,
+      profileName,
+      exactName,
+      legacyName,
+      projects: active.map(p => ({ name: p.name, folder: p.folder, toolCount: p.toolCount })),
+      readOnly: allReadOnly,
+    };
+  }
+
+  function parseInstructionMeta(text) {
+    const raw = String(text || '');
+    const hasReboundBlock = raw.includes(MARKER_START) && raw.includes(MARKER_END);
+    const start = raw.indexOf(META_PREFIX);
+    if (start !== -1) {
+      const end = raw.indexOf(META_SUFFIX, start + META_PREFIX.length);
+      if (end !== -1) {
+        const jsonStr = raw.slice(start + META_PREFIX.length, end).trim();
+        try {
+          const parsed = JSON.parse(jsonStr);
+          if (parsed && typeof parsed === 'object') {
+            return {
+              hasReboundBlock,
+              key: String(parsed.key || ''),
+              name: String(parsed.name || ''),
+              projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+            };
+          }
+        } catch {
+          // ignore malformed meta comment
+        }
+      }
+    }
+    return {
+      hasReboundBlock,
+      key: '',
+      name: '',
+      projects: [],
+    };
+  }
+
+  function doesInstructionMatchConfig(existingText, existingName, targetConfig) {
+    const text = String(existingText || '');
+    const name = String(existingName || '').trim();
+    const meta = parseInstructionMeta(text);
+    if (!targetConfig || !targetConfig.key) {
+      return { matches: false, reason: 'no_target', hasReboundBlock: meta.hasReboundBlock, meta };
+    }
+    if (meta.key) {
+      if (meta.key === targetConfig.key) {
+        return { matches: true, reason: 'meta_key', hasReboundBlock: meta.hasReboundBlock, meta };
+      }
+      return { matches: false, reason: 'different_config', hasReboundBlock: meta.hasReboundBlock, meta };
+    }
+    const normName = name.toLowerCase();
+    const targetNames = [targetConfig.profileName, targetConfig.exactName, targetConfig.legacyName]
+      .filter(Boolean)
+      .map(s => s.trim().toLowerCase());
+    if (normName && targetNames.includes(normName)) {
+      if (!text.trim() || meta.hasReboundBlock) {
+        return { matches: true, reason: 'profile_name', hasReboundBlock: meta.hasReboundBlock, meta };
+      }
+      return { matches: false, reason: 'non_rebound_same_name', hasReboundBlock: false, meta };
+    }
+    if (!text.trim() && !normName) {
+      return { matches: false, reason: 'empty', hasReboundBlock: false, meta };
+    }
+    return { matches: false, reason: meta.hasReboundBlock ? 'legacy_rebound' : 'user_instruction', hasReboundBlock: meta.hasReboundBlock, meta };
+  }
+
+  function filterSelectedProjects(projects, selectedIds) {
+    const active = (Array.isArray(projects) ? projects : []).filter(p => p && p.enabled !== false && p.connected !== false);
+    if (selectedIds == null) return active;
+    const set = selectedIds instanceof Set ? selectedIds : new Set(Array.isArray(selectedIds) ? selectedIds : []);
+    return active.filter(p => set.has(p.id));
+  }
+
+  function planInstructionAction(domSnapshot, targetConfig, opts) {
+    const snap = domSnapshot || {};
+    const forceNew = Boolean(opts && opts.forceNew);
+    const currentName = String(snap.currentName || '').trim();
+    const currentText = String(snap.currentText || '');
+    const panelOpen = Boolean(snap.panelOpen);
+    const hasProfileUi = Boolean(snap.hasProfileUi);
+    const savedNames = Array.isArray(snap.visibleSavedNames) ? snap.visibleSavedNames.map(s => String(s || '').trim()).filter(Boolean) : [];
+
+    if (!targetConfig || !targetConfig.key) {
+      return {
+        action: 'none',
+        targetName: '',
+        currentName,
+        preservesCurrent: true,
+        matchedSavedName: '',
+        reason: 'no_selection',
+        summary: 'Select at least one connected project to build a preset.',
+      };
+    }
+
+    const desiredName = targetConfig.profileName || targetConfig.exactName || '';
+    if (forceNew) {
+      return {
+        action: 'create',
+        targetName: desiredName,
+        currentName,
+        preservesCurrent: Boolean(currentName || currentText.trim()),
+        matchedSavedName: '',
+        reason: 'force_new',
+        summary: currentName
+          ? `Create new preset "${desiredName}" (keeps "${currentName}" untouched).`
+          : `Create new preset "${desiredName}".`,
+      };
+    }
+
+    if (!panelOpen) {
+      return {
+        action: 'match_or_create',
+        targetName: desiredName,
+        currentName: '',
+        preservesCurrent: true,
+        matchedSavedName: '',
+        reason: 'panel_closed',
+        summary: `Will open AI Studio instructions, update "${desiredName}" if it exists, or create it as a new preset.`,
+      };
+    }
+
+    const curMatch = doesInstructionMatchConfig(currentText, currentName, targetConfig);
+    if (curMatch.matches) {
+      const targetName = desiredName || currentName;
+      return {
+        action: 'update',
+        targetName,
+        currentName,
+        preservesCurrent: false,
+        matchedSavedName: currentName,
+        reason: 'matches_current',
+        summary: `Update active preset "${targetName}" in place.`,
+      };
+    }
+
+    if (hasProfileUi) {
+      const candidates = [targetConfig.profileName, targetConfig.exactName, targetConfig.legacyName]
+        .filter(Boolean)
+        .map(s => s.trim().toLowerCase());
+      const savedHit = savedNames.find(nm => candidates.includes(nm.toLowerCase())) || '';
+      if (savedHit) {
+        return {
+          action: 'update',
+          targetName: desiredName || savedHit,
+          currentName,
+          preservesCurrent: Boolean(currentName && currentName.toLowerCase() !== savedHit.toLowerCase()),
+          matchedSavedName: savedHit,
+          reason: 'matches_saved',
+          summary: `Select & update existing preset "${savedHit}".`,
+        };
+      }
+      if (curMatch.reason === 'empty') {
+        return {
+          action: 'create',
+          targetName: desiredName,
+          currentName,
+          preservesCurrent: false,
+          matchedSavedName: '',
+          reason: 'empty_slot',
+          summary: `Create preset "${desiredName}" in the empty instructions slot.`,
+        };
+      }
+      return {
+        action: 'create',
+        targetName: desiredName,
+        currentName,
+        preservesCurrent: true,
+        matchedSavedName: '',
+        reason: 'create_alongside',
+        summary: currentName
+          ? `Create new preset "${desiredName}" (keeps "${currentName}" untouched).`
+          : `Create new preset "${desiredName}" (preserves existing instructions).`,
+      };
+    }
+
+    if (curMatch.hasReboundBlock) {
+      return {
+        action: 'update',
+        targetName: desiredName,
+        currentName,
+        preservesCurrent: false,
+        matchedSavedName: '',
+        reason: 'inline_update',
+        summary: `Replace existing Rebound block with "${desiredName}".`,
+      };
+    }
+    return {
+      action: 'inject',
+      targetName: desiredName,
+      currentName,
+      preservesCurrent: true,
+      matchedSavedName: '',
+      reason: 'inline_inject',
+      summary: `Inject "${desiredName}" into System Instructions (preserving your own text).`,
+    };
+  }
+
   function buildSystemInstructions(opts) {
-    const projects = (opts && Array.isArray(opts.projects) ? opts.projects : []).filter(p => p && p.enabled);
+    const projects = (opts && Array.isArray(opts.projects) ? opts.projects : []).filter(p => p && p.enabled !== false);
     const toolsByProject = (opts && opts.toolsByProject) || {};
     const instructionsByProject = (opts && opts.instructionsByProject) || {};
+    const cfg = buildInstructionConfig({ projects, toolsByProject, instructionsByProject });
     const multi = projects.length > 1;
     const primaryName = projects[0] ? projects[0].name : 'project';
+    const metaJson = JSON.stringify({
+      key: cfg.key,
+      name: cfg.profileName,
+      projects: cfg.projects.map(p => p.name),
+    });
 
     const lines = [
       MARKER_START,
+      META_PREFIX + metaJson + META_SUFFIX,
       'You are connected to local project folders through rebound-mcp (live local bridge, full-auto tool execution).',
       '',
       '## How to call tools',
@@ -213,10 +530,10 @@
       '</rebound_call>',
       '',
       '## Strict execution rules',
-      '1. Emit ONLY valid JSON inside <rebound_call>...</rebound_call> (no comments, no trailing commas; escape double quotes as \\" and Windows backslashes as \\\\ inside strings).',
-      '2. Prefer a SINGLE <rebound_call> block per turn (use batch_read, batch, or a JSON array [{...}, {...}] inside one <rebound_call>...</rebound_call>).',
+      '1. Emit ONLY valid JSON inside <rebound_call>...</rebound_call> (no comments, no trailing commas; escape double quotes as \\", backslashes as \\\\, and newlines as \\n inside strings).',
+      '2. Prefer a SINGLE <rebound_call> block per turn (use batch_read for read-only calls only, batch for writes/commands, or a JSON array [{...}, {...}] inside one <rebound_call>...</rebound_call>).',
       '3. Immediately after the single closing </rebound_call> tag, END your response completely. NEVER repeat </rebound_call> and NEVER invent or guess <rebound_results>.',
-      '4. Group writes with write_files, edit_file (edits[]), apply_patch, or batch.',
+      '4. Group writes with write_files, edit_file (edits[]), apply_patch, or batch. For large files, pass offset/limit to read_file.',
       '5. Always read AGENTS.md at the project root first if it exists, and follow its rules.',
       '6. When you have finished your task (no more tools needed), respond normally without any <rebound_call> tags.',
     ];
@@ -262,27 +579,8 @@
     return lines.join('\n');
   }
 
-  function buildInstructionProfileName(projects) {
-    const active = (Array.isArray(projects) ? projects : []).filter(p => p && p.enabled);
-    if (!active.length) return '';
-    const seen = new Set();
-    const names = [];
-    for (const p of active) {
-      const nm = String(p.name || '').trim();
-      if (!nm) continue;
-      const key = nm.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      names.push(nm);
-    }
-    if (!names.length) return '';
-    let label = names[0];
-    if (names.length === 2) {
-      label = `${names[0]} + ${names[1]}`;
-    } else if (names.length > 2) {
-      label = `${names[0]} + ${names[1]} (+${names.length - 2})`;
-    }
-    return label.length > 60 ? `${label.slice(0, 57).trimEnd()}...` : label;
+  function buildInstructionProfileName(projectsOrOpts) {
+    return buildInstructionConfig(projectsOrOpts).profileName;
   }
 
   function mergeSystemInstructions(existingText, reboundBlock) {
@@ -299,19 +597,108 @@
     return `${trimmed}\n\n${reboundBlock}`;
   }
 
+  function stripTrailingCommasOutsideStrings(src) {
+    let out = '';
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (inStr) {
+        out += ch;
+        if (esc) {
+          esc = false;
+        } else if (ch === '\\') {
+          esc = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+        out += ch;
+        continue;
+      }
+      if (ch === ',') {
+        let j = i + 1;
+        while (j < src.length && /\s/.test(src[j])) j++;
+        if (j < src.length && (src[j] === '}' || src[j] === ']')) {
+          continue;
+        }
+      }
+      out += ch;
+    }
+    return out;
+  }
+
+  function repairJsonStringLiterals(src) {
+    let out = '';
+    let inStr = false;
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (!inStr) {
+        if (ch === '"') inStr = true;
+        out += ch;
+        continue;
+      }
+      if (ch === '\\') {
+        const next = src[i + 1];
+        if (next === undefined) {
+          out += '\\\\';
+          continue;
+        }
+        if (next === '"' || next === '\\' || next === '/' || next === 'b' || next === 'f' || next === 'n' || next === 'r' || next === 't') {
+          out += '\\' + next;
+          i++;
+          continue;
+        }
+        if (next === 'u' && /^[0-9a-fA-F]{4}$/.test(src.slice(i + 2, i + 6))) {
+          out += src.slice(i, i + 6);
+          i += 5;
+          continue;
+        }
+        // Invalid JSON escape (e.g. \s, \d, \w, \. in regexes or Windows paths): escape the backslash.
+        out += '\\\\';
+        continue;
+      }
+      if (ch === '"') {
+        inStr = false;
+        out += ch;
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (code < 0x20) {
+        if (code === 0x0a) out += '\\n';
+        else if (code === 0x0d) out += '\\r';
+        else if (code === 0x09) out += '\\t';
+        else out += '\\u' + code.toString(16).padStart(4, '0');
+        continue;
+      }
+      out += ch;
+    }
+    return out;
+  }
+
   function tryParseJsonLoose(raw) {
     let s = String(raw || '').trim();
-    // Strip optional markdown code fences inside <rebound_call>
+    // Strip optional markdown code fences or stray AI Studio code-block headers (e.g. "code JSON{..." or "json\n{...")
     s = s.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+    s = s.replace(/^(?:code\s+)?(?:json|javascript|js)\s*(?=[\[{])/i, '').trim();
     try {
       return { ok: true, value: JSON.parse(s) };
     } catch (e1) {
-      // Attempt safe trailing-comma cleanup
-      const cleaned = s.replace(/,\s*([}\]])/g, '$1');
+      // Attempt 1: safe trailing-comma cleanup outside strings
+      const noTrail = stripTrailingCommasOutsideStrings(s);
       try {
-        return { ok: true, value: JSON.parse(cleaned) };
-      } catch (e2) {
-        return { ok: false, error: e1.message || 'Invalid JSON', raw: s };
+        return { ok: true, value: JSON.parse(noTrail) };
+      } catch {
+        // Attempt 2: repair unescaped control chars and invalid backslash escapes inside string literals
+        const repaired = stripTrailingCommasOutsideStrings(repairJsonStringLiterals(s));
+        try {
+          return { ok: true, value: JSON.parse(repaired) };
+        } catch {
+          return { ok: false, error: e1.message || 'Invalid JSON', raw: s };
+        }
       }
     }
   }
@@ -429,6 +816,55 @@
     return `${s.slice(0, headLen)}\n\n... [truncated ${omitted} chars by rebound-mcp bridge] ...\n\n${s.slice(s.length - tailLen)}`;
   }
 
+  // Water-fill truncation for batch_read / batch outputs split by "===== [N] ... =====" headers,
+  // so small sub-results stay 100% intact and middle files never vanish completely.
+  function truncateBatchSections(str, maxChars) {
+    const s = String(str || '');
+    if (s.length <= maxChars) return s;
+    const markerRe = /(?:^|\n)(===== \[\d+\][^\n]*=====)/g;
+    const starts = [];
+    let m;
+    while ((m = markerRe.exec(s)) !== null) {
+      const idx = m[0].startsWith('\n') ? m.index + 1 : m.index;
+      starts.push(idx);
+    }
+    if (starts.length < 2) {
+      return truncateSmart(s, maxChars);
+    }
+    const prefix = starts[0] > 0 ? s.slice(0, starts[0]) : '';
+    const sections = [];
+    for (let i = 0; i < starts.length; i++) {
+      const end = i + 1 < starts.length ? starts[i + 1] : s.length;
+      sections.push(s.slice(starts[i], end).trimEnd());
+    }
+    const overhead = prefix.length + sections.length * 2;
+    let remainingBudget = Math.max(sections.length * 300, maxChars - overhead);
+    const caps = new Array(sections.length).fill(0);
+    const pending = sections.map((_, i) => i);
+
+    while (pending.length) {
+      const share = Math.max(300, Math.floor(remainingBudget / pending.length));
+      let settledAny = false;
+      for (let k = pending.length - 1; k >= 0; k--) {
+        const idx = pending[k];
+        if (sections[idx].length <= share) {
+          caps[idx] = sections[idx].length;
+          remainingBudget -= sections[idx].length;
+          pending.splice(k, 1);
+          settledAny = true;
+        }
+      }
+      if (!settledAny) {
+        const finalShare = Math.max(300, Math.floor(remainingBudget / pending.length));
+        for (const idx of pending) caps[idx] = finalShare;
+        break;
+      }
+    }
+
+    const out = sections.map((sec, i) => truncateSmart(sec, caps[i]));
+    return (prefix ? prefix : '') + out.join('\n\n');
+  }
+
   // Image blocks of an MCP result as { mimeType, data } (base64), for the page to attach to the reply.
   function extractMcpImages(resultObj) {
     if (!resultObj || !Array.isArray(resultObj.content)) return [];
@@ -438,19 +874,26 @@
   }
 
   function formatToolResults(results, opts) {
-    const maxPer = (opts && opts.maxCharsPerResult) || 36000;
+    const list = Array.isArray(results) ? results : [];
+    const explicitMaxPer = opts && opts.maxCharsPerResult ? Number(opts.maxCharsPerResult) : 0;
     const maxTotal = (opts && opts.maxTotalChars) || 120000;
     const parts = ['<rebound_results>'];
     let budget = maxTotal - 120;
 
-    for (const r of results || []) {
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i];
+      const remaining = list.length - i;
       const status = r.ok ? 'ok' : 'error';
       const projAttr = r.project ? ` project="${String(r.project).replace(/"/g, "'")}"` : '';
       const msAttr = typeof r.ms === 'number' ? ` ms="${r.ms}"` : '';
       const toolAttr = String(r.tool || 'unknown').replace(/"/g, "'");
-      const allowed = Math.max(400, Math.min(maxPer, budget));
-      const body = truncateSmart(r.text || r.error || '', allowed);
-      budget -= body.length + 100;
+      const dynamicCap = explicitMaxPer > 0
+        ? explicitMaxPer
+        : (remaining === 1 ? Math.min(110000, budget) : Math.min(60000, Math.max(36000, Math.floor(budget / remaining))));
+      const allowed = Math.max(400, Math.min(dynamicCap, budget));
+      const rawBody = r.text || r.error || '';
+      const body = rawBody.length > allowed ? truncateBatchSections(rawBody, allowed) : rawBody;
+      budget = Math.max(0, budget - (body.length + 100));
       parts.push(`<result tool="${toolAttr}"${projAttr} status="${status}"${msAttr}>`);
       parts.push(body);
       parts.push('</result>');
@@ -525,7 +968,12 @@
     parseReboundImport,
     compactToolLine,
     buildSystemInstructions,
+    buildInstructionConfig,
     buildInstructionProfileName,
+    parseInstructionMeta,
+    doesInstructionMatchConfig,
+    filterSelectedProjects,
+    planInstructionAction,
     mergeSystemInstructions,
     detectRunawayLoop,
     extractToolCalls,

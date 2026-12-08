@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.19.0] - 2026-12-08
+
+### Added & Changed
+
+**Plain words**:
+- **Factory Reset (3-step red DANGER confirmation)**: added a high-visibility red **DANGER — Factory Reset** card in **Settings** locked behind 3 successive red DANGER confirmation steps (including checkbox + `RESET` / `REINITIALISER` keyword unlock) that cleanly disconnects browser bridges, stops all running MCP servers, wipes all rebound-mcp config/tokens/history/logs/sandbox config/custom data-dir pointers, and leaves project code folders untouched.
+- **Google AI Studio System Instructions Presets (pick projects & clear Create vs Update)**: you can now pick exactly which active projects (one, several, or a subset) to include in each preset before injecting, see a clear pre-click plan (**UPDATE EXISTING** vs **CREATE NEW** + currently active AI Studio profile), and get real post-save DOM verification feedback. Removed the redundant "Open AI Studio window (1-click)" button in favor of attaching directly to the selected browser.
+- **Gemini Web Auto-Continuation (modular CDP & extension engine)**: attaching your browser now also injects a lightweight, opt-in (**OFF by default per tab**) auto-continuation cockpit on `gemini.google.com` with state detection (generating / Continue button / truncated block / open checklist / tool-turn limit cue / transient error with bounded retries / completion), stagnation & oscillation loop guards, instant **STOP** button, and live log.
+- **Anti-spam Chrome CDP fix**: stops immediately when Chrome's remote debugging approval dialog is rejected or times out, caps `DevToolsActivePort` reconnect attempts with exponential backoff (4 s to 30 s), and keeps an approved WebSocket connection open passively when no AI Studio / Gemini tab is open yet.
+
+**Technical**:
+- Added `factory_reset_in_dir` & `perform_factory_reset` in `rust/src/config.rs`, `POST /api/factory-reset` + `validate_factory_reset_payload` in `rust/src/ui.rs`, and the 3-step red DANGER modal/card in `interface/index.html`, `interface/app.css`, `interface/app.js`, and `interface/textes.json` (FR/EN).
+- Added `filterSelectedProjects` and `planInstructionAction` in `extensions/aistudio-bridge/protocol.js`, exposed `toolsByProject`/`instructionsByProject` in `background.js`, and upgraded `extensions/aistudio-bridge/content.js` with per-preset project chips, Create/Update preview, and post-save DOM verification; removed `bLaunch` / `aistudio_launch_btn` from `interface/app.js` and `interface/textes.json`.
+- Added `extensions/aistudio-bridge/autocontinue.js` (modular adapter architecture starting with `gemini.google.com`), registered it in `extensions/aistudio-bridge/manifest.json` and `publish.json`, and updated `rust/src/aistudio.rs` with `CdpTargetKind`, `classify_cdp_target_url`, `EMBED_AUTOCONTINUE_JS`, anti-spam CDP backoff (`is_cdp_handshake_rejection`, `cdp_reconnect_delay_secs`), and Rust/Node unit tests (`test-aistudio-bridge.js`).
+
+## [3.18.1] - 2026-12-08
+
+### Changed
+
+**Plain words**:
+- **Much faster & smoother Google AI Studio bridge**: auto-turns chain up to ~5x faster (180 ms stability check, 120 ms turn delay, instant Run click as soon as enabled), read-only tool arrays run in parallel in Direct CDP mode, CDP browser discovery and project handshakes run concurrently, and the AI Studio page uses far less CPU when idle or streaming.
+- **Smarter batch truncation, JSON recovery & safe long calls**: large `batch_read` results now expand up to 110k characters for single results and use section-aware water-fill truncation so small files in the middle of a batch never disappear; unescaped newlines/tabs, invalid regex backslash escapes (e.g. `\s`), and stray AI Studio `code JSON` headers inside `<rebound_call>` blocks are repaired automatically; HTTP tool timeout raised from 20 s to 180 s with no unsafe write replay after timeout and automatic `/mcp/[REDACTED]` token scrubbing on errors.
+- **Cleaner AI Studio UI & opt-in auto-inject**: auto-inject is now off by default, browser lists group Chromium windows by family instead of duplicating Chrome windows, and active projects are driven directly by rebound-mcp.
+
+**Technical**:
+- Updated `extensions/aistudio-bridge/protocol.js` (`tryParseJsonLoose` with `stripTrailingCommasOutsideStrings`, `repairJsonStringLiterals` for raw control chars & invalid escapes, and `code JSON` header stripping, `truncateBatchSections` water-fill budgeting, dynamic `formatToolResults` cap, compact `compactToolLine` omitting auto-injected `idempotency_key`, and `buildInstructionConfig` / `doesInstructionMatchConfig`).
+- Updated `extensions/aistudio-bridge/content.js` & `background.js` (O(1) idle turn skip, pre-clone stop check, combined CSS selectors, stripping `.material-symbols-outlined` / code headers, dedicated stability timer, 120 ms `turnDelayMs`, `knownVersion` state diffing, `autoInject: false` default, and streamlined instructions card).
+- Updated `rust/src/aistudio.rs` (concurrent `JoinSet` CDP discovery, parallel `/api/dashboard` + MCP `initialize`/`tools/list`, parallel read-only `EXECUTE_CALLS`, TTL project cache with `stateVersion`, non-blocking `SET_CHAT_TITLE`, slice-cursor `WsReader`, 180 s tool timeout with no write replay on timeout, `sanitize_mcp_error` token redaction, and `truncate_batch_sections`); updated `interface/app.js`, `interface/textes.json`, `.github/workflows/ci.yml`, and expanded `test-aistudio-bridge.js` & Rust unit tests.
+
 ## [3.18.0] - 2026-12-08
 
 ### Added

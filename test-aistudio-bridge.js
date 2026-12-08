@@ -6,6 +6,7 @@ const path = require('path');
 const http = require('http');
 const { spawn } = require('child_process');
 const P = require('./extensions/aistudio-bridge/protocol.js');
+const AC = require('./extensions/aistudio-bridge/autocontinue.js');
 
 const ROOT = __dirname;
 const EXT_DIR = path.join(ROOT, 'extensions', 'aistudio-bridge');
@@ -34,8 +35,7 @@ function freePort() {
     manifest.background.service_worker,
     manifest.action.default_popup,
     manifest.icons['128'],
-    ...manifest.content_scripts[0].js,
-    ...manifest.content_scripts[0].css,
+    ...manifest.content_scripts.flatMap(cs => [...(cs.js || []), ...(cs.css || [])]),
   ];
   ok(
     'manifest.json valid MV3 and all referenced extension files exist',
@@ -79,14 +79,30 @@ function freePort() {
     JSON.stringify(imgs)
   );
 
-  // 3. System instructions builder, profile naming & idempotent merge
+  // 3. System instructions builder, exact config matching, profile naming & idempotent merge
   const profSingle = P.buildInstructionProfileName([impBundle[0]]);
   const profMulti = P.buildInstructionProfileName(impBundle);
+  const profMultiReversed = P.buildInstructionProfileName([impBundle[1], impBundle[0]]);
   const profDisabled = P.buildInstructionProfileName([{ name: 'off', enabled: false }]);
   ok(
-    'buildInstructionProfileName formats single/multi enabled project names cleanly',
-    profSingle === 'alpha' && profMulti === 'alpha + beta' && profDisabled === '',
-    JSON.stringify({ profSingle, profMulti, profDisabled })
+    'buildInstructionProfileName formats single/multi enabled project names canonically',
+    profSingle === 'Rebound · alpha' &&
+      profMulti === 'Rebound · alpha + beta' &&
+      profMultiReversed === 'Rebound · alpha + beta' &&
+      profDisabled === '',
+    JSON.stringify({ profSingle, profMulti, profMultiReversed, profDisabled })
+  );
+
+  const cfgA = P.buildInstructionConfig({ projects: [impBundle[0]] });
+  const cfgAB = P.buildInstructionConfig({ projects: impBundle });
+  const cfgBA = P.buildInstructionConfig({ projects: [impBundle[1], impBundle[0]] });
+  const cfgOtherFolder = P.buildInstructionConfig({ projects: [Object.assign({}, impBundle[0], { folder: 'D:/other/alpha' })] });
+  ok(
+    'buildInstructionConfig produces identical key regardless of order and distinct keys for different configs',
+    cfgAB.key === cfgBA.key &&
+      cfgA.key !== cfgAB.key &&
+      cfgA.key !== cfgOtherFolder.key,
+    JSON.stringify({ cfgA, cfgAB, cfgBA, cfgOtherFolder })
   );
 
   const fakeTools = [
@@ -114,6 +130,28 @@ function freePort() {
     toolsByProject: { [impBundle[0].id]: fakeTools },
     instructionsByProject: { [impBundle[0].id]: 'Read AGENTS.md first.' },
   });
+  const meta = P.parseInstructionMeta(prompt);
+  const matchExact = P.doesInstructionMatchConfig(prompt, 'Rebound · alpha', cfgA);
+  const matchDiffCfg = P.doesInstructionMatchConfig(prompt, 'Rebound · alpha', cfgAB);
+  const matchDiffFolder = P.doesInstructionMatchConfig(prompt, 'Rebound · alpha', cfgOtherFolder);
+  const matchUserOwn = P.doesInstructionMatchConfig('My personal translator instructions.', 'Translator', cfgA);
+  ok(
+    'parseInstructionMeta & doesInstructionMatchConfig match exact config and protect other configs/user prompts',
+    meta.hasReboundBlock === true &&
+      meta.key === cfgA.key &&
+      matchExact.matches === true &&
+      matchDiffCfg.matches === false &&
+      matchDiffFolder.matches === false &&
+      matchUserOwn.matches === false,
+    JSON.stringify({ meta, matchExact, matchDiffCfg, matchDiffFolder, matchUserOwn })
+  );
+  const bgSrc = fs.readFileSync(path.join(ROOT, 'extensions/aistudio-bridge/background.js'), 'utf8');
+  const ctSrc = fs.readFileSync(path.join(ROOT, 'extensions/aistudio-bridge/content.js'), 'utf8');
+  ok(
+    'autoInject defaults to false in both background.js and content.js',
+    /autoInject:\s*false/.test(bgSrc) && /autoInject:\s*false/.test(ctSrc) && !/autoInject:\s*true/.test(bgSrc) && !/autoInject:\s*true/.test(ctSrc),
+    'autoInject default check'
+  );
   const merged1 = P.mergeSystemInstructions('Always reply concisely.', prompt);
   const merged2 = P.mergeSystemInstructions(merged1, prompt.replace('Read AGENTS.md first.', 'Updated rule.'));
   ok(
@@ -126,7 +164,102 @@ function freePort() {
     merged2.slice(0, 240)
   );
 
-  // 4. Tool call extraction: multi-call, fenced JSON, trailing comma, ignores results & templates, surfaces parse errors
+  // 3b. Preset project subset selection & explicit Create vs Update planning
+  const subOnlyBeta = P.filterSelectedProjects(impBundle, [impBundle[1].id]);
+  const cfgSubBeta = P.buildInstructionConfig({ projects: subOnlyBeta });
+  const planClosed = P.planInstructionAction({ panelOpen: false }, cfgSubBeta);
+  const planMatchCur = P.planInstructionAction(
+    { panelOpen: true, hasProfileUi: true, currentName: 'Rebound · alpha', currentText: prompt },
+    cfgA
+  );
+  const planMatchSaved = P.planInstructionAction(
+    { panelOpen: true, hasProfileUi: true, currentName: 'Other', currentText: 'Other text', visibleSavedNames: ['Other', 'Rebound · beta'] },
+    cfgSubBeta
+  );
+  const planCreateAlongside = P.planInstructionAction(
+    { panelOpen: true, hasProfileUi: true, currentName: 'Translator', currentText: 'My translator', visibleSavedNames: ['Translator'] },
+    cfgSubBeta
+  );
+  const planForceNew = P.planInstructionAction(
+    { panelOpen: true, hasProfileUi: true, currentName: 'Rebound · alpha', currentText: prompt },
+    cfgA,
+    { forceNew: true }
+  );
+  ok(
+    'filterSelectedProjects & planInstructionAction clearly distinguish create vs update and preserve existing presets',
+    subOnlyBeta.length === 1 &&
+      subOnlyBeta[0].name === 'beta' &&
+      planClosed.action === 'match_or_create' &&
+      planMatchCur.action === 'update' &&
+      planMatchSaved.action === 'update' &&
+      planMatchSaved.matchedSavedName === 'Rebound · beta' &&
+      planCreateAlongside.action === 'create' &&
+      planCreateAlongside.preservesCurrent === true &&
+      planForceNew.action === 'create',
+    JSON.stringify({ subOnlyBeta, planClosed, planMatchCur, planMatchSaved, planCreateAlongside, planForceNew })
+  );
+
+  // 3c. Gemini Web Auto-Continuation engine (state detection, stagnation guard, bounded retry, prompt builder)
+  const gemAdapter = AC.getAdapterForHost('gemini.google.com');
+  const otherAdapter = AC.getAdapterForHost('example.com');
+  const stGen = AC.classifyTurnState({ isGenerating: true, lastTurnText: 'partial...' }, {});
+  const stBtn = AC.classifyTurnState({ isGenerating: false, hasContinueButton: true, lastTurnText: 'Step 1 done.' }, {});
+  const stCue = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: 'Etape 1 terminee. Limite d\'appels d\'outils atteinte. Envoie \u00ab continue \u00bb pour poursuivre.' },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
+  const stChecklist = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: 'Progress:\n- [x] Step 1\n- [ ] Step 2 remaining' },
+    { consecutiveCount: 1, maxConsecutive: 8 }
+  );
+  const stFence = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: 'Here is the file:\n```js\nfunction demo() {' },
+    { consecutiveCount: 0, maxConsecutive: 8 }
+  );
+  const stDone = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: 'Tout est termin\u00e9, les tests passent et le commit est pouss\u00e9.' },
+    { consecutiveCount: 2, maxConsecutive: 8 }
+  );
+  const stStag = AC.classifyTurnState(
+    { isGenerating: false, lastTurnText: 'Envoie \u00ab continue \u00bb pour poursuivre l\'etape 2 du plan de migration complet.' },
+    { previousTexts: ['Envoie \u00ab continue \u00bb pour poursuivre l\'etape 2 du plan de migration complet.'], consecutiveCount: 2, maxConsecutive: 8 }
+  );
+  const stErrRetry = AC.classifyTurnState(
+    { isGenerating: false, hasRetryButton: true, errorText: 'Something went wrong' },
+    { consecutiveRetries: 0, maxRetries: 2 }
+  );
+  const stErrCap = AC.classifyTurnState(
+    { isGenerating: false, hasRetryButton: true, errorText: 'Something went wrong' },
+    { consecutiveRetries: 2, maxRetries: 2 }
+  );
+  const stMaxCap = AC.classifyTurnState(
+    { isGenerating: false, hasContinueButton: true, lastTurnText: 'More...' },
+    { consecutiveCount: 8, maxConsecutive: 8 }
+  );
+  const frPrompt = AC.buildContinuationPrompt({ lastTurnText: 'Etape 1 terminee, envoie continue.' }, {}, 2);
+  const enPrompt = AC.buildContinuationPrompt({ lastTurnText: 'Step 1 finished, reply continue.' }, {}, 2);
+  ok(
+    'ReboundAutoContinue detects generating/continue/error/done/stagnation/limits accurately & defaults OFF',
+    AC.DEFAULT_CONFIG.enabled === false &&
+      Boolean(gemAdapter) &&
+      gemAdapter.id === 'gemini' &&
+      otherAdapter === null &&
+      stGen.state === 'generating' &&
+      stBtn.action === 'click_continue' &&
+      stCue.action === 'send_prompt' &&
+      stChecklist.action === 'send_prompt' &&
+      stFence.action === 'send_prompt' &&
+      stDone.state === 'done' &&
+      stStag.state === 'stagnated' &&
+      stErrRetry.action === 'click_retry' &&
+      stErrCap.action === 'stop' &&
+      stMaxCap.state === 'limit_reached' &&
+      frPrompt.includes('relance auto #2') &&
+      enPrompt.includes('auto-continue #2'),
+    JSON.stringify({ stGen, stBtn, stCue, stChecklist, stFence, stDone, stStag, stErrRetry, stErrCap, stMaxCap })
+  );
+
+  // 4. Tool call extraction: multi-call, fenced JSON, trailing comma, raw control chars, stray lang label, ignores results & templates, surfaces parse errors
   const sampleModelReply = [
     'Let me inspect the repo.',
     '<rebound_results><result tool="read_file" status="ok"><rebound_call>{"tool":"delete_path","arguments":{"path":"ignore.txt"}}</rebound_call></result></rebound_results>',
@@ -135,14 +268,14 @@ function freePort() {
     '{"tool": "read_file", "arguments": {"path": "README.md",}}',
     '```',
     '</rebound_call>',
-    '<rebound_call>{"project": "alpha", "tool": "edit_file", "arguments": {"path": "a.js", "old_text": "1", "new_text": "2"}}</rebound_call>',
+    '<rebound_call>code JSON{"project": "alpha", "tool": "edit_file", "arguments": {"path": "a.js", "old_text": "/a\\s+b/", "new_text": "line1\nline2"}}</rebound_call>',
     '<rebound_call>{"tool":"<tool_name>","arguments":{}}</rebound_call>',
     '<rebound_call>[{"tool":"list_directory","arguments":{}},{"tool":"git_status","arguments":{}}]</rebound_call>',
     '<rebound_call>{bad json</rebound_call>',
   ].join('\n');
   const extracted = P.extractToolCalls(sampleModelReply);
   ok(
-    'extractToolCalls parses valid/fenced/trailing-comma/array calls, ignores results & placeholders, reports malformed JSON',
+    'extractToolCalls parses valid/fenced/trailing-comma/raw-newline/array calls, ignores results & placeholders, reports malformed JSON',
     extracted.length === 5 &&
       extracted[0].valid === true &&
       extracted[0].tool === 'read_file' &&
@@ -150,6 +283,8 @@ function freePort() {
       extracted[1].valid === true &&
       extracted[1].tool === 'edit_file' &&
       extracted[1].project === 'alpha' &&
+      extracted[1].arguments.old_text === '/a\\s+b/' &&
+      extracted[1].arguments.new_text === 'line1\nline2' &&
       extracted[1].isWrite === true &&
       extracted[2].valid === true &&
       extracted[2].tool === 'list_directory' &&
@@ -170,20 +305,34 @@ function freePort() {
     JSON.stringify({ loopClosing, loopHalluc, loopNormal })
   );
 
-  // 5. Result formatting & truncation + Gemini Function Calling schema conversion
+  // 5. Result formatting & section-aware water-fill truncation + Gemini Function Calling schema conversion
   const formatted = P.formatToolResults(
     [{ ok: true, tool: 'read_file', project: 'alpha', ms: 12, text: 'A'.repeat(2000) }],
     { maxCharsPerResult: 600, maxTotalChars: 1200 }
   );
+  const batchRaw = [
+    '===== [1] read_file =====\nSMALL_FIRST_FILE_INTACT',
+    '===== [2] read_file =====\n' + 'B'.repeat(4000),
+    '===== [3] read_file =====\nSMALL_MIDDLE_FILE_INTACT',
+    '===== [4] read_file =====\nSMALL_LAST_FILE_INTACT',
+  ].join('\n\n');
+  const formattedBatch = P.formatToolResults(
+    [{ ok: true, tool: 'batch_read', project: 'alpha', ms: 20, text: batchRaw }],
+    { maxCharsPerResult: 1600, maxTotalChars: 2000 }
+  );
   const fc = P.toGeminiFunctionDeclarations(fakeTools);
   ok(
-    'formatToolResults truncates safely and toGeminiFunctionDeclarations exports uppercase Gemini schema',
+    'formatToolResults truncates safely (preserving small batch sections) and toGeminiFunctionDeclarations exports uppercase Gemini schema',
     formatted.includes('<rebound_results>') &&
       formatted.includes('truncated') &&
+      formattedBatch.includes('SMALL_FIRST_FILE_INTACT') &&
+      formattedBatch.includes('SMALL_MIDDLE_FILE_INTACT') &&
+      formattedBatch.includes('SMALL_LAST_FILE_INTACT') &&
+      formattedBatch.includes('truncated') &&
       fc.length === 2 &&
       fc[0].parameters.type === 'OBJECT' &&
       fc[0].parameters.properties.path.type === 'STRING',
-    JSON.stringify({ formattedLen: formatted.length, fc })
+    JSON.stringify({ formattedLen: formatted.length, formattedBatchLen: formattedBatch.length, fc })
   );
 
   // 6. Live security & extension-origin check against Node server.js
