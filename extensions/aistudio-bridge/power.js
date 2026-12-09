@@ -17,12 +17,29 @@
       id: 'architect',
       label: 'Architect / Research',
       short: 'Architect',
-      description: 'Pro model, high thinking, Google Search & URL Context enabled for deep planning and up-to-date docs.',
-      modelHints: ['pro', '2.5 pro', '3 pro', 'thinking'],
+      description: 'Pro model, High thinking (24k), Max output (65k), temp 0.4, Google Search & URL Context ON for deep planning and docs.',
+      modelHints: ['gemini 3 pro', 'gemini 2.5 pro', '3 pro', '2.5 pro', 'pro', 'thinking'],
       thinking: 'high',
       thinkingBudget: 24576,
+      maxOutputTokens: 65536,
+      temperature: 0.4,
       googleSearch: true,
       urlContext: true,
+      codeExecution: false,
+      functionCalling: true,
+    },
+    deep_code: {
+      id: 'deep_code',
+      label: 'Deep Code / Refactor',
+      short: 'Deep Code',
+      description: 'Pro model, High thinking (20k), Max output (65k), low temp 0.15, web tools OFF for large reliable multi-file batches.',
+      modelHints: ['gemini 3 pro', 'gemini 2.5 pro', '3 pro', '2.5 pro', 'pro'],
+      thinking: 'high',
+      thinkingBudget: 20480,
+      maxOutputTokens: 65536,
+      temperature: 0.15,
+      googleSearch: false,
+      urlContext: false,
       codeExecution: false,
       functionCalling: true,
     },
@@ -30,23 +47,27 @@
       id: 'fast_exec',
       label: 'Fast Execution',
       short: 'Fast Exec',
-      description: 'Flash model, low thinking, external web tools off for rapid multi-file edits and refactors.',
-      modelHints: ['flash', '2.5 flash', '2.0 flash', 'lite'],
+      description: 'Flash model, Low thinking (2k), 16k output, temp 0.1, web tools OFF for rapid targeted edits.',
+      modelHints: ['gemini 2.5 flash', 'gemini 3 flash', '2.5 flash', 'flash', 'lite'],
       thinking: 'low',
       thinkingBudget: 2048,
+      maxOutputTokens: 16384,
+      temperature: 0.1,
       googleSearch: false,
       urlContext: false,
       codeExecution: false,
       functionCalling: true,
     },
-    analyst: {
-      id: 'analyst',
-      label: 'Analyst / Code Exec',
-      short: 'Analyst',
-      description: 'Pro model, medium thinking, Google Code Execution & Search enabled for prototyping and data verification.',
-      modelHints: ['pro', '2.5 pro', 'flash'],
-      thinking: 'medium',
-      thinkingBudget: 10240,
+    debug_audit: {
+      id: 'debug_audit',
+      label: 'Debug / Audit',
+      short: 'Debug / Audit',
+      description: 'Pro model, High thinking (16k), Max output (65k), temp 0.1, Search & Code Execution ON for root-cause debugging.',
+      modelHints: ['gemini 3 pro', 'gemini 2.5 pro', '3 pro', '2.5 pro', 'pro', 'flash'],
+      thinking: 'high',
+      thinkingBudget: 16384,
+      maxOutputTokens: 65536,
+      temperature: 0.1,
       googleSearch: true,
       urlContext: false,
       codeExecution: true,
@@ -56,10 +77,12 @@
       id: 'multimodal',
       label: 'Multimodal Debug (Video/Audio/UI)',
       short: 'Multimodal',
-      description: 'Pro model, medium thinking tuned for inspecting screenshots, H.264 Studio videos, audio clips, and PDFs.',
-      modelHints: ['pro', '2.5 pro', 'flash'],
+      description: 'Pro model, Medium thinking (12k), 32k output, temp 0.3 for screenshots, H.264 Studio videos, audio, and PDFs.',
+      modelHints: ['gemini 3 pro', 'gemini 2.5 pro', '3 pro', '2.5 pro', 'pro', 'flash'],
       thinking: 'medium',
       thinkingBudget: 12288,
+      maxOutputTokens: 32768,
+      temperature: 0.3,
       googleSearch: false,
       urlContext: false,
       codeExecution: false,
@@ -67,8 +90,15 @@
     },
   };
 
+  const PROFILE_ALIASES = {
+    analyst: 'debug_audit',
+    code: 'deep_code',
+    debug: 'debug_audit',
+  };
+
   function getAgentProfile(id) {
-    const key = String(id || '').trim().toLowerCase();
+    const raw = String(id || '').trim().toLowerCase();
+    const key = PROFILE_ALIASES[raw] || raw;
     return AGENT_PROFILES[key] || null;
   }
 
@@ -77,24 +107,30 @@
   }
 
   /**
-   * Recommends the next Thinking level based on recent turn telemetry and tool outcomes.
-   * Steps UP on errors/planning/MAX_TOKENS and steps DOWN during smooth consecutive edits.
+   * Recommends the next Thinking level (and optional Output Length boost) based on recent turn telemetry and tool outcomes.
+   * Isolated from tool toggles: Dynamic Thinking never flips Google Search / URL Context / Code Exec.
    */
   function suggestThinkingLevel(ctx) {
     const c = ctx || {};
     const current = String(c.currentLevel || 'medium').toLowerCase();
     const hadToolError = Boolean(c.hadToolError);
+    const hadSubError = Boolean(c.hadSubError);
     const hadParseError = Boolean(c.hadParseError);
     const finishReason = String(c.finishReason || '').toUpperCase();
     const smoothTurns = Number(c.consecutiveSmoothTurns || 0);
     const isPlanning = Boolean(c.isPlanningTurn);
 
-    if (hadToolError || hadParseError || finishReason === 'MALFORMED_FUNCTION_CALL') {
+    if (hadToolError || hadSubError || hadParseError || finishReason === 'MALFORMED_FUNCTION_CALL') {
       return {
         level: 'high',
         budget: 24576,
         changed: current !== 'high',
-        reason: hadParseError ? 'parse_error_recovery' : 'tool_error_recovery',
+        boostMaxOutput: false,
+        reason: hadParseError
+          ? 'parse_error_recovery'
+          : hadSubError
+            ? 'batch_sub_error_recovery'
+            : 'tool_error_recovery',
       };
     }
     if (isPlanning) {
@@ -102,6 +138,7 @@
         level: 'high',
         budget: 20480,
         changed: current !== 'high',
+        boostMaxOutput: false,
         reason: 'planning_phase',
       };
     }
@@ -110,6 +147,7 @@
         level: 'medium',
         budget: 8192,
         changed: current !== 'medium',
+        boostMaxOutput: true,
         reason: 'max_tokens_balance',
       };
     }
@@ -118,6 +156,7 @@
         level: 'low',
         budget: 2048,
         changed: current !== 'low',
+        boostMaxOutput: false,
         reason: 'smooth_execution_streak',
       };
     }
@@ -125,8 +164,24 @@
       level: current || 'medium',
       budget: current === 'high' ? 24576 : current === 'low' ? 2048 : 10240,
       changed: false,
+      boostMaxOutput: false,
       reason: 'steady',
     };
+  }
+
+  function clampSettingValue(desired, min, max, fallbackMax) {
+    const lo = Number.isFinite(Number(min)) ? Number(min) : 0;
+    const rawHi = Number(max);
+    const hi = Number.isFinite(rawHi) && rawHi > lo ? rawHi : (Number(fallbackMax) || 65536);
+    if (desired === 'max' || desired === Infinity) {
+      return { value: hi, min: lo, max: hi, clamped: false };
+    }
+    const num = Number(desired);
+    if (!Number.isFinite(num)) {
+      return { value: hi, min: lo, max: hi, clamped: true };
+    }
+    const clampedVal = Math.max(lo, Math.min(hi, num));
+    return { value: clampedVal, min: lo, max: hi, clamped: clampedVal !== num };
   }
 
   // ---- 2. CDP Network / Usage Telemetry & Context Pressure ----
@@ -594,21 +649,258 @@
     return { found: true, changed: false, value: Boolean(desired) };
   }
 
-  async function applyRunSettingsProfileDom(doc, profileId) {
+  function setNativeInputElValue(el, strVal) {
+    if (!el) return false;
+    const proto = typeof window !== 'undefined' && window.HTMLInputElement && window.HTMLInputElement.prototype;
+    const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+    if (desc && desc.set) desc.set.call(el, String(strVal));
+    else el.value = String(strVal);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(new Event('blur', { bubbles: true }));
+    return true;
+  }
+
+  function findRunSettingsPanel(doc) {
     const root = doc || document;
+    const sels = [
+      'ms-run-settings',
+      'ms-right-side-panel',
+      '[class*="run-settings"]',
+      '[data-test-id*="run-settings" i]',
+      'aside',
+    ];
+    for (const sel of sels) {
+      for (const el of root.querySelectorAll(sel)) {
+        if (!el.closest('#rebound-aistudio-host') && isVisible(el)) return el;
+      }
+    }
+    return null;
+  }
+
+  async function ensureRunSettingsPanelOpen(doc) {
+    const root = doc || document;
+    const hasControls = () => {
+      const panel = findRunSettingsPanel(root);
+      if (panel && panel.querySelector('input, mat-slide-toggle, mat-select, select, [role="switch"]')) {
+        return true;
+      }
+      return Boolean(findRunSettingsToggle(root, /thinking|function calling|google search/i));
+    };
+    if (hasControls()) return true;
+    const btn = [...root.querySelectorAll('button:not([disabled])')].filter(isVisible).find(b => {
+      if (b.closest('#rebound-aistudio-host, ms-chat-turn, .chat-turn-container')) return false;
+      const meta = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.textContent || ''}`;
+      return /run settings|param\u00e8tres d['\u2019]ex\u00e9cution|toggle run settings|show run settings/i.test(meta);
+    });
+    if (btn) {
+      btn.click();
+      await new Promise(r => setTimeout(r, 260));
+    }
+    return hasControls();
+  }
+
+  function findOutputLengthInput(doc) {
+    const root = doc || document;
+    const scope = findRunSettingsPanel(root) || root;
+    const inputs = [...scope.querySelectorAll('input[type="number"], input[type="range"], input[inputmode="numeric"], mat-slider input')].filter(el => {
+      if (el.closest('#rebound-aistudio-host') || !isVisible(el)) return false;
+      return true;
+    });
+    const re = /output\s*length|max\s*output|output\s*tokens?|token\s*limit|longueur\s*de\s*sortie|jetons\s*de\s*sortie/i;
+    for (const el of inputs) {
+      const container = el.closest('.settings-item, .setting-row, .slider-container, mat-form-field, ms-slider, div') || el.parentElement;
+      const ctx = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('name') || ''} ${el.getAttribute('data-test-id') || ''} ${(container && container.textContent) || ''}`;
+      if (re.test(ctx) && !/thinking|budget|temperature|top[\s-]?p|top[\s-]?k/i.test(el.getAttribute('aria-label') || '')) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  async function ensureAdvancedSettingsOpen(doc) {
+    const root = doc || document;
+    if (findOutputLengthInput(root)) return true;
+    const scope = findRunSettingsPanel(root) || root;
+    const trigger = [...scope.querySelectorAll('button, mat-expansion-panel-header, [role="button"], summary')]
+      .filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el))
+      .find(el => {
+        const txt = `${el.getAttribute('aria-label') || ''} ${el.textContent || ''}`.trim();
+        if (!/advanced\s*settings|param\u00e8tres\s*avanc\u00e9s/i.test(txt)) return false;
+        const expanded = el.getAttribute('aria-expanded');
+        return expanded !== 'true';
+      });
+    if (trigger) {
+      trigger.click();
+      await new Promise(r => setTimeout(r, 240));
+    }
+    return Boolean(findOutputLengthInput(root));
+  }
+
+  async function setOutputLengthDom(doc, desiredTokens) {
+    const root = doc || document;
+    await ensureRunSettingsPanelOpen(root);
+    await ensureAdvancedSettingsOpen(root);
+    const inp = findOutputLengthInput(root);
+    if (!inp) {
+      return { ok: false, found: false, value: 0, max: 0, clamped: false };
+    }
+    const min = Number(inp.min || 1) || 1;
+    const rawMax = Number(inp.max || inp.getAttribute('aria-valuemax') || 0);
+    const clamped = clampSettingValue(desiredTokens, min, rawMax, 65536);
+    setNativeInputElValue(inp, String(Math.round(clamped.value)));
+    return { ok: true, found: true, value: Math.round(clamped.value), max: clamped.max, clamped: clamped.clamped };
+  }
+
+  function setTemperatureDom(doc, desiredTemp) {
+    const root = doc || document;
+    const scope = findRunSettingsPanel(root) || root;
+    const candidates = [...scope.querySelectorAll('input[type="number"], input[type="range"], mat-slider input')]
+      .filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el));
+    const hits = candidates.filter(el => {
+      const container = el.closest('.settings-item, .setting-row, .slider-container, ms-slider, div') || el.parentElement;
+      const ctx = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('name') || ''} ${(container && container.textContent) || ''}`;
+      return /temperature|temp\u00e9rature/i.test(ctx) && !/thinking|budget|output/i.test(el.getAttribute('aria-label') || '');
+    });
+    if (!hits.length) return { found: false, value: null };
+    const preferred = hits.find(el => el.type === 'number') || hits[0];
+    const clamped = clampSettingValue(desiredTemp, Number(preferred.min || 0), Number(preferred.max || 2), 2);
+    const val = Math.round(clamped.value * 100) / 100;
+    for (const el of hits) {
+      setNativeInputElValue(el, String(val));
+    }
+    return { found: true, value: val };
+  }
+
+  async function selectModelDom(doc, modelHints) {
+    const root = doc || document;
+    const hints = Array.isArray(modelHints) ? modelHints.map(h => String(h || '').trim().toLowerCase()).filter(Boolean) : [];
+    if (!hints.length) return { found: false, changed: false, model: '' };
+
+    const scope = findRunSettingsPanel(root) || root;
+    const trigger = [...scope.querySelectorAll(
+      'ms-model-selector button, ms-model-selector, [data-test-id*="model-selector" i], button[aria-label*="model" i], mat-select[aria-label*="model" i]'
+    )].find(el => !el.closest('#rebound-aistudio-host') && isVisible(el));
+    if (!trigger) return { found: false, changed: false, model: '' };
+
+    const curText = `${trigger.getAttribute('aria-label') || ''} ${trigger.textContent || ''}`.replace(/\s+/g, ' ').trim();
+    const curLow = curText.toLowerCase();
+    // Already on a model matching the primary family hint (e.g. pro vs flash)
+    const primaryFamily = hints.some(h => h.includes('flash')) ? 'flash' : 'pro';
+    if (curLow.includes(primaryFamily) && hints.some(h => curLow.includes(h))) {
+      return { found: true, changed: false, model: curText.slice(0, 60) };
+    }
+
+    trigger.click();
+    await new Promise(r => setTimeout(r, 240));
+    const opts = [...root.querySelectorAll(
+      '.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane button, mat-dialog-container [role="option"], mat-dialog-container button'
+    )].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el));
+
+    let chosen = null;
+    for (const hint of hints) {
+      chosen = opts.find(o => {
+        const txt = (o.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (!txt || txt.length > 160) return false;
+        if (/paid|billing|deprecated|imagen|veo|lyria|tts|embedding|live/i.test(txt)) return false;
+        return txt.includes(hint);
+      });
+      if (chosen) break;
+    }
+
+    if (chosen) {
+      const label = (chosen.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+      chosen.click();
+      await new Promise(r => setTimeout(r, 180));
+      return { found: true, changed: true, model: label };
+    }
+    if (typeof KeyboardEvent === 'function') {
+      root.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+    }
+    return { found: true, changed: false, model: curText.slice(0, 60) };
+  }
+
+  /**
+   * Isolated Thinking-only DOM updater used by Dynamic Thinking so tool toggles (Search/URL/Code Exec)
+   * are NEVER overwritten mid-session.
+   */
+  async function applyThinkingDom(doc, level, budget) {
+    const root = doc || document;
+    const applied = [];
+    const targetLvl = String(level || 'medium').toLowerCase();
+
+    const toggleRes = setToggleState(root, /\bthinking\b/i, targetLvl !== 'off');
+    if (toggleRes.found) {
+      applied.push(`Thinking: ${targetLvl !== 'off' ? 'ON' : 'OFF'}`);
+    }
+
+    const slider = [...root.querySelectorAll('input[type="range"], input[type="number"], mat-slider input')].find(el => {
+      if (el.closest('#rebound-aistudio-host') || !isVisible(el)) return false;
+      const ctx = `${el.getAttribute('aria-label') || ''} ${(el.closest('.settings-item, .setting-row, div')?.textContent || '')}`;
+      return /thinking.*budget|budget.*thinking|\bthinking\b/i.test(ctx) && !/output\s*length|temperature/i.test(ctx);
+    });
+    if (slider && typeof budget === 'number' && targetLvl !== 'off') {
+      const clamped = clampSettingValue(budget, Number(slider.min || 0), Number(slider.max || 32768), 32768);
+      setNativeInputElValue(slider, String(Math.round(clamped.value)));
+      applied.push(`Thinking budget: ${Math.round(clamped.value)}`);
+    }
+
+    const thinkSel = [...root.querySelectorAll('mat-select, select')].find(el => {
+      if (el.closest('#rebound-aistudio-host') || !isVisible(el)) return false;
+      const ctx = `${el.getAttribute('aria-label') || ''} ${(el.closest('.settings-item, .setting-row, div')?.textContent || '')}`;
+      return /thinking\s*level/i.test(ctx);
+    });
+    if (thinkSel && targetLvl !== 'off') {
+      if (thinkSel.tagName === 'SELECT') {
+        const opt = [...thinkSel.options].find(o => o.value.toLowerCase().includes(targetLvl) || o.textContent.toLowerCase().includes(targetLvl));
+        if (opt) {
+          thinkSel.value = opt.value;
+          thinkSel.dispatchEvent(new Event('change', { bubbles: true }));
+          applied.push(`Thinking level: ${targetLvl}`);
+        }
+      } else {
+        thinkSel.click();
+        await new Promise(r => setTimeout(r, 180));
+        const matOpts = [...root.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"]')].filter(isVisible);
+        const hit = matOpts.find(o => (o.textContent || '').trim().toLowerCase().includes(targetLvl));
+        if (hit) {
+          hit.click();
+          await new Promise(r => setTimeout(r, 120));
+          applied.push(`Thinking level: ${targetLvl}`);
+        } else if (typeof KeyboardEvent === 'function') {
+          root.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        }
+      }
+    }
+
+    return { ok: applied.length > 0, level: targetLvl, applied };
+  }
+
+  async function applyRunSettingsProfileDom(doc, profileId, opts) {
+    const root = doc || document;
+    const o = opts || {};
     const profile = getAgentProfile(profileId);
     if (!profile) return { ok: false, error: `Unknown profile: ${profileId}`, applied: [], skipped: [] };
+
+    await ensureRunSettingsPanelOpen(root);
 
     const applied = [];
     const skipped = [];
 
-    // 1. Toggle native tools in Run Settings panel
+    // 1. Model selection (best-effort; never breaks profile application if dropdown structure differs)
+    if (!o.skipModel && Array.isArray(profile.modelHints) && profile.modelHints.length) {
+      const mRes = await selectModelDom(root, profile.modelHints);
+      if (mRes.found && mRes.changed && mRes.model) {
+        applied.push(`Model: ${mRes.model}`);
+      }
+    }
+
+    // 2. Toggle native tools in Run Settings panel
     const toggles = [
       ['Google Search', /grounding with google search|google search/i, profile.googleSearch],
       ['URL Context', /url context|browse the url/i, profile.urlContext],
       ['Code Execution', /code execution/i, profile.codeExecution],
       ['Function Calling', /function calling/i, profile.functionCalling],
-      ['Thinking', /\bthinking\b/i, profile.thinking !== 'off'],
     ];
 
     for (const [label, re, desired] of toggles) {
@@ -620,56 +912,47 @@
       }
     }
 
-    // 2. Thinking budget slider if present
-    const slider = [...root.querySelectorAll('input[type="range"], mat-slider input')].find(el => {
-      if (el.closest('#rebound-aistudio-host') || !isVisible(el)) return false;
-      const ctx = `${el.getAttribute('aria-label') || ''} ${(el.closest('div')?.textContent || '')}`;
-      return /thinking|budget/i.test(ctx);
-    });
-    if (slider && typeof profile.thinkingBudget === 'number') {
-      const min = Number(slider.min || 0);
-      const max = Number(slider.max || 32768);
-      const val = Math.max(min, Math.min(max, profile.thinkingBudget));
-      const proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
-      const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
-      if (desc && desc.set) desc.set.call(slider, String(val));
-      else slider.value = String(val);
-      slider.dispatchEvent(new Event('input', { bubbles: true }));
-      slider.dispatchEvent(new Event('change', { bubbles: true }));
-      applied.push(`Thinking budget: ${val}`);
+    // 3. Thinking (toggle, budget slider, level dropdown)
+    const thinkRes = await applyThinkingDom(root, profile.thinking, profile.thinkingBudget);
+    if (thinkRes.applied.length) {
+      applied.push(...thinkRes.applied);
+    } else {
+      skipped.push('Thinking');
     }
 
-    // 3. Thinking level dropdown (Low / Medium / High) — supports native <select> and Angular Material <mat-select>
-    const thinkSel = [...root.querySelectorAll('mat-select, select')].find(el => {
-      if (el.closest('#rebound-aistudio-host') || !isVisible(el)) return false;
-      const ctx = `${el.getAttribute('aria-label') || ''} ${(el.closest('div')?.textContent || '')}`;
-      return /thinking\s*level/i.test(ctx);
-    });
-    if (thinkSel) {
-      const targetLvl = String(profile.thinking || '').toLowerCase();
-      if (thinkSel.tagName === 'SELECT') {
-        const opt = [...thinkSel.options].find(o => o.value.toLowerCase().includes(targetLvl) || o.textContent.toLowerCase().includes(targetLvl));
-        if (opt) {
-          thinkSel.value = opt.value;
-          thinkSel.dispatchEvent(new Event('change', { bubbles: true }));
-          applied.push(`Thinking level: ${profile.thinking}`);
-        }
+    // 4. Temperature
+    let appliedTemp = null;
+    if (typeof profile.temperature === 'number') {
+      const tRes = setTemperatureDom(root, profile.temperature);
+      if (tRes.found) {
+        appliedTemp = tRes.value;
+        applied.push(`Temp: ${tRes.value}`);
       } else {
-        thinkSel.click();
-        await new Promise(r => setTimeout(r, 180));
-        const matOpts = [...root.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"]')].filter(isVisible);
-        const hit = matOpts.find(o => (o.textContent || '').trim().toLowerCase().includes(targetLvl));
-        if (hit) {
-          hit.click();
-          await new Promise(r => setTimeout(r, 120));
-          applied.push(`Thinking level: ${profile.thinking}`);
-        } else if (typeof KeyboardEvent === 'function') {
-          root.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-        }
+        skipped.push('Temperature');
       }
     }
 
-    return { ok: true, profile: profile.id, label: profile.label, applied, skipped };
+    // 5. Output length (auto-expands Advanced settings if collapsed and clamps to model max)
+    let appliedOutput = 0;
+    if (typeof profile.maxOutputTokens === 'number' || profile.maxOutputTokens === 'max') {
+      const oRes = await setOutputLengthDom(root, profile.maxOutputTokens);
+      if (oRes.found) {
+        appliedOutput = oRes.value;
+        applied.push(`Output: ${oRes.value}${oRes.clamped ? ' (max)' : ''}`);
+      } else {
+        skipped.push('Output length');
+      }
+    }
+
+    return {
+      ok: true,
+      profile: profile.id,
+      label: profile.label,
+      applied,
+      skipped,
+      outputLength: appliedOutput,
+      temperature: appliedTemp,
+    };
   }
 
   /**
@@ -847,10 +1130,12 @@
 
   return {
     AGENT_PROFILES,
+    PROFILE_ALIASES,
     DEFAULT_CONTEXT_WINDOW,
     getAgentProfile,
     listAgentProfiles,
     suggestThinkingLevel,
+    clampSettingValue,
     parseUsageTelemetry,
     parseDomTokenCounter,
     evaluateContextHealth,
@@ -863,6 +1148,12 @@
     parseLiveVoiceTrigger,
     buildSwarmWorkerPrompt,
     buildCompareReviewPrompt,
+    ensureRunSettingsPanelOpen,
+    ensureAdvancedSettingsOpen,
+    setOutputLengthDom,
+    setTemperatureDom,
+    selectModelDom,
+    applyThinkingDom,
     applyRunSettingsProfileDom,
     installPassiveNetworkTelemetry,
     readDomTokenCount,

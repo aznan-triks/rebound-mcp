@@ -462,9 +462,16 @@ async function handleMessage(msg) {
 
     case 'UNDO_LAST': {
       const { projects } = await loadStore();
-      const target = msg.projectId
+      let target = msg.projectId
         ? projects.find(p => p.id === msg.projectId)
-        : projects.find(p => p.enabled && getRuntime(p.id).connected) || projects.find(p => p.enabled);
+        : null;
+      if (!target && msg.project) {
+        const resolved = resolveTargetProject(projects, msg.project);
+        if (resolved.project) target = resolved.project;
+      }
+      if (!target) {
+        target = projects.find(p => p.enabled && getRuntime(p.id).connected) || projects.find(p => p.enabled);
+      }
       if (!target) return { ok: false, error: 'No active project to undo.' };
       const res = await callProjectTool(target, 'undo_change', {}, true);
       return Object.assign({ project: target.name }, res);
@@ -519,6 +526,9 @@ async function handleMessage(msg) {
           args.idempotency_key = ReboundProtocol.buildIdempotencyKey(turnId, idx, call.tool, args);
         }
         const res = await callProjectTool(proj, call.tool, args, true);
+        const sub = (res.ok && (call.tool === 'batch' || call.tool === 'batch_read') && typeof ReboundProtocol.detectBatchSubErrors === 'function')
+          ? ReboundProtocol.detectBatchSubErrors(res.text || '')
+          : { subErrors: 0, subTotal: 0 };
         return {
           ok: res.ok,
           tool: call.tool,
@@ -526,6 +536,8 @@ async function handleMessage(msg) {
           ms: res.ms || 0,
           text: res.text || '',
           error: res.error || '',
+          subErrors: sub.subErrors,
+          subTotal: sub.subTotal,
           images: res.images || [],
         };
       };

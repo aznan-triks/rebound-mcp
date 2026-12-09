@@ -3,12 +3,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tokio::sync::Notify;
 
 use crate::config::{ProjectTask, RulesConfig};
 use crate::security::{
@@ -25,10 +27,18 @@ struct IdempotencyEntry {
     result: String,
 }
 
+#[derive(Debug)]
+pub enum IdempotencyAcquire {
+    Cached(String),
+    InFlight(Arc<Notify>),
+    Acquired,
+}
+
 #[derive(Debug, Default)]
 pub struct IdempotencyStore {
     order: VecDeque<String>,
     entries: HashMap<String, IdempotencyEntry>,
+    in_flight: HashMap<String, (String, String, Arc<Notify>)>,
 }
 
 impl IdempotencyStore {
@@ -52,6 +62,35 @@ impl IdempotencyStore {
             );
         }
         Ok(Some(entry.result.clone()))
+    }
+
+    pub fn begin_or_lookup(&mut self, key: &str, tool: &str, args_hash: &str) -> Result<IdempotencyAcquire> {
+        if let Some(cached) = self.lookup(key, tool, args_hash)? {
+            return Ok(IdempotencyAcquire::Cached(cached));
+        }
+        if let Some((in_tool, in_hash, notify)) = self.in_flight.get(key) {
+            if in_tool != tool || in_hash != args_hash {
+                bail!(
+                    "idempotency_key '{key}' is currently in flight for a different tool or arguments (original tool: '{in_tool}')"
+                );
+            }
+            return Ok(IdempotencyAcquire::InFlight(notify.clone()));
+        }
+        self.in_flight.insert(
+            key.to_string(),
+            (tool.to_string(), args_hash.to_string(), Arc::new(Notify::new())),
+        );
+        Ok(IdempotencyAcquire::Acquired)
+    }
+
+    pub fn finish(&mut self, key: &str, store_entry: Option<(String, String, String)>) {
+        let removed = self.in_flight.remove(key);
+        if let Some((tool, args_hash, result)) = store_entry {
+            self.store(key.to_string(), tool, args_hash, result);
+        }
+        if let Some((_, _, notify)) = removed {
+            notify.notify_waiters();
+        }
     }
 
     pub fn store(&mut self, key: String, tool: String, args_hash: String, result: String) {
@@ -676,6 +715,28 @@ mod tests {
         let a2 = json!({ "path": "a.txt", "content": "other" });
         let h2 = IdempotencyStore::compute_args_hash("write_file", &a2);
         assert!(store.lookup("k1", "write_file", &h2).is_err());
+    }
+
+    #[test]
+    fn idempotency_store_deduplicates_in_flight_calls_and_notifies_waiters() {
+        let mut store = IdempotencyStore::default();
+        let a = json!({ "calls": [{ "tool": "edit_file", "arguments": { "path": "a.txt" } }] });
+        let h = IdempotencyStore::compute_args_hash("batch", &a);
+        assert!(matches!(
+            store.begin_or_lookup("k-batch-1", "batch", &h).unwrap(),
+            IdempotencyAcquire::Acquired
+        ));
+        assert!(matches!(
+            store.begin_or_lookup("k-batch-1", "batch", &h).unwrap(),
+            IdempotencyAcquire::InFlight(_)
+        ));
+        let h_other = IdempotencyStore::compute_args_hash("batch", &json!({ "calls": [] }));
+        assert!(store.begin_or_lookup("k-batch-1", "batch", &h_other).is_err());
+        store.finish("k-batch-1", Some(("batch".into(), h.clone(), "OK".into())));
+        match store.begin_or_lookup("k-batch-1", "batch", &h).unwrap() {
+            IdempotencyAcquire::Cached(v) => assert_eq!(v, "OK"),
+            other => panic!("expected Cached, got {other:?}"),
+        }
     }
 
     #[test]

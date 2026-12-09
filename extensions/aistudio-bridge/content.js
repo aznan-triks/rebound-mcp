@@ -2,12 +2,57 @@
 (function () {
   'use strict';
 
-  if (window.__reboundAiStudioBridgeLoaded) return;
-  window.__reboundAiStudioBridgeLoaded = true;
+  const BRIDGE_VERSION = '3.25.0';
+  const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
+  const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
+  if (docRoot && docRoot.dataset) {
+    const existingOwner = docRoot.dataset.reboundAistudioOwner || '';
+    const existingTransport = docRoot.dataset.reboundAistudioTransport || '';
+    const existingVersion = docRoot.dataset.reboundAistudioVersion || '';
+    if (existingOwner && document.getElementById('rebound-aistudio-host')) {
+      // Direct CDP always takes precedence over the browser extension on the same tab to prevent duplicate execution.
+      if (existingTransport === 'cdp' && transportKind !== 'cdp') return;
+      if (existingTransport === transportKind && existingVersion === BRIDGE_VERSION) return;
+    }
+  }
+  if (
+    window.__reboundAiStudioBridgeLoaded &&
+    window.__reboundAiStudioBridgeVersion === BRIDGE_VERSION &&
+    window.__reboundAiStudioBridgeTransport === transportKind
+  ) {
+    return;
+  }
+  if (typeof window.__reboundAiStudioBridgeUnmount === 'function') {
+    try { window.__reboundAiStudioBridgeUnmount(); } catch { /* ignore */ }
+  }
 
   const P = window.ReboundProtocol;
   const PWR = window.ReboundAiStudioPower || null;
   if (!P) return;
+
+  const instanceId = `as_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+  try {
+    document.dispatchEvent(new CustomEvent('rebound-aistudio-takeover', {
+      detail: { instanceId, transport: transportKind, version: BRIDGE_VERSION },
+    }));
+  } catch { /* ignore */ }
+  if (docRoot && docRoot.dataset) {
+    docRoot.dataset.reboundAistudioOwner = instanceId;
+    docRoot.dataset.reboundAistudioTransport = transportKind;
+    docRoot.dataset.reboundAistudioVersion = BRIDGE_VERSION;
+  }
+  window.__reboundAiStudioBridgeLoaded = true;
+  window.__reboundAiStudioBridgeVersion = BRIDGE_VERSION;
+  window.__reboundAiStudioBridgeTransport = transportKind;
+
+  let dead = false;
+  function isOwnerActive() {
+    if (dead) return false;
+    if (docRoot && docRoot.dataset && docRoot.dataset.reboundAistudioOwner && docRoot.dataset.reboundAistudioOwner !== instanceId) {
+      return false;
+    }
+    return true;
+  }
 
   let bridgeState = {
     projects: [],
@@ -23,7 +68,9 @@
   let consecutiveAutoTurns = 0;
   let consecutiveSmoothTurns = 0;
   let activeProfileId = '';
+  let currentThinkingLevel = 'medium';
   let dynamicThinkingEnabled = false;
+  let lastOutputLength = 0;
   let liveTelemetry = { promptTokens: 0, outputTokens: 0, thoughtsTokens: 0, totalTokens: 0, contextWindow: 1048576, finishReason: '', model: '' };
   let lastReportedTelemetryAt = 0;
   let swarmTasksText = '';
@@ -41,17 +88,28 @@
   let refreshInFlight = null;
 
   const PRESET_SEL_STORAGE_KEY = 'rebound_aistudio_preset_projects_v1';
+  const PRESET_SEL_TAB_KEY = 'rebound_aistudio_tab_preset_v1';
+  const PROFILE_TAB_KEY = 'rebound_aistudio_tab_profile_v1';
   let selectedProjectIds = null; // null = default to all connected; Set<string> = explicit user subset
   let userClearedSelection = false;
 
   function loadSavedPresetSelection() {
     try {
-      const raw = localStorage.getItem(PRESET_SEL_STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (parsed && Array.isArray(parsed.ids)) {
-        selectedProjectIds = new Set(parsed.ids.map(String));
-        userClearedSelection = Boolean(parsed.cleared);
+      // Per-tab sessionStorage takes precedence so concurrent AI Studio tabs can target different projects independently.
+      const tabRaw = sessionStorage.getItem(PRESET_SEL_TAB_KEY);
+      const raw = tabRaw || localStorage.getItem(PRESET_SEL_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.ids)) {
+          selectedProjectIds = new Set(parsed.ids.map(String));
+          userClearedSelection = Boolean(parsed.cleared);
+        }
+      }
+      const savedProf = sessionStorage.getItem(PROFILE_TAB_KEY);
+      if (savedProf) {
+        activeProfileId = savedProf;
+        const pObj = PWR && typeof PWR.getAgentProfile === 'function' ? PWR.getAgentProfile(savedProf) : null;
+        if (pObj && pObj.thinking) currentThinkingLevel = pObj.thinking;
       }
     } catch {
       // ignore storage restrictions
@@ -61,12 +119,15 @@
   function savePresetSelection() {
     try {
       if (selectedProjectIds == null) {
+        sessionStorage.removeItem(PRESET_SEL_TAB_KEY);
         localStorage.removeItem(PRESET_SEL_STORAGE_KEY);
       } else {
-        localStorage.setItem(PRESET_SEL_STORAGE_KEY, JSON.stringify({
+        const serialized = JSON.stringify({
           ids: [...selectedProjectIds],
           cleared: userClearedSelection,
-        }));
+        });
+        sessionStorage.setItem(PRESET_SEL_TAB_KEY, serialized);
+        localStorage.setItem(PRESET_SEL_STORAGE_KEY, serialized);
       }
     } catch {
       // ignore storage restrictions
@@ -242,9 +303,12 @@
     '[aria-label*="R\u00e9flexion" i]',
     '[aria-label*="Pens\u00e9e" i]',
     'ms-code-block .code-block-header',
+    'ms-code-block header',
     '[class*="code-block-header"]',
     '[class*="code-header"]',
+    '[class*="code-block-language"]',
     '.code-block-decoration',
+    '.mat-mdc-button-touch-target',
     '.material-symbols-outlined',
     '.material-icons',
     'mat-icon',
@@ -259,6 +323,12 @@
     const clone = turnEl.cloneNode(true);
     clone.querySelectorAll(STRIP_TURN_CHROME_QUERY).forEach(n => n.remove());
     clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+    clone.querySelectorAll('pre').forEach(pre => {
+      if (pre.parentNode) {
+        pre.parentNode.insertBefore(document.createTextNode('\n'), pre);
+        pre.parentNode.insertBefore(document.createTextNode('\n'), pre.nextSibling);
+      }
+    });
     return (clone.textContent || '').trim();
   }
 
@@ -1342,6 +1412,10 @@
     const res = await PWR.applyRunSettingsProfileDom(document, profileId);
     if (res && res.ok) {
       activeProfileId = res.profile;
+      const pObj = typeof PWR.getAgentProfile === 'function' ? PWR.getAgentProfile(res.profile) : null;
+      if (pObj && pObj.thinking) currentThinkingLevel = pObj.thinking;
+      if (res.outputLength) lastOutputLength = res.outputLength;
+      try { sessionStorage.setItem(PROFILE_TAB_KEY, activeProfileId); } catch { /* ignore */ }
       const summary = res.applied.length ? res.applied.join(', ') : 'Open Run Settings panel to apply toggles';
       showToast(`Profile "${res.label}": ${summary}`, false);
       addLog({ kind: 'info', label: `Profile: ${res.label}`, ok: true });
@@ -1349,6 +1423,20 @@
       return true;
     }
     showToast((res && res.error) || 'Failed to apply profile.', true);
+    return false;
+  }
+
+  async function maximizeOutputLength() {
+    if (!PWR || typeof PWR.setOutputLengthDom !== 'function') return false;
+    const res = await PWR.setOutputLengthDom(document, 'max');
+    if (res && res.ok) {
+      lastOutputLength = res.value;
+      showToast(`Output length set to max (${res.value.toLocaleString('en-US')} tokens).`, false);
+      addLog({ kind: 'info', label: `Output length -> ${res.value}`, ok: true });
+      renderUI();
+      return true;
+    }
+    showToast('Open Run Settings -> Advanced settings to set Output length.', true);
     return false;
   }
 
@@ -1455,7 +1543,7 @@
   }
 
   async function executeAndReply(calls, turnId, turnSig) {
-    if (executing) return;
+    if (!isOwnerActive() || executing) return;
     executing = true;
     aborted = false;
     pendingManual = null;
@@ -1475,6 +1563,7 @@
       }
 
       const resp = await sendBg({ type: 'EXECUTE_CALLS', calls: routedCalls, turnId });
+      if (!isOwnerActive()) return;
       if (aborted) {
         addLog({ kind: 'info', label: 'Stopped by user before replying', ok: false });
         return;
@@ -1487,36 +1576,49 @@
 
       const resultsList = resp.results || [];
       let hadError = false;
+      let hadSubError = false;
       for (const r of resultsList) {
+        const subErr = Number(r.subErrors || 0) || 0;
+        const subTot = Number(r.subTotal || 0) || 0;
         if (!r.ok) hadError = true;
+        if (subErr > 0) {
+          hadSubError = true;
+          hadError = true;
+        }
         addLog({
           kind: 'tool',
-          label: `${r.project ? r.project + ':' : ''}${r.tool}`,
+          label: `${r.project ? r.project + ':' : ''}${r.tool}${subErr > 0 ? ` (${subErr}/${subTot} err)` : ''}`,
           ms: r.ms,
-          ok: r.ok,
-          detail: r.ok ? '' : (r.error || '').slice(0, 90),
+          ok: Boolean(r.ok && subErr === 0),
+          detail: r.ok ? (subErr > 0 ? 'partial batch error' : '') : (r.error || '').slice(0, 90),
         });
       }
 
       const hadParseError = calls.some(c => !c || !c.valid);
-      if (hadError || hadParseError) {
+      if (hadError || hadSubError || hadParseError) {
         consecutiveSmoothTurns = 0;
       } else {
         consecutiveSmoothTurns += 1;
       }
       if (dynamicThinkingEnabled && PWR && typeof PWR.suggestThinkingLevel === 'function') {
-        const curProf = PWR.getAgentProfile(activeProfileId);
         const suggestion = PWR.suggestThinkingLevel({
-          currentLevel: curProf ? curProf.thinking : 'medium',
+          currentLevel: currentThinkingLevel,
           hadToolError: hadError,
+          hadSubError,
           hadParseError,
           finishReason: liveTelemetry.finishReason,
           consecutiveSmoothTurns,
         });
-        if (suggestion.changed) {
-          const targetId = suggestion.level === 'high' ? 'architect' : suggestion.level === 'low' ? 'fast_exec' : 'analyst';
-          await PWR.applyRunSettingsProfileDom(document, targetId);
-          activeProfileId = targetId;
+        if (suggestion.boostMaxOutput && typeof PWR.setOutputLengthDom === 'function') {
+          const outRes = await PWR.setOutputLengthDom(document, 'max');
+          if (outRes && outRes.ok) {
+            lastOutputLength = outRes.value;
+            addLog({ kind: 'info', label: `Max output -> ${outRes.value} (MAX_TOKENS)`, ok: true });
+          }
+        }
+        if (suggestion.changed && typeof PWR.applyThinkingDom === 'function') {
+          await PWR.applyThinkingDom(document, suggestion.level, suggestion.budget);
+          currentThinkingLevel = suggestion.level;
           addLog({ kind: 'info', label: `Dynamic thinking -> ${suggestion.level} (${suggestion.reason})`, ok: true });
         }
       }
@@ -1566,6 +1668,7 @@
   }
 
   async function scanLatestTurn() {
+    if (!isOwnerActive()) return;
     if (location.href !== lastUrl) {
       const prevUrl = lastUrl;
       lastUrl = location.href;
@@ -1744,16 +1847,17 @@
   }
 
   // Reset consecutive auto-turn counter when the user manually types/sends a message.
-  document.addEventListener('keydown', ev => {
+  const onDocKeydown = ev => {
+    if (!isOwnerActive()) return;
     if (ev.isTrusted && !executing && (ev.key === 'Enter')) {
       if (ev.target === host || (ev.target && host.contains(ev.target))) return;
       consecutiveAutoTurns = 0;
       aborted = false;
       runawayStoppedTurn = -1;
     }
-  }, true);
-
-  document.addEventListener('click', ev => {
+  };
+  const onDocClick = ev => {
+    if (!isOwnerActive()) return;
     if (ev.isTrusted && !executing) {
       const runBtn = ev.target && ev.target.closest && ev.target.closest('ms-run-button, button.run-button');
       if (runBtn) {
@@ -1762,13 +1866,19 @@
         runawayStoppedTurn = -1;
       }
     }
-  }, true);
+  };
+  document.addEventListener('keydown', onDocKeydown, true);
+  document.addEventListener('click', onDocClick, true);
 
   // ---- Shadow DOM Floating Cockpit UI ----
 
   const host = document.createElement('div');
   host.id = 'rebound-aistudio-host';
   function mountHost() {
+    if (!isOwnerActive()) return;
+    document.querySelectorAll('#rebound-aistudio-host').forEach(el => {
+      if (el !== host) el.remove();
+    });
     if (host.isConnected) return;
     const root = document.documentElement || document.body;
     if (root) root.appendChild(host);
@@ -2327,7 +2437,8 @@
       disabled: !connectedProjects.length,
     });
     bUndo.addEventListener('click', async () => {
-      const r = await sendBg({ type: 'UNDO_LAST' });
+      const targetProj = resolveDefaultProjectName();
+      const r = await sendBg({ type: 'UNDO_LAST', project: targetProj || undefined });
       if (r && r.ok) {
         showToast('Undid last change in ' + (r.project || 'project') + '.', false);
         addLog({ kind: 'info', label: 'undo_change (' + (r.project || '') + ')', ok: true });
@@ -2409,11 +2520,11 @@
         renderUI();
       });
       const dynTxt = document.createElement('span');
-      dynTxt.textContent = 'Dynamic Thinking (boost on error, lower on smooth edits)';
+      dynTxt.textContent = `Dynamic Thinking (${currentThinkingLevel}, isolated from tools) + auto Max Output`;
       dynRow.append(dynCb, dynTxt);
       pwrCard.append(dynRow);
 
-      // Core Power Actions: Native FC, Repo Context Pack, Studio Media, Branch Handoff, Build Sync
+      // Core Power Actions: Max Output, Native FC, Repo Context Pack, Studio Media, Branch Handoff, Build Sync
       const actGrid = document.createElement('div');
       actGrid.className = 'act-grid';
       const mkAct = (label, title, disabled, fn) => {
@@ -2422,6 +2533,12 @@
         return b;
       };
       actGrid.append(
+        mkAct(
+          lastOutputLength ? `Max Output (${Math.round(lastOutputLength / 1024)}k)` : 'Max Output',
+          'Auto-open Advanced settings and set AI Studio Output length to the active model maximum (e.g. 65536)',
+          false,
+          () => maximizeOutputLength()
+        ),
         mkAct('Sync Native FC', 'Push Gemini Function Calling JSON declarations into AI Studio', !selectedProjects.length, () => syncNativeFunctionDeclarations()),
         mkAct('Context Pack', 'Generate secret-free repo digest (.md) & attach to composer', !selectedProjects.length, () => attachRepoContextPack()),
         mkAct('Studio Media', 'Attach latest Rebound Studio H.264 video or capture', false, () => attachLatestStudioMedia()),
@@ -2648,14 +2765,19 @@
       setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 1500);
     }
 
-    window.addEventListener('focus', () => {
+    const onWinFocus = () => {
+      if (!isOwnerActive()) return;
       refreshBridgeState(false).catch(() => {});
-    });
-    document.addEventListener('visibilitychange', () => {
+    };
+    const onVisChange = () => {
+      if (!isOwnerActive()) return;
       if (!document.hidden) refreshBridgeState(false).catch(() => {});
-    });
+    };
+    window.addEventListener('focus', onWinFocus);
+    document.addEventListener('visibilitychange', onVisChange);
 
     const observer = new MutationObserver(muts => {
+      if (!isOwnerActive()) return;
       if (muts.every(m => m.target && host.contains(m.target))) return;
       if (scanTimer) clearTimeout(scanTimer);
       scanTimer = setTimeout(() => { scanLatestTurn().catch(() => {}); }, 120);
@@ -2665,9 +2787,14 @@
       observer.observe(observeTarget, { childList: true, subtree: true, characterData: true });
     }
 
+    let unsubCdpTick = () => {};
     // Host-driven unthrottled CDP tick keeps background AI Studio tabs alive without bringing them to the front.
     if (typeof window.__reboundOnCdpTick === 'function') {
-      window.__reboundOnCdpTick(() => {
+      unsubCdpTick = window.__reboundOnCdpTick(() => {
+        if (!isOwnerActive()) {
+          unmountSelf();
+          return;
+        }
         mountHost();
         if (Date.now() - lastStateRefreshAt >= 15000) {
           refreshBridgeState(false).catch(() => {});
@@ -2677,10 +2804,50 @@
     }
 
     // Light fallback interval for route transitions & host re-mount
-    setInterval(() => {
+    const fallbackInterval = setInterval(() => {
+      if (!isOwnerActive()) {
+        unmountSelf();
+        return;
+      }
       mountHost();
       scanLatestTurn().catch(() => {});
     }, 1500);
+
+    const onTakeover = ev => {
+      const det = ev && ev.detail;
+      if (!det || det.instanceId === instanceId) return;
+      // Direct CDP always wins over extension; same transport newer mount also replaces cleanly.
+      if (det.transport === 'cdp' || det.transport === transportKind) {
+        unmountSelf();
+      }
+    };
+    document.addEventListener('rebound-aistudio-takeover', onTakeover);
+
+    function unmountSelf() {
+      if (dead) return;
+      dead = true;
+      aborted = true;
+      try { unsubCdpTick(); } catch { /* ignore */ }
+      if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
+      if (stabilityTimer) { clearTimeout(stabilityTimer); stabilityTimer = null; }
+      if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+      clearInterval(fallbackInterval);
+      observer.disconnect();
+      window.removeEventListener('focus', onWinFocus);
+      document.removeEventListener('visibilitychange', onVisChange);
+      document.removeEventListener('keydown', onDocKeydown, true);
+      document.removeEventListener('click', onDocClick, true);
+      document.removeEventListener('rebound-aistudio-takeover', onTakeover);
+      if (host.isConnected) host.remove();
+      if (docRoot && docRoot.dataset && docRoot.dataset.reboundAistudioOwner === instanceId) {
+        delete docRoot.dataset.reboundAistudioOwner;
+        delete docRoot.dataset.reboundAistudioTransport;
+        delete docRoot.dataset.reboundAistudioVersion;
+      }
+      window.__reboundAiStudioBridgeLoaded = false;
+    }
+
+    window.__reboundAiStudioBridgeUnmount = unmountSelf;
   }
 
   init().catch(() => {});

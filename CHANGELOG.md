@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.25.0] - 2026-12-09
+
+### Added & Improved
+
+**Plain words**:
+- **AI Studio Bridge Reliability & Multi-Tab Concurrency Overhaul (Based on Real Session Audit)**:
+  - **Zero Duplicate Execution (Cross-World Lock + In-Flight `batch` Idempotency)**: added a shared DOM takeover lock between the native CDP bridge and the Chrome extension (CDP takes priority and cleanly unmounts the extension on the same tab), plus server-side in-flight deduplication and `idempotency_key` support for `batch` so rapid duplicate submissions wait for and reuse the first execution instead of double-applying edits.
+  - **Markdown-Proof JSON Tool Calls**: system instructions now wrap `<rebound_call>` JSON inside a ` ```json ` code fence so AI Studio's Markdown renderer never strips backslashes, escaped quotes, underscores, asterisks, or backticks (with full backward compatibility for raw JSON).
+  - **True Multi-Tab Concurrency (AI Studio & Gemini Web)**: `EXECUTE_CALLS` and `GET_AUTOCONTINUE_GROUND_TRUTH` run without holding the shared bridge mutex during HTTP I/O, every AI Studio tab gets its own isolated MCP session and per-tab project preset (`sessionStorage`), and live discovery attaches newly opened AI Studio / Gemini Web tabs automatically.
+  - **Cleaner, Larger Tool Results (220k Budget, Line Hints, ANSI Strip & `partial_error`)**: raised the `<rebound_results>` budget from 120k to 220k chars, stripped raw ANSI terminal escape codes, snapped truncations to line boundaries with exact `read_file(offset=..., limit=...)` hints, and surfaced sub-call failures inside `batch` as `status="partial_error" errors="k/n"`.
+- **AI Studio Power Suite Profiles & Output Length Control**:
+  - **5 Task-Focused Profiles**: replaced the old 4 presets with **Architect**, **Deep Code**, **Fast Exec**, **Debug / Audit** (backward-compatible `analyst` alias), and **Multimodal**.
+  - **Real Output Length, Temperature & Model Automation**: profiles now auto-open Run Settings & Advanced Settings when collapsed and configure **Model**, **Thinking**, **Temperature**, **Output length** (clamped to the active model's real DOM maximum, e.g. 65 536 or 8 192), and tool toggles, alongside a 1-click **Max Output** button.
+  - **Isolated Dynamic Thinking + `MAX_TOKENS` Recovery**: Dynamic Thinking now adjusts only Thinking level/budget without ever flipping Google Search / URL Context / Code Execution, reacts to `partial_error` batch failures, and automatically boosts Output length to max when `MAX_TOKENS` is hit.
+
+**Technical**:
+- Updated `rust/src/harness.rs` (`IdempotencyAcquire`, `IdempotencyStore::begin_or_lookup` / `finish`) and `rust/src/tools.rs` (`batch` added to `IDEMPOTENT_TOOLS` + RAII in-flight deduplication guard in `execute_tool_rich`).
+- Updated `rust/src/aistudio.rs` (`TabSessionMode` per-tab MCP sessions + `cleanup_tab`, unlocked `execute_calls_concurrent` & `handle_ground_truth_unlocked`, unconditional `Target.setDiscoverTargets`, `strip_ansi_codes`, `detect_batch_sub_errors`, line-aware `truncate_smart`, 220k `format_tool_results_xml` with `partial_error`, per-tab `UNDO_LAST` project routing, and Rust unit tests).
+- Updated `extensions/aistudio-bridge/protocol.js` (fenced ` ```json ` system instructions, `batch` idempotency, `stripAnsiCodes`, `detectBatchSubErrors`, line-aware `truncateSmart`, 220k `formatToolResults`), `power.js` (5 profiles + `PROFILE_ALIASES`, `clampSettingValue`, `ensureRunSettingsPanelOpen`, `ensureAdvancedSettingsOpen`, `setOutputLengthDom`, `setTemperatureDom`, `selectModelDom`, isolated `applyThinkingDom`, `boostMaxOutput` in `suggestThinkingLevel`), `content.js` (cross-world `rebound-aistudio-takeover` lock, per-tab `sessionStorage` preset/profile state, **Max Output** button, isolated Dynamic Thinking, `partial_error` logging), `background.js`, `autocontinue.js`, `manifest.json`, `README.md`, and `test-aistudio-bridge.js`.
+
 ## [3.24.0] - 2026-12-09
 
 ### Added & Improved

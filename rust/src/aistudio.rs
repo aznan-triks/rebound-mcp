@@ -229,6 +229,7 @@ const WRITE_TOOLS: &[&str] = &[
 ];
 
 const IDEMPOTENT_TOOLS: &[&str] = &[
+    "batch",
     "write_file",
     "write_files",
     "edit_file",
@@ -1431,6 +1432,13 @@ impl Default for BridgeSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabSessionMode {
+    Override,
+    TabDedicated,
+    Shared,
+}
+
 struct LocalMcpBridge {
     client: reqwest::Client,
     projects: HashMap<String, ConnectedProject>,
@@ -1438,6 +1446,8 @@ struct LocalMcpBridge {
     settings: BridgeSettings,
     rpc_seq: Arc<AtomicU64>,
     last_synced_title: String,
+    tab_synced_titles: HashMap<(String, String), String>,
+    tab_sessions: HashMap<(String, String), String>,
     last_refresh_at: Option<Instant>,
     total_calls: Arc<AtomicU64>,
     status: Option<Arc<Mutex<AiStudioStatus>>>,
@@ -1569,6 +1579,8 @@ impl LocalMcpBridge {
             settings: BridgeSettings::default(),
             rpc_seq: Arc::new(AtomicU64::new(1)),
             last_synced_title: String::new(),
+            tab_synced_titles: HashMap::new(),
+            tab_sessions: HashMap::new(),
             last_refresh_at: None,
             total_calls,
             status,
@@ -1577,36 +1589,57 @@ impl LocalMcpBridge {
         }
     }
 
-    fn effective_session_id(&self, cdp_sid: &str, proj_id: &str) -> (String, bool) {
+    fn cleanup_tab(&mut self, cdp_sid: &str) {
+        if cdp_sid.is_empty() {
+            return;
+        }
+        self.tab_sessions.retain(|(tab, _), _| tab != cdp_sid);
+        self.tab_synced_titles.retain(|(tab, _), _| tab != cdp_sid);
+    }
+
+    fn effective_session_id(&self, cdp_sid: &str, proj_id: &str) -> (String, TabSessionMode) {
         if !cdp_sid.is_empty() {
             if let Ok(map) = self.tab_session_overrides.lock() {
                 if let Some((bound_pid, bound_sid)) = map.get(cdp_sid) {
                     if bound_pid == proj_id && !bound_sid.is_empty() {
-                        return (bound_sid.clone(), true);
+                        return (bound_sid.clone(), TabSessionMode::Override);
                     }
                 }
             }
+            let dedicated = self
+                .tab_sessions
+                .get(&(cdp_sid.to_string(), proj_id.to_string()))
+                .cloned()
+                .unwrap_or_default();
+            return (dedicated, TabSessionMode::TabDedicated);
         }
         let shared = self
             .projects
             .get(proj_id)
             .map(|p| p.session_id.clone())
             .unwrap_or_default();
-        (shared, false)
+        (shared, TabSessionMode::Shared)
     }
 
-    fn update_session_id(&mut self, cdp_sid: &str, proj_id: &str, is_override: bool, new_sid: String) {
+    fn update_session_id(&mut self, cdp_sid: &str, proj_id: &str, mode: TabSessionMode, new_sid: String) {
         if new_sid.is_empty() {
             return;
         }
-        if is_override && !cdp_sid.is_empty() {
-            if let Ok(mut map) = self.tab_session_overrides.lock() {
-                map.insert(cdp_sid.to_string(), (proj_id.to_string(), new_sid));
+        match mode {
+            TabSessionMode::Override if !cdp_sid.is_empty() => {
+                if let Ok(mut map) = self.tab_session_overrides.lock() {
+                    map.insert(cdp_sid.to_string(), (proj_id.to_string(), new_sid));
+                }
             }
-            return;
-        }
-        if let Some(p) = self.projects.get_mut(proj_id) {
-            p.session_id = new_sid;
+            TabSessionMode::TabDedicated if !cdp_sid.is_empty() => {
+                self.tab_sessions
+                    .insert((cdp_sid.to_string(), proj_id.to_string()), new_sid);
+            }
+            _ => {
+                if let Some(p) = self.projects.get_mut(proj_id) {
+                    p.session_id = new_sid;
+                }
+            }
         }
     }
 
@@ -1846,7 +1879,15 @@ impl LocalMcpBridge {
             }
             None => return (false, 0, String::new(), "Project not found".to_string(), Vec::new()),
         };
-        let (sid, is_override) = self.effective_session_id(cdp_sid, proj_id);
+        let (mut sid, sess_mode) = self.effective_session_id(cdp_sid, proj_id);
+        if sid.is_empty() && sess_mode == TabSessionMode::TabDedicated {
+            if let Ok((new_sid, _, _)) =
+                connect_project_http(self.client.clone(), self.rpc_seq.clone(), url.clone()).await
+            {
+                self.update_session_id(cdp_sid, proj_id, sess_mode, new_sid.clone());
+                sid = new_sid;
+            }
+        }
 
         let call_id = self.rpc_seq.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
@@ -1867,10 +1908,10 @@ impl LocalMcpBridge {
                 // Never replay a write/batch call after a timeout (it may still be executing on the server).
                 if is_timeout && is_write {
                     Err(first_err)
-                } else if is_override {
+                } else if sess_mode != TabSessionMode::Shared {
                     match connect_project_http(self.client.clone(), self.rpc_seq.clone(), url.clone()).await {
                         Ok((sid2, _, _)) => {
-                            self.update_session_id(cdp_sid, proj_id, true, sid2.clone());
+                            self.update_session_id(cdp_sid, proj_id, sess_mode, sid2.clone());
                             self.mcp_post(&url, payload, &sid2).await
                         }
                         Err(e) => Err(e),
@@ -1888,7 +1929,7 @@ impl LocalMcpBridge {
         match res {
             Ok((next_sid, body)) => {
                 if !next_sid.is_empty() {
-                    self.update_session_id(cdp_sid, proj_id, is_override, next_sid);
+                    self.update_session_id(cdp_sid, proj_id, sess_mode, next_sid);
                 }
                 if let Some(err) = body.get("error") {
                     let msg = sanitize_mcp_error(err["message"].as_str().unwrap_or("MCP error"));
@@ -2079,9 +2120,9 @@ impl LocalMcpBridge {
             "SET_CHAT_TITLE" => {
                 let title = msg["title"].as_str().unwrap_or("").trim().chars().take(80).collect::<String>();
                 let req_proj = msg["project"].as_str().unwrap_or("").trim().to_ascii_lowercase();
-                if !title.is_empty() && title != self.last_synced_title {
-                    self.last_synced_title = title.clone();
-                    let targets: Vec<(String, String)> = self
+                if !title.is_empty() {
+                    let mut targets: Vec<(String, String, String, TabSessionMode)> = Vec::new();
+                    let matching: Vec<(String, String)> = self
                         .projects
                         .values()
                         .filter(|p| {
@@ -2090,15 +2131,35 @@ impl LocalMcpBridge {
                                 && (req_proj.is_empty() || p.name.to_ascii_lowercase() == req_proj)
                                 && p.tools.iter().any(|t| t["name"] == "set_session_title")
                         })
-                        .map(|p| (p.url.clone(), p.session_id.clone()))
+                        .map(|p| (p.id.clone(), p.url.clone()))
                         .collect();
+                    for (pid, url) in matching {
+                        let key = (cdp_sid.to_string(), pid.clone());
+                        let already = if !cdp_sid.is_empty() {
+                            self.tab_synced_titles.get(&key).map(|s| s == &title).unwrap_or(false)
+                        } else {
+                            self.last_synced_title == title
+                        };
+                        if already {
+                            continue;
+                        }
+                        if !cdp_sid.is_empty() {
+                            self.tab_synced_titles.insert(key, title.clone());
+                        } else {
+                            self.last_synced_title = title.clone();
+                        }
+                        let (sid, sess_mode) = self.effective_session_id(cdp_sid, &pid);
+                        if !sid.is_empty() {
+                            targets.push((pid, url, sid, sess_mode));
+                        }
+                    }
                     // Fire-and-forget in background so title sync never stalls tool execution.
                     if !targets.is_empty() {
                         let client = self.client.clone();
                         let seq = self.rpc_seq.clone();
                         tokio::spawn(async move {
                             let mut set = tokio::task::JoinSet::new();
-                            for (url, sid) in targets {
+                            for (_pid, url, sid, _mode) in targets {
                                 let c = client.clone();
                                 let id = seq.fetch_add(1, Ordering::Relaxed);
                                 let t = title.clone();
@@ -2125,7 +2186,14 @@ impl LocalMcpBridge {
                 let target = msg
                     .get("projectId")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
                     .map(str::to_string)
+                    .or_else(|| {
+                        msg.get("project")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .and_then(|name| self.resolve_project_id(name).ok().map(|(pid, _)| pid))
+                    })
                     .or_else(|| {
                         self.projects
                             .values()
@@ -2445,7 +2513,7 @@ impl LocalMcpBridge {
                         }
                     }
 
-                    let mut join_set: tokio::task::JoinSet<(usize, String, bool, Option<String>, Value, Vec<Value>)> =
+                    let mut join_set: tokio::task::JoinSet<(usize, String, TabSessionMode, Option<String>, Value, Vec<Value>)> =
                         tokio::task::JoinSet::new();
                     for (idx, pid, pname, tool, args) in prepared {
                         let Some((url, connected, last_err)) = self
@@ -2466,7 +2534,7 @@ impl LocalMcpBridge {
                             ));
                             continue;
                         };
-                        let (sid, is_override) = self.effective_session_id(cdp_sid, &pid);
+                        let (sid, sess_mode) = self.effective_session_id(cdp_sid, &pid);
                         if !connected {
                             slots[idx] = Some((
                                 json!({
@@ -2485,92 +2553,26 @@ impl LocalMcpBridge {
                         let seq = self.rpc_seq.clone();
                         let total_calls = self.total_calls.clone();
                         join_set.spawn(async move {
-                            let t0 = Instant::now();
-                            let call_id = seq.fetch_add(1, Ordering::Relaxed);
-                            let payload = json!({
-                                "jsonrpc": "2.0",
-                                "id": call_id,
-                                "method": "tools/call",
-                                "params": {
-                                    "name": tool,
-                                    "arguments": args,
-                                }
-                            });
-                            let res = match mcp_post_with_client(&client, &url, payload.clone(), &sid).await {
-                                Ok(v) => Ok(v),
-                                Err(_) => {
-                                    match connect_project_http(client.clone(), seq.clone(), url.clone()).await {
-                                        Ok((sid2, _, _)) => mcp_post_with_client(&client, &url, payload, &sid2).await,
-                                        Err(e) => Err(e),
-                                    }
-                                }
-                            };
-                            let ms = t0.elapsed().as_millis() as u64;
-                            total_calls.fetch_add(1, Ordering::Relaxed);
-                            match res {
-                                Ok((next_sid, body)) => {
-                                    let new_sid = if next_sid.is_empty() { None } else { Some(next_sid) };
-                                    if let Some(err) = body.get("error") {
-                                        let msg = err["message"].as_str().unwrap_or("MCP error").to_string();
-                                        return (
-                                            idx,
-                                            pid,
-                                            is_override,
-                                            new_sid,
-                                            json!({
-                                                "ok": false,
-                                                "tool": tool,
-                                                "project": pname,
-                                                "ms": ms,
-                                                "text": "",
-                                                "error": msg,
-                                            }),
-                                            Vec::new(),
-                                        );
-                                    }
-                                    let result_obj = &body["result"];
-                                    let is_err = result_obj["isError"].as_bool().unwrap_or(false);
-                                    let text = extract_mcp_text(result_obj);
-                                    let imgs = if is_err { Vec::new() } else { extract_mcp_images(result_obj) };
-                                    (
-                                        idx,
-                                        pid,
-                                        is_override,
-                                        new_sid,
-                                        json!({
-                                            "ok": !is_err,
-                                            "tool": tool,
-                                            "project": pname,
-                                            "ms": ms,
-                                            "text": if is_err { "" } else { text.as_str() },
-                                            "error": if is_err { text.as_str() } else { "" },
-                                        }),
-                                        imgs,
-                                    )
-                                }
-                                Err(e) => (
-                                    idx,
-                                    pid,
-                                    is_override,
-                                    None,
-                                    json!({
-                                        "ok": false,
-                                        "tool": tool,
-                                        "project": pname,
-                                        "ms": ms,
-                                        "text": "",
-                                        "error": sanitize_mcp_error(&e.to_string()),
-                                    }),
-                                    Vec::new(),
-                                ),
-                            }
+                            let (new_sid, val, imgs) = run_single_mcp_call_unlocked(
+                                client,
+                                seq,
+                                total_calls,
+                                url,
+                                sid,
+                                sess_mode,
+                                pname,
+                                tool,
+                                args,
+                            )
+                            .await;
+                            (idx, pid, sess_mode, new_sid, val, imgs)
                         });
                     }
 
                     while let Some(joined) = join_set.join_next().await {
-                        if let Ok((idx, pid, is_override, new_sid, val, imgs)) = joined {
+                        if let Ok((idx, pid, sess_mode, new_sid, val, imgs)) = joined {
                             if let Some(ns) = new_sid {
-                                self.update_session_id(cdp_sid, &pid, is_override, ns);
+                                self.update_session_id(cdp_sid, &pid, sess_mode, ns);
                             }
                             slots[idx] = Some((val, imgs));
                         }
@@ -2612,11 +2614,16 @@ impl LocalMcpBridge {
                         let mut args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
                         if let Some(obj) = args.as_object_mut() {
                             if IDEMPOTENT_TOOLS.contains(&tool.as_str()) && !obj.contains_key("idempotency_key") {
-                                let key = format!("aistudio-cdp-{turn_id}-{idx}");
+                                let key = format!("aistudio-{turn_id}-{idx}");
                                 obj.insert("idempotency_key".to_string(), Value::String(key));
                             }
                         }
                         let (ok, ms, text, error, imgs) = self.call_tool_rich_for_tab(cdp_sid, &pid, &tool, args).await;
+                        let (sub_errors, sub_total) = if ok && (tool == "batch" || tool == "batch_read") {
+                            detect_batch_sub_errors(&text)
+                        } else {
+                            (0, 0)
+                        };
                         images.extend(imgs);
                         results.push(json!({
                             "ok": ok,
@@ -2625,6 +2632,8 @@ impl LocalMcpBridge {
                             "ms": ms,
                             "text": text,
                             "error": error,
+                            "subErrors": sub_errors,
+                            "subTotal": sub_total,
                         }));
                     }
                 }
@@ -2635,6 +2644,371 @@ impl LocalMcpBridge {
             _ => json!({ "ok": false, "error": format!("Unknown message type: {kind}") }),
         }
     }
+}
+
+async fn handle_ground_truth_unlocked(client: reqwest::Client) -> Value {
+    let records = LocalMcpBridge::list_live_admin_records();
+    let projects_meta: Vec<Value> = records
+        .iter()
+        .map(|rec| {
+            let name = Path::new(&rec.project)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("project")
+                .to_string();
+            let icon_url = crate::icon::project_icon_data_url_or_default(Path::new(&rec.project));
+            json!({
+                "name": name,
+                "folder": rec.project,
+                "port": rec.port,
+                "iconDataUrl": icon_url,
+            })
+        })
+        .collect();
+    let endpoints: Vec<(String, String)> = records
+        .into_iter()
+        .map(|rec| (loopback_url(rec.port, "/api/dashboard"), rec.admin))
+        .collect();
+    let mut gt = fetch_autocontinue_ground_truth(&client, endpoints).await;
+    if let Some(obj) = gt.as_object_mut() {
+        obj.insert("projects".to_string(), Value::Array(projects_meta));
+        obj.insert(
+            "defaultIconDataUrl".to_string(),
+            Value::String(crate::icon::default_icon_data_url()),
+        );
+    }
+    json!({ "ok": true, "groundTruth": gt })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_single_mcp_call_unlocked(
+    client: reqwest::Client,
+    seq: Arc<AtomicU64>,
+    total_calls: Arc<AtomicU64>,
+    url: String,
+    mut sid: String,
+    sess_mode: TabSessionMode,
+    pname: String,
+    tool: String,
+    args: Value,
+) -> (Option<String>, Value, Vec<Value>) {
+    let t0 = Instant::now();
+    let mut updated_sid: Option<String> = None;
+    if sid.is_empty() && sess_mode == TabSessionMode::TabDedicated {
+        if let Ok((fresh_sid, _, _)) =
+            connect_project_http(client.clone(), seq.clone(), url.clone()).await
+        {
+            updated_sid = Some(fresh_sid.clone());
+            sid = fresh_sid;
+        }
+    }
+    let call_id = seq.fetch_add(1, Ordering::Relaxed);
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": call_id,
+        "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": args,
+        }
+    });
+    let res = match mcp_post_with_client(&client, &url, payload.clone(), &sid).await {
+        Ok(v) => Ok(v),
+        Err(first_err) => {
+            let err_txt = format!("{first_err:#}").to_ascii_lowercase();
+            let is_timeout = err_txt.contains("timed out") || err_txt.contains("timeout");
+            let is_write = WRITE_TOOLS.contains(&tool.as_str());
+            if is_timeout && is_write {
+                Err(first_err)
+            } else {
+                match connect_project_http(client.clone(), seq.clone(), url.clone()).await {
+                    Ok((sid2, _, _)) => {
+                        updated_sid = Some(sid2.clone());
+                        mcp_post_with_client(&client, &url, payload, &sid2).await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    };
+    let ms = t0.elapsed().as_millis() as u64;
+    total_calls.fetch_add(1, Ordering::Relaxed);
+    match res {
+        Ok((next_sid, body)) => {
+            if !next_sid.is_empty() {
+                updated_sid = Some(next_sid);
+            }
+            if let Some(err) = body.get("error") {
+                let msg = sanitize_mcp_error(err["message"].as_str().unwrap_or("MCP error"));
+                return (
+                    updated_sid,
+                    json!({
+                        "ok": false,
+                        "tool": tool,
+                        "project": pname,
+                        "ms": ms,
+                        "text": "",
+                        "error": msg,
+                    }),
+                    Vec::new(),
+                );
+            }
+            let result_obj = &body["result"];
+            let is_err = result_obj["isError"].as_bool().unwrap_or(false);
+            let text = extract_mcp_text(result_obj);
+            let imgs = if is_err {
+                Vec::new()
+            } else {
+                extract_mcp_images(result_obj)
+            };
+            let (sub_errors, sub_total) = if !is_err && (tool == "batch" || tool == "batch_read") {
+                detect_batch_sub_errors(&text)
+            } else {
+                (0, 0)
+            };
+            (
+                updated_sid,
+                json!({
+                    "ok": !is_err,
+                    "tool": tool,
+                    "project": pname,
+                    "ms": ms,
+                    "text": if is_err { "" } else { text.as_str() },
+                    "error": if is_err { sanitize_mcp_error(&text) } else { String::new() },
+                    "subErrors": sub_errors,
+                    "subTotal": sub_total,
+                }),
+                imgs,
+            )
+        }
+        Err(e) => (
+            updated_sid,
+            json!({
+                "ok": false,
+                "tool": tool,
+                "project": pname,
+                "ms": ms,
+                "text": "",
+                "error": sanitize_mcp_error(&e.to_string()),
+            }),
+            Vec::new(),
+        ),
+    }
+}
+
+/// Runs `EXECUTE_CALLS` without holding `bridge.lock()` during MCP HTTP I/O so multiple
+/// AI Studio & Gemini Web tabs execute concurrently without blocking each other.
+async fn execute_calls_concurrent(
+    bridge: Arc<tokio::sync::Mutex<LocalMcpBridge>>,
+    cdp_sid: String,
+    msg: Value,
+) -> Value {
+    struct PreparedCall {
+        idx: usize,
+        pid: String,
+        pname: String,
+        url: String,
+        sid: String,
+        sess_mode: TabSessionMode,
+        tool: String,
+        args: Value,
+    }
+
+    let calls = msg
+        .get("calls")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let turn_id = msg
+        .get("turnId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("0")
+        .to_string();
+
+    let all_read_only = calls.len() > 1
+        && calls.iter().all(|c| {
+            let valid = c["valid"].as_bool().unwrap_or(false);
+            let tool = c["tool"].as_str().unwrap_or("").trim();
+            valid && !tool.is_empty() && !WRITE_TOOLS.contains(&tool)
+        });
+
+    let mut slots: Vec<Option<(Value, Vec<Value>)>> = vec![None; calls.len()];
+    let mut prepared: Vec<PreparedCall> = Vec::with_capacity(calls.len());
+    let (client, seq, total_calls) = {
+        let mut b = bridge.lock().await;
+        b.refresh_projects_if_stale(Duration::from_secs(10)).await;
+        let needs_fresh = calls.iter().any(|c| {
+            c["valid"].as_bool().unwrap_or(false)
+                && b.resolve_project_id(c["project"].as_str().unwrap_or("")).is_err()
+        });
+        if needs_fresh {
+            b.refresh_projects(false).await;
+        }
+        for (idx, call) in calls.iter().enumerate() {
+            let valid = call["valid"].as_bool().unwrap_or(false);
+            let tool = call["tool"].as_str().unwrap_or("").trim().to_string();
+            let req_proj = call["project"].as_str().unwrap_or("").trim().to_string();
+            if !valid || tool.is_empty() {
+                slots[idx] = Some((
+                    json!({
+                        "ok": false,
+                        "tool": if tool.is_empty() { "parse_error" } else { tool.as_str() },
+                        "project": req_proj,
+                        "ms": 0,
+                        "text": "",
+                        "error": call["error"].as_str().unwrap_or("Invalid call"),
+                    }),
+                    Vec::new(),
+                ));
+                continue;
+            }
+            let (pid, pname) = match b.resolve_project_id(&req_proj) {
+                Ok(v) => v,
+                Err(e) => {
+                    slots[idx] = Some((
+                        json!({
+                            "ok": false,
+                            "tool": tool,
+                            "project": req_proj,
+                            "ms": 0,
+                            "text": "",
+                            "error": e,
+                        }),
+                        Vec::new(),
+                    ));
+                    continue;
+                }
+            };
+            let connected = b.projects.get(&pid).map(|p| p.connected).unwrap_or(false);
+            if !connected {
+                b.connect_project(&pid).await;
+            }
+            let Some((url, connected_now, last_err)) = b
+                .projects
+                .get(&pid)
+                .map(|p| (p.url.clone(), p.connected, p.last_error.clone()))
+            else {
+                slots[idx] = Some((
+                    json!({
+                        "ok": false,
+                        "tool": tool,
+                        "project": pname,
+                        "ms": 0,
+                        "text": "",
+                        "error": "Project not found",
+                    }),
+                    Vec::new(),
+                ));
+                continue;
+            };
+            if !connected_now {
+                slots[idx] = Some((
+                    json!({
+                        "ok": false,
+                        "tool": tool,
+                        "project": pname,
+                        "ms": 0,
+                        "text": "",
+                        "error": format!("Disconnected: {last_err}"),
+                    }),
+                    Vec::new(),
+                ));
+                continue;
+            }
+            let (sid, sess_mode) = b.effective_session_id(&cdp_sid, &pid);
+            let mut args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if let Some(obj) = args.as_object_mut() {
+                if IDEMPOTENT_TOOLS.contains(&tool.as_str()) && !obj.contains_key("idempotency_key") {
+                    let key = format!("aistudio-{turn_id}-{idx}");
+                    obj.insert("idempotency_key".to_string(), Value::String(key));
+                }
+            }
+            prepared.push(PreparedCall {
+                idx,
+                pid,
+                pname,
+                url,
+                sid,
+                sess_mode,
+                tool,
+                args,
+            });
+        }
+        (b.client.clone(), b.rpc_seq.clone(), b.total_calls.clone())
+    }; // bridge lock dropped BEFORE any MCP tool HTTP I/O!
+
+    let mut session_updates: Vec<(String, TabSessionMode, String)> = Vec::new();
+    if all_read_only {
+        let mut join_set: tokio::task::JoinSet<(usize, String, TabSessionMode, Option<String>, Value, Vec<Value>)> =
+            tokio::task::JoinSet::new();
+        for p in prepared {
+            let c = client.clone();
+            let s = seq.clone();
+            let tc = total_calls.clone();
+            join_set.spawn(async move {
+                let (new_sid, val, imgs) = run_single_mcp_call_unlocked(
+                    c,
+                    s,
+                    tc,
+                    p.url,
+                    p.sid,
+                    p.sess_mode,
+                    p.pname,
+                    p.tool,
+                    p.args,
+                )
+                .await;
+                (p.idx, p.pid, p.sess_mode, new_sid, val, imgs)
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, pid, sess_mode, new_sid, val, imgs)) = joined {
+                if let Some(ns) = new_sid {
+                    session_updates.push((pid, sess_mode, ns));
+                }
+                slots[idx] = Some((val, imgs));
+            }
+        }
+    } else {
+        let mut local_sids: HashMap<String, String> = HashMap::new();
+        for p in prepared {
+            let effective_sid = local_sids.get(&p.pid).cloned().unwrap_or(p.sid);
+            let (new_sid, val, imgs) = run_single_mcp_call_unlocked(
+                client.clone(),
+                seq.clone(),
+                total_calls.clone(),
+                p.url,
+                effective_sid,
+                p.sess_mode,
+                p.pname,
+                p.tool,
+                p.args,
+            )
+            .await;
+            if let Some(ns) = new_sid {
+                local_sids.insert(p.pid.clone(), ns.clone());
+                session_updates.push((p.pid, p.sess_mode, ns));
+            }
+            slots[p.idx] = Some((val, imgs));
+        }
+    }
+
+    if !session_updates.is_empty() {
+        let mut b = bridge.lock().await;
+        for (pid, sess_mode, ns) in session_updates {
+            b.update_session_id(&cdp_sid, &pid, sess_mode, ns);
+        }
+    }
+
+    let mut results = Vec::with_capacity(calls.len());
+    let mut images: Vec<Value> = Vec::new();
+    for slot in slots.into_iter().flatten() {
+        results.push(slot.0);
+        images.extend(slot.1);
+    }
+    let formatted = format_tool_results_xml(&results);
+    json!({ "ok": true, "results": results, "formatted": formatted, "images": images })
 }
 
 fn parse_sse_or_json(text: &str) -> Result<Value> {
@@ -2738,13 +3112,101 @@ fn extract_mcp_images(result_obj: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+fn strip_ansi_codes(s: &str) -> String {
+    if !s.contains('\x1b') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                // CSI sequence: ESC [ ... final byte 0x40..=0x7E
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                // OSC sequence: ESC ] ... BEL or ST (ESC \)
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            } else if i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn detect_batch_sub_errors(text: &str) -> (usize, usize) {
+    let mut starts: Vec<usize> = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("===== [") && line.trim_end().ends_with("=====") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    if starts.is_empty() {
+        return (0, 0);
+    }
+    let mut errors = 0usize;
+    for i in 0..starts.len() {
+        let end = if i + 1 < starts.len() { starts[i + 1] } else { text.len() };
+        let sec = &text[starts[i]..end];
+        let body = sec.split_once('\n').map(|(_, b)| b).unwrap_or("");
+        let has_err = body.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("ERROR:")
+                || t.starts_with("[error]")
+                || (t.starts_with("Exit code:") && {
+                    let code = t.trim_start_matches("Exit code:").trim();
+                    !code.is_empty() && code != "0" && code.chars().all(|c| c.is_ascii_digit() || c == '-')
+                })
+        });
+        if has_err {
+            errors += 1;
+        }
+    }
+    (errors, starts.len())
+}
+
+fn extract_numbered_line(line: &str) -> Option<u64> {
+    let (left, _) = line.split_once('|')?;
+    let trimmed = left.trim();
+    if trimmed.is_empty() || trimmed.len() > 8 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
+
 fn truncate_smart(s: &str, max_chars: usize) -> String {
     let total_chars = s.chars().count();
     if total_chars <= max_chars {
         return s.to_string();
     }
     let head_chars = (max_chars as f64 * 0.72) as usize;
-    let tail_chars = max_chars.saturating_sub(head_chars + 120).max(200);
+    let tail_chars = max_chars.saturating_sub(head_chars + 160).max(200);
     let tail_start_char = total_chars.saturating_sub(tail_chars);
     let mut head_byte = s.len();
     let mut tail_byte = s.len();
@@ -2757,10 +3219,36 @@ fn truncate_smart(s: &str, max_chars: usize) -> String {
             break;
         }
     }
-    let omitted = total_chars.saturating_sub(head_chars + tail_chars);
+    // Snap head & tail cuts to clean line boundaries when close so we never bisect a code line.
+    if let Some(nl) = s[..head_byte].rfind('\n') {
+        if nl > head_byte / 2 {
+            head_byte = nl;
+        }
+    }
+    if let Some(rel_nl) = s[tail_byte..].find('\n') {
+        let candidate = tail_byte + rel_nl + 1;
+        if candidate < s.len() && (s.len() - candidate) >= 80 {
+            tail_byte = candidate;
+        }
+    }
     let head = &s[..head_byte];
     let tail = &s[tail_byte..];
-    format!("{head}\n\n... [truncated {omitted} chars by rebound-mcp bridge] ...\n\n{tail}")
+    let omitted = total_chars.saturating_sub(head.chars().count() + tail.chars().count());
+
+    let last_head_ln = head.lines().rev().find_map(extract_numbered_line);
+    let first_tail_ln = tail.lines().find_map(extract_numbered_line);
+    let marker = match (last_head_ln, first_tail_ln) {
+        (Some(hl), Some(tl)) if tl > hl + 1 => {
+            let from = hl + 1;
+            let to = tl - 1;
+            let count = to - from + 1;
+            format!(
+                "... [truncated {omitted} chars (~lines {from}-{to} omitted) — re-read with read_file(offset={from}, limit={count})] ..."
+            )
+        }
+        _ => format!("... [truncated {omitted} chars by rebound-mcp bridge] ..."),
+    };
+    format!("{head}\n\n{marker}\n\n{tail}")
 }
 
 /// Water-fill truncation for batch_read / batch outputs split by "===== [N] ... =====" headers,
@@ -2834,12 +3322,11 @@ fn truncate_batch_sections(s: &str, max_chars: usize) -> String {
 
 fn format_tool_results_xml(results: &[Value]) -> String {
     let mut parts = vec!["<rebound_results>".to_string()];
-    let mut budget: usize = 119_800;
+    let mut budget: usize = 220_000;
     let total = results.len();
     for (i, r) in results.iter().enumerate() {
         let remaining = total.saturating_sub(i).max(1);
         let ok = r["ok"].as_bool().unwrap_or(false);
-        let status = if ok { "ok" } else { "error" };
         let tool = r["tool"].as_str().unwrap_or("unknown").replace('"', "'");
         let proj = r["project"].as_str().unwrap_or("").replace('"', "'");
         let ms = r["ms"].as_u64();
@@ -2850,19 +3337,42 @@ fn format_tool_results_xml(results: &[Value]) -> String {
         } else {
             r["error"].as_str().unwrap_or("")
         };
-        let dynamic_cap = if remaining == 1 {
-            budget.min(110_000)
+        let clean_body = strip_ansi_codes(raw_body);
+        let (sub_errors, sub_total) = if ok && (tool == "batch" || tool == "batch_read") {
+            let se = r.get("subErrors").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let st = r.get("subTotal").and_then(|v| v.as_u64()).map(|n| n as usize);
+            match (se, st) {
+                (Some(e), Some(t)) if t > 0 => (e, t),
+                _ => detect_batch_sub_errors(&clean_body),
+            }
         } else {
-            (budget / remaining).max(36_000).min(60_000)
+            (0, 0)
+        };
+        let status = if !ok {
+            "error"
+        } else if sub_errors > 0 {
+            "partial_error"
+        } else {
+            "ok"
+        };
+        let err_attr = if sub_errors > 0 && sub_total > 0 {
+            format!(" errors=\"{sub_errors}/{sub_total}\"")
+        } else {
+            String::new()
+        };
+        let dynamic_cap = if remaining == 1 {
+            budget.min(200_000)
+        } else {
+            (budget / remaining).max(48_000).min(110_000)
         };
         let allowed = budget.min(dynamic_cap).max(400);
-        let body = if raw_body.chars().count() > allowed {
-            truncate_batch_sections(raw_body, allowed)
+        let body = if clean_body.chars().count() > allowed {
+            truncate_batch_sections(&clean_body, allowed)
         } else {
-            raw_body.to_string()
+            clean_body
         };
         budget = budget.saturating_sub(body.chars().count() + 100);
-        parts.push(format!("<result tool=\"{tool}\"{proj_attr} status=\"{status}\"{ms_attr}>"));
+        parts.push(format!("<result tool=\"{tool}\"{proj_attr} status=\"{status}\"{err_attr}{ms_attr}>"));
         parts.push(body);
         parts.push("</result>".to_string());
     }
@@ -4123,8 +4633,8 @@ async fn run_cdp_bridge_loop(
         }
     }
 
-    // Enable live discovery of new or navigated AI Studio / Gemini Web tabs when persistent mode is active
-    if persistent {
+    // Always enable live discovery of new or navigated AI Studio / Gemini Web tabs so multiple concurrent tabs attach automatically
+    {
         let disc_id = next_id();
         let _ = ws_tx
             .send_text(&json!({ "id": disc_id, "method": "Target.setDiscoverTargets", "params": { "discover": true } }).to_string())
@@ -4158,6 +4668,12 @@ async fn run_cdp_bridge_loop(
         Some(ctrl_tx.clone()),
         tab_session_overrides.clone(),
     )));
+    let gt_client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     {
         let b = bridge.clone();
         tokio::spawn(async move {
@@ -4396,19 +4912,19 @@ async fn run_cdp_bridge_loop(
                         }
 
                         let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
-                        if persistent && (method == "Target.targetCreated" || method == "Target.targetInfoChanged") {
+                        if method == "Target.targetCreated" || method == "Target.targetInfoChanged" {
                             let info = &v["params"]["targetInfo"];
                             if info["type"].as_str() == Some("page") {
                                 let url = info["url"].as_str().unwrap_or("").to_string();
+                                let tid = info["targetId"].as_str().unwrap_or("").to_string();
                                 if let Some(kind) = classify_cdp_target_url(&url) {
-                                    let tid = info["targetId"].as_str().unwrap_or("").to_string();
+                                    let default_title = match kind {
+                                        CdpTargetKind::AiStudio => "Google AI Studio",
+                                        CdpTargetKind::GeminiWeb => "Gemini Web",
+                                    };
+                                    let title = info["title"].as_str().unwrap_or(default_title).to_string();
                                     if !tid.is_empty() && !attached_targets.contains(&tid) {
                                         attached_targets.insert(tid.clone());
-                                        let default_title = match kind {
-                                            CdpTargetKind::AiStudio => "Google AI Studio",
-                                            CdpTargetKind::GeminiWeb => "Gemini Web",
-                                        };
-                                        let title = info["title"].as_str().unwrap_or(default_title).to_string();
                                         let aid = next_id();
                                         pending_attaches.insert(aid, (tid.clone(), title, url, kind));
                                         let _ = ws_tx
@@ -4418,6 +4934,21 @@ async fn run_cdp_bridge_loop(
                                                 "params": { "targetId": tid, "flatten": true }
                                             }).to_string())
                                             .await;
+                                    } else if !tid.is_empty() && method == "Target.targetInfoChanged" {
+                                        if let Some((sid, _)) = attached_sessions.iter().find(|(_, t)| **t == tid) {
+                                            let changed = attached_tab_meta
+                                                .get(sid)
+                                                .map(|m| m.title != title || m.url != url)
+                                                .unwrap_or(true);
+                                            if changed {
+                                                attached_tab_meta.insert(
+                                                    sid.clone(),
+                                                    AttachedTabInfo { title, url },
+                                                );
+                                                status.lock().unwrap().attached_tab_list =
+                                                    attached_tab_meta.values().cloned().collect();
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -4428,6 +4959,11 @@ async fn run_cdp_bridge_loop(
                                 if let Ok(mut map) = tab_session_overrides.lock() {
                                     map.remove(sid);
                                 }
+                                let sid_owned = sid.to_string();
+                                let b_clean = bridge.clone();
+                                tokio::spawn(async move {
+                                    b_clean.lock().await.cleanup_tab(&sid_owned);
+                                });
                                 if let Some(tid) = attached_sessions.remove(sid) {
                                     attached_tab_meta.remove(sid);
                                     attached_targets.remove(&tid);
@@ -4558,10 +5094,18 @@ async fn run_cdp_bridge_loop(
                                         continue;
                                     }
                                     let b = bridge.clone();
+                                    let gt_c = gt_client.clone();
                                     let tx = out_tx.clone();
                                     let eval_id = next_id();
                                     tokio::spawn(async move {
-                                        let resp = b.lock().await.handle_ui_msg_for_tab(&ev_sid, &msg).await;
+                                        let msg_kind = msg.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                                        let resp = if msg_kind == "GET_AUTOCONTINUE_GROUND_TRUTH" {
+                                            handle_ground_truth_unlocked(gt_c).await
+                                        } else if msg_kind == "EXECUTE_CALLS" {
+                                            execute_calls_concurrent(b, ev_sid.clone(), msg).await
+                                        } else {
+                                            b.lock().await.handle_ui_msg_for_tab(&ev_sid, &msg).await
+                                        };
                                         let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
                                         let resp_js = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
                                         let expr = format!(
@@ -4780,17 +5324,21 @@ mod tests {
             )
             .await;
 
-            // Read 6 setup commands (Page.enable, Runtime.enable, Emulation.setFocusEmulationEnabled, Runtime.addBinding, addScript, evaluate)
+            // Read 7 setup commands (Page.enable, Runtime.enable, Emulation.setFocusEmulationEnabled, Runtime.addBinding, addScript, evaluate, Target.setDiscoverTargets)
             let mut saw_binding = false;
             let mut saw_inject = false;
             let mut saw_focus = false;
-            for _ in 0..6 {
+            let mut saw_discover = false;
+            for _ in 0..7 {
                 let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
                 if m["method"] == "Emulation.setFocusEmulationEnabled" && m["params"]["enabled"] == true {
                     saw_focus = true;
                 }
                 if m["method"] == "Runtime.addBinding" && m["params"]["name"] == "__reboundCdpCall" {
                     saw_binding = true;
+                }
+                if m["method"] == "Target.setDiscoverTargets" && m["params"]["discover"] == true {
+                    saw_discover = true;
                 }
                 if m["method"] == "Runtime.evaluate"
                     && m["params"]["expression"]
@@ -4801,7 +5349,7 @@ mod tests {
                     saw_inject = true;
                 }
             }
-            assert!(saw_focus && saw_binding && saw_inject);
+            assert!(saw_focus && saw_binding && saw_inject && saw_discover);
 
             // Simulate page invoking __reboundCdpCall with GET_STATE
             write_ws_server_text(
@@ -5132,8 +5680,50 @@ mod tests {
             "ms": 42,
             "text": big
         })]);
-        assert!(!xml.contains("truncated"), "single 50k result should fit inside 110k dynamic cap");
+        assert!(!xml.contains("truncated"), "single 50k result should fit inside 200k dynamic cap");
         assert!(xml.len() > 50_000);
+    }
+
+    #[test]
+    fn ansi_stripping_line_aware_truncation_and_batch_partial_errors() {
+        let dirty = "\x1b[2J\x1b[38;2;34;139;34mPASSED\x1b[0m 47/47";
+        assert_eq!(strip_ansi_codes(dirty), "PASSED 47/47");
+
+        let mut numbered = String::from("File: big.gd (300 lines)\n\n");
+        for i in 1..=300 {
+            numbered.push_str(&format!("{i:4} | var line_{i} = \"{}\"\n", "x".repeat(40)));
+        }
+        let trunc = truncate_smart(&numbered, 1800);
+        assert!(trunc.contains("~lines "), "expected line range hint, got: {trunc}");
+        assert!(trunc.contains("read_file(offset="));
+
+        let batch_err = "===== [1] edit_file =====\nERROR: old_text not found\n\n===== [2] execute_command =====\nExit code: 105\nFailed\n\n===== [3] git_status =====\n## main";
+        let (se, st) = detect_batch_sub_errors(batch_err);
+        assert_eq!((se, st), (2, 3));
+
+        let xml = format_tool_results_xml(&[json!({
+            "ok": true,
+            "tool": "batch",
+            "project": "demo",
+            "ms": 95,
+            "text": format!("\x1b[31m{batch_err}\x1b[0m"),
+        })]);
+        assert!(xml.contains("status=\"partial_error\""));
+        assert!(xml.contains("errors=\"2/3\""));
+        assert!(!xml.contains('\x1b'));
+    }
+
+    #[test]
+    fn per_tab_mcp_sessions_are_isolated_and_cleaned_up() {
+        let total = Arc::new(AtomicU64::new(0));
+        let mut bridge = LocalMcpBridge::new(total);
+        bridge.update_session_id("tab-A", "local_9001", TabSessionMode::TabDedicated, "sid-A".into());
+        bridge.update_session_id("tab-B", "local_9001", TabSessionMode::TabDedicated, "sid-B".into());
+        assert_eq!(bridge.effective_session_id("tab-A", "local_9001").0, "sid-A");
+        assert_eq!(bridge.effective_session_id("tab-B", "local_9001").0, "sid-B");
+        bridge.cleanup_tab("tab-A");
+        assert_eq!(bridge.effective_session_id("tab-A", "local_9001").0, "");
+        assert_eq!(bridge.effective_session_id("tab-B", "local_9001").0, "sid-B");
     }
 
     #[tokio::test]
@@ -5240,17 +5830,21 @@ mod tests {
             )
             .await;
 
-            // Expect 6 commands (Page.enable, Runtime.enable, Emulation.setFocusEmulationEnabled, Runtime.addBinding, Page.addScriptToEvaluateOnNewDocument, Runtime.evaluate)
+            // Expect 7 commands (Page.enable, Runtime.enable, Emulation.setFocusEmulationEnabled, Runtime.addBinding, Page.addScriptToEvaluateOnNewDocument, Runtime.evaluate, Target.setDiscoverTargets)
             let mut saw_autocontinue = false;
             let mut saw_binding = false;
             let mut saw_focus = false;
-            for _ in 0..6 {
+            let mut saw_discover = false;
+            for _ in 0..7 {
                 let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
                 if m["method"] == "Emulation.setFocusEmulationEnabled" && m["params"]["enabled"] == true {
                     saw_focus = true;
                 }
                 if m["method"] == "Runtime.addBinding" && m["params"]["name"] == "__reboundCdpCall" {
                     saw_binding = true;
+                }
+                if m["method"] == "Target.setDiscoverTargets" && m["params"]["discover"] == true {
+                    saw_discover = true;
                 }
                 if m["method"] == "Runtime.evaluate" {
                     let expr = m["params"]["expression"].as_str().unwrap_or("");
@@ -5278,7 +5872,7 @@ mod tests {
                 .as_str()
                 .unwrap_or("")
                 .contains("__reboundCdpReply(\"cdp_sleep\"");
-            let _ = done_tx.send(saw_focus && saw_autocontinue && saw_binding && sleep_ok);
+            let _ = done_tx.send(saw_focus && saw_autocontinue && saw_binding && saw_discover && sleep_ok);
         });
 
         let mgr = AiStudioManager::default();
@@ -5542,11 +6136,15 @@ mod tests {
             .insert("cdp-worker-1".to_string(), ("local_9101".to_string(), "worker-mcp-sid-1".to_string()));
         assert_eq!(
             bridge.effective_session_id("cdp-worker-1", "local_9101"),
-            ("worker-mcp-sid-1".to_string(), true)
+            ("worker-mcp-sid-1".to_string(), TabSessionMode::Override)
         );
         assert_eq!(
             bridge.effective_session_id("cdp-other-tab", "local_9101"),
-            ("shared-sid-1".to_string(), false)
+            (String::new(), TabSessionMode::TabDedicated)
+        );
+        assert_eq!(
+            bridge.effective_session_id("", "local_9101"),
+            ("shared-sid-1".to_string(), TabSessionMode::Shared)
         );
     }
 }

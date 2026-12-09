@@ -35,6 +35,7 @@
   ]);
 
   const IDEMPOTENT_TOOLS = new Set([
+    'batch',
     'write_file',
     'write_files',
     'edit_file',
@@ -65,6 +66,10 @@
   }
 
   function buildIdempotencyKey(turnId, callIndex, tool, args) {
+    const cleanTurn = String(turnId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+    if (cleanTurn) {
+      return `aistudio-${cleanTurn}-${String(callIndex)}`.slice(0, 128);
+    }
     const payload = JSON.stringify({ t: String(turnId || ''), i: callIndex, tool, args: args || {} });
     return `aistudio-${fnv1aHex(payload)}-${String(callIndex)}`;
   }
@@ -521,14 +526,16 @@
       'You are connected to local project folders through rebound-mcp (live local bridge, full-auto tool execution).',
       '',
       '## How to call tools',
-      'Whenever you need to read, search, edit, run tests, or inspect git in the project, emit ONE <rebound_call> block with strict JSON (either a single object or a JSON array of calls):',
+      'Whenever you need to read, search, edit, run tests, or inspect git in the project, emit ONE <rebound_call> block wrapping strict JSON inside a ```json code fence (either a single object or a JSON array of calls):',
       '',
       '<rebound_call>',
+      '```json',
       `{"project":"${primaryName}","tool":"batch_read","arguments":{"calls":[{"tool":"list_directory","arguments":{}},{"tool":"read_file","arguments":{"path":"AGENTS.md"}}]}}`,
+      '```',
       '</rebound_call>',
       '',
       '## Strict execution rules',
-      '1. Emit ONLY valid JSON inside <rebound_call>...</rebound_call> (no comments, no trailing commas; escape double quotes as \\", backslashes as \\\\, and newlines as \\n inside strings).',
+      '1. ALWAYS wrap the JSON in a ```json code fence inside <rebound_call>...</rebound_call> so AI Studio Markdown never alters quotes, backslashes, underscores, asterisks, or backticks. Emit ONLY strict valid JSON (no comments, no trailing commas; escape double quotes as \\", backslashes as \\\\, and newlines as \\n inside strings).',
       '2. Prefer a SINGLE <rebound_call> block per turn (use batch_read for read-only calls only, batch for writes/commands, or a JSON array [{...}, {...}] inside one <rebound_call>...</rebound_call>).',
       '3. Immediately after the single closing </rebound_call> tag, END your response completely. NEVER repeat </rebound_call> and NEVER invent or guess <rebound_results>.',
       '4. Group writes with write_files, edit_file (edits[]), apply_patch, or batch. For large files, pass offset/limit to read_file.',
@@ -786,7 +793,7 @@
       if (!parsed.ok) {
         calls.push({
           valid: false,
-          error: `Malformed JSON inside <rebound_call>: ${parsed.error}. Tip: escape inner quotes as \\" and backslashes as \\\\.`,
+          error: `Malformed JSON inside <rebound_call>: ${parsed.error}. Tip: wrap the JSON in a \`\`\`json code fence inside <rebound_call>...</rebound_call> and escape inner quotes as \\" and backslashes as \\\\.`,
           raw: inner.slice(0, 600),
           project: '',
           tool: '',
@@ -807,13 +814,92 @@
     return calls;
   }
 
+  function stripAnsiCodes(str) {
+    const s = String(str || '');
+    if (!s || !s.includes('\u001b')) return s;
+    return s
+      .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+      .replace(/\u001b[@-Z\\-_]/g, '');
+  }
+
+  function detectBatchSubErrors(text) {
+    const s = String(text || '');
+    const markerRe = /(?:^|\n)(===== \[\d+\][^\n]*=====)/g;
+    const starts = [];
+    let m;
+    while ((m = markerRe.exec(s)) !== null) {
+      starts.push(m[0].startsWith('\n') ? m.index + 1 : m.index);
+    }
+    if (!starts.length) return { subErrors: 0, subTotal: 0 };
+    let subErrors = 0;
+    for (let i = 0; i < starts.length; i++) {
+      const end = i + 1 < starts.length ? starts[i + 1] : s.length;
+      const sec = s.slice(starts[i], end);
+      const nl = sec.indexOf('\n');
+      const body = nl === -1 ? '' : sec.slice(nl + 1);
+      const lines = body.split(/\r?\n/);
+      const failed = lines.some(l => {
+        const t = l.trimStart();
+        if (t.startsWith('ERROR:') || t.startsWith('[error]')) return true;
+        const ec = t.match(/^Exit code:\s*(-?\d+)\b/);
+        return Boolean(ec && ec[1] !== '0');
+      });
+      if (failed) subErrors += 1;
+    }
+    return { subErrors, subTotal: starts.length };
+  }
+
+  function extractNumberedLine(line) {
+    const m = String(line || '').match(/^\s*(\d{1,8})\s*\|/);
+    if (!m) return null;
+    const n = Number(m[1]);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
   function truncateSmart(str, maxChars) {
     const s = String(str || '');
     if (s.length <= maxChars) return s;
-    const headLen = Math.floor(maxChars * 0.72);
-    const tailLen = Math.max(200, maxChars - headLen - 120);
-    const omitted = s.length - headLen - tailLen;
-    return `${s.slice(0, headLen)}\n\n... [truncated ${omitted} chars by rebound-mcp bridge] ...\n\n${s.slice(s.length - tailLen)}`;
+    let headLen = Math.floor(maxChars * 0.72);
+    const tailBudget = Math.max(200, maxChars - headLen - 160);
+    let tailStart = Math.max(headLen, s.length - tailBudget);
+
+    const headNl = s.lastIndexOf('\n', headLen);
+    if (headNl > Math.floor(headLen / 2)) {
+      headLen = headNl;
+    }
+    const tailNl = s.indexOf('\n', tailStart);
+    if (tailNl !== -1 && tailNl + 1 < s.length && (s.length - (tailNl + 1)) >= 80) {
+      tailStart = tailNl + 1;
+    }
+
+    const head = s.slice(0, headLen);
+    const tail = s.slice(tailStart);
+    const omitted = Math.max(0, s.length - head.length - tail.length);
+
+    let lastHeadLn = null;
+    const headLines = head.split(/\r?\n/);
+    for (let i = headLines.length - 1; i >= 0; i--) {
+      const n = extractNumberedLine(headLines[i]);
+      if (n !== null) {
+        lastHeadLn = n;
+        break;
+      }
+    }
+    let firstTailLn = null;
+    const tailLines = tail.split(/\r?\n/);
+    for (let i = 0; i < tailLines.length; i++) {
+      const n = extractNumberedLine(tailLines[i]);
+      if (n !== null) {
+        firstTailLn = n;
+        break;
+      }
+    }
+
+    const marker = (lastHeadLn !== null && firstTailLn !== null && firstTailLn > lastHeadLn + 1)
+      ? `... [truncated ${omitted} chars (~lines ${lastHeadLn + 1}-${firstTailLn - 1} omitted) — re-read with read_file(offset=${lastHeadLn + 1}, limit=${firstTailLn - lastHeadLn - 1})] ...`
+      : `... [truncated ${omitted} chars by rebound-mcp bridge] ...`;
+    return `${head}\n\n${marker}\n\n${tail}`;
   }
 
   // Water-fill truncation for batch_read / batch outputs split by "===== [N] ... =====" headers,
@@ -904,25 +990,33 @@
   function formatToolResults(results, opts) {
     const list = Array.isArray(results) ? results : [];
     const explicitMaxPer = opts && opts.maxCharsPerResult ? Number(opts.maxCharsPerResult) : 0;
-    const maxTotal = (opts && opts.maxTotalChars) || 120000;
+    const maxTotal = (opts && opts.maxTotalChars) || 220000;
     const parts = ['<rebound_results>'];
     let budget = maxTotal - 120;
 
     for (let i = 0; i < list.length; i++) {
       const r = list[i];
       const remaining = list.length - i;
-      const status = r.ok ? 'ok' : 'error';
       const projAttr = r.project ? ` project="${String(r.project).replace(/"/g, "'")}"` : '';
       const msAttr = typeof r.ms === 'number' ? ` ms="${r.ms}"` : '';
       const toolAttr = String(r.tool || 'unknown').replace(/"/g, "'");
+      const rawBody = stripAnsiCodes(r.ok ? (r.text || '') : (r.error || r.text || ''));
+      let subErrors = Number(r.subErrors || 0) || 0;
+      let subTotal = Number(r.subTotal || 0) || 0;
+      if (r.ok && (toolAttr === 'batch' || toolAttr === 'batch_read') && !subTotal) {
+        const sub = detectBatchSubErrors(rawBody);
+        subErrors = sub.subErrors;
+        subTotal = sub.subTotal;
+      }
+      const status = !r.ok ? 'error' : (subErrors > 0 ? 'partial_error' : 'ok');
+      const errAttr = (subErrors > 0 && subTotal > 0) ? ` errors="${subErrors}/${subTotal}"` : '';
       const dynamicCap = explicitMaxPer > 0
         ? explicitMaxPer
-        : (remaining === 1 ? Math.min(110000, budget) : Math.min(60000, Math.max(36000, Math.floor(budget / remaining))));
+        : (remaining === 1 ? Math.min(200000, budget) : Math.min(110000, Math.max(48000, Math.floor(budget / remaining))));
       const allowed = Math.max(400, Math.min(dynamicCap, budget));
-      const rawBody = r.text || r.error || '';
       const body = rawBody.length > allowed ? truncateBatchSections(rawBody, allowed) : rawBody;
       budget = Math.max(0, budget - (body.length + 100));
-      parts.push(`<result tool="${toolAttr}"${projAttr} status="${status}"${msAttr}>`);
+      parts.push(`<result tool="${toolAttr}"${projAttr} status="${status}"${errAttr}${msAttr}>`);
       parts.push(body);
       parts.push('</result>');
     }
@@ -1062,6 +1156,10 @@
     isNewAiStudioChatSaveTransition,
     detectRunawayLoop,
     extractToolCalls,
+    stripAnsiCodes,
+    detectBatchSubErrors,
+    truncateSmart,
+    truncateBatchSections,
     formatToolResults,
     extractMcpImages,
     extractMcpMedia,

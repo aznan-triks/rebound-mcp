@@ -558,11 +558,19 @@ function freePort() {
     JSON.stringify({ stGen, stAllowMidTurn, stAllowOff, stAllowCap, stBtn, stConfirm, stConfirmDone, stCue, stFrAsk, stEnAsk, stFrShort, stEnShort, stOpenChoice, stChecklist, stFence, stDone, stStag, stErrRetry, stErrCap, stMaxCap, pillOff, pillIdle, pillDone, pillLive, pillAllow })
   );
 
-  // 3d. AI Studio Power Suite (Profiles, Dynamic Thinking, Telemetry, Context Health, Compaction/Handoff, Native FC, Build/Live, Swarm)
+  // 3d. AI Studio Power Suite (5 Profiles + aliases, Output Length & Temp, Dynamic Thinking, Telemetry, Context Health, Compaction/Handoff, Native FC, Build/Live, Swarm)
   const profArch = PWR.getAgentProfile('architect');
+  const profDeep = PWR.getAgentProfile('deep_code');
   const profFast = PWR.getAgentProfile('fast_exec');
+  const profDebug = PWR.getAgentProfile('debug_audit');
+  const profAnalystAlias = PWR.getAgentProfile('analyst');
+  const allProfs = PWR.listAgentProfiles();
   const thinkErr = PWR.suggestThinkingLevel({ currentLevel: 'low', hadToolError: true });
+  const thinkSubErr = PWR.suggestThinkingLevel({ currentLevel: 'low', hadSubError: true });
+  const thinkMaxTok = PWR.suggestThinkingLevel({ currentLevel: 'high', finishReason: 'MAX_TOKENS' });
   const thinkSmooth = PWR.suggestThinkingLevel({ currentLevel: 'high', consecutiveSmoothTurns: 4 });
+  const clampMax = PWR.clampSettingValue('max', 1, 65536, 65536);
+  const clamp8k = PWR.clampSettingValue(65536, 1, 8192, 65536);
   const telJson = PWR.parseUsageTelemetry({
     usageMetadata: { promptTokenCount: 15000, candidatesTokenCount: 1200, thoughtsTokenCount: 2800, totalTokenCount: 19000 },
     candidates: [{ finishReason: 'STOP' }],
@@ -589,10 +597,16 @@ function freePort() {
   const swarmPrompt = PWR.buildSwarmWorkerPrompt({ role: 'Worker-1', project: 'alpha', branch: 'rebound-swarm-w1', task: 'Add tests' }, 'Ship v3.20');
   const comparePrompt = PWR.buildCompareReviewPrompt([{ role: 'Worker-1', project: 'alpha', branch: 'rebound-swarm-w1', task: 'Add tests' }], 'Ship v3.20');
   ok(
-    'ReboundAiStudioPower covers profiles, dynamic thinking, telemetry, compaction/handoff, native FC, Build/Live & Swarm',
-    profArch && profArch.googleSearch === true &&
-      profFast && profFast.thinking === 'low' &&
-      thinkErr.level === 'high' && thinkSmooth.level === 'low' &&
+    'ReboundAiStudioPower covers 5 profiles (incl. output/temp/model + analyst alias), isolated dynamic thinking + MAX_TOKENS boost, telemetry, compaction/handoff, native FC, Build/Live & Swarm',
+    allProfs.length === 5 &&
+      profArch && profArch.googleSearch === true && profArch.maxOutputTokens === 65536 && profArch.temperature === 0.4 &&
+      profDeep && profDeep.thinking === 'high' && profDeep.maxOutputTokens === 65536 && profDeep.googleSearch === false && profDeep.temperature === 0.15 &&
+      profFast && profFast.thinking === 'low' && profFast.maxOutputTokens === 16384 &&
+      profDebug && profDebug.codeExecution === true && profAnalystAlias && profAnalystAlias.id === 'debug_audit' &&
+      thinkErr.level === 'high' && thinkSubErr.level === 'high' && thinkSubErr.reason === 'batch_sub_error_recovery' &&
+      thinkMaxTok.level === 'medium' && thinkMaxTok.boostMaxOutput === true &&
+      thinkSmooth.level === 'low' &&
+      clampMax.value === 65536 && clamp8k.value === 8192 && clamp8k.clamped === true &&
       telJson && telJson.totalTokens === 19000 && telJson.finishReason === 'STOP' &&
       telStream && telStream.totalTokens === 42000 && telStream.finishReason === 'MAX_TOKENS' &&
       domCnt && domCnt.totalTokens === 650000 &&
@@ -608,7 +622,7 @@ function freePort() {
       liveTrig && liveTrig.command === 'run tests now' &&
       multiDecls.length === 2 && multiDecls[0].parameters.properties.project.enum.length === 2 &&
       swarmPrompt.includes('rebound-swarm-w1') && comparePrompt.includes('merge verdict'),
-    JSON.stringify({ thinkErr, thinkSmooth, telJson, telStream, domCnt, healthWarn, healthCrit, nativeCall, buildFiles, surfBuild, surfLive, surfCmp, liveTrig })
+    JSON.stringify({ thinkErr, thinkSubErr, thinkMaxTok, thinkSmooth, clampMax, clamp8k, telJson, telStream, domCnt, healthWarn, healthCrit, nativeCall, buildFiles })
   );
 
   // 4. Tool call extraction: multi-call, fenced JSON, trailing comma, raw control chars, stray lang label, ignores results & templates, surfaces parse errors
@@ -673,18 +687,44 @@ function freePort() {
     { maxCharsPerResult: 1600, maxTotalChars: 2000 }
   );
   const fc = P.toGeminiFunctionDeclarations(fakeTools);
+  const ansiClean = P.stripAnsiCodes('\u001b[2J\u001b[32mPASSED\u001b[0m');
+  const numberedFile = Array.from({ length: 240 }, (_, i) => `${String(i + 1).padStart(4)} | const x_${i + 1} = "${'z'.repeat(40)}";`).join('\n');
+  const truncLineAware = P.truncateSmart(numberedFile, 1600);
+  const partialBatchText = '===== [1] edit_file =====\nERROR: old_text not found\n\n===== [2] execute_command =====\nExit code: 1\nBoom\n\n===== [3] git_status =====\n## main';
+  const subStats = P.detectBatchSubErrors(partialBatchText);
+  const formattedPartial = P.formatToolResults([
+    { ok: true, tool: 'batch', project: 'alpha', ms: 55, text: `\u001b[31m${partialBatchText}\u001b[0m` },
+  ]);
+  const bigSingle = P.formatToolResults([
+    { ok: true, tool: 'batch_read', project: 'alpha', ms: 30, text: 'K'.repeat(160000) },
+  ]);
   ok(
-    'formatToolResults truncates safely (preserving small batch sections) and toGeminiFunctionDeclarations exports uppercase Gemini schema',
+    'formatToolResults truncates safely (220k budget, line-aware hints, ANSI strip, partial_error, batch idempotency, fenced JSON instructions, cross-world takeover lock)',
     formatted.includes('<rebound_results>') &&
       formatted.includes('truncated') &&
       formattedBatch.includes('SMALL_FIRST_FILE_INTACT') &&
       formattedBatch.includes('SMALL_MIDDLE_FILE_INTACT') &&
       formattedBatch.includes('SMALL_LAST_FILE_INTACT') &&
       formattedBatch.includes('truncated') &&
+      ansiClean === 'PASSED' &&
+      truncLineAware.includes('~lines ') &&
+      truncLineAware.includes('read_file(offset=') &&
+      subStats.subErrors === 2 &&
+      subStats.subTotal === 3 &&
+      formattedPartial.includes('status="partial_error"') &&
+      formattedPartial.includes('errors="2/3"') &&
+      !formattedPartial.includes('\u001b') &&
+      !bigSingle.includes('truncated') &&
+      P.supportsIdempotencyKey('batch') === true &&
+      P.buildIdempotencyKey('7-abc', 0, 'batch', {}) === 'aistudio-7-abc-0' &&
+      prompt.includes('```json') &&
+      ctSrc.includes('rebound-aistudio-takeover') &&
+      ctSrc.includes('reboundAistudioOwner') &&
+      ctSrc.includes('PRESET_SEL_TAB_KEY') &&
       fc.length === 2 &&
       fc[0].parameters.type === 'OBJECT' &&
       fc[0].parameters.properties.path.type === 'STRING',
-    JSON.stringify({ formattedLen: formatted.length, formattedBatchLen: formattedBatch.length, fc })
+    JSON.stringify({ formattedLen: formatted.length, formattedBatchLen: formattedBatch.length, ansiClean, subStats })
   );
 
   // 6. Live security & extension-origin check against Node server.js

@@ -20,8 +20,8 @@ use crate::config::{
     current_mcp_servers_for_project, current_rules_for_project, display_path, easy_mcp_home,
 };
 use crate::harness::{
-    apply_hunks_to_text, parse_unified_diff, resolve_task_args, IdempotencyStore, PlanStep,
-    PlanStore,
+    apply_hunks_to_text, parse_unified_diff, resolve_task_args, IdempotencyAcquire,
+    IdempotencyStore, PlanStep, PlanStore,
 };
 use crate::history::{dedup_paths, load_changes, record_change, snapshot_path, undo_change};
 use crate::jobs::{
@@ -571,6 +571,7 @@ const UNDOABLE_JAILED_TOOLS: &[&str] = &[
 ];
 
 const IDEMPOTENT_TOOLS: &[&str] = &[
+    "batch",
     "write_file",
     "write_files",
     "edit_file",
@@ -594,8 +595,8 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, allow_private_network: b
             json!({"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}}},"required":["paths"]}), true, false),
         def("batch_read", "PREFERRED for multiple reads: run up to 50 read-only calls in parallel in ONE request (zero confirmation prompts).",
             json!({"type":"object","properties":{"calls":{"type":"array","items":{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool"]}},"stop_on_error":{"type":"boolean"}},"required":["calls"]}), true, false),
-        def("batch", "Run up to 50 write or mixed tool calls in ONE request (consecutive read-only calls run in parallel). For pure reads, ALWAYS use batch_read instead.",
-            json!({"type":"object","properties":{"calls":{"type":"array","items":{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool"]}},"stop_on_error":{"type":"boolean"}},"required":["calls"]}), false, false),
+        def("batch", "Run up to 50 write or mixed tool calls in ONE request (consecutive read-only calls run in parallel). For pure reads, ALWAYS use batch_read instead. Supports optional idempotency_key.",
+            json!({"type":"object","properties":{"calls":{"type":"array","items":{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool"]}},"stop_on_error":{"type":"boolean"},"idempotency_key":{"type":"string"}},"required":["calls"]}), false, false),
         def("write_file", "Create or overwrite a text file in the project folder. Kept in undo history. Optional idempotency_key prevents duplicate writes on retry.",
             json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["path","content"]}), false, false),
         def("write_files", "Create or overwrite several text files at once (one undo history entry). Supports optional idempotency_key.",
@@ -854,12 +855,49 @@ pub async fn execute_tool_rich(
         None
     };
 
+    struct InFlightIdemGuard {
+        store: Arc<Mutex<IdempotencyStore>>,
+        key: Option<String>,
+    }
+    impl Drop for InFlightIdemGuard {
+        fn drop(&mut self) {
+            if let Some(k) = self.key.take() {
+                if let Ok(mut guard) = self.store.lock() {
+                    guard.finish(&k, None);
+                }
+            }
+        }
+    }
+
+    let mut idem_guard: Option<InFlightIdemGuard> = None;
     if let Some((ref key, ref hash)) = idem_info {
-        if let Some(cached) = ctx.idempotency.lock().unwrap().lookup(key, name, hash)? {
-            return Ok(ToolOutput {
-                text: format!("{cached}\n\n[idempotent replay: key={key}]"),
-                images: Vec::new(),
-            });
+        loop {
+            let acq = ctx.idempotency.lock().unwrap().begin_or_lookup(key, name, hash)?;
+            match acq {
+                IdempotencyAcquire::Cached(cached) => {
+                    return Ok(ToolOutput {
+                        text: format!("{cached}\n\n[idempotent replay: key={key}]"),
+                        images: Vec::new(),
+                    });
+                }
+                IdempotencyAcquire::InFlight(notify) => {
+                    let wait = deadline
+                        .saturating_duration_since(Instant::now())
+                        .clamp(Duration::from_millis(50), Duration::from_secs(15));
+                    if tokio::time::timeout(wait, notify.notified()).await.is_err() {
+                        bail!(
+                            "An identical call with idempotency_key '{key}' is still running; check get_recent_calls / list_changes before retrying"
+                        );
+                    }
+                }
+                IdempotencyAcquire::Acquired => {
+                    idem_guard = Some(InFlightIdemGuard {
+                        store: ctx.idempotency.clone(),
+                        key: Some(key.clone()),
+                    });
+                    break;
+                }
+            }
         }
     }
 
@@ -888,12 +926,19 @@ pub async fn execute_tool_rich(
                 .ok()
                 .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "pending"))
                 .unwrap_or(false);
-        if !is_pending {
-            ctx.idempotency
-                .lock()
-                .unwrap()
-                .store(key, name.to_string(), hash, out_text.clone());
+        if let Some(mut g) = idem_guard.take() {
+            g.key = None;
         }
+        ctx.idempotency.lock().unwrap().finish(
+            &key,
+            if is_pending {
+                None
+            } else {
+                Some((name.to_string(), hash, out_text.clone()))
+            },
+        );
+    } else {
+        drop(idem_guard);
     }
 
     // Record live Studio scene events for reads & shell commands
