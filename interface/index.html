@@ -71,7 +71,7 @@
         <span class="pill-dot" aria-hidden="true"></span>
         <span id="barre-tunnel-txt"></span>
       </span>
-      <span class="barre-agents-pill si-mcp" id="barre-agents-pill" hidden></span>
+      <button type="button" class="barre-agents-pill si-mcp" id="barre-agents-pill" hidden data-t-title="ui.studio.session_title" title="AI sessions on this project"></button>
 
       <div class="inst-menu-wrap si-mcp" id="instances-barre" hidden>
         <button type="button" class="inst-menu-btn" id="btn-instances-menu" aria-expanded="false" aria-haspopup="true" data-t-title="ui.bar.projects_menu_title" title="Switch active project or copy an MCP link">
@@ -368,6 +368,9 @@
           </div>
         </div>
       </div>
+
+      <!-- Multi-session live roster strip (shown automatically whenever 2+ sessions share this project) -->
+      <div class="studio-sessions-strip si-mcp" id="studio-sessions-strip" hidden role="region" data-t-aria-label="ui.studio.sessions_strip_label" aria-label="AI sessions on this project"></div>
 
       <!-- Full-width live tool activity strip -->
       <div class="direct direct-studio si-mcp" id="mcp-direct"></div>

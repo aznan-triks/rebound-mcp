@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.27.0] - 2026-12-09
+
+### Added & Improved
+
+**Plain words**:
+- **Clear Multi-Session Identification on the Same Project (`rust/src/mcp.rs`, `interface/index.html`, `interface/app.js`, `interface/app.css`, `interface/textes.json`)**:
+  - **No more anonymous `Agent #31` labels**: session numbering now stays compact (`#1`, `#2`, …) across the active/recent visible sessions instead of drifting upward over reconnects, and automatically infers a readable focus hint (`autoFocus`, e.g. `interface/app.css` or `rust/src/mcp.rs`) from each session's latest touched file or command whenever no explicit chat title was set.
+  - **Always-Visible Studio Multi-Session Roster Strip**: whenever 2 or more AI sessions share the active project, a compact color-coded strip appears above the live activity bar showing each session's unique color, name, topic/inferred focus, live or last action (`tool · target` + relative idle time), 1-click **filter** toggle, and 1-click **Rename (`✎`)** button.
+  - **Persistent Topbar Multi-Session Indicator**: the topbar agent pill now stays visible whenever 2+ sessions are connected to the same project (with per-session colored dots, live activity tooltip, and 1-click jump to Studio/session switcher) instead of disappearing between tool calls.
+  - **Enriched Dropdown & Controls Drawer**: session rows in both the Studio dropdown and Controls drawer now show live/last `tool · target` and a visible 1-click **✎** rename button.
+
+**Technical**:
+- Updated `rust/src/mcp.rs` (`McpSession::recent_targets`, `shorten_session_target`, `infer_session_focus`, `visible_sessions_ranked`, compact numbering in `compute_session_labels`, `autoFocus` fallback in `session_display_info`, `autoFocus` / `recentTargets` / `idleSec` / `activeTool` / `activeTarget` in `list_sessions`, unit test `session_auto_focus_and_compact_numbering_avoid_agent_31`).
+- Updated `interface/index.html` (`#studio-sessions-strip`, clickable `#barre-agents-pill`), `interface/app.js` (`majBandeauSessionsStudio`, `ouvrirRenommageSession`, `formaterIdleSession`, enriched `syncSessionsMeta`, `majStatutLive`, `#sessions-pilules` & `majSessionsSeance`), `interface/app.css`, and `interface/textes.json`.
+
 ## [3.26.0] - 2026-12-09
 
 ### Added & Improved

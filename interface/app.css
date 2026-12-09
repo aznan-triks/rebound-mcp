@@ -2433,6 +2433,144 @@ body.en-veille *, body.en-veille *::before, body.en-veille *::after {
 }
 .sessions-menu-pop[hidden] { display: none; }
 .sessions-menu-pop .sess-pill { width: 100%; justify-content: flex-start; border-radius: 8px; }
+.sess-pop-row { display: flex; align-items: center; gap: 4px; width: 100%; }
+.sess-pop-row .sess-pill { flex: 1; min-width: 0; overflow: hidden; }
+.sess-pill-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 155px; }
+.sess-pop-rename { flex: none; padding: 2px 5px; font-size: 11px; opacity: .75; }
+.sess-pop-rename:hover { opacity: 1; }
+
+/* Studio multi-session live roster strip (visible when 2+ sessions share the active project) */
+.studio-sessions-strip {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  margin-bottom: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  flex: none;
+}
+.studio-sessions-strip::-webkit-scrollbar { display: none; }
+.studio-sessions-strip[hidden] { display: none; }
+.zone-studio.vue-multi .studio-sessions-strip { display: none; }
+.sess-strip-all {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--carte-bord);
+  background: var(--btn-fond);
+  color: var(--texte);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sess-strip-all:hover { border-color: var(--champ-focus); }
+.sess-card {
+  position: relative;
+  flex: 1 1 210px;
+  min-width: 175px;
+  max-width: 340px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 8px 5px 10px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--sess-c, var(--champ-focus)) 32%, var(--carte-bord));
+  border-left: 3px solid var(--sess-c, var(--champ-focus));
+  background: color-mix(in srgb, var(--sess-c, var(--champ-focus)) 7%, var(--carte-fond));
+  cursor: pointer;
+  user-select: none;
+  transition: border-color .15s, background .15s, transform .15s;
+}
+.sess-card:hover {
+  border-color: color-mix(in srgb, var(--sess-c, var(--champ-focus)) 72%, var(--carte-bord));
+  background: color-mix(in srgb, var(--sess-c, var(--champ-focus)) 13%, var(--carte-fond));
+  transform: translateY(-1px);
+}
+.sess-card.filtre {
+  border-color: var(--sess-c, var(--champ-focus));
+  background: color-mix(in srgb, var(--sess-c, var(--champ-focus)) 18%, var(--carte-fond));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--sess-c, var(--champ-focus)) 45%, transparent);
+}
+.sess-card.actif .sess-dot {
+  animation: pouls 1s infinite;
+  box-shadow: 0 0 8px var(--sess-c, var(--champ-focus));
+}
+.sess-card-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.sess-card-name {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--texte);
+  white-space: nowrap;
+  flex: none;
+}
+.sess-card-topic {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--texte);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.sess-card-topic.inferred {
+  font-weight: 500;
+  color: var(--doux);
+  font-family: 'Cascadia Code', Consolas, monospace;
+  font-size: 10.5px;
+}
+.sess-card-rename {
+  flex: none;
+  margin-left: auto;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--doux);
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+  opacity: .68;
+}
+.sess-card-rename:hover {
+  opacity: 1;
+  color: var(--texte);
+  border-color: var(--carte-bord);
+  background: color-mix(in srgb, var(--champ-fond) 80%, transparent);
+}
+.sess-card-act {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--doux);
+}
+.sess-card-act-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+.sess-card.actif .sess-card-act-txt { color: var(--texte); font-weight: 600; }
+.sess-card-idle { flex: none; font-size: 10px; opacity: .8; white-space: nowrap; }
+.session-row-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; color: var(--doux); font-size: 11.5px; }
+.session-row-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+body.geo-square .studio-sessions-strip,
+body.geo-mini .studio-sessions-strip { margin-bottom: 4px; gap: 4px; }
+body.geo-square .sess-card,
+body.geo-mini .sess-card { min-width: 150px; padding: 4px 7px 4px 9px; }
 .studio-vue-switch { flex: none; }
 .sess-pill {
   display: inline-flex;
@@ -3570,14 +3708,33 @@ kbd {
   color: var(--champ-focus);
   border-color: color-mix(in srgb, var(--champ-focus) 50%, var(--carte-bord));
   background: color-mix(in srgb, var(--champ-focus) 14%, var(--champ-fond));
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color .15s, background .15s;
 }
-.barre-agents-pill::before {
-  content: '';
-  width: 6px;
-  height: 6px;
+.barre-agents-pill:hover {
+  border-color: var(--champ-focus);
+  background: color-mix(in srgb, var(--champ-focus) 22%, var(--champ-fond));
+}
+.barre-agents-pill.multi-sess:not(.en-cours) {
+  color: var(--texte);
+  border-color: color-mix(in srgb, var(--champ-focus) 38%, var(--carte-bord));
+  background: color-mix(in srgb, var(--champ-focus) 9%, var(--champ-fond));
+}
+.barre-agents-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.barre-agent-dot {
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  background: var(--champ-focus);
-  box-shadow: 0 0 7px var(--champ-focus);
+  background: var(--agent-c, var(--champ-focus));
+  flex: none;
+}
+.barre-agent-dot.live {
+  box-shadow: 0 0 7px var(--agent-c, var(--champ-focus));
   animation: pouls 1s infinite;
 }
 

@@ -56,6 +56,7 @@ pub struct McpSession {
     pub last_tool: String,
     pub last_target: String,
     pub last_zone: String,
+    pub recent_targets: VecDeque<String>,
 }
 
 #[derive(Debug, Default)]
@@ -123,6 +124,70 @@ pub fn sanitize_session_title(raw: &str) -> String {
     collapsed.chars().take(80).collect()
 }
 
+pub fn shorten_session_target(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == "./" || trimmed == "/" {
+        return String::new();
+    }
+    // Strip trailing line range or edit count hints like `:12-40` or ` (3 edits)`
+    let cleaned = trimmed
+        .split(" (")
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    let without_range = if let Some(idx) = cleaned.rfind(':') {
+        let after = &cleaned[idx + 1..];
+        if !after.is_empty() && after.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '+') {
+            &cleaned[..idx]
+        } else {
+            cleaned
+        }
+    } else {
+        cleaned
+    };
+    let norm = without_range.replace('\\', "/");
+    let display = if norm.contains('/') && !norm.starts_with("http://") && !norm.starts_with("https://") {
+        let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 2 {
+            let last2 = format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+            if last2.chars().count() <= 34 {
+                last2
+            } else {
+                parts[parts.len() - 1].to_string()
+            }
+        } else if let Some(last) = parts.last() {
+            (*last).to_string()
+        } else {
+            norm
+        }
+    } else {
+        norm
+    };
+    let collapsed = display.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count > 34 {
+        let mut s: String = collapsed.chars().take(33).collect();
+        s.push('…');
+        s
+    } else {
+        collapsed
+    }
+}
+
+fn infer_session_focus(s: &McpSession) -> String {
+    let from_last = shorten_session_target(&s.last_target);
+    if !from_last.is_empty() {
+        return from_last;
+    }
+    for t in &s.recent_targets {
+        let short = shorten_session_target(t);
+        if !short.is_empty() {
+            return short;
+        }
+    }
+    String::new()
+}
+
 impl SessionHub {
     fn alloc_slot(&self, now: DateTime<Utc>) -> u32 {
         let mut used = HashSet::new();
@@ -170,6 +235,7 @@ impl SessionHub {
                     last_tool: String::new(),
                     last_target: String::new(),
                     last_zone: "project".to_string(),
+                    recent_targets: VecDeque::new(),
                 },
             );
             if self.sessions.len() > 100 {
@@ -218,7 +284,7 @@ impl SessionHub {
         }
     }
 
-    fn compute_session_labels(&self) -> HashMap<String, String> {
+    fn visible_sessions_ranked(&self) -> Vec<(&McpSession, u64)> {
         let now = Utc::now();
         let mut active_by_session: HashMap<&str, u64> = HashMap::new();
         for c in self.active_calls.values() {
@@ -226,7 +292,7 @@ impl SessionHub {
                 *active_by_session.entry(c.session_id.as_str()).or_insert(0) += 1;
             }
         }
-        let mut kept: Vec<&McpSession> = Vec::new();
+        let mut kept: Vec<(&McpSession, u64)> = Vec::new();
         for s in self.sessions.values() {
             let active = active_by_session.get(s.id.as_str()).copied().unwrap_or(0);
             if s.calls == 0 && active == 0 && s.title.is_empty() {
@@ -236,8 +302,25 @@ impl SessionHub {
             if !is_live && (now - s.last_seen).num_seconds() > 1800 {
                 continue;
             }
-            kept.push(s);
+            kept.push((s, active));
         }
+        // Keep the top 12 most relevant sessions (active first, then most recently seen)
+        // so numbering stays compact (#1..#12 instead of drifting to #31 across reconnects).
+        kept.sort_by(|(a, act_a), (b, act_b)| {
+            (*act_b > 0)
+                .cmp(&(*act_a > 0))
+                .then(b.last_seen.cmp(&a.last_seen))
+        });
+        kept.truncate(12);
+        kept
+    }
+
+    fn compute_session_labels(&self) -> HashMap<String, String> {
+        let mut kept: Vec<&McpSession> = self
+            .visible_sessions_ranked()
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
         kept.sort_by(|a, b| a.slot.cmp(&b.slot).then(a.created_at.cmp(&b.created_at)));
 
         let mut name_counts: HashMap<String, usize> = HashMap::new();
@@ -276,78 +359,91 @@ impl SessionHub {
             .cloned()
             .unwrap_or_else(|| readable_client_name(&s.client));
         let title = s.title.clone();
-        let display = if title.is_empty() {
-            label.clone()
+        let auto_focus = if title.is_empty() {
+            infer_session_focus(s)
         } else {
+            String::new()
+        };
+        let display = if !title.is_empty() {
             format!("{label} · {title}")
+        } else if !auto_focus.is_empty() {
+            format!("{label} · {auto_focus}")
+        } else {
+            label.clone()
         };
         Some((label, title, display))
     }
 
     pub fn list_sessions(&self) -> Vec<Value> {
         let now = Utc::now();
-        let mut active_by_session: HashMap<&str, u64> = HashMap::new();
+        let labels = self.compute_session_labels();
+        let mut active_call_info: HashMap<&str, (&str, &str)> = HashMap::new();
         for c in self.active_calls.values() {
             if !c.session_id.is_empty() {
-                *active_by_session.entry(c.session_id.as_str()).or_insert(0) += 1;
+                let entry = active_call_info.entry(c.session_id.as_str()).or_insert((c.tool.as_str(), c.cible.as_str()));
+                // Prefer non-batch child call details over the outer batch wrapper
+                if !c.is_batch && matches!(entry.0, "batch" | "batch_read") {
+                    *entry = (c.tool.as_str(), c.cible.as_str());
+                }
             }
         }
-        let labels = self.compute_session_labels();
-        // Keep every chat session distinct by its session_id (no merging of separate chats
-        // from the same client once idle) and hide only 0-call handshakes or expired sessions.
-        let mut numbered: Vec<(&McpSession, u64, String)> = Vec::new();
-        for s in self.sessions.values() {
-            let active = active_by_session.get(s.id.as_str()).copied().unwrap_or(0);
-            if s.calls == 0 && active == 0 && s.title.is_empty() {
-                continue;
-            }
-            let is_live = active > 0 || self.sse_senders.contains_key(&s.id);
-            if !is_live && (now - s.last_seen).num_seconds() > 1800 {
-                continue;
-            }
-            let label = labels
-                .get(&s.id)
-                .cloned()
-                .unwrap_or_else(|| readable_client_name(&s.client));
-            numbered.push((s, active, label));
-        }
-
-        // Display active chats first, then most recently seen
-        numbered.sort_by(|(a, act_a, _), (b, act_b, _)| {
-            (*act_b > 0)
-                .cmp(&(*act_a > 0))
-                .then(b.last_seen.cmp(&a.last_seen))
-        });
-
-        let mut out: Vec<Value> = numbered
+        self.visible_sessions_ranked()
             .into_iter()
-            .take(12)
-            .map(|(s, active, label)| {
-                let display_name = if s.title.is_empty() {
-                    label.clone()
+            .map(|(s, active)| {
+                let label = labels
+                    .get(&s.id)
+                    .cloned()
+                    .unwrap_or_else(|| readable_client_name(&s.client));
+                let auto_focus = if s.title.is_empty() {
+                    infer_session_focus(s)
                 } else {
-                    format!("{label} · {}", s.title)
+                    String::new()
                 };
+                let display_name = if !s.title.is_empty() {
+                    format!("{label} · {}", s.title)
+                } else if !auto_focus.is_empty() {
+                    format!("{label} · {auto_focus}")
+                } else {
+                    label.clone()
+                };
+                let (active_tool, active_target) = active_call_info
+                    .get(s.id.as_str())
+                    .copied()
+                    .unwrap_or(("", ""));
+                let idle_sec = if active > 0 {
+                    0
+                } else {
+                    (now - s.last_seen).num_seconds().max(0)
+                };
+                let recent_targets: Vec<String> = s
+                    .recent_targets
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect();
                 json!({
                     "id": s.id,
                     "slot": s.slot,
                     "label": label,
                     "title": s.title,
+                    "autoFocus": auto_focus,
                     "displayName": display_name,
                     "client": s.client,
                     "calls": s.calls,
                     "errors": s.errors,
                     "active": active,
+                    "activeTool": active_tool,
+                    "activeTarget": shorten_session_target(active_target),
+                    "idleSec": idle_sec,
                     "lastTool": s.last_tool,
-                    "lastTarget": s.last_target,
+                    "lastTarget": shorten_session_target(&s.last_target),
+                    "recentTargets": recent_targets,
                     "lastZone": s.last_zone,
                     "createdAt": s.created_at.to_rfc3339(),
                     "lastSeen": s.last_seen.to_rfc3339(),
                 })
             })
-            .collect();
-        out.truncate(12);
-        out
+            .collect()
     }
 
     pub fn set_session_activity(&mut self, session_id: &str, tool: &str, target: &str, zone: &str) {
@@ -360,6 +456,14 @@ impl SessionHub {
             }
             if !target.is_empty() {
                 s.last_target = target.chars().take(120).collect();
+                let short = shorten_session_target(target);
+                if !short.is_empty() {
+                    s.recent_targets.retain(|x| x != &short);
+                    s.recent_targets.push_front(short);
+                    while s.recent_targets.len() > 4 {
+                        s.recent_targets.pop_back();
+                    }
+                }
             }
             if !zone.is_empty() {
                 s.last_zone = zone.to_string();
@@ -407,6 +511,22 @@ impl SessionHub {
                 s.calls += 1;
                 if !ok {
                     s.errors += 1;
+                }
+                if !matches!(tool, "batch" | "batch_read" | "set_session_title") {
+                    if !tool.is_empty() {
+                        s.last_tool = tool.to_string();
+                    }
+                    if !cible.is_empty() {
+                        s.last_target = cible.chars().take(120).collect();
+                        let short = shorten_session_target(&cible);
+                        if !short.is_empty() {
+                            s.recent_targets.retain(|x| x != &short);
+                            s.recent_targets.push_front(short);
+                            while s.recent_targets.len() > 4 {
+                                s.recent_targets.pop_back();
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -908,5 +1028,29 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert!(list.iter().any(|v| v["id"] == "s1" && v["title"] == "Refonte notifications alertes" && v["displayName"] == "Gemini #1 · Refonte notifications alertes"));
         assert!(list.iter().any(|v| v["id"] == "s2" && v["title"] == "Fix build Linux" && v["displayName"] == "Gemini #2 · Fix build Linux"));
+    }
+
+    #[test]
+    fn session_auto_focus_and_compact_numbering_avoid_agent_31() {
+        let mut hub = SessionHub::default();
+        // Simulate 25 historical anonymous sessions so numbering must stay compact (<= 12)
+        for i in 1..=25 {
+            let sid = format!("anon-{i}");
+            hub.touch_session(&sid, None, None);
+            let act = hub.start_active_call("read_file", &format!("src/file_{i}.rs"), &sid);
+            hub.finish_call(act, "read_file", true, 5, format!("src/file_{i}.rs"), &sid);
+        }
+        let list = hub.list_sessions();
+        assert_eq!(list.len(), 12);
+        for v in &list {
+            let lbl = v["label"].as_str().unwrap_or("");
+            assert!(lbl.starts_with("Agent #"), "unexpected label: {lbl}");
+            let num: usize = lbl.trim_start_matches("Agent #").parse().unwrap_or(999);
+            assert!(num <= 12, "session number should stay compact <= 12, got {lbl}");
+            let focus = v["autoFocus"].as_str().unwrap_or("");
+            assert!(focus.starts_with("src/file_"), "expected inferred focus, got {focus}");
+            let disp = v["displayName"].as_str().unwrap_or("");
+            assert!(disp.contains(" · src/file_"), "displayName should include inferred focus: {disp}");
+        }
     }
 }

@@ -225,14 +225,36 @@ function sauverAliasChat(id, nom) {
   const prev = sessionMetaMap.get(id);
   if (prev) {
     prev.title = clean;
-    prev.label = clean ? `${prev.baseLabel} · ${clean}` : prev.baseLabel;
+    prev.hasExplicitTitle = Boolean(clean);
+    prev.focus = clean || prev.autoFocus || '';
+    prev.label = prev.focus ? `${prev.baseLabel} · ${prev.focus}` : prev.baseLabel;
   }
   if (!readOnlyAuthMode && id) {
     api('session-title', { sessionId: id, title: clean, port: instancePort || 0 }).catch(() => {});
   }
   if ($('#sessions-pilules')) $('#sessions-pilules').dataset.sig = '';
+  if ($('#studio-sessions-strip')) $('#studio-sessions-strip').dataset.sig = '';
+  if ($('#mcp-sessions')) $('#mcp-sessions').dataset.sig = '';
   if (typeof majOngletsEditeur === 'function') majOngletsEditeur();
   if (typeof majCarteDots === 'function') majCarteDots();
+  if (dernierMcp && typeof majBandeauSessionsStudio === 'function') {
+    const sl = (dernierMcp.sessions || []).filter(s => s.active > 0 || s.calls > 0 || s.title);
+    majBandeauSessionsStudio(sl, dernierMcp.enCours || []);
+    majSessionsSeance(sl);
+  }
+}
+function ouvrirRenommageSession(sid) {
+  if (!sid) return;
+  const meta = infoSession(sid);
+  const cur = chatAliases[sid] || (meta && meta.title) || '';
+  const next = window.prompt(t('ui.studio.chat_rename_prompt'), cur);
+  if (next !== null) sauverAliasChat(sid, next);
+}
+function formaterIdleSession(sec) {
+  const n = Math.max(0, Number(sec) || 0);
+  if (n < 5) return t('ui.studio.session_idle_now');
+  if (n < 60) return t('ui.studio.session_idle_sec', { sec: Math.round(n) });
+  return t('ui.studio.session_idle_min', { min: Math.round(n / 60) });
 }
 function couleurPourLabel(label, fallbackIdx = null) {
   const s = String(label || '');
@@ -254,16 +276,30 @@ function syncSessionsMeta(sessList) {
     const srvTitle = String(s.title || '').trim();
     const alias = String(chatAliases[s.id] || '').trim();
     const effectiveTitle = alias || srvTitle;
-    const label = effectiveTitle
-      ? `${baseLabel} · ${effectiveTitle}`
+    const autoFocus = effectiveTitle ? '' : String(s.autoFocus || '').trim();
+    const focus = effectiveTitle || autoFocus;
+    const label = focus
+      ? `${baseLabel} · ${focus}`
       : (s.displayName || baseLabel);
     const prev = sessionMetaMap.get(s.id);
     if (prev) {
       prev.baseLabel = baseLabel;
       prev.title = effectiveTitle;
+      prev.autoFocus = autoFocus;
+      prev.hasExplicitTitle = Boolean(effectiveTitle);
+      prev.focus = focus;
       prev.label = label;
+      prev.active = Number(s.active || 0);
+      prev.activeTool = String(s.activeTool || '');
+      prev.activeTarget = String(s.activeTarget || '');
+      prev.idleSec = Number(s.idleSec || 0);
+      prev.calls = Number(s.calls || 0);
+      prev.errors = Number(s.errors || 0);
+      prev.client = String(s.client || '');
       if (s.lastZone) prev.lastZone = s.lastZone;
       if (s.lastTool) prev.lastTool = s.lastTool;
+      if (s.lastTarget !== undefined) prev.lastTarget = String(s.lastTarget || '');
+      if (Array.isArray(s.recentTargets)) prev.recentTargets = s.recentTargets;
       continue;
     }
     let couleur = SESSION_COULEURS.find(c => !usedColors.has(c));
@@ -273,10 +309,22 @@ function syncSessionsMeta(sessList) {
       id: s.id,
       baseLabel,
       title: effectiveTitle,
+      autoFocus,
+      hasExplicitTitle: Boolean(effectiveTitle),
+      focus,
       label,
       couleur,
+      active: Number(s.active || 0),
+      activeTool: String(s.activeTool || ''),
+      activeTarget: String(s.activeTarget || ''),
+      idleSec: Number(s.idleSec || 0),
+      calls: Number(s.calls || 0),
+      errors: Number(s.errors || 0),
+      client: String(s.client || ''),
       lastZone: s.lastZone || 'project',
-      lastTool: s.lastTool || ''
+      lastTool: s.lastTool || '',
+      lastTarget: String(s.lastTarget || ''),
+      recentTargets: Array.isArray(s.recentTargets) ? s.recentTargets : []
     });
   }
   if (typeof majCarteDots === 'function') majCarteDots();
@@ -285,7 +333,12 @@ function infoSession(id) {
   if (!id) return null;
   if (sessionMetaMap.has(id)) return sessionMetaMap.get(id);
   const alias = String(chatAliases[id] || '').trim();
-  const info = { id, baseLabel: 'S1', title: alias, label: alias || 'S1', couleur: SESSION_COULEURS[0], lastZone: 'project', lastTool: '' };
+  const info = {
+    id, baseLabel: 'S1', title: alias, autoFocus: '', hasExplicitTitle: Boolean(alias),
+    focus: alias, label: alias || 'S1', couleur: SESSION_COULEURS[0],
+    active: 0, activeTool: '', activeTarget: '', idleSec: 0, calls: 0, errors: 0, client: '',
+    lastZone: 'project', lastTool: '', lastTarget: '', recentTargets: []
+  };
   sessionMetaMap.set(id, info);
   return info;
 }
@@ -814,9 +867,28 @@ function majStatutLive(actif, agentsActifs = [], actionType = '') {
   $('#badge-studio').hidden = !(actif || enReflexion);
   const agentsPill = $('#barre-agents-pill');
   if (agentsPill) {
-    const nb = agentsActifs.length || (actif ? 1 : 0);
-    agentsPill.hidden = nb === 0;
-    if (nb > 0) agentsPill.textContent = t('ui.bar.agents_active', { count: nb });
+    const allSess = [...sessionMetaMap.values()];
+    const activeCount = agentsActifs.length || (actif ? 1 : 0);
+    const showMultiConnected = allSess.length >= 2;
+    agentsPill.hidden = activeCount === 0 && !showMultiConnected;
+    agentsPill.classList.toggle('en-cours', activeCount > 0);
+    agentsPill.classList.toggle('multi-sess', showMultiConnected);
+    if (!agentsPill.hidden) {
+      const dotsList = (showMultiConnected ? allSess.slice(0, 5) : agentsActifs.slice(0, 5).map(id => infoSession(id)).filter(Boolean));
+      const dotsHtml = dotsList.length
+        ? `<span class="barre-agents-dots" aria-hidden="true">${dotsList.map(s => `<i class="barre-agent-dot${s.active > 0 ? ' live' : ''}" style="--agent-c:${echappeHtml(s.couleur)}"></i>`).join('')}</span>`
+        : '';
+      const txt = activeCount > 0
+        ? (showMultiConnected ? `${activeCount}/${allSess.length} ${t('ui.bar.agents_active', { count: activeCount }).replace(/^\d+\s*/, '')}` : t('ui.bar.agents_active', { count: activeCount }))
+        : t('ui.bar.sessions_connected', { count: allSess.length });
+      agentsPill.innerHTML = `${dotsHtml}<span>${echappeHtml(txt)}</span>`;
+      if (allSess.length) {
+        agentsPill.title = allSess.map(s => {
+          const act = s.activeTool ? `${s.activeTool}${s.activeTarget ? ' · ' + s.activeTarget : ''}` : (s.lastTool ? `${s.lastTool}${s.lastTarget ? ' · ' + s.lastTarget : ''}` : `${s.calls} call(s)`);
+          return `${s.label} — ${act}`;
+        }).join('\n');
+      }
+    }
   }
   const dots = $('#live-agents-dots');
   if (dots) {
@@ -6947,15 +7019,19 @@ function afficherMcp(m) {
     }
   }
 
-  // Multi-session compact dropdown (Studio, single-line even with 10+ chats) & Connected Sessions list (Session tab)
-  const sessList = (m.sessions || []).filter(s => s.active > 0 || s.calls > 0);
+  // Multi-session compact dropdown (Studio, single-line even with 10+ chats), live roster strip & Connected Sessions list
+  const sessList = (m.sessions || []).filter(s => s.active > 0 || s.calls > 0 || s.title);
   syncSessionsMeta(sessList);
   sessPilules.hidden = sessList.length < 2;
   if (sessList.length >= 2) {
     if (sessionFiltre && !sessList.some(s => s.id === sessionFiltre)) sessionFiltre = '';
     const enCoursParSess = new Map();
-    for (const a of (m.enCours || [])) { if (a.sessionId && !enCoursParSess.has(a.sessionId)) enCoursParSess.set(a.sessionId, a.outil); }
-    const sigS = sessList.map(s => `${s.id}:${infoSession(s.id)?.label || s.label}:${s.calls}:${s.active}:${s.lastZone || ''}:${enCoursParSess.get(s.id) || ''}`).join('|') + '|' + sessionFiltre + '|' + langue;
+    for (const a of (m.enCours || [])) {
+      if (a.sessionId && !enCoursParSess.has(a.sessionId)) {
+        enCoursParSess.set(a.sessionId, { outil: a.outil, cible: a.cible || '' });
+      }
+    }
+    const sigS = sessList.map(s => `${s.id}:${infoSession(s.id)?.label || s.label}:${s.calls}:${s.active}:${s.lastTool || ''}:${s.lastTarget || ''}:${s.lastZone || ''}:${enCoursParSess.get(s.id)?.outil || ''}`).join('|') + '|' + sessionFiltre + '|' + langue;
     if (sessPilules.dataset.sig !== sigS) {
       const wasOpen = !!(sessPilules.querySelector('.sessions-menu-pop') && !sessPilules.querySelector('.sessions-menu-pop').hidden);
       sessPilules.dataset.sig = sigS;
@@ -7002,9 +7078,13 @@ function afficherMcp(m) {
       });
       pop.append(bAll, ...sessList.map(s => {
         const meta = infoSession(s.id);
-        const liveTool = enCoursParSess.get(s.id) || '';
+        const live = enCoursParSess.get(s.id) || null;
+        const liveTool = (live && live.outil) || s.activeTool || '';
+        const liveTarget = (live && live.cible) || s.activeTarget || '';
         const z = s.lastZone || meta.lastZone || 'project';
         const zTag = z !== 'project' ? `<span class="sess-zone-tag">${echappeHtml(z)}</span>` : '';
+        const rowWrap = document.createElement('div');
+        rowWrap.className = 'sess-pop-row';
         const b = Object.assign(document.createElement('button'), {
           type: 'button',
           className: 'sess-pill' + ((s.active || liveTool) ? ' actif' : ''),
@@ -7012,7 +7092,10 @@ function afficherMcp(m) {
         });
         b.style.setProperty('--sess-c', meta.couleur);
         b.setAttribute('aria-pressed', String(sessionFiltre === s.id));
-        b.innerHTML = `<span class="sess-dot"></span><span>${echappeHtml(meta.label)}</span>${zTag}${liveTool ? `<span class="sess-pill-act">· ${echappeHtml(liveTool)}</span>` : `<small class="doux">(${Number(s.calls) || 0})</small>`}`;
+        const actDetail = liveTool
+          ? `· ${liveTool}${liveTarget ? ' ' + liveTarget : ''}`
+          : (s.lastTool ? `· ${s.lastTool}${s.lastTarget ? ' ' + s.lastTarget : ''}` : `(${Number(s.calls) || 0})`);
+        b.innerHTML = `<span class="sess-dot"></span><span class="sess-pill-name">${echappeHtml(meta.label)}</span>${zTag}<span class="sess-pill-act">${echappeHtml(actDetail)}</span>`;
         b.addEventListener('click', () => {
           pop.hidden = true;
           trigger.setAttribute('aria-expanded', 'false');
@@ -7023,18 +7106,36 @@ function afficherMcp(m) {
         });
         b.addEventListener('dblclick', ev => {
           ev.stopPropagation();
-          const cur = chatAliases[s.id] || meta.label || '';
-          const next = window.prompt(t('ui.studio.chat_rename_prompt'), cur);
-          if (next !== null) sauverAliasChat(s.id, next);
+          ouvrirRenommageSession(s.id);
         });
-        return b;
+        const bRen = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'mini-btn mini-ico sess-pop-rename',
+          textContent: '✎',
+          title: t('ui.studio.session_rename_btn')
+        });
+        bRen.addEventListener('click', ev => {
+          ev.stopPropagation();
+          ouvrirRenommageSession(s.id);
+        });
+        rowWrap.append(b, bRen);
+        return rowWrap;
       }));
       sessPilules.replaceChildren(trigger, pop);
     }
   } else if (sessionFiltre) {
     sessionFiltre = '';
   }
+  majBandeauSessionsStudio(sessList, m.enCours || []);
   majSessionsSeance(sessList);
+  // Keep topbar multi-session pill synchronized even when sessions are idle between turns
+  if (!vueMultiActive) {
+    const idsActifsNow = [...new Set([
+      ...(m.enCours || []).map(a => a.sessionId).filter(Boolean),
+      ...sessList.filter(s => s.active > 0).map(s => s.id)
+    ])];
+    majStatutLive(idsActifsNow.length > 0 || (m.enCours || []).length > 0, idsActifsNow);
+  }
   majConfortBadges(m);
 
   $('#mcp-resume').textContent = t('ui.bar.mcp_summary', { folder: nomDossier(m.dossier), calls: m.appels, min: m.minutes });
@@ -7721,25 +7822,174 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
   }));
   restaurerScrollPanneau(scrollSnap);
 }
+function majBandeauSessionsStudio(sessList, enCours = []) {
+  const strip = $('#studio-sessions-strip');
+  if (!strip) return;
+  const list = Array.isArray(sessList) ? sessList : [];
+  strip.hidden = list.length < 2;
+  if (list.length < 2) {
+    if (strip.dataset.sig) {
+      strip.dataset.sig = '';
+      strip.replaceChildren();
+    }
+    return;
+  }
+  const liveBySess = new Map();
+  for (const a of (enCours || [])) {
+    if (a && a.sessionId && !liveBySess.has(a.sessionId)) {
+      liveBySess.set(a.sessionId, { outil: a.outil || '', cible: a.cible || '' });
+    }
+  }
+  const sig = list.map(s => {
+    const meta = infoSession(s.id);
+    const live = liveBySess.get(s.id);
+    return `${s.id}:${meta.label}:${meta.hasExplicitTitle ? 1 : 0}:${s.active || 0}:${(live && live.outil) || s.activeTool || ''}:${(live && live.cible) || s.activeTarget || ''}:${s.lastTool || ''}:${s.lastTarget || ''}:${Math.floor((Number(s.idleSec) || 0) / 5)}:${s.calls || 0}`;
+  }).join('|') + '|' + sessionFiltre + '|' + langue;
+  if (strip.dataset.sig === sig) return;
+  strip.dataset.sig = sig;
+
+  const nodes = [];
+  if (sessionFiltre) {
+    const bAll = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'sess-strip-all',
+      textContent: t('ui.studio.all_sessions', { count: list.length }),
+      title: t('ui.session.unfilter')
+    });
+    bAll.addEventListener('click', () => {
+      sessionFiltre = '';
+      resetVueStudio();
+      sonder();
+      sonderScene();
+    });
+    nodes.push(bAll);
+  }
+
+  for (const s of list) {
+    const meta = infoSession(s.id);
+    const live = liveBySess.get(s.id);
+    const isActif = Boolean(s.active > 0 || live);
+    const curTool = (live && live.outil) || s.activeTool || s.lastTool || '';
+    const curTarget = (live && live.cible) || s.activeTarget || s.lastTarget || '';
+    const ico = ICONES[curTool] || (isActif ? '⚡' : '🤖');
+    const card = document.createElement('div');
+    card.className = 'sess-card' + (isActif ? ' actif' : '') + (sessionFiltre === s.id ? ' filtre' : '');
+    card.style.setProperty('--sess-c', meta.couleur);
+    card.setAttribute('role', 'button');
+    card.tabIndex = 0;
+    card.setAttribute('aria-pressed', String(sessionFiltre === s.id));
+    const recentTxt = Array.isArray(s.recentTargets) && s.recentTargets.length
+      ? `\n${s.recentTargets.join(', ')}`
+      : '';
+    card.title = `${meta.label} (${s.client || 'MCP'} · ${s.calls || 0} call(s))${recentTxt}\n${t('ui.studio.session_filter_hint')}`;
+
+    const head = document.createElement('div');
+    head.className = 'sess-card-head';
+    const dot = Object.assign(document.createElement('span'), { className: 'sess-dot' });
+    const name = Object.assign(document.createElement('span'), { className: 'sess-card-name', textContent: meta.baseLabel });
+    head.append(dot, name);
+    if (meta.focus) {
+      const topic = Object.assign(document.createElement('span'), {
+        className: 'sess-card-topic' + (meta.hasExplicitTitle ? '' : ' inferred'),
+        textContent: meta.focus
+      });
+      head.append(topic);
+    }
+    const renBtn = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'sess-card-rename',
+      textContent: '✎',
+      title: t('ui.studio.session_rename_btn'),
+      'aria-label': t('ui.studio.session_rename_btn')
+    });
+    renBtn.addEventListener('click', ev => {
+      ev.stopPropagation();
+      ouvrirRenommageSession(s.id);
+    });
+    head.append(renBtn);
+
+    const act = document.createElement('div');
+    act.className = 'sess-card-act';
+    const actMain = curTool
+      ? `${ico} ${curTool}${curTarget ? ' · ' + curTarget : ''}`
+      : `${ico} ${s.calls || 0} ${t('ui.session.kpi_calls').toLowerCase()}`;
+    const actSpan = Object.assign(document.createElement('span'), { className: 'sess-card-act-txt', textContent: actMain });
+    act.append(actSpan);
+    if (!isActif && s.idleSec != null) {
+      const idleSpan = Object.assign(document.createElement('span'), {
+        className: 'sess-card-idle',
+        textContent: formaterIdleSession(s.idleSec)
+      });
+      act.append(idleSpan);
+    }
+
+    const toggleFilter = () => {
+      sessionFiltre = sessionFiltre === s.id ? '' : s.id;
+      resetVueStudio();
+      sonder();
+      sonderScene();
+    };
+    card.addEventListener('click', toggleFilter);
+    card.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        toggleFilter();
+      }
+    });
+    card.addEventListener('dblclick', ev => {
+      ev.stopPropagation();
+      ouvrirRenommageSession(s.id);
+    });
+    card.append(head, act);
+    nodes.push(card);
+  }
+  strip.replaceChildren(...nodes);
+}
+if ($('#barre-agents-pill')) {
+  $('#barre-agents-pill').addEventListener('click', () => {
+    if (ongletActuel !== 'studio') {
+      ouvrirOnglet('studio');
+    } else {
+      const btn = $('#sessions-pilules .sessions-menu-btn');
+      if (btn && !$('#sessions-pilules')?.hidden) btn.click();
+    }
+  });
+}
 function majSessionsSeance(sessList) {
   const cont = $('#mcp-sessions');
   if (!cont) return;
-  const sig = sessList.map(s => `${s.id}:${s.label}:${s.client || ''}:${s.calls}:${s.errors}:${sessionFiltre === s.id ? 1 : 0}`).join('|') + '|' + langue;
+  const sig = sessList.map(s => `${s.id}:${infoSession(s.id)?.label || s.label}:${s.client || ''}:${s.calls}:${s.errors}:${s.active || 0}:${s.lastTool || ''}:${s.lastTarget || ''}:${sessionFiltre === s.id ? 1 : 0}`).join('|') + '|' + langue;
   if (cont.dataset.sig === sig) return;
   cont.dataset.sig = sig;
   if (!sessList.length) { cont.replaceChildren(Object.assign(document.createElement('p'), { className: 'doux', textContent: t('ui.session.none_yet') })); return; }
   cont.replaceChildren(...sessList.map(s => {
     const meta = infoSession(s.id);
-    const row = Object.assign(document.createElement('div'), { className: 'session-row' });
+    const row = Object.assign(document.createElement('div'), { className: 'session-row' + (s.active > 0 ? ' actif' : '') });
     const info = Object.assign(document.createElement('div'), { className: 'session-row-info' });
     const tag = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: meta.label });
     tag.style.setProperty('--sess-c', meta.couleur);
-    const txt = Object.assign(document.createElement('span'), { textContent: `${s.client || 'MCP'} · ${s.calls} ${t('ui.session.kpi_calls').toLowerCase()}${s.errors ? ` (${s.errors} err)` : ''}` });
+    const curTool = s.activeTool || s.lastTool || '';
+    const curTarget = s.activeTarget || s.lastTarget || '';
+    const detailParts = [
+      s.client || 'MCP',
+      `${s.calls} ${t('ui.session.kpi_calls').toLowerCase()}${s.errors ? ` (${s.errors} err)` : ''}`
+    ];
+    if (curTool) detailParts.push(`${curTool}${curTarget ? ' · ' + curTarget : ''}`);
+    const txt = Object.assign(document.createElement('span'), { className: 'session-row-detail', textContent: detailParts.join(' · ') });
     info.append(tag, txt);
+    const acts = Object.assign(document.createElement('div'), { className: 'session-row-actions' });
+    const renBtn = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn mini-ico',
+      textContent: '✎',
+      title: t('ui.studio.session_rename_btn')
+    });
+    renBtn.addEventListener('click', () => ouvrirRenommageSession(s.id));
     const btn = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: sessionFiltre === s.id ? t('ui.session.unfilter') : t('ui.session.filter_btn') });
     btn.setAttribute('aria-pressed', String(sessionFiltre === s.id));
     btn.addEventListener('click', () => { sessionFiltre = sessionFiltre === s.id ? '' : s.id; resetVueStudio(); sonder(); sonderScene(); });
-    row.append(info, btn);
+    acts.append(renBtn, btn);
+    row.append(info, acts);
     return row;
   }));
 }
