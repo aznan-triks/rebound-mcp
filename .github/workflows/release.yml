@@ -39,9 +39,6 @@ jobs:
           - label: macOS arm64 + x64
             os: macos-15
             platform: macos-all
-          - label: Windows x64
-            os: windows-latest
-            platform: windows-x64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,10 +67,6 @@ jobs:
         if: matrix.platform == 'macos-all'
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: dtolnay/rust-toolchain@stable
-        if: matrix.platform == 'windows-x64'
-        with:
-          targets: x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -117,14 +110,6 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Build & package Windows x64
-        if: matrix.platform == 'windows-x64'
-        shell: pwsh
-        run: |
-          cargo build --release --target x86_64-pc-windows-msvc --manifest-path rust/Cargo.toml
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "rust/target/x86_64-pc-windows-msvc/release/easy-mcp.exe" "dist/rebound-mcp-windows-x64.exe"
-
       - uses: actions/upload-artifact@v4
         with:
           name: assets-${{ matrix.platform }}
@@ -142,6 +127,12 @@ jobs:
         with:
           path: all-assets
           merge-multiple: true
+      - name: Download pre-built Windows x64 binary from draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release download "$TAG" --pattern "rebound-mcp-windows-x64.exe" --dir all-assets --clobber
       - name: Verify all 5 platform binaries are present
         run: |
           cd all-assets
@@ -169,7 +160,7 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" all-assets/* --clobber
+            gh release upload "$TAG" all-assets/rebound-mcp-linux-* all-assets/rebound-mcp-macos-* all-assets/SHA256SUMS.txt --clobber
             gh release edit "$TAG" --draft=false --latest
           else
             gh release create "$TAG" all-assets/* --title "rebound-mcp $TAG" --generate-notes --latest

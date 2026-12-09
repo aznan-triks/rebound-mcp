@@ -3,6 +3,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.30.2] - 2026-12-09 — Split Project Selector with 1-Click Link Copy & Local Windows Release Upload
+
+### Changed
+
+**Plain** :
+- **Smart split project selector in the top bar**: even when active projects collapse into the compact dropdown selector, a 1-click **Copy MCP link (`🔗`)** button stays integrated right inside the selector capsule (and remains on every inline project pill when space allows).
+- **Faster Windows releases without duplicate CI builds**: `scripts/publier-release.ps1` now uploads the locally compiled and verified Windows binary directly to the draft GitHub Release, while GitHub Actions builds Linux & macOS and still generates a complete 5-platform `SHA256SUMS.txt`.
+
+**Technical** :
+- `interface/index.html`, `interface/app.css`, `interface/app.js`: wrapped `#btn-instances-menu` and a dedicated `#btn-inst-active-copy` (`data-action="lien"`) inside `.inst-split` so 1-click MCP link copy is always accessible directly from the main top-bar selector in collapsed mode as well as on every `.inst-pill` in inline mode.
+- `scripts/publier-release.ps1` & `.github/workflows/release.yml`: uploaded `rebound-mcp-windows-x64.exe` from the local release build to the draft release prior to tag creation, removed the redundant `windows-latest` CI matrix job, and downloaded the pre-built `.exe` in the `publish` job to include it in `SHA256SUMS.txt`.
+
 ## [3.30.1] - 2026-12-09 — Cleaner Top Bar, Inline Project Pills & Accurate Blocked-Agent Alerts
 
 ### Changed

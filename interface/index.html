@@ -79,14 +79,17 @@
 
       <div class="inst-menu-wrap si-mcp" id="instances-barre" hidden>
         <div class="inst-inline-list" id="instances-inline" role="group" data-t-aria-label="ui.bar.projects_menu_title" aria-label="Switch active project or copy an MCP link"></div>
-        <button type="button" class="inst-menu-btn" id="btn-instances-menu" aria-expanded="false" aria-haspopup="true" data-t-title="ui.bar.projects_menu_title" title="Switch active project or copy an MCP link">
-          <span class="inst-dot" id="inst-active-dot" aria-hidden="true"></span>
-          <img class="proj-ico inst-btn-ico" id="inst-active-ico" alt="" width="16" height="16" hidden>
-          <span class="inst-sb-badge" id="inst-active-sb" hidden aria-hidden="true">🛡</span>
-          <span class="inst-single-label" id="inst-single-label"></span>
-          <span class="inst-count-pill" id="inst-count-pill" hidden></span>
-          <span class="inst-caret" aria-hidden="true">▾</span>
-        </button>
+        <div class="inst-split" id="instances-split">
+          <button type="button" class="inst-menu-btn" id="btn-instances-menu" aria-expanded="false" aria-haspopup="true" data-t-title="ui.bar.projects_menu_title" title="Switch active project or copy an MCP link">
+            <span class="inst-dot" id="inst-active-dot" aria-hidden="true"></span>
+            <img class="proj-ico inst-btn-ico" id="inst-active-ico" alt="" width="16" height="16" hidden>
+            <span class="inst-sb-badge" id="inst-active-sb" hidden aria-hidden="true">🛡</span>
+            <span class="inst-single-label" id="inst-single-label"></span>
+            <span class="inst-count-pill" id="inst-count-pill" hidden></span>
+            <span class="inst-caret" aria-hidden="true">▾</span>
+          </button>
+          <button type="button" class="inst-split-copy" id="btn-inst-active-copy" data-action="lien" data-t-title="ui.btn.copy_link" title="Copy MCP link" data-t-aria-label="ui.btn.copy_link" aria-label="Copy MCP link"><span aria-hidden="true">🔗</span></button>
+        </div>
         <div class="inst-menu-pop" id="instances-menu-pop" hidden role="menu"></div>
       </div>
 

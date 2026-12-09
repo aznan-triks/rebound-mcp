@@ -206,9 +206,9 @@ body[data-etat=erreur] .pastille { background: var(--erreur); color: var(--erreu
   position: relative;
   display: inline-flex;
   align-items: center;
-  min-width: 72px;
-  flex: 0 1 220px;
-  max-width: 220px;
+  min-width: 96px;
+  flex: 0 1 250px;
+  max-width: 250px;
 }
 .inst-menu-wrap.mode-inline {
   flex: 0 1 auto;
@@ -224,8 +224,22 @@ body[data-etat=erreur] .pastille { background: var(--erreur); color: var(--erreu
 .inst-menu-wrap.mode-inline .inst-inline-list {
   display: inline-flex;
 }
-.inst-menu-wrap.mode-inline .inst-menu-btn {
+.inst-menu-wrap.mode-inline .inst-split {
   display: none;
+}
+.inst-split {
+  display: inline-flex;
+  align-items: stretch;
+  width: 100%;
+  min-width: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--champ-fond) 88%, transparent);
+  border: 1px solid color-mix(in srgb, var(--champ-focus) 42%, var(--carte-bord));
+  overflow: hidden;
+  transition: border-color .15s, background .15s;
+}
+.inst-split:hover {
+  border-color: var(--champ-focus);
 }
 .inst-pill {
   display: inline-flex;
@@ -277,19 +291,45 @@ body[data-etat=erreur] .pastille { background: var(--erreur); color: var(--erreu
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  width: 100%;
+  flex: 1 1 auto;
   min-width: 0;
-  padding: 4px 9px 4px 10px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--champ-fond) 88%, transparent);
-  border: 1px solid color-mix(in srgb, var(--champ-focus) 42%, var(--carte-bord));
+  padding: 4px 8px 4px 10px;
+  border-radius: 0;
+  background: transparent;
+  border: 0;
   color: var(--texte);
   cursor: pointer;
-  transition: border-color .15s, background .15s;
+  transition: background .15s;
 }
 .inst-menu-btn:hover {
-  border-color: var(--champ-focus);
-  background: color-mix(in srgb, var(--champ-focus) 12%, var(--champ-fond));
+  border: 0;
+  box-shadow: none;
+  background: color-mix(in srgb, var(--champ-focus) 12%, transparent);
+}
+.inst-split-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  padding: 0 9px 0 8px;
+  border: 0;
+  border-left: 1px solid color-mix(in srgb, var(--champ-focus) 28%, var(--carte-bord));
+  border-radius: 0;
+  background: transparent;
+  color: var(--texte);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.inst-split-copy:hover:not(:disabled) {
+  border: 0;
+  border-left: 1px solid color-mix(in srgb, var(--champ-focus) 45%, var(--carte-bord));
+  box-shadow: none;
+  background: color-mix(in srgb, var(--champ-focus) 18%, transparent);
+}
+.inst-split-copy:disabled {
+  opacity: .42;
+  cursor: not-allowed;
 }
 .inst-count-pill {
   font-size: 10px;
@@ -6142,6 +6182,7 @@ body.embed-bg-transparent .deco { display: none !important; }
 body.embed-readonly [data-action="lien"],
 body.embed-readonly .inst-menu-copy,
 body.embed-readonly .inst-pill-copy,
+body.embed-readonly #btn-inst-active-copy,
 body.embed-readonly [data-onglet="integrer"],
 body.embed-readonly #btn-integrer,
 body.embed-readonly #btn-guide,

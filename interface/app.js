@@ -6990,11 +6990,10 @@ function afficherMcp(m) {
     arreterReflexion(false);
     $('#mcp-resume').textContent = m.erreur || t('ui.bar.mcp_stopped_hint');
     $('#mcp-resume').title = '';
-    const btnLien = document.querySelector('.boutons-barre [data-action="lien"]');
-    if (btnLien) {
-      btnLien.textContent = t('ui.btn.copy_link');
-      btnLien.disabled = true;
-      btnLien.title = t('ui.link.not_ready');
+    const btnCopyActive = $('#btn-inst-active-copy');
+    if (btnCopyActive) {
+      btnCopyActive.disabled = true;
+      btnCopyActive.title = t('ui.link.not_ready');
     }
     if (badgeSeanceDot) badgeSeanceDot.hidden = true;
     $('#badge-studio').hidden = true;
@@ -7258,13 +7257,12 @@ function afficherMcp(m) {
   $('#mcp-resume').textContent = t('ui.bar.mcp_summary', { folder: nomDossier(m.dossier), calls: m.appels, min: m.minutes });
   $('#mcp-resume').title = m.dossier;
   const lienOk = m.lienValide !== undefined ? !!m.lienValide : !!m.lien;
-  const btnLien = document.querySelector('.boutons-barre [data-action="lien"]');
-  if (btnLien) {
-    btnLien.textContent = insts.length > 1
+  const btnCopyActive = $('#btn-inst-active-copy');
+  if (btnCopyActive) {
+    btnCopyActive.disabled = !lienOk;
+    btnCopyActive.title = lienOk
       ? t('ui.bar.copy_link_folder', { folder: nomDossier(m.dossier) })
-      : t('ui.btn.copy_link');
-    btnLien.disabled = !lienOk;
-    btnLien.title = lienOk ? '' : (m.tunnelErreur || t('ui.link.not_ready'));
+      : (m.tunnelErreur || t('ui.link.not_ready'));
   }
   if (badgeSeanceDot) {
     const hasSpecial = !!m.lectureSeule || (!m.sandbox && !!m.shell) || !!m.horsDossier || !!m.reseauLocal || (m.autoApproveRequests && m.autoApproveRequests !== 'off') || (m.taches && m.taches.length > 0);
