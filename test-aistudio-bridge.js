@@ -958,6 +958,26 @@ function freePort() {
         formattedWithMeta.includes('context="42000/1048576 (4%)"'),
       formattedWithMeta.slice(0, 300)
     );
+
+    const contentSrc = fs.readFileSync(path.join(ROOT, 'extensions/aistudio-bridge/content.js'), 'utf8');
+    const bgSrc = fs.readFileSync(path.join(ROOT, 'extensions/aistudio-bridge/background.js'), 'utf8');
+    ok(
+      'content.js normalizes CRLF in submitPromptToAiStudio, wakes Angular via CDP_INSERT_TEXT, and catches executeAndReply errors',
+      !contentSrc.includes("const BRIDGE_VERSION = '3.25.0';") &&
+        contentSrc.includes('normalizeComposerText') &&
+        contentSrc.includes("replace(/\\r\\n?/g, '\\n')") &&
+        contentSrc.includes('hadWrittenText') &&
+        contentSrc.includes("type: 'CDP_INSERT_TEXT'") &&
+        contentSrc.includes('return didSubmit();') &&
+        contentSrc.includes('compactResults: !hasMetaCalls && !hasNativeWidgets') &&
+        contentSrc.includes('executeAndReply failed:'),
+      'content.js return-chain reliability guards'
+    );
+    ok(
+      'background.js honors compactResults after formatting tool results',
+      bgSrc.includes('if (msg && msg.compactResults)'),
+      'background.js compactResults guard'
+    );
   }
 
   console.log(results.join('\n'));

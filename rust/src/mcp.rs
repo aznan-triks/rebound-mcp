@@ -57,6 +57,7 @@ pub struct McpSession {
     pub last_target: String,
     pub last_zone: String,
     pub recent_targets: VecDeque<String>,
+    pub context_injected: bool,
 }
 
 #[derive(Debug, Default)]
@@ -236,6 +237,7 @@ impl SessionHub {
                     last_target: String::new(),
                     last_zone: "project".to_string(),
                     recent_targets: VecDeque::new(),
+                    context_injected: false,
                 },
             );
             if self.sessions.len() > 100 {
@@ -253,6 +255,26 @@ impl SessionHub {
             if let Some(p) = proto.filter(|x| !x.is_empty()) {
                 s.protocol_version = p.to_string();
             }
+        }
+    }
+
+    pub fn needs_context_injection(&self, session_id: &str) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        self.sessions
+            .get(session_id)
+            .map(|s| !s.context_injected)
+            .unwrap_or(true)
+    }
+
+    pub fn mark_context_injected(&mut self, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        self.touch_session(session_id, None, None);
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            s.context_injected = true;
         }
     }
 
@@ -644,6 +666,10 @@ pub fn server_instructions(
     }
 
     let rules = crate::config::current_rules_for_project(project_root);
+    let hooks_summary = crate::hooks::summarize_discovered_hooks(project_root, &rules);
+    if !hooks_summary.is_empty() {
+        lines.push(format!("Active harness hooks (auto-discovered + configured): {hooks_summary}."));
+    }
     let ext_servers = crate::config::current_mcp_servers_for_project(project_root);
     let enabled_ext: Vec<String> = ext_servers
         .iter()
@@ -903,12 +929,19 @@ pub async fn handle_rpc(
             let root = tool_ctx.project_root.read().unwrap().clone();
             let skills = crate::skills::discover_skills(&root, &tool_ctx.current_read_only_folders());
             match crate::skills::resolve_skill(&skills, pname)
-                .and_then(|s| crate::skills::load_skill_text(s, pargs).map(|t| (s.description.clone(), t)))
+                .and_then(|s| crate::skills::load_skill_text(s, pargs).map(|t| (s.name.clone(), s.description.clone(), t)))
             {
-                Ok((desc, text)) => reply(json!({
-                    "description": desc,
-                    "messages": [{ "role": "user", "content": { "type": "text", "text": text } }]
-                })),
+                Ok((sname, desc, text)) => {
+                    crate::hooks::record_transcript_tool_use(
+                        session_id,
+                        "Skill",
+                        &json!({ "skill": sname }),
+                    );
+                    reply(json!({
+                        "description": desc,
+                        "messages": [{ "role": "user", "content": { "type": "text", "text": text } }]
+                    }))
+                }
                 Err(e) => fail(-32602, e.to_string()),
             }
         }
@@ -925,13 +958,52 @@ pub async fn handle_rpc(
             let active_id = hub.lock().unwrap().start_active_call(tool_name, &cible, session_id);
             let t0 = Instant::now();
             let deadline = t0 + Duration::from_millis(tool_ctx.current_budget_ms());
-            let res = execute_tool_rich(tool_ctx, tool_name, tool_args, deadline, session_id).await;
+            let mut res = execute_tool_rich(tool_ctx, tool_name, tool_args, deadline, session_id).await;
             let ms = t0.elapsed().as_millis() as u64;
             let ok = res.is_ok();
             hub.lock()
                 .unwrap()
                 .finish_call(active_id, tool_name, ok, ms, cible, session_id);
             write_activity_fn();
+
+            let is_structured_json_tool = matches!(
+                tool_name,
+                "request_access" | "check_access_request" | "list_tasks"
+            );
+            let output_looks_json = res.as_ref().ok().is_some_and(|o| {
+                let t = o.text.trim_start();
+                t.starts_with('{') || t.starts_with('[')
+            });
+            let should_try_ctx = !is_structured_json_tool
+                && !output_looks_json
+                && hub.lock().unwrap().needs_context_injection(session_id);
+            let mut ctx_suffix: Option<String> = None;
+            if should_try_ctx {
+                let root = tool_ctx.project_root.read().unwrap().clone();
+                let rules = crate::config::current_rules_for_project(&root);
+                if !rules.auto_inject_project_context {
+                    hub.lock().unwrap().mark_context_injected(session_id);
+                } else {
+                    let ro = tool_ctx.current_read_only_folders();
+                    if let Some(block) = crate::hooks::build_session_context_block(
+                        &root,
+                        &ro,
+                        &rules,
+                        session_id,
+                        deadline,
+                    )
+                    .await
+                    {
+                        hub.lock().unwrap().mark_context_injected(session_id);
+                        ctx_suffix = Some(block);
+                    }
+                }
+            }
+            if let Some(ref block) = ctx_suffix {
+                if let Ok(ref mut out) = res {
+                    out.text = format!("{}\n\n{block}", out.text);
+                }
+            }
 
             match res {
                 Ok(out) => {
@@ -972,10 +1044,17 @@ pub async fn handle_rpc(
                         "isError": false
                     }))
                 }
-                Err(err) => reply(json!({
-                    "content": [{ "type": "text", "text": format!("Error: {err}") }],
-                    "isError": true
-                })),
+                Err(err) => {
+                    let err_text = if let Some(block) = ctx_suffix {
+                        format!("Error: {err}\n\n{block}")
+                    } else {
+                        format!("Error: {err}")
+                    };
+                    reply(json!({
+                        "content": [{ "type": "text", "text": err_text }],
+                        "isError": true
+                    }))
+                }
             }
         }
         _ => {

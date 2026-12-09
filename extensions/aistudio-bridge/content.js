@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.25.0';
+  const BRIDGE_VERSION = '3.29.0';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -1171,12 +1171,13 @@
     return new File([bytes], fname, { type: mime });
   }
 
-  async function waitForCondition(check, timeoutMs) {
+  async function waitForCondition(check, timeoutMs, stepMs) {
     const t0 = Date.now();
+    const interval = Math.max(20, Number(stepMs) || 150);
     while (true) {
       if (check()) return true;
       if (Date.now() - t0 >= timeoutMs) return false;
-      await bgSleep(150);
+      await bgSleep(interval);
     }
   }
 
@@ -1248,43 +1249,103 @@
         text += `\n[rebound-mcp: ${mediaItems.length} attachment(s) from the tools could not be attached in this browser.]`;
       }
     }
+    const normalizeComposerText = s => String(s || '').replace(/\r\n?/g, '\n').trim();
+    const normalizedTarget = normalizeComposerText(text);
+    const initialTurnsCount = findModelTurns().length;
+    const getActiveInput = () => (input && input.isConnected ? input : findPromptInput());
+    const readInputText = () => {
+      const el = getActiveInput();
+      if (!el) return '';
+      return (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')
+        ? String(el.value || '')
+        : String(el.innerText || el.textContent || '');
+    };
+    let hadWrittenText = false;
+    const didSubmit = () => {
+      if (isGenerating()) return true;
+      if (findModelTurns().length > initialTurnsCount) return true;
+      const cur = normalizeComposerText(readInputText());
+      if (!cur) return hadWrittenText;
+      return cur !== normalizedTarget && !cur.startsWith(normalizedTarget.slice(0, 80));
+    };
+
     setNativeInputValue(input, text);
+    if (normalizeComposerText(readInputText()).length > 0) {
+      hadWrittenText = true;
+    }
     // Poll briefly so we click composer Run the instant Angular enables it (~25-50ms typical, up to 1.2s for large results).
     let runBtn = null;
-    const deadline = Date.now() + 1200;
-    while (Date.now() < deadline) {
-      await bgSleep(25);
-      runBtn = findRunButton(input);
-      if (runBtn) break;
+    const pollRunBtn = async maxWaitMs => {
+      const deadline = Date.now() + maxWaitMs;
+      while (Date.now() < deadline) {
+        await bgSleep(25);
+        const btn = findRunButton(getActiveInput());
+        if (btn) return btn;
+      }
+      return null;
+    };
+    runBtn = await pollRunBtn(1200);
+
+    // If Angular ignored synthetic setNativeInputValue (Run stayed disabled), wake it up via trusted CDP Input.insertText.
+    if (!runBtn && typeof window.__reboundCdpSend === 'function') {
+      const activeEl = getActiveInput();
+      if (activeEl) {
+        activeEl.focus();
+        const curNorm = normalizeComposerText(readInputText());
+        if (!curNorm) {
+          await sendBg({ type: 'CDP_INSERT_TEXT', text });
+          if (normalizeComposerText(readInputText()).length > 0) {
+            hadWrittenText = true;
+          }
+        } else {
+          if (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT') {
+            try {
+              const len = activeEl.value.length;
+              activeEl.setSelectionRange(len, len);
+            } catch { /* ignore */ }
+          }
+          await sendBg({ type: 'CDP_INSERT_TEXT', text: '\n' });
+        }
+        runBtn = await pollRunBtn(900);
+      }
     }
-    const readInputText = () => (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT')
-      ? String(input.value || '')
-      : String(input.textContent || '');
-    const didSubmit = () => isGenerating() || readInputText().trim() !== text.trim();
+
     if (runBtn) {
       runBtn.click();
-      // Verify composer cleared or generation started; if Angular ignored the click, fall back to Ctrl+Enter.
-      await bgSleep(180);
-      if (didSubmit()) return true;
+      // Verify composer cleared or generation started; if Angular ignored the click, fall back to Ctrl/Cmd+Enter.
+      if (await waitForCondition(didSubmit, 450, 60)) return true;
     }
-    // Synthetic keyboard fallback (Ctrl+Enter submits in Google AI Studio)
-    input.focus();
-    input.dispatchEvent(new KeyboardEvent('keydown', {
-      key: 'Enter',
-      code: 'Enter',
-      ctrlKey: true,
-      bubbles: true,
-      cancelable: true,
-    }));
-    await bgSleep(180);
-    if (didSubmit()) return true;
-    // Trusted CDP Ctrl+Enter fallback (works in background tabs without stealing focus)
+
+    const isMac = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent || '');
+    const activeEl = getActiveInput();
+    if (activeEl) {
+      // Synthetic keyboard fallback (Ctrl+Enter / Cmd+Enter submits in Google AI Studio)
+      activeEl.focus();
+      activeEl.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        ctrlKey: !isMac,
+        metaKey: isMac,
+        bubbles: true,
+        cancelable: true,
+      }));
+      if (await waitForCondition(didSubmit, 350, 60)) return true;
+    }
+
+    // Trusted CDP Ctrl+Enter / Cmd+Enter fallback (works in background tabs without stealing focus)
     if (typeof window.__reboundCdpSend === 'function') {
-      input.focus();
-      await sendBg({ type: 'CDP_DISPATCH_ENTER', ctrlKey: true });
-      await bgSleep(220);
+      const targetEl = getActiveInput();
+      if (targetEl) targetEl.focus();
+      await sendBg({ type: 'CDP_DISPATCH_ENTER', ctrlKey: !isMac, metaKey: isMac });
+      if (await waitForCondition(didSubmit, 450, 60)) return true;
     }
-    return true;
+
+    const lateRunBtn = findRunButton(getActiveInput());
+    if (lateRunBtn) {
+      lateRunBtn.click();
+      if (await waitForCondition(didSubmit, 350, 60)) return true;
+    }
+    return didSubmit();
   }
 
   function updateTelemetry(sample) {
@@ -1734,9 +1795,15 @@
         }
       }
 
+      const hasNativeWidgets = calls.some(c => c && c.native && c.responseInput && c.responseInput.isConnected);
       let resp = { ok: true, results: [], formatted: '', images: [] };
       if (mcpCalls.length) {
-        resp = await sendBg({ type: 'EXECUTE_CALLS', calls: mcpCalls, turnId });
+        resp = await sendBg({
+          type: 'EXECUTE_CALLS',
+          calls: mcpCalls,
+          turnId,
+          compactResults: !hasMetaCalls && !hasNativeWidgets,
+        });
       }
       if (!isOwnerActive()) return;
       if (aborted) {
@@ -1781,31 +1848,45 @@
       }
       const selfAdjustedThinking = hasMetaCalls && routedCalls.some(c => c && (c.tool === 'aistudio_configure' || c.tool === 'aistudio_apply_profile'));
       if ((dynamicThinkingEnabled || autoPilotEnabled) && !selfAdjustedThinking && PWR && typeof PWR.suggestThinkingLevel === 'function') {
-        const suggestion = PWR.suggestThinkingLevel({
-          currentLevel: currentThinkingLevel,
-          hadToolError: hadError,
-          hadSubError,
-          hadParseError,
-          finishReason: liveTelemetry.finishReason,
-          consecutiveSmoothTurns,
-        });
-        if (suggestion.boostMaxOutput && typeof PWR.setOutputLengthDom === 'function') {
-          const outRes = await PWR.setOutputLengthDom(document, 'max');
-          if (outRes && outRes.ok) {
-            lastOutputLength = outRes.value;
-            addLog({ kind: 'info', label: `Max output -> ${outRes.value} (MAX_TOKENS)`, ok: true });
+        try {
+          const suggestion = PWR.suggestThinkingLevel({
+            currentLevel: currentThinkingLevel,
+            hadToolError: hadError,
+            hadSubError,
+            hadParseError,
+            finishReason: liveTelemetry.finishReason,
+            consecutiveSmoothTurns,
+          });
+          if (suggestion.boostMaxOutput && typeof PWR.setOutputLengthDom === 'function') {
+            const outRes = await PWR.setOutputLengthDom(document, 'max');
+            if (outRes && outRes.ok) {
+              lastOutputLength = outRes.value;
+              addLog({ kind: 'info', label: `Max output -> ${outRes.value} (MAX_TOKENS)`, ok: true });
+            }
           }
-        }
-        const canShift = (consecutiveAutoTurns - lastAutoThinkingTurn) >= 2 || suggestion.level === 'high';
-        if (suggestion.changed && canShift && typeof PWR.applyThinkingDom === 'function') {
-          await PWR.applyThinkingDom(document, suggestion.level, suggestion.budget);
-          currentThinkingLevel = suggestion.level;
-          lastAutoThinkingTurn = consecutiveAutoTurns;
-          addLog({ kind: 'info', label: `Dynamic thinking -> ${suggestion.level} (${suggestion.reason})`, ok: true });
+          const canShift = (consecutiveAutoTurns - lastAutoThinkingTurn) >= 2 || suggestion.level === 'high';
+          if (suggestion.changed && canShift && typeof PWR.applyThinkingDom === 'function') {
+            await PWR.applyThinkingDom(document, suggestion.level, suggestion.budget);
+            currentThinkingLevel = suggestion.level;
+            lastAutoThinkingTurn = consecutiveAutoTurns;
+            addLog({ kind: 'info', label: `Dynamic thinking -> ${suggestion.level} (${suggestion.reason})`, ok: true });
+          }
+        } catch (err) {
+          addLog({
+            kind: 'info',
+            label: 'Auto-pilot adjust skipped',
+            ok: false,
+            detail: (err && err.message ? err.message : String(err)).slice(0, 90),
+          });
         }
       }
 
-      const stateMeta = getLiveAiStudioStateMeta();
+      let stateMeta = null;
+      try {
+        stateMeta = getLiveAiStudioStateMeta();
+      } catch {
+        stateMeta = null;
+      }
       let formattedPayload = '';
       if (hasMetaCalls || !resp.formatted) {
         formattedPayload = P.formatToolResults(resultsList, { stateMeta });
@@ -1848,12 +1929,18 @@
       } else {
         sent = await submitPromptToAiStudio(formattedPayload, resp.images || []);
         if (!sent) {
+          showToast('Failed to submit <rebound_results> to AI Studio composer — click Run manually.', true);
           addLog({ kind: 'error', label: 'Failed to submit results to AI Studio composer', ok: false });
         }
       }
       if (sent) {
         consecutiveAutoTurns += 1;
       }
+    } catch (err) {
+      const errMsg = (err && err.message ? err.message : String(err)).slice(0, 140);
+      try { console.error('[rebound-mcp] executeAndReply failed:', err); } catch { /* ignore */ }
+      showToast(`Bridge reply error: ${errMsg}`, true);
+      addLog({ kind: 'error', label: 'Bridge reply error', ok: false, detail: errMsg });
     } finally {
       executing = false;
       renderUI();

@@ -93,6 +93,10 @@ $Champs = @(
      Aide = 'cfg.skill_dirs.help' }
   @{ Fichier = 'easy'; Cle = 'rules.autoDiscoverMcp'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.auto_mcp.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
      Aide = 'cfg.auto_mcp.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.autoDiscoverHooks'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.auto_hooks.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
+     Aide = 'cfg.auto_hooks.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.autoInjectProjectContext'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.auto_project_context.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
+     Aide = 'cfg.auto_project_context.help' }
   @{ Fichier = 'easy'; Cle = 'aistudio.autoApproveCdpPrompt'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.aistudio_auto_approve.label'; Type = 'oui-non'; Requis = $false; Defaut = $false
      Aide = 'cfg.aistudio_auto_approve.help' }
   @{ Fichier = 'easy'; Cle = 'rules.mcpConfigFiles'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.mcp_config_files.label'; Type = 'liste'; Requis = $false

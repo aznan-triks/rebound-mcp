@@ -3,6 +3,30 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.29.0] - 2026-12-09 — Universal Harness Hooks & Project Context Auto-Discovery + AI Studio Bridge Return Reliability
+
+### Added
+
+**Plain** :
+- **Automatic harness hooks for every AI client**: rebound-mcp now automatically detects and runs project and machine hooks (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`) declared in `.claude/settings.json`, `~/.claude/settings.json`, `.gemini/settings.json`, Antigravity, Cursor, and `.agents/hooks.json`, with a per-session `transcript_path` so skill guards (like `regles-projet`) work identically on Gemini Web, AI Studio, ChatGPT, and Claude Code.
+- **Automatic first-call project rules injection**: on a session's first tool call, rebound-mcp automatically appends the project's rules (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, local `@imports`, project skills, active hooks, and `UserPromptSubmit` notes) once, so web MCP clients that ignore `initialize.instructions` still follow project rules without manual prompting.
+- **Auto / Manual toggles in Settings**: added two toggles under *Settings -> AI Rules, Skills & Integrations* (**Auto-discover project and global hooks** and **Auto-inject project rules on first tool call**, both ON by default, configurable globally or per project).
+- **Clear session ownership in `get_recent_calls` & `list_changes`**: each call and file change now shows `[this session]` vs `[other: <session>]`, along with a live peer-session header, so agents immediately distinguish their own actions from another concurrent session.
+
+**Technical** :
+- `rust/src/hooks.rs` (new module, added to `rust/src/main.rs` & `publish.json`) + `server.js` parity: implemented `discover_hooks_with_home`, regex `matcher_matches_tool`, JSONL per-session transcripts (`<data-dir>/transcripts/session-<id>.jsonl` with `cleanup_session_transcript` on `DELETE /mcp` and direct `SKILL.md` read recognition), `run_pre_tool_hooks`, `run_post_tool_hooks`, `run_user_prompt_submit_hooks_with_home`, and bounded `build_session_context_with_home`.
+- `rust/src/config.rs`, `rust/src/tools.rs`, `rust/src/mcp.rs`, `rust/src/server.rs`, `rust/src/ui.rs`, `reglages/donnees.ps1`, `interface/textes.json`: added `rules.autoDiscoverHooks` and `rules.autoInjectProjectContext` (default `true`), wired first-call context injection in `handle_rpc` (`tools/call`) with structured-JSON skip guards, and tagged `get_recent_calls` / `list_changes` rows with session ownership + active peer summary.
+- Covered by Rust unit tests (`hooks::tests`) and E2E tests in `test-rust.js` and `test-durci.js`.
+
+### Fixed
+
+**Plain** :
+- **AI Studio `<rebound_results>` return reliability**: fixed cases where tool calls executed on the server but results never submitted back into the Google AI Studio composer (especially on Windows CRLF output, large `batch_read` responses, or when Angular ignored synthetic input events).
+
+**Technical** :
+- `extensions/aistudio-bridge/content.js` (`BRIDGE_VERSION = '3.29.0'`), `background.js`, `manifest.json`: normalized `\r\n` to `\n` in `submitPromptToAiStudio` with a `hadWrittenText` guard, added `CDP_INSERT_TEXT` Angular wake-up when Run stays disabled, replaced fixed sleeps with verified `waitForCondition(didSubmit, ...)`, returned `didSubmit()` instead of unconditional `true`, passed `compactResults` to avoid double serialization, and wrapped Auto-Pilot / `executeAndReply` in `try/catch` with visible toast/log reporting.
+- `rust/src/aistudio.rs`: added `compact_or_cap_results_text`, per-request timeouts + `__reboundCdpFlushPending` in `build_cdp_rpc_shim`, `metaKey` support in `CDP_DISPATCH_ENTER`, and `pending_eval_replies` error/exception logging with compact fallback `__reboundCdpReply`.
+
 ## [3.28.0] - 2026-12-09 — Rich Resizable Changelog Viewer & Atomic Multi-OS Releases
 
 ### Added

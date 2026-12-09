@@ -346,6 +346,8 @@ async function call(name, args, sessionId = '') {
       keys.includes('easy:allowPrivateNetwork') &&
       keys.includes('easy:skipJail') &&
       keys.includes('easy:rules.autoDiscoverSkills') &&
+      keys.includes('easy:rules.autoDiscoverHooks') &&
+      keys.includes('easy:rules.autoInjectProjectContext') &&
       keys.includes('easy:rules.blockUnsafeGit') &&
       keys.includes('easy:rules.allowSecretFiles') &&
       keys.includes('easy:rules.allowUnsafeHostGit') &&
@@ -1161,6 +1163,80 @@ async function call(name, args, sessionId = '') {
   const rListSkillsOff = await call('list_skills', {}, s1);
   ok('skills: Rust autoDiscoverSkills=false skips global skills while keeping project skills', rListSkillsOff.includes('/rust-skill') && !rListSkillsOff.includes('/global-skill'), rListSkillsOff);
 
+  // Universal auto-discovery of harness hooks (.claude/settings.json + transcript_path guard) & first-call project context injection
+  const skillGuardJs = path.join(proj, '.claude', 'skill-guard.js');
+  fs.writeFileSync(
+    skillGuardJs,
+    `const fs=require('fs');let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{const j=JSON.parse(d);const t=j.transcript_path&&fs.existsSync(j.transcript_path)?fs.readFileSync(j.transcript_path,'utf8'):'';if(!/"skill"\\s*:\\s*"rust-skill"/.test(t)){process.stderr.write('Skill rust-skill required before writing');process.exit(2);}});`
+  );
+  fs.writeFileSync(
+    path.join(proj, '.claude', 'settings.json'),
+    JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'Edit|Write',
+            hooks: [{ type: 'command', command: `node "${skillGuardJs}"`, timeout: 5 }],
+          },
+        ],
+        UserPromptSubmit: [
+          {
+            hooks: [{ type: 'command', command: `node -e "console.log('AUTO_HOOK_REMINDER')"` }],
+          },
+        ],
+      },
+    }, null, 2)
+  );
+  fs.writeFileSync(path.join(proj, 'AGENTS.md'), '# Project Rules\n@NEXT_SESSION.md\nAlways follow AGENTS.md.\n');
+  fs.writeFileSync(path.join(proj, 'NEXT_SESSION.md'), 'Session status: auto-context-ok\n');
+  curCfg.rules.autoDiscoverSkills = true;
+  curCfg.rules.autoDiscoverHooks = true;
+  curCfg.rules.autoInjectProjectContext = true;
+  fs.writeFileSync(cfgFile, JSON.stringify(curCfg, null, 2));
+  await new Promise(r => setTimeout(r, 30));
+
+  const initAuto = await rpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'Gemini Web' } });
+  const sAuto = initAuto.sessionId;
+  const firstCallAuto = await call('list_directory', { path: '.' }, sAuto);
+  const secondCallAuto = await call('list_directory', { path: '.' }, sAuto);
+  ok(
+    'harness auto-context: first tool call injects AGENTS.md, @NEXT_SESSION.md, /rust-skill & UserPromptSubmit once per session',
+    firstCallAuto.includes('[rebound-mcp session context') &&
+      firstCallAuto.includes('Always follow AGENTS.md.') &&
+      firstCallAuto.includes('auto-context-ok') &&
+      firstCallAuto.includes('/rust-skill') &&
+      firstCallAuto.includes('AUTO_HOOK_REMINDER') &&
+      !secondCallAuto.includes('[rebound-mcp session context'),
+    JSON.stringify({ firstLen: firstCallAuto.length, hasSecond: secondCallAuto.includes('[rebound-mcp session context') })
+  );
+  const blockedWrite = await call('write_file', { path: 'guarded.txt', content: 'denied' }, sAuto);
+  ok('harness auto-hooks: auto-discovered .claude/settings.json skill guard blocks write before use_skill', /Skill rust-skill required/.test(blockedWrite), blockedWrite);
+  await call('use_skill', { name: '/rust-skill' }, sAuto);
+  const allowedWrite = await call('write_file', { path: 'guarded.txt', content: 'allowed' }, sAuto);
+  ok('harness auto-hooks: write succeeds after use_skill updates session transcript_path', /Wrote guarded\.txt/.test(allowedWrite), allowedWrite);
+
+  // Manual toggles: disabling autoDiscoverHooks & autoInjectProjectContext stops auto-discovered guard & first-call injection
+  curCfg.rules.autoDiscoverHooks = false;
+  curCfg.rules.autoInjectProjectContext = false;
+  fs.writeFileSync(cfgFile, JSON.stringify(curCfg, null, 2));
+  await new Promise(r => setTimeout(r, 30));
+  const initManual = await rpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'ManualClient' } });
+  const sManual = initManual.sessionId;
+  const firstCallManual = await call('list_directory', { path: '.' }, sManual);
+  const manualWrite = await call('write_file', { path: 'manual-ok.txt', content: 'ok' }, sManual);
+  ok(
+    'harness manual mode: autoDiscoverHooks=false & autoInjectProjectContext=false skip auto hooks and session context',
+    !firstCallManual.includes('[rebound-mcp session context') && /Wrote manual-ok\.txt/.test(manualWrite),
+    JSON.stringify({ firstCallManual: firstCallManual.slice(0, 180), manualWrite })
+  );
+  // Restore clean config & remove temporary .claude/settings.json so later tests stay unaffected
+  try { fs.unlinkSync(path.join(proj, '.claude', 'settings.json')); } catch {}
+  try { fs.unlinkSync(skillGuardJs); } catch {}
+  curCfg.rules.autoDiscoverHooks = true;
+  curCfg.rules.autoInjectProjectContext = true;
+  fs.writeFileSync(cfgFile, JSON.stringify(curCfg, null, 2));
+  await new Promise(r => setTimeout(r, 30));
+
   // Trust modes, stable tools/list across toggles, and access request session/always enforcement
   const tlStd = (await rpc('tools/list', {}, s1)).body.result.tools;
   const idxBr = tlStd.findIndex(t => t.name === 'batch_read');
@@ -1254,7 +1330,14 @@ async function call(name, args, sessionId = '') {
   );
 
   const recentCalls = await call('get_recent_calls', { limit: 10 }, s1);
-  ok('harness: get_recent_calls returns recent server calls', recentCalls.includes('write_file') && recentCalls.includes('#'), recentCalls);
+  ok(
+    'harness: get_recent_calls returns recent server calls with session ownership tags',
+    recentCalls.includes('write_file') &&
+      recentCalls.includes('#') &&
+      recentCalls.includes('[this session]') &&
+      recentCalls.includes('Sessions:'),
+    recentCalls
+  );
 
   // apply_patch: atomic edit + create, reverted in one undo_change
   const patchText = [

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Command as StdCommand;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -12,12 +12,11 @@ use globset::Glob;
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde_json::{json, Map, Value};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command as TokioCommand;
 use url::Url;
 
 use crate::config::{
     current_mcp_servers_for_project, current_rules_for_project, display_path, easy_mcp_home,
+    RulesConfig,
 };
 use crate::harness::{
     apply_hunks_to_text, parse_unified_diff, resolve_task_args, IdempotencyAcquire,
@@ -1479,7 +1478,7 @@ fn with_post_hook_note(text: String, note: String) -> String {
 }
 
 async fn run_post_tool_hook(
-    hook_cmd: &str,
+    rules: &RulesConfig,
     tool_name: &str,
     tool_input: Value,
     tool_response: &str,
@@ -1487,112 +1486,17 @@ async fn run_post_tool_hook(
     session_id: &str,
     deadline: Instant,
 ) -> String {
-    let hook = hook_cmd.trim();
-    if hook.is_empty() {
-        return String::new();
-    }
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining < Duration::from_millis(300) {
-        return String::new();
-    }
-    let timeout = remaining.min(Duration::from_secs(4));
-
-    let mut cmd = if cfg!(target_os = "windows") {
-        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-        let mut sc = StdCommand::new("cmd");
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            sc.creation_flags(0x08000000);
-            sc.raw_arg(format!("/d /s /c \"{hook}\""));
-        }
-        TokioCommand::from(sc)
-    } else {
-        let mut c = TokioCommand::new("sh");
-        c.args(["-c", hook]);
-        c
-    };
-    cmd.current_dir(project_root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let Ok(mut child) = cmd.spawn() else {
-        return format!("failed to start postToolHook: {hook}");
-    };
-
-    let preview: String = tool_response.chars().take(4000).collect();
-    let payload = json!({
-        "hook_event_name": "PostToolUse",
-        "tool_name": tool_name,
-        "tool_input": tool_input,
-        "tool_response": preview,
-        "cwd": path_for_hook(project_root),
-        "session_id": if session_id.is_empty() { "rebound-mcp".to_string() } else { format!("rebound-{session_id}") },
-    });
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload.to_string().as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
-
-    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return format!("postToolHook error: {e}"),
-        Err(_) => return "postToolHook timed out (skipped)".to_string(),
-    };
-
-    let stdout_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr_str = String::from_utf8_lossy(&out.stderr).trim().to_string();
-
-    let parsed: Option<Value> = if !stdout_str.is_empty() {
-        serde_json::from_str(&stdout_str).ok().or_else(|| {
-            stdout_str
-                .lines()
-                .rev()
-                .find(|l| l.trim_start().starts_with('{'))
-                .and_then(|l| serde_json::from_str(l.trim()).ok())
-        })
-    } else {
-        None
-    };
-
-    if let Some(v) = parsed {
-        if let Some(ctx_note) = v
-            .pointer("/hookSpecificOutput/additionalContext")
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return ctx_note.chars().take(2000).collect();
-        }
-        if let Some(reason) = v
-            .get("reason")
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return reason.chars().take(2000).collect();
-        }
-    }
-
-    let mut combined = String::new();
-    if !stdout_str.is_empty() {
-        combined.push_str(&stdout_str);
-    }
-    if !stderr_str.is_empty() {
-        if !combined.is_empty() {
-            combined.push('\n');
-        }
-        combined.push_str(&stderr_str);
-    }
-    if !out.status.success() {
-        let code = out.status.code().unwrap_or(-1);
-        if combined.is_empty() {
-            return format!("exited with code {code}");
-        }
-        return format!("exited with code {code}:\n{}", combined.chars().take(2000).collect::<String>());
-    }
-    combined.chars().take(2000).collect()
+    crate::hooks::record_transcript_tool_use(session_id, tool_name, &tool_input);
+    crate::hooks::run_post_tool_hooks(
+        rules,
+        tool_name,
+        tool_input,
+        tool_response,
+        project_root,
+        session_id,
+        deadline,
+    )
+    .await
 }
 
 fn is_ignored_dir_name(name: &str) -> bool {
@@ -1612,108 +1516,13 @@ fn is_ignored_dir_name(name: &str) -> bool {
 }
 
 async fn run_pre_tool_hook(
-    hook_cmd: &str,
+    rules: &RulesConfig,
     tool_name: &str,
     tool_input: Value,
     project_root: &Path,
     session_id: &str,
 ) -> Result<String> {
-    let hook = hook_cmd.trim();
-    if hook.is_empty() {
-        return Ok(String::new());
-    }
-    let mut cmd = if cfg!(target_os = "windows") {
-        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-        let mut sc = StdCommand::new("cmd");
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            sc.creation_flags(0x08000000);
-            sc.raw_arg(format!("/d /s /c \"{hook}\""));
-        }
-        TokioCommand::from(sc)
-    } else {
-        let mut c = TokioCommand::new("sh");
-        c.args(["-c", hook]);
-        c
-    };
-    cmd.current_dir(project_root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("preToolHook failed to start: {hook}"))?;
-
-    let payload = json!({
-        "tool_name": tool_name,
-        "tool_input": tool_input,
-        "cwd": path_for_hook(project_root),
-        "session_id": if session_id.is_empty() { "rebound-mcp".to_string() } else { format!("rebound-{session_id}") },
-    });
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload.to_string().as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
-
-    let out = match tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await {
-        Ok(res) => res?,
-        Err(_) => bail!("preToolHook timed out after 5 s"),
-    };
-
-    let stdout_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr_str = String::from_utf8_lossy(&out.stderr).trim().to_string();
-
-    let parsed: Option<Value> = if !stdout_str.is_empty() {
-        serde_json::from_str(&stdout_str).ok().or_else(|| {
-            stdout_str
-                .lines()
-                .rev()
-                .find(|l| l.trim_start().starts_with('{'))
-                .and_then(|l| serde_json::from_str(l.trim()).ok())
-        })
-    } else {
-        None
-    };
-
-    if let Some(ho) = parsed.as_ref().and_then(|v| v.get("hookSpecificOutput")) {
-        if ho.get("permissionDecision").and_then(|v| v.as_str()) == Some("deny") {
-            let reason = ho
-                .get("permissionDecisionReason")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Blocked by preToolHook");
-            bail!("{reason}");
-        }
-        if !out.status.success() {
-            let msg = if !stderr_str.is_empty() { &stderr_str } else { &stdout_str };
-            bail!("preToolHook exited with code {:?}: {}", out.status.code(), msg);
-        }
-        let ctx_note = ho
-            .get("additionalContext")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        return Ok(ctx_note);
-    }
-
-    if !out.status.success() {
-        let msg = if !stderr_str.is_empty() {
-            stderr_str
-        } else if !stdout_str.is_empty() {
-            stdout_str
-        } else {
-            "no output".to_string()
-        };
-        bail!(
-            "preToolHook exited with code {:?}: {}",
-            out.status.code(),
-            msg.chars().take(300).collect::<String>()
-        );
-    }
-    Ok(String::new())
+    crate::hooks::run_pre_tool_hooks(rules, tool_name, tool_input, project_root, session_id).await
 }
 
 fn assert_write_allowed_with_overrides(
@@ -1842,7 +1651,7 @@ async fn execute_single_tool(
             let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
             assert_read_allowed(&rules, &rel, &abs, p)?;
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 "Read",
                 json!({ "file_path": path_for_hook(&abs) }),
                 &root,
@@ -1886,6 +1695,13 @@ async fn execute_single_tool(
             for (idx, line) in lines[start..end].iter().enumerate() {
                 out.push_str(&format!("{:>4} | {line}\n", start + idx + 1));
             }
+            if let Some(skill_name) = crate::hooks::skill_name_from_skill_md_path(&abs) {
+                crate::hooks::record_transcript_tool_use(
+                    session_id,
+                    "Skill",
+                    &json!({ "skill": skill_name, "file_path": path_for_hook(&abs) }),
+                );
+            }
             Ok(with_hook_note(out, hook_note))
         }
 
@@ -1906,7 +1722,7 @@ async fn execute_single_tool(
                             continue;
                         }
                         match run_pre_tool_hook(
-                            &rules.pre_tool_hook,
+                            &rules,
                             "Read",
                             json!({ "file_path": path_for_hook(&abs) }),
                             &root,
@@ -1951,7 +1767,7 @@ async fn execute_single_tool(
             let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
             assert_write_allowed_with_overrides(ctx, &rules, &rel, &abs, p)?;
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 "Write",
                 json!({ "file_path": path_for_hook(&abs) }),
                 &root,
@@ -1973,7 +1789,7 @@ async fn execute_single_tool(
                 hook_note,
             );
             let post_note = run_post_tool_hook(
-                &rules.post_tool_hook,
+                &rules,
                 "Write",
                 json!({ "file_path": path_for_hook(&abs) }),
                 &out,
@@ -2011,7 +1827,7 @@ async fn execute_single_tool(
             let mut notes = Vec::new();
             for (_, abs, _) in &pairs {
                 let n = run_pre_tool_hook(
-                    &rules.pre_tool_hook,
+                    &rules,
                     "Write",
                     json!({ "file_path": path_for_hook(abs) }),
                     &root,
@@ -2042,7 +1858,7 @@ async fn execute_single_tool(
             );
             let file_list: Vec<String> = pairs.iter().map(|(_, abs, _)| path_for_hook(abs)).collect();
             let post_note = run_post_tool_hook(
-                &rules.post_tool_hook,
+                &rules,
                 "Write",
                 json!({ "files": file_list }),
                 &out,
@@ -2061,7 +1877,7 @@ async fn execute_single_tool(
             let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
             assert_write_allowed_with_overrides(ctx, &rules, &rel, &abs, p)?;
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 "Edit",
                 json!({ "file_path": path_for_hook(&abs) }),
                 &root,
@@ -2122,7 +1938,7 @@ async fn execute_single_tool(
                 hook_note,
             );
             let post_note = run_post_tool_hook(
-                &rules.post_tool_hook,
+                &rules,
                 "Edit",
                 json!({ "file_path": path_for_hook(&abs) }),
                 &out,
@@ -2173,7 +1989,7 @@ async fn execute_single_tool(
                 let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
                 assert_write_allowed_with_overrides(ctx, &rules, &rel, &abs, target_rel)?;
                 let h = run_pre_tool_hook(
-                    &rules.pre_tool_hook,
+                    &rules,
                     if is_create || is_delete { "Write" } else { "Edit" },
                     json!({ "file_path": path_for_hook(&abs) }),
                     &root,
@@ -2266,7 +2082,7 @@ async fn execute_single_tool(
             );
             let files_for_hook: Vec<String> = target_paths.iter().map(|p| path_for_hook(p)).collect();
             let post_note = run_post_tool_hook(
-                &rules.post_tool_hook,
+                &rules,
                 "Edit",
                 json!({ "files": files_for_hook }),
                 &out,
@@ -2289,8 +2105,8 @@ async fn execute_single_tool(
             let rel_to = rel_of(&root, &ctx.current_read_only_folders(), &abs_to);
             assert_write_allowed_with_overrides(ctx, &rules, &rel_from, &abs_from, from)?;
             assert_write_allowed_with_overrides(ctx, &rules, &rel_to, &abs_to, to)?;
-            let n1 = run_pre_tool_hook(&rules.pre_tool_hook, "Write", json!({ "file_path": path_for_hook(&abs_from) }), &root, session_id).await?;
-            let n2 = run_pre_tool_hook(&rules.pre_tool_hook, "Write", json!({ "file_path": path_for_hook(&abs_to) }), &root, session_id).await?;
+            let n1 = run_pre_tool_hook(&rules, "Write", json!({ "file_path": path_for_hook(&abs_from) }), &root, session_id).await?;
+            let n2 = run_pre_tool_hook(&rules, "Write", json!({ "file_path": path_for_hook(&abs_to) }), &root, session_id).await?;
             let _guard = ctx.write_lock.lock().unwrap();
             if !abs_from.exists() {
                 bail!("Source does not exist: {from}");
@@ -2322,7 +2138,7 @@ async fn execute_single_tool(
             assert_not_git_internal(&root, &abs, disable_shell)?;
             let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
             assert_write_allowed_with_overrides(ctx, &rules, &rel, &abs, p)?;
-            let hook_note = run_pre_tool_hook(&rules.pre_tool_hook, "Write", json!({ "file_path": path_for_hook(&abs) }), &root, session_id).await?;
+            let hook_note = run_pre_tool_hook(&rules, "Write", json!({ "file_path": path_for_hook(&abs) }), &root, session_id).await?;
             let _guard = ctx.write_lock.lock().unwrap();
             let sym_meta = abs.symlink_metadata();
             if !abs.exists() && sym_meta.is_err() {
@@ -2351,13 +2167,26 @@ async fn execute_single_tool(
             if list.is_empty() {
                 return Ok("No recorded changes yet.".to_string());
             }
+            let hub = ctx.hub.lock().unwrap();
             let lines: Vec<String> = list
                 .iter()
                 .rev()
                 .take(limit)
                 .map(|c| {
                     let tag = if c.undone { " [undone]" } else { "" };
-                    format!("#{} {} — {} ({}){tag}", c.id, c.ts, c.summary, c.tool)
+                    let sess_tag = if !c.session_id.is_empty() && !session_id.is_empty() {
+                        if c.session_id == session_id {
+                            " [this session]".to_string()
+                        } else if let Some((_, _, disp)) = hub.session_display_info(&c.session_id) {
+                            format!(" [other: {disp}]")
+                        } else {
+                            let short: String = c.session_id.chars().take(8).collect();
+                            format!(" [other: {short}]")
+                        }
+                    } else {
+                        String::new()
+                    };
+                    format!("#{} {} — {} ({}){tag}{sess_tag}", c.id, c.ts, c.summary, c.tool)
                 })
                 .collect();
             Ok(lines.join("\n"))
@@ -2379,6 +2208,35 @@ async fn execute_single_tool(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let hub = ctx.hub.lock().unwrap();
+            let peer_header = if !session_only && !session_id.is_empty() {
+                let peers: Vec<String> = hub
+                    .list_sessions()
+                    .into_iter()
+                    .filter(|s| {
+                        let sid = s["id"].as_str().unwrap_or("");
+                        let idle = s["idleSec"].as_i64().unwrap_or(9999);
+                        !sid.is_empty() && sid != session_id && idle < 120
+                    })
+                    .map(|s| {
+                        let disp = s["displayName"].as_str().unwrap_or("Agent");
+                        let active = s["active"].as_u64().unwrap_or(0);
+                        let idle = s["idleSec"].as_i64().unwrap_or(0);
+                        if active > 0 {
+                            let tool = s["activeTool"].as_str().unwrap_or("busy");
+                            format!("{disp} (active: {tool})")
+                        } else {
+                            format!("{disp} (idle {idle}s)")
+                        }
+                    })
+                    .collect();
+                if peers.is_empty() {
+                    Some("Sessions: this session only (no other active sessions)".to_string())
+                } else {
+                    Some(format!("Sessions: this session + {} active peer(s): {}", peers.len(), peers.join(", ")))
+                }
+            } else {
+                None
+            };
             let rows: Vec<String> = hub
                 .recent_calls
                 .iter()
@@ -2391,11 +2249,29 @@ async fn execute_single_tool(
                     } else {
                         format!(" ({})", c.cible)
                     };
-                    format!("#{} {} [{} {}ms] {}{}", c.id, c.ts, st, c.ms, c.tool, tgt)
+                    let sess_tag = if !c.session_id.is_empty() && !session_id.is_empty() {
+                        if c.session_id == session_id {
+                            " [this session]".to_string()
+                        } else if let Some((_, _, disp)) = hub.session_display_info(&c.session_id) {
+                            format!(" [other: {disp}]")
+                        } else {
+                            let short: String = c.session_id.chars().take(8).collect();
+                            format!(" [other: {short}]")
+                        }
+                    } else {
+                        String::new()
+                    };
+                    format!("#{} {} [{} {}ms] {}{}{}", c.id, c.ts, st, c.ms, c.tool, tgt, sess_tag)
                 })
                 .collect();
             if rows.is_empty() {
-                Ok("No recorded calls yet.".to_string())
+                if let Some(hdr) = peer_header {
+                    Ok(format!("{hdr}\nNo recorded calls yet."))
+                } else {
+                    Ok("No recorded calls yet.".to_string())
+                }
+            } else if let Some(hdr) = peer_header {
+                Ok(format!("{hdr}\n{}", rows.join("\n")))
             } else {
                 Ok(rows.join("\n"))
             }
@@ -2524,7 +2400,7 @@ async fn execute_single_tool(
             let rel_dir = rel_of(&root, &ctx.current_read_only_folders(), &abs);
             assert_read_allowed(&rules, &rel_dir, &abs, raw)?;
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 "Grep",
                 json!({ "path": path_for_hook(&abs) }),
                 &root,
@@ -2567,7 +2443,7 @@ async fn execute_single_tool(
             let base_rel = rel_of(&root, &ctx.current_read_only_folders(), &base);
             assert_read_allowed(&rules, &base_rel, &base, sub)?;
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 "Grep",
                 json!({ "path": path_for_hook(&base), "pattern": pattern }),
                 &root,
@@ -2627,7 +2503,7 @@ async fn execute_single_tool(
             let base_rel = rel_of(&root, &ctx.current_read_only_folders(), &base);
             assert_read_allowed(&rules, &base_rel, &base, sub)?;
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 "Grep",
                 json!({ "path": path_for_hook(&base), "pattern": query }),
                 &root,
@@ -2709,7 +2585,7 @@ async fn execute_single_tool(
             let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
             assert_read_allowed(&rules, &rel, &abs, p)?;
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 "Read",
                 json!({ "file_path": path_for_hook(&abs) }),
                 &root,
@@ -2737,7 +2613,7 @@ async fn execute_single_tool(
             let cmd = args.get("command").and_then(|v| v.as_str()).context("missing command")?;
             assert_command_allowed(&rules, cmd)?;
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 "Bash",
                 json!({ "command": cmd }),
                 &root,
@@ -2762,7 +2638,7 @@ async fn execute_single_tool(
             .await?;
             let out = with_hook_note(out, hook_note);
             let post_note = run_post_tool_hook(
-                &rules.post_tool_hook,
+                &rules,
                 "Bash",
                 json!({ "command": cmd }),
                 &out,
@@ -2778,7 +2654,7 @@ async fn execute_single_tool(
             let cmd = args.get("command").and_then(|v| v.as_str()).context("missing command")?;
             assert_command_allowed(&rules, cmd)?;
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 "Bash",
                 json!({ "command": cmd }),
                 &root,
@@ -2885,7 +2761,7 @@ async fn execute_single_tool(
                 }
             }
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 "Bash",
                 json!({ "command": format!("git -C \"{}\" commit -m {}", path_for_hook(&repo), serde_json::to_string(message)?) }),
                 &root,
@@ -2926,7 +2802,7 @@ async fn execute_single_tool(
                 }
             }
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 "Bash",
                 json!({ "command": format!("git -C \"{}\" push", path_for_hook(&repo)) }),
                 &root,
@@ -3019,13 +2895,18 @@ async fn execute_single_tool(
             let skill = crate::skills::resolve_skill(&skills, raw_name)?;
             let mut text = crate::skills::load_skill_text(skill, extra_args)?;
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 "Skill",
                 json!({ "skill": skill.name, "path": path_for_hook(&skill.file) }),
                 &root,
                 session_id,
             )
             .await?;
+            crate::hooks::record_transcript_tool_use(
+                session_id,
+                "Skill",
+                &json!({ "skill": skill.name, "path": path_for_hook(&skill.file) }),
+            );
             if !hook_note.is_empty() {
                 text = with_hook_note(text, hook_note);
             }
@@ -3154,7 +3035,7 @@ async fn execute_single_tool(
                 }
             }
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 "Task",
                 json!({ "name": task.name, "program": task.program, "args": resolved_args }),
                 &root,
@@ -3186,7 +3067,7 @@ async fn execute_single_tool(
             .with_context(|| format!("Failed to start task '{}' ({})", task.name, task.program))?;
             let out = with_hook_note(format!("Task '{}':\n{out}", task.name), hook_note);
             let post_note = run_post_tool_hook(
-                &rules.post_tool_hook,
+                &rules,
                 "Task",
                 json!({ "name": task.name, "program": task.program, "args": resolved_args }),
                 &out,
@@ -3442,7 +3323,7 @@ async fn execute_single_tool(
                 }
             }
             let hook_note = run_pre_tool_hook(
-                &rules.pre_tool_hook,
+                &rules,
                 &format!("mcp__{server_name}__{tool_name}"),
                 call_args.clone(),
                 &root,

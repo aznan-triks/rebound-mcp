@@ -1299,6 +1299,10 @@ pub struct RulesConfig {
     #[serde(default)]
     pub skill_dirs: Vec<String>,
     #[serde(default = "default_true")]
+    pub auto_discover_hooks: bool,
+    #[serde(default = "default_true")]
+    pub auto_inject_project_context: bool,
+    #[serde(default = "default_true")]
     pub auto_discover_mcp: bool,
     #[serde(default)]
     pub mcp_config_files: Vec<String>,
@@ -1334,6 +1338,8 @@ impl Default for RulesConfig {
             auto_approve_requests: "off".to_string(),
             auto_discover_skills: true,
             skill_dirs: Vec::new(),
+            auto_discover_hooks: true,
+            auto_inject_project_context: true,
             auto_discover_mcp: true,
             mcp_config_files: Vec::new(),
             ocr_external_images: true,

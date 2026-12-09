@@ -60,21 +60,40 @@ fn build_cdp_rpc_shim() -> &'static str {
       });
     };
   }
+  if (typeof window.__reboundCdpFlushPending === 'function') {
+    window.__reboundCdpFlushPending('CDP session reattached');
+  }
   if (window.__reboundCdpShimInstalled) return;
   window.__reboundCdpShimInstalled = true;
   let seq = 1;
   const pending = new Map();
+  window.__reboundCdpFlushPending = function(reason) {
+    const entries = [...pending.entries()];
+    pending.clear();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i][1];
+      if (entry.timer) clearTimeout(entry.timer);
+      try { entry.resolve({ ok: false, error: reason || 'CDP session reset' }); } catch (e) {}
+    }
+  };
   window.__reboundCdpReply = function(id, payload) {
-    const fn = pending.get(id);
-    if (fn) {
+    const entry = pending.get(id);
+    if (entry) {
       pending.delete(id);
-      fn(payload);
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.finish(payload);
     }
   };
   window.__reboundCdpSend = function(msg) {
     return new Promise(function(resolve) {
       const id = 'cdp_' + (seq++);
-      pending.set(id, function(resp) {
+      const msgType = msg && msg.type ? String(msg.type) : '';
+      const timeoutMs = msgType === 'EXECUTE_CALLS'
+        ? 210000
+        : (msgType === 'SLEEP_MS'
+          ? Math.max(15000, (Number(msg && msg.ms) || 0) + 10000)
+          : 30000);
+      const finish = function(resp) {
         if (resp && resp.state && !resp.state.systemPrompt && resp.state.toolsByProject && window.ReboundProtocol) {
           const enabled = (resp.state.projects || []).filter(function(p) { return p.enabled && p.connected; });
           if (enabled.length) {
@@ -95,10 +114,17 @@ fn build_cdp_rpc_shim() -> &'static str {
           resp.count = decls.length;
         }
         resolve(resp);
-      });
+      };
+      const timer = setTimeout(function() {
+        if (!pending.has(id)) return;
+        pending.delete(id);
+        resolve({ ok: false, error: 'CDP bridge reply timed out (' + (msgType || 'rpc') + ')' });
+      }, timeoutMs);
+      pending.set(id, { finish: finish, resolve: resolve, timer: timer });
       try {
         window.__reboundCdpCall(JSON.stringify({ id: id, msg: msg }));
       } catch (err) {
+        clearTimeout(timer);
         pending.delete(id);
         resolve({ ok: false, error: String(err) });
       }
@@ -2736,6 +2762,11 @@ impl LocalMcpBridge {
                 }
 
                 let formatted = format_tool_results_xml(&results);
+                let compact_results = msg
+                    .get("compactResults")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                compact_or_cap_results_text(&mut results, compact_results);
                 json!({ "ok": true, "results": results, "formatted": formatted, "images": images })
             }
             _ => json!({ "ok": false, "error": format!("Unknown message type: {kind}") }),
@@ -3105,7 +3136,27 @@ async fn execute_calls_concurrent(
         images.extend(slot.1);
     }
     let formatted = format_tool_results_xml(&results);
+    let compact_results = msg
+        .get("compactResults")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    compact_or_cap_results_text(&mut results, compact_results);
     json!({ "ok": true, "results": results, "formatted": formatted, "images": images })
+}
+
+fn compact_or_cap_results_text(results: &mut [Value], compact_results: bool) {
+    for r in results.iter_mut() {
+        if let Some(obj) = r.as_object_mut() {
+            if compact_results {
+                obj.insert("text".to_string(), Value::String(String::new()));
+            } else if let Some(txt) = obj.get("text").and_then(|v| v.as_str()) {
+                if txt.chars().count() > 200_000 {
+                    let trimmed = truncate_batch_sections(txt, 200_000);
+                    obj.insert("text".to_string(), Value::String(trimmed));
+                }
+            }
+        }
+    }
 }
 
 fn parse_sse_or_json(text: &str) -> Result<Value> {
@@ -5222,6 +5273,7 @@ async fn run_cdp_bridge_loop(
         reply: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
     }
     let mut pending_creates: HashMap<u64, PendingCreateTab> = HashMap::new();
+    let mut pending_eval_replies: HashMap<u64, (String, String, bool)> = HashMap::new(); // eval_id -> (session_id, req_id, is_fallback)
     let mut pending_seed_prompts: HashMap<String, String> = HashMap::new(); // targetId -> seed prompt
     let mut pending_worker_sessions: HashMap<String, (String, String, String)> = HashMap::new(); // targetId -> (proj_id, mcp_sid, mcp_url)
     let mut swarm_target_ids: HashSet<String> = HashSet::new();
@@ -5438,6 +5490,40 @@ async fn run_cdp_bridge_loop(
                                 } else {
                                     attached_targets.remove(&tid);
                                 }
+                            } else if let Some((eval_sid, eval_req_id, is_fallback)) = pending_eval_replies.remove(&resp_id) {
+                                let err_detail = if let Some(err) = v.get("error") {
+                                    eprintln!("[rebound-mcp][aistudio] CDP reply eval #{resp_id} error: {err}");
+                                    Some(format!("CDP reply error: {err}"))
+                                } else if let Some(exc) = v.pointer("/result/exceptionDetails") {
+                                    eprintln!("[rebound-mcp][aistudio] CDP reply eval #{resp_id} exception: {exc}");
+                                    Some(format!("CDP reply exception: {exc}"))
+                                } else {
+                                    None
+                                };
+                                if let Some(detail) = err_detail {
+                                    if !is_fallback && !eval_req_id.is_empty() {
+                                        let fb_id = next_id();
+                                        pending_eval_replies.insert(fb_id, (eval_sid.clone(), eval_req_id.clone(), true));
+                                        let id_js = serde_json::to_string(&eval_req_id).unwrap_or_else(|_| "\"\"".to_string());
+                                        let short_err: String = detail.chars().take(240).collect();
+                                        let fb_js = serde_json::to_string(&json!({ "ok": false, "error": short_err }))
+                                            .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"CDP reply failed\"}".to_string());
+                                        let fb_expr = format!(
+                                            "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {fb_js});"
+                                        );
+                                        let fb_cmd = json!({
+                                            "id": fb_id,
+                                            "sessionId": eval_sid,
+                                            "method": "Runtime.evaluate",
+                                            "params": { "expression": fb_expr, "silent": true }
+                                        });
+                                        let _ = ws_tx.send_text(&fb_cmd.to_string()).await;
+                                    }
+                                }
+                            } else if let Some(err) = v.get("error") {
+                                eprintln!("[rebound-mcp][aistudio] CDP command #{resp_id} error: {err}");
+                            } else if let Some(exc) = v.pointer("/result/exceptionDetails") {
+                                eprintln!("[rebound-mcp][aistudio] CDP eval #{resp_id} exception: {exc}");
                             }
                             continue;
                         }
@@ -5491,6 +5577,7 @@ async fn run_cdp_bridge_loop(
                         }
                         if method == "Target.detachedFromTarget" {
                             if let Some(sid) = v["params"]["sessionId"].as_str() {
+                                pending_eval_replies.retain(|_, (s, _, _)| s != sid);
                                 if let Ok(mut map) = tab_session_overrides.lock() {
                                     map.remove(sid);
                                 }
@@ -5577,7 +5664,9 @@ async fn run_cdp_bridge_loop(
                                     }
                                     if msg_type == "CDP_DISPATCH_ENTER" {
                                         let ctrl = msg.get("ctrlKey").and_then(|v| v.as_bool()).unwrap_or(false);
-                                        let modifiers: u64 = if ctrl { 2 } else { 0 };
+                                        let meta = msg.get("metaKey").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let modifiers: u64 = (if ctrl { 2 } else { 0 }) | (if meta { 4 } else { 0 });
+                                        let has_mod = ctrl || meta;
                                         let tx = out_tx.clone();
                                         let down_id = next_id();
                                         let up_id = next_id();
@@ -5594,8 +5683,8 @@ async fn run_cdp_bridge_loop(
                                                     "windowsVirtualKeyCode": 13,
                                                     "nativeVirtualKeyCode": 13,
                                                     "modifiers": modifiers,
-                                                    "text": if ctrl { "" } else { "\r" },
-                                                    "unmodifiedText": if ctrl { "" } else { "\r" }
+                                                    "text": if has_mod { "" } else { "\r" },
+                                                    "unmodifiedText": if has_mod { "" } else { "\r" }
                                                 }
                                             });
                                             let key_up = json!({
@@ -5632,6 +5721,7 @@ async fn run_cdp_bridge_loop(
                                     let gt_c = gt_client.clone();
                                     let tx = out_tx.clone();
                                     let eval_id = next_id();
+                                    pending_eval_replies.insert(eval_id, (ev_sid.clone(), req_id.clone(), false));
                                     tokio::spawn(async move {
                                         let msg_kind = msg.get("type").and_then(|t| t.as_str()).unwrap_or("");
                                         let resp = if msg_kind == "GET_AUTOCONTINUE_GROUND_TRUTH" {
@@ -6732,5 +6822,38 @@ mod tests {
         assert!(s_brave.contains("^brave$"));
         assert!(s_brave.contains("SendKeys"));
         assert!(s_brave.contains("Allow once"));
+    }
+
+    #[test]
+    fn compact_or_cap_results_text_and_cdp_shim_reliability_guards() {
+        let huge = "line\n".repeat(60_000); // 300k chars
+        let mut results_compact = vec![json!({
+            "ok": true,
+            "tool": "batch_read",
+            "project": "demo",
+            "ms": 42,
+            "text": huge,
+            "error": ""
+        })];
+        let xml = format_tool_results_xml(&results_compact);
+        assert!(xml.contains("<rebound_results>"));
+        compact_or_cap_results_text(&mut results_compact, true);
+        assert_eq!(results_compact[0]["text"].as_str(), Some(""));
+        assert_eq!(results_compact[0]["tool"].as_str(), Some("batch_read"));
+
+        let mut results_full = vec![json!({
+            "ok": true,
+            "tool": "batch_read",
+            "project": "demo",
+            "ms": 42,
+            "text": "line\n".repeat(60_000),
+            "error": ""
+        })];
+        compact_or_cap_results_text(&mut results_full, false);
+        assert!(results_full[0]["text"].as_str().unwrap().chars().count() <= 200_500);
+
+        let shim = build_cdp_rpc_shim();
+        assert!(shim.contains("__reboundCdpFlushPending"));
+        assert!(shim.contains("CDP bridge reply timed out"));
     }
 }

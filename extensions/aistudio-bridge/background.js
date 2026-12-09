@@ -555,6 +555,9 @@ async function handleMessage(msg) {
       const images = results.flatMap(r => r.images || []);
       results.forEach(r => { delete r.images; });
       const formatted = ReboundProtocol.formatToolResults(results);
+      if (msg && msg.compactResults) {
+        results.forEach(r => { r.text = ''; });
+      }
       return { ok: true, results, formatted, images };
     }
 

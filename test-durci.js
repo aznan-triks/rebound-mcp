@@ -226,6 +226,33 @@ let srv = null, log = '';
     'project-config (Node): /api/settings persists per-project and /api/set-project reloads project overrides' + (cond5 ? '' : ' -> ' + JSON.stringify({ globalApn: cfg5After.allowPrivateNetwork, set5B, hasInstr: (init5B?.result?.instructions || '').includes('Project B instruction'), call5B })),
     cond5
   );
+  // 12. Node parity: auto-discovered .claude/settings.json hook with transcript_path + first-call project context
+  const guardNodeJs = path.join(projB, '.claude', 'guard-node.js');
+  fs.mkdirSync(path.join(projB, '.claude', 'skills', 'node-regles'), { recursive: true });
+  fs.writeFileSync(path.join(projB, '.claude', 'skills', 'node-regles', 'SKILL.md'), '---\nname: node-regles\ndescription: Node project rules\n---\nNode skill rules.\n');
+  fs.writeFileSync(guardNodeJs, `const fs=require('fs');let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{const j=JSON.parse(d);const t=j.transcript_path&&fs.existsSync(j.transcript_path)?fs.readFileSync(j.transcript_path,'utf8'):'';if(!/"skill"\\s*:\\s*"node-regles"/.test(t)){process.stderr.write('node-regles required');process.exit(2);}});`);
+  fs.writeFileSync(path.join(projB, '.claude', 'settings.json'), JSON.stringify({
+    hooks: { PreToolUse: [{ matcher: 'Edit|Write', hooks: [{ type: 'command', command: `node "${guardNodeJs}"` }] }] }
+  }));
+  fs.writeFileSync(path.join(projB, 'AGENTS.md'), '# Node Project Rules\nFollow node-regles.\n');
+  await fetch(`${B5}/api/settings`, { method: 'POST', headers: admHdr5, body: JSON.stringify({ readOnly: false }) });
+  const rpc5Sess = async (method, params, sid = '') => {
+    const hdr = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+    if (sid) hdr['Mcp-Session-Id'] = sid;
+    const r = await fetch(`${B5}/mcp/${TOKEN}`, { method: 'POST', headers: hdr, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) });
+    const t = await r.text(); const m = t.match(/\{[\s\S]*\}/);
+    return { sid: r.headers.get('mcp-session-id') || sid, body: m ? JSON.parse(m[0]) : t };
+  };
+  const init5Auto = await rpc5Sess('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Gemini Web' } });
+  const s5a = init5Auto.sid;
+  const c5First = (await rpc5Sess('tools/call', { name: 'list_directory', arguments: {} }, s5a)).body?.result?.content?.[0]?.text || '';
+  const c5Block = (await rpc5Sess('tools/call', { name: 'write_file', arguments: { path: 'g.txt', content: '1' } }, s5a)).body?.result?.content?.[0]?.text || '';
+  await rpc5Sess('tools/call', { name: 'use_skill', arguments: { name: '/node-regles' } }, s5a);
+  const c5Allow = (await rpc5Sess('tools/call', { name: 'write_file', arguments: { path: 'g.txt', content: '2' } }, s5a)).body?.result?.content?.[0]?.text || '';
+  ok(
+    'node parity: auto-discovered .claude/settings.json hook + transcript_path + first-call project context',
+    c5First.includes('[rebound-mcp session context') && c5First.includes('Follow node-regles.') && /node-regles required/.test(c5Block) && /Wrote g\.txt/.test(c5Allow)
+  );
   const stopProc = p => new Promise(resolve => {
     if (!p || p.exitCode !== null) return resolve();
     p.once('exit', resolve);

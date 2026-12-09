@@ -565,10 +565,13 @@ function normalizeRules(raw) {
     allowSecretFiles: r.allowSecretFiles === true,
     allowUnsafeHostGit: r.allowUnsafeHostGit === true,
     autoDiscoverSkills: r.autoDiscoverSkills !== false,
+    autoDiscoverHooks: r.autoDiscoverHooks !== false,
+    autoInjectProjectContext: r.autoInjectProjectContext !== false,
     skillDirs: arr('skillDirs'),
     extraInstructions: typeof r.extraInstructions === 'string' ? r.extraInstructions.trim() : '',
     instructionsFile: typeof r.instructionsFile === 'string' ? r.instructionsFile.trim() : '',
     preToolHook: typeof r.preToolHook === 'string' ? r.preToolHook.trim() : '',
+    postToolHook: typeof r.postToolHook === 'string' ? r.postToolHook.trim() : '',
   };
 }
 function loadRules() {
@@ -662,18 +665,115 @@ function assertCommandAllowed(command) {
     catch (e) { if (e.message === 'Command blocked by rules') throw e; if (cmd.toLowerCase().includes(pat.toLowerCase())) throw new Error('Command blocked by rules'); }
   }
 }
-function runPreToolHook(toolName, toolInput, ctx) {
-  const hook = loadRules().preToolHook;
-  if (!hook) return Promise.resolve('');
+function sanitizeSessionTranscriptSlug(sid) {
+  const clean = String(sid || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  return clean || 'default';
+}
+function ensureSessionTranscript(sessionId) {
+  try {
+    const dir = path.join(easyMcpHome, 'transcripts');
+    fs.mkdirSync(dir, { recursive: true });
+    const p = path.join(dir, `session-${sanitizeSessionTranscriptSlug(sessionId)}.jsonl`);
+    if (!fs.existsSync(p)) fs.writeFileSync(p, '', 'utf8');
+    return p;
+  } catch { return ''; }
+}
+function recordTranscriptToolUse(sessionId, toolName, toolInput) {
+  const p = ensureSessionTranscript(sessionId);
+  if (!p) return;
+  const compact = {};
+  if (toolInput && typeof toolInput === 'object') {
+    for (const k of ['skill', 'name', 'file_path', 'path', 'command', 'pattern', 'query']) {
+      if (typeof toolInput[k] === 'string') compact[k] = toolInput[k].slice(0, 400);
+    }
+  }
+  try {
+    fs.appendFileSync(p, JSON.stringify({ type: 'tool_use', name: toolName, input: compact, ts: new Date().toISOString() }) + '\n', 'utf8');
+  } catch {}
+}
+function skillNameFromSkillMdPath(absPath) {
+  const norm = String(absPath || '').replace(/\\/g, '/');
+  const parts = norm.split('/').filter(Boolean);
+  if (parts.length >= 3 && parts[parts.length - 1].toLowerCase() === 'skill.md' && parts[parts.length - 3].toLowerCase() === 'skills') {
+    return parts[parts.length - 2];
+  }
+  return '';
+}
+function parseHookEventKey(key) {
+  switch (String(key || '').trim()) {
+    case 'PreToolUse': case 'preToolUse': case 'beforeToolUse': case 'pre_tool_use': return { event: 'PreToolUse', isSessionStart: false };
+    case 'PostToolUse': case 'postToolUse': case 'afterToolUse': case 'post_tool_use': return { event: 'PostToolUse', isSessionStart: false };
+    case 'UserPromptSubmit': case 'userPromptSubmit': case 'user_prompt_submit': return { event: 'UserPromptSubmit', isSessionStart: false };
+    case 'SessionStart': case 'sessionStart': case 'session_start': return { event: 'UserPromptSubmit', isSessionStart: true };
+    default: return null;
+  }
+}
+function matcherMatchesTool(matcher, toolName) {
+  const m = String(matcher || '').trim();
+  if (!m || m === '*' || m === '.*') return true;
+  try { return new RegExp(`^(?:${m})$`).test(toolName) || new RegExp(m).test(toolName); }
+  catch { return m.toLowerCase() === String(toolName || '').toLowerCase(); }
+}
+function discoverHooks(rules = loadRules()) {
+  const out = [];
+  const seen = new Set();
+  const push = (event, matcher, command, timeoutSecs, source) => {
+    const cmd = String(command || '').trim();
+    if (!cmd) return;
+    const mat = String(matcher || '').trim();
+    const key = `${event}|${mat}|${cmd}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ event, matcher: mat, command: cmd, timeoutSecs: Math.max(1, Math.min(10, Number(timeoutSecs) || 5)), source });
+  };
+  if (rules.preToolHook) push('PreToolUse', '', rules.preToolHook, 5, 'config:preToolHook');
+  if (rules.postToolHook) push('PostToolUse', '', rules.postToolHook, 4, 'config:postToolHook');
+  if (!rules.autoDiscoverHooks) return out;
+
+  const collectFile = (filePath, source) => {
+    if (!fs.existsSync(filePath)) return;
+    let val;
+    try { val = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { return; }
+    const obj = (val && typeof val.hooks === 'object' && val.hooks) || val;
+    if (!obj || typeof obj !== 'object') return;
+    for (const [evKey, arr] of Object.entries(obj)) {
+      const ev = parseHookEventKey(evKey);
+      if (!ev || !Array.isArray(arr)) continue;
+      for (const entry of arr) {
+        if (!entry || typeof entry !== 'object') continue;
+        const matcher = typeof entry.matcher === 'string' ? entry.matcher.trim() : '';
+        if (ev.isSessionStart && matcher && matcher !== '*') continue;
+        const list = Array.isArray(entry.hooks) ? entry.hooks : [entry];
+        for (const h of list) {
+          if (!h || typeof h !== 'object') continue;
+          if (h.type && String(h.type).trim().toLowerCase() !== 'command') continue;
+          push(ev.event, matcher, h.command, h.timeout, source);
+        }
+      }
+    }
+  };
+  const projFiles = ['.claude/settings.json', '.claude/settings.local.json', '.gemini/settings.json', '.gemini/antigravity/hooks.json', '.agents/hooks.json', '.cursor/hooks.json'];
+  for (const rel of projFiles) {
+    const full = path.join(projectRoot, rel);
+    if (!isPathBlockedByRules(rules, full)) collectFile(full, `project:${rel}`);
+  }
+  const home = os.homedir();
+  for (const rel of projFiles) {
+    collectFile(path.join(home, rel), `global:~/${rel}`);
+  }
+  return out;
+}
+function runSinglePreHook(hook, toolName, toolInput, ctx, transcriptPath) {
   return new Promise((resolve, reject) => {
-    const child = spawn(hook, [], { shell: true, cwd: projectRoot, windowsHide: true, env: childEnv() });
+    const child = spawn(hook.command, [], { shell: true, cwd: projectRoot, windowsHide: true, env: childEnv() });
     let out = '', err = '', done = false;
+    const ms = Math.max(1000, Math.min(5000, (hook.timeoutSecs || 5) * 1000));
     const timer = setTimeout(() => {
       if (done) return;
       done = true;
       try { child.kill(); } catch {}
-      reject(new Error('preToolHook timed out after 5 s'));
-    }, 5000);
+      reject(new Error(`preToolHook timed out after ${Math.round(ms / 1000)} s`));
+    }, ms);
     child.stdout.on('data', d => { out += d.toString(); });
     child.stderr.on('data', d => { err += d.toString(); });
     child.on('error', e => { clearTimeout(timer); if (!done) { done = true; reject(new Error(`preToolHook failed to start: ${e.message}`)); } });
@@ -689,6 +789,9 @@ function runPreToolHook(toolName, toolInput, ctx) {
           if (last) { try { parsed = JSON.parse(last); } catch {} }
         }
       }
+      if (parsed && parsed.decision === 'block') {
+        return reject(new Error(parsed.reason || 'Blocked by preToolHook'));
+      }
       const ho = parsed && parsed.hookSpecificOutput;
       if (ho && ho.permissionDecision === 'deny') {
         return reject(new Error(ho.permissionDecisionReason || 'Blocked by preToolHook'));
@@ -699,15 +802,172 @@ function runPreToolHook(toolName, toolInput, ctx) {
       resolve(ho && typeof ho.additionalContext === 'string' ? ho.additionalContext.trim() : '');
     });
     const payload = {
+      hook_event_name: 'PreToolUse',
       tool_name: toolName,
       tool_input: toolInput,
       cwd: projectRoot.split(path.sep).join('/'),
       session_id: (ctx && ctx.sessionId) ? `rebound-${ctx.sessionId}` : 'rebound-mcp',
+      transcript_path: transcriptPath ? transcriptPath.split(path.sep).join('/') : '',
     };
     try { child.stdin.end(JSON.stringify(payload)); } catch {}
   });
 }
+async function runPreToolHook(toolName, toolInput, ctx) {
+  const rules = loadRules();
+  const hooks = discoverHooks(rules).filter(h => h.event === 'PreToolUse' && matcherMatchesTool(h.matcher, toolName));
+  if (!hooks.length) return '';
+  const transcriptPath = ensureSessionTranscript(ctx && ctx.sessionId);
+  const notes = [];
+  for (const h of hooks) {
+    const n = await runSinglePreHook(h, toolName, toolInput, ctx, transcriptPath);
+    if (n) notes.push(n);
+  }
+  return notes.join('\n');
+}
+function runSinglePostHook(hook, toolName, toolInput, toolResponse, ctx, transcriptPath) {
+  return new Promise(resolve => {
+    const child = spawn(hook.command, [], { shell: true, cwd: projectRoot, windowsHide: true, env: childEnv() });
+    let out = '', err = '', done = false;
+    const ms = Math.max(1000, Math.min(4000, (hook.timeoutSecs || 4) * 1000));
+    const timer = setTimeout(() => { if (!done) { done = true; try { child.kill(); } catch {} resolve('postToolHook timed out (skipped)'); } }, ms);
+    child.stdout.on('data', d => { out += d.toString(); });
+    child.stderr.on('data', d => { err += d.toString(); });
+    child.on('error', e => { clearTimeout(timer); if (!done) { done = true; resolve(`failed to start postToolHook: ${e.message}`); } });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (done) return;
+      done = true;
+      const trimmed = out.trim();
+      let parsed = null;
+      if (trimmed) {
+        try { parsed = JSON.parse(trimmed); } catch {
+          const last = trimmed.split(/\r?\n/).reverse().find(l => l.trim().startsWith('{'));
+          if (last) { try { parsed = JSON.parse(last); } catch {} }
+        }
+      }
+      const ctxNote = parsed?.hookSpecificOutput?.additionalContext || parsed?.reason;
+      if (typeof ctxNote === 'string' && ctxNote.trim()) return resolve(ctxNote.trim().slice(0, 2000));
+      const combined = [trimmed, err.trim()].filter(Boolean).join('\n');
+      resolve(code === 0 ? combined.slice(0, 2000) : (combined ? `exited with code ${code}:\n${combined.slice(0, 2000)}` : `exited with code ${code}`));
+    });
+    const payload = {
+      hook_event_name: 'PostToolUse',
+      tool_name: toolName,
+      tool_input: toolInput,
+      tool_response: String(toolResponse || '').slice(0, 4000),
+      cwd: projectRoot.split(path.sep).join('/'),
+      session_id: (ctx && ctx.sessionId) ? `rebound-${ctx.sessionId}` : 'rebound-mcp',
+      transcript_path: transcriptPath ? transcriptPath.split(path.sep).join('/') : '',
+    };
+    try { child.stdin.end(JSON.stringify(payload)); } catch {}
+  });
+}
+async function runPostToolHook(toolName, toolInput, toolResponse, ctx) {
+  recordTranscriptToolUse(ctx && ctx.sessionId, toolName, toolInput);
+  const rules = loadRules();
+  const hooks = discoverHooks(rules).filter(h => h.event === 'PostToolUse' && matcherMatchesTool(h.matcher, toolName));
+  if (!hooks.length) return '';
+  const transcriptPath = ensureSessionTranscript(ctx && ctx.sessionId);
+  const notes = [];
+  for (const h of hooks) {
+    const n = await runSinglePostHook(h, toolName, toolInput, toolResponse, ctx, transcriptPath);
+    if (n) notes.push(n);
+  }
+  return notes.join('\n');
+}
+async function buildSessionContextBlock(sessionId) {
+  const rules = loadRules();
+  if (!rules.autoInjectProjectContext) return '';
+  const sections = [];
+  let budget = 11000;
+  const pushSection = (title, body, cap) => {
+    const trimmed = String(body || '').trim();
+    if (!trimmed || budget < 200) return;
+    const lim = Math.min(cap, budget);
+    const clipped = trimmed.length > lim ? trimmed.slice(0, lim) + '\n...[truncated]' : trimmed;
+    budget = Math.max(0, budget - clipped.length - title.length - 16);
+    sections.push(`--- ${title} ---\n${clipped}`);
+  };
+  const projectSkills = discoverSkills().filter(s => s.source === 'project').map(s => '/' + s.name);
+  const hooks = discoverHooks(rules);
+  const meta = [];
+  if (projectSkills.length) meta.push(`Project skills (call use_skill): ${projectSkills.join(', ')}`);
+  if (hooks.length) {
+    const pre = hooks.filter(h => h.event === 'PreToolUse').length;
+    const post = hooks.filter(h => h.event === 'PostToolUse').length;
+    const ups = hooks.filter(h => h.event === 'UserPromptSubmit').length;
+    const hp = [pre ? `PreToolUse=${pre}` : '', post ? `PostToolUse=${post}` : '', ups ? `UserPromptSubmit=${ups}` : ''].filter(Boolean);
+    if (hp.length) meta.push(`Active harness hooks: ${hp.join(', ')}`);
+  }
+  if (meta.length) pushSection('rebound-mcp auto-detected harness', meta.join('\n'), 1200);
+
+  if (rules.autoDiscoverHooks) {
+    const upsHooks = hooks.filter(h => h.event === 'UserPromptSubmit');
+    if (upsHooks.length) {
+      const transcriptPath = ensureSessionTranscript(sessionId);
+      const outs = await Promise.all(upsHooks.map(h => new Promise(resolve => {
+        const child = spawn(h.command, [], { shell: true, cwd: projectRoot, windowsHide: true, env: childEnv() });
+        let out = '', done = false;
+        const t = setTimeout(() => { if (!done) { done = true; try { child.kill(); } catch {} resolve(''); } }, 2500);
+        child.stdout.on('data', d => { out += d.toString(); });
+        child.on('error', () => { clearTimeout(t); if (!done) { done = true; resolve(''); } });
+        child.on('close', code => {
+          clearTimeout(t);
+          if (done) return;
+          done = true;
+          if (code !== 0) return resolve('');
+          const s = out.trim();
+          if (!s) return resolve('');
+          try {
+            const j = JSON.parse(s);
+            return resolve((j?.hookSpecificOutput?.additionalContext || j?.systemMessage || '').trim());
+          } catch { return resolve(s); }
+        });
+        try {
+          child.stdin.end(JSON.stringify({
+            hook_event_name: 'UserPromptSubmit',
+            prompt: '',
+            cwd: projectRoot.split(path.sep).join('/'),
+            session_id: sessionId ? `rebound-${sessionId}` : 'rebound-mcp',
+            transcript_path: transcriptPath ? transcriptPath.split(path.sep).join('/') : '',
+          }));
+        } catch {}
+      })));
+      const cleanOuts = outs.filter(Boolean);
+      if (cleanOuts.length) pushSection('UserPromptSubmit hooks', cleanOuts.join('\n---\n'), 2000);
+    }
+  }
+
+  const included = new Set();
+  const pendingImports = [];
+  const readSafeDoc = rel => {
+    const full = path.join(projectRoot, rel);
+    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return '';
+    if (isSecretRelPath(rel) || isPathBlockedByRules(rules, full)) return '';
+    try { return fs.readFileSync(full, 'utf8'); } catch { return ''; }
+  };
+  for (const [rel, cap] of [['.claude/rappel.md', 800], ['AGENTS.md', 4200], ['CLAUDE.md', 3200], ['GEMINI.md', 3200], ['.cursorrules', 2000], ['.github/copilot-instructions.md', 2000]]) {
+    const txt = readSafeDoc(rel);
+    if (!txt.trim()) continue;
+    const imps = txt.split(/\r?\n/).map(l => l.trim()).filter(l => l.startsWith('@') && !/\s|\.\.|^[\\/]/.test(l.slice(1))).map(l => l.slice(1));
+    const nonImp = txt.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('@') && !l.startsWith('<!--'));
+    if (!nonImp.length && imps.every(i => included.has(i.toLowerCase()))) continue;
+    included.add(rel.toLowerCase());
+    for (const i of imps) if (!included.has(i.toLowerCase())) pendingImports.push(i);
+    pushSection(rel, txt, cap);
+  }
+  for (const imp of pendingImports) {
+    if (included.has(imp.toLowerCase())) continue;
+    included.add(imp.toLowerCase());
+    const txt = readSafeDoc(imp);
+    if (txt.trim()) pushSection(imp, txt, 2200);
+  }
+  if (rules.extraInstructions) pushSection('rules.extraInstructions', rules.extraInstructions, 1500);
+  if (!sections.length) return '';
+  return `[rebound-mcp session context — auto-detected project rules & hooks]\n${sections.join('\n\n')}\n[/rebound-mcp session context]`;
+}
 const withHookNote = (text, note) => note ? `${text}\n\n[hook note] ${note}` : text;
+const withPostHookNote = (text, note) => note ? `${text}\n\n[postToolHook] ${note}` : text;
 
 function unquoteYaml(raw) {
   const t = String(raw || '').trim();
@@ -1489,6 +1749,8 @@ const TOOLS = [
       const lines = readTextFile(abs).split('\n');
       const start = Math.max(1, Number(offset) || 1), end = limit ? Math.min(lines.length, start + Number(limit) - 1) : lines.length;
       const range = start > 1 || end < lines.length ? `, lines ${start}-${end}` : '';
+      const skName = skillNameFromSkillMdPath(abs);
+      if (skName) recordTranscriptToolUse(ctx && ctx.sessionId, 'Skill', { skill: skName, file_path: abs.split(path.sep).join('/') });
       return withHookNote(`File: ${relOf(abs)} (${lines.length} lines${range})${readRuleWarning(abs)}\n\n` + lines.slice(start - 1, end).map((l, i) => `${String(start + i).padStart(4)} | ${l}`).join('\n'), hookNote);
     }
   },
@@ -1542,7 +1804,9 @@ const TOOLS = [
         fs.mkdirSync(path.dirname(abs), { recursive: true });
         fs.writeFileSync(abs, content, 'utf8');
       }, ctx && ctx.sessionId);
-      return withHookNote(`Wrote ${relOf(abs)} (${Buffer.byteLength(content)} bytes)` + undoHint(id), hookNote);
+      const out = withHookNote(`Wrote ${relOf(abs)} (${Buffer.byteLength(content)} bytes)` + undoHint(id), hookNote);
+      const postNote = await runPostToolHook('Write', { file_path: abs.split(path.sep).join('/') }, out, ctx);
+      return withPostHookNote(out, postNote);
     }
   },
   {
@@ -1588,7 +1852,9 @@ const TOOLS = [
         text = text.slice(0, first) + e.new_text + text.slice(first + e.old_text.length);
       });
       const id = withHistory('edit_file', [abs], `edit ${relOf(abs)}`, () => fs.writeFileSync(abs, text, 'utf8'), ctx && ctx.sessionId);
-      return withHookNote(`Edited ${relOf(abs)} (${list.length} edit(s))` + undoHint(id), hookNote);
+      const out = withHookNote(`Edited ${relOf(abs)} (${list.length} edit(s))` + undoHint(id), hookNote);
+      const postNote = await runPostToolHook('Edit', { file_path: abs.split(path.sep).join('/') }, out, ctx);
+      return withPostHookNote(out, postNote);
     }
   },
   {
@@ -1861,6 +2127,7 @@ const TOOLS = [
       const skill = resolveSkill(discoverSkills(), name);
       const text = loadSkillText(skill, extraArgs);
       const hookNote = await runPreToolHook('Skill', { skill: skill.name, path: skill.file.split(path.sep).join('/') }, ctx);
+      recordTranscriptToolUse(ctx && ctx.sessionId, 'Skill', { skill: skill.name, path: skill.file.split(path.sep).join('/') });
       return withHookNote(text, hookNote);
     }
   },
@@ -2292,11 +2559,24 @@ async function handleRpc(msg, sessionId = '') {
     case 'tools/list':
       return reply({ tools: toolList() });
     case 'tools/call': {
+      const sess = sessionId ? mcpSessions.get(sessionId) : null;
+      const shouldInject = Boolean(sess && !sess.contextInjected);
       try {
-        const text = await callTool(params?.name, params?.arguments, { deadline: Date.now() + BUDGET_MS, sessionId });
+        let text = await callTool(params?.name, params?.arguments, { deadline: Date.now() + BUDGET_MS, sessionId });
+        if (shouldInject && !/^\s*[\[{]/.test(text)) {
+          sess.contextInjected = true;
+          const ctxBlock = await buildSessionContextBlock(sessionId);
+          if (ctxBlock) text = `${text}\n\n${ctxBlock}`;
+        }
         return reply({ content: [{ type: 'text', text }], isError: false });
       } catch (err) {
-        return reply({ content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true });
+        let errText = `Error: ${err.message}`;
+        if (shouldInject) {
+          sess.contextInjected = true;
+          const ctxBlock = await buildSessionContextBlock(sessionId);
+          if (ctxBlock) errText = `${errText}\n\n${ctxBlock}`;
+        }
+        return reply({ content: [{ type: 'text', text: errText }], isError: true });
       }
     }
     default:

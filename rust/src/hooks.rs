@@ -1,0 +1,1231 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use regex::Regex;
+use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command as TokioCommand;
+
+use crate::config::{display_path, easy_mcp_home, expand_env_vars, user_home, RulesConfig};
+use crate::security::{is_path_blocked_by_rules, is_secret_rel_path};
+
+static LAST_TRANSCRIPT_PRUNE_SECS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HookEvent {
+    PreToolUse,
+    PostToolUse,
+    UserPromptSubmit,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredHook {
+    pub event: HookEvent,
+    pub matcher: String,
+    pub command: String,
+    pub timeout_secs: u64,
+    #[allow(dead_code)]
+    pub source: String,
+}
+
+fn path_for_hook(p: &Path) -> String {
+    display_path(p).replace('\\', "/")
+}
+
+fn sanitize_session_id(session_id: &str) -> String {
+    let clean: String = session_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        "default".to_string()
+    } else {
+        clean
+    }
+}
+
+pub fn session_transcript_path(session_id: &str) -> PathBuf {
+    let dir = easy_mcp_home().join("transcripts");
+    dir.join(format!("session-{}.jsonl", sanitize_session_id(session_id)))
+}
+
+fn maybe_prune_old_transcripts(dir: &Path) {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = LAST_TRANSCRIPT_PRUNE_SECS.load(Ordering::Relaxed);
+    if now_secs.saturating_sub(prev) < 600 {
+        return;
+    }
+    if LAST_TRANSCRIPT_PRUNE_SECS
+        .compare_exchange(prev, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(24 * 3600))
+        .unwrap_or(UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if let Ok(modified) = meta.modified() {
+                if modified < cutoff {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+pub fn ensure_session_transcript(session_id: &str) -> Option<PathBuf> {
+    let path = session_transcript_path(session_id);
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return None;
+        }
+        maybe_prune_old_transcripts(parent);
+    }
+    if !path.is_file() {
+        let _ = OpenOptions::new().create(true).append(true).open(&path);
+    }
+    Some(path)
+}
+
+fn compact_input_for_transcript(tool_input: &Value) -> Value {
+    let Some(obj) = tool_input.as_object() else {
+        return json!({});
+    };
+    let mut out = serde_json::Map::new();
+    for k in ["skill", "name", "file_path", "path", "command", "pattern", "query"] {
+        if let Some(v) = obj.get(k).and_then(|x| x.as_str()) {
+            let trimmed: String = v.chars().take(400).collect();
+            out.insert(k.to_string(), Value::String(trimmed));
+        }
+    }
+    Value::Object(out)
+}
+
+pub fn record_transcript_tool_use(session_id: &str, tool_name: &str, tool_input: &Value) {
+    let Some(path) = ensure_session_transcript(session_id) else {
+        return;
+    };
+    let entry = json!({
+        "type": "tool_use",
+        "name": tool_name,
+        "input": compact_input_for_transcript(tool_input),
+        "ts": Utc::now().to_rfc3339(),
+    });
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{}", entry);
+    }
+}
+
+pub fn cleanup_session_transcript(session_id: &str) {
+    if session_id.trim().is_empty() {
+        return;
+    }
+    let path = session_transcript_path(session_id);
+    let _ = fs::remove_file(path);
+}
+
+/// Detects when `read_file` directly reads a skill file (`.../.claude/skills/<name>/SKILL.md` or
+/// `.../.agents/skills/<name>/SKILL.md`) so Claude Code skill guards also recognize direct reads.
+pub fn skill_name_from_skill_md_path(abs_path: &Path) -> Option<String> {
+    let fname = abs_path.file_name()?.to_str()?;
+    if !fname.eq_ignore_ascii_case("SKILL.md") {
+        return None;
+    }
+    let parent = abs_path.parent()?;
+    let skill_dir_name = parent.file_name()?.to_str()?.trim();
+    if skill_dir_name.is_empty() {
+        return None;
+    }
+    let grand = parent.parent()?.file_name()?.to_str()?;
+    if !grand.eq_ignore_ascii_case("skills") {
+        return None;
+    }
+    Some(skill_dir_name.to_string())
+}
+
+pub fn matcher_matches_tool(matcher: &str, tool_name: &str) -> bool {
+    let m = matcher.trim();
+    if m.is_empty() || m == "*" || m == ".*" {
+        return true;
+    }
+    let anchored = format!("^(?:{m})$");
+    if let Ok(re) = Regex::new(&anchored) {
+        return re.is_match(tool_name);
+    }
+    m.split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|tok| tok == "*" || tok.eq_ignore_ascii_case(tool_name))
+}
+
+fn map_event_key(key: &str) -> Option<HookEvent> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "pretooluse" | "pre_tool_use" | "beforetool" | "before_tool" => Some(HookEvent::PreToolUse),
+        "posttooluse" | "post_tool_use" | "aftertool" | "after_tool" => Some(HookEvent::PostToolUse),
+        "userpromptsubmit" | "user_prompt_submit" | "beforeagent" | "before_agent" => {
+            Some(HookEvent::UserPromptSubmit)
+        }
+        _ => None,
+    }
+}
+
+fn default_timeout_for(event: HookEvent) -> u64 {
+    match event {
+        HookEvent::PreToolUse => 5,
+        HookEvent::PostToolUse => 4,
+        HookEvent::UserPromptSubmit => 4,
+    }
+}
+
+fn push_hook_dedup(
+    out: &mut Vec<DiscoveredHook>,
+    seen: &mut HashMap<(HookEvent, String), usize>,
+    event: HookEvent,
+    matcher: String,
+    command: String,
+    timeout_secs: u64,
+    source: &str,
+) {
+    let cmd_clean = command.trim().to_string();
+    if cmd_clean.is_empty() {
+        return;
+    }
+    let timeout = timeout_secs.clamp(1, 10);
+    let key = (event, cmd_clean.clone());
+    if let Some(&idx) = seen.get(&key) {
+        // If duplicate appears with a broader wildcard matcher, widen the existing entry.
+        let existing_m = out[idx].matcher.trim();
+        let new_m = matcher.trim();
+        if !existing_m.is_empty() && (new_m.is_empty() || new_m == "*" || new_m == ".*") {
+            out[idx].matcher = String::new();
+        }
+        return;
+    }
+    let idx = out.len();
+    seen.insert(key, idx);
+    out.push(DiscoveredHook {
+        event,
+        matcher: matcher.trim().to_string(),
+        command: cmd_clean,
+        timeout_secs: timeout,
+        source: source.to_string(),
+    });
+}
+
+fn parse_hooks_file(
+    file: &Path,
+    source: &str,
+    out: &mut Vec<DiscoveredHook>,
+    seen: &mut HashMap<(HookEvent, String), usize>,
+) {
+    let Ok(raw) = fs::read_to_string(file) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let hooks_obj = val
+        .get("hooks")
+        .and_then(|v| v.as_object())
+        .or_else(|| val.as_object());
+    let Some(obj) = hooks_obj else {
+        return;
+    };
+
+    for (ev_key, ev_val) in obj {
+        let Some(event) = map_event_key(ev_key) else {
+            continue;
+        };
+        let Some(entries) = ev_val.as_array() else {
+            continue;
+        };
+        for entry in entries {
+            if let Some(cmd_str) = entry.as_str() {
+                push_hook_dedup(
+                    out,
+                    seen,
+                    event,
+                    String::new(),
+                    cmd_str.to_string(),
+                    default_timeout_for(event),
+                    source,
+                );
+                continue;
+            }
+            let Some(eobj) = entry.as_object() else {
+                continue;
+            };
+            let group_matcher = eobj
+                .get("matcher")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            if let Some(inner_hooks) = eobj.get("hooks").and_then(|v| v.as_array()) {
+                for ih in inner_hooks {
+                    if let Some(cmd_str) = ih.as_str() {
+                        push_hook_dedup(
+                            out,
+                            seen,
+                            event,
+                            group_matcher.clone(),
+                            cmd_str.to_string(),
+                            default_timeout_for(event),
+                            source,
+                        );
+                        continue;
+                    }
+                    let Some(iobj) = ih.as_object() else {
+                        continue;
+                    };
+                    let kind = iobj
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("command");
+                    if !kind.eq_ignore_ascii_case("command") {
+                        continue;
+                    }
+                    let cmd = iobj
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let timeout = iobj
+                        .get("timeout")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or_else(|| default_timeout_for(event));
+                    let matcher = iobj
+                        .get("matcher")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| group_matcher.clone());
+                    push_hook_dedup(out, seen, event, matcher, cmd, timeout, source);
+                }
+            } else {
+                let kind = eobj
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("command");
+                if !kind.eq_ignore_ascii_case("command") {
+                    continue;
+                }
+                let cmd = eobj
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let timeout = eobj
+                    .get("timeout")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_else(|| default_timeout_for(event));
+                push_hook_dedup(out, seen, event, group_matcher, cmd, timeout, source);
+            }
+        }
+    }
+}
+
+pub fn discover_hooks_with_home(
+    project_root: &Path,
+    home_dir: Option<&Path>,
+    rules: &RulesConfig,
+) -> Vec<DiscoveredHook> {
+    let mut out = Vec::new();
+    let mut seen: HashMap<(HookEvent, String), usize> = HashMap::new();
+
+    if rules.auto_discover_hooks {
+        let project_candidates = [
+            (".claude/settings.json", "project:.claude/settings.json"),
+            (".claude/settings.local.json", "project:.claude/settings.local.json"),
+            (".gemini/settings.json", "project:.gemini/settings.json"),
+            (".gemini/antigravity/hooks.json", "project:.gemini/antigravity/hooks.json"),
+            (".cursor/hooks.json", "project:.cursor/hooks.json"),
+            (".agents/hooks.json", "project:.agents/hooks.json"),
+        ];
+        for (rel, src) in project_candidates {
+            let p = project_root.join(rel);
+            if p.is_file() && !is_path_blocked_by_rules(rules, rel, &p) {
+                parse_hooks_file(&p, src, &mut out, &mut seen);
+            }
+        }
+
+        if let Some(home) = home_dir {
+            let global_candidates = [
+                (".claude/settings.json", "global:~/.claude/settings.json"),
+                (".claude/settings.local.json", "global:~/.claude/settings.local.json"),
+                (".gemini/settings.json", "global:~/.gemini/settings.json"),
+                (".gemini/antigravity/hooks.json", "global:~/.gemini/antigravity/hooks.json"),
+                (".cursor/hooks.json", "global:~/.cursor/hooks.json"),
+                (".agents/hooks.json", "global:~/.agents/hooks.json"),
+            ];
+            for (rel, src) in global_candidates {
+                let p = home.join(rel);
+                if p.is_file() {
+                    let fstr = display_path(&p);
+                    if !is_path_blocked_by_rules(rules, &fstr, &p) {
+                        parse_hooks_file(&p, src, &mut out, &mut seen);
+                    }
+                }
+            }
+        }
+    }
+
+    if !rules.pre_tool_hook.trim().is_empty() {
+        push_hook_dedup(
+            &mut out,
+            &mut seen,
+            HookEvent::PreToolUse,
+            String::new(),
+            rules.pre_tool_hook.clone(),
+            5,
+            "config:rules.preToolHook",
+        );
+    }
+    if !rules.post_tool_hook.trim().is_empty() {
+        push_hook_dedup(
+            &mut out,
+            &mut seen,
+            HookEvent::PostToolUse,
+            String::new(),
+            rules.post_tool_hook.clone(),
+            4,
+            "config:rules.postToolHook",
+        );
+    }
+
+    out
+}
+
+pub fn discover_hooks_for_project(project_root: &Path, rules: &RulesConfig) -> Vec<DiscoveredHook> {
+    let home = user_home();
+    discover_hooks_with_home(project_root, Some(&home), rules)
+}
+
+fn spawn_shell_hook(hook_cmd: &str, project_root: &Path) -> Result<tokio::process::Child> {
+    let mut cmd = if cfg!(target_os = "windows") {
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+        let mut sc = StdCommand::new("cmd");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            sc.creation_flags(0x08000000);
+            sc.raw_arg(format!("/d /s /c \"{hook_cmd}\""));
+        }
+        TokioCommand::from(sc)
+    } else {
+        let mut c = TokioCommand::new("sh");
+        c.args(["-c", hook_cmd]);
+        c
+    };
+    cmd.current_dir(project_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.spawn()
+        .with_context(|| format!("hook failed to start: {hook_cmd}"))
+}
+
+fn parse_json_stdout(stdout_str: &str) -> Option<Value> {
+    if stdout_str.is_empty() {
+        return None;
+    }
+    serde_json::from_str(stdout_str).ok().or_else(|| {
+        stdout_str
+            .lines()
+            .rev()
+            .find(|l| l.trim_start().starts_with('{'))
+            .and_then(|l| serde_json::from_str(l.trim()).ok())
+    })
+}
+
+async fn run_single_pre_hook(
+    hook: &DiscoveredHook,
+    tool_name: &str,
+    tool_input: &Value,
+    project_root: &Path,
+    session_id: &str,
+    transcript_path: Option<&Path>,
+) -> Result<String> {
+    let mut child = spawn_shell_hook(&hook.command, project_root)
+        .with_context(|| format!("preToolHook failed to start: {}", hook.command))?;
+
+    let mut payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+        "cwd": path_for_hook(project_root),
+        "session_id": if session_id.is_empty() { "rebound-mcp".to_string() } else { format!("rebound-{session_id}") },
+    });
+    if let Some(tp) = transcript_path {
+        payload["transcript_path"] = Value::String(path_for_hook(tp));
+    }
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.to_string().as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let timeout = Duration::from_secs(hook.timeout_secs.clamp(1, 10));
+    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(res) => res?,
+        Err(_) => bail!("preToolHook timed out after {} s", timeout.as_secs()),
+    };
+
+    let stdout_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr_str = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let parsed = parse_json_stdout(&stdout_str);
+
+    if let Some(v) = parsed.as_ref() {
+        if v.get("decision").and_then(|d| d.as_str()) == Some("block") {
+            let reason = v
+                .get("reason")
+                .and_then(|r| r.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Blocked by preToolHook");
+            bail!("{reason}");
+        }
+        if let Some(ho) = v.get("hookSpecificOutput") {
+            if ho.get("permissionDecision").and_then(|x| x.as_str()) == Some("deny") {
+                let reason = ho
+                    .get("permissionDecisionReason")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Blocked by preToolHook");
+                bail!("{reason}");
+            }
+            if !out.status.success() {
+                let msg = if !stderr_str.is_empty() {
+                    &stderr_str
+                } else {
+                    &stdout_str
+                };
+                bail!("preToolHook exited with code {:?}: {}", out.status.code(), msg);
+            }
+            let ctx_note = ho
+                .get("additionalContext")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            return Ok(ctx_note);
+        }
+    }
+
+    if !out.status.success() {
+        let msg = if !stderr_str.is_empty() {
+            stderr_str
+        } else if !stdout_str.is_empty() {
+            stdout_str
+        } else {
+            "no output".to_string()
+        };
+        bail!(
+            "preToolHook exited with code {:?}: {}",
+            out.status.code(),
+            msg.chars().take(400).collect::<String>()
+        );
+    }
+
+    if let Some(v) = parsed.as_ref() {
+        if let Some(msg) = v
+            .get("systemMessage")
+            .or_else(|| v.get("additionalContext"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(msg.chars().take(2000).collect());
+        }
+    }
+    Ok(String::new())
+}
+
+pub async fn run_pre_tool_hooks(
+    rules: &RulesConfig,
+    tool_name: &str,
+    tool_input: Value,
+    project_root: &Path,
+    session_id: &str,
+) -> Result<String> {
+    let hooks: Vec<DiscoveredHook> = discover_hooks_for_project(project_root, rules)
+        .into_iter()
+        .filter(|h| h.event == HookEvent::PreToolUse && matcher_matches_tool(&h.matcher, tool_name))
+        .collect();
+    if hooks.is_empty() {
+        return Ok(String::new());
+    }
+    let transcript = ensure_session_transcript(session_id);
+    let mut notes = Vec::new();
+    for h in &hooks {
+        let note = run_single_pre_hook(
+            h,
+            tool_name,
+            &tool_input,
+            project_root,
+            session_id,
+            transcript.as_deref(),
+        )
+        .await?;
+        if !note.is_empty() {
+            notes.push(note);
+        }
+    }
+    Ok(notes.join("\n"))
+}
+
+async fn run_single_post_hook(
+    hook: &DiscoveredHook,
+    tool_name: &str,
+    tool_input: &Value,
+    tool_response: &str,
+    project_root: &Path,
+    session_id: &str,
+    transcript_path: Option<&Path>,
+    deadline: Instant,
+) -> String {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining < Duration::from_millis(300) {
+        return String::new();
+    }
+    let timeout = remaining.min(Duration::from_secs(hook.timeout_secs.clamp(1, 4)));
+
+    let Ok(mut child) = spawn_shell_hook(&hook.command, project_root) else {
+        return format!("failed to start postToolHook: {}", hook.command);
+    };
+
+    let preview: String = tool_response.chars().take(4000).collect();
+    let mut payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+        "tool_response": preview,
+        "cwd": path_for_hook(project_root),
+        "session_id": if session_id.is_empty() { "rebound-mcp".to_string() } else { format!("rebound-{session_id}") },
+    });
+    if let Some(tp) = transcript_path {
+        payload["transcript_path"] = Value::String(path_for_hook(tp));
+    }
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.to_string().as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return format!("postToolHook error: {e}"),
+        Err(_) => return "postToolHook timed out (skipped)".to_string(),
+    };
+
+    let stdout_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr_str = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    if let Some(v) = parse_json_stdout(&stdout_str) {
+        if let Some(ctx_note) = v
+            .pointer("/hookSpecificOutput/additionalContext")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ctx_note.chars().take(2000).collect();
+        }
+        if let Some(reason) = v
+            .get("reason")
+            .or_else(|| v.get("systemMessage"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return reason.chars().take(2000).collect();
+        }
+    }
+
+    let mut combined = String::new();
+    if !stdout_str.is_empty() {
+        combined.push_str(&stdout_str);
+    }
+    if !stderr_str.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr_str);
+    }
+    if !out.status.success() {
+        let code = out.status.code().unwrap_or(-1);
+        if combined.is_empty() {
+            return format!("exited with code {code}");
+        }
+        return format!(
+            "exited with code {code}:\n{}",
+            combined.chars().take(2000).collect::<String>()
+        );
+    }
+    combined.chars().take(2000).collect()
+}
+
+pub async fn run_post_tool_hooks(
+    rules: &RulesConfig,
+    tool_name: &str,
+    tool_input: Value,
+    tool_response: &str,
+    project_root: &Path,
+    session_id: &str,
+    deadline: Instant,
+) -> String {
+    let hooks: Vec<DiscoveredHook> = discover_hooks_for_project(project_root, rules)
+        .into_iter()
+        .filter(|h| h.event == HookEvent::PostToolUse && matcher_matches_tool(&h.matcher, tool_name))
+        .collect();
+    if hooks.is_empty() {
+        return String::new();
+    }
+    let transcript = ensure_session_transcript(session_id);
+    let mut notes = Vec::new();
+    for h in &hooks {
+        let note = run_single_post_hook(
+            h,
+            tool_name,
+            &tool_input,
+            tool_response,
+            project_root,
+            session_id,
+            transcript.as_deref(),
+            deadline,
+        )
+        .await;
+        if !note.is_empty() {
+            notes.push(note);
+        }
+    }
+    notes.join("\n")
+}
+
+pub async fn run_user_prompt_submit_hooks_with_home(
+    rules: &RulesConfig,
+    project_root: &Path,
+    home_dir: Option<&Path>,
+    session_id: &str,
+    deadline: Instant,
+) -> Vec<String> {
+    if !rules.auto_discover_hooks {
+        return Vec::new();
+    }
+    let hooks: Vec<DiscoveredHook> = discover_hooks_with_home(project_root, home_dir, rules)
+        .into_iter()
+        .filter(|h| h.event == HookEvent::UserPromptSubmit)
+        .collect();
+    if hooks.is_empty() {
+        return Vec::new();
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining < Duration::from_millis(600) {
+        return Vec::new();
+    }
+    let budget = remaining.min(Duration::from_millis(3000));
+    let transcript = ensure_session_transcript(session_id);
+
+    let mut set: tokio::task::JoinSet<(usize, Option<String>)> = tokio::task::JoinSet::new();
+    for (idx, h) in hooks.into_iter().enumerate() {
+        let root = project_root.to_path_buf();
+        let sid = session_id.to_string();
+        let tp = transcript.clone();
+        set.spawn(async move {
+            let Ok(mut child) = spawn_shell_hook(&h.command, &root) else {
+                return (idx, None);
+            };
+            let mut payload = json!({
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "",
+                "cwd": path_for_hook(&root),
+                "session_id": if sid.is_empty() { "rebound-mcp".to_string() } else { format!("rebound-{sid}") },
+            });
+            if let Some(ref p) = tp {
+                payload["transcript_path"] = Value::String(path_for_hook(p));
+            }
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.to_string().as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+            let per_timeout = budget.min(Duration::from_secs(h.timeout_secs.clamp(1, 3)));
+            let Ok(Ok(out)) = tokio::time::timeout(per_timeout, child.wait_with_output()).await else {
+                return (idx, None);
+            };
+            if !out.status.success() {
+                return (idx, None);
+            }
+            let stdout_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if stdout_str.is_empty() {
+                return (idx, None);
+            }
+            if let Some(v) = parse_json_stdout(&stdout_str) {
+                if let Some(ctx) = v
+                    .pointer("/hookSpecificOutput/additionalContext")
+                    .or_else(|| v.get("additionalContext"))
+                    .or_else(|| v.get("systemMessage"))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return (idx, Some(ctx.chars().take(1200).collect()));
+                }
+                return (idx, None);
+            }
+            Some(stdout_str.chars().take(1200).collect())
+                .map(|s| (idx, Some(s)))
+                .unwrap_or((idx, None))
+        });
+    }
+
+    let mut ordered: Vec<(usize, String)> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((idx, Some(txt))) = joined {
+            ordered.push((idx, txt));
+        }
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    ordered.into_iter().map(|(_, s)| s).collect()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    if let Some(nl) = prefix.rfind('\n') {
+        if nl > max_chars / 2 {
+            return format!("{}\n... [truncated; use read_file for full file]", &prefix[..nl]);
+        }
+    }
+    format!("{prefix}\n... [truncated; use read_file for full file]")
+}
+
+fn extract_at_imports(text: &str) -> Vec<String> {
+    let mut imports = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix('@') {
+            let candidate = rest.trim();
+            if !candidate.is_empty()
+                && !candidate.contains(char::is_whitespace)
+                && !candidate.starts_with('/')
+                && !candidate.contains("..")
+                && !candidate.contains(':')
+            {
+                imports.push(candidate.to_string());
+            }
+        }
+    }
+    imports
+}
+
+fn read_safe_project_doc(project_root: &Path, rel: &str, rules: &RulesConfig) -> Option<String> {
+    let clean_rel = rel.trim().replace('\\', "/");
+    if clean_rel.is_empty() || clean_rel.contains("..") || clean_rel.starts_with('/') {
+        return None;
+    }
+    if !rules.allow_secret_files && is_secret_rel_path(&clean_rel) {
+        return None;
+    }
+    let path = project_root.join(&clean_rel);
+    if !path.is_file() {
+        return None;
+    }
+    let canon_root = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let canon_file = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if !canon_file.starts_with(&canon_root) {
+        return None;
+    }
+    if is_path_blocked_by_rules(rules, &clean_rel, &canon_file) {
+        return None;
+    }
+    fs::read_to_string(&canon_file).ok().filter(|s| !s.trim().is_empty())
+}
+
+pub fn summarize_discovered_hooks(project_root: &Path, rules: &RulesConfig) -> String {
+    let hooks = discover_hooks_for_project(project_root, rules);
+    if hooks.is_empty() {
+        return String::new();
+    }
+    let pre = hooks.iter().filter(|h| h.event == HookEvent::PreToolUse).count();
+    let post = hooks.iter().filter(|h| h.event == HookEvent::PostToolUse).count();
+    let ups = hooks.iter().filter(|h| h.event == HookEvent::UserPromptSubmit).count();
+    let mut parts = Vec::new();
+    if pre > 0 {
+        parts.push(format!("PreToolUse ({pre})"));
+    }
+    if post > 0 {
+        parts.push(format!("PostToolUse ({post})"));
+    }
+    if ups > 0 {
+        parts.push(format!("UserPromptSubmit ({ups})"));
+    }
+    parts.join(", ")
+}
+
+/// Builds a compact, bounded `[rebound-mcp session context]` block injected once on the first
+/// tool response of each MCP session so clients that ignore `initialize.result.instructions`
+/// (e.g. Gemini Web) automatically receive project rules, skills, and `UserPromptSubmit` hook notes.
+pub async fn build_session_context_block(
+    project_root: &Path,
+    read_only_folders: &HashMap<String, PathBuf>,
+    rules: &RulesConfig,
+    session_id: &str,
+    deadline: Instant,
+) -> Option<String> {
+    if !rules.auto_inject_project_context {
+        return None;
+    }
+    let home = user_home();
+    build_session_context_with_home(
+        project_root,
+        Some(&home),
+        read_only_folders,
+        rules,
+        session_id,
+        deadline,
+    )
+    .await
+}
+
+pub async fn build_session_context_with_home(
+    project_root: &Path,
+    home_dir: Option<&Path>,
+    read_only_folders: &HashMap<String, PathBuf>,
+    rules: &RulesConfig,
+    session_id: &str,
+    deadline: Instant,
+) -> Option<String> {
+    if !rules.auto_inject_project_context {
+        return None;
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    let mut total_budget: usize = 11_000;
+
+    let mut push_section = |header: &str, body: &str, cap: usize| {
+        if total_budget < 200 {
+            return;
+        }
+        let allowed = cap.min(total_budget.saturating_sub(header.len() + 16));
+        if allowed < 80 {
+            return;
+        }
+        let snippet = truncate_chars(body, allowed);
+        if snippet.is_empty() {
+            return;
+        }
+        let block = format!("--- {header} ---\n{snippet}");
+        total_budget = total_budget.saturating_sub(block.chars().count() + 2);
+        sections.push(block);
+    };
+
+    // 1. Project skills + active hooks summary
+    let project_skills: Vec<String> = crate::skills::discover_skills(project_root, read_only_folders)
+        .into_iter()
+        .filter(|s| s.source == "project")
+        .map(|s| {
+            if s.description.is_empty() {
+                format!("/{}", s.name)
+            } else {
+                format!("/{} — {}", s.name, s.description)
+            }
+        })
+        .collect();
+    let hooks = discover_hooks_with_home(project_root, home_dir, rules);
+    let mut meta_lines = Vec::new();
+    if !project_skills.is_empty() {
+        meta_lines.push(format!(
+            "Project skills (load via use_skill before writing): {}",
+            project_skills.join(" | ")
+        ));
+    }
+    if !hooks.is_empty() {
+        let pre = hooks.iter().filter(|h| h.event == HookEvent::PreToolUse).count();
+        let post = hooks.iter().filter(|h| h.event == HookEvent::PostToolUse).count();
+        let ups = hooks.iter().filter(|h| h.event == HookEvent::UserPromptSubmit).count();
+        let mut hparts = Vec::new();
+        if pre > 0 {
+            hparts.push(format!("PreToolUse={pre}"));
+        }
+        if post > 0 {
+            hparts.push(format!("PostToolUse={post}"));
+        }
+        if ups > 0 {
+            hparts.push(format!("UserPromptSubmit={ups}"));
+        }
+        meta_lines.push(format!("Active harness hooks: {}", hparts.join(", ")));
+    }
+    if !meta_lines.is_empty() {
+        push_section("rebound-mcp auto-detected harness", &meta_lines.join("\n"), 1200);
+    }
+
+    // 2. UserPromptSubmit hook outputs (live reminders)
+    if rules.auto_discover_hooks {
+        let ups_outputs =
+            run_user_prompt_submit_hooks_with_home(rules, project_root, home_dir, session_id, deadline)
+                .await;
+        if !ups_outputs.is_empty() {
+            push_section("UserPromptSubmit hooks", &ups_outputs.join("\n---\n"), 2000);
+        }
+    }
+
+    // 3. Project instruction files (deduplicated, with 1-level @import expansion)
+    let mut included_files: HashSet<String> = HashSet::new();
+    let mut pending_imports: Vec<String> = Vec::new();
+    let doc_candidates = [
+        (".claude/rappel.md", 800usize),
+        ("AGENTS.md", 4200usize),
+        ("CLAUDE.md", 3200usize),
+        ("GEMINI.md", 3200usize),
+        (".cursorrules", 2000usize),
+        (".github/copilot-instructions.md", 2000usize),
+    ];
+    for (rel, cap) in doc_candidates {
+        let Some(txt) = read_safe_project_doc(project_root, rel, rules) else {
+            continue;
+        };
+        let imports = extract_at_imports(&txt);
+        // Skip wrapper files that only contain `@AGENTS.md` when AGENTS.md is already included.
+        let non_import_lines = txt
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('@') && !l.starts_with("<!--"))
+            .count();
+        if non_import_lines == 0 && imports.iter().all(|imp| included_files.contains(&imp.to_ascii_lowercase())) {
+            continue;
+        }
+        included_files.insert(rel.to_ascii_lowercase());
+        for imp in imports {
+            if !included_files.contains(&imp.to_ascii_lowercase()) {
+                pending_imports.push(imp);
+            }
+        }
+        push_section(rel, &txt, cap);
+    }
+
+    // 4. Local @imports referenced by AGENTS.md / CLAUDE.md (e.g. @NEXT_SESSION.md)
+    for imp in pending_imports {
+        let key = imp.to_ascii_lowercase();
+        if !included_files.insert(key) {
+            continue;
+        }
+        if let Some(txt) = read_safe_project_doc(project_root, &imp, rules) {
+            push_section(&imp, &txt, 2200);
+        }
+    }
+
+    // 5. Configured instructionsFile & extraInstructions
+    if !rules.instructions_file.is_empty() {
+        let expanded = expand_env_vars(&rules.instructions_file);
+        let p = Path::new(&expanded);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let in_proj = project_root.join(p);
+            if in_proj.is_file() {
+                in_proj
+            } else {
+                p.to_path_buf()
+            }
+        };
+        if let Ok(txt) = fs::read_to_string(&resolved) {
+            push_section("rules.instructionsFile", &txt, 1800);
+        }
+    }
+    if !rules.extra_instructions.is_empty() {
+        push_section("rules.extraInstructions", &rules.extra_instructions, 1500);
+    }
+
+    // 6. Global user instructions (~/.claude/CLAUDE.md or ~/.gemini/GEMINI.md) if budget remains
+    if let Some(home) = home_dir {
+        for (rel, label) in [
+            (".claude/CLAUDE.md", "~/.claude/CLAUDE.md"),
+            (".gemini/GEMINI.md", "~/.gemini/GEMINI.md"),
+        ] {
+            let p = home.join(rel);
+            if p.is_file() {
+                let fstr = display_path(&p);
+                if !is_path_blocked_by_rules(rules, &fstr, &p) {
+                    if let Ok(txt) = fs::read_to_string(&p) {
+                        push_section(label, &txt, 1500);
+                    }
+                }
+            }
+        }
+    }
+
+    if sections.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[rebound-mcp session context — auto-detected project rules & hooks]\n{}\n[/rebound-mcp session context]",
+        sections.join("\n\n")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matcher_matches_claude_regex_and_wildcards() {
+        assert!(matcher_matches_tool("", "Read"));
+        assert!(matcher_matches_tool("*", "Write"));
+        assert!(matcher_matches_tool(".*", "Bash"));
+        assert!(matcher_matches_tool("Edit|Write|NotebookEdit", "Edit"));
+        assert!(matcher_matches_tool("Edit|Write|NotebookEdit", "Write"));
+        assert!(!matcher_matches_tool("Edit|Write|NotebookEdit", "Read"));
+        assert!(matcher_matches_tool("Read|Bash|mcp__.*", "mcp__demo__ping"));
+        assert!(!matcher_matches_tool("Read|Bash|mcp__.*", "Write"));
+    }
+
+    #[test]
+    fn discovers_project_and_global_hooks_deduplicates_and_respects_toggle() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rebound-hooks-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = tmp.join("proj");
+        let home = tmp.join("home");
+        fs::create_dir_all(proj.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+
+        fs::write(
+            proj.join(".claude/settings.json"),
+            json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Edit|Write",
+                        "hooks": [{ "type": "command", "command": "echo proj-guard", "timeout": 8 }]
+                    }],
+                    "UserPromptSubmit": [{
+                        "hooks": [{ "type": "command", "command": "echo shared-reminder" }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        fs::write(
+            home.join(".claude/settings.json"),
+            json!({
+                "hooks": {
+                    "UserPromptSubmit": [{
+                        "hooks": [{ "type": "command", "command": "echo shared-reminder" }]
+                    }],
+                    "PostToolUse": [{
+                        "matcher": "Edit|Write",
+                        "hooks": [{ "type": "command", "command": "echo global-post" }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut rules = RulesConfig::default();
+        rules.pre_tool_hook = "echo manual-pre".to_string();
+        let hooks = discover_hooks_with_home(&proj, Some(&home), &rules);
+        assert_eq!(
+            hooks.iter().filter(|h| h.event == HookEvent::PreToolUse).count(),
+            2
+        );
+        assert_eq!(
+            hooks.iter().filter(|h| h.event == HookEvent::PostToolUse).count(),
+            1
+        );
+        assert_eq!(
+            hooks
+                .iter()
+                .filter(|h| h.event == HookEvent::UserPromptSubmit)
+                .count(),
+            1,
+            "duplicate UserPromptSubmit command across project and global must be deduplicated"
+        );
+
+        // Manual mode: autoDiscoverHooks = false keeps only explicit preToolHook/postToolHook
+        rules.auto_discover_hooks = false;
+        let manual = discover_hooks_with_home(&proj, Some(&home), &rules);
+        assert_eq!(manual.len(), 1);
+        assert_eq!(manual[0].command, "echo manual-pre");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn session_context_collects_agents_imports_and_respects_toggle() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rebound-ctx-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = tmp.join("proj");
+        let home = tmp.join("home");
+        fs::create_dir_all(proj.join(".claude/skills/regles-projet")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(proj.join("AGENTS.md"), "# Rules\n@NEXT_SESSION.md\nAlways verify.").unwrap();
+        fs::write(proj.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+        fs::write(proj.join("NEXT_SESSION.md"), "Current state: v3.29.0 ready.").unwrap();
+        fs::write(
+            proj.join(".claude/skills/regles-projet/SKILL.md"),
+            "---\nname: regles-projet\ndescription: Project traps\n---\nBody",
+        )
+        .unwrap();
+
+        let mut rules = RulesConfig::default();
+        let ro = HashMap::new();
+        let dl = Instant::now() + Duration::from_secs(5);
+        let ctx = build_session_context_with_home(&proj, Some(&home), &ro, &rules, "s-test", dl)
+            .await
+            .expect("context should be built");
+        assert!(ctx.contains("AGENTS.md"));
+        assert!(ctx.contains("Always verify."));
+        assert!(ctx.contains("NEXT_SESSION.md"));
+        assert!(ctx.contains("v3.29.0 ready."));
+        assert!(ctx.contains("/regles-projet"));
+        assert!(!ctx.contains("--- CLAUDE.md ---"), "wrapper CLAUDE.md with only @AGENTS.md must not duplicate");
+
+        rules.auto_inject_project_context = false;
+        let off = build_session_context_with_home(&proj, Some(&home), &ro, &rules, "s-test", dl).await;
+        assert!(off.is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skill_md_path_detection_works() {
+        assert_eq!(
+            skill_name_from_skill_md_path(Path::new("D:/proj/.claude/skills/regles-projet/SKILL.md")).as_deref(),
+            Some("regles-projet")
+        );
+        assert_eq!(
+            skill_name_from_skill_md_path(Path::new("D:/proj/README.md")),
+            None
+        );
+    }
+}

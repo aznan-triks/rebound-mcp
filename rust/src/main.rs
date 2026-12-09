@@ -3,6 +3,7 @@ mod config;
 mod debug_log;
 mod harness;
 mod history;
+mod hooks;
 mod icon;
 mod jobs;
 mod lsp;

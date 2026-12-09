@@ -1907,6 +1907,7 @@ async fn handle_mcp(
                     .lock()
                     .unwrap()
                     .cleanup_session(sid, false, false);
+                crate::hooks::cleanup_session_transcript(sid);
             }
             StatusCode::OK.into_response()
         }
