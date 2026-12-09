@@ -1132,7 +1132,19 @@
             </div>
             <p class="doux upd-progress-detail" id="upd-progress-detail"></p>
           </div>
-          <pre class="upd-notes-pre" id="upd-notes-pre" hidden></pre>
+          <div class="upd-notes-box" id="upd-notes-box" hidden>
+            <div class="upd-notes-toolbar">
+              <span class="upd-notes-title" id="upd-notes-title" data-t="ui.upd.changelog_title">Release Notes</span>
+              <div class="upd-notes-tools">
+                <label class="upd-tech-toggle">
+                  <input type="checkbox" id="upd-notes-tech" checked>
+                  <span data-t="ui.upd.show_technical">Technical details</span>
+                </label>
+                <button type="button" class="mini-btn" id="btn-upd-notes-expand" data-t="ui.upd.expand_changelog" data-t-title="ui.upd.expand_changelog">⤢ Expand</button>
+              </div>
+            </div>
+            <div class="upd-notes-view" id="upd-notes-view"></div>
+          </div>
         </details>
 
         <details class="carte groupe-reglages" id="carte-debug" data-reg-cat="diagnostics" style="order:61">
@@ -1498,6 +1510,32 @@
       </div>
     </div>
     <div id="doctor-corps" class="doctor-corps"></div>
+  </div>
+</div>
+
+<div class="film-modal-fond" id="modal-changelog" hidden role="dialog" aria-modal="true" aria-labelledby="changelog-titre">
+  <div class="film-modal carte modal-changelog" id="modal-changelog-card">
+    <div class="film-modal-entete changelog-head">
+      <div class="changelog-head-left">
+        <h2 id="changelog-titre" data-t="ui.upd.changelog_title">Release Notes</h2>
+        <span class="badge-mode" id="changelog-ver-badge">v-</span>
+      </div>
+      <div class="mini-actions">
+        <button type="button" class="mini-btn principal" id="changelog-install-btn" hidden data-t="ui.upd.install">Install now</button>
+        <a id="changelog-github-link" class="mini-btn" href="#" target="_blank" rel="noopener" hidden data-t="ui.upd.open_github">GitHub ↗</a>
+        <button type="button" class="mini-btn" id="changelog-fullscreen" data-t-title="ui.upd.fullscreen" title="Fullscreen">⤢</button>
+        <button type="button" class="mini-btn" id="changelog-fermer" aria-label="Close">✕</button>
+      </div>
+    </div>
+    <div class="changelog-controls">
+      <input type="search" id="changelog-search" class="changelog-search" data-t-placeholder="ui.upd.search_placeholder" placeholder="Filter changelog…" autocomplete="off" spellcheck="false">
+      <label class="upd-tech-toggle">
+        <input type="checkbox" id="changelog-tech" checked>
+        <span data-t="ui.upd.show_technical">Technical details</span>
+      </label>
+    </div>
+    <div class="changelog-pills" id="changelog-pills" hidden></div>
+    <div class="changelog-body" id="changelog-body"></div>
   </div>
 </div>
 

@@ -134,7 +134,11 @@
 [data-theme="bankdash"] .editeur,
 [data-theme="bankdash"] .terminal,
 [data-theme="bankdash"] .integrer-pre,
-[data-theme="bankdash"] .upd-notes-pre { background: #f8fafc; color: #1e293b; border-color: #dbe6f0; }
+[data-theme="bankdash"] .upd-notes-pre,
+[data-theme="bankdash"] .upd-notes-box { background: #f8fafc; color: #1e293b; border-color: #dbe6f0; }
+[data-theme="bankdash"] .cl-release { background: #ffffff; border-color: #dbe6f0; }
+[data-theme="bankdash"] .cl-subblock-plain { background: #f0f6ff; border-color: #d6e4ff; }
+[data-theme="bankdash"] .cl-subblock-tech { background: #f8fafc; color: #475569; border-color: #e2e8f0; }
 [data-theme="bankdash"] .ed-vide { background: #f8fafc; }
 [data-theme="bankdash"] .l.plus { background: rgba(16, 185, 129, .14); }
 [data-theme="bankdash"] .l.moins { background: rgba(244, 63, 94, .12); }

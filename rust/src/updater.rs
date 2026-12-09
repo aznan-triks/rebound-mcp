@@ -21,7 +21,7 @@ use crate::security::safe_equal;
 
 pub const GITHUB_REPO: &str = "aznan-triks/rebound-mcp";
 const DEFAULT_CHECK_INTERVAL_HOURS: u32 = 6;
-const MAX_RELEASE_NOTES_CHARS: usize = 6000;
+const MAX_RELEASE_NOTES_CHARS: usize = 18000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -644,7 +644,7 @@ fn parse_releases_list(
             best_ver = ver.clone();
             best_idx = idx;
         }
-        if entries.len() < 8 {
+        if entries.len() < 12 {
             entries.push(ReleaseEntry {
                 version: ver,
                 tag,
@@ -667,7 +667,7 @@ fn parse_releases_list(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .chars()
-                    .take(1800)
+                    .take(8000)
                     .collect(),
             });
         }

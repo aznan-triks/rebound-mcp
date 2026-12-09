@@ -1163,6 +1163,7 @@ addEventListener('keydown', e => {
     if ($('#modal-palette') && !$('#modal-palette').hidden) { window.fermerPalette?.(); return; }
     if ($('#modal-renommer') && !$('#modal-renommer').hidden) { window.fermerRenommer?.(); return; }
     if ($('#modal-doctor') && !$('#modal-doctor').hidden) { $('#modal-doctor').hidden = true; return; }
+    if ($('#modal-changelog') && !$('#modal-changelog').hidden) { if (typeof fermerModalChangelog === 'function') fermerModalChangelog(); else $('#modal-changelog').hidden = true; return; }
     if ($('#modal-guide') && !$('#modal-guide').hidden) { fermerGuide(true); return; }
     if ($('#modal-sans-bac') && !$('#modal-sans-bac').hidden) { $('#modal-sans-bac').hidden = true; return; }
     if ($('#modal-integrer') && !$('#modal-integrer').hidden) { $('#modal-integrer').hidden = true; return; }
@@ -9441,6 +9442,397 @@ function demarrerSuiviProgressionUpdate() {
   }, 300);
 }
 
+let changelogShowTech = localStorage.getItem('changelog_tech') !== '0';
+
+function appendInlineMarkdown(parent, text) {
+  const src = String(text || '');
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[[^\]]+\]\((https?:\/\/[^\s)]+)\))/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    if (m.index > last) parent.appendChild(document.createTextNode(src.slice(last, m.index)));
+    const tok = m[0];
+    if (tok.startsWith('`') && tok.endsWith('`')) {
+      const code = document.createElement('code');
+      code.className = 'cl-code';
+      code.textContent = tok.slice(1, -1);
+      parent.appendChild(code);
+    } else if (tok.startsWith('**') && tok.endsWith('**')) {
+      const strong = document.createElement('strong');
+      appendInlineMarkdown(strong, tok.slice(2, -2));
+      parent.appendChild(strong);
+    } else if (tok.startsWith('*') && tok.endsWith('*')) {
+      const em = document.createElement('em');
+      appendInlineMarkdown(em, tok.slice(1, -1));
+      parent.appendChild(em);
+    } else if (tok.startsWith('[') && m[2]) {
+      const label = tok.slice(1, tok.indexOf(']('));
+      const a = document.createElement('a');
+      a.className = 'cl-link';
+      a.href = m[2];
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = label || m[2];
+      parent.appendChild(a);
+    } else {
+      parent.appendChild(document.createTextNode(tok));
+    }
+    last = re.lastIndex;
+  }
+  if (last < src.length) parent.appendChild(document.createTextNode(src.slice(last)));
+}
+
+function classifyChangelogSection(title) {
+  const low = String(title || '').toLowerCase();
+  if (/add|new|feature|ajout|nouveau/.test(low)) return { cls: 'kind-added', icon: '+' };
+  if (/fix|bug|patch|repair|corrig|correctif/.test(low)) return { cls: 'kind-fixed', icon: '*' };
+  if (/secur|break|remov|deprecat|danger|supprim/.test(low)) return { cls: 'kind-security', icon: '!' };
+  if (/chang|improv|updat|enhanc|perf|modif|amelior/.test(low)) return { cls: 'kind-changed', icon: '~' };
+  return { cls: '', icon: '#' };
+}
+
+function rendreMarkdownChangelog(mdText) {
+  const root = document.createDocumentFragment();
+  const lines = String(mdText || '').replace(/\r\n/g, '\n').split('\n');
+  let container = root;
+  let currentUl = null;
+  let lastLi = null;
+  let nestedUl = null;
+  let inCode = false;
+  let codeBuf = [];
+
+  const resetLists = () => { currentUl = null; lastLi = null; nestedUl = null; };
+  const closeSubblock = () => { resetLists(); container = root; };
+
+  const openSubblock = (kind) => {
+    resetLists();
+    const box = document.createElement('div');
+    box.className = 'cl-subblock ' + (kind === 'tech' ? 'cl-subblock-tech' : 'cl-subblock-plain');
+    const lbl = document.createElement('div');
+    lbl.className = 'cl-subblock-label';
+    lbl.textContent = kind === 'tech' ? t('ui.upd.tech_badge') : t('ui.upd.plain_badge');
+    box.appendChild(lbl);
+    root.appendChild(box);
+    container = box;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    if (trimmed.startsWith('```')) {
+      if (inCode) {
+        const pre = document.createElement('pre');
+        pre.className = 'cl-codeblock';
+        pre.textContent = codeBuf.join('\n');
+        container.appendChild(pre);
+        codeBuf = [];
+        inCode = false;
+      } else {
+        resetLists();
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) {
+      codeBuf.push(raw);
+      continue;
+    }
+
+    if (!trimmed) {
+      resetLists();
+      continue;
+    }
+
+    if (/^---+$/.test(trimmed)) {
+      closeSubblock();
+      const hr = document.createElement('hr');
+      hr.className = 'cl-hr';
+      root.appendChild(hr);
+      continue;
+    }
+
+    const h2 = trimmed.match(/^##\s+(.+)$/);
+    if (h2) {
+      closeSubblock();
+      const el = document.createElement('div');
+      el.className = 'cl-h2';
+      appendInlineMarkdown(el, h2[1]);
+      root.appendChild(el);
+      continue;
+    }
+
+    const h3 = trimmed.match(/^#{3,4}\s+(.+)$/);
+    if (h3) {
+      closeSubblock();
+      const title = h3[1].trim();
+      const info = classifyChangelogSection(title);
+      const badge = document.createElement('div');
+      badge.className = 'cl-sec-head' + (info.cls ? ' ' + info.cls : '');
+      badge.textContent = info.icon + ' ' + title;
+      root.appendChild(badge);
+      continue;
+    }
+
+    if (/^\*\*Plain(?:\s+words)?\*\*\s*:?$/i.test(trimmed)) {
+      openSubblock('plain');
+      continue;
+    }
+    if (/^\*\*Technical(?:\s+details)?\*\*\s*:?$/i.test(trimmed)) {
+      openSubblock('tech');
+      continue;
+    }
+
+    const bullet = raw.match(/^(\s*)[-*]\s+(.+)$/);
+    if (bullet) {
+      const indent = bullet[1].length;
+      const itemTxt = bullet[2];
+      if (indent >= 2 && lastLi) {
+        if (!nestedUl) {
+          nestedUl = document.createElement('ul');
+          nestedUl.className = 'cl-list cl-list-nested';
+          lastLi.appendChild(nestedUl);
+        }
+        const subLi = document.createElement('li');
+        appendInlineMarkdown(subLi, itemTxt);
+        nestedUl.appendChild(subLi);
+      } else {
+        nestedUl = null;
+        if (!currentUl) {
+          currentUl = document.createElement('ul');
+          currentUl.className = 'cl-list';
+          container.appendChild(currentUl);
+        }
+        const li = document.createElement('li');
+        appendInlineMarkdown(li, itemTxt);
+        currentUl.appendChild(li);
+        lastLi = li;
+      }
+      continue;
+    }
+
+    resetLists();
+    const p = document.createElement('p');
+    p.className = 'cl-p';
+    appendInlineMarkdown(p, trimmed);
+    container.appendChild(p);
+  }
+
+  if (inCode && codeBuf.length) {
+    const pre = document.createElement('pre');
+    pre.className = 'cl-codeblock';
+    pre.textContent = codeBuf.join('\n');
+    container.appendChild(pre);
+  }
+  return root;
+}
+
+function construireReleasesListe(upd) {
+  if (!upd) return [];
+  if (Array.isArray(upd.releases) && upd.releases.length > 0) {
+    return upd.releases;
+  }
+  if (upd.releaseNotes) {
+    return [{
+      version: upd.latestVersion || upd.currentVersion || '',
+      tag: upd.latestVersion ? ('v' + upd.latestVersion) : '',
+      publishedAt: upd.publishedAt || '',
+      prerelease: !!upd.isPrerelease,
+      url: upd.releaseUrl || '',
+      notes: upd.releaseNotes,
+    }];
+  }
+  return [];
+}
+
+function rendreReleaseCarte(rel, idx, curVer, latestVer) {
+  const card = document.createElement('article');
+  card.className = 'cl-release';
+  const ver = String(rel.version || '').replace(/^v/i, '');
+  if (ver) card.dataset.ver = ver;
+  const isLatest = (idx === 0) || (latestVer && ver === latestVer);
+  const isCurrent = !!(curVer && ver === curVer);
+  if (isLatest) card.classList.add('is-latest');
+
+  const head = document.createElement('div');
+  head.className = 'cl-release-head';
+  const meta = document.createElement('div');
+  meta.className = 'cl-release-meta';
+
+  const verEl = document.createElement('span');
+  verEl.className = 'cl-ver';
+  verEl.textContent = ver ? ('v' + ver) : (rel.tag || 'Release');
+  meta.appendChild(verEl);
+
+  if (rel.publishedAt) {
+    const dt = document.createElement('span');
+    dt.className = 'cl-date';
+    dt.textContent = String(rel.publishedAt).slice(0, 10);
+    meta.appendChild(dt);
+  }
+  if (isLatest) {
+    const tagL = document.createElement('span');
+    tagL.className = 'cl-tag cl-tag-latest';
+    tagL.textContent = t('ui.upd.tag_latest');
+    meta.appendChild(tagL);
+  }
+  if (isCurrent) {
+    const tagC = document.createElement('span');
+    tagC.className = 'cl-tag cl-tag-current';
+    tagC.textContent = t('ui.upd.tag_current');
+    meta.appendChild(tagC);
+  }
+  if (rel.prerelease) {
+    const tagP = document.createElement('span');
+    tagP.className = 'cl-tag cl-tag-pre';
+    tagP.textContent = t('ui.upd.tag_prerelease');
+    meta.appendChild(tagP);
+  }
+  head.appendChild(meta);
+
+  if (rel.url && /^https?:\/\//i.test(rel.url)) {
+    const a = document.createElement('a');
+    a.className = 'cl-gh-link';
+    a.href = rel.url;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = t('ui.upd.open_github');
+    head.appendChild(a);
+  }
+  card.appendChild(head);
+
+  const body = document.createElement('div');
+  body.className = 'cl-release-content';
+  if (rel.notes && rel.notes.trim()) {
+    body.appendChild(rendreMarkdownChangelog(rel.notes));
+  } else {
+    const emp = document.createElement('p');
+    emp.className = 'cl-p doux';
+    emp.textContent = t('ui.upd.no_notes');
+    body.appendChild(emp);
+  }
+  card.appendChild(body);
+  return card;
+}
+
+function rendreNotesDansConteneur(targetEl, upd, opts = {}) {
+  if (!targetEl) return [];
+  targetEl.textContent = '';
+  targetEl.classList.toggle('cl-hide-tech', !changelogShowTech);
+  const releases = construireReleasesListe(upd);
+  const curVer = (upd && upd.currentVersion) || appVersion || '';
+  const latestVer = (upd && upd.latestVersion) || '';
+  const q = String(opts.query || '').trim().toLowerCase();
+  const limit = Number(opts.limit || 0);
+
+  let filtered = releases;
+  if (q) {
+    filtered = releases.filter(r => {
+      const hay = `${r.version || ''} ${r.tag || ''} ${r.publishedAt || ''} ${r.notes || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }
+  if (limit > 0 && filtered.length > limit) {
+    filtered = filtered.slice(0, limit);
+  }
+
+  if (filtered.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'cl-empty';
+    empty.textContent = q ? t('ui.upd.no_matches') : t('ui.upd.no_notes');
+    targetEl.appendChild(empty);
+    return [];
+  }
+
+  filtered.forEach((rel, idx) => {
+    targetEl.appendChild(rendreReleaseCarte(rel, idx, curVer, latestVer));
+  });
+  return filtered;
+}
+
+function majModalChangelog() {
+  const modal = $('#modal-changelog');
+  if (!modal || modal.hidden) return;
+  const upd = dernierUpdate || {};
+  const curVer = upd.currentVersion || appVersion || '';
+  const avail = !!upd.updateAvailable && !!upd.latestVersion;
+  const canSelf = upd.canSelfUpdate !== false;
+  const staged = avail && !!upd.stagedVersion && upd.stagedVersion === upd.latestVersion;
+
+  const badge = $('#changelog-ver-badge');
+  if (badge) {
+    badge.textContent = avail
+      ? `v${curVer || '?'} -> v${upd.latestVersion}`
+      : (curVer ? ('v' + curVer) : 'v-');
+  }
+  const instBtn = $('#changelog-install-btn');
+  if (instBtn) {
+    instBtn.hidden = !(avail && canSelf);
+    instBtn.textContent = t(staged ? 'ui.upd.install_ready' : 'ui.upd.install');
+  }
+  const ghLink = $('#changelog-github-link');
+  if (ghLink) {
+    ghLink.hidden = !upd.releaseUrl;
+    if (upd.releaseUrl) ghLink.href = upd.releaseUrl;
+  }
+  const techCb = $('#changelog-tech');
+  if (techCb) techCb.checked = changelogShowTech;
+
+  const q = ($('#changelog-search')?.value || '').trim();
+  const bodyEl = $('#changelog-body');
+  const shown = rendreNotesDansConteneur(bodyEl, upd, { query: q });
+
+  const pillsEl = $('#changelog-pills');
+  if (pillsEl) {
+    pillsEl.textContent = '';
+    if (shown.length > 1) {
+      pillsEl.hidden = false;
+      shown.forEach((rel, idx) => {
+        const ver = String(rel.version || '').replace(/^v/i, '');
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'cl-pill';
+        if (idx === 0 || (upd.latestVersion && ver === upd.latestVersion)) b.classList.add('latest');
+        if (curVer && ver === curVer) b.classList.add('current');
+        if (rel.prerelease) b.classList.add('pre');
+        b.textContent = ver ? ('v' + ver) : (rel.tag || `#${idx + 1}`);
+        b.addEventListener('click', () => {
+          const target = bodyEl?.querySelector(`.cl-release[data-ver="${CSS.escape(ver)}"]`);
+          if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+        pillsEl.appendChild(b);
+      });
+    } else {
+      pillsEl.hidden = true;
+    }
+  }
+}
+
+function ouvrirModalChangelog() {
+  const modal = $('#modal-changelog');
+  if (!modal) return;
+  modal.hidden = false;
+  if ($('#changelog-search')) $('#changelog-search').value = '';
+  majModalChangelog();
+  $('#changelog-search')?.focus({ preventScroll: true });
+}
+
+function fermerModalChangelog() {
+  const modal = $('#modal-changelog');
+  if (modal) modal.hidden = true;
+}
+
+function basculerPleinEcranChangelog() {
+  const card = $('#modal-changelog-card');
+  const btn = $('#changelog-fullscreen');
+  if (!card) return;
+  const full = card.classList.toggle('fullscreen');
+  if (btn) {
+    btn.title = t(full ? 'ui.upd.exit_fullscreen' : 'ui.upd.fullscreen');
+    btn.textContent = full ? '⤡' : '⤢';
+  }
+}
+
 function majAffichageUpdate(upd) {
   if (!upd) return;
   dernierUpdate = upd;
@@ -9486,8 +9878,9 @@ function majAffichageUpdate(upd) {
   if ($('#btn-pop-upd-stage')) {
     $('#btn-pop-upd-stage').hidden = !(avail && canSelf && !staged);
   }
+  const hasNotes = !!(upd.releaseNotes || (Array.isArray(upd.releases) && upd.releases.length > 0));
   if ($('#btn-pop-upd-notes')) {
-    $('#btn-pop-upd-notes').hidden = !upd.releaseUrl;
+    $('#btn-pop-upd-notes').hidden = !(upd.releaseUrl || hasNotes);
     if (upd.releaseUrl) $('#btn-pop-upd-notes').href = upd.releaseUrl;
   }
   if ($('#btn-pop-upd-rollback')) {
@@ -9583,13 +9976,19 @@ function majAffichageUpdate(upd) {
     if (adCb && document.activeElement !== adCb) adCb.checked = !!upd.prefs.autoDownload;
   }
   if ($('#upd-notes-link')) {
-    $('#upd-notes-link').hidden = !upd.releaseUrl;
+    $('#upd-notes-link').hidden = !(upd.releaseUrl || hasNotes);
     if (upd.releaseUrl) $('#upd-notes-link').href = upd.releaseUrl;
   }
-  if ($('#upd-notes-pre')) {
-    const showNotes = !!(upd.releaseNotes && (avail || $('#carte-mises-a-jour')?.open));
-    $('#upd-notes-pre').hidden = !showNotes;
-    if (showNotes) $('#upd-notes-pre').textContent = upd.releaseNotes;
+  if ($('#upd-notes-box')) {
+    const showNotes = !!(hasNotes && (avail || $('#carte-mises-a-jour')?.open));
+    $('#upd-notes-box').hidden = !showNotes;
+    if ($('#upd-notes-tech')) $('#upd-notes-tech').checked = changelogShowTech;
+    if (showNotes) {
+      rendreNotesDansConteneur($('#upd-notes-view'), upd, { limit: avail ? 6 : 3 });
+    }
+  }
+  if ($('#modal-changelog') && !$('#modal-changelog').hidden) {
+    majModalChangelog();
   }
   if ($('#credits-version') && curVer) $('#credits-version').textContent = t('ui.credits.version_label', { ver: curVer });
   const sumBadge = $('#upd-summary-badge');
@@ -12297,6 +12696,39 @@ async function chargerConfig() {
     $('#upd-channel')?.addEventListener('change', sauverPrefsUpdate);
     $('#upd-freq')?.addEventListener('change', sauverPrefsUpdate);
     $('#upd-auto-download')?.addEventListener('change', sauverPrefsUpdate);
+    const setChangelogTech = val => {
+      changelogShowTech = !!val;
+      localStorage.setItem('changelog_tech', changelogShowTech ? '1' : '0');
+      if ($('#upd-notes-tech')) $('#upd-notes-tech').checked = changelogShowTech;
+      if ($('#changelog-tech')) $('#changelog-tech').checked = changelogShowTech;
+      $('#upd-notes-view')?.classList.toggle('cl-hide-tech', !changelogShowTech);
+      $('#changelog-body')?.classList.toggle('cl-hide-tech', !changelogShowTech);
+    };
+    $('#upd-notes-tech')?.addEventListener('change', ev => setChangelogTech(ev.currentTarget.checked));
+    $('#changelog-tech')?.addEventListener('change', ev => setChangelogTech(ev.currentTarget.checked));
+    $('#btn-upd-notes-expand')?.addEventListener('click', ouvrirModalChangelog);
+    const handleNotesLinkClick = ev => {
+      const hasNotes = !!(dernierUpdate && (dernierUpdate.releaseNotes || (Array.isArray(dernierUpdate.releases) && dernierUpdate.releases.length > 0)));
+      if (hasNotes) {
+        ev.preventDefault();
+        fermerMenuUpdateTopbar();
+        ouvrirModalChangelog();
+      }
+    };
+    $('#btn-pop-upd-notes')?.addEventListener('click', handleNotesLinkClick);
+    $('#btn-update-notes')?.addEventListener('click', handleNotesLinkClick);
+    $('#upd-notes-link')?.addEventListener('click', handleNotesLinkClick);
+    $('#carte-mises-a-jour')?.addEventListener('toggle', () => {
+      if (dernierUpdate) majAffichageUpdate(dernierUpdate);
+    });
+    $('#changelog-fermer')?.addEventListener('click', fermerModalChangelog);
+    $('#modal-changelog')?.addEventListener('click', ev => { if (ev.target === ev.currentTarget) fermerModalChangelog(); });
+    $('#changelog-fullscreen')?.addEventListener('click', basculerPleinEcranChangelog);
+    $('#changelog-search')?.addEventListener('input', majModalChangelog);
+    $('#changelog-install-btn')?.addEventListener('click', ev => {
+      fermerModalChangelog();
+      installerMiseAJour(ev.currentTarget);
+    });
     $('#btn-ajouter-tache')?.addEventListener('click', () => {
       const b = $('#btn-ajouter-tache');
       const name = ($('#tache-nom')?.value || '').trim();

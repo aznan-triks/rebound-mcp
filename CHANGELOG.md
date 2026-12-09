@@ -1,21 +1,50 @@
+<!-- changelog: en -->
 # Changelog
 
 All notable changes to this project are documented in this file.
 
-## [3.27.0] - 2026-12-09
+## [3.28.0] - 2026-12-09 — Rich Resizable Changelog Viewer & Atomic Multi-OS Releases
 
-### Added & Improved
+### Added
 
-**Plain words**:
-- **Clear Multi-Session Identification on the Same Project (`rust/src/mcp.rs`, `interface/index.html`, `interface/app.js`, `interface/app.css`, `interface/textes.json`)**:
-  - **No more anonymous `Agent #31` labels**: session numbering now stays compact (`#1`, `#2`, …) across the active/recent visible sessions instead of drifting upward over reconnects, and automatically infers a readable focus hint (`autoFocus`, e.g. `interface/app.css` or `rust/src/mcp.rs`) from each session's latest touched file or command whenever no explicit chat title was set.
-  - **Always-Visible Studio Multi-Session Roster Strip**: whenever 2 or more AI sessions share the active project, a compact color-coded strip appears above the live activity bar showing each session's unique color, name, topic/inferred focus, live or last action (`tool · target` + relative idle time), 1-click **filter** toggle, and 1-click **Rename (`✎`)** button.
-  - **Persistent Topbar Multi-Session Indicator**: the topbar agent pill now stays visible whenever 2+ sessions are connected to the same project (with per-session colored dots, live activity tooltip, and 1-click jump to Studio/session switcher) instead of disappearing between tool calls.
-  - **Enriched Dropdown & Controls Drawer**: session rows in both the Studio dropdown and Controls drawer now show live/last `tool · target` and a visible 1-click **✎** rename button.
+**Plain** :
+- **Rich, color-coded Changelog Viewer**: release notes are now rendered with clean typography, color-coded section badges (*Added*, *Changed*, *Fixed*, *Security*), distinct **Plain** vs **Technical** blocks (with a 1-click toggle to hide or show technical details), formatted lists, and highlighted inline code.
+- **Resizable & Expandable Changelog Modal**: the Settings changelog panel can now be resized vertically, and clicking **Expand** (or **Release notes** from the top bar, banner, or settings) opens a large, corner-resizable modal with a **Fullscreen** toggle, live search filter, quick version jump pills, and a direct **Install now** button.
 
-**Technical**:
-- Updated `rust/src/mcp.rs` (`McpSession::recent_targets`, `shorten_session_target`, `infer_session_focus`, `visible_sessions_ranked`, compact numbering in `compute_session_labels`, `autoFocus` fallback in `session_display_info`, `autoFocus` / `recentTargets` / `idleSec` / `activeTool` / `activeTarget` in `list_sessions`, unit test `session_auto_focus_and_compact_numbering_avoid_agent_31`).
-- Updated `interface/index.html` (`#studio-sessions-strip`, clickable `#barre-agents-pill`), `interface/app.js` (`majBandeauSessionsStudio`, `ouvrirRenommageSession`, `formaterIdleSession`, enriched `syncSessionsMeta`, `majStatutLive`, `#sessions-pilules` & `majSessionsSeance`), `interface/app.css`, and `interface/textes.json`.
+**Technical** :
+- `interface/index.html`, `interface/app.js`, `interface/app.css`, `interface/themes.css`, `interface/textes.json`: replaced `<pre id="upd-notes-pre">` with `#upd-notes-box` / `#upd-notes-view` (`resize: vertical`) and added `#modal-changelog` (`resize: both` + `.fullscreen`), safe DOM Markdown renderer (`rendreMarkdownChangelog`, `rendreReleaseCarte`, `ouvrirModalChangelog`), search & technical toggle persistence, and FR/EN strings.
+- `rust/src/updater.rs`: raised per-release notes truncation from 1,800 to 8,000 chars, combined notes cap from 6,000 to 18,000 chars, and cached release history from 8 to 12 versions.
+
+### Fixed
+
+**Plain** :
+- **Never publish a Windows-only release again**: public GitHub Releases are now created as drafts until GitHub Actions finishes building and verifying all 5 platform binaries (**Linux x64**, **Linux arm64**, **macOS arm64**, **macOS x64**, **Windows x64**), then promoted to **Latest** atomically.
+- **More reliable macOS CI builds**: both macOS architectures (`arm64` and `x64`) now build on a single `macos-15` runner to avoid GitHub runner acquisition timeouts that previously skipped Linux and macOS uploads.
+
+**Technical** :
+- `.github/workflows/release.yml`: merged `macos-arm64` and `macos-x64` into one `macos-all` job on `macos-15`, added explicit 5-asset verification before `SHA256SUMS.txt` generation, and promoted draft releases via `gh release edit --draft=false --latest`.
+- `scripts/publier-release.ps1`: switched to `--draft` release creation + remote tag push / workflow dispatch (with optional `-Wait` flag) so `Latest` never exposes partial assets.
+
+## [3.27.0] - 2026-12-09 — Clear Multi-Session Identification on the Same Project
+
+### Added
+
+**Plain** :
+- **Studio multi-session roster strip**: whenever 2+ AI sessions share a project, a color-coded bar shows each session's name, topic or active focus, last action, 1-click filter, and rename button.
+- **Persistent topbar session indicator**: the topbar agent pill now stays visible with colored dots and a 1-click switcher instead of disappearing between tool calls.
+
+**Technical** :
+- `interface/index.html`, `interface/app.js`, `interface/app.css`, `interface/textes.json`: added `#studio-sessions-strip`, persistent clickable `#barre-agents-pill`, `majBandeauSessionsStudio`, `ouvrirRenommageSession`, `formaterIdleSession`, and enriched `#sessions-pilules` / `majSessionsSeance`.
+
+### Changed
+
+**Plain** :
+- **Readable session names**: numbering stays compact (#1, #2…) instead of drifting to #31 over reconnects, and automatically infers a focus hint from each session's latest work when no title is set.
+- **Enriched dropdown & controls drawer**: session rows now display the latest action and a 1-click rename button.
+
+**Technical** :
+- `rust/src/mcp.rs`: added `McpSession::recent_targets`, `shorten_session_target`, `infer_session_focus`, `visible_sessions_ranked`, compact numbering in `compute_session_labels`, `autoFocus` fallback in `session_display_info`, and enriched `list_sessions` (`autoFocus`, `recentTargets`, `idleSec`, `activeTool`, `activeTarget`).
+- Verified with Rust unit test `session_auto_focus_and_compact_numbering_avoid_agent_31`.
 
 ## [3.26.0] - 2026-12-09
 
