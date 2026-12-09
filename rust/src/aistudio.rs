@@ -172,50 +172,132 @@ async fn fetch_autocontinue_ground_truth(
     let mut remaining_steps = 0usize;
     let mut blocked_steps = 0usize;
     let mut next_step_title = String::new();
+    let mut servers: Vec<Value> = Vec::new();
 
     while let Some(joined) = set.join_next().await {
         let Ok(Some(dash)) = joined else {
             continue;
         };
         connected_servers += 1;
-        if let Some(jobs) = dash.get("jobs").and_then(|v| v.as_array()) {
-            running_jobs += jobs
-                .iter()
-                .filter(|j| j.get("status").and_then(|s| s.as_str()) == Some("running"))
-                .count();
-        }
-        if let Some(calls) = dash.get("activeCalls").and_then(|v| v.as_array()) {
-            active_calls += calls.len();
-        }
+        let srv_jobs = dash
+            .get("jobs")
+            .and_then(|v| v.as_array())
+            .map(|jobs| {
+                jobs.iter()
+                    .filter(|j| j.get("status").and_then(|s| s.as_str()) == Some("running"))
+                    .count()
+            })
+            .unwrap_or(0);
+        running_jobs += srv_jobs;
+
+        let srv_calls = dash
+            .get("activeCalls")
+            .and_then(|v| v.as_array())
+            .map(|c| c.len())
+            .unwrap_or(0);
+        active_calls += srv_calls;
+
+        let mut srv_pending_count = 0usize;
+        let mut srv_pending_summary = String::new();
         if let Some(reqs) = dash.get("pendingAccessRequests").and_then(|v| v.as_array()) {
-            pending_access_count += reqs.len();
-            if pending_access_summary.is_empty() {
-                if let Some(first) = reqs.first() {
-                    let kind = first.get("kind").and_then(|v| v.as_str()).unwrap_or("access");
-                    let target = first.get("target").and_then(|v| v.as_str()).unwrap_or("");
-                    pending_access_summary = if target.is_empty() {
-                        kind.to_string()
-                    } else {
-                        format!("{kind}: {target}")
-                    };
+            srv_pending_count = reqs.len();
+            pending_access_count += srv_pending_count;
+            if let Some(first) = reqs.first() {
+                let kind = first.get("kind").and_then(|v| v.as_str()).unwrap_or("access");
+                let target = first.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                srv_pending_summary = if target.is_empty() {
+                    kind.to_string()
+                } else {
+                    format!("{kind}: {target}")
+                };
+                if pending_access_summary.is_empty() {
+                    pending_access_summary = srv_pending_summary.clone();
                 }
             }
         }
+
+        let mut srv_has_plan = false;
+        let mut srv_total_steps = 0usize;
+        let mut srv_done_steps = 0usize;
+        let mut srv_remaining_steps = 0usize;
+        let mut srv_blocked_steps = 0usize;
+        let mut srv_next_step = String::new();
         if let Some(plan) = dash.get("plan").and_then(|v| v.as_object()) {
             if plan.get("hasPlan").and_then(|v| v.as_bool()).unwrap_or(false) {
+                srv_has_plan = true;
                 has_plan = true;
-                total_steps += plan.get("totalSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                done_steps += plan.get("doneSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                remaining_steps += plan.get("remainingSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                blocked_steps += plan.get("blockedSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                if next_step_title.is_empty() {
-                    if let Some(nxt) = plan.get("nextStepTitle").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                        next_step_title = nxt.to_string();
+                srv_total_steps = plan.get("totalSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                srv_done_steps = plan.get("doneSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                srv_remaining_steps = plan.get("remainingSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                srv_blocked_steps = plan.get("blockedSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                total_steps += srv_total_steps;
+                done_steps += srv_done_steps;
+                remaining_steps += srv_remaining_steps;
+                blocked_steps += srv_blocked_steps;
+                if let Some(nxt) = plan.get("nextStepTitle").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    srv_next_step = nxt.to_string();
+                    if next_step_title.is_empty() {
+                        next_step_title = srv_next_step.clone();
                     }
                 }
             }
         }
+
+        let mut session_titles: Vec<String> = Vec::new();
+        let mut active_clients: Vec<String> = Vec::new();
+        if let Some(sessions) = dash.get("sessions").and_then(|v| v.as_array()) {
+            for s in sessions {
+                if let Some(title) = s.get("title").and_then(|v| v.as_str()).map(str::trim).filter(|t| !t.is_empty()) {
+                    if !session_titles.iter().any(|x| x.eq_ignore_ascii_case(title)) {
+                        session_titles.push(title.to_string());
+                    }
+                }
+                if let Some(focus) = s.get("autoFocus").and_then(|v| v.as_str()).map(str::trim).filter(|t| !t.is_empty()) {
+                    if !session_titles.iter().any(|x| x.eq_ignore_ascii_case(focus)) {
+                        session_titles.push(focus.to_string());
+                    }
+                }
+                if let Some(client) = s.get("client").and_then(|v| v.as_str()).map(str::trim).filter(|c| !c.is_empty()) {
+                    if !active_clients.iter().any(|x| x.eq_ignore_ascii_case(client)) {
+                        active_clients.push(client.to_string());
+                    }
+                }
+            }
+        }
+
+        let srv_folder = dash
+            .get("project")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let srv_name = Path::new(&srv_folder)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let srv_port = dash.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+
+        servers.push(json!({
+            "port": srv_port,
+            "name": srv_name,
+            "folder": srv_folder,
+            "runningJobs": srv_jobs,
+            "activeCalls": srv_calls,
+            "pendingAccessCount": srv_pending_count,
+            "pendingAccessSummary": srv_pending_summary,
+            "hasPlan": srv_has_plan,
+            "totalSteps": srv_total_steps,
+            "doneSteps": srv_done_steps,
+            "remainingSteps": srv_remaining_steps,
+            "blockedSteps": srv_blocked_steps,
+            "nextStepTitle": srv_next_step,
+            "sessionTitles": session_titles,
+            "activeClients": active_clients,
+        }));
     }
+
+    servers.sort_by_key(|s| s.get("port").and_then(|v| v.as_u64()).unwrap_or(0));
 
     json!({
         "connectedServers": connected_servers,
@@ -229,7 +311,40 @@ async fn fetch_autocontinue_ground_truth(
         "remainingSteps": remaining_steps,
         "blockedSteps": blocked_steps,
         "nextStepTitle": next_step_title,
+        "servers": servers,
     })
+}
+
+fn enrich_ground_truth_servers(gt: &mut Value, projects_meta: &[Value]) {
+    let Some(servers) = gt.get_mut("servers").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for srv in servers.iter_mut() {
+        let srv_port = srv.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+        let srv_folder = srv.get("folder").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let meta = projects_meta.iter().find(|p| {
+            (srv_port > 0 && p.get("port").and_then(|v| v.as_u64()) == Some(srv_port))
+                || (!srv_folder.is_empty()
+                    && p.get("folder")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|f| f.eq_ignore_ascii_case(&srv_folder)))
+        });
+        if let (Some(obj), Some(m)) = (srv.as_object_mut(), meta) {
+            if obj.get("name").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+                if let Some(nm) = m.get("name").cloned() {
+                    obj.insert("name".to_string(), nm);
+                }
+            }
+            if obj.get("folder").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+                if let Some(fld) = m.get("folder").cloned() {
+                    obj.insert("folder".to_string(), fld);
+                }
+            }
+            if let Some(icon) = m.get("iconDataUrl").cloned() {
+                obj.insert("iconDataUrl".to_string(), icon);
+            }
+        }
+    }
 }
 const LOOPBACK_SCHEME: &str = "http";
 const LOOPBACK_HOST: &str = "127.0.0.1";
@@ -2186,6 +2301,7 @@ impl LocalMcpBridge {
                     .map(|rec| (loopback_url(rec.port, "/api/dashboard"), rec.admin))
                     .collect();
                 let mut gt = fetch_autocontinue_ground_truth(&self.client, endpoints).await;
+                enrich_ground_truth_servers(&mut gt, &projects_meta);
                 if let Some(obj) = gt.as_object_mut() {
                     obj.insert("projects".to_string(), Value::Array(projects_meta));
                     obj.insert("defaultIconDataUrl".to_string(), Value::String(crate::icon::default_icon_data_url()));
@@ -2799,6 +2915,7 @@ async fn handle_ground_truth_unlocked(client: reqwest::Client) -> Value {
         .map(|rec| (loopback_url(rec.port, "/api/dashboard"), rec.admin))
         .collect();
     let mut gt = fetch_autocontinue_ground_truth(&client, endpoints).await;
+    enrich_ground_truth_servers(&mut gt, &projects_meta);
     if let Some(obj) = gt.as_object_mut() {
         obj.insert("projects".to_string(), Value::Array(projects_meta));
         obj.insert(
@@ -6540,6 +6657,9 @@ mod tests {
                 let mut buf = [0u8; 2048];
                 let _ = sock.read(&mut buf).await;
                 let body = json!({
+                    "port": p1,
+                    "project": "D:/dev/rebound-mcp",
+                    "sessions": [{ "title": "Debug AI Studio Bridge", "client": "Gemini Web" }],
                     "jobs": [{ "id": "job-1", "status": "running" }],
                     "activeCalls": [],
                     "pendingAccessRequests": [],
@@ -6569,6 +6689,9 @@ mod tests {
                 let mut buf = [0u8; 2048];
                 let _ = sock.read(&mut buf).await;
                 let body = json!({
+                    "port": p2,
+                    "project": "D:/dev/other-kit",
+                    "sessions": [{ "title": "Menage et kit", "client": "Gemini Web" }],
                     "jobs": [],
                     "activeCalls": [{ "id": 9 }],
                     "pendingAccessRequests": [{ "id": "req-1", "kind": "folder", "target": "D:/extra" }],
@@ -6603,6 +6726,15 @@ mod tests {
         assert_eq!(gt["doneSteps"], 2);
         assert_eq!(gt["remainingSteps"], 2);
         assert_eq!(gt["nextStepTitle"], "Upload remaining 4 files");
+        let srvs = gt["servers"].as_array().expect("servers array");
+        assert_eq!(srvs.len(), 2);
+        let s1 = srvs.iter().find(|s| s["name"] == "rebound-mcp").expect("rebound-mcp server");
+        let s2 = srvs.iter().find(|s| s["name"] == "other-kit").expect("other-kit server");
+        assert_eq!(s1["nextStepTitle"], "Upload remaining 4 files");
+        assert_eq!(s1["sessionTitles"][0], "Debug AI Studio Bridge");
+        assert_eq!(s2["hasPlan"], false);
+        assert_eq!(s2["nextStepTitle"], "");
+        assert_eq!(s2["sessionTitles"][0], "Menage et kit");
     }
 
     #[test]

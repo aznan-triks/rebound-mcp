@@ -1,0 +1,42 @@
+# Dependencies and build artifacts
+node_modules/
+rust/target/
+*.pdb
+
+# Logs, backups, temporary files
+*.log
+*.err
+*.bak
+*.ouverture
+*.tmp
+*~
+
+# Local secrets and machine settings
+.env
+.env.*
+*.key
+*.pem
+
+# Generated (refreshed by hook)
+KANBAN.md
+
+# Windows shortcuts (machine-specific)
+*.lnk
+anciens-raccourcis/
+
+# Windows stray files
+nul
+Thumbs.db
+desktop.ini
+%BASE%/
+Microsoft/
+# Stray data files with malformed paths
+/*.json
+!/package.json
+!/publish.json
+!/kanban.json
+!/regressions.json
+
+# Drafts (vault rule: plans and audits kept out of git)
+PLAN-*.md
+AUDIT-*.md

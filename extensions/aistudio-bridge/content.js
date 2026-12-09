@@ -1,0 +1,3138 @@
+/* global chrome, ReboundProtocol */
+(function () {
+  'use strict';
+
+  const BRIDGE_VERSION = '3.29.1';
+  const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
+  const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
+  if (docRoot && docRoot.dataset) {
+    const existingOwner = docRoot.dataset.reboundAistudioOwner || '';
+    const existingTransport = docRoot.dataset.reboundAistudioTransport || '';
+    const existingVersion = docRoot.dataset.reboundAistudioVersion || '';
+    if (existingOwner && document.getElementById('rebound-aistudio-host')) {
+      // Direct CDP always takes precedence over the browser extension on the same tab to prevent duplicate execution.
+      if (existingTransport === 'cdp' && transportKind !== 'cdp') return;
+      if (existingTransport === transportKind && existingVersion === BRIDGE_VERSION) return;
+    }
+  }
+  if (
+    window.__reboundAiStudioBridgeLoaded &&
+    window.__reboundAiStudioBridgeVersion === BRIDGE_VERSION &&
+    window.__reboundAiStudioBridgeTransport === transportKind
+  ) {
+    return;
+  }
+  if (typeof window.__reboundAiStudioBridgeUnmount === 'function') {
+    try { window.__reboundAiStudioBridgeUnmount(); } catch { /* ignore */ }
+  }
+
+  const P = window.ReboundProtocol;
+  const PWR = window.ReboundAiStudioPower || null;
+  if (!P) return;
+
+  const instanceId = `as_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+  try {
+    document.dispatchEvent(new CustomEvent('rebound-aistudio-takeover', {
+      detail: { instanceId, transport: transportKind, version: BRIDGE_VERSION },
+    }));
+  } catch { /* ignore */ }
+  if (docRoot && docRoot.dataset) {
+    docRoot.dataset.reboundAistudioOwner = instanceId;
+    docRoot.dataset.reboundAistudioTransport = transportKind;
+    docRoot.dataset.reboundAistudioVersion = BRIDGE_VERSION;
+  }
+  window.__reboundAiStudioBridgeLoaded = true;
+  window.__reboundAiStudioBridgeVersion = BRIDGE_VERSION;
+  window.__reboundAiStudioBridgeTransport = transportKind;
+
+  let dead = false;
+  function isOwnerActive() {
+    if (dead) return false;
+    if (docRoot && docRoot.dataset && docRoot.dataset.reboundAistudioOwner && docRoot.dataset.reboundAistudioOwner !== instanceId) {
+      return false;
+    }
+    return true;
+  }
+
+  let bridgeState = {
+    projects: [],
+    settings: { mode: 'full_auto', autoInject: false, maxConsecutiveTurns: 25, turnDelayMs: 120 },
+    systemPrompt: '',
+    instructionConfig: null,
+    stateVersion: '',
+  };
+
+  let drawerOpen = false;
+  let executing = false;
+  let aborted = false;
+  let consecutiveAutoTurns = 0;
+  let consecutiveSmoothTurns = 0;
+  let activeProfileId = '';
+  let currentThinkingLevel = 'medium';
+  let autoPilotEnabled = true;
+  let dynamicThinkingEnabled = true;
+  let lastAutoThinkingTurn = -99;
+  let lastOutputLength = 0;
+  let liveTelemetry = { promptTokens: 0, outputTokens: 0, thoughtsTokens: 0, totalTokens: 0, contextWindow: 1048576, finishReason: '', model: '' };
+  let lastReportedTelemetryAt = 0;
+  let swarmTasksText = '';
+  let swarmUseWorktrees = true;
+  let swarmOpenCompare = true;
+  let lastUrl = location.href;
+  let lastSyncedChatTitle = '';
+  let lastTitleCheckAt = 0;
+  let pendingManual = null; // { calls, turnId, turnSig }
+  let activityLog = [];
+  let lastInjection = { url: '', configKey: '', profileName: '', projects: [], action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
+  let injectingNow = false;
+  let injectAttemptsForUrl = 0;
+  let lastStateRefreshAt = 0;
+  let refreshInFlight = null;
+
+  const PRESET_SEL_STORAGE_KEY = 'rebound_aistudio_preset_projects_v1';
+  const PRESET_SEL_TAB_KEY = 'rebound_aistudio_tab_preset_v1';
+  const PROFILE_TAB_KEY = 'rebound_aistudio_tab_profile_v1';
+  const AUTOPILOT_TAB_KEY = 'rebound_aistudio_tab_autopilot_v1';
+  let selectedProjectIds = null; // null = default to all connected; Set<string> = explicit user subset
+  let userClearedSelection = false;
+
+  function loadSavedPresetSelection() {
+    try {
+      // Per-tab sessionStorage takes precedence so concurrent AI Studio tabs can target different projects independently.
+      const tabRaw = sessionStorage.getItem(PRESET_SEL_TAB_KEY);
+      const raw = tabRaw || localStorage.getItem(PRESET_SEL_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.ids)) {
+          selectedProjectIds = new Set(parsed.ids.map(String));
+          userClearedSelection = Boolean(parsed.cleared);
+        }
+      }
+      const savedProf = sessionStorage.getItem(PROFILE_TAB_KEY);
+      if (savedProf) {
+        activeProfileId = savedProf;
+        const pObj = PWR && typeof PWR.getAgentProfile === 'function' ? PWR.getAgentProfile(savedProf) : null;
+        if (pObj && pObj.thinking) currentThinkingLevel = pObj.thinking;
+      }
+      const savedAutoPilot = sessionStorage.getItem(AUTOPILOT_TAB_KEY);
+      if (savedAutoPilot === '0') {
+        autoPilotEnabled = false;
+        dynamicThinkingEnabled = false;
+      } else if (savedAutoPilot === '1') {
+        autoPilotEnabled = true;
+        dynamicThinkingEnabled = true;
+      }
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+
+  function savePresetSelection() {
+    try {
+      if (selectedProjectIds == null) {
+        sessionStorage.removeItem(PRESET_SEL_TAB_KEY);
+        localStorage.removeItem(PRESET_SEL_STORAGE_KEY);
+      } else {
+        const serialized = JSON.stringify({
+          ids: [...selectedProjectIds],
+          cleared: userClearedSelection,
+        });
+        sessionStorage.setItem(PRESET_SEL_TAB_KEY, serialized);
+        localStorage.setItem(PRESET_SEL_STORAGE_KEY, serialized);
+      }
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+
+  loadSavedPresetSelection();
+
+  // Track already-seen / already-executed model turn signatures so history never replays.
+  const seenTurnSignatures = new Set();
+  const textStability = new Map(); // turnKey -> { text, since }
+  let lastProcessedTurnEl = null;
+  let lastProcessedRaw = '';
+  let runawayStoppedTurn = -1;
+  let scanTimer = null;
+  let stabilityTimer = null;
+
+  function sendBg(msg) {
+    if (typeof window.__reboundCdpSend === 'function') {
+      return Promise.resolve(window.__reboundCdpSend(msg)).catch(err => ({
+        ok: false,
+        error: err && err.message ? err.message : String(err),
+      }));
+    }
+    return new Promise(resolve => {
+      try {
+        chrome.runtime.sendMessage(msg, resp => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message });
+            return;
+          }
+          resolve(resp || { ok: false, error: 'Empty response' });
+        });
+      } catch (err) {
+        resolve({ ok: false, error: err && err.message ? err.message : String(err) });
+      }
+    });
+  }
+
+  function addLog(entry) {
+    activityLog.unshift(Object.assign({ ts: new Date().toLocaleTimeString() }, entry));
+    if (activityLog.length > 20) activityLog.length = 20;
+    renderUI();
+  }
+
+  function bgSleep(ms) {
+    const wait = Math.max(0, Number(ms) || 0);
+    if (
+      wait > 0 &&
+      typeof document !== 'undefined' &&
+      document.hidden &&
+      typeof window !== 'undefined' &&
+      typeof window.__reboundCdpSend === 'function'
+    ) {
+      return new Promise(resolve => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(fallback);
+          resolve();
+        };
+        const fallback = setTimeout(finish, wait + 1500);
+        Promise.resolve(window.__reboundCdpSend({ type: 'SLEEP_MS', ms: wait }))
+          .then(finish, finish);
+      });
+    }
+    return new Promise(resolve => setTimeout(resolve, wait));
+  }
+
+  // ---- AI Studio DOM Adapters (multi-strategy, resilient to Angular updates) ----
+
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.closest && el.closest('[hidden]')) return false;
+    const minimized = typeof document !== 'undefined' &&
+      document.hidden &&
+      typeof window !== 'undefined' &&
+      (window.innerWidth === 0 || window.innerHeight === 0);
+    if (!minimized) {
+      if (el.getClientRects().length === 0) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return false;
+    }
+    const style = getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+  }
+
+  function isButtonDisabled(btn) {
+    if (!btn) return true;
+    return Boolean(
+      btn.disabled ||
+      btn.getAttribute('aria-disabled') === 'true' ||
+      btn.classList.contains('disabled') ||
+      btn.classList.contains('mat-mdc-button-disabled')
+    );
+  }
+
+  function cleanButtonText(btn) {
+    if (!btn) return '';
+    const clone = btn.cloneNode(true);
+    clone.querySelectorAll('mat-icon, .material-symbols-outlined, .material-icons, .google-symbols').forEach(n => n.remove());
+    return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  const STOP_BTN_SELECTORS = [
+    'ms-run-button button.stoppable',
+    'ms-run-button button[aria-label*="Stop" i]',
+    'ms-run-button button[aria-label*="Arr\u00eat" i]',
+    'ms-run-button button[aria-label*="Arret" i]',
+    '.run-button.stoppable',
+    'button[aria-label*="Stop generating" i]',
+    'button[aria-label*="Arr\u00eater" i]',
+    'button[aria-label*="Cancel" i][class*="run"]',
+    'button[aria-label*="Annuler" i][class*="run"]',
+    'button[mattooltip*="Stop" i]',
+    'button[mattooltip*="Arr\u00eat" i]',
+    'button[aria-label="Stop"]',
+  ];
+
+  const NON_COMPOSER_ANCESTOR = '#rebound-aistudio-host, ms-chat-turn, .chat-turn-container, ms-system-instructions, [class*="system-instruction"], mat-dialog-container, header, nav, aside, ms-right-side-panel, [class*="run-settings"], [class*="right-panel"]';
+
+  function findStopButton() {
+    for (const sel of STOP_BTN_SELECTORS) {
+      const candidates = document.querySelectorAll(sel);
+      for (const btn of candidates) {
+        if (!isVisible(btn)) continue;
+        if (btn.closest('#rebound-aistudio-host, ms-chat-turn, .chat-turn-container, mat-dialog-container, audio, video')) continue;
+        return btn;
+      }
+    }
+    const runBtns = document.querySelectorAll('ms-run-button button, button.run-button');
+    for (const runBtn of runBtns) {
+      if (!isVisible(runBtn) || runBtn.closest(NON_COMPOSER_ANCESTOR)) continue;
+      const rawLbl = `${runBtn.getAttribute('aria-label') || ''} ${cleanButtonText(runBtn)}`.trim();
+      const asciiLbl = rawLbl.normalize ? rawLbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : rawLbl;
+      if (/\b(stop|arreter|arret|cancel|annuler)\b/i.test(asciiLbl)) return runBtn;
+      const iconTxt = (runBtn.querySelector('mat-icon, .material-symbols-outlined, .material-icons')?.textContent || '').trim();
+      if (/^stop(_circle)?$/i.test(iconTxt)) return runBtn;
+    }
+    return null;
+  }
+
+  function isGenerating() {
+    return Boolean(findStopButton());
+  }
+
+  function findModelTurns() {
+    const strategies = [
+      () => [...document.querySelectorAll('ms-chat-turn[data-turn-role="Model"], ms-chat-turn[data-turn-role="model"]')],
+      () => [...document.querySelectorAll('.chat-turn-container.model')],
+      () => [...document.querySelectorAll('ms-chat-turn')].filter(el => {
+        if (el.querySelector('.model-prompt-container, [data-turn-role="Model"], [data-turn-role="model"]')) return true;
+        const role = (el.getAttribute('data-turn-role') || '').toLowerCase();
+        return role === 'model' || role === 'assistant';
+      }),
+      () => [...document.querySelectorAll('[data-turn-role="Model"], [data-turn-role="model"]')],
+    ];
+    for (const fn of strategies) {
+      const found = fn().filter(el => el && el.isConnected);
+      if (found.length) return found;
+    }
+    return [];
+  }
+
+  const STRIP_TURN_CHROME_QUERY = [
+    'ms-thought-chunk',
+    '.thought-container',
+    '.thinking-container',
+    '[class*="thought-panel"]',
+    '[class*="thought-chunk"]',
+    '[aria-label*="Thought" i]',
+    '[aria-label*="R\u00e9flexion" i]',
+    '[aria-label*="Pens\u00e9e" i]',
+    'ms-code-block .code-block-header',
+    'ms-code-block header',
+    '[class*="code-block-header"]',
+    '[class*="code-header"]',
+    '[class*="code-block-language"]',
+    '.code-block-decoration',
+    '.mat-mdc-button-touch-target',
+    '.material-symbols-outlined',
+    '.material-icons',
+    'mat-icon',
+    'button',
+    '.turn-footer',
+    'ms-turn-actions',
+  ].join(', ');
+
+  function extractCleanTurnText(turnEl) {
+    if (!turnEl) return '';
+    // Clone and strip Gemini thinking/thought blocks and code-block UI chrome so draft calls or icons never leak.
+    const clone = turnEl.cloneNode(true);
+    clone.querySelectorAll(STRIP_TURN_CHROME_QUERY).forEach(n => n.remove());
+    clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+    clone.querySelectorAll('pre').forEach(pre => {
+      if (pre.parentNode) {
+        pre.parentNode.insertBefore(document.createTextNode('\n'), pre);
+        pre.parentNode.insertBefore(document.createTextNode('\n'), pre.nextSibling);
+      }
+    });
+    return (clone.textContent || '').trim();
+  }
+
+  function findPromptInput() {
+    const selectors = [
+      'ms-prompt-input-wrapper textarea',
+      'ms-autosize-textarea textarea',
+      'footer textarea',
+      'textarea[aria-label*="Type something" i]',
+      'textarea[aria-label*="Start typing" i]',
+      'textarea[aria-label*="prompt" i]',
+      'textarea[placeholder*="Type something" i]',
+      'textarea[placeholder*="Start typing" i]',
+      'textarea[placeholder*="Ask" i]',
+      'div[contenteditable="true"][role="textbox"]',
+    ];
+    for (const sel of selectors) {
+      const els = [...document.querySelectorAll(sel)].filter(isVisible);
+      // Skip system instructions textarea when searching for the main chat box
+      const match = els.find(el => !el.closest('ms-system-instructions, [class*="system-instruction"]'));
+      if (match) return match;
+    }
+    return null;
+  }
+
+  const COMPOSER_RUN_SELECTORS = [
+    'ms-run-button button',
+    'button.run-button',
+    'button[aria-label="Run"]',
+    'button[aria-label="Ex\u00e9cuter"]',
+    'button[aria-label^="Run " i]',
+    'button[aria-label^="Run(" i]',
+    'button[aria-label^="Ex\u00e9cuter " i]',
+    'button[type="submit"]',
+  ];
+
+  const GLOBAL_RUN_SELECTORS = [
+    'ms-run-button button',
+    'button.run-button',
+    'button[aria-label="Run"]',
+    'button[aria-label="Ex\u00e9cuter"]',
+    'button[aria-label^="Run " i]',
+    'button[aria-label^="Run(" i]',
+    'button[aria-label^="Ex\u00e9cuter " i]',
+  ];
+
+  function isValidComposerRunButton(btn) {
+    if (!btn || !isVisible(btn) || isButtonDisabled(btn)) return false;
+    if (btn.classList.contains('stoppable')) return false;
+    if (btn.closest(NON_COMPOSER_ANCESTOR)) return false;
+    const iconTxt = (btn.querySelector('mat-icon, .material-symbols-outlined, .material-icons')?.textContent || '').trim();
+    if (/^(stop|stop_circle|refresh|replay|restart_alt|autorenew|settings|tune)$/i.test(iconTxt)) return false;
+    const meta = [
+      btn.getAttribute('aria-label') || '',
+      btn.getAttribute('mattooltip') || '',
+      btn.getAttribute('title') || '',
+      cleanButtonText(btn),
+    ].join(' ');
+    if (typeof P.isDisallowedRunButtonMeta === 'function' && P.isDisallowedRunButtonMeta(meta)) {
+      return false;
+    }
+    return true;
+  }
+
+  function findRunButton(inputEl) {
+    // 1. Prefer Run button inside the active composer container (strict priority order, never DOM-order merged).
+    const composerRoot = inputEl && inputEl.closest
+      ? inputEl.closest('ms-prompt-input-wrapper, ms-prompt-box, footer, form')
+      : null;
+    if (composerRoot) {
+      for (const sel of COMPOSER_RUN_SELECTORS) {
+        for (const btn of composerRoot.querySelectorAll(sel)) {
+          if (isValidComposerRunButton(btn)) return btn;
+        }
+      }
+    }
+    // 2. Document-wide fallback in strict priority order, strictly excluding chat turns ("Rerun") and sidebars ("Run settings").
+    for (const sel of GLOBAL_RUN_SELECTORS) {
+      for (const btn of document.querySelectorAll(sel)) {
+        if (isValidComposerRunButton(btn)) return btn;
+      }
+    }
+    return null;
+  }
+
+  function setNativeInputValue(el, value) {
+    if (!el) return false;
+    el.focus();
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      const proto = el.tagName === 'TEXTAREA'
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) {
+        desc.set.call(el, value);
+      } else {
+        el.value = value;
+      }
+      try {
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+      } catch {
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }
+    if (el.isContentEditable) {
+      el.textContent = value;
+      try {
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
+      } catch {
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function getConnectedProjects() {
+    return (bridgeState.projects || []).filter(p => p && p.enabled !== false && p.connected);
+  }
+
+  function getSelectedPresetProjects() {
+    const connected = getConnectedProjects();
+    if (!connected.length) return [];
+    if (selectedProjectIds == null) return connected;
+    if (typeof P.filterSelectedProjects === 'function') {
+      const filtered = P.filterSelectedProjects(connected, selectedProjectIds);
+      if (!filtered.length && !userClearedSelection && selectedProjectIds.size > 0) {
+        // Previously selected projects are no longer running; gracefully fall back to all connected.
+        selectedProjectIds = null;
+        savePresetSelection();
+        return connected;
+      }
+      return filtered;
+    }
+    return connected.filter(p => selectedProjectIds.has(p.id));
+  }
+
+  function getTargetInstructionBundle() {
+    const selected = getSelectedPresetProjects();
+    const emptyCfg = { key: '', profileName: '', exactName: '', legacyName: '', projects: [], readOnly: false };
+    if (!selected.length) {
+      return { projects: [], config: emptyCfg, prompt: '', toolCount: 0 };
+    }
+    const toolsByProject = bridgeState.toolsByProject || {};
+    const instructionsByProject = bridgeState.instructionsByProject || {};
+    const hasToolsMap = Object.keys(toolsByProject).length > 0;
+    const allConnected = getConnectedProjects();
+    const isFullSet = selected.length === allConnected.length;
+
+    let config = emptyCfg;
+    if (typeof P.buildInstructionConfig === 'function') {
+      config = P.buildInstructionConfig({
+        projects: selected,
+        toolsByProject,
+        instructionsByProject,
+      });
+    } else if (isFullSet && bridgeState.instructionConfig && bridgeState.instructionConfig.key) {
+      config = bridgeState.instructionConfig;
+    } else {
+      const nm = selected[0] ? String(selected[0].name || '').trim() : '';
+      config = { key: nm, profileName: nm ? 'Rebound · ' + nm : '', exactName: nm, legacyName: nm, projects: selected, readOnly: false };
+    }
+
+    let prompt = '';
+    if (hasToolsMap && typeof P.buildSystemInstructions === 'function') {
+      prompt = P.buildSystemInstructions({
+        projects: selected,
+        toolsByProject,
+        instructionsByProject,
+      });
+    } else if (isFullSet && bridgeState.systemPrompt) {
+      prompt = bridgeState.systemPrompt;
+    } else if (typeof P.buildSystemInstructions === 'function') {
+      prompt = P.buildSystemInstructions({
+        projects: selected,
+        toolsByProject,
+        instructionsByProject,
+      });
+    }
+
+    const toolCount = selected.reduce((acc, p) => {
+      const arr = Array.isArray(toolsByProject[p.id]) ? toolsByProject[p.id] : null;
+      return acc + (arr ? arr.length : Number(p.toolCount || 0));
+    }, 0);
+
+    return { projects: selected, config, prompt, toolCount };
+  }
+
+  function getTargetInstructionConfig() {
+    return getTargetInstructionBundle().config;
+  }
+
+  function inspectAiStudioDomState() {
+    const ta = findSystemInstructionsTextarea();
+    const panel = findSystemInstructionsPanel(ta);
+    const panelOpen = Boolean(ta || panel);
+    const currentName = readCurrentInstructionProfileName(panel);
+    const visibleSavedNames = panel
+      ? findVisibleSavedInstructionItems(panel)
+          .map(el => String(el.innerText || el.textContent || '').split(/\r?\n/)[0].trim())
+          .filter(Boolean)
+      : [];
+    const hasProfileUi = Boolean(
+      panel && (findProfileSelector(panel) || findProfileNameInput(panel) || visibleSavedNames.length)
+    );
+    return {
+      panelOpen,
+      hasProfileUi,
+      currentText: ta ? String(ta.value || '') : '',
+      currentName,
+      visibleSavedNames,
+    };
+  }
+
+  function getInstructionStatus(targetConfig) {
+    if (!targetConfig || !targetConfig.key) return 'empty';
+    const ta = findSystemInstructionsTextarea();
+    if (ta) {
+      const panel = findSystemInstructionsPanel(ta);
+      const curName = readCurrentInstructionProfileName(panel);
+      if (typeof P.doesInstructionMatchConfig === 'function') {
+        const m = P.doesInstructionMatchConfig(ta.value || '', curName, targetConfig);
+        if (m.matches) return 'synced';
+        if (m.hasReboundBlock) return 'outdated';
+      }
+    }
+    if (lastInjection.url === location.href && lastInjection.configKey) {
+      return lastInjection.configKey === targetConfig.key ? 'synced' : 'outdated';
+    }
+    return 'not_injected';
+  }
+
+  function findSystemInstructionsTextarea() {
+    const selectors = [
+      'ms-system-instructions textarea',
+      'textarea[aria-label*="System instructions" i]',
+      'textarea[aria-label*="Instructions syst" i]',
+      'textarea[placeholder*="Optional tone and style" i]',
+      'textarea[placeholder*="system instruction" i]',
+      'textarea[placeholder*="instructions syst" i]',
+      '[class*="system-instruction"] textarea',
+      'mat-dialog-container textarea[aria-label*="System" i]',
+      'mat-dialog-container textarea',
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el && isVisible(el)) return el;
+    }
+    return null;
+  }
+
+  function findSystemInstructionsPanel(ta) {
+    if (ta) {
+      const ancestor = ta.closest(
+        'mat-dialog-container, ms-system-instructions-panel, ms-system-instructions, [class*="system-instruction"], .cdk-overlay-pane'
+      );
+      if (ancestor && isVisible(ancestor)) return ancestor;
+    }
+    const candidates = [
+      'mat-dialog-container',
+      'ms-system-instructions-panel',
+      'ms-system-instructions',
+      '[class*="system-instruction"]',
+    ];
+    for (const sel of candidates) {
+      const el = document.querySelector(sel);
+      if (el && isVisible(el)) return el;
+    }
+    return null;
+  }
+
+  function findProfileNameInput(root) {
+    if (!root) return null;
+    const inputs = [...root.querySelectorAll('input')].filter(el => {
+      if (!isVisible(el) || el.disabled || el.readOnly) return false;
+      const tp = (el.getAttribute('type') || 'text').toLowerCase();
+      if (!['text', 'search', ''].includes(tp)) return false;
+      const meta = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.name || '') + ' ' + (el.id || '');
+      if (/\b(search|recherch|filter|filtr)\b/i.test(meta)) return false;
+      return true;
+    });
+    if (!inputs.length) return null;
+    const priority = inputs.find(el => {
+      const meta = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.name || '') + ' ' + (el.className || '');
+      return /(name|title|nom|titre|profile|profil|preset|instruction)/i.test(meta);
+    });
+    return priority || (inputs.length === 1 ? inputs[0] : null);
+  }
+
+  function findProfileSelector(panelRoot) {
+    if (!panelRoot) return null;
+    return [...panelRoot.querySelectorAll('mat-select, [role="combobox"], button[aria-haspopup="listbox"], button[aria-haspopup="menu"], button')].find(el => {
+      if (!isVisible(el) || el.disabled) return false;
+      const meta = el.tagName + ' ' + (el.className || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.innerText || el.textContent || '');
+      if (/\b(close|fermer|delete|supprimer|cancel|annuler|save|enregistrer|copy|copier|create|creer|new|nouveau|nouvelle)\b/i.test(meta)) return false;
+      if (el.tagName === 'MAT-SELECT' || el.getAttribute('role') === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') {
+        return true;
+      }
+      return /(preset|profile|profil|saved instruction|select instruction|choose instruction|default instruction|par d[e\u00e9]faut)/i.test(meta);
+    }) || null;
+  }
+
+  function findVisibleSavedInstructionItems(panelRoot) {
+    if (!panelRoot) return [];
+    const sel = 'mat-list-item, [role="option"], [role="listitem"], [class*="instruction-item"], [class*="saved-instruction"]';
+    return [...panelRoot.querySelectorAll(sel)].filter(el => isVisible(el) && !el.closest('textarea'));
+  }
+
+  function readCurrentInstructionProfileName(panelRoot) {
+    if (!panelRoot) return '';
+    const nameInput = findProfileNameInput(panelRoot);
+    if (nameInput && String(nameInput.value || '').trim()) {
+      return String(nameInput.value || '').trim();
+    }
+    const sel = findProfileSelector(panelRoot);
+    if (sel) {
+      const raw = String(sel.innerText || sel.textContent || '').trim();
+      const firstLine = raw.split(/\r?\n/)[0] || '';
+      if (firstLine && !/^(select|choose|default|none|aucun|par d)/i.test(firstLine)) {
+        return firstLine.trim();
+      }
+    }
+    return '';
+  }
+
+  function findSaveProfileButton(root) {
+    const scopes = [root, ...document.querySelectorAll('mat-dialog-container, .cdk-overlay-pane')].filter(Boolean);
+    for (const scope of scopes) {
+      const btns = [...scope.querySelectorAll('button:not([disabled]), [role="button"]:not([aria-disabled="true"])')].filter(isVisible);
+      const hit = btns.find(b => {
+        const raw = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || b.textContent || '')).trim();
+        const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+        if (/\b(cancel|annuler|close|fermer|delete|supprimer|reset)\b/i.test(ascii)) return false;
+        return /\b(save|enregistrer|sauvegarder|apply|appliquer|done|valider)\b/i.test(ascii);
+      });
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function itemMatchesCandidateName(el, candidateNames) {
+    const raw = String((el && (el.innerText || el.textContent)) || '').trim();
+    if (!raw) return '';
+    const firstLine = raw.split(/\r?\n/)[0].trim().toLowerCase();
+    const fullNorm = raw.replace(/\s+/g, ' ').trim().toLowerCase();
+    for (const cand of candidateNames) {
+      const c = String(cand || '').trim().toLowerCase();
+      if (!c) continue;
+      if (firstLine === c || fullNorm === c) return cand;
+    }
+    return '';
+  }
+
+  async function selectSavedInstructionByName(panelRoot, candidateNames) {
+    const cleanCandidates = (candidateNames || []).filter(Boolean);
+    if (!panelRoot || !cleanCandidates.length) return { found: false, matchedName: '', hadUi: false };
+
+    const inlineItems = findVisibleSavedInstructionItems(panelRoot);
+    if (inlineItems.length) {
+      for (const item of inlineItems) {
+        const hit = itemMatchesCandidateName(item, cleanCandidates);
+        if (hit) {
+          item.click();
+          await new Promise(r => setTimeout(r, 300));
+          return { found: true, matchedName: hit, hadUi: true };
+        }
+      }
+    }
+
+    const selectorEl = findProfileSelector(panelRoot);
+    if (!selectorEl) {
+      return { found: false, matchedName: '', hadUi: inlineItems.length > 0 };
+    }
+    selectorEl.click();
+    await new Promise(r => setTimeout(r, 280));
+    const overlayItems = [...document.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')].filter(isVisible);
+    for (const item of overlayItems) {
+      const hit = itemMatchesCandidateName(item, cleanCandidates);
+      if (hit) {
+        item.click();
+        await new Promise(r => setTimeout(r, 300));
+        return { found: true, matchedName: hit, hadUi: true };
+      }
+    }
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+    await new Promise(r => setTimeout(r, 150));
+    return { found: false, matchedName: '', hadUi: true };
+  }
+
+  async function clickCreateNewInstruction(panelRoot) {
+    if (!panelRoot) return false;
+    const isCreateText = raw => {
+      const ascii = String(raw || '').normalize ? String(raw || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '') : String(raw || '');
+      return /(create new|new instruction|new preset|new profile|nouvelle instruction|nouveau profil|creer un profil|creer|add instruction|save as|enregistrer sous)/i.test(ascii);
+    };
+
+    const directBtn = [...panelRoot.querySelectorAll('button:not([disabled]), [role="button"]')].filter(isVisible).find(b => {
+      const raw = (b.getAttribute('aria-label') || '') + ' ' + (b.innerText || b.textContent || '');
+      return isCreateText(raw);
+    });
+    if (directBtn) {
+      directBtn.click();
+      await new Promise(r => setTimeout(r, 320));
+      return true;
+    }
+
+    const selectorEl = findProfileSelector(panelRoot);
+    if (!selectorEl) return false;
+    selectorEl.click();
+    await new Promise(r => setTimeout(r, 280));
+    const overlayItems = [...document.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')].filter(isVisible);
+    const createOpt = overlayItems.find(it => {
+      const raw = (it.getAttribute('aria-label') || '') + ' ' + (it.innerText || it.textContent || '');
+      const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+      return /\b(create|creer|new|nouveau|nouvelle|add|ajouter)\b/i.test(ascii);
+    });
+    if (createOpt) {
+      createOpt.click();
+      await new Promise(r => setTimeout(r, 320));
+      return true;
+    }
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+    await new Promise(r => setTimeout(r, 150));
+    return false;
+  }
+
+  async function refreshBridgeState(force) {
+    const now = Date.now();
+    if (!force && now - lastStateRefreshAt < 4000) return bridgeState;
+    if (refreshInFlight && !force) return refreshInFlight;
+    lastStateRefreshAt = now;
+    const req = {
+      type: force ? 'CONNECT_ALL' : 'GET_STATE',
+      autoConnect: true,
+    };
+    if (!force && bridgeState.stateVersion) {
+      req.knownVersion = bridgeState.stateVersion;
+    }
+    const p = sendBg(req).then(r => {
+      if (r && r.unchanged) {
+        return bridgeState;
+      }
+      if (r && r.state) {
+        bridgeState = r.state;
+        renderUI();
+      }
+      return bridgeState;
+    }).finally(() => {
+      if (refreshInFlight === p) refreshInFlight = null;
+    });
+    refreshInFlight = p;
+    return p;
+  }
+
+  async function injectSystemInstructions(silentOrOpts) {
+    const opts = typeof silentOrOpts === 'object' && silentOrOpts !== null
+      ? silentOrOpts
+      : { silent: Boolean(silentOrOpts), forceNew: false };
+    const silent = Boolean(opts.silent);
+    const forceNew = Boolean(opts.forceNew);
+
+    if (!silent) {
+      await refreshBridgeState(false);
+    }
+    const bundle = getTargetInstructionBundle();
+    const targetConfig = bundle.config;
+    const targetPrompt = bundle.prompt;
+    if (!targetPrompt || !bundle.projects.length) {
+      if (!silent) {
+        const msg = getConnectedProjects().length
+          ? 'Select at least one project in the Rebound menu before injecting.'
+          : 'Start at least one active project in rebound-mcp first.';
+        showToast(msg, true);
+      }
+      return false;
+    }
+    const desiredProfile = targetConfig.profileName;
+
+    let ta = findSystemInstructionsTextarea();
+    let openedPanel = false;
+    if (!ta) {
+      const toggleSelectors = [
+        'button[aria-label*="System instructions" i]',
+        'button[aria-label*="Instructions syst" i]',
+        'ms-system-instructions button',
+        '[data-test-id*="system-instruction" i]',
+        'button.system-instructions-card',
+      ];
+      for (const sel of toggleSelectors) {
+        const btn = document.querySelector(sel);
+        if (btn && isVisible(btn)) {
+          btn.click();
+          openedPanel = true;
+          break;
+        }
+      }
+      if (!openedPanel) {
+        const allBtns = [...document.querySelectorAll('button, [role="button"]')].filter(isVisible);
+        const hit = allBtns.find(b => /system instructions|instructions syst/i.test((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')));
+        if (hit) {
+          hit.click();
+          openedPanel = true;
+        }
+      }
+      if (openedPanel) {
+        await new Promise(r => setTimeout(r, 380));
+        ta = findSystemInstructionsTextarea();
+      }
+    }
+
+    let panelRoot = findSystemInstructionsPanel(ta);
+    if (!ta && !panelRoot) {
+      if (!silent) {
+        try {
+          await navigator.clipboard.writeText(targetPrompt);
+          showToast('System Instructions panel not found: copied instructions to clipboard.', false);
+        } catch {
+          showToast('Open System Instructions in AI Studio, then click Inject.', true);
+        }
+      }
+      return false;
+    }
+
+    const hasProfileUi = Boolean(
+      panelRoot && (findProfileSelector(panelRoot) || findProfileNameInput(panelRoot) || findVisibleSavedInstructionItems(panelRoot).length)
+    );
+    const currentName = readCurrentInstructionProfileName(panelRoot);
+    const currentMatch = typeof P.doesInstructionMatchConfig === 'function'
+      ? P.doesInstructionMatchConfig(ta ? ta.value : '', currentName, targetConfig)
+      : { matches: false, reason: 'empty', hasReboundBlock: Boolean(ta && (ta.value || '').includes(P.MARKER_START)) };
+
+    let action = 'injected';
+    let chosenName = desiredProfile;
+    let writeFresh = false;
+
+    if (forceNew) {
+      if (hasProfileUi) {
+        const created = await clickCreateNewInstruction(panelRoot);
+        ta = findSystemInstructionsTextarea() || ta;
+        panelRoot = findSystemInstructionsPanel(ta) || panelRoot;
+        if (created) {
+          action = 'created';
+          writeFresh = true;
+        } else if (currentMatch.reason === 'empty') {
+          action = 'created';
+          writeFresh = true;
+        } else {
+          if (!silent) {
+            try { await navigator.clipboard.writeText(targetPrompt); } catch {}
+            showToast('Could not trigger New instructions in AI Studio (existing profile preserved). Copied to clipboard.', true);
+          }
+          return false;
+        }
+      } else {
+        action = 'created';
+        writeFresh = true;
+      }
+    } else if (currentMatch.matches) {
+      action = 'updated';
+      chosenName = desiredProfile || currentName;
+    } else if (hasProfileUi) {
+      const primaryNames = [targetConfig.profileName, targetConfig.exactName, targetConfig.legacyName].filter(Boolean);
+      const selRes = await selectSavedInstructionByName(panelRoot, primaryNames);
+      ta = findSystemInstructionsTextarea() || ta;
+      panelRoot = findSystemInstructionsPanel(ta) || panelRoot;
+
+      if (selRes.found) {
+        const afterName = readCurrentInstructionProfileName(panelRoot) || selRes.matchedName;
+        const afterMatch = typeof P.doesInstructionMatchConfig === 'function'
+          ? P.doesInstructionMatchConfig(ta ? ta.value : '', afterName, targetConfig)
+          : { matches: true, reason: 'profile_name' };
+        if (afterMatch.matches) {
+          action = 'updated';
+          chosenName = targetConfig.profileName;
+        } else {
+          // Existing profile shares the base name but belongs to a different exact config: match exactName or create new.
+          const exactRes = targetConfig.exactName && targetConfig.exactName !== selRes.matchedName
+            ? await selectSavedInstructionByName(panelRoot, [targetConfig.exactName])
+            : { found: false };
+          ta = findSystemInstructionsTextarea() || ta;
+          panelRoot = findSystemInstructionsPanel(ta) || panelRoot;
+          if (exactRes.found) {
+            action = 'updated';
+            chosenName = targetConfig.exactName;
+          } else {
+            const created = await clickCreateNewInstruction(panelRoot);
+            ta = findSystemInstructionsTextarea() || ta;
+            panelRoot = findSystemInstructionsPanel(ta) || panelRoot;
+            if (!created) {
+              if (!silent) {
+                try { await navigator.clipboard.writeText(targetPrompt); } catch {}
+                showToast('Existing instructions belong to another config and were preserved. New instructions copied to clipboard.', true);
+              }
+              return false;
+            }
+            action = 'created';
+            chosenName = targetConfig.exactName || desiredProfile;
+            writeFresh = true;
+          }
+        }
+      } else if (currentMatch.reason === 'empty') {
+        action = 'created';
+        writeFresh = true;
+      } else {
+        const created = await clickCreateNewInstruction(panelRoot);
+        ta = findSystemInstructionsTextarea() || ta;
+        panelRoot = findSystemInstructionsPanel(ta) || panelRoot;
+        if (!created) {
+          if (!silent) {
+            try { await navigator.clipboard.writeText(targetPrompt); } catch {}
+            const label = currentName ? ' (' + currentName + ')' : '';
+            showToast('Existing instructions' + label + ' preserved. Click + New in AI Studio and paste (copied to clipboard).', true);
+          }
+          return false;
+        }
+        action = 'created';
+        writeFresh = true;
+      }
+    } else {
+      action = currentMatch.hasReboundBlock ? 'updated' : 'injected';
+    }
+
+    if (!ta) {
+      if (!silent) {
+        try {
+          await navigator.clipboard.writeText(targetPrompt);
+          showToast('System Instructions textarea not open: copied instructions to clipboard.', false);
+        } catch {
+          showToast('Open the System Instructions panel in AI Studio, then click Inject.', true);
+        }
+      }
+      return false;
+    }
+
+    if (chosenName && panelRoot) {
+      const nameInput = findProfileNameInput(panelRoot);
+      if (nameInput && String(nameInput.value || '').trim().toLowerCase() !== chosenName.toLowerCase()) {
+        setNativeInputValue(nameInput, chosenName);
+        await new Promise(r => setTimeout(r, 120));
+      }
+    }
+
+    const nextText = writeFresh
+      ? targetPrompt
+      : P.mergeSystemInstructions(ta.value || '', targetPrompt);
+    setNativeInputValue(ta, nextText);
+
+    if (chosenName && panelRoot) {
+      const lateNameInput = findProfileNameInput(panelRoot);
+      if (lateNameInput && String(lateNameInput.value || '').trim().toLowerCase() !== chosenName.toLowerCase()) {
+        setNativeInputValue(lateNameInput, chosenName);
+      }
+    }
+
+    let clickedSave = false;
+    if (panelRoot) {
+      await new Promise(r => setTimeout(r, 150));
+      const saveBtn = findSaveProfileButton(panelRoot);
+      if (saveBtn) {
+        saveBtn.click();
+        clickedSave = true;
+        await new Promise(r => setTimeout(r, 240));
+      }
+    }
+
+    // Verify actual DOM state after injection & save so the user knows with certainty what happened.
+    const verifyTa = findSystemInstructionsTextarea();
+    const verifyPanel = findSystemInstructionsPanel(verifyTa);
+    const verifyName = readCurrentInstructionProfileName(verifyPanel);
+    let verified = false;
+    let verifyNote = '';
+    if (verifyTa && verifyTa.isConnected) {
+      const val = String(verifyTa.value || '');
+      const hasMarker = val.includes(P.MARKER_START) && val.includes(targetConfig.key);
+      const nameMatches = !chosenName || !verifyName || verifyName.toLowerCase() === chosenName.toLowerCase();
+      verified = hasMarker && nameMatches;
+      if (hasMarker && !nameMatches) {
+        verifyNote = `Written, but AI Studio shows profile "${verifyName}" instead of "${chosenName}".`;
+      } else if (!hasMarker) {
+        verifyNote = 'AI Studio reset the textarea — paste from clipboard or retry.';
+      }
+    } else if (clickedSave) {
+      // Save button closed the dialog cleanly after we wrote the exact value.
+      verified = true;
+    } else {
+      verifyNote = 'Written to editor; confirm Save in AI Studio if prompted.';
+    }
+
+    lastInjection = {
+      url: location.href,
+      configKey: targetConfig.key,
+      profileName: chosenName,
+      projects: bundle.projects.map(p => p.name).filter(Boolean),
+      action,
+      verified,
+      verifyNote,
+      projectCount: bundle.projects.length,
+      toolCount: bundle.toolCount,
+    };
+
+    if (silent && openedPanel) {
+      await new Promise(r => setTimeout(r, 120));
+      const closeBtn = document.querySelector(
+        'mat-dialog-container button[aria-label*="Close" i], mat-dialog-container button[aria-label*="Fermer" i], ms-system-instructions button[aria-label*="Close" i], ms-system-instructions button[aria-label*="Collapse" i]'
+      );
+      if (closeBtn && isVisible(closeBtn)) {
+        closeBtn.click();
+      } else if (ta.closest('mat-dialog-container')) {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+      }
+    }
+
+    const labelVerb = action === 'created' ? 'Created' : action === 'updated' ? 'Updated' : 'Injected';
+    const suffix = chosenName ? ' "' + chosenName + '"' : '';
+    const scopeInfo = ` (${bundle.projects.length} proj, ${bundle.toolCount} tools)`;
+    if (!silent) {
+      if (verified) {
+        showToast('✓ Verified: ' + labelVerb + suffix + scopeInfo + '.', false);
+      } else {
+        showToast(labelVerb + suffix + ' — ' + (verifyNote || 'check AI Studio panel.'), true);
+      }
+      addLog({ kind: 'info', label: (verified ? 'Verified ' : '') + labelVerb + suffix, ok: verified, detail: verifyNote });
+    } else {
+      addLog({ kind: 'info', label: 'Auto-' + action + suffix, ok: verified, detail: verifyNote });
+    }
+    renderUI();
+    return verified;
+  }
+
+  async function ensurePersistentInjection() {
+    if (injectingNow) return;
+    if (!bridgeState.settings || !bridgeState.settings.autoInject) return;
+    const bundle = getTargetInstructionBundle();
+    if (!bundle.prompt || !bundle.projects.length) return;
+    const targetConfig = bundle.config;
+    if (!targetConfig.key) return;
+    const configChanged = Boolean(lastInjection.configKey && lastInjection.configKey !== targetConfig.key);
+    if (lastInjection.url === location.href && !configChanged) return;
+    if (configChanged) injectAttemptsForUrl = 0;
+    if (injectAttemptsForUrl >= 6) return;
+    const ta = findSystemInstructionsTextarea();
+    if (!configChanged && ta && typeof P.doesInstructionMatchConfig === 'function') {
+      const panel = findSystemInstructionsPanel(ta);
+      const curName = readCurrentInstructionProfileName(panel);
+      const match = P.doesInstructionMatchConfig(ta.value || '', curName, targetConfig);
+      if (match.matches) {
+        lastInjection = {
+          url: location.href,
+          configKey: targetConfig.key,
+          profileName: targetConfig.profileName,
+          projects: bundle.projects.map(p => p.name).filter(Boolean),
+          action: 'synced',
+          verified: true,
+          verifyNote: '',
+          projectCount: bundle.projects.length,
+          toolCount: bundle.toolCount,
+        };
+        renderUI();
+        return;
+      }
+    }
+    if (!findPromptInput() && !ta) return;
+    injectingNow = true;
+    injectAttemptsForUrl += 1;
+    try {
+      await injectSystemInstructions({ silent: true, forceNew: false });
+    } finally {
+      injectingNow = false;
+    }
+  }
+
+  function detectChatTitle() {
+    const titleInputs = [
+      'input[aria-label*="Prompt name" i]',
+      'input[aria-label*="Title" i]',
+      '.prompt-title input',
+      'ms-prompt-header h1',
+      'header h1',
+    ];
+    for (const sel of titleInputs) {
+      const el = document.querySelector(sel);
+      if (el && isVisible(el)) {
+        const v = (el.value || el.textContent || '').trim();
+        if (v && !/^untitled prompt$/i.test(v) && !/^google ai studio$/i.test(v)) return v;
+      }
+    }
+    const dt = String(document.title || '')
+      .replace(/\s*[-|]\s*Google AI Studio\s*$/i, '')
+      .trim();
+    if (dt && !/^google ai studio$/i.test(dt) && !/^untitled prompt$/i.test(dt)) return dt;
+    return '';
+  }
+
+  function base64ToFile(item, idx) {
+    const bin = atob(item.data);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const mime = item.mimeType || 'image/png';
+    const mimeExtMap = {
+      'image/jpeg': 'jpg',
+      'image/png': 'png',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'video/mp4': 'mp4',
+      'video/webm': 'webm',
+      'video/quicktime': 'mov',
+      'audio/mpeg': 'mp3',
+      'audio/wav': 'wav',
+      'audio/ogg': 'ogg',
+      'audio/mp4': 'm4a',
+      'audio/flac': 'flac',
+      'application/pdf': 'pdf',
+      'text/markdown': 'md',
+      'text/plain': 'txt',
+    };
+    const ext = mimeExtMap[mime] || (mime.split('/')[1] || 'bin').replace(/[^a-z0-9]/gi, '') || 'bin';
+    const prefix = mime.startsWith('video/')
+      ? 'rebound-video'
+      : mime.startsWith('audio/')
+        ? 'rebound-audio'
+        : mime === 'application/pdf'
+          ? 'rebound-doc'
+          : mime.startsWith('text/')
+            ? 'rebound-context'
+            : 'rebound-image';
+    const fname = (item.filename && String(item.filename).trim()) || `${prefix}-${idx + 1}.${ext}`;
+    return new File([bytes], fname, { type: mime });
+  }
+
+  async function waitForCondition(check, timeoutMs, stepMs) {
+    const t0 = Date.now();
+    const interval = Math.max(20, Number(stepMs) || 150);
+    while (true) {
+      if (check()) return true;
+      if (Date.now() - t0 >= timeoutMs) return false;
+      await bgSleep(interval);
+    }
+  }
+
+  // Attach multimodal files (images, video, audio, PDF, context markdown) to the AI Studio composer
+  // via paste, drop, or the page's file input, stopping at the first method that mutates the composer.
+  async function attachImagesToComposer(input, items) {
+    if (!items || !items.length) return { attached: 0, via: '' };
+    const files = items.map(base64ToFile);
+    const zone = input.closest('ms-prompt-input-wrapper, ms-prompt-box, footer, form') || input.parentElement || input;
+    let changed = false;
+    const obs = new MutationObserver(muts => {
+      if (muts.some(m => [...m.addedNodes].some(n => n.nodeType === 1))) changed = true;
+    });
+    obs.observe(zone, { childList: true, subtree: true });
+    const makeDt = () => { const dt = new DataTransfer(); files.forEach(f => dt.items.add(f)); return dt; };
+    const isMediaOnly = files.every(f => f.type.startsWith('image/'));
+    const ways = [];
+    if (isMediaOnly) {
+      ways.push(['paste', () => input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: makeDt(), bubbles: true, cancelable: true }))]);
+    }
+    ways.push(['drop', () => {
+      const dt = makeDt();
+      for (const type of ['dragenter', 'dragover', 'drop']) {
+        zone.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
+      }
+    }]);
+    ways.push(['file-input', () => {
+      const allFi = [...document.querySelectorAll('input[type="file"]')];
+      const fi = allFi.find(i => !i.accept || i.accept === '*' || i.accept.includes('*/*'))
+        || allFi.find(i => !i.accept || /image|video|audio|pdf|text|\*/.test(i.accept))
+        || allFi[0];
+      if (!fi) return;
+      fi.files = makeDt().files;
+      fi.dispatchEvent(new Event('change', { bubbles: true }));
+    }]);
+    if (!isMediaOnly) {
+      ways.push(['paste', () => input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: makeDt(), bubbles: true, cancelable: true }))]);
+    }
+    try {
+      for (const [via, run] of ways) {
+        changed = false;
+        run();
+        if (await waitForCondition(() => changed, 4500)) {
+          // Wait for media/video upload to finish: composer Run comes back enabled.
+          await waitForCondition(() => !!findRunButton(input), 45000);
+          return { attached: files.length, via };
+        }
+      }
+      return { attached: 0, via: '' };
+    } finally {
+      obs.disconnect();
+    }
+  }
+
+  async function submitPromptToAiStudio(text, mediaItems) {
+    const input = findPromptInput();
+    if (!input) {
+      showToast('Could not locate AI Studio chat input box.', true);
+      return false;
+    }
+    if (mediaItems && mediaItems.length) {
+      const res = await attachImagesToComposer(input, mediaItems);
+      addLog({
+        kind: res.attached ? 'info' : 'error',
+        label: res.attached ? `${res.attached} attachment(s) added (${res.via})` : 'Media attachment failed',
+        ok: !!res.attached,
+      });
+      if (!res.attached) {
+        text += `\n[rebound-mcp: ${mediaItems.length} attachment(s) from the tools could not be attached in this browser.]`;
+      }
+    }
+    const normalizeComposerText = s => String(s || '').replace(/\r\n?/g, '\n').trim();
+    const normalizedTarget = normalizeComposerText(text);
+    const initialTurnsCount = findModelTurns().length;
+    const getActiveInput = () => (input && input.isConnected ? input : findPromptInput());
+    const readInputText = () => {
+      const el = getActiveInput();
+      if (!el) return '';
+      return (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')
+        ? String(el.value || '')
+        : String(el.innerText || el.textContent || '');
+    };
+    let hadWrittenText = false;
+    const didSubmit = () => {
+      if (isGenerating()) return true;
+      if (findModelTurns().length > initialTurnsCount) return true;
+      const cur = normalizeComposerText(readInputText());
+      if (!cur) return hadWrittenText;
+      return cur !== normalizedTarget && !cur.startsWith(normalizedTarget.slice(0, 80));
+    };
+
+    setNativeInputValue(input, text);
+    if (normalizeComposerText(readInputText()).length > 0) {
+      hadWrittenText = true;
+    }
+    // Poll briefly so we click composer Run the instant Angular enables it (~25-50ms typical, up to 1.2s for large results).
+    let runBtn = null;
+    const pollRunBtn = async maxWaitMs => {
+      const deadline = Date.now() + maxWaitMs;
+      while (Date.now() < deadline) {
+        await bgSleep(25);
+        const btn = findRunButton(getActiveInput());
+        if (btn) return btn;
+      }
+      return null;
+    };
+    runBtn = await pollRunBtn(1200);
+
+    // If Angular ignored synthetic setNativeInputValue (Run stayed disabled), wake it up via trusted CDP Input.insertText.
+    if (!runBtn && typeof window.__reboundCdpSend === 'function') {
+      const activeEl = getActiveInput();
+      if (activeEl) {
+        activeEl.focus();
+        const curNorm = normalizeComposerText(readInputText());
+        if (!curNorm) {
+          await sendBg({ type: 'CDP_INSERT_TEXT', text });
+          if (normalizeComposerText(readInputText()).length > 0) {
+            hadWrittenText = true;
+          }
+        } else {
+          if (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT') {
+            try {
+              const len = activeEl.value.length;
+              activeEl.setSelectionRange(len, len);
+            } catch { /* ignore */ }
+          }
+          await sendBg({ type: 'CDP_INSERT_TEXT', text: '\n' });
+        }
+        runBtn = await pollRunBtn(900);
+      }
+    }
+
+    if (runBtn) {
+      runBtn.click();
+      // Verify composer cleared or generation started; if Angular ignored the click, fall back to Ctrl/Cmd+Enter.
+      if (await waitForCondition(didSubmit, 450, 60)) return true;
+    }
+
+    const isMac = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent || '');
+    const activeEl = getActiveInput();
+    if (activeEl) {
+      // Synthetic keyboard fallback (Ctrl+Enter / Cmd+Enter submits in Google AI Studio)
+      activeEl.focus();
+      activeEl.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        ctrlKey: !isMac,
+        metaKey: isMac,
+        bubbles: true,
+        cancelable: true,
+      }));
+      if (await waitForCondition(didSubmit, 350, 60)) return true;
+    }
+
+    // Trusted CDP Ctrl+Enter / Cmd+Enter fallback (works in background tabs without stealing focus)
+    if (typeof window.__reboundCdpSend === 'function') {
+      const targetEl = getActiveInput();
+      if (targetEl) targetEl.focus();
+      await sendBg({ type: 'CDP_DISPATCH_ENTER', ctrlKey: !isMac, metaKey: isMac });
+      if (await waitForCondition(didSubmit, 450, 60)) return true;
+    }
+
+    const lateRunBtn = findRunButton(getActiveInput());
+    if (lateRunBtn) {
+      lateRunBtn.click();
+      if (await waitForCondition(didSubmit, 350, 60)) return true;
+    }
+    return didSubmit();
+  }
+
+  function updateTelemetry(sample) {
+    if (!sample) return;
+    liveTelemetry = Object.assign({}, liveTelemetry, sample);
+    const now = Date.now();
+    if (now - lastReportedTelemetryAt >= 1500) {
+      lastReportedTelemetryAt = now;
+      sendBg({ type: 'REPORT_TELEMETRY', telemetry: liveTelemetry }).catch(() => {});
+    }
+    if (drawerOpen) renderUI();
+  }
+
+  async function syncNativeFunctionDeclarations() {
+    const bundle = getTargetInstructionBundle();
+    const projectIds = bundle.projects.map(p => p.id);
+    if (!projectIds.length) {
+      showToast('Select at least one connected project first.', true);
+      return false;
+    }
+    const resp = await sendBg({ type: 'GET_GEMINI_SCHEMA', projectIds });
+    if (!resp || !resp.ok || !resp.schemaJson) {
+      showToast((resp && resp.error) || 'Failed to build Gemini Function Calling schema.', true);
+      return false;
+    }
+    if (PWR && typeof PWR.syncNativeFunctionDeclarationsDom === 'function') {
+      const domRes = await PWR.syncNativeFunctionDeclarationsDom(document, resp.schemaJson);
+      if (domRes && domRes.ok) {
+        showToast(`Synced ${resp.count} native Function Declarations into AI Studio.`, false);
+        addLog({ kind: 'info', label: `Native FC synced (${resp.count} tools)`, ok: true });
+        return true;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(resp.schemaJson);
+      showToast(`Copied ${resp.count} Gemini Function Declarations to clipboard — paste into AI Studio Function Calling -> Edit.`, false);
+      addLog({ kind: 'info', label: `Native FC copied (${resp.count} tools)`, ok: true });
+      return true;
+    } catch {
+      showToast('Open Function Calling -> Edit in AI Studio and retry.', true);
+      return false;
+    }
+  }
+
+  async function attachRepoContextPack() {
+    const bundle = getTargetInstructionBundle();
+    const projectIds = bundle.projects.map(p => p.id);
+    if (!projectIds.length) {
+      showToast('Select at least one connected project first.', true);
+      return false;
+    }
+    showToast('Building secret-free Repo Context Pack...', false);
+    const resp = await sendBg({ type: 'BUILD_CONTEXT_PACK', projectIds, maxChars: 180000 });
+    if (!resp || !resp.ok) {
+      showToast((resp && resp.error) || 'Context Pack build failed.', true);
+      return false;
+    }
+    const input = findPromptInput();
+    if (input && resp.data) {
+      const att = await attachImagesToComposer(input, [{
+        filename: resp.filename || 'rebound-context.md',
+        mimeType: resp.mimeType || 'text/markdown',
+        data: resp.data,
+      }]);
+      if (att.attached) {
+        showToast(`Attached ${resp.filename} (${resp.filesIncluded}/${resp.totalFiles} files, ${Math.round(resp.chars / 1000)}k chars).`, false);
+        addLog({ kind: 'info', label: `Context Pack attached (${resp.filesIncluded} files)`, ok: true });
+        return true;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(resp.content || '');
+      showToast(`Context Pack copied to clipboard (${resp.filesIncluded} files, ${Math.round(resp.chars / 1000)}k chars).`, false);
+      addLog({ kind: 'info', label: `Context Pack copied (${resp.filesIncluded} files)`, ok: true });
+      return true;
+    } catch {
+      showToast('Could not attach or copy Context Pack.', true);
+      return false;
+    }
+  }
+
+  async function attachLatestStudioMedia() {
+    const resp = await sendBg({ type: 'GET_LATEST_STUDIO_MEDIA' });
+    if (!resp || !resp.ok || !resp.data) {
+      showToast((resp && resp.error) || 'No recent Studio recording or capture found.', true);
+      return false;
+    }
+    const input = findPromptInput();
+    if (!input) {
+      showToast('Open an AI Studio chat before attaching Studio media.', true);
+      return false;
+    }
+    const att = await attachImagesToComposer(input, [{
+      filename: resp.filename || 'studio-media',
+      mimeType: resp.mimeType || 'video/mp4',
+      data: resp.data,
+    }]);
+    if (att.attached) {
+      showToast(`Attached Studio media: ${resp.filename} (${Math.round((resp.size || 0) / 1024)} KB).`, false);
+      addLog({ kind: 'info', label: `Studio media: ${resp.filename}`, ok: true });
+      return true;
+    }
+    showToast(`Could not attach ${resp.filename} automatically.`, true);
+    return false;
+  }
+
+  async function branchToCleanHandoffTab() {
+    if (!PWR || typeof PWR.buildHandoffPrompt !== 'function') return false;
+    const turns = findModelTurns();
+    const lastText = turns.length ? extractCleanTurnText(turns[turns.length - 1]) : '';
+    const bundle = getTargetInstructionBundle();
+    const prompt = PWR.buildHandoffPrompt({
+      projects: bundle.projects,
+      activityLog,
+      lastModelText: lastText,
+      telemetry: liveTelemetry,
+    });
+    const resp = await sendBg({ type: 'OPEN_HANDOFF_TAB', prompt });
+    if (resp && resp.ok) {
+      showToast('Opened clean handoff tab in AI Studio with context summary.', false);
+      addLog({ kind: 'info', label: 'Branched clean handoff tab', ok: true });
+      return true;
+    }
+    try {
+      await navigator.clipboard.writeText(prompt);
+      showToast('Handoff prompt copied to clipboard — paste into a fresh AI Studio chat.', false);
+      return true;
+    } catch {
+      showToast((resp && resp.error) || 'Could not branch tab.', true);
+      return false;
+    }
+  }
+
+  async function applyAgentProfile(profileId) {
+    if (!PWR || typeof PWR.applyRunSettingsProfileDom !== 'function') return false;
+    const res = await PWR.applyRunSettingsProfileDom(document, profileId);
+    if (res && res.ok) {
+      activeProfileId = res.profile;
+      const pObj = typeof PWR.getAgentProfile === 'function' ? PWR.getAgentProfile(res.profile) : null;
+      if (pObj && pObj.thinking) currentThinkingLevel = pObj.thinking;
+      if (res.outputLength) lastOutputLength = res.outputLength;
+      try { sessionStorage.setItem(PROFILE_TAB_KEY, activeProfileId); } catch { /* ignore */ }
+      const summary = res.applied.length ? res.applied.join(', ') : 'Open Run Settings panel to apply toggles';
+      showToast(`Profile "${res.label}": ${summary}`, false);
+      addLog({ kind: 'info', label: `Profile: ${res.label}`, ok: true });
+      renderUI();
+      return true;
+    }
+    showToast((res && res.error) || 'Failed to apply profile.', true);
+    return false;
+  }
+
+  async function maximizeOutputLength() {
+    if (!PWR || typeof PWR.setOutputLengthDom !== 'function') return false;
+    const res = await PWR.setOutputLengthDom(document, 'max');
+    if (res && res.ok) {
+      lastOutputLength = res.value;
+      showToast(`Output length set to max (${res.value.toLocaleString('en-US')} tokens).`, false);
+      addLog({ kind: 'info', label: `Output length -> ${res.value}`, ok: true });
+      renderUI();
+      return true;
+    }
+    showToast('Open Run Settings -> Advanced settings to set Output length.', true);
+    return false;
+  }
+
+  async function syncBuildCodeToLocal() {
+    if (!PWR || typeof PWR.extractBuildExportFiles !== 'function') return false;
+    const bundle = getTargetInstructionBundle();
+    const targetProj = bundle.projects[0];
+    if (!targetProj) {
+      showToast('Select a target project before syncing Build files.', true);
+      return false;
+    }
+    // Inspect Build/Apps code editors or latest model turn markdown code blocks
+    const codeTexts = [];
+    const turns = findModelTurns();
+    if (turns.length) codeTexts.push(extractCleanTurnText(turns[turns.length - 1]));
+    const docFiles = PWR.extractBuildExportFiles(codeTexts.join('\n\n'));
+    if (!docFiles.length) {
+      showToast('No file-tagged code blocks found (e.g. ```tsx // file: src/App.tsx).', true);
+      return false;
+    }
+    const resp = await sendBg({ type: 'SYNC_BUILD_FILES', project: targetProj.name, files: docFiles });
+    if (resp && resp.ok) {
+      showToast(`Synced ${docFiles.length} file(s) to ${targetProj.name} (undoable via Undo).`, false);
+      addLog({ kind: 'info', label: `Build sync: ${docFiles.length} file(s) -> ${targetProj.name}`, ok: true });
+      return true;
+    }
+    showToast((resp && resp.error) || 'Build sync failed.', true);
+    return false;
+  }
+
+  function resolveDefaultProjectName() {
+    // 1. Open System Instructions textarea meta takes top precedence (exact tab binding).
+    const ta = findSystemInstructionsTextarea();
+    if (ta && typeof P.parseInstructionMeta === 'function') {
+      const meta = P.parseInstructionMeta(ta.value || '');
+      if (meta.projects && meta.projects.length === 1 && meta.projects[0]) {
+        return String(meta.projects[0]).trim();
+      }
+    }
+    // 2. Last verified injection on this tab URL.
+    if (lastInjection.url === location.href && Array.isArray(lastInjection.projects) && lastInjection.projects.length === 1) {
+      return String(lastInjection.projects[0]).trim();
+    }
+    // 3. Visible System Instructions header/card button displaying a "Rebound · <project>" preset name.
+    const connected = getConnectedProjects();
+    if (connected.length > 1) {
+      const card = document.querySelector('button.system-instructions-card, [data-test-id*="system-instruction" i], ms-system-instructions');
+      if (card && isVisible(card)) {
+        const cardTxt = String(card.innerText || card.textContent || '').toLowerCase();
+        const matches = connected.filter(p => p.name && cardTxt.includes(`rebound · ${p.name.toLowerCase()}`));
+        if (matches.length === 1) return matches[0].name;
+      }
+    }
+    // 4. Current single selected project in the Rebound preset picker.
+    const selected = getSelectedPresetProjects();
+    if (selected.length === 1 && selected[0] && selected[0].name) {
+      return String(selected[0].name).trim();
+    }
+    return '';
+  }
+
+  async function deliverPendingSeedPrompt() {
+    const seed = window.__reboundPendingSeedPrompt;
+    if (!seed || typeof seed !== 'string' || !seed.trim()) return;
+    delete window.__reboundPendingSeedPrompt;
+    const seedKey = 'rebound_seed_delivered_' + P.fnv1aHex(seed);
+    try {
+      if (sessionStorage.getItem(seedKey)) return;
+      sessionStorage.setItem(seedKey, '1');
+    } catch {
+      // ignore storage errors
+    }
+    const ready = await waitForCondition(() => Boolean(findPromptInput()), 12000);
+    if (!ready) return;
+    const inp = findPromptInput();
+    if (inp) {
+      setNativeInputValue(inp, seed);
+      showToast('Loaded Rebound handoff / swarm prompt into composer.', false);
+      addLog({ kind: 'info', label: 'Seeded prompt in new tab', ok: true });
+    }
+  }
+
+  // ---- Turn Observation & Full-Auto Execution Loop ----
+
+  function snapshotExistingHistory() {
+    seenTurnSignatures.clear();
+    textStability.clear();
+    lastProcessedTurnEl = null;
+    lastProcessedRaw = '';
+    if (stabilityTimer) {
+      clearTimeout(stabilityTimer);
+      stabilityTimer = null;
+    }
+    pendingManual = null;
+    consecutiveAutoTurns = 0;
+    runawayStoppedTurn = -1;
+    const turns = findModelTurns();
+    turns.forEach((turnEl, idx) => {
+      const txt = extractCleanTurnText(turnEl);
+      if (txt) {
+        seenTurnSignatures.add(`${idx}:${P.fnv1aHex(txt)}`);
+      }
+    });
+  }
+
+  function getLiveAiStudioStateMeta() {
+    if (PWR && typeof PWR.readRunSettingsStateDom === 'function') {
+      return PWR.readRunSettingsStateDom(document, {
+        model: liveTelemetry.model,
+        activeProfileId,
+        currentThinkingLevel,
+        lastOutputLength,
+        totalTokens: liveTelemetry.totalTokens,
+        contextWindow: liveTelemetry.contextWindow,
+        finishReason: liveTelemetry.finishReason,
+        autoPilotEnabled,
+      });
+    }
+    return {
+      model: liveTelemetry.model || 'unknown',
+      profile: activeProfileId,
+      thinkingLevel: currentThinkingLevel,
+      outputLength: lastOutputLength,
+      context: {
+        used: liveTelemetry.totalTokens || 0,
+        limit: liveTelemetry.contextWindow || 1048576,
+        pct: liveTelemetry.totalTokens ? Math.round((liveTelemetry.totalTokens / (liveTelemetry.contextWindow || 1048576)) * 1000) / 10 : 0,
+      },
+      autoPilot: autoPilotEnabled,
+    };
+  }
+
+  async function executeAiStudioMetaTool(call, budgetState) {
+    const t0 = Date.now();
+    const tool = String((call && call.tool) || '').trim();
+    const args = (call && call.arguments && typeof call.arguments === 'object') ? call.arguments : {};
+    const makeRes = (ok, text, error) => ({
+      ok: Boolean(ok),
+      tool,
+      project: 'aistudio',
+      ms: Date.now() - t0,
+      text: ok ? String(text || '') : '',
+      error: ok ? '' : String(error || 'AI Studio meta-tool error'),
+    });
+
+    if (tool === 'aistudio_get_state') {
+      const st = getLiveAiStudioStateMeta();
+      return makeRes(true, JSON.stringify(st, null, 2));
+    }
+
+    if (!autoPilotEnabled) {
+      return makeRes(false, '', 'Agent Auto-Pilot is disabled in the AI Studio Power Suite drawer. Ask the user to enable Auto-Pilot to allow self-reconfiguration.');
+    }
+
+    if (tool === 'aistudio_configure') {
+      if (budgetState.configChanges >= 3) {
+        return makeRes(false, '', 'Per-turn self-configuration limit reached (max 3 per turn).');
+      }
+      if (!PWR || typeof PWR.configureAiStudioDom !== 'function') {
+        return makeRes(false, '', 'AI Studio Power Suite DOM controller unavailable.');
+      }
+      budgetState.configChanges += 1;
+      const res = await PWR.configureAiStudioDom(document, args);
+      if (res.thinkingLevel) currentThinkingLevel = res.thinkingLevel;
+      if (res.outputLength) lastOutputLength = res.outputLength;
+      const liveSt = getLiveAiStudioStateMeta();
+      const summary = res.applied.length ? res.applied.join(', ') : 'no changes applied';
+      addLog({ kind: 'info', label: `Agent self-config: ${summary}`, ok: res.ok });
+      renderUI();
+      return makeRes(
+        res.ok,
+        JSON.stringify({ applied: res.applied, skipped: res.skipped, state: liveSt }, null, 2),
+        res.ok ? '' : `Could not apply requested settings (skipped: ${res.skipped.join(', ')})`
+      );
+    }
+
+    if (tool === 'aistudio_apply_profile') {
+      if (budgetState.configChanges >= 3) {
+        return makeRes(false, '', 'Per-turn self-configuration limit reached (max 3 per turn).');
+      }
+      const profileId = String(args.profile || '').trim();
+      if (!profileId) return makeRes(false, '', 'Missing required "profile" argument.');
+      budgetState.configChanges += 1;
+      const ok = await applyAgentProfile(profileId);
+      const liveSt = getLiveAiStudioStateMeta();
+      return makeRes(
+        ok,
+        JSON.stringify({ profile: activeProfileId || profileId, state: liveSt }, null, 2),
+        ok ? '' : `Unknown or unapplicable profile "${profileId}".`
+      );
+    }
+
+    if (tool === 'aistudio_branch_handoff') {
+      if (budgetState.tabActions >= 1) {
+        return makeRes(false, '', 'Only 1 branch/swarm tab action is allowed per turn.');
+      }
+      budgetState.tabActions += 1;
+      const turns = findModelTurns();
+      const lastText = turns.length ? extractCleanTurnText(turns[turns.length - 1]) : '';
+      const bundle = getTargetInstructionBundle();
+      const customBlocks = [];
+      if (args.summary) customBlocks.push(`## Agent handoff summary\n${String(args.summary).trim()}`);
+      if (args.nextSteps) customBlocks.push(`## Next steps\n${String(args.nextSteps).trim()}`);
+      const basePrompt = PWR && typeof PWR.buildHandoffPrompt === 'function'
+        ? PWR.buildHandoffPrompt({
+            projects: bundle.projects,
+            activityLog,
+            lastModelText: lastText,
+            telemetry: liveTelemetry,
+          })
+        : '';
+      const prompt = customBlocks.length ? `${customBlocks.join('\n\n')}\n\n${basePrompt}` : basePrompt;
+      const resp = await sendBg({ type: 'OPEN_HANDOFF_TAB', prompt });
+      if (resp && resp.ok) {
+        addLog({ kind: 'info', label: 'Agent branched clean handoff tab', ok: true });
+        return makeRes(true, 'Opened a fresh AI Studio handoff tab with your summary and next steps.');
+      }
+      return makeRes(false, '', (resp && resp.error) || 'OPEN_HANDOFF_TAB requires Direct CDP mode.');
+    }
+
+    if (tool === 'aistudio_spawn_swarm') {
+      if (budgetState.tabActions >= 1) {
+        return makeRes(false, '', 'Only 1 branch/swarm tab action is allowed per turn.');
+      }
+      const rawTasks = Array.isArray(args.tasks) ? args.tasks.map(s => String(s || '').trim()).filter(Boolean) : [];
+      if (!rawTasks.length) {
+        return makeRes(false, '', 'Missing required non-empty "tasks" array.');
+      }
+      budgetState.tabActions += 1;
+      const defaultProj = resolveDefaultProjectName();
+      const resp = await sendBg({
+        type: 'SPAWN_SWARM',
+        project: defaultProj || '',
+        goal: String(args.goal || '').trim(),
+        tasks: rawTasks.slice(0, 5),
+        useWorktrees: args.useWorktrees !== false,
+        openCompare: args.openCompare !== false,
+      });
+      if (resp && resp.ok) {
+        addLog({ kind: 'info', label: `Agent launched Swarm (${rawTasks.slice(0, 5).length} workers)`, ok: true });
+        return makeRes(true, JSON.stringify(resp.result || { ok: true, count: rawTasks.slice(0, 5).length }, null, 2));
+      }
+      return makeRes(false, '', (resp && resp.error) || 'SPAWN_SWARM requires Direct CDP mode.');
+    }
+
+    return makeRes(false, '', `Unknown AI Studio meta-tool: ${tool}`);
+  }
+
+  async function executeAndReply(calls, turnId, turnSig) {
+    if (!isOwnerActive() || executing) return;
+    executing = true;
+    aborted = false;
+    pendingManual = null;
+    seenTurnSignatures.add(turnSig);
+    renderUI();
+
+    try {
+      const defaultProj = resolveDefaultProjectName();
+      const routedCalls = defaultProj
+        ? calls.map(c => (c && c.valid && !c.project ? Object.assign({}, c, { project: defaultProj }) : c))
+        : calls;
+
+      const chatTitle = detectChatTitle();
+      if (chatTitle && chatTitle !== lastSyncedChatTitle) {
+        lastSyncedChatTitle = chatTitle;
+        sendBg({ type: 'SET_CHAT_TITLE', title: chatTitle, project: defaultProj || undefined }).catch(() => {});
+      }
+
+      const isMeta = c => Boolean(c && c.valid && typeof P.isAiStudioMetaTool === 'function' && P.isAiStudioMetaTool(c.tool));
+      const mcpCalls = [];
+      const mcpPositions = [];
+      const orderedResults = new Array(routedCalls.length);
+      const metaBudget = { configChanges: 0, tabActions: 0 };
+      let hasMetaCalls = false;
+
+      for (let i = 0; i < routedCalls.length; i++) {
+        const c = routedCalls[i];
+        if (isMeta(c)) {
+          hasMetaCalls = true;
+          orderedResults[i] = await executeAiStudioMetaTool(c, metaBudget);
+        } else {
+          mcpPositions.push(i);
+          mcpCalls.push(c);
+        }
+      }
+
+      const hasNativeWidgets = calls.some(c => c && c.native && c.responseInput && c.responseInput.isConnected);
+      let resp = { ok: true, results: [], formatted: '', images: [] };
+      if (mcpCalls.length) {
+        resp = await sendBg({
+          type: 'EXECUTE_CALLS',
+          calls: mcpCalls,
+          turnId,
+          compactResults: !hasMetaCalls && !hasNativeWidgets,
+        });
+      }
+      if (!isOwnerActive()) return;
+      if (aborted) {
+        addLog({ kind: 'info', label: 'Stopped by user before replying', ok: false });
+        return;
+      }
+      if (!resp || !resp.ok) {
+        showToast(resp && resp.error ? resp.error : 'Tool execution failed', true);
+        addLog({ kind: 'error', label: (resp && resp.error) || 'Execution error', ok: false });
+        return;
+      }
+
+      const mcpResList = resp.results || [];
+      for (let k = 0; k < mcpPositions.length; k++) {
+        orderedResults[mcpPositions[k]] = mcpResList[k] || { ok: false, tool: mcpCalls[k]?.tool || 'unknown', error: 'Missing tool result' };
+      }
+      const resultsList = orderedResults.filter(Boolean);
+      let hadError = false;
+      let hadSubError = false;
+      for (const r of resultsList) {
+        const subErr = Number(r.subErrors || 0) || 0;
+        const subTot = Number(r.subTotal || 0) || 0;
+        if (!r.ok) hadError = true;
+        if (subErr > 0) {
+          hadSubError = true;
+          hadError = true;
+        }
+        addLog({
+          kind: 'tool',
+          label: `${r.project ? r.project + ':' : ''}${r.tool}${subErr > 0 ? ` (${subErr}/${subTot} err)` : ''}`,
+          ms: r.ms,
+          ok: Boolean(r.ok && subErr === 0),
+          detail: r.ok ? (subErr > 0 ? 'partial batch error' : '') : (r.error || '').slice(0, 90),
+        });
+      }
+
+      const hadParseError = calls.some(c => !c || !c.valid);
+      if (hadError || hadSubError || hadParseError) {
+        consecutiveSmoothTurns = 0;
+      } else {
+        consecutiveSmoothTurns += 1;
+      }
+      const selfAdjustedThinking = hasMetaCalls && routedCalls.some(c => c && (c.tool === 'aistudio_configure' || c.tool === 'aistudio_apply_profile'));
+      if ((dynamicThinkingEnabled || autoPilotEnabled) && !selfAdjustedThinking && PWR && typeof PWR.suggestThinkingLevel === 'function') {
+        try {
+          const suggestion = PWR.suggestThinkingLevel({
+            currentLevel: currentThinkingLevel,
+            hadToolError: hadError,
+            hadSubError,
+            hadParseError,
+            finishReason: liveTelemetry.finishReason,
+            consecutiveSmoothTurns,
+          });
+          if (suggestion.boostMaxOutput && typeof PWR.setOutputLengthDom === 'function') {
+            const outRes = await PWR.setOutputLengthDom(document, 'max');
+            if (outRes && outRes.ok) {
+              lastOutputLength = outRes.value;
+              addLog({ kind: 'info', label: `Max output -> ${outRes.value} (MAX_TOKENS)`, ok: true });
+            }
+          }
+          const canShift = (consecutiveAutoTurns - lastAutoThinkingTurn) >= 2 || suggestion.level === 'high';
+          if (suggestion.changed && canShift && typeof PWR.applyThinkingDom === 'function') {
+            await PWR.applyThinkingDom(document, suggestion.level, suggestion.budget);
+            currentThinkingLevel = suggestion.level;
+            lastAutoThinkingTurn = consecutiveAutoTurns;
+            addLog({ kind: 'info', label: `Dynamic thinking -> ${suggestion.level} (${suggestion.reason})`, ok: true });
+          }
+        } catch (err) {
+          addLog({
+            kind: 'info',
+            label: 'Auto-pilot adjust skipped',
+            ok: false,
+            detail: (err && err.message ? err.message : String(err)).slice(0, 90),
+          });
+        }
+      }
+
+      let stateMeta = null;
+      try {
+        stateMeta = getLiveAiStudioStateMeta();
+      } catch {
+        stateMeta = null;
+      }
+      let formattedPayload = '';
+      if (hasMetaCalls || !resp.formatted) {
+        formattedPayload = P.formatToolResults(resultsList, { stateMeta });
+      } else {
+        const stateTag = typeof P.formatStateMetaTag === 'function' ? P.formatStateMetaTag(stateMeta) : '';
+        formattedPayload = stateTag && resp.formatted.startsWith('<rebound_results>\n')
+          ? `<rebound_results>\n${stateTag}\n${resp.formatted.slice('<rebound_results>\n'.length)}`
+          : resp.formatted;
+      }
+
+      const rawDelay = bridgeState.settings && typeof bridgeState.settings.turnDelayMs === 'number'
+        ? bridgeState.settings.turnDelayMs
+        : 120;
+      const delay = Math.max(0, rawDelay);
+      if (delay > 0) {
+        await bgSleep(delay);
+      }
+      if (aborted) return;
+
+      // If calls originated from AI Studio Native Function Calling widgets with inline response boxes, fill them directly.
+      const nativeWidgets = calls.filter(c => c && c.native && c.responseInput && c.responseInput.isConnected);
+      let sent = false;
+      if (nativeWidgets.length && nativeWidgets.length === resultsList.length) {
+        for (let i = 0; i < nativeWidgets.length; i++) {
+          const w = nativeWidgets[i];
+          const r = resultsList[i];
+          const payload = JSON.stringify({
+            status: r.ok ? 'ok' : 'error',
+            project: r.project || '',
+            output: r.ok ? (r.text || '') : (r.error || ''),
+          });
+          setNativeInputValue(w.responseInput, payload);
+          if (w.submitButton && w.submitButton.isConnected) {
+            w.submitButton.click();
+          }
+        }
+        const runBtn = findRunButton(findPromptInput());
+        if (runBtn) runBtn.click();
+        sent = true;
+      } else {
+        sent = await submitPromptToAiStudio(formattedPayload, resp.images || []);
+        if (!sent) {
+          showToast('Failed to submit <rebound_results> to AI Studio composer — click Run manually.', true);
+          addLog({ kind: 'error', label: 'Failed to submit results to AI Studio composer', ok: false });
+        }
+      }
+      if (sent) {
+        consecutiveAutoTurns += 1;
+      }
+    } catch (err) {
+      const errMsg = (err && err.message ? err.message : String(err)).slice(0, 140);
+      try { console.error('[rebound-mcp] executeAndReply failed:', err); } catch { /* ignore */ }
+      showToast(`Bridge reply error: ${errMsg}`, true);
+      addLog({ kind: 'error', label: 'Bridge reply error', ok: false, detail: errMsg });
+    } finally {
+      executing = false;
+      renderUI();
+    }
+  }
+
+  async function scanLatestTurn() {
+    if (!isOwnerActive()) return;
+    if (location.href !== lastUrl) {
+      const prevUrl = lastUrl;
+      lastUrl = location.href;
+      const isFirstSave = typeof P.isNewAiStudioChatSaveTransition === 'function'
+        && P.isNewAiStudioChatSaveTransition(prevUrl, lastUrl);
+      if (isFirstSave) {
+        // AI Studio just assigned a Drive prompt ID to this active new_chat:
+        // keep the live turn eligible for execution and preserve lastInjection.
+        if (lastInjection.url === prevUrl) {
+          lastInjection.url = lastUrl;
+        }
+        renderUI();
+      } else {
+        lastInjection = { url: '', configKey: '', profileName: '', projects: [], action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
+        injectAttemptsForUrl = 0;
+        lastTitleCheckAt = 0;
+        snapshotExistingHistory();
+        renderUI();
+        if (bridgeState.settings && bridgeState.settings.autoInject) {
+          setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 600);
+        }
+        return;
+      }
+    }
+    const targetCfg = getTargetInstructionConfig();
+    if (
+      bridgeState.settings &&
+      bridgeState.settings.autoInject &&
+      targetCfg.key &&
+      (lastInjection.url !== location.href || lastInjection.configKey !== targetCfg.key)
+    ) {
+      ensurePersistentInjection().catch(() => {});
+    }
+
+    const now = Date.now();
+    if (!lastSyncedChatTitle || now - lastTitleCheckAt >= 5000) {
+      lastTitleCheckAt = now;
+      const chatTitle = detectChatTitle();
+      if (chatTitle && chatTitle !== lastSyncedChatTitle) {
+        lastSyncedChatTitle = chatTitle;
+        sendBg({ type: 'SET_CHAT_TITLE', title: chatTitle }).catch(() => {});
+      }
+    }
+
+    if (executing || aborted) return;
+    const hasConnected = bridgeState.projects.some(p => p.enabled && p.connected);
+    if (!hasConnected) return;
+
+    const turns = findModelTurns();
+    if (!turns.length) return;
+    const lastIdx = turns.length - 1;
+    const lastTurn = turns[lastIdx];
+
+    // Check streaming state BEFORE cloning the turn DOM.
+    const stopBtn = findStopButton();
+    const rawText = lastTurn.textContent || '';
+    if (stopBtn) {
+      if (stabilityTimer) {
+        clearTimeout(stabilityTimer);
+        stabilityTimer = null;
+      }
+      // Watchdog during streaming: only clone & check if closing/hallucinated tags actually appeared.
+      if (
+        runawayStoppedTurn !== lastIdx &&
+        typeof P.detectRunawayLoop === 'function' &&
+        (rawText.includes('</rebound_call') || rawText.includes('<rebound_results'))
+      ) {
+        const txt = extractCleanTurnText(lastTurn);
+        if (txt) {
+          const loop = P.detectRunawayLoop(txt);
+          if (loop.runaway) {
+            runawayStoppedTurn = lastIdx;
+            stopBtn.click();
+            showToast(`Auto-stopped runaway generation (${loop.reason}).`, true);
+            addLog({ kind: 'info', label: `Auto-stopped loop: ${loop.reason}`, ok: false });
+          }
+        }
+      }
+      return;
+    }
+
+    // Fast O(1) idle skip: avoids cloning and hashing unchanged turns on every tick.
+    if (lastTurn === lastProcessedTurnEl && rawText === lastProcessedRaw) return;
+    if (PWR && typeof PWR.readDomTokenCount === 'function') {
+      const domTok = PWR.readDomTokenCount(document);
+      if (domTok && domTok.totalTokens > 0) {
+        updateTelemetry({ totalTokens: domTok.totalTokens, contextWindow: domTok.contextWindow });
+      }
+    }
+
+    const nativeCalls = (PWR && typeof PWR.findNativeFunctionCallWidgets === 'function')
+      ? PWR.findNativeFunctionCallWidgets(lastTurn)
+      : [];
+    const hasTagCall = Boolean(rawText && rawText.includes('<rebound_call'));
+    if (!hasTagCall && !nativeCalls.length) {
+      lastProcessedTurnEl = lastTurn;
+      lastProcessedRaw = rawText;
+      return;
+    }
+
+    const txt = hasTagCall ? extractCleanTurnText(lastTurn) : JSON.stringify(nativeCalls.map(c => ({ t: c.tool, a: c.arguments })));
+    if (hasTagCall && (!txt || !txt.includes('<rebound_call'))) {
+      lastProcessedTurnEl = lastTurn;
+      lastProcessedRaw = rawText;
+      return;
+    }
+
+    const turnSig = `${lastIdx}:${P.fnv1aHex(txt)}`;
+    if (seenTurnSignatures.has(turnSig)) {
+      lastProcessedTurnEl = lastTurn;
+      lastProcessedRaw = rawText;
+      return;
+    }
+
+    // Dedicated stability timer instead of waiting for the slow fallback interval.
+    const waitMs = (nativeCalls.length || /<\/rebound_call>\s*$/i.test(txt)) ? 180 : 320;
+    const stabKey = `turn_${lastIdx}`;
+    const prev = textStability.get(stabKey);
+    if (!prev || prev.text !== txt) {
+      textStability.set(stabKey, { text: txt, since: now });
+      if (stabilityTimer) clearTimeout(stabilityTimer);
+      stabilityTimer = setTimeout(() => {
+        stabilityTimer = null;
+        scanLatestTurn().catch(() => {});
+      }, waitMs + 20);
+      return;
+    }
+    const elapsed = now - prev.since;
+    if (elapsed < waitMs) {
+      if (!stabilityTimer) {
+        stabilityTimer = setTimeout(() => {
+          stabilityTimer = null;
+          scanLatestTurn().catch(() => {});
+        }, Math.max(20, waitMs - elapsed + 15));
+      }
+      return;
+    }
+    if (stabilityTimer) {
+      clearTimeout(stabilityTimer);
+      stabilityTimer = null;
+    }
+
+    const calls = nativeCalls.length
+      ? nativeCalls.map(c => Object.assign({}, c, { isWrite: P.isWriteTool(c.tool), hash: P.fnv1aHex(`${c.project}|${c.tool}|${JSON.stringify(c.arguments)}`) }))
+      : P.extractToolCalls(txt);
+    if (!calls.length) {
+      seenTurnSignatures.add(turnSig);
+      lastProcessedTurnEl = lastTurn;
+      lastProcessedRaw = rawText;
+      return;
+    }
+
+    const mode = bridgeState.settings.mode || 'full_auto';
+    const maxTurns = Number(bridgeState.settings.maxConsecutiveTurns || 25);
+    const hasWrite = calls.some(c => c.isWrite);
+
+    if (mode === 'manual' || (mode === 'read_auto' && hasWrite) || consecutiveAutoTurns >= maxTurns) {
+      pendingManual = {
+        calls,
+        turnId: `${lastIdx}-${P.fnv1aHex(txt)}`,
+        turnSig,
+        reason: consecutiveAutoTurns >= maxTurns
+          ? `Paused after ${maxTurns} consecutive auto turns`
+          : (mode === 'read_auto' ? 'Write tool requires approval' : 'Manual approval mode'),
+      };
+      lastProcessedTurnEl = lastTurn;
+      lastProcessedRaw = rawText;
+      drawerOpen = true;
+      renderUI();
+      return;
+    }
+
+    lastProcessedTurnEl = lastTurn;
+    lastProcessedRaw = rawText;
+    await executeAndReply(calls, `${lastIdx}-${P.fnv1aHex(txt)}`, turnSig);
+  }
+
+  // Reset consecutive auto-turn counter when the user manually types/sends a message.
+  const onDocKeydown = ev => {
+    if (!isOwnerActive()) return;
+    if (ev.isTrusted && !executing && (ev.key === 'Enter')) {
+      if (ev.target === host || (ev.target && host.contains(ev.target))) return;
+      consecutiveAutoTurns = 0;
+      aborted = false;
+      runawayStoppedTurn = -1;
+    }
+  };
+  const onDocClick = ev => {
+    if (!isOwnerActive()) return;
+    if (ev.isTrusted && !executing) {
+      const runBtn = ev.target && ev.target.closest && ev.target.closest('ms-run-button, button.run-button');
+      if (runBtn) {
+        consecutiveAutoTurns = 0;
+        aborted = false;
+        runawayStoppedTurn = -1;
+      }
+    }
+  };
+  document.addEventListener('keydown', onDocKeydown, true);
+  document.addEventListener('click', onDocClick, true);
+
+  // ---- Shadow DOM Floating Cockpit UI ----
+
+  const host = document.createElement('div');
+  host.id = 'rebound-aistudio-host';
+  function mountHost() {
+    if (!isOwnerActive()) return;
+    document.querySelectorAll('#rebound-aistudio-host').forEach(el => {
+      if (el !== host) el.remove();
+    });
+    if (host.isConnected) return;
+    const root = document.documentElement || document.body;
+    if (root) root.appendChild(host);
+  }
+  mountHost();
+  const shadow = host.attachShadow({ mode: 'open' });
+
+  const CSS_TEXT = `
+    :host { all: initial; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #e6edf3; }
+    * { box-sizing: border-box; }
+    .wrap { position: fixed; right: 18px; bottom: 18px; z-index: 2147483000; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+    .pill { display: inline-flex; align-items: center; gap: 8px; padding: 8px 13px; border-radius: 999px; background: #141923; border: 1px solid #2b3547; color: #e6edf3; font-size: 12.5px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.42); transition: transform .12s, border-color .15s; user-select: none; }
+    .pill:hover { border-color: #4f8cff; transform: translateY(-1px); }
+    .pill-icos { display: inline-flex; align-items: center; }
+    .pill-ico { width: 17px; height: 17px; border-radius: 4px; object-fit: contain; flex-shrink: 0; background: rgba(255,255,255,0.06); }
+    .pill-ico + .pill-ico { margin-left: -4px; box-shadow: 0 0 0 1.5px #141923; }
+    .chip-ico { width: 15px; height: 15px; border-radius: 3px; object-fit: contain; flex-shrink: 0; }
+    .proj-ico { width: 20px; height: 20px; border-radius: 5px; object-fit: contain; flex-shrink: 0; background: rgba(255,255,255,0.06); }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; flex-shrink: 0; }
+    .dot.ok { background: #22c55e; box-shadow: 0 0 0 3px rgba(34,197,94,0.22); }
+    .dot.busy { background: #3b82f6; box-shadow: 0 0 0 3px rgba(59,130,246,0.3); animation: pulse 1s infinite; }
+    .dot.warn { background: #f59e0b; box-shadow: 0 0 0 3px rgba(245,158,11,0.25); }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
+    .stop-mini { background: #ef4444; color: #fff; border: 0; border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 700; cursor: pointer; }
+    .drawer { width: 370px; max-width: calc(100vw - 28px); max-height: 78vh; overflow-y: auto; background: #111620; border: 1px solid #273245; border-radius: 14px; box-shadow: 0 18px 44px rgba(0,0,0,0.55); padding: 12px; display: flex; flex-direction: column; gap: 10px; font-size: 12.5px; }
+    .drawer[hidden] { display: none; }
+    .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid #222c3c; padding-bottom: 8px; }
+    .title { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; gap: 7px; }
+    .badge { font-size: 10.5px; padding: 2px 6px; border-radius: 6px; background: #1e293b; color: #93c5fd; font-weight: 600; }
+    .badge.direct { background: #14532d; color: #86efac; }
+    .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .btn { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .btn:hover { background: #293548; border-color: #475569; }
+    .btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+    .btn.primary:hover { background: #1d4ed8; }
+    .btn.danger { background: #dc2626; border-color: #ef4444; color: #fff; }
+    .btn.sm { padding: 4px 8px; font-size: 11px; }
+    .btn.full { width: 100%; text-align: center; padding: 8px 10px; }
+    .btn:disabled { opacity: .45; cursor: not-allowed; }
+    select, textarea { width: 100%; background: #0b0f17; color: #e2e8f0; border: 1px solid #2a3548; border-radius: 8px; padding: 7px 8px; font-size: 12px; font-family: inherit; }
+    textarea { resize: vertical; min-height: 54px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
+    .card { background: #171e2b; border: 1px solid #243044; border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 7px; }
+    .card.pending { border-color: #f59e0b; background: #221c10; }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .status-pill { font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: #1e293b; color: #94a3b8; white-space: nowrap; }
+    .status-pill.ok { background: #14532d; color: #86efac; }
+    .status-pill.warn { background: #451a03; color: #fcd34d; }
+    .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border-radius: 999px; background: #0e131d; border: 1px solid #243044; font-size: 11.5px; color: #e2e8f0; max-width: 100%; }
+    .chip.selectable { cursor: pointer; user-select: none; transition: border-color .12s, background .12s; }
+    .chip.selectable:hover { border-color: #4f8cff; }
+    .chip.selectable.selected { background: #172554; border-color: #3b82f6; color: #eff6ff; }
+    .chip.selectable.unselected { opacity: .55; }
+    .chip-chk { font-size: 11px; font-weight: 700; color: #60a5fa; }
+    .chip-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 170px; }
+    .chip-dot { width: 7px; height: 7px; border-radius: 50%; background: #22c55e; flex-shrink: 0; }
+    .chip-dot.err { background: #ef4444; }
+    .sel-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: #94a3b8; }
+    .sel-links { display: inline-flex; gap: 6px; }
+    .link-btn { background: none; border: 0; color: #60a5fa; font-size: 11px; font-weight: 600; cursor: pointer; padding: 0; }
+    .link-btn:hover { text-decoration: underline; }
+    .plan-box { background: #0e131d; border: 1px solid #243044; border-radius: 8px; padding: 7px 9px; display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; }
+    .plan-box.update { border-color: #2563eb; background: #0f1b33; }
+    .plan-box.create { border-color: #0891b2; background: #0b222c; }
+    .plan-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .plan-badge { font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; padding: 2px 6px; border-radius: 5px; background: #1e293b; color: #93c5fd; white-space: nowrap; }
+    .plan-badge.update { background: #1d4ed8; color: #dbeafe; }
+    .plan-badge.create { background: #0e7490; color: #cffafe; }
+    .plan-name { font-weight: 600; color: #f1f5f9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .plan-desc { font-size: 11px; color: #94a3b8; line-height: 1.35; }
+    .verify-line { font-size: 11px; padding: 5px 8px; border-radius: 7px; border: 1px solid #166534; background: #0f291a; color: #86efac; }
+    .verify-line.warn { border-color: #b45309; background: #2b1d0b; color: #fcd34d; }
+    details.preview-box { background: #0b0f17; border: 1px solid #202a3b; border-radius: 8px; padding: 5px 8px; }
+    details.preview-box summary { cursor: pointer; font-size: 11.5px; color: #93c5fd; font-weight: 600; user-select: none; }
+    .prompt-pre { margin: 6px 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10.5px; color: #cbd5e1; line-height: 1.35; }
+    .proj { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 7px; border-radius: 7px; background: #0e131d; border: 1px solid #202a3b; }
+    .proj-meta { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+    .proj-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .proj-sub { font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .proj-sub.err { color: #f87171; }
+    .log { display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; }
+    .log-item { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; padding: 4px 6px; border-radius: 6px; background: #0d121b; color: #cbd5e1; }
+    .log-item.err { color: #fca5a5; }
+    .meter-wrap { display: flex; flex-direction: column; gap: 4px; }
+    .meter-bar { width: 100%; height: 6px; border-radius: 999px; background: #0b0f17; overflow: hidden; border: 1px solid #243044; }
+    .meter-fill { height: 100%; background: #22c55e; transition: width .2s; }
+    .meter-fill.warn { background: #f59e0b; }
+    .meter-fill.critical { background: #ef4444; }
+    .prof-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; }
+    .prof-btn { background: #0e131d; color: #cbd5e1; border: 1px solid #243044; border-radius: 7px; padding: 5px 7px; font-size: 11px; font-weight: 600; cursor: pointer; text-align: left; }
+    .prof-btn:hover { border-color: #4f8cff; color: #fff; }
+    .prof-btn.active { background: #172554; border-color: #3b82f6; color: #eff6ff; }
+    .act-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; }
+    .muted { color: #94a3b8; font-size: 11.5px; }
+    .toast { position: fixed; right: 18px; bottom: 64px; z-index: 2147483001; background: #14532d; color: #dcfce7; border: 1px solid #22c55e; padding: 8px 12px; border-radius: 9px; font-size: 12px; font-weight: 600; box-shadow: 0 8px 20px rgba(0,0,0,0.45); max-width: 340px; }
+    .toast.err { background: #7f1d1d; color: #fee2e2; border-color: #ef4444; }
+  `;
+  let cssAttached = false;
+  try {
+    if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(CSS_TEXT);
+      shadow.adoptedStyleSheets = [sheet];
+      cssAttached = true;
+    }
+  } catch {
+    cssAttached = false;
+  }
+  if (!cssAttached) {
+    const styleEl = document.createElement('style');
+    styleEl.textContent = CSS_TEXT;
+    shadow.appendChild(styleEl);
+  }
+
+  const wrap = document.createElement('div');
+  wrap.className = 'wrap';
+  const drawer = document.createElement('div');
+  drawer.className = 'drawer';
+  drawer.hidden = true;
+  const pill = document.createElement('div');
+  pill.className = 'pill';
+  wrap.append(drawer, pill);
+  shadow.appendChild(wrap);
+
+  let toastEl = null;
+  let toastTimer = null;
+  function showToast(msg, isErr) {
+    if (toastEl) toastEl.remove();
+    clearTimeout(toastTimer);
+    toastEl = document.createElement('div');
+    toastEl.className = `toast${isErr ? ' err' : ''}`;
+    toastEl.textContent = msg;
+    shadow.appendChild(toastEl);
+    toastTimer = setTimeout(() => {
+      if (toastEl) {
+        toastEl.remove();
+        toastEl = null;
+      }
+    }, 3400);
+  }
+
+  function getProjectIconSrc(proj) {
+    if (proj && typeof proj.iconDataUrl === 'string' && proj.iconDataUrl) return proj.iconDataUrl;
+    if (bridgeState && typeof bridgeState.defaultIconDataUrl === 'string' && bridgeState.defaultIconDataUrl) {
+      return bridgeState.defaultIconDataUrl;
+    }
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function') {
+        return chrome.runtime.getURL('icon.png');
+      }
+    } catch { /* ignore */ }
+    return '';
+  }
+
+  function makeIconImg(src, cls, size, title) {
+    if (!src) return null;
+    const img = document.createElement('img');
+    img.className = cls;
+    img.src = src;
+    img.alt = '';
+    img.width = size;
+    img.height = size;
+    if (title) img.title = title;
+    img.addEventListener('error', () => { img.hidden = true; }, { once: true });
+    return img;
+  }
+
+  function renderUI() {
+    const connectedProjects = bridgeState.projects.filter(p => p.enabled && p.connected);
+    const mode = bridgeState.settings.mode || 'full_auto';
+    const targetConfig = getTargetInstructionConfig();
+    const instStatus = getInstructionStatus(targetConfig);
+    const shortNames = connectedProjects.map(p => p.name).slice(0, 2).join(' + ') + (connectedProjects.length > 2 ? ' (+' + (connectedProjects.length - 2) + ')' : '');
+
+    // Pill
+    const dotCls = executing
+      ? 'busy'
+      : pendingManual || instStatus === 'outdated'
+        ? 'warn'
+        : connectedProjects.length
+          ? 'ok'
+          : '';
+    const statusText = executing
+      ? 'Rebound · Running tools...'
+      : pendingManual
+        ? 'Rebound · Approve (' + pendingManual.calls.length + ')'
+        : !connectedProjects.length
+          ? 'Rebound · No active project'
+          : instStatus === 'outdated'
+            ? 'Rebound · Update instructions'
+            : 'Rebound · ' + shortNames;
+
+    pill.replaceChildren();
+    const dot = document.createElement('span');
+    dot.className = 'dot ' + dotCls;
+    pill.append(dot);
+    const pillProjs = connectedProjects.length ? connectedProjects.slice(0, 3) : [null];
+    const pillIcos = document.createElement('span');
+    pillIcos.className = 'pill-icos';
+    for (const p of pillProjs) {
+      const img = makeIconImg(getProjectIconSrc(p), 'pill-ico', 17, p ? p.name : 'rebound-mcp');
+      if (img) pillIcos.append(img);
+    }
+    if (pillIcos.childElementCount) pill.append(pillIcos);
+    const txt = document.createElement('span');
+    txt.textContent = statusText;
+    pill.append(txt);
+    if (executing) {
+      const stopBtn = document.createElement('button');
+      stopBtn.className = 'stop-mini';
+      stopBtn.textContent = 'STOP';
+      stopBtn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        aborted = true;
+        executing = false;
+        showToast('Auto-execution stopped.', true);
+        renderUI();
+      });
+      pill.append(stopBtn);
+    }
+
+    drawer.hidden = !drawerOpen;
+    if (!drawerOpen) return;
+
+    drawer.replaceChildren();
+
+    // Header (pure DOM, zero innerHTML for Google Trusted Types compatibility)
+    const head = document.createElement('div');
+    head.className = 'head';
+    const title = document.createElement('div');
+    title.className = 'title';
+    const headIco = makeIconImg(getProjectIconSrc(connectedProjects.length === 1 ? connectedProjects[0] : null), 'pill-ico', 18, '');
+    if (headIco) title.append(headIco);
+    const tName = document.createElement('span');
+    tName.textContent = 'rebound-mcp';
+    const tBadge = document.createElement('span');
+    const isDirect = bridgeState.transport === 'cdp';
+    tBadge.className = 'badge' + (isDirect ? ' direct' : '');
+    tBadge.textContent = isDirect ? 'Direct' : 'Extension';
+    title.append(tName, tBadge);
+    const headBtns = document.createElement('div');
+    headBtns.className = 'row';
+    const bRefresh = Object.assign(document.createElement('button'), {
+      className: 'btn sm',
+      textContent: '↻',
+      title: 'Refresh active projects from rebound-mcp',
+    });
+    bRefresh.addEventListener('click', async () => {
+      await refreshBridgeState(true);
+      showToast('Synced active projects from rebound-mcp.', false);
+    });
+    const bClose = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: '×' });
+    bClose.addEventListener('click', () => { drawerOpen = false; renderUI(); });
+    headBtns.append(bRefresh, bClose);
+    head.append(title, headBtns);
+    drawer.append(head);
+
+    // Pending approval banner (only shown in Read Auto / Manual or after turn limit)
+    if (pendingManual) {
+      const pCard = document.createElement('div');
+      pCard.className = 'card pending';
+      const pTitle = document.createElement('strong');
+      pTitle.textContent = pendingManual.reason + ' (' + pendingManual.calls.length + ' call' + (pendingManual.calls.length > 1 ? 's' : '') + ')';
+      const pList = document.createElement('div');
+      pList.className = 'muted';
+      pList.textContent = pendingManual.calls.map(c => c.tool + '(' + Object.keys(c.arguments || {}).join(', ') + ')').join(' · ');
+      const pRow = document.createElement('div');
+      pRow.className = 'row';
+      const bRun = Object.assign(document.createElement('button'), { className: 'btn primary sm', textContent: 'Run & reply' });
+      bRun.addEventListener('click', () => {
+        const pm = pendingManual;
+        consecutiveAutoTurns = 0;
+        executeAndReply(pm.calls, pm.turnId, pm.turnSig);
+      });
+      const bSkip = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: 'Skip' });
+      bSkip.addEventListener('click', () => {
+        seenTurnSignatures.add(pendingManual.turnSig);
+        pendingManual = null;
+        renderUI();
+      });
+      pRow.append(bRun, bSkip);
+      pCard.append(pTitle, pList, pRow);
+      drawer.append(pCard);
+    }
+
+    // Main card: System Instructions (the core purpose of the AI Studio menu)
+    const bundle = getTargetInstructionBundle();
+    const selectedProjects = bundle.projects;
+    const selectedSet = new Set(selectedProjects.map(p => p.id));
+    const domSnap = inspectAiStudioDomState();
+    const plan = typeof P.planInstructionAction === 'function'
+      ? P.planInstructionAction(domSnap, targetConfig, { forceNew: false })
+      : { action: targetConfig.key ? 'match_or_create' : 'none', targetName: targetConfig.profileName || '', currentName: domSnap.currentName, summary: '' };
+
+    const instCard = document.createElement('div');
+    instCard.className = 'card';
+    const instHead = document.createElement('div');
+    instHead.className = 'card-head';
+    const instTitle = document.createElement('strong');
+    instTitle.textContent = 'System Instructions & Presets';
+    const stPill = document.createElement('span');
+    if (instStatus === 'synced') {
+      stPill.className = 'status-pill ok';
+      stPill.textContent = 'Up to date';
+    } else if (instStatus === 'outdated') {
+      stPill.className = 'status-pill warn';
+      stPill.textContent = 'Update needed';
+    } else if (selectedProjects.length) {
+      stPill.className = 'status-pill';
+      stPill.textContent = 'Ready';
+    } else {
+      stPill.className = 'status-pill';
+      stPill.textContent = connectedProjects.length ? 'Select project' : 'No project';
+    }
+    instHead.append(instTitle, stPill);
+    instCard.append(instHead);
+
+    // Explicit per-preset project picker (choose 1, several, or a subset before injecting)
+    if (bridgeState.projects.length) {
+      const selHead = document.createElement('div');
+      selHead.className = 'sel-head';
+      const selLbl = document.createElement('span');
+      selLbl.textContent = `Projects in preset (${selectedProjects.length}/${connectedProjects.length} active)`;
+      const selLinks = document.createElement('span');
+      selLinks.className = 'sel-links';
+      if (connectedProjects.length > 1) {
+        const bAll = Object.assign(document.createElement('button'), { type: 'button', className: 'link-btn', textContent: 'All' });
+        bAll.addEventListener('click', () => {
+          selectedProjectIds = null;
+          userClearedSelection = false;
+          savePresetSelection();
+          renderUI();
+        });
+        const bNone = Object.assign(document.createElement('button'), { type: 'button', className: 'link-btn', textContent: 'None' });
+        bNone.addEventListener('click', () => {
+          selectedProjectIds = new Set();
+          userClearedSelection = true;
+          savePresetSelection();
+          renderUI();
+        });
+        selLinks.append(bAll, bNone);
+      }
+      selHead.append(selLbl, selLinks);
+      instCard.append(selHead);
+
+      const chips = document.createElement('div');
+      chips.className = 'chips';
+      for (const p of bridgeState.projects) {
+        const isConn = Boolean(p.enabled !== false && p.connected);
+        const isSel = isConn && selectedSet.has(p.id);
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'chip' + (isConn ? (' selectable ' + (isSel ? 'selected' : 'unselected')) : '');
+        chip.disabled = !isConn;
+        chip.title = (p.folder || p.name) + (isConn ? ' — click to include/exclude from this preset' : ' (offline)');
+        if (isConn) {
+          const chk = document.createElement('span');
+          chk.className = 'chip-chk';
+          chk.textContent = isSel ? '☑' : '☐';
+          chip.append(chk);
+          chip.addEventListener('click', () => {
+            const next = new Set(selectedSet);
+            if (next.has(p.id)) {
+              next.delete(p.id);
+            } else {
+              next.add(p.id);
+            }
+            if (next.size === connectedProjects.length) {
+              selectedProjectIds = null;
+              userClearedSelection = false;
+            } else {
+              selectedProjectIds = next;
+              userClearedSelection = next.size === 0;
+            }
+            savePresetSelection();
+            renderUI();
+          });
+        } else {
+          const cDot = document.createElement('span');
+          cDot.className = 'chip-dot err';
+          chip.append(cDot);
+        }
+        const chipImg = makeIconImg(getProjectIconSrc(p), 'chip-ico', 15, p.name);
+        if (chipImg) chip.append(chipImg);
+        const cName = document.createElement('span');
+        cName.className = 'chip-name';
+        cName.textContent = p.name;
+        const cMeta = document.createElement('span');
+        cMeta.className = 'muted';
+        cMeta.textContent = isConn ? String(p.toolCount || 0) : 'offline';
+        chip.append(cName, cMeta);
+        chips.append(chip);
+      }
+      instCard.append(chips);
+    } else {
+      const empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.textContent = isDirect
+        ? 'Active projects are managed in rebound-mcp. Start a folder there, then click Refresh.'
+        : 'Paste your Rebound bundle below to connect local project(s).';
+      instCard.append(empty);
+    }
+
+    // Clear Create vs Update action plan preview
+    if (selectedProjects.length && targetConfig.profileName) {
+      const planBox = document.createElement('div');
+      const kindCls = plan.action === 'update' ? ' update' : plan.action === 'create' ? ' create' : '';
+      planBox.className = 'plan-box' + kindCls;
+      const planTop = document.createElement('div');
+      planTop.className = 'plan-top';
+      const pName = document.createElement('span');
+      pName.className = 'plan-name';
+      pName.textContent = targetConfig.profileName;
+      pName.title = targetConfig.profileName;
+      const pBadge = document.createElement('span');
+      pBadge.className = 'plan-badge' + kindCls;
+      pBadge.textContent = plan.action === 'update'
+        ? 'UPDATE EXISTING'
+        : plan.action === 'create'
+          ? 'CREATE NEW'
+          : plan.action === 'inject'
+            ? 'INJECT'
+            : 'MATCH / CREATE';
+      planTop.append(pName, pBadge);
+      const pDesc = document.createElement('div');
+      pDesc.className = 'plan-desc';
+      const curNote = domSnap.panelOpen && domSnap.currentName
+        ? `Active in AI Studio: "${domSnap.currentName}". `
+        : '';
+      pDesc.textContent = curNote + plan.summary;
+      planBox.append(planTop, pDesc);
+      instCard.append(planBox);
+    } else if (connectedProjects.length && !selectedProjects.length) {
+      const noSel = document.createElement('div');
+      noSel.className = 'plan-box';
+      noSel.textContent = 'Click one or more projects above to build a preset.';
+      instCard.append(noSel);
+    }
+
+    // Last verified DOM injection feedback
+    if (lastInjection.url === location.href && lastInjection.configKey === targetConfig.key && lastInjection.action) {
+      const vLine = document.createElement('div');
+      vLine.className = 'verify-line' + (lastInjection.verified ? '' : ' warn');
+      const vVerb = lastInjection.action === 'created'
+        ? 'Created'
+        : lastInjection.action === 'updated'
+          ? 'Updated'
+          : lastInjection.action === 'synced'
+            ? 'Synced'
+            : 'Injected';
+      vLine.textContent = lastInjection.verified
+        ? `✓ Verified in AI Studio: ${vVerb} "${lastInjection.profileName || targetConfig.profileName}" (${lastInjection.projectCount} proj, ${lastInjection.toolCount} tools).`
+        : `⚠ ${vVerb} "${lastInjection.profileName || targetConfig.profileName}" — ${lastInjection.verifyNote || 'check AI Studio Save button.'}`;
+      instCard.append(vLine);
+    }
+
+    const primaryLabel = !selectedProjects.length
+      ? 'Select project(s) above'
+      : plan.action === 'update'
+        ? 'Update existing preset'
+        : plan.action === 'create'
+          ? 'Create new preset'
+          : 'Inject / Update preset';
+
+    const bInject = Object.assign(document.createElement('button'), {
+      className: 'btn primary full',
+      textContent: primaryLabel,
+      disabled: !selectedProjects.length,
+      title: plan.summary || 'Finds existing AI Studio instructions matching this exact preset and updates them, or creates a new preset.',
+    });
+    bInject.addEventListener('click', () => injectSystemInstructions({ silent: false, forceNew: false }));
+    instCard.append(bInject);
+
+    const subActRow = document.createElement('div');
+    subActRow.className = 'row';
+    const bNewInst = Object.assign(document.createElement('button'), {
+      className: 'btn sm',
+      textContent: '+ Create as new preset',
+      disabled: !selectedProjects.length,
+      title: 'Always create a brand-new System Instructions preset in AI Studio for the selected projects (keeps existing ones untouched)',
+    });
+    bNewInst.style.flex = '1';
+    bNewInst.addEventListener('click', () => injectSystemInstructions({ silent: false, forceNew: true }));
+
+    const bCopyPrompt = Object.assign(document.createElement('button'), {
+      className: 'btn sm',
+      textContent: 'Copy',
+      disabled: !bundle.prompt,
+      title: 'Copy generated System Instructions for selected projects to clipboard',
+    });
+    bCopyPrompt.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(bundle.prompt);
+      showToast(`Copied preset "${targetConfig.profileName}" (${selectedProjects.length} proj).`, false);
+    });
+    subActRow.append(bNewInst, bCopyPrompt);
+    instCard.append(subActRow);
+
+    const autoRow = document.createElement('label');
+    autoRow.className = 'row muted';
+    autoRow.style.cursor = 'pointer';
+    const autoCb = Object.assign(document.createElement('input'), {
+      type: 'checkbox',
+      checked: Boolean(bridgeState.settings && bridgeState.settings.autoInject),
+    });
+    autoCb.addEventListener('change', async () => {
+      const r = await sendBg({ type: 'SET_SETTINGS', patch: { autoInject: autoCb.checked } });
+      if (r && r.state) bridgeState = r.state;
+      if (autoCb.checked) {
+        lastInjection = { url: '', configKey: '', profileName: '', projects: [], action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
+        injectAttemptsForUrl = 0;
+        ensurePersistentInjection().catch(() => {});
+      }
+      renderUI();
+    });
+    const autoTxt = document.createElement('span');
+    autoTxt.textContent = 'Auto-inject on new chats (off by default)';
+    autoRow.append(autoCb, autoTxt);
+    instCard.append(autoRow);
+
+    if (bundle.prompt) {
+      const prevBox = document.createElement('details');
+      prevBox.className = 'preview-box';
+      const prevSum = document.createElement('summary');
+      prevSum.textContent = `Preview instructions (${selectedProjects.length} proj · ${bundle.toolCount} tools · ${bundle.prompt.length} chars)`;
+      const prevPre = document.createElement('pre');
+      prevPre.className = 'prompt-pre';
+      prevPre.textContent = bundle.prompt;
+      prevBox.append(prevSum, prevPre);
+      instCard.append(prevBox);
+    }
+    drawer.append(instCard);
+
+    // Compact tool execution card
+    const ctrlCard = document.createElement('div');
+    ctrlCard.className = 'card';
+    const modeRow = document.createElement('div');
+    modeRow.className = 'row';
+    const modeSel = document.createElement('select');
+    modeSel.style.flex = '1';
+    for (const [val, label] of [
+      ['full_auto', 'Full Auto (runs & replies automatically)'],
+      ['read_auto', 'Read Auto (asks before writes)'],
+      ['manual', 'Manual (asks before every call)'],
+    ]) {
+      modeSel.add(new Option(label, val, val === mode, val === mode));
+    }
+    modeSel.addEventListener('change', async () => {
+      const r = await sendBg({ type: 'SET_SETTINGS', patch: { mode: modeSel.value } });
+      if (r && r.state) bridgeState = r.state;
+      renderUI();
+    });
+    const bUndo = Object.assign(document.createElement('button'), {
+      className: 'btn sm',
+      textContent: 'Undo',
+      title: 'Undo last file edit in rebound-mcp',
+      disabled: !connectedProjects.length,
+    });
+    bUndo.addEventListener('click', async () => {
+      const targetProj = resolveDefaultProjectName();
+      const r = await sendBg({ type: 'UNDO_LAST', project: targetProj || undefined });
+      if (r && r.ok) {
+        showToast('Undid last change in ' + (r.project || 'project') + '.', false);
+        addLog({ kind: 'info', label: 'undo_change (' + (r.project || '') + ')', ok: true });
+      } else {
+        showToast((r && r.error) || 'Nothing to undo.', true);
+      }
+    });
+    modeRow.append(modeSel, bUndo);
+    ctrlCard.append(modeRow);
+    drawer.append(ctrlCard);
+
+    // AI Studio Power Suite Card: Telemetry, Agent Profiles, Native FC, Context Pack, Multimodal, Swarm & Surfaces
+    if (PWR) {
+      const surface = typeof PWR.detectAiStudioSurface === 'function' ? PWR.detectAiStudioSurface(location.href) : 'chat';
+      const health = typeof PWR.evaluateContextHealth === 'function'
+        ? PWR.evaluateContextHealth(liveTelemetry.totalTokens, liveTelemetry.contextWindow)
+        : { used: 0, limit: 1048576, pct: 0, level: 'ok', recommendation: '' };
+
+      const pwrCard = document.createElement('div');
+      pwrCard.className = 'card';
+      const pwrHead = document.createElement('div');
+      pwrHead.className = 'card-head';
+      const pwrTitle = document.createElement('strong');
+      pwrTitle.textContent = 'AI Studio Power Suite';
+      const surfPill = document.createElement('span');
+      surfPill.className = 'status-pill' + (health.level === 'critical' ? ' warn' : '');
+      surfPill.textContent = surface.toUpperCase() + (liveTelemetry.finishReason ? ' · ' + liveTelemetry.finishReason : '');
+      pwrHead.append(pwrTitle, surfPill);
+      pwrCard.append(pwrHead);
+
+      // Context & Token Telemetry Gauge
+      const mWrap = document.createElement('div');
+      mWrap.className = 'meter-wrap';
+      const mInfo = document.createElement('div');
+      mInfo.className = 'sel-head';
+      const mLeft = document.createElement('span');
+      mLeft.textContent = health.used > 0
+        ? `Context: ${health.used.toLocaleString('en-US')} / ${Math.round(health.limit / 1000)}k (${health.pct}%)`
+        : 'Context telemetry: waiting for turn';
+      const mRight = document.createElement('span');
+      mRight.textContent = liveTelemetry.model ? liveTelemetry.model.replace(/^models\//, '') : '';
+      mInfo.append(mLeft, mRight);
+      const mBar = document.createElement('div');
+      mBar.className = 'meter-bar';
+      const mFill = document.createElement('div');
+      mFill.className = 'meter-fill' + (health.level === 'critical' ? ' critical' : health.level === 'warn' ? ' warn' : '');
+      mFill.style.width = `${Math.max(health.used > 0 ? 2 : 0, Math.min(100, health.pct))}%`;
+      mBar.append(mFill);
+      mWrap.append(mInfo, mBar);
+      if (health.recommendation) {
+        const mRec = document.createElement('div');
+        mRec.className = 'plan-desc';
+        mRec.textContent = health.recommendation;
+        mWrap.append(mRec);
+      }
+      pwrCard.append(mWrap);
+
+      // Agent Profiles (Run Settings presets) + Dynamic Thinking toggle
+      const profGrid = document.createElement('div');
+      profGrid.className = 'prof-grid';
+      for (const prof of PWR.listAgentProfiles()) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'prof-btn' + (activeProfileId === prof.id ? ' active' : '');
+        b.textContent = prof.short;
+        b.title = prof.description;
+        b.addEventListener('click', () => applyAgentProfile(prof.id));
+        profGrid.append(b);
+      }
+      pwrCard.append(profGrid);
+
+      const apRow = document.createElement('label');
+      apRow.className = 'row muted';
+      apRow.style.cursor = 'pointer';
+      const apCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: autoPilotEnabled });
+      apCb.addEventListener('change', () => {
+        autoPilotEnabled = apCb.checked;
+        dynamicThinkingEnabled = autoPilotEnabled;
+        try { sessionStorage.setItem(AUTOPILOT_TAB_KEY, autoPilotEnabled ? '1' : '0'); } catch { /* ignore */ }
+        showToast(autoPilotEnabled
+          ? 'Agent Auto-Pilot ON (self-config tools + Dynamic Thinking + auto Max Output).'
+          : 'Agent Auto-Pilot OFF (manual Run Settings control).', false);
+        renderUI();
+      });
+      const apTxt = document.createElement('span');
+      apTxt.textContent = `Agent Auto-Pilot (${currentThinkingLevel}, self-config tools + Max Output)`;
+      apRow.append(apCb, apTxt);
+      pwrCard.append(apRow);
+
+      // Core Power Actions: Max Output, Native FC, Repo Context Pack, Studio Media, Branch Handoff, Build Sync
+      const actGrid = document.createElement('div');
+      actGrid.className = 'act-grid';
+      const mkAct = (label, title, disabled, fn) => {
+        const b = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: label, title, disabled });
+        b.addEventListener('click', fn);
+        return b;
+      };
+      actGrid.append(
+        mkAct(
+          lastOutputLength ? `Max Output (${Math.round(lastOutputLength / 1024)}k)` : 'Max Output',
+          'Auto-open Advanced settings and set AI Studio Output length to the active model maximum (e.g. 65536)',
+          false,
+          () => maximizeOutputLength()
+        ),
+        mkAct('Sync Native FC', 'Push Gemini Function Calling JSON declarations into AI Studio', !selectedProjects.length, () => syncNativeFunctionDeclarations()),
+        mkAct('Context Pack', 'Generate secret-free repo digest (.md) & attach to composer', !selectedProjects.length, () => attachRepoContextPack()),
+        mkAct('Studio Media', 'Attach latest Rebound Studio H.264 video or capture', false, () => attachLatestStudioMedia()),
+        mkAct('Branch Tab', 'Open a fresh AI Studio tab pre-seeded with a clean handoff summary', !isDirect, () => branchToCleanHandoffTab())
+      );
+      pwrCard.append(actGrid);
+
+      if (surface === 'build' || selectedProjects.length) {
+        const buildRow = document.createElement('div');
+        buildRow.className = 'row';
+        const bSyncBuild = mkAct(
+          'Sync Build Code -> Local',
+          'Extract file-tagged code blocks from latest response and write locally via write_files (undoable)',
+          !selectedProjects.length,
+          () => syncBuildCodeToLocal()
+        );
+        bSyncBuild.style.flex = '1';
+        buildRow.append(bSyncBuild);
+        pwrCard.append(buildRow);
+      }
+
+      // Collapsible Multi-Tab Swarm & AI Studio Surfaces (Compare / Build / Live)
+      if (isDirect) {
+        const swDet = document.createElement('details');
+        swDet.className = 'preview-box';
+        const swSum = document.createElement('summary');
+        swSum.textContent = 'Swarm (Worktrees) & Surfaces (Compare / Build / Live)';
+        const swBody = document.createElement('div');
+        swBody.style.display = 'flex';
+        swBody.style.flexDirection = 'column';
+        swBody.style.gap = '6px';
+        swBody.style.marginTop = '6px';
+
+        const surfRow = document.createElement('div');
+        surfRow.className = 'row';
+        surfRow.append(
+          mkAct('Compare', 'Open AI Studio Compare mode tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'compare' }).then(() => showToast('Opened Compare tab.', false))),
+          mkAct('Build / Apps', 'Open AI Studio Build / Apps tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'build' }).then(() => showToast('Opened Build / Apps tab.', false))),
+          mkAct('Live', 'Open AI Studio Stream Realtime (Live) tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'live' }).then(() => showToast('Opened Live Realtime tab.', false)))
+        );
+        swBody.append(surfRow);
+
+        const swTa = Object.assign(document.createElement('textarea'), {
+          placeholder: 'Parallel worker tasks (1 per line):\nWorker 1: implement backend\nWorker 2: add unit tests',
+          value: swarmTasksText,
+        });
+        swTa.addEventListener('input', () => { swarmTasksText = swTa.value; });
+        const swOpts = document.createElement('div');
+        swOpts.className = 'row muted';
+        const wtLbl = document.createElement('label');
+        wtLbl.className = 'row';
+        const wtCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: swarmUseWorktrees });
+        wtCb.addEventListener('change', () => { swarmUseWorktrees = wtCb.checked; });
+        wtLbl.append(wtCb, document.createTextNode('Git worktrees'));
+        const cmpLbl = document.createElement('label');
+        cmpLbl.className = 'row';
+        const cmpCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: swarmOpenCompare });
+        cmpCb.addEventListener('change', () => { swarmOpenCompare = cmpCb.checked; });
+        cmpLbl.append(cmpCb, document.createTextNode('+ Compare tab'));
+        swOpts.append(wtLbl, cmpLbl);
+
+        const swBtns = document.createElement('div');
+        swBtns.className = 'row';
+        const bLaunchSwarm = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn primary sm',
+          textContent: 'Launch Swarm',
+          disabled: !selectedProjects.length,
+        });
+        bLaunchSwarm.style.flex = '1';
+        bLaunchSwarm.addEventListener('click', async () => {
+          const lines = swarmTasksText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+          if (!lines.length) {
+            showToast('Enter at least 1 worker task (one per line).', true);
+            return;
+          }
+          const targetProj = selectedProjects[0] ? selectedProjects[0].name : '';
+          const resp = await sendBg({
+            type: 'SPAWN_SWARM',
+            project: targetProj,
+            goal: detectChatTitle() || `Swarm on ${targetProj}`,
+            tasks: lines,
+            useWorktrees: swarmUseWorktrees,
+            openCompare: swarmOpenCompare,
+          });
+          if (resp && resp.ok) {
+            showToast(`Spawned ${resp.count} Swarm worker tab(s)${resp.compareOpened ? ' + Compare reviewer' : ''}.`, false);
+            addLog({ kind: 'info', label: `Swarm launched (${resp.count} workers)`, ok: true });
+          } else {
+            showToast((resp && resp.error) || 'Swarm launch failed.', true);
+          }
+        });
+        const bStopSwarm = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn danger sm',
+          textContent: 'Stop',
+        });
+        bStopSwarm.addEventListener('click', async () => {
+          await sendBg({ type: 'STOP_SWARM' });
+          showToast('Closed Swarm worker tabs.', false);
+          addLog({ kind: 'info', label: 'Swarm stopped', ok: true });
+        });
+        swBtns.append(bLaunchSwarm, bStopSwarm);
+        swBody.append(swTa, swOpts, swBtns);
+        swDet.append(swSum, swBody);
+        pwrCard.append(swDet);
+      }
+      drawer.append(pwrCard);
+    }
+
+    // Extension-only connection card (never shown in Direct CDP mode)
+    if (!isDirect) {
+      const extCard = document.createElement('div');
+      extCard.className = 'card';
+      const extHead = document.createElement('strong');
+      extHead.textContent = 'Extension connection';
+      extCard.append(extHead);
+      for (const p of bridgeState.projects) {
+        const item = document.createElement('div');
+        item.className = 'proj';
+        const pImg = makeIconImg(getProjectIconSrc(p), 'proj-ico', 20, p.name);
+        if (pImg) item.append(pImg);
+        const meta = document.createElement('div');
+        meta.className = 'proj-meta';
+        const nm = document.createElement('div');
+        nm.className = 'proj-name';
+        nm.textContent = p.name;
+        const sub = document.createElement('div');
+        sub.className = 'proj-sub' + (p.lastError ? ' err' : '');
+        sub.textContent = p.connected ? 'Connected · ' + p.toolCount + ' tools' : (p.lastError || 'Disconnected');
+        meta.append(nm, sub);
+        const bRm = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: '×', title: 'Remove' });
+        bRm.addEventListener('click', async () => {
+          const r = await sendBg({ type: 'REMOVE_PROJECT', projectId: p.id });
+          if (r && r.state) bridgeState = r.state;
+          renderUI();
+        });
+        item.append(meta, bRm);
+        extCard.append(item);
+      }
+      const impInput = document.createElement('textarea');
+      impInput.placeholder = 'Paste Rebound AI Studio bundle JSON or http://127.0.0.1:PORT/mcp/TOKEN';
+      const impBtn = Object.assign(document.createElement('button'), { className: 'btn primary sm', textContent: '+ Connect project(s)' });
+      impBtn.addEventListener('click', async () => {
+        const raw = impInput.value.trim();
+        if (!raw) return;
+        impBtn.disabled = true;
+        const r = await sendBg({ type: 'IMPORT_BUNDLE', rawText: raw });
+        impBtn.disabled = false;
+        if (r && r.ok && r.state) {
+          bridgeState = r.state;
+          impInput.value = '';
+          renderUI();
+          showToast('Connected ' + r.importedCount + ' project(s). Click Inject / Update instructions when ready.', false);
+        } else {
+          showToast((r && r.error) || 'Invalid bundle or URL.', true);
+        }
+      });
+      extCard.append(impInput, impBtn);
+      drawer.append(extCard);
+    }
+
+    // Recent tool log
+    if (activityLog.length) {
+      const logCard = document.createElement('div');
+      logCard.className = 'card';
+      const lh = document.createElement('strong');
+      lh.textContent = 'Live tool activity';
+      const list = document.createElement('div');
+      list.className = 'log';
+      for (const entry of activityLog) {
+        const row = document.createElement('div');
+        row.className = 'log-item' + (entry.ok ? '' : ' err');
+        const left = document.createElement('span');
+        left.textContent = (entry.ok ? '✓ ' : '✕ ') + entry.label + (entry.detail ? ' — ' + entry.detail : '');
+        const right = document.createElement('span');
+        right.className = 'muted';
+        right.textContent = typeof entry.ms === 'number' ? entry.ms + 'ms' : entry.ts;
+        row.append(left, right);
+        list.append(row);
+      }
+      logCard.append(lh, list);
+      drawer.append(logCard);
+    }
+  }
+
+  pill.addEventListener('click', () => {
+    drawerOpen = !drawerOpen;
+    renderUI();
+    if (drawerOpen) {
+      refreshBridgeState(false).catch(() => {});
+    }
+  });
+
+  // ---- Boot ----
+
+  async function init() {
+    if (document.readyState === 'loading' || !document.body) {
+      await new Promise(resolve => {
+        if (document.body) return resolve();
+        document.addEventListener('DOMContentLoaded', () => resolve(), { once: true });
+        const waitBody = setInterval(() => {
+          if (document.body) {
+            clearInterval(waitBody);
+            resolve();
+          }
+        }, 50);
+      });
+    }
+    mountHost();
+    snapshotExistingHistory();
+    if (PWR && typeof PWR.installPassiveNetworkTelemetry === 'function') {
+      PWR.installPassiveNetworkTelemetry(updateTelemetry);
+    }
+    const r = await sendBg({ type: 'GET_STATE', autoConnect: true });
+    if (r && r.state) {
+      bridgeState = r.state;
+    }
+    lastStateRefreshAt = Date.now();
+    renderUI();
+    deliverPendingSeedPrompt().catch(() => {});
+    if (bridgeState.systemPrompt && bridgeState.settings && bridgeState.settings.autoInject) {
+      ensurePersistentInjection().catch(() => {});
+      setTimeout(() => { ensurePersistentInjection().catch(() => {}); }, 1500);
+    }
+
+    const onWinFocus = () => {
+      if (!isOwnerActive()) return;
+      refreshBridgeState(false).catch(() => {});
+    };
+    const onVisChange = () => {
+      if (!isOwnerActive()) return;
+      if (!document.hidden) refreshBridgeState(false).catch(() => {});
+    };
+    window.addEventListener('focus', onWinFocus);
+    document.addEventListener('visibilitychange', onVisChange);
+
+    const observer = new MutationObserver(muts => {
+      if (!isOwnerActive()) return;
+      if (muts.every(m => m.target && host.contains(m.target))) return;
+      if (scanTimer) clearTimeout(scanTimer);
+      scanTimer = setTimeout(() => { scanLatestTurn().catch(() => {}); }, 120);
+    });
+    const observeTarget = document.body || document.documentElement;
+    if (observeTarget) {
+      observer.observe(observeTarget, { childList: true, subtree: true, characterData: true });
+    }
+
+    let unsubCdpTick = () => {};
+    // Host-driven unthrottled CDP tick keeps background AI Studio tabs alive without bringing them to the front.
+    if (typeof window.__reboundOnCdpTick === 'function') {
+      unsubCdpTick = window.__reboundOnCdpTick(() => {
+        if (!isOwnerActive()) {
+          unmountSelf();
+          return;
+        }
+        mountHost();
+        if (Date.now() - lastStateRefreshAt >= 15000) {
+          refreshBridgeState(false).catch(() => {});
+        }
+        scanLatestTurn().catch(() => {});
+      });
+    }
+
+    // Light fallback interval for route transitions & host re-mount
+    const fallbackInterval = setInterval(() => {
+      if (!isOwnerActive()) {
+        unmountSelf();
+        return;
+      }
+      mountHost();
+      scanLatestTurn().catch(() => {});
+    }, 1500);
+
+    const onTakeover = ev => {
+      const det = ev && ev.detail;
+      if (!det || det.instanceId === instanceId) return;
+      // Direct CDP always wins over extension; same transport newer mount also replaces cleanly.
+      if (det.transport === 'cdp' || det.transport === transportKind) {
+        unmountSelf();
+      }
+    };
+    document.addEventListener('rebound-aistudio-takeover', onTakeover);
+
+    function unmountSelf() {
+      if (dead) return;
+      dead = true;
+      aborted = true;
+      try { unsubCdpTick(); } catch { /* ignore */ }
+      if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
+      if (stabilityTimer) { clearTimeout(stabilityTimer); stabilityTimer = null; }
+      if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+      clearInterval(fallbackInterval);
+      observer.disconnect();
+      window.removeEventListener('focus', onWinFocus);
+      document.removeEventListener('visibilitychange', onVisChange);
+      document.removeEventListener('keydown', onDocKeydown, true);
+      document.removeEventListener('click', onDocClick, true);
+      document.removeEventListener('rebound-aistudio-takeover', onTakeover);
+      if (host.isConnected) host.remove();
+      if (docRoot && docRoot.dataset && docRoot.dataset.reboundAistudioOwner === instanceId) {
+        delete docRoot.dataset.reboundAistudioOwner;
+        delete docRoot.dataset.reboundAistudioTransport;
+        delete docRoot.dataset.reboundAistudioVersion;
+      }
+      window.__reboundAiStudioBridgeLoaded = false;
+    }
+
+    window.__reboundAiStudioBridgeUnmount = unmountSelf;
+  }
+
+  init().catch(() => {});
+})();

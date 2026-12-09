@@ -1,0 +1,574 @@
+/* global chrome, importScripts, ReboundProtocol */
+'use strict';
+
+importScripts('protocol.js');
+
+const DEFAULT_SETTINGS = {
+  mode: 'full_auto', // 'full_auto' | 'read_auto' | 'manual'
+  autoInject: false,
+  maxConsecutiveTurns: 25,
+  turnDelayMs: 120,
+};
+
+// Runtime in-memory MCP connection state per project ID (survives across tab messages while SW is alive).
+const runtime = new Map();
+let lastSyncedTitles = new Map(); // projectId -> title
+
+function getRuntime(projectId) {
+  let st = runtime.get(projectId);
+  if (!st) {
+    st = {
+      connected: false,
+      connecting: false,
+      connectPromise: null,
+      sessionId: '',
+      tools: [],
+      instructions: '',
+      serverInfo: null,
+      iconDataUrl: '',
+      lastError: '',
+      lastCheckedAt: 0,
+    };
+    runtime.set(projectId, st);
+  }
+  return st;
+}
+
+async function loadStore() {
+  const data = await chrome.storage.local.get(['projects', 'settings']);
+  const projects = Array.isArray(data.projects) ? data.projects : [];
+  const settings = Object.assign({}, DEFAULT_SETTINGS, data.settings || {});
+  return { projects, settings };
+}
+
+async function saveStore(patch) {
+  await chrome.storage.local.set(patch);
+}
+
+function parseSseOrJsonText(text, contentType) {
+  const ct = String(contentType || '').toLowerCase();
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return null;
+  if (ct.includes('text/event-stream') || trimmed.startsWith('event:') || trimmed.startsWith('data:')) {
+    const lines = trimmed.split(/\r?\n/);
+    let lastJson = null;
+    for (const line of lines) {
+      if (line.startsWith('data:')) {
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        try {
+          lastJson = JSON.parse(payload);
+        } catch {
+          // ignore non-json SSE data
+        }
+      }
+    }
+    return lastJson;
+  }
+  return JSON.parse(trimmed);
+}
+
+let rpcSeq = 1;
+
+async function mcpPost(project, bodyObj, sessionId) {
+  const headers = {
+    'Content-Type': 'application/json',
+    'Accept': 'application/json, text/event-stream',
+  };
+  if (sessionId) {
+    headers['Mcp-Session-Id'] = sessionId;
+  }
+  const resp = await fetch(project.url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(bodyObj),
+  });
+  const nextSid = resp.headers.get('mcp-session-id') || sessionId || '';
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}: ${text.slice(0, 240) || resp.statusText}`);
+  }
+  const parsed = parseSseOrJsonText(text, resp.headers.get('content-type'));
+  return { status: resp.status, sessionId: nextSid, body: parsed };
+}
+
+async function connectProject(project, forceReconnect) {
+  const st = getRuntime(project.id);
+  if (st.connected && st.tools.length > 0 && !forceReconnect) {
+    return st;
+  }
+  if (st.connectPromise && !forceReconnect) {
+    return st.connectPromise;
+  }
+  st.connecting = true;
+  st.lastError = '';
+  const run = (async () => {
+    try {
+      const initResp = await mcpPost(
+        project,
+        {
+          jsonrpc: '2.0',
+          id: rpcSeq++,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: {
+              name: 'Google AI Studio',
+              version: '1.0.0',
+            },
+          },
+        },
+        ''
+      );
+      if (initResp.body && initResp.body.error) {
+        throw new Error(initResp.body.error.message || 'MCP initialize failed');
+      }
+      const sid = initResp.sessionId || '';
+      st.sessionId = sid;
+      const initRes = (initResp.body && initResp.body.result) || {};
+      st.instructions = String(initRes.instructions || '');
+      st.serverInfo = initRes.serverInfo || null;
+      st.iconDataUrl = await resolveProjectIconDataUrl(project, st.serverInfo);
+
+      // Best-effort initialized notification
+      try {
+        await mcpPost(
+          project,
+          { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+          sid
+        );
+      } catch {
+        // Some servers return 202/204 or ignore notifications; safe to proceed.
+      }
+
+      const listResp = await mcpPost(
+        project,
+        { jsonrpc: '2.0', id: rpcSeq++, method: 'tools/list', params: {} },
+        sid
+      );
+      if (listResp.body && listResp.body.error) {
+        throw new Error(listResp.body.error.message || 'MCP tools/list failed');
+      }
+      st.tools = (listResp.body && listResp.body.result && Array.isArray(listResp.body.result.tools))
+        ? listResp.body.result.tools
+        : [];
+      st.connected = true;
+      st.lastError = '';
+      st.lastCheckedAt = Date.now();
+      return st;
+    } catch (err) {
+      st.connected = false;
+      st.lastError = err && err.message ? err.message : String(err);
+      st.lastCheckedAt = Date.now();
+      return st;
+    } finally {
+      if (st.connectPromise === run) {
+        st.connectPromise = null;
+        st.connecting = false;
+      }
+    }
+  })();
+  st.connectPromise = run;
+  return run;
+}
+
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+async function resolveProjectIconDataUrl(project, serverInfo) {
+  const icons = serverInfo && Array.isArray(serverInfo.icons) ? serverInfo.icons : [];
+  for (const ic of icons) {
+    if (ic && typeof ic.src === 'string' && ic.src.startsWith('data:image/')) {
+      return ic.src;
+    }
+  }
+  const candidates = [];
+  for (const ic of icons) {
+    if (ic && typeof ic.src === 'string' && /^https?:\/\//i.test(ic.src)) {
+      candidates.push(ic.src);
+    }
+  }
+  try {
+    const u = new URL(project.url);
+    candidates.push(`${u.origin}/icon.png`, `${u.origin}/favicon.ico`);
+  } catch {
+    // ignore malformed URL
+  }
+  for (const url of candidates) {
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) continue;
+      const ct = (resp.headers.get('content-type') || 'image/png').split(';')[0].trim();
+      if (!ct.startsWith('image/')) continue;
+      const buf = await resp.arrayBuffer();
+      if (!buf.byteLength || buf.byteLength > 256 * 1024) continue;
+      return `data:${ct};base64,${arrayBufferToBase64(buf)}`;
+    } catch {
+      // try next candidate
+    }
+  }
+  return '';
+}
+
+function extractMcpText(resultObj) {
+  if (!resultObj || typeof resultObj !== 'object') return String(resultObj || '');
+  if (Array.isArray(resultObj.content)) {
+    return resultObj.content
+      .map(block => {
+        if (!block || typeof block !== 'object') return String(block || '');
+        if (typeof block.text === 'string') return block.text;
+        if (block.type === 'image') return `[image: ${block.mimeType || 'image/png'}, attached to this message]`;
+        if (block.type === 'audio') return `[audio: ${block.mimeType || 'audio/mpeg'}, attached to this message]`;
+        if (block.type === 'resource' && block.resource && block.resource.blob) {
+          return `[media: ${block.resource.mimeType || 'application/octet-stream'}, attached to this message]`;
+        }
+        return JSON.stringify(block);
+      })
+      .join('\n');
+  }
+  return JSON.stringify(resultObj, null, 2);
+}
+
+async function callProjectTool(project, toolName, args, retryOnExpired) {
+  let st = getRuntime(project.id);
+  if (!st.connected || !st.sessionId) {
+    st = await connectProject(project, true);
+    if (!st.connected) {
+      return { ok: false, text: '', error: `Cannot connect to "${project.name}": ${st.lastError}` };
+    }
+  }
+  const t0 = Date.now();
+  try {
+    const resp = await mcpPost(
+      project,
+      {
+        jsonrpc: '2.0',
+        id: rpcSeq++,
+        method: 'tools/call',
+        params: {
+          name: toolName,
+          arguments: args || {},
+        },
+      },
+      st.sessionId
+    );
+    if (resp.sessionId) st.sessionId = resp.sessionId;
+    const ms = Date.now() - t0;
+    if (resp.body && resp.body.error) {
+      const msg = resp.body.error.message || JSON.stringify(resp.body.error);
+      if (retryOnExpired && /session|not initialized|404/i.test(msg)) {
+        await connectProject(project, true);
+        return callProjectTool(project, toolName, args, false);
+      }
+      return { ok: false, ms, text: '', error: msg };
+    }
+    const resultObj = (resp.body && resp.body.result) || {};
+    const isErr = Boolean(resultObj.isError);
+    const text = extractMcpText(resultObj);
+    const images = isErr ? [] : (typeof ReboundProtocol.extractMcpMedia === 'function'
+      ? ReboundProtocol.extractMcpMedia(resultObj)
+      : ReboundProtocol.extractMcpImages(resultObj));
+    return { ok: !isErr, ms, text, error: isErr ? text : '', images };
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    if (retryOnExpired && /HTTP 404|Failed to fetch|NetworkError|session/i.test(msg)) {
+      const re = await connectProject(project, true);
+      if (re.connected) {
+        return callProjectTool(project, toolName, args, false);
+      }
+    }
+    return { ok: false, ms: Date.now() - t0, text: '', error: msg };
+  }
+}
+
+function resolveTargetProject(projects, requestedName) {
+  const enabled = projects.filter(p => p.enabled);
+  if (!enabled.length) return { error: 'No enabled rebound-mcp project. Paste a link in the Rebound cockpit.' };
+  const req = String(requestedName || '').trim().toLowerCase();
+  if (!req) {
+    if (enabled.length === 1) return { project: enabled[0] };
+    return {
+      error: `Multiple projects are active (${enabled.map(p => p.name).join(', ')}). Specify "project" explicitly.`,
+    };
+  }
+  const exact = enabled.find(p => p.name.toLowerCase() === req);
+  if (exact) return { project: exact };
+  const partials = enabled.filter(p => p.name.toLowerCase().includes(req));
+  if (partials.length === 1) return { project: partials[0] };
+  if (partials.length > 1) {
+    return {
+      error: `Ambiguous project "${requestedName}" matches: ${partials.map(p => p.name).join(', ')}`,
+    };
+  }
+  return {
+    error: `Unknown project "${requestedName}". Active projects: ${enabled.map(p => p.name).join(', ')}`,
+  };
+}
+
+async function buildFullState() {
+  const { projects, settings } = await loadStore();
+  const toolsByProject = {};
+  const instructionsByProject = {};
+  const enrichedProjects = projects.map(p => {
+    const st = getRuntime(p.id);
+    toolsByProject[p.id] = st.tools;
+    instructionsByProject[p.id] = st.instructions;
+    return Object.assign({}, p, {
+      connected: st.connected,
+      connecting: st.connecting,
+      toolCount: st.tools.length,
+      iconDataUrl: st.iconDataUrl || p.iconDataUrl || '',
+      lastError: st.lastError,
+      sessionId: st.sessionId,
+    });
+  });
+
+  const enabledConnected = enrichedProjects.filter(p => p.enabled && p.connected);
+  const instructionConfig = enabledConnected.length
+    ? ReboundProtocol.buildInstructionConfig({
+        projects: enabledConnected,
+        toolsByProject,
+        instructionsByProject,
+      })
+    : null;
+  const systemPrompt = enabledConnected.length
+    ? ReboundProtocol.buildSystemInstructions({
+        projects: enabledConnected,
+        toolsByProject,
+        instructionsByProject,
+      })
+    : '';
+
+  return {
+    projects: enrichedProjects,
+    toolsByProject,
+    instructionsByProject,
+    settings,
+    systemPrompt,
+    instructionConfig,
+  };
+}
+
+async function syncChatTitle(title, targetProjectName) {
+  const clean = String(title || '').trim().slice(0, 80);
+  if (!clean) return;
+  const reqProj = String(targetProjectName || '').trim().toLowerCase();
+  const { projects } = await loadStore();
+  for (const p of projects) {
+    if (!p.enabled) continue;
+    if (reqProj && p.name.toLowerCase() !== reqProj) continue;
+    const st = getRuntime(p.id);
+    if (!st.connected) continue;
+    if (lastSyncedTitles.get(p.id) === clean) continue;
+    const hasTitleTool = st.tools.some(t => t.name === 'set_session_title');
+    if (!hasTitleTool) continue;
+    lastSyncedTitles.set(p.id, clean);
+    callProjectTool(p, 'set_session_title', { title: clean }, false).catch(() => {});
+  }
+}
+
+async function handleMessage(msg) {
+  switch (msg && msg.type) {
+    case 'GET_STATE': {
+      const { projects } = await loadStore();
+      // Auto-connect enabled projects that are not yet connected (e.g. after SW wake-up)
+      const toConnect = projects.filter(p => p.enabled && !getRuntime(p.id).connected && !getRuntime(p.id).connecting);
+      if (toConnect.length && msg.autoConnect !== false) {
+        await Promise.all(toConnect.map(p => connectProject(p, false)));
+      }
+      return { ok: true, state: await buildFullState() };
+    }
+
+    case 'CONNECT_ALL': {
+      const { projects } = await loadStore();
+      await Promise.all(projects.filter(p => p.enabled).map(p => connectProject(p, true)));
+      return { ok: true, state: await buildFullState() };
+    }
+
+    case 'CONNECT_ONE': {
+      const { projects } = await loadStore();
+      const target = projects.find(p => p.id === msg.projectId);
+      if (!target) return { ok: false, error: 'Project not found' };
+      await connectProject(target, true);
+      return { ok: true, state: await buildFullState() };
+    }
+
+    case 'IMPORT_BUNDLE': {
+      const imported = ReboundProtocol.parseReboundImport(msg.rawText || '');
+      if (!imported.length) {
+        return { ok: false, error: 'No valid rebound-mcp URL or bundle found in pasted text.' };
+      }
+      const { projects } = await loadStore();
+      const byUrl = new Map(projects.map(p => [p.url, p]));
+      for (const item of imported) {
+        const existing = byUrl.get(item.url);
+        if (existing) {
+          existing.name = item.name || existing.name;
+          existing.folder = item.folder || existing.folder;
+          existing.port = item.port || existing.port;
+          existing.enabled = true;
+        } else {
+          projects.push(item);
+          byUrl.set(item.url, item);
+        }
+      }
+      await saveStore({ projects });
+      await Promise.all(imported.map(item => {
+        const p = byUrl.get(item.url);
+        return p ? connectProject(p, true) : Promise.resolve();
+      }));
+      return { ok: true, importedCount: imported.length, state: await buildFullState() };
+    }
+
+    case 'TOGGLE_PROJECT': {
+      const { projects } = await loadStore();
+      const target = projects.find(p => p.id === msg.projectId);
+      if (target) {
+        target.enabled = Boolean(msg.enabled);
+        await saveStore({ projects });
+        if (target.enabled) await connectProject(target, false);
+      }
+      return { ok: true, state: await buildFullState() };
+    }
+
+    case 'REMOVE_PROJECT': {
+      const { projects } = await loadStore();
+      const next = projects.filter(p => p.id !== msg.projectId);
+      runtime.delete(msg.projectId);
+      lastSyncedTitles.delete(msg.projectId);
+      await saveStore({ projects: next });
+      return { ok: true, state: await buildFullState() };
+    }
+
+    case 'SET_SETTINGS': {
+      const { settings } = await loadStore();
+      const next = Object.assign({}, settings, msg.patch || {});
+      await saveStore({ settings: next });
+      return { ok: true, state: await buildFullState() };
+    }
+
+    case 'SET_CHAT_TITLE': {
+      await syncChatTitle(msg.title, msg.project);
+      return { ok: true };
+    }
+
+    case 'UNDO_LAST': {
+      const { projects } = await loadStore();
+      let target = msg.projectId
+        ? projects.find(p => p.id === msg.projectId)
+        : null;
+      if (!target && msg.project) {
+        const resolved = resolveTargetProject(projects, msg.project);
+        if (resolved.project) target = resolved.project;
+      }
+      if (!target) {
+        target = projects.find(p => p.enabled && getRuntime(p.id).connected) || projects.find(p => p.enabled);
+      }
+      if (!target) return { ok: false, error: 'No active project to undo.' };
+      const res = await callProjectTool(target, 'undo_change', {}, true);
+      return Object.assign({ project: target.name }, res);
+    }
+
+    case 'GET_GEMINI_SCHEMA': {
+      const { projects } = await loadStore();
+      const wantedIds = Array.isArray(msg.projectIds) && msg.projectIds.length ? new Set(msg.projectIds) : null;
+      const enabled = projects.filter(p => p.enabled && (!wantedIds || wantedIds.has(p.id)));
+      await Promise.all(enabled.map(p => connectProject(p, false)));
+      const connected = enabled.filter(p => getRuntime(p.id).connected);
+      if (!connected.length) return { ok: false, error: 'No connected project.' };
+      const toolsByProject = {};
+      for (const p of connected) toolsByProject[p.id] = getRuntime(p.id).tools;
+      const decls = typeof ReboundProtocol.buildGeminiFunctionDeclarationsForProjects === 'function'
+        ? ReboundProtocol.buildGeminiFunctionDeclarationsForProjects(connected, toolsByProject)
+        : ReboundProtocol.toGeminiFunctionDeclarations(getRuntime(connected[0].id).tools);
+      return { ok: true, schemaJson: JSON.stringify(decls, null, 2), count: decls.length };
+    }
+
+    case 'EXECUTE_CALLS': {
+      const calls = Array.isArray(msg.calls) ? msg.calls : [];
+      const turnId = String(msg.turnId || Date.now());
+      const { projects } = await loadStore();
+      const allReadOnly = calls.every(c => c.valid && !ReboundProtocol.isWriteTool(c.tool));
+
+      const execOne = async (call, idx) => {
+        if (!call.valid) {
+          return {
+            ok: false,
+            tool: call.tool || 'parse_error',
+            project: call.project || '',
+            ms: 0,
+            text: '',
+            error: call.error || 'Invalid call',
+          };
+        }
+        const resolved = resolveTargetProject(projects, call.project);
+        if (resolved.error) {
+          return {
+            ok: false,
+            tool: call.tool,
+            project: call.project || '',
+            ms: 0,
+            text: '',
+            error: resolved.error,
+          };
+        }
+        const proj = resolved.project;
+        const args = Object.assign({}, call.arguments || {});
+        if (ReboundProtocol.supportsIdempotencyKey(call.tool) && !args.idempotency_key) {
+          args.idempotency_key = ReboundProtocol.buildIdempotencyKey(turnId, idx, call.tool, args);
+        }
+        const res = await callProjectTool(proj, call.tool, args, true);
+        const sub = (res.ok && (call.tool === 'batch' || call.tool === 'batch_read') && typeof ReboundProtocol.detectBatchSubErrors === 'function')
+          ? ReboundProtocol.detectBatchSubErrors(res.text || '')
+          : { subErrors: 0, subTotal: 0 };
+        return {
+          ok: res.ok,
+          tool: call.tool,
+          project: proj.name,
+          ms: res.ms || 0,
+          text: res.text || '',
+          error: res.error || '',
+          subErrors: sub.subErrors,
+          subTotal: sub.subTotal,
+          images: res.images || [],
+        };
+      };
+
+      let results;
+      if (allReadOnly && calls.length > 1) {
+        results = await Promise.all(calls.map((c, idx) => execOne(c, idx)));
+      } else {
+        results = [];
+        for (let i = 0; i < calls.length; i++) {
+          results.push(await execOne(calls[i], i));
+        }
+      }
+
+      const images = results.flatMap(r => r.images || []);
+      results.forEach(r => { delete r.images; });
+      const formatted = ReboundProtocol.formatToolResults(results);
+      if (msg && msg.compactResults) {
+        results.forEach(r => { r.text = ''; });
+      }
+      return { ok: true, results, formatted, images };
+    }
+
+    default:
+      return { ok: false, error: `Unknown message type: ${msg && msg.type}` };
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  handleMessage(msg)
+    .then(res => sendResponse(res))
+    .catch(err => sendResponse({ ok: false, error: err && err.message ? err.message : String(err) }));
+  return true;
+});

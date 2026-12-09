@@ -978,6 +978,112 @@ function freePort() {
       bgSrc.includes('if (msg && msg.compactResults)'),
       'background.js compactResults guard'
     );
+
+    // 3.29.1: strict per-tab MCP groundTruth scoping (no cross-chat plan leak), [REBOUND_ASK]/[REBOUND_DONE] precedence & no done-state draft hijack
+    const multiServerGt = {
+      connectedServers: 2,
+      hasPlan: true,
+      totalSteps: 6,
+      doneSteps: 5,
+      remainingSteps: 1,
+      nextStepTitle: 'Commit & push to origin/durci and publish public release v3.29.0',
+      projects: [
+        { name: 'rebound-mcp', folder: 'D:/dev/rebound-mcp', port: 9494 },
+        { name: 'kit-proj', folder: 'D:/dev/kit-proj', port: 9495 },
+      ],
+      servers: [
+        {
+          port: 9494,
+          name: 'rebound-mcp',
+          folder: 'D:/dev/rebound-mcp',
+          runningJobs: 0,
+          activeCalls: 0,
+          pendingAccessCount: 0,
+          hasPlan: true,
+          totalSteps: 6,
+          doneSteps: 5,
+          remainingSteps: 1,
+          blockedSteps: 0,
+          nextStepTitle: 'Commit & push to origin/durci and publish public release v3.29.0',
+          sessionTitles: ['Debug AI Studio Bridge'],
+        },
+        {
+          port: 9495,
+          name: 'kit-proj',
+          folder: 'D:/dev/kit-proj',
+          runningJobs: 0,
+          activeCalls: 0,
+          pendingAccessCount: 0,
+          hasPlan: false,
+          totalSteps: 0,
+          doneSteps: 0,
+          remainingSteps: 0,
+          blockedSteps: 0,
+          nextStepTitle: '',
+          sessionTitles: [],
+        },
+      ],
+    };
+    const scopedUnrelated = AC.resolveScopedGroundTruth(multiServerGt, {
+      projectScope: 'auto',
+      chatTitle: 'Menage et kit',
+      lastTurnText: 'Reste a reemballer kit.ps1 et actualiser NEXT_SESSION.md.',
+    });
+    const promptUnrelated = AC.buildContinuationPrompt(
+      { lastTurnText: 'Reste a reemballer kit.ps1.', groundTruth: scopedUnrelated },
+      {},
+      1
+    );
+    const scopedMatched = AC.resolveScopedGroundTruth(multiServerGt, {
+      projectScope: 'auto',
+      chatTitle: 'Debug AI Studio Bridge',
+      lastTurnText: 'Etape 5 terminee.',
+    });
+    const promptMatched = AC.buildContinuationPrompt(
+      { lastTurnText: 'Etape 5 terminee.', groundTruth: scopedMatched },
+      {},
+      4
+    );
+    const scopedDomOnly = AC.resolveScopedGroundTruth(multiServerGt, {
+      projectScope: 'none',
+      chatTitle: 'Debug AI Studio Bridge',
+      lastTurnText: 'rebound-mcp',
+    });
+    const stAskWinsOverContinue = AC.classifyTurnState(
+      {
+        isGenerating: false,
+        hasConfirmButton: true,
+        lastTurnText: 'Souhaites-tu que j\u2019applique ce correctif maintenant ?\n[REBOUND_ASK]',
+      },
+      { continueMode: 'until_done' }
+    );
+    const stDoneTagWins = AC.classifyTurnState(
+      {
+        isGenerating: false,
+        hasConfirmButton: true,
+        lastTurnText: 'Prochaine etape facultative : copier le binaire.\n[REBOUND_DONE]',
+      },
+      { continueMode: 'until_done' }
+    );
+    const acSrc291 = fs.readFileSync(path.join(ROOT, 'extensions/aistudio-bridge/autocontinue.js'), 'utf8');
+    ok(
+      'autocontinue 3.29.1 isolates MCP groundTruth per tab/chat, enforces [REBOUND_ASK]/[REBOUND_DONE] precedence, and never prefixes drafts after done',
+      scopedUnrelated.scopeMatched === false &&
+        scopedUnrelated.hasPlan === false &&
+        scopedUnrelated.nextStepTitle === '' &&
+        !promptUnrelated.includes('v3.29.0') &&
+        scopedMatched.scopeMatched === true &&
+        scopedMatched.matchedProject === 'rebound-mcp' &&
+        promptMatched.includes('publish public release v3.29.0') &&
+        scopedDomOnly.scopeMode === 'none' &&
+        scopedDomOnly.connectedServers === 0 &&
+        stAskWinsOverContinue.action === 'stop' &&
+        stAskWinsOverContinue.reason === 'needs_user_input' &&
+        stDoneTagWins.action === 'stop' &&
+        stDoneTagWins.reason === 'explicit_completion' &&
+        !acSrc291.includes("reason: 'queued_composer_draft'"),
+      JSON.stringify({ scopedUnrelated, scopedMatched, stAskWinsOverContinue, stDoneTagWins })
+    );
   }
 
   console.log(results.join('\n'));

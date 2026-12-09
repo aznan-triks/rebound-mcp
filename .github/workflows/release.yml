@@ -1,0 +1,176 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach binaries to (e.g. v3.28.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64
+            os: ubuntu-latest
+            platform: linux-x64
+          - label: Linux arm64
+            os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - label: macOS arm64 + x64
+            os: macos-15
+            platform: macos-all
+          - label: Windows x64
+            os: windows-latest
+            platform: windows-x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libssl-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            libxdo-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.platform == 'linux-x64'
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.platform == 'linux-arm64'
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.platform == 'macos-all'
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.platform == 'windows-x64'
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: ${{ matrix.platform }}
+
+      - name: Build & package Linux x64
+        if: matrix.platform == 'linux-x64'
+        shell: bash
+        run: |
+          cargo build --release --target x86_64-unknown-linux-gnu --manifest-path rust/Cargo.toml
+          mkdir -p dist/stage
+          cp "rust/target/x86_64-unknown-linux-gnu/release/easy-mcp" dist/stage/rebound-mcp
+          chmod +x dist/stage/rebound-mcp
+          tar -czf "dist/rebound-mcp-linux-x64.tar.gz" -C dist/stage rebound-mcp
+
+      - name: Build & package Linux arm64
+        if: matrix.platform == 'linux-arm64'
+        shell: bash
+        run: |
+          cargo build --release --target aarch64-unknown-linux-gnu --manifest-path rust/Cargo.toml
+          mkdir -p dist/stage
+          cp "rust/target/aarch64-unknown-linux-gnu/release/easy-mcp" dist/stage/rebound-mcp
+          chmod +x dist/stage/rebound-mcp
+          tar -czf "dist/rebound-mcp-linux-arm64.tar.gz" -C dist/stage rebound-mcp
+
+      - name: Build & package macOS arm64 + x64
+        if: matrix.platform == 'macos-all'
+        shell: bash
+        run: |
+          mkdir -p dist
+          for pair in "aarch64-apple-darwin:rebound-mcp-macos-arm64.tar.gz" "x86_64-apple-darwin:rebound-mcp-macos-x64.tar.gz"; do
+            target="${pair%%:*}"
+            asset="${pair#*:}"
+            echo "::group::Building $target -> $asset"
+            cargo build --release --target "$target" --manifest-path rust/Cargo.toml
+            rm -rf dist/stage && mkdir -p dist/stage
+            cp "rust/target/$target/release/easy-mcp" dist/stage/rebound-mcp
+            chmod +x dist/stage/rebound-mcp
+            tar -czf "dist/$asset" -C dist/stage rebound-mcp
+            echo "::endgroup::"
+          done
+
+      - name: Build & package Windows x64
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc --manifest-path rust/Cargo.toml
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "rust/target/x86_64-pc-windows-msvc/release/easy-mcp.exe" "dist/rebound-mcp-windows-x64.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-${{ matrix.platform }}
+          path: dist/rebound-mcp-*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+      - name: Verify all 5 platform binaries are present
+        run: |
+          cd all-assets
+          missing=0
+          for f in \
+            rebound-mcp-linux-x64.tar.gz \
+            rebound-mcp-linux-arm64.tar.gz \
+            rebound-mcp-macos-arm64.tar.gz \
+            rebound-mcp-macos-x64.tar.gz \
+            rebound-mcp-windows-x64.exe; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Missing or empty release asset: $f"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            ls -la
+            exit 1
+          fi
+          sha256sum rebound-mcp-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload assets and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" all-assets/* --clobber
+            gh release edit "$TAG" --draft=false --latest
+          else
+            gh release create "$TAG" all-assets/* --title "rebound-mcp $TAG" --generate-notes --latest
+          fi
