@@ -3,6 +3,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.31.1] - 2026-12-09 — Single-Row Adaptive Top Bar Compaction & Non-Blocking Releases
+
+### Changed
+
+**Plain** :
+- **Strict single-row top bar with priority compaction**: all controls now stay on a single row instead of wrapping tabs onto a second row. When horizontal space runs tight, items compact in strict priority order: **Title (logo + version only)** → **Ctrl+K (icon only)** → **Funnel (centered status dot only)** → **Tab labels (icons only)**.
+- **Centered Tunnel / Funnel pill**: vertically and horizontally centered the Funnel label and status dot inside the top-bar pill.
+- **Instant public Windows releases, non-blocking Linux & macOS CI**: `scripts/publier-release.ps1` now publishes the release immediately as `Latest` with `rebound-mcp-windows-x64.exe` and `SHA256SUMS.txt`, while GitHub Actions attaches Linux and macOS binaries independently so macOS runner capacity outages never leave a release hidden in Draft.
+
+**Technical** :
+- `interface/app.css`, `interface/app.js`: removed the `<= 1180px` 2-row top-bar grid wrap, added overflow-driven `.compact-titre`, `.compact-palette`, `.compact-funnel`, `.compact-tabs` classes applied in order by `ajusterModeInstancesBarre()`, and centered `.barre-statut-pill` / `#barre-tunnel-txt` / `.btn-palette-top`.
+- `scripts/publier-release.ps1`, `.github/workflows/release.yml`: published `Latest` with Windows x64 + initial `SHA256SUMS.txt` immediately, split CI into independent `build-linux`/`publish-linux` and `build-macos`/`publish-macos` jobs refreshing `SHA256SUMS.txt` over all attached assets.
+
 ## [3.31.0] - 2026-12-09 — AI Studio Power Suite Overhaul: Zero Hardcoded Limits, Human-Like Virtual Cursor Control & Persistent Presets
 
 ### Added

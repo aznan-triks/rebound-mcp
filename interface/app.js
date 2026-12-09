@@ -7311,12 +7311,13 @@ function afficherMcp(m) {
     } else if (m.lien) {
       tpPill.className = 'barre-statut-pill si-mcp ok';
       tpTxt.textContent = m.tunnel ? `${m.tunnel}` : t('ui.bar.tunnel_ready');
-      tpPill.title = t('ui.bar.tunnel_ready');
+      tpPill.title = m.tunnel ? `${m.tunnel} — ${t('ui.bar.tunnel_ready')}` : t('ui.bar.tunnel_ready');
     } else {
       tpPill.className = 'barre-statut-pill si-mcp warn';
       tpTxt.textContent = t('ui.bar.tunnel_pending');
-      tpPill.title = '';
+      tpPill.title = t('ui.bar.tunnel_pending');
     }
+    if (typeof ajusterModeInstancesBarre === 'function') ajusterModeInstancesBarre();
   }
   $('#kpi-duree').textContent = `${m.minutes} min`;
   $('#kpi-appels').textContent = String(m.appels);
@@ -12623,22 +12624,57 @@ async function chargerConfig() {
       const inline = $('#instances-inline');
       const droite = $('.barre-droite');
       const barre = $('.barre');
-      if (!wrap || !inline || !droite || !barre || wrap.hidden) return;
-      if (!inline.children.length) {
-        wrap.classList.remove('mode-inline');
-        return;
-      }
-      wrap.classList.add('mode-inline');
-      const fits = (droite.scrollWidth <= droite.clientWidth + 2) && (barre.scrollWidth <= barre.clientWidth + 2);
-      if (fits) {
-        const pop = $('#instances-menu-pop');
-        if (pop && !pop.hidden) {
-          pop.hidden = true;
-          $('#btn-instances-menu')?.setAttribute('aria-expanded', 'false');
+      const onglets = $('.onglets');
+      if (!droite || !barre) return;
+
+      const barreDeborde = () => {
+        if (barre.scrollWidth > barre.clientWidth + 1) return true;
+        if (droite.scrollWidth > droite.clientWidth + 1) return true;
+        const dRect = droite.getBoundingClientRect();
+        if (onglets) {
+          const oRect = onglets.getBoundingClientRect();
+          if (oRect.right > dRect.left + 1) return true;
         }
-      } else {
+        const style = getComputedStyle(droite);
+        const gap = parseFloat(style.columnGap || style.gap) || 0;
+        let visibleCount = 0;
+        let needed = 0;
+        for (const ch of droite.children) {
+          if (ch.hidden || ch.classList.contains('sr-only')) continue;
+          const cs = getComputedStyle(ch);
+          if (cs.display === 'none') continue;
+          const r = ch.getBoundingClientRect();
+          if (r.width <= 0 && r.height <= 0) continue;
+          if (r.left < dRect.left - 1 || r.right > dRect.right + 1) return true;
+          needed += r.width;
+          visibleCount++;
+        }
+        if (visibleCount > 1) needed += gap * (visibleCount - 1);
+        return needed > droite.clientWidth + 1;
+      };
+
+      barre.classList.remove('compact-titre', 'compact-palette', 'compact-funnel', 'compact-tabs');
+
+      if (wrap && !wrap.hidden && inline && inline.children.length > 0) {
+        wrap.classList.add('mode-inline');
+        if (!barreDeborde()) {
+          const pop = $('#instances-menu-pop');
+          if (pop && !pop.hidden) {
+            pop.hidden = true;
+            $('#btn-instances-menu')?.setAttribute('aria-expanded', 'false');
+          }
+          return;
+        }
+        wrap.classList.remove('mode-inline');
+      } else if (wrap) {
         wrap.classList.remove('mode-inline');
       }
+
+      // Priority order when top bar overflows: 1) Title (logo only) -> 2) Ctrl+K (icon only) -> 3) Funnel (dot only) -> 4) Tabs (icons only)
+      if (barreDeborde()) barre.classList.add('compact-titre');
+      if (barreDeborde()) barre.classList.add('compact-palette');
+      if (barreDeborde()) barre.classList.add('compact-funnel');
+      if (barreDeborde()) barre.classList.add('compact-tabs');
     }
     window.ajusterModeInstancesBarre = ajusterModeInstancesBarre;
     if (typeof ResizeObserver !== 'undefined') {
@@ -12652,6 +12688,7 @@ async function chargerConfig() {
       }
     }
     addEventListener('resize', () => requestAnimationFrame(ajusterModeInstancesBarre));
+    requestAnimationFrame(ajusterModeInstancesBarre);
     $('#btn-instances-menu')?.addEventListener('click', ev => {
       ev.stopPropagation();
       const pop = $('#instances-menu-pop');

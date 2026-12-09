@@ -206,9 +206,9 @@ body[data-etat=erreur] .pastille { background: var(--erreur); color: var(--erreu
   position: relative;
   display: inline-flex;
   align-items: center;
-  min-width: 96px;
-  flex: 0 1 250px;
-  max-width: 250px;
+  min-width: 118px;
+  flex: 0 1 230px;
+  max-width: 230px;
 }
 .inst-menu-wrap.mode-inline {
   flex: 0 1 auto;
@@ -3154,54 +3154,38 @@ body.ratio-9-16 .studio-topbar, body.ratio-9-16 .studio-shell, body.ratio-9-16 .
 body.ratio-9-16 .pane-arbre, body.ratio-9-16 #poignee-arbre, body.ratio-9-16 .pane-fil, body.ratio-9-16 #poignee-fil { display: none; }
 body.ratio-9-16 .studio-shell { --ed-font: 14px; }
 
-/* Geometry-driven responsive top bar & Studio command bar (strictly 1 or 2 rows, never 3 rows, never content-driven jumps).
- * Row 1 only holds brand + right controls once <= 1180px (tabs move to row 2), so keep version badge, Ctrl+K hint,
- * tunnel pill, and Guide label visible by shrinking flexible controls first before hiding secondary labels. */
-@media (max-width: 1180px) {
-  .barre {
-    grid-template-columns: auto minmax(0, 1fr);
-    grid-template-rows: auto auto;
-    row-gap: 6px;
-  }
-  .barre-identite { grid-column: 1; grid-row: 1; }
-  .barre-droite { grid-column: 2; grid-row: 1; }
-  .onglets { grid-column: 1 / -1; grid-row: 2; width: 100%; justify-content: center; }
-}
-@container topbar (max-width: 920px) {
-  .inst-menu-wrap { max-width: 175px; }
-  .boutons-barre > [data-action="lien"] { max-width: 172px; }
-}
+/* Overflow-driven single-row top bar compaction in strict priority order:
+ * 1) Title (logo + version only) -> 2) Ctrl+K (icon only) -> 3) Funnel (centered dot only) -> 4) Tab labels (icons only).
+ * Keeps all controls on a single top bar row at every normal desktop/tablet width without wrapping tabs to a second row. */
+.barre.compact-titre .barre-identite h1 { display: none; }
+.barre.compact-palette .btn-palette-top { padding: 4px 7px; gap: 0; }
+.barre.compact-palette .btn-palette-top kbd { display: none; }
+.barre.compact-funnel .barre-statut-pill { padding: 0; gap: 0; width: 24px; height: 24px; justify-content: center; }
+.barre.compact-funnel .barre-statut-pill #barre-tunnel-txt { display: none; }
+.barre.compact-funnel .inst-menu-wrap { min-width: 92px; }
+.barre.compact-tabs .onglets { gap: 2px; padding: 1px; }
+.barre.compact-tabs .onglets button { padding: 4px 6px; font-size: 11.5px; }
+.barre.compact-tabs .onglets button > span[data-t] { display: none; }
+
 @container topbar (max-width: 780px) {
   .brand-version { font-size: 9.5px; padding: 2px 5px; }
   .brand-upd-quick { padding: 2px 6px; font-size: 10.5px; }
-  .btn-palette-top kbd { display: none; }
-  .inst-menu-wrap { max-width: 152px; }
-  .boutons-barre > [data-action="lien"] { max-width: 144px; }
+  .inst-menu-wrap { max-width: 175px; }
 }
 @container topbar (max-width: 650px) {
   .barre-agents-pill { padding: 2px 6px; font-size: 10px; gap: 4px; }
-  .btn-guide-top > span[data-t] { display: none; }
-  .inst-menu-wrap { max-width: 134px; }
-  .boutons-barre > [data-action="lien"] { max-width: 124px; }
+  .inst-menu-wrap { max-width: 150px; }
 }
 @container topbar (max-width: 560px) {
-  .barre-statut-pill { padding: 3px 5px; gap: 0; }
-  .barre-statut-pill #barre-tunnel-txt { display: none; }
-  .barre-identite h1 { display: none; }
   .brand-version { font-size: 9px; padding: 2px 5px; }
-  .barre { row-gap: 4px; padding: 4px 7px; min-height: 36px; margin-bottom: 6px; }
+  .barre { padding: 4px 7px; min-height: 36px; margin-bottom: 6px; column-gap: 6px; }
   .onglets { padding: 1px; }
   .onglets button { padding: 4px 6px; font-size: 11.5px; }
 }
 @container topbar (max-width: 420px) {
   .barre-agents-pill { display: none; }
   .btn-palette-top { padding: 4px 6px; }
-  .boutons-barre > [data-action="lien"] { max-width: 102px; padding: 4px 7px; font-size: 11px; }
-  .inst-menu-wrap { max-width: 104px; }
-}
-@container topbar (max-width: 390px) {
-  .onglets button { flex: 1; padding: 5px 4px; justify-content: center; min-width: 0; }
-  .onglets button > span[data-t] { display: none; }
+  .inst-menu-wrap { max-width: 112px; }
 }
 @container studio (max-width: 940px) {
   .studio-topbar { flex-direction: column; align-items: stretch; gap: 5px; }
@@ -3847,17 +3831,25 @@ kbd {
 .apercu-statut {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   padding: 2px 8px;
+  min-height: 24px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
+  line-height: 1;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   flex: none;
   border: 1px solid var(--carte-bord);
   background: color-mix(in srgb, var(--champ-fond) 82%, transparent);
   color: var(--doux);
+}
+#barre-tunnel-txt {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
 }
 .pill-dot {
   width: 7px;
@@ -5567,8 +5559,11 @@ body.vue-studio.vue-studio-multi .studio-topbar {
 .btn-palette-top {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   font-size: 12px;
+  line-height: 1;
+  min-height: 26px;
 }
 .btn-palette-top kbd {
   font-family: inherit;
