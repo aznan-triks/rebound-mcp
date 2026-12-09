@@ -3,6 +3,26 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.29.3] - 2026-12-09 — Multi-Studio Layout, No-Spoiler Studio Animations & Skill Carryover
+
+### Changed
+
+**Plain** :
+- **Better 2-project Multi-Studio layout & Session Controls**: two projects sit side by side from ~740 px width, tile panes auto-open only when space allows, the inspector is wider, and the Session Controls drawer scrolls cleanly.
+
+**Technical** :
+- `interface/app.css`, `interface/app.js`: added 2-column layout rule (`W >= 740 && W >= H * 0.82`) in `appliquerGeometrieMulti`, raised `@container tile` auto-open thresholds (`660px`/`960px`/`460px`), widened `.multi-tile-side` (`clamp(215px, 28%, 280px)`), and fixed vertical scrolling and `#ligne-auto-approve select.input-compact` sizing inside `.studio-seance-body`.
+
+### Fixed
+
+**Plain** :
+- **No-spoiler Studio & Multi-Studio animations**: added lines stay hidden until typed, read scans load their target window before animating without pre-highlighting or clobbering, and the scan beam tracks real line positions.
+- **Persistent `use_skill` across rotating MCP sessions**: when an AI client rotates its MCP session ID mid-chat, recent `Skill` calls (client-scoped, 2 h TTL) carry over into fresh session transcripts for skill guards.
+
+**Technical** :
+- `interface/app.js`, `interface/app.css`: added `.l.a-ecrire` deferral during diff typing, line-coordinate interpolation in `animerDefilementLecture`, `pourLecture` / `marquerToutLu` handling in `afficherFichierEditeur` and `rendreCodeTuileMulti`, pre-scan window fetch in `jouerSceneTuileMulti`, and `st.animQueue.length === 0` guard in `majTuileMulti`.
+- `rust/src/hooks.rs`, `rust/src/mcp.rs`, `server.js`: added `register_session_client` / `recent_skill_lines` carryover (2 h TTL, client-scoped) when initializing fresh `session-<id>.jsonl` transcripts.
+
 ## [3.29.2] - 2026-12-09 — Quota-Free GitHub Update Fallback & Honest Error Badge
 
 ### Fixed

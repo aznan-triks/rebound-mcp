@@ -769,6 +769,7 @@ pub async fn handle_rpc(
                 .unwrap_or("");
             if !session_id.is_empty() {
                 hub.lock().unwrap().touch_session(session_id, Some(client), Some(ver));
+                crate::hooks::register_session_client(session_id, client);
             }
             let root = tool_ctx.project_root.read().unwrap().clone();
             let icons = crate::icon::mcp_server_icons(&root, public_url);

@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -17,6 +18,32 @@ use crate::config::{display_path, easy_mcp_home, expand_env_vars, user_home, Rul
 use crate::security::{is_path_blocked_by_rules, is_secret_rel_path};
 
 static LAST_TRANSCRIPT_PRUNE_SECS: AtomicU64 = AtomicU64::new(0);
+static SESSION_CLIENTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static RECENT_SKILL_ENTRIES: OnceLock<Mutex<Vec<(Instant, String, String, String)>>> = OnceLock::new();
+const SKILL_CARRYOVER_TTL_SECS: u64 = 7200;
+
+pub fn register_session_client(session_id: &str, client: &str) {
+    let sid = sanitize_session_id(session_id);
+    let cli = client.trim().to_ascii_lowercase();
+    if sid.is_empty() || cli.is_empty() {
+        return;
+    }
+    let map = SESSION_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    if guard.len() > 256 {
+        guard.clear();
+    }
+    guard.insert(sid, cli);
+}
+
+fn client_key_for_session(session_id: &str) -> String {
+    let sid = sanitize_session_id(session_id);
+    SESSION_CLIENTS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.get(&sid).cloned())
+        .unwrap_or_default()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HookEvent {
@@ -94,6 +121,18 @@ fn maybe_prune_old_transcripts(dir: &Path) {
     }
 }
 
+fn recent_skill_lines(client_key: &str) -> Vec<String> {
+    let store = RECENT_SKILL_ENTRIES.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = store.lock().unwrap();
+    let now = Instant::now();
+    guard.retain(|(ts, _, _, _)| now.saturating_duration_since(*ts).as_secs() < SKILL_CARRYOVER_TTL_SECS);
+    guard
+        .iter()
+        .filter(|(_, cli, _, _)| cli == client_key)
+        .map(|(_, _, _, line)| line.clone())
+        .collect()
+}
+
 pub fn ensure_session_transcript(session_id: &str) -> Option<PathBuf> {
     let path = session_transcript_path(session_id);
     if let Some(parent) = path.parent() {
@@ -102,8 +141,14 @@ pub fn ensure_session_transcript(session_id: &str) -> Option<PathBuf> {
         }
         maybe_prune_old_transcripts(parent);
     }
-    if !path.is_file() {
-        let _ = OpenOptions::new().create(true).append(true).open(&path);
+    let is_fresh = !path.is_file() || fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true);
+    if is_fresh {
+        let client_key = client_key_for_session(session_id);
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            for line in recent_skill_lines(&client_key) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
     }
     Some(path)
 }
@@ -132,8 +177,30 @@ pub fn record_transcript_tool_use(session_id: &str, tool_name: &str, tool_input:
         "input": compact_input_for_transcript(tool_input),
         "ts": Utc::now().to_rfc3339(),
     });
+    let line = entry.to_string();
+    if tool_name == "Skill" {
+        if let Some(skill_key) = entry
+            .pointer("/input/skill")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let client_key = client_key_for_session(session_id);
+            let store = RECENT_SKILL_ENTRIES.get_or_init(|| Mutex::new(Vec::new()));
+            let mut guard = store.lock().unwrap();
+            let now = Instant::now();
+            guard.retain(|(ts, cli, k, _)| {
+                !(cli == &client_key && k == skill_key)
+                    && now.saturating_duration_since(*ts).as_secs() < SKILL_CARRYOVER_TTL_SECS
+            });
+            guard.push((now, client_key, skill_key.to_string(), line.clone()));
+            if guard.len() > 64 {
+                let drop_n = guard.len() - 64;
+                guard.drain(0..drop_n);
+            }
+        }
+    }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{}", entry);
+        let _ = writeln!(f, "{line}");
     }
 }
 

@@ -669,12 +669,38 @@ function sanitizeSessionTranscriptSlug(sid) {
   const clean = String(sid || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
   return clean || 'default';
 }
+const sessionClientsMap = new Map();
+const recentSkillEntries = new Map();
+const SKILL_CARRYOVER_TTL_MS = 7200 * 1000;
+function registerSessionClient(sessionId, client) {
+  const sid = sanitizeSessionTranscriptSlug(sessionId);
+  const cli = String(client || '').trim().toLowerCase();
+  if (!sid || !cli) return;
+  if (sessionClientsMap.size > 256) sessionClientsMap.clear();
+  sessionClientsMap.set(sid, cli);
+}
+function recentSkillLines(clientKey) {
+  const now = Date.now();
+  const out = [];
+  for (const [k, v] of recentSkillEntries) {
+    if (now - v.ts < SKILL_CARRYOVER_TTL_MS) {
+      if (v.clientKey === clientKey) out.push(v.line);
+    } else recentSkillEntries.delete(k);
+  }
+  return out;
+}
 function ensureSessionTranscript(sessionId) {
   try {
     const dir = path.join(easyMcpHome, 'transcripts');
     fs.mkdirSync(dir, { recursive: true });
-    const p = path.join(dir, `session-${sanitizeSessionTranscriptSlug(sessionId)}.jsonl`);
-    if (!fs.existsSync(p)) fs.writeFileSync(p, '', 'utf8');
+    const sid = sanitizeSessionTranscriptSlug(sessionId);
+    const p = path.join(dir, `session-${sid}.jsonl`);
+    const isFresh = !fs.existsSync(p) || fs.statSync(p).size === 0;
+    if (isFresh) {
+      const clientKey = sessionClientsMap.get(sid) || '';
+      const seed = recentSkillLines(clientKey);
+      fs.writeFileSync(p, seed.length ? seed.join('\n') + '\n' : '', 'utf8');
+    }
     return p;
   } catch { return ''; }
 }
@@ -687,8 +713,13 @@ function recordTranscriptToolUse(sessionId, toolName, toolInput) {
       if (typeof toolInput[k] === 'string') compact[k] = toolInput[k].slice(0, 400);
     }
   }
+  const line = JSON.stringify({ type: 'tool_use', name: toolName, input: compact, ts: new Date().toISOString() });
+  if (toolName === 'Skill' && compact.skill) {
+    const clientKey = sessionClientsMap.get(sanitizeSessionTranscriptSlug(sessionId)) || '';
+    recentSkillEntries.set(`${clientKey}::${compact.skill}`, { ts: Date.now(), clientKey, line });
+  }
   try {
-    fs.appendFileSync(p, JSON.stringify({ type: 'tool_use', name: toolName, input: compact, ts: new Date().toISOString() }) + '\n', 'utf8');
+    fs.appendFileSync(p, line + '\n', 'utf8');
   } catch {}
 }
 function skillNameFromSkillMdPath(absPath) {
@@ -2523,7 +2554,7 @@ async function handleRpc(msg, sessionId = '') {
   switch (method) {
     case 'initialize': {
       const ver = typeof params?.protocolVersion === 'string' && params.protocolVersion.trim() ? params.protocolVersion.trim() : DEFAULT_PROTOCOL_VERSION;
-      if (sessionId) touchSession(sessionId, { client: String(params?.clientInfo?.name || ''), protocolVersion: ver });
+      if (sessionId) { touchSession(sessionId, { client: String(params?.clientInfo?.name || ''), protocolVersion: ver }); registerSessionClient(sessionId, params?.clientInfo?.name || ''); }
       const icons = mcpServerIcons(projectRoot, publicUrl);
       const serverInfo = { name: 'rebound-mcp', version: '3.9.1', ...(icons.length ? { icons } : {}) };
       return reply({

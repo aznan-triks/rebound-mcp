@@ -2757,7 +2757,14 @@ function animerDefilementLecture(scrollBox, linesContainer, lignes, opts = {}) {
           ? 0.94 + (1 - Math.pow((1 - raw) / 0.08, 2)) * 0.06
           : 0.06 + ((raw - 0.08) / 0.84) * 0.88;
 
-      const curY = startY + (endY - startY) * p;
+      const posF = p * (lignes.length - 1);
+      const idx = Math.min(lignes.length - 1, Math.floor(posF));
+      const frac = posF - idx;
+      const curLine = lignes[idx];
+      const nextLine = lignes[Math.min(lignes.length - 1, idx + 1)];
+      const curY = (curLine && curLine.isConnected)
+        ? curLine.offsetTop + ((nextLine && nextLine.isConnected ? nextLine.offsetTop : curLine.offsetTop) - curLine.offsetTop) * frac
+        : startY + (endY - startY) * p;
       const curScroll = scrollBox.scrollTop;
       const desiredScroll = Math.max(0, Math.min(cachedMaxScroll, curY - cachedClientH * 0.38));
 
@@ -2769,9 +2776,7 @@ function animerDefilementLecture(scrollBox, linesContainer, lignes, opts = {}) {
         scrollBox.scrollTop = curScroll + (desiredScroll - curScroll) * 0.28;
       }
 
-      const idx = Math.min(lignes.length - 1, Math.floor(p * lignes.length));
       revealUpTo(idx);
-      const curLine = lignes[idx];
       if (curLine && curLine !== activeLine) {
         if (activeLine && activeLine.isConnected) {
           activeLine.classList.remove('ligne-scan-lu');
@@ -3171,13 +3176,15 @@ async function chargerChunkEditeur(e, dir) {
     if (fichierAffiche !== e || !fetched || !fetched.ok || !Array.isArray(fetched.lignesHtml)) return;
     const debutLu = Number(e.debut) || 0;
     const finLu = Number(e.fin) || (debutLu ? debutLu + 25 : 0);
+    const lectureEnCours = !!code.querySelector('.l[data-a-lire="1"]');
     const newLines = fetched.lignesHtml;
     const frag = document.createDocumentFragment();
     for (let i = 0; i < newLines.length; i++) {
       const num = fetched.debut + i;
       const d = document.createElement('div');
       const estLue = debutLu > 0 && num >= debutLu && num <= finLu;
-      d.className = 'l' + (estLue ? ' ligne-lue' : '');
+      d.className = 'l' + (estLue && !lectureEnCours ? ' ligne-lue' : '');
+      if (estLue && lectureEnCours) d.dataset.aLire = '1';
       d.dataset.n = num;
       d.innerHTML = newLines[i];
       frag.append(d);
@@ -3232,6 +3239,7 @@ $('#editeur').addEventListener('scroll', () => {
 
 async function afficherFichierEditeur(e, animer, opts = {}) {
   const differeLecture = !!(opts && opts.differeLecture);
+  const pourLecture = !!(opts && (opts.pourLecture || opts.differeLecture));
   const precedentChemin = fichierAffiche ? fichierAffiche.chemin : '';
   fichierAffiche = e;
   if (typeof majBoutonsModeApercu === 'function') {
@@ -3294,8 +3302,8 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
   }
   majStatsDiff(e.plus, e.moins);
 
-  // Clean full code mode (explicit Code view or Read-only file preview)
-  if ((modeEditeur === 'code' || e.etat === 'r') && !animer) {
+  // Clean full code mode (explicit Code view, Read-only file preview, or active read animation)
+  if ((modeEditeur === 'code' || e.etat === 'r' || pourLecture) && !animer) {
     if (!e.lignesHtml && e.apres === null && e.avant === null && e.existe) {
       const targetOffset = debutLuInit > 0 ? Math.max(1, debutLuInit - 40) : 1;
       const fetched = await chargerFenetreFichier(e, targetOffset, SCENE_CHUNK_LINES);
@@ -3311,6 +3319,7 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
     }
     const debutLu = Number(e.debut) || 0;
     const finLu = Number(e.fin) || (debutLu ? debutLu + 25 : 0);
+    const marquerToutLu = pourLecture && debutLu === 0;
     let premiereLue = null;
     const frag = document.createDocumentFragment();
     if (Array.isArray(e.lignesHtml)) {
@@ -3319,7 +3328,7 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
       for (let idx = 0; idx < e.lignesHtml.length; idx++) {
         const num = baseNum + idx;
         const d = document.createElement('div');
-        const estLue = debutLu > 0 && num >= debutLu && num <= finLu;
+        const estLue = marquerToutLu ? (idx < 160) : (debutLu > 0 && num >= debutLu && num <= finLu);
         d.className = 'l' + (estLue && !differeLecture ? ' ligne-lue' : '');
         if (estLue && differeLecture) d.dataset.aLire = '1';
         d.dataset.n = num;
@@ -3335,7 +3344,7 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
       for (let idx = 0; idx < maxL; idx++) {
         const num = idx + 1;
         const d = document.createElement('div');
-        const estLue = debutLu > 0 && num >= debutLu && num <= finLu;
+        const estLue = marquerToutLu ? (idx < 160) : (debutLu > 0 && num >= debutLu && num <= finLu);
         d.className = 'l' + (estLue && !differeLecture ? ' ligne-lue' : '');
         if (estLue && differeLecture) d.dataset.aLire = '1';
         d.dataset.n = num;
@@ -3363,15 +3372,18 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
     enrichirOpsDiffIntra(ops);
     e._intraDone = true;
   }
+  const vite = !animer || vitesseStudio === 0;
   const lignes = ops.map(o => ({ o, type: opType(o), text: opText(o), el: ligneCode(o, ext) }));
   const fragOps = document.createDocumentFragment();
-  for (const l of lignes) fragOps.append(l.el);
+  for (const l of lignes) {
+    if (!vite && l.type === '+') l.el.classList.add('a-ecrire');
+    fragOps.append(l.el);
+  }
   code.replaceChildren(fragOps);
   const retirees = lignes.filter(l => l.type === '-').map(l => l.el), ajouts = lignes.filter(l => l.type === '+');
-  const premier = retirees[0] || (ajouts[0] && ajouts[0].el); if (premier) centrer(boite, premier, animer);
+  const premier = retirees[0] || (ajouts[0] && ajouts[0].el); if (premier && (vite || retirees.length)) centrer(boite, premier, animer);
   poserReperes(lignes.map(l => l.type), lignes.map(l => l.el));
   majHunks();
-  const vite = !animer || vitesseStudio === 0;
   if (vite) {
     if (animer) retirees.forEach(l => l.remove());
     ajouts.forEach(l => {
@@ -3431,6 +3443,7 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
           const finLot = Math.min(ajouts.length, k + parFrame);
           for (let j = k; j < finLot; j++) {
             const it = ajouts[j];
+            it.el.classList.remove('a-ecrire');
             const bHtml = it.o.h !== undefined ? it.o.h : surligner(it.text, ext);
             it.el.innerHTML = it.o._addRanges ? marquerPlagesHtml(bHtml, it.o._addRanges, 'diff-seg-add') : bHtml;
             it.el.classList.remove('ligne-active');
@@ -3444,6 +3457,7 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
         }
         break;
       }
+      el.classList.remove('a-ecrire');
       el.classList.add('ligne-active');
       const stepper = preparerFrappeColoree(el, htmlLigne, curseur);
       centrer(boite, el);
@@ -3925,7 +3939,7 @@ async function animerEventailLectures(lot, vite) {
     const lblLu = t('ui.studio.cursor_read', { file: `${nomCourt}${plageTxt}` });
     focusPanneau($('#cadre-editeur'), sid);
     const differeLecture = !vite && ANIME && vitesseStudio !== 0 && !vueMultiActive;
-    const ligneCible = await afficherFichierEditeur(dernierEntree, false, { differeLecture });
+    const ligneCible = await afficherFichierEditeur(dernierEntree, false, { differeLecture, pourLecture: true });
     await animerLectureEditeur(ligneCible, vite, sid, lblLu);
   } else {
     majOngletsEditeur();
@@ -4048,7 +4062,7 @@ async function jouerScene() {
           if (suivreDirect) {
             focusPanneau($('#cadre-editeur'), e.sessionId || '');
             const differeLecture = !vite && ANIME && vitesseStudio !== 0 && attente.length < RATTRAPAGE && !vueMultiActive;
-            const ligneCible = await afficherFichierEditeur(entreeLu, false, { differeLecture });
+            const ligneCible = await afficherFichierEditeur(entreeLu, false, { differeLecture, pourLecture: true });
             await animerLectureEditeur(ligneCible, vite, e.sessionId || '', lblLu);
           } else majOngletsEditeur();
         }
@@ -4803,11 +4817,15 @@ function appliquerGeometrieMulti(force = false) {
       scrollY = true;
       minRow = minRowH + 'px';
     }
+  } else if (n === 2 && W >= 740 && W >= H * 0.82) {
+    // Two projects on medium/wide or near-square viewports read much better as two full-height columns than two flat ribbons
+    cols = 2;
+    rows = 1;
   } else {
     // Smart adaptive solver with hysteresis: adapts cleanly to portrait, square, and landscape shapes
     const minW = W < 440 ? 140 : (W < 560 ? 175 : 210);
     const minH = H < 420 ? 115 : 135;
-    const targetRatio = W < H * 0.88 ? 0.85 : (W >= H ? 1.4 : 1.15);
+    const targetRatio = W < H * 0.88 ? 0.85 : (W < H * 1.35 ? 1.0 : 1.25);
     const prevCols = sameTopologyContext && !multiGeomMemo.scrollY ? multiGeomMemo.cols : 0;
     const prevRows = sameTopologyContext && !multiGeomMemo.scrollY ? multiGeomMemo.rows : 0;
     let best = null;
@@ -5446,6 +5464,7 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
       d.className = 'l' + (tp === '+' ? ' plus' : tp === '-' ? ' moins' : '');
       d.dataset.n = tp === '-' ? '−' : (o.n || '');
       if (tp === '+') {
+        d.classList.add('a-ecrire');
         ajouts.push({ o, text, el: d });
         if (!premier) premier = d;
       } else {
@@ -5460,7 +5479,7 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
     frag.append(d);
   }
   code.replaceChildren(refs.codePin, frag);
-  if (premier) code.scrollTop = Math.max(0, premier.offsetTop - code.clientHeight * 0.28);
+  if (premier && retirees.length) code.scrollTop = Math.max(0, premier.offsetTop - code.clientHeight * 0.28);
 
   const nomCourt = info.chemin.split('/').pop();
   const lbl = info.etat === 'n' ? t('ui.studio.cursor_create', { file: nomCourt }) : t('ui.studio.cursor_edit', { file: nomCourt });
@@ -5505,6 +5524,7 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
           const finLot = Math.min(ajouts.length, k + parFrame);
           for (let j = k; j < finLot; j++) {
             const it = ajouts[j];
+            it.el.classList.remove('a-ecrire');
             const bHtml = it.o.h !== undefined ? it.o.h : surligner(it.text, ext);
             it.el.innerHTML = it.o._addRanges ? marquerPlagesHtml(bHtml, it.o._addRanges, 'diff-seg-add') : bHtml;
             it.el.classList.remove('ligne-active');
@@ -5516,6 +5536,7 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
         }
         break;
       }
+      el.classList.remove('a-ecrire');
       el.classList.add('ligne-active');
       const stepper = preparerFrappeColoree(el, htmlLigne, caret);
       centrer(code, el, false);
@@ -5618,8 +5639,25 @@ async function jouerSceneTuileMulti(st) {
           st.dirtyTabs = true;
           st.dirtyCode = false;
           majTuileMulti(st, false);
+          const debutLu = Number(info.debut) || 0;
+          const baseW = info.winDebut || 1;
+          const needsFetch = info.existe && !info.raison && !info.erreur && (
+            (!Array.isArray(info.lignesHtml) && info.apres === null) ||
+            (Array.isArray(info.lignesHtml) && debutLu > 0 && (debutLu < baseW || debutLu > (baseW + info.lignesHtml.length - 1)))
+          );
+          if (needsFetch && !info._multiFetching) {
+            info._multiFetching = true;
+            const targetOffset = debutLu > 0 ? Math.max(1, debutLu - 20) : 1;
+            const fetched = await chargerFenetreFichier(info, targetOffset, MULTI_LINES_MAX, st.port);
+            info._multiFetching = false;
+            if (fetched && fetched.ok && Array.isArray(fetched.lignesHtml)) {
+              info.lignesHtml = fetched.lignesHtml;
+              info.winDebut = fetched.debut || targetOffset;
+              info.winFin = fetched.fin || (info.winDebut + info.lignesHtml.length - 1);
+            }
+          }
           const differeLecture = !vite && ANIME && vitesseStudio !== 0;
-          rendreCodeTuileMulti(refs, st, { differeLecture });
+          rendreCodeTuileMulti(refs, st, { differeLecture, pourLecture: true });
           const tabEl = [...refs.tabs.children].find(b => b.title === dernierLu.chemin);
           if (tabEl) await deplacerCurseurTuile(refs, st, tabEl, lbl, { cliquer: true, mode: modeLu, vite, ratioX: 0.45 });
           const aLire = [...refs.code.querySelectorAll('.l[data-a-lire="1"]')];
@@ -6381,6 +6419,7 @@ function majPinTuileMulti(refs, st) {
 
 function rendreCodeTuileMulti(refs, st, opts = {}) {
   const differeLecture = !!(opts && opts.differeLecture);
+  const pourLecture = !!(opts && (opts.pourLecture || opts.differeLecture));
   const code = refs.code;
   const info = st.selectedFile ? st.files.get(st.selectedFile) : null;
   if (refs.bDiff) refs.bDiff.setAttribute('aria-pressed', String(st.editorMode !== 'code'));
@@ -6416,7 +6455,7 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
   const ext = (info.chemin.split('.').pop() || '').toLowerCase();
   const frag = document.createDocumentFragment();
   let scrollTarget = null;
-  const wantDiff = st.editorMode !== 'code';
+  const wantDiff = st.editorMode !== 'code' && !pourLecture;
 
   const baseNum = info.winDebut || 1;
   const debutInit = Number(info.debut) || 0;
@@ -6432,7 +6471,7 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
         info.winDebut = fetched.debut || targetOffset;
         info.winFin = fetched.fin || (info.winDebut + info.lignesHtml.length - 1);
       }
-      if (st.selectedFile === info.chemin) rendreCodeTuileMulti(refs, st);
+      if (st.selectedFile === info.chemin && !st.animating) rendreCodeTuileMulti(refs, st);
     });
   }
 
@@ -6478,6 +6517,7 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
   } else if (Array.isArray(info.lignesHtml) && info.lignesHtml.length) {
     const debut = Number(info.debut) || 0;
     const fin = Number(info.fin) || (debut ? debut + 25 : 0);
+    const marquerToutLu = pourLecture && debut === 0;
     const inWin = debut >= baseNum && debut <= (baseNum + info.lignesHtml.length - 1);
     const relDebut = inWin ? (debut - baseNum) : 0;
     const startIdx = relDebut > 10 ? Math.min(Math.max(0, info.lignesHtml.length - 1), relDebut - 8) : 0;
@@ -6485,7 +6525,7 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
     for (let i = startIdx; i < endIdx; i++) {
       const num = baseNum + i;
       const d = document.createElement('div');
-      const estLue = debut > 0 && num >= debut && num <= fin;
+      const estLue = marquerToutLu || (debut > 0 && num >= debut && num <= fin);
       d.className = 'l' + (estLue && !differeLecture ? ' ligne-lue' : '');
       if (estLue && differeLecture) d.dataset.aLire = '1';
       d.dataset.n = num;
@@ -6513,7 +6553,7 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
           } else if (!info.raison && !info.erreur) {
             info.raison = 'unknown';
           }
-          if (st.selectedFile === info.chemin) rendreCodeTuileMulti(refs, st);
+          if (st.selectedFile === info.chemin && !st.animating) rendreCodeTuileMulti(refs, st);
         });
         return;
       }
@@ -6526,11 +6566,18 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
     }
     const lines = txt.split('\n');
     const maxL = Math.min(lines.length, MULTI_LINES_MAX);
+    const debut = Number(info.debut) || 0;
+    const fin = Number(info.fin) || (debut ? debut + 25 : 0);
+    const marquerToutLu = pourLecture && debut === 0;
     for (let i = 0; i < maxL; i++) {
+      const num = i + 1;
       const d = document.createElement('div');
-      d.className = 'l';
-      d.dataset.n = i + 1;
+      const estLue = marquerToutLu || (debut > 0 && num >= debut && num <= fin);
+      d.className = 'l' + (estLue && !differeLecture ? ' ligne-lue' : '');
+      if (estLue && differeLecture) d.dataset.aLire = '1';
+      d.dataset.n = num;
       d.innerHTML = surligner(lines[i], ext);
+      if (estLue && !scrollTarget) scrollTarget = d;
       frag.append(d);
     }
   }
@@ -6775,8 +6822,8 @@ function majTuileMulti(st, forceAll = false) {
     }));
   }
 
-  // Code / diff preview (skip clobbering while tile is mid-typing animation)
-  if ((st.dirtyCode || forceAll) && !st.animating) {
+  // Code / diff preview (skip clobbering while tile is mid-animation or has queued events about to animate)
+  if ((st.dirtyCode || forceAll) && !st.animating && st.animQueue.length === 0) {
     st.dirtyCode = false;
     rendreCodeTuileMulti(refs, st);
   } else if (!st.animating) {
