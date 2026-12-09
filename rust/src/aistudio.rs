@@ -1404,6 +1404,7 @@ struct ConnectedProject {
     folder: String,
     port: u16,
     url: String,
+    icon_data_url: String,
     enabled: bool,
     connected: bool,
     session_id: String,
@@ -1726,12 +1727,14 @@ impl LocalMcpBridge {
                 None => true,
             };
 
+            let icon_data_url = crate::icon::project_icon_data_url_or_default(Path::new(&rec.project));
             let entry = self.projects.entry(id.clone()).or_insert_with(|| ConnectedProject {
                 id: id.clone(),
                 name: name.clone(),
                 folder: rec.project.clone(),
                 port: rec.port,
                 url: local_url.clone(),
+                icon_data_url: icon_data_url.clone(),
                 enabled,
                 connected: false,
                 session_id: String::new(),
@@ -1742,6 +1745,7 @@ impl LocalMcpBridge {
             entry.name = name;
             entry.folder = rec.project;
             entry.url = local_url.clone();
+            entry.icon_data_url = icon_data_url;
             entry.enabled = enabled;
 
             if enabled && needs_connect {
@@ -1957,6 +1961,7 @@ impl LocalMcpBridge {
                     "name": p.name,
                     "folder": p.folder,
                     "port": p.port,
+                    "iconDataUrl": if p.icon_data_url.is_empty() { crate::icon::default_icon_data_url() } else { p.icon_data_url.clone() },
                     "enabled": p.enabled,
                     "connected": p.connected,
                     "connecting": false,
@@ -1970,6 +1975,7 @@ impl LocalMcpBridge {
         json!({
             "transport": "cdp",
             "stateVersion": self.state_version(),
+            "defaultIconDataUrl": crate::icon::default_icon_data_url(),
             "projects": proj_json,
             "toolsByProject": Value::Object(tools_map),
             "instructionsByProject": Value::Object(inst_map),
@@ -1992,11 +1998,34 @@ impl LocalMcpBridge {
         let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
             "GET_AUTOCONTINUE_GROUND_TRUTH" => {
-                let endpoints: Vec<(String, String)> = Self::list_live_admin_records()
+                let records = Self::list_live_admin_records();
+                let projects_meta: Vec<Value> = records
+                    .iter()
+                    .map(|rec| {
+                        let name = Path::new(&rec.project)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("project")
+                            .to_string();
+                        let icon_url = crate::icon::project_icon_data_url_or_default(Path::new(&rec.project));
+                        json!({
+                            "name": name,
+                            "folder": rec.project,
+                            "port": rec.port,
+                            "iconDataUrl": icon_url,
+                        })
+                    })
+                    .collect();
+                let endpoints: Vec<(String, String)> = records
                     .into_iter()
                     .map(|rec| (loopback_url(rec.port, "/api/dashboard"), rec.admin))
                     .collect();
-                let gt = fetch_autocontinue_ground_truth(&self.client, endpoints).await;
+                let mut gt = fetch_autocontinue_ground_truth(&self.client, endpoints).await;
+                if let Some(obj) = gt.as_object_mut() {
+                    obj.insert("projects".to_string(), Value::Array(projects_meta));
+                    obj.insert("defaultIconDataUrl".to_string(), Value::String(crate::icon::default_icon_data_url()));
+                }
                 json!({ "ok": true, "groundTruth": gt })
             }
             "GET_STATE" => {
@@ -5120,6 +5149,7 @@ mod tests {
                 folder: "C:/demo".to_string(),
                 port: 9999,
                 url: "http://127.0.0.1:9999/mcp/tok".to_string(),
+                icon_data_url: String::new(),
                 enabled: true,
                 connected: true,
                 session_id: "sid".to_string(),
@@ -5463,6 +5493,7 @@ mod tests {
                 folder: "D:/dev/app".to_string(),
                 port: 9101,
                 url: "http://127.0.0.1:9101/mcp/tok".to_string(),
+                icon_data_url: String::new(),
                 enabled: true,
                 connected: true,
                 session_id: "shared-sid-1".to_string(),
@@ -5486,6 +5517,7 @@ mod tests {
                 folder: "D:/dev/app-admin".to_string(),
                 port: 9102,
                 url: "http://127.0.0.1:9102/mcp/tok2".to_string(),
+                icon_data_url: String::new(),
                 enabled: true,
                 connected: true,
                 session_id: "shared-sid-2".to_string(),

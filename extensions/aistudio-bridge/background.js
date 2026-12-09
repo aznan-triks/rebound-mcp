@@ -25,6 +25,7 @@ function getRuntime(projectId) {
       tools: [],
       instructions: '',
       serverInfo: null,
+      iconDataUrl: '',
       lastError: '',
       lastCheckedAt: 0,
     };
@@ -128,6 +129,7 @@ async function connectProject(project, forceReconnect) {
       const initRes = (initResp.body && initResp.body.result) || {};
       st.instructions = String(initRes.instructions || '');
       st.serverInfo = initRes.serverInfo || null;
+      st.iconDataUrl = await resolveProjectIconDataUrl(project, st.serverInfo);
 
       // Best-effort initialized notification
       try {
@@ -169,6 +171,51 @@ async function connectProject(project, forceReconnect) {
   })();
   st.connectPromise = run;
   return run;
+}
+
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+async function resolveProjectIconDataUrl(project, serverInfo) {
+  const icons = serverInfo && Array.isArray(serverInfo.icons) ? serverInfo.icons : [];
+  for (const ic of icons) {
+    if (ic && typeof ic.src === 'string' && ic.src.startsWith('data:image/')) {
+      return ic.src;
+    }
+  }
+  const candidates = [];
+  for (const ic of icons) {
+    if (ic && typeof ic.src === 'string' && /^https?:\/\//i.test(ic.src)) {
+      candidates.push(ic.src);
+    }
+  }
+  try {
+    const u = new URL(project.url);
+    candidates.push(`${u.origin}/icon.png`, `${u.origin}/favicon.ico`);
+  } catch {
+    // ignore malformed URL
+  }
+  for (const url of candidates) {
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) continue;
+      const ct = (resp.headers.get('content-type') || 'image/png').split(';')[0].trim();
+      if (!ct.startsWith('image/')) continue;
+      const buf = await resp.arrayBuffer();
+      if (!buf.byteLength || buf.byteLength > 256 * 1024) continue;
+      return `data:${ct};base64,${arrayBufferToBase64(buf)}`;
+    } catch {
+      // try next candidate
+    }
+  }
+  return '';
 }
 
 function extractMcpText(resultObj) {
@@ -278,6 +325,7 @@ async function buildFullState() {
       connected: st.connected,
       connecting: st.connecting,
       toolCount: st.tools.length,
+      iconDataUrl: st.iconDataUrl || p.iconDataUrl || '',
       lastError: st.lastError,
       sessionId: st.sessionId,
     });

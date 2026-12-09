@@ -40,7 +40,10 @@ use crate::tunnel::{
     ensure_funnel_path, parse_funnel_routes, remove_funnel_path, tailscale_bin, tailscale_dns_name,
 };
 use crate::updater::{
-    check_for_update, install_update, load_cached_update, UpdateInfo,
+    apply_rollback_and_relaunch, check_for_update_with_prefs, enrich_update_info,
+    finalize_swap_and_relaunch, load_cached_update, load_update_prefs, save_relaunch_state,
+    save_update_prefs, stage_update, take_relaunch_state, verify_rollback_backup, UpdateInfo,
+    UpdateProgress, UpdateRelaunchState,
 };
 
 // Embedded HTML/CSS/JS/JSON assets (overridden by live files in `interface/` when present on disk)
@@ -116,6 +119,8 @@ struct UiState {
     funnel_repair_failures: Arc<RwLock<HashMap<String, u32>>>,
     perm_started_at: Arc<Mutex<HashMap<u16, Instant>>>,
     update_info: Arc<RwLock<UpdateInfo>>,
+    update_progress: Arc<RwLock<UpdateProgress>>,
+    just_updated_from: Arc<RwLock<String>>,
     instances_cache: Arc<Mutex<Option<(Instant, Vec<AdminRecord>)>>>,
     env_cache: Arc<tokio::sync::RwLock<Option<(Instant, crate::sandbox::EnvDetection)>>>,
     has_ffmpeg: bool,
@@ -973,10 +978,17 @@ async fn run_ui_server_inner(
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    let initial_update = load_cached_update().unwrap_or_else(|| UpdateInfo {
+    let relaunch_state = take_relaunch_state();
+    let just_updated_from_val = relaunch_state
+        .as_ref()
+        .filter(|rs| !rs.from_version.is_empty() && rs.from_version != APP_VERSION)
+        .map(|rs| rs.from_version.clone())
+        .unwrap_or_default();
+    let mut initial_update = load_cached_update().unwrap_or_else(|| UpdateInfo {
         current_version: APP_VERSION.to_string(),
         ..Default::default()
     });
+    enrich_update_info(&mut initial_update, &just_updated_from_val);
     let stop = Arc::new(tokio::sync::Notify::new());
 
     let state = UiState {
@@ -999,6 +1011,8 @@ async fn run_ui_server_inner(
         funnel_repair_failures: Arc::new(RwLock::new(HashMap::new())),
         perm_started_at: Arc::new(Mutex::new(HashMap::new())),
         update_info: Arc::new(RwLock::new(initial_update)),
+        update_progress: Arc::new(RwLock::new(UpdateProgress::default())),
+        just_updated_from: Arc::new(RwLock::new(just_updated_from_val)),
         instances_cache: Arc::new(Mutex::new(None)),
         env_cache: Arc::new(tokio::sync::RwLock::new(None)),
         has_ffmpeg: command_exists("ffmpeg") && command_exists("ffprobe"),
@@ -1007,12 +1021,39 @@ async fn run_ui_server_inner(
         http_client,
     };
 
-    // Run 24h update check in its own task so slow/offline networks never delay Funnel startup.
+    // Periodic ETag-aware update check & optional background pre-staging.
     {
         let st = state.clone();
         tokio::spawn(async move {
-            let info = check_for_update(&st.http_client, false).await;
-            *st.update_info.write().unwrap() = info;
+            let mut first = true;
+            loop {
+                let prefs = load_update_prefs();
+                if prefs.auto_check && prefs.check_interval_hours > 0 {
+                    let mut info = check_for_update_with_prefs(&st.http_client, false, &prefs).await;
+                    let juf = st.just_updated_from.read().unwrap().clone();
+                    enrich_update_info(&mut info, &juf);
+                    let should_stage = prefs.auto_download
+                        && info.update_available
+                        && info.can_self_update
+                        && info.staged_version != info.latest_version
+                        && !st.update_progress.read().unwrap().active;
+                    *st.update_info.write().unwrap() = info.clone();
+                    if should_stage {
+                        let res = stage_update(&st.http_client, &info, None).await;
+                        if res.is_ok() {
+                            let mut cur = st.update_info.write().unwrap();
+                            enrich_update_info(&mut cur, &juf);
+                        }
+                    }
+                } else if first {
+                    let juf = st.just_updated_from.read().unwrap().clone();
+                    let mut cur = st.update_info.write().unwrap();
+                    enrich_update_info(&mut cur, &juf);
+                }
+                first = false;
+                let sleep_secs = (prefs.check_interval_hours.max(1) as u64) * 3600;
+                tokio::time::sleep(Duration::from_secs(sleep_secs.min(86_400))).await;
+            }
         });
     }
     state.aistudio.start_persistent_background();
@@ -1029,6 +1070,9 @@ async fn run_ui_server_inner(
             let running_ports: std::collections::HashSet<u16> =
                 st.list_instances().into_iter().map(|r| r.port).collect();
             let mut spawned_any = false;
+            let relaunch_ids: std::collections::HashSet<String> = relaunch_state
+                .map(|rs| rs.restarted_perm_ids.into_iter().collect())
+                .unwrap_or_default();
             for inst in load_permanent_instances() {
                 let uses_funnel = effective_tunnel_mode_for_folder(&inst.folder) == "funnel";
                 if running_ports.contains(&inst.port) {
@@ -1043,7 +1087,7 @@ async fn run_ui_server_inner(
                             let _ = ensure_funnel_path(inst.port, &inst.slug).await;
                         }
                     }
-                } else if inst.autostart && Path::new(&inst.folder).is_dir() {
+                } else if (inst.autostart || relaunch_ids.contains(&inst.id)) && Path::new(&inst.folder).is_dir() {
                     if start_permanent_instance(&st, &inst).await.is_ok() {
                         spawned_any = true;
                     }
@@ -1782,9 +1826,13 @@ async fn handle_ui_request(
         "/api/data-dir" => handle_ui_data_dir(&state, &method, &body),
         "/api/factory-reset" => handle_ui_factory_reset(&state, &method, &body).await,
         "/api/debug" => handle_ui_debug(&state, &method, &query, &body),
-        "/api/update" => Json(state.update_info.read().unwrap().clone()).into_response(),
+        "/api/update" => handle_ui_update_status(&state),
+        "/api/update/status" => handle_ui_update_status(&state),
         "/api/update/check" => handle_ui_update_check(&state).await,
+        "/api/update/prefs" => handle_ui_update_prefs(&state, &method, &body).await,
+        "/api/update/stage" => handle_ui_update_stage(&state).await,
         "/api/update/install" => handle_ui_update_install(&state).await,
+        "/api/update/rollback" => handle_ui_update_rollback(&state).await,
         "/api/action" => handle_ui_action(&state, &body).await,
         "/api/parcourir" => handle_ui_pick_start(&state, &body),
         "/api/parcourir-resultat" => handle_ui_pick_result(&state, &body),
@@ -2032,12 +2080,14 @@ fn handle_ui_etat(state: &UiState) -> Response {
     };
 
     let upd = state.update_info.read().unwrap().clone();
+    let upd_progress = state.update_progress.read().unwrap().clone();
 
     Json(json!({
         "etat": visual,
         "details": details,
         "msg": { "n": op_g.msg_n, "texte": op_g.msg_text, "erreur": op_g.msg_err },
         "update": upd,
+        "updateProgress": upd_progress,
         "boutons": {
             "allumer": box_state.is_none() && free,
             "eteindre": box_state.is_some() && free,
@@ -3917,26 +3967,67 @@ fn is_allowed_project_icon_dir(state: &UiState, candidate: &str) -> bool {
     favs
 }
 
-fn handle_ui_project_icon(state: &UiState, query: &HashMap<String, String>) -> Response {
-    let dir = query
-        .get("path")
-        .map(String::as_str)
-        .unwrap_or("")
-        .trim();
-    if !dir.is_empty() && is_allowed_project_icon_dir(state, dir) {
-        let p = Path::new(dir);
-        if p.is_dir() {
-            if let Some(icon) = crate::icon::resolve_project_icon(p) {
-                return (
-                    StatusCode::OK,
-                    [
-                        (header::CONTENT_TYPE, icon.mime),
-                        (header::CACHE_CONTROL, "private, max-age=120"),
-                    ],
-                    Bytes::from(icon.bytes),
-                )
-                    .into_response();
+fn resolve_icon_dir_from_query(state: &UiState, query: &HashMap<String, String>) -> Option<PathBuf> {
+    if let Some(dir) = query.get("path").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if is_allowed_project_icon_dir(state, dir) {
+            let p = PathBuf::from(dir);
+            if p.is_dir() {
+                return Some(p);
             }
+        }
+    }
+    if let Some(port_str) = query.get("port").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Ok(port) = port_str.parse::<u16>() {
+            if let Some(r) = state.list_instances().into_iter().find(|r| r.port == port) {
+                let p = PathBuf::from(&r.project);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+            if let Some(perm) = load_permanent_instances().into_iter().find(|p| p.port == port) {
+                let p = PathBuf::from(&perm.folder);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Some(slug) = query.get("slug").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(perm) = load_permanent_instances()
+            .into_iter()
+            .find(|p| p.slug.eq_ignore_ascii_case(slug))
+        {
+            let p = PathBuf::from(&perm.folder);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        if let Some(r) = state
+            .list_instances()
+            .into_iter()
+            .find(|r| slugify_folder(&r.project).eq_ignore_ascii_case(slug))
+        {
+            let p = PathBuf::from(&r.project);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn handle_ui_project_icon(state: &UiState, query: &HashMap<String, String>) -> Response {
+    if let Some(p) = resolve_icon_dir_from_query(state, query) {
+        if let Some(icon) = crate::icon::resolve_project_icon(&p) {
+            return (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, icon.mime),
+                    (header::CACHE_CONTROL, "private, max-age=120"),
+                ],
+                Bytes::from(icon.bytes),
+            )
+                .into_response();
         }
     }
     (
@@ -4036,6 +4127,7 @@ async fn build_widgets_summary(state: &UiState, project_filter: Option<&str>) ->
             "slug": perm.slug,
             "name": name,
             "port": perm.port,
+            "iconUrl": format!("/api/project-icon?slug={}", perm.slug),
             "active": active,
             "sandbox": sandbox,
             "readOnly": read_only,
@@ -4097,6 +4189,7 @@ async fn build_widgets_summary(state: &UiState, project_filter: Option<&str>) ->
             "slug": slug,
             "name": name,
             "port": rec.port,
+            "iconUrl": format!("/api/project-icon?port={}", rec.port),
             "active": true,
             "sandbox": rec.sandbox,
             "readOnly": read_only,
@@ -6720,35 +6813,310 @@ fn handle_ui_debug(
     }
 }
 
+fn handle_ui_update_status(state: &UiState) -> Response {
+    let mut info = state.update_info.read().unwrap().clone();
+    let juf = state.just_updated_from.read().unwrap().clone();
+    enrich_update_info(&mut info, &juf);
+    let progress = state.update_progress.read().unwrap().clone();
+    Json(json!({
+        "ok": true,
+        "update": info,
+        "progress": progress,
+    }))
+    .into_response()
+}
+
 async fn handle_ui_update_check(state: &UiState) -> Response {
-    let info = check_for_update(&state.http_client, true).await;
+    let prefs = load_update_prefs();
+    let mut info = check_for_update_with_prefs(&state.http_client, true, &prefs).await;
+    let juf = state.just_updated_from.read().unwrap().clone();
+    enrich_update_info(&mut info, &juf);
     *state.update_info.write().unwrap() = info.clone();
     Json(info).into_response()
 }
 
-async fn handle_ui_update_install(state: &UiState) -> Response {
+async fn handle_ui_update_prefs(state: &UiState, method: &Method, body: &[u8]) -> Response {
+    if *method == Method::GET {
+        return Json(json!({ "ok": true, "prefs": load_update_prefs() })).into_response();
+    }
+    let val: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let mut cur = load_update_prefs();
+    let prev_channel = cur.channel.clone();
+    if let Some(ch) = val.get("channel").and_then(|v| v.as_str()) {
+        cur.channel = ch.to_string();
+    }
+    if let Some(ac) = val.get("autoCheck").and_then(|v| v.as_bool()) {
+        cur.auto_check = ac;
+    }
+    if let Some(hrs) = val.get("checkIntervalHours").and_then(|v| v.as_u64()) {
+        cur.check_interval_hours = hrs as u32;
+        if hrs > 0 && val.get("autoCheck").is_none() {
+            cur.auto_check = true;
+        }
+    }
+    if let Some(ad) = val.get("autoDownload").and_then(|v| v.as_bool()) {
+        cur.auto_download = ad;
+    }
+    let saved = match save_update_prefs(&cur) {
+        Ok(p) => p,
+        Err(e) => return Json(json!({ "ok": false, "message": e.to_string() })).into_response(),
+    };
+    let juf = state.just_updated_from.read().unwrap().clone();
+    let mut info = if saved.channel != prev_channel {
+        check_for_update_with_prefs(&state.http_client, true, &saved).await
+    } else {
+        state.update_info.read().unwrap().clone()
+    };
+    enrich_update_info(&mut info, &juf);
+    *state.update_info.write().unwrap() = info.clone();
+    Json(json!({ "ok": true, "prefs": saved, "update": info })).into_response()
+}
+
+async fn handle_ui_update_stage(state: &UiState) -> Response {
+    if state.update_progress.read().unwrap().active {
+        return Json(json!({
+            "ok": true,
+            "started": false,
+            "progress": state.update_progress.read().unwrap().clone(),
+            "message": state.t("ui.upd.installing", &[])
+        }))
+        .into_response();
+    }
     let mut info = state.update_info.read().unwrap().clone();
     if info.asset_url.is_empty() || !info.update_available {
-        info = check_for_update(&state.http_client, true).await;
+        let prefs = load_update_prefs();
+        info = check_for_update_with_prefs(&state.http_client, true, &prefs).await;
+        let juf = state.just_updated_from.read().unwrap().clone();
+        enrich_update_info(&mut info, &juf);
         *state.update_info.write().unwrap() = info.clone();
     }
     if !info.update_available {
         return Json(json!({ "ok": false, "message": state.t("srv.upd.up_to_date", &[]) })).into_response();
     }
-    match install_update(&state.http_client, &info).await {
-        Ok(ver) => {
-            let notify = state.shutdown_notify.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                notify_native_ui(NativeUiCommand::QuitForUpdate);
-                notify.notify_one();
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                std::process::exit(0);
-            });
-            Json(json!({ "ok": true, "version": ver, "message": state.t("srv.upd.installed", &[("ver", ver)]) })).into_response()
-        }
-        Err(e) => Json(json!({ "ok": false, "message": e.to_string() })).into_response(),
+    let st = state.clone();
+    let info_clone = info.clone();
+    {
+        let mut p = st.update_progress.write().unwrap();
+        *p = UpdateProgress {
+            active: true,
+            phase: "downloading".to_string(),
+            step: 0,
+            target_version: info.latest_version.clone(),
+            bytes_total: info.asset_size,
+            detail: format!("Preparing download v{}...", info.latest_version),
+            ..Default::default()
+        };
     }
+    tokio::spawn(async move {
+        let res = stage_update(&st.http_client, &info_clone, Some(&st.update_progress)).await;
+        let juf = st.just_updated_from.read().unwrap().clone();
+        match res {
+            Ok((_path, sha)) => {
+                {
+                    let mut cur = st.update_info.write().unwrap();
+                    enrich_update_info(&mut cur, &juf);
+                }
+                let mut p = st.update_progress.write().unwrap();
+                p.active = false;
+                p.phase = "done".to_string();
+                p.step = 2;
+                p.percent = 100;
+                p.detail = format!(
+                    "v{} downloaded & verified ({})",
+                    info_clone.latest_version,
+                    &sha[..sha.len().min(12)]
+                );
+                p.error.clear();
+            }
+            Err(e) => {
+                let mut p = st.update_progress.write().unwrap();
+                p.active = false;
+                p.phase = "error".to_string();
+                p.error = e.to_string();
+                p.detail = e.to_string();
+            }
+        }
+    });
+    Json(json!({
+        "ok": true,
+        "started": true,
+        "version": info.latest_version,
+        "progress": state.update_progress.read().unwrap().clone(),
+    }))
+    .into_response()
+}
+
+async fn stop_running_permanents_for_update(state: &UiState) -> Vec<String> {
+    let running_ports: std::collections::HashSet<u16> = state
+        .list_instances()
+        .into_iter()
+        .map(|r| r.port)
+        .collect();
+    let mut stopped_ids = Vec::new();
+    for inst in load_permanent_instances() {
+        if running_ports.contains(&inst.port) {
+            stopped_ids.push(inst.id.clone());
+            let _ = stop_permanent_by_port(state, inst.port, &inst.slug).await;
+        }
+    }
+    stopped_ids
+}
+
+async fn handle_ui_update_install(state: &UiState) -> Response {
+    if state.update_progress.read().unwrap().active {
+        return Json(json!({
+            "ok": true,
+            "started": false,
+            "progress": state.update_progress.read().unwrap().clone(),
+            "message": state.t("ui.upd.installing", &[])
+        }))
+        .into_response();
+    }
+    let mut info = state.update_info.read().unwrap().clone();
+    if info.asset_url.is_empty() || !info.update_available {
+        let prefs = load_update_prefs();
+        info = check_for_update_with_prefs(&state.http_client, true, &prefs).await;
+        let juf = state.just_updated_from.read().unwrap().clone();
+        enrich_update_info(&mut info, &juf);
+        *state.update_info.write().unwrap() = info.clone();
+    }
+    if !info.update_available {
+        return Json(json!({ "ok": false, "message": state.t("srv.upd.up_to_date", &[]) })).into_response();
+    }
+    if !info.can_self_update {
+        let reason = if info.self_update_reason.is_empty() {
+            "Self-update is not available in this installation".to_string()
+        } else {
+            info.self_update_reason.clone()
+        };
+        return Json(json!({ "ok": false, "message": reason })).into_response();
+    }
+
+    let st = state.clone();
+    let info_clone = info.clone();
+    {
+        let mut p = st.update_progress.write().unwrap();
+        *p = UpdateProgress {
+            active: true,
+            phase: "downloading".to_string(),
+            step: 0,
+            target_version: info.latest_version.clone(),
+            bytes_total: info.asset_size,
+            detail: format!("Starting update to v{}...", info.latest_version),
+            ..Default::default()
+        };
+    }
+
+    tokio::spawn(async move {
+        // 1. Download + SHA-256 + magic + --version smoke test BEFORE stopping any running project.
+        let staged = match stage_update(&st.http_client, &info_clone, Some(&st.update_progress)).await {
+            Ok(v) => v,
+            Err(e) => {
+                let mut p = st.update_progress.write().unwrap();
+                p.active = false;
+                p.phase = "error".to_string();
+                p.error = e.to_string();
+                p.detail = e.to_string();
+                return;
+            }
+        };
+
+        // 2. Gracefully stop permanent MCP child servers so they restart on the new binary too.
+        {
+            let mut p = st.update_progress.write().unwrap();
+            p.phase = "installing".to_string();
+            p.step = 3;
+            p.detail = "Stopping active project servers for clean restart...".to_string();
+        }
+        let stopped_ids = stop_running_permanents_for_update(&st).await;
+        save_relaunch_state(&UpdateRelaunchState {
+            from_version: APP_VERSION.to_string(),
+            to_version: info_clone.latest_version.clone(),
+            restarted_perm_ids: stopped_ids,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        });
+
+        // 3. Swap binary + spawn new process with --wait-pid <current_pid>.
+        if let Err(e) = finalize_swap_and_relaunch(
+            &staged.0,
+            &info_clone.latest_version,
+            Some(&st.update_progress),
+            true,
+        ) {
+            let mut p = st.update_progress.write().unwrap();
+            p.active = false;
+            p.phase = "error".to_string();
+            p.error = e.to_string();
+            p.detail = e.to_string();
+            return;
+        }
+
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        notify_native_ui(NativeUiCommand::QuitForUpdate);
+        st.shutdown_notify.notify_one();
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        std::process::exit(0);
+    });
+
+    Json(json!({
+        "ok": true,
+        "started": true,
+        "version": info.latest_version,
+        "message": state.t("ui.upd.installing", &[]),
+        "progress": state.update_progress.read().unwrap().clone(),
+    }))
+    .into_response()
+}
+
+async fn handle_ui_update_rollback(state: &UiState) -> Response {
+    if state.update_progress.read().unwrap().active {
+        return Json(json!({ "ok": false, "message": state.t("ui.upd.installing", &[]) })).into_response();
+    }
+    let (rb, backup_path) = match verify_rollback_backup(Some(&state.update_progress)) {
+        Ok(v) => v,
+        Err(e) => {
+            let mut p = state.update_progress.write().unwrap();
+            p.active = false;
+            p.phase = "error".to_string();
+            p.error = e.to_string();
+            p.detail = e.to_string();
+            return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
+        }
+    };
+
+    let target_ver = rb.previous_version.clone();
+    let st = state.clone();
+    tokio::spawn(async move {
+        let stopped_ids = stop_running_permanents_for_update(&st).await;
+        save_relaunch_state(&UpdateRelaunchState {
+            from_version: APP_VERSION.to_string(),
+            to_version: rb.previous_version.clone(),
+            restarted_perm_ids: stopped_ids,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        });
+        if let Err(e) = apply_rollback_and_relaunch(&rb, &backup_path, Some(&st.update_progress), true) {
+            let mut p = st.update_progress.write().unwrap();
+            p.active = false;
+            p.phase = "error".to_string();
+            p.error = e.to_string();
+            p.detail = e.to_string();
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        notify_native_ui(NativeUiCommand::QuitForUpdate);
+        st.shutdown_notify.notify_one();
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        std::process::exit(0);
+    });
+
+    Json(json!({
+        "ok": true,
+        "started": true,
+        "version": target_ver,
+        "message": state.t("srv.upd.installed", &[("ver", target_ver)]),
+        "progress": state.update_progress.read().unwrap().clone(),
+    }))
+    .into_response()
 }
 
 fn find_free_port(start: u16) -> u16 {

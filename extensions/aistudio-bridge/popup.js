@@ -21,12 +21,23 @@ function render(state) {
   for (const p of projs) {
     const row = document.createElement('div');
     row.className = 'item';
+    const left = document.createElement('div');
+    left.className = 'item-left';
+    const ico = document.createElement('img');
+    ico.className = 'item-ico';
+    ico.src = p.iconDataUrl || 'icon.png';
+    ico.alt = '';
+    ico.width = 18;
+    ico.height = 18;
+    ico.onerror = () => { ico.onerror = null; ico.src = 'icon.png'; };
     const nm = document.createElement('strong');
+    nm.className = 'item-name';
     nm.textContent = p.name;
+    left.append(ico, nm);
     const st = document.createElement('span');
     st.className = p.connected ? 'ok' : 'err';
     st.textContent = p.connected ? `${p.toolCount} tools` : (p.lastError ? 'Offline' : 'Disconnected');
-    row.append(nm, st);
+    row.append(left, st);
     listEl.append(row);
   }
 }

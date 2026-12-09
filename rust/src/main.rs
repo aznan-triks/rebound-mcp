@@ -45,6 +45,9 @@ struct Cli {
     /// Override the config/data directory for this process (default: ~/.easy-mcp or configured data-dir)
     #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
+    /// Internal: wait for a previous rebound-mcp PID to exit cleanly after self-update
+    #[arg(long, global = true, hide = true)]
+    wait_pid: Option<u32>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -190,6 +193,21 @@ enum Commands {
         #[arg(long)]
         auto_approve_prompt: bool,
     },
+    /// Check, download/verify, install, or roll back rebound-mcp releases from GitHub
+    Update {
+        /// Download, verify (SHA-256 + smoke test), and install the latest release
+        #[arg(long)]
+        install: bool,
+        /// Roll back to the previous snapshotted version
+        #[arg(long)]
+        rollback: bool,
+        /// Include pre-release (beta/rc) builds when checking
+        #[arg(long)]
+        prerelease: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -223,8 +241,11 @@ enum SandboxAction {
 }
 
 fn main() -> Result<()> {
-    updater::cleanup_old_binary();
     let cli = Cli::parse();
+    if let Some(prev_pid) = cli.wait_pid {
+        updater::wait_for_pid_exit(prev_pid, std::time::Duration::from_secs(12));
+    }
+    updater::cleanup_old_binary();
     if let Some(ref cfg_dir) = cli.config_dir {
         config::set_process_data_dir_override(&cfg_dir.to_string_lossy())?;
     }
@@ -247,7 +268,8 @@ fn main() -> Result<()> {
         | Some(Commands::Supervisor)
         | Some(Commands::Doctor { .. })
         | Some(Commands::Init { .. })
-        | Some(Commands::Aistudio { .. }) => 2,
+        | Some(Commands::Aistudio { .. })
+        | Some(Commands::Update { .. }) => 2,
         Some(Commands::Serve { .. }) | Some(Commands::Sandbox { .. }) => 4,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -492,6 +514,12 @@ fn main() -> Result<()> {
                 let opt_aa = if auto_approve_prompt { Some(true) } else { None };
                 aistudio::run_cli(cdp_port, browser, launch, opt_aa).await
             }
+            Some(Commands::Update {
+                install,
+                rollback,
+                prerelease,
+                json,
+            }) => updater::run_cli_update(install, rollback, prerelease, json).await,
             Some(Commands::Serve {
                 project,
                 port,

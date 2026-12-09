@@ -2123,13 +2123,65 @@ function parseDesktopIniIcon(dir) {
   const resolved = path.isAbsolute(clean) ? clean : path.join(dir, clean);
   return readIconFile(resolved);
 }
+function parseHtmlLinkIcon(dir, rootReal) {
+  const htmlCandidates = ['index.html', 'public/index.html', 'src/index.html', 'app/index.html', 'site/index.html', 'web/index.html', 'interface/index.html'];
+  for (const relHtml of htmlCandidates) {
+    const htmlPath = path.join(dir, relHtml);
+    let raw;
+    try {
+      const st = fs.statSync(htmlPath);
+      if (!st.isFile()) continue;
+      raw = fs.readFileSync(htmlPath);
+    } catch { continue; }
+    const text = raw.subarray(0, Math.min(raw.length, 24 * 1024)).toString('utf8');
+    const htmlDir = path.dirname(htmlPath);
+    const linkRe = /<link\b[^>]*>/gi;
+    let m;
+    while ((m = linkRe.exec(text)) !== null) {
+      const tag = m[0];
+      const relMatch = /\brel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+      const rel = (relMatch && (relMatch[1] || relMatch[2] || relMatch[3]) || '').trim().toLowerCase();
+      if (!rel || (!rel.split(/\s+/).some(t => t === 'icon' || t === 'apple-touch-icon' || t === 'apple-touch-icon-precomposed') && rel !== 'shortcut icon')) continue;
+      const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+      const hrefRaw = (hrefMatch && (hrefMatch[1] || hrefMatch[2] || hrefMatch[3]) || '').trim();
+      const href = hrefRaw.split(/[?#]/)[0].trim();
+      if (!href || /^(https?:|data:|\/\/)/i.test(href)) continue;
+      const clean = href.replace(/^\.?\//, '').replace(/^\/+/, '');
+      if (!clean || clean.includes('..')) continue;
+      const tries = href.startsWith('/')
+        ? [path.join(dir, 'public', clean), path.join(dir, 'static', clean), path.join(dir, clean), path.join(htmlDir, clean)]
+        : [path.join(htmlDir, clean), path.join(dir, clean)];
+      for (const cand of tries) {
+        try {
+          const real = fs.realpathSync(cand);
+          const relOut = path.relative(rootReal, real);
+          if (relOut.startsWith('..') || path.isAbsolute(relOut)) continue;
+          const ic = readIconFile(cand);
+          if (ic) return ic;
+        } catch { continue; }
+      }
+    }
+  }
+  return null;
+}
 function resolveProjectIcon(dir) {
   const fromIni = parseDesktopIniIcon(dir);
   if (fromIni) return fromIni;
   let rootReal = '';
   try { rootReal = fs.realpathSync(dir); } catch { rootReal = path.resolve(dir); }
-  const names = ['favicon.ico', 'favicon.png', 'favicon.svg', 'icon.ico', 'icon.png', 'icon.svg', 'icone.ico', 'icone.png', 'icone.svg', 'logo.ico', 'logo.png', 'logo.svg', 'apple-touch-icon.png'];
-  const subdirs = ['', 'public', 'static', 'assets', 'app', 'src', 'src/assets', 'icons', 'images', 'interface', 'rust'];
+  const names = [
+    'favicon.ico', 'favicon.png', 'favicon.svg', 'favicon.webp',
+    'icon.ico', 'icon.png', 'icon.svg', 'icon.webp',
+    'icone.ico', 'icone.png', 'icone.svg', 'icone.webp',
+    'logo.ico', 'logo.png', 'logo.svg', 'logo.webp',
+    'apple-touch-icon.png'
+  ];
+  const subdirs = [
+    '', 'public', 'static', 'assets', 'app', 'src', 'src/assets', 'icons', 'images',
+    'img', 'media', 'medias', 'medias/icone', 'web', 'site',
+    'client/public', 'frontend/public', 'static/img', 'public/images', 'assets/images', 'assets/icons',
+    'interface', 'rust'
+  ];
   for (const sub of subdirs) {
     const d = sub ? path.join(dir, sub) : dir;
     try { if (!fs.statSync(d).isDirectory()) continue; } catch { continue; }
@@ -2144,7 +2196,7 @@ function resolveProjectIcon(dir) {
       if (ic) return ic;
     }
   }
-  return null;
+  return parseHtmlLinkIcon(dir, rootReal);
 }
 function resolveHttpIcon(dir, pathname) {
   const wantsPng = pathname === '/icon.png' || pathname === '/apple-touch-icon.png' || pathname === '/apple-touch-icon-precomposed.png' || pathname === '/logo.png';
@@ -2181,6 +2233,8 @@ function mcpServerIcons(dir, pubUrl) {
       const png = extractPngFromIco(proj.bytes, 64);
       if (png && png.length <= MAX_INLINE_ICON_BYTES) {
         icons.push({ src: `data:image/png;base64,${png.toString('base64')}`, mimeType: 'image/png', sizes: ['64x64'] });
+      } else if (proj.bytes.length <= MAX_INLINE_ICON_BYTES) {
+        icons.push({ src: `data:image/x-icon;base64,${proj.bytes.toString('base64')}`, mimeType: 'image/x-icon' });
       }
     } else if (proj.bytes.length <= MAX_INLINE_ICON_BYTES) {
       icons.push({ src: `data:${cleanMime};base64,${proj.bytes.toString('base64')}`, mimeType: cleanMime });

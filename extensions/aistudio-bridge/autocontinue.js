@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.22.1';
+  const AUTOCONTINUE_VERSION = '3.24.0';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -1382,9 +1382,11 @@
         if (settleTimer) clearTimeout(settleTimer);
         pendingSettleSig = currentSig;
         pendingSettleDueAt = Date.now() + state.settleMs;
-        state.status = 'waiting';
-        state.statusReason = 'Checking turn state...';
-        render();
+        if (state.status !== 'mcp_busy') {
+          state.status = 'waiting';
+          state.statusReason = 'Checking turn state...';
+          render();
+        }
         settleTimer = setTimeout(() => {
           settleTimer = null;
           pendingSettleDueAt = 0;
@@ -1706,8 +1708,15 @@
       :host { all: initial; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #e6edf3; }
       * { box-sizing: border-box; }
       .wrap { position: fixed; right: 18px; bottom: 18px; z-index: 2147482900; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
-      .pill { display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: 999px; background: #141923; border: 1px solid #2b3547; color: #e6edf3; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.42); user-select: none; }
+      .pill { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 999px; background: #141923; border: 1px solid #2b3547; color: #e6edf3; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.42); user-select: none; }
       .pill:hover { border-color: #4f8cff; }
+      .pill-icos { display: inline-flex; align-items: center; }
+      .pill-ico { width: 16px; height: 16px; border-radius: 4px; object-fit: contain; flex-shrink: 0; background: rgba(255,255,255,0.06); }
+      .pill-ico + .pill-ico { margin-left: -4px; box-shadow: 0 0 0 1.5px #141923; }
+      .proj-strip { display: flex; flex-wrap: wrap; gap: 5px; }
+      .proj-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; background: #0e131d; border: 1px solid #243044; font-size: 11px; color: #e2e8f0; max-width: 100%; }
+      .proj-chip-ico { width: 14px; height: 14px; border-radius: 3px; object-fit: contain; flex-shrink: 0; }
+      .proj-chip-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
       .dot { width: 8px; height: 8px; border-radius: 50%; background: #64748b; flex-shrink: 0; }
       .dot.on { background: #22c55e; box-shadow: 0 0 0 3px rgba(34,197,94,0.22); }
       .dot.busy { background: #3b82f6; box-shadow: 0 0 0 3px rgba(59,130,246,0.3); animation: pulse 1s infinite; }
@@ -1765,6 +1774,38 @@
     wrap.append(drawer, pill);
     shadow.appendChild(wrap);
 
+    function makeIconImg(src, cls, size, title) {
+      if (!src) return null;
+      const img = document.createElement('img');
+      img.className = cls;
+      img.src = src;
+      img.alt = '';
+      img.width = size;
+      img.height = size;
+      if (title) img.title = title;
+      img.addEventListener('error', () => { img.hidden = true; }, { once: true });
+      return img;
+    }
+
+    function getActiveProjectsMeta() {
+      const gt = state.groundTruth;
+      if (!gt || !Array.isArray(gt.projects)) return [];
+      return gt.projects.filter(p => p && p.name);
+    }
+
+    function getDefaultIconSrc() {
+      const gt = state.groundTruth;
+      if (gt && typeof gt.defaultIconDataUrl === 'string' && gt.defaultIconDataUrl) {
+        return gt.defaultIconDataUrl;
+      }
+      try {
+        if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function') {
+          return chrome.runtime.getURL('icon.png');
+        }
+      } catch { /* ignore */ }
+      return '';
+    }
+
     function render() {
       const dotCls = !state.enabled
         ? ''
@@ -1774,13 +1815,28 @@
             ? 'warn'
             : 'on';
       const summary = formatPillSummary(state);
-      pill.title = summary.tooltip;
+      const activeProjs = getActiveProjectsMeta();
+      const projNamesTooltip = activeProjs.length ? ` [${activeProjs.map(p => p.name).join(', ')}]` : '';
+      pill.title = summary.tooltip + projNamesTooltip;
       pill.replaceChildren();
       const dot = document.createElement('span');
       dot.className = 'dot ' + dotCls;
+      pill.append(dot);
+      const pillIcos = document.createElement('span');
+      pillIcos.className = 'pill-icos';
+      if (activeProjs.length) {
+        for (const p of activeProjs.slice(0, 3)) {
+          const img = makeIconImg(p.iconDataUrl || getDefaultIconSrc(), 'pill-ico', 16, p.folder || p.name);
+          if (img) pillIcos.append(img);
+        }
+      } else {
+        const defImg = makeIconImg(getDefaultIconSrc(), 'pill-ico', 16, 'rebound-mcp');
+        if (defImg) pillIcos.append(defImg);
+      }
+      if (pillIcos.childElementCount) pill.append(pillIcos);
       const lbl = document.createElement('span');
       lbl.textContent = summary.label;
-      pill.append(dot, lbl);
+      pill.append(lbl);
       if (summary.shortState) {
         const tag = document.createElement('span');
         tag.className = 'state-tag';
@@ -1834,6 +1890,11 @@
       head.className = 'head';
       const title = document.createElement('div');
       title.className = 'title';
+      const headSrc = activeProjs.length === 1
+        ? (activeProjs[0].iconDataUrl || getDefaultIconSrc())
+        : getDefaultIconSrc();
+      const headImg = makeIconImg(headSrc, 'pill-ico', 17, activeProjs.length === 1 ? activeProjs[0].name : 'rebound-mcp');
+      if (headImg) title.append(headImg);
       const tSpan = document.createElement('span');
       tSpan.textContent = 'Rebound Auto-Continue';
       const tBadge = document.createElement('span');
@@ -1918,6 +1979,24 @@
         gtLine.textContent = 'Bridge: DOM + [REBOUND_DONE]/[REBOUND_ASK] tags';
       }
       ctrl.append(gtLine);
+
+      if (activeProjs.length) {
+        const strip = document.createElement('div');
+        strip.className = 'proj-strip';
+        for (const p of activeProjs) {
+          const chip = document.createElement('span');
+          chip.className = 'proj-chip';
+          chip.title = p.folder || p.name;
+          const img = makeIconImg(p.iconDataUrl || getDefaultIconSrc(), 'proj-chip-ico', 14, p.name);
+          if (img) chip.append(img);
+          const nm = document.createElement('span');
+          nm.className = 'proj-chip-name';
+          nm.textContent = p.name;
+          chip.append(nm);
+          strip.append(chip);
+        }
+        ctrl.append(strip);
+      }
 
       const maxRow = document.createElement('div');
       maxRow.className = 'row';
@@ -2066,10 +2145,14 @@
     pill.addEventListener('click', () => {
       state.drawerOpen = !state.drawerOpen;
       render();
+      if (state.drawerOpen) {
+        fetchGroundTruth().then(gt => { if (gt) render(); });
+      }
     });
 
     snapshotCurrentTurns();
     render();
+    fetchGroundTruth().then(gt => { if (gt) render(); });
     const onTakeover = ev => {
       const otherId = ev && ev.detail && ev.detail.instanceId;
       if (otherId && otherId !== instanceId) {
@@ -2110,13 +2193,18 @@
         })
       : () => {};
 
-    // Lightweight host re-mount guard only (zero DOM polling when disabled)
+    // Lightweight host re-mount guard & background folder-icon sync (zero DOM polling when disabled)
+    let gtTickCount = 0;
     const hostGuardTimer = setInterval(() => {
       if (docRoot && docRoot.dataset && docRoot.dataset.reboundAcOwner && docRoot.dataset.reboundAcOwner !== instanceId) {
         unmountSelf();
         return;
       }
       mountHost();
+      gtTickCount++;
+      if (gtTickCount % 5 === 0 && typeof window.__reboundCdpSend === 'function') {
+        fetchGroundTruth().then(gt => { if (gt) render(); });
+      }
       if (state.enabled && location.href !== state.lastUrl) {
         evaluatePage().catch(() => {});
       }

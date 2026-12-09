@@ -1782,6 +1782,11 @@
     .wrap { position: fixed; right: 18px; bottom: 18px; z-index: 2147483000; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
     .pill { display: inline-flex; align-items: center; gap: 8px; padding: 8px 13px; border-radius: 999px; background: #141923; border: 1px solid #2b3547; color: #e6edf3; font-size: 12.5px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.42); transition: transform .12s, border-color .15s; user-select: none; }
     .pill:hover { border-color: #4f8cff; transform: translateY(-1px); }
+    .pill-icos { display: inline-flex; align-items: center; }
+    .pill-ico { width: 17px; height: 17px; border-radius: 4px; object-fit: contain; flex-shrink: 0; background: rgba(255,255,255,0.06); }
+    .pill-ico + .pill-ico { margin-left: -4px; box-shadow: 0 0 0 1.5px #141923; }
+    .chip-ico { width: 15px; height: 15px; border-radius: 3px; object-fit: contain; flex-shrink: 0; }
+    .proj-ico { width: 20px; height: 20px; border-radius: 5px; object-fit: contain; flex-shrink: 0; background: rgba(255,255,255,0.06); }
     .dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; flex-shrink: 0; }
     .dot.ok { background: #22c55e; box-shadow: 0 0 0 3px rgba(34,197,94,0.22); }
     .dot.busy { background: #3b82f6; box-shadow: 0 0 0 3px rgba(59,130,246,0.3); animation: pulse 1s infinite; }
@@ -1905,6 +1910,32 @@
     }, 3400);
   }
 
+  function getProjectIconSrc(proj) {
+    if (proj && typeof proj.iconDataUrl === 'string' && proj.iconDataUrl) return proj.iconDataUrl;
+    if (bridgeState && typeof bridgeState.defaultIconDataUrl === 'string' && bridgeState.defaultIconDataUrl) {
+      return bridgeState.defaultIconDataUrl;
+    }
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function') {
+        return chrome.runtime.getURL('icon.png');
+      }
+    } catch { /* ignore */ }
+    return '';
+  }
+
+  function makeIconImg(src, cls, size, title) {
+    if (!src) return null;
+    const img = document.createElement('img');
+    img.className = cls;
+    img.src = src;
+    img.alt = '';
+    img.width = size;
+    img.height = size;
+    if (title) img.title = title;
+    img.addEventListener('error', () => { img.hidden = true; }, { once: true });
+    return img;
+  }
+
   function renderUI() {
     const connectedProjects = bridgeState.projects.filter(p => p.enabled && p.connected);
     const mode = bridgeState.settings.mode || 'full_auto';
@@ -1933,9 +1964,18 @@
     pill.replaceChildren();
     const dot = document.createElement('span');
     dot.className = 'dot ' + dotCls;
+    pill.append(dot);
+    const pillProjs = connectedProjects.length ? connectedProjects.slice(0, 3) : [null];
+    const pillIcos = document.createElement('span');
+    pillIcos.className = 'pill-icos';
+    for (const p of pillProjs) {
+      const img = makeIconImg(getProjectIconSrc(p), 'pill-ico', 17, p ? p.name : 'rebound-mcp');
+      if (img) pillIcos.append(img);
+    }
+    if (pillIcos.childElementCount) pill.append(pillIcos);
     const txt = document.createElement('span');
     txt.textContent = statusText;
-    pill.append(dot, txt);
+    pill.append(txt);
     if (executing) {
       const stopBtn = document.createElement('button');
       stopBtn.className = 'stop-mini';
@@ -1960,6 +2000,8 @@
     head.className = 'head';
     const title = document.createElement('div');
     title.className = 'title';
+    const headIco = makeIconImg(getProjectIconSrc(connectedProjects.length === 1 ? connectedProjects[0] : null), 'pill-ico', 18, '');
+    if (headIco) title.append(headIco);
     const tName = document.createElement('span');
     tName.textContent = 'rebound-mcp';
     const tBadge = document.createElement('span');
@@ -2109,6 +2151,8 @@
           cDot.className = 'chip-dot err';
           chip.append(cDot);
         }
+        const chipImg = makeIconImg(getProjectIconSrc(p), 'chip-ico', 15, p.name);
+        if (chipImg) chip.append(chipImg);
         const cName = document.createElement('span');
         cName.className = 'chip-name';
         cName.textContent = p.name;
@@ -2498,6 +2542,8 @@
       for (const p of bridgeState.projects) {
         const item = document.createElement('div');
         item.className = 'proj';
+        const pImg = makeIconImg(getProjectIconSrc(p), 'proj-ico', 20, p.name);
+        if (pImg) item.append(pImg);
         const meta = document.createElement('div');
         meta.className = 'proj-meta';
         const nm = document.createElement('div');

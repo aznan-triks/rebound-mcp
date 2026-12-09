@@ -13,7 +13,10 @@
     button { flex: 1; background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 7px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
     button.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
     .list { margin-top: 10px; display: flex; flex-direction: column; gap: 5px; }
-    .item { background: #171e2b; border: 1px solid #243044; border-radius: 8px; padding: 6px 8px; display: flex; justify-content: space-between; align-items: center; }
+    .item { background: #171e2b; border: 1px solid #243044; border-radius: 8px; padding: 6px 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .item-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .item-ico { width: 18px; height: 18px; border-radius: 4px; object-fit: contain; flex-shrink: 0; background: rgba(255,255,255,0.06); }
+    .item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .ok { color: #4ade80; font-size: 11px; }
     .err { color: #f87171; font-size: 11px; }
     #msg { margin-top: 8px; font-size: 11.5px; color: #93c5fd; min-height: 16px; }

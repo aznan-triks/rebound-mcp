@@ -887,6 +887,31 @@ async function call(name, args, sessionId = '') {
     JSON.stringify({ fmt: backupJson.format, badRestore, goodRestore })
   );
 
+  // v3.24.0 Updater status & prefs endpoints (ETag/channel/autoCheck/autoDownload + live progress shape)
+  const updStatus = await fetch(`${uiBase}/api/update/status`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const updPrefsSave = await fetch(`${uiBase}/api/update/prefs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ channel: 'stable', autoCheck: true, checkIntervalHours: 1, autoDownload: true }),
+  }).then(r => r.json());
+  const updPrefsGet = await fetch(`${uiBase}/api/update/prefs`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const updRollbackEmpty = await fetch(`${uiBase}/api/update/rollback`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({}),
+  }).then(r => r.json());
+  ok(
+    'UI /api/update/status, /api/update/prefs & /api/update/rollback report live updater metadata and persist prefs',
+    updStatus.ok === true &&
+      typeof updStatus.update?.currentVersion === 'string' &&
+      typeof updStatus.progress?.phase === 'string' &&
+      updPrefsSave.ok === true &&
+      updPrefsGet.prefs?.checkIntervalHours === 1 &&
+      updPrefsGet.prefs?.autoDownload === true &&
+      updRollbackEmpty.ok === false,
+    JSON.stringify({ updStatus: updStatus.ok, prefs: updPrefsGet.prefs, rollback: updRollbackEmpty })
+  );
+
   // Project icon route (requires token, serves project favicon when folder is known, default otherwise)
   const qolProjDir = path.join(home, 'qol-proj');
   fs.mkdirSync(path.join(qolProjDir, '.git'), { recursive: true });
@@ -903,6 +928,8 @@ async function call(name, args, sessionId = '') {
   const iconNoAuth = await fetch(`${uiBase}/api/project-icon?path=${encodeURIComponent(qolProjDir)}`);
   const iconWithAuth = await fetch(`${uiBase}/api/project-icon?path=${encodeURIComponent(qolProjDir)}&t=${encodeURIComponent(uiTok)}`);
   const iconBytes = Buffer.from(await iconWithAuth.arrayBuffer());
+  const iconBySlug = await fetch(`${uiBase}/api/project-icon?slug=qol-orig&t=${encodeURIComponent(uiTok)}`);
+  const iconBySlugBytes = Buffer.from(await iconBySlug.arrayBuffer());
   const renResp = await fetch(`${uiBase}/api/action`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
@@ -914,15 +941,17 @@ async function call(name, args, sessionId = '') {
     body: JSON.stringify({ nom: 'supprimer-permanente', id: qolEntry?.id || '' }),
   });
   ok(
-    'UI QoL: gitBranch reported, /api/project-icon enforces token & returns project favicon, renommer-permanente updates slug',
+    'UI QoL: gitBranch reported, /api/project-icon enforces token & returns project favicon (path + slug), renommer-permanente updates slug',
     addQol.ok === true &&
       qolEntry?.gitBranch === 'qol-branch' &&
       iconNoAuth.status === 401 &&
       iconWithAuth.status === 200 &&
       iconBytes.equals(qolPng) &&
+      iconBySlug.status === 200 &&
+      iconBySlugBytes.equals(qolPng) &&
       renResp.ok === true &&
       renResp.slug === 'qol-renamed',
-    JSON.stringify({ addQol, gitBranch: qolEntry?.gitBranch, iconNoAuth: iconNoAuth.status, iconLen: iconBytes.length, renResp })
+    JSON.stringify({ addQol, gitBranch: qolEntry?.gitBranch, iconNoAuth: iconNoAuth.status, iconLen: iconBytes.length, iconSlugLen: iconBySlugBytes.length, renResp })
   );
 
   // Batch undo-all endpoint via UI

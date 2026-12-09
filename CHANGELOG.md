@@ -2,6 +2,42 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.24.0] - 2026-12-09
+
+### Added & Improved
+
+**Plain words**:
+- **Major Auto-Updater Overhaul (Streaming Progress, Pre-Staging, Smoke-Test, 1-Click Rollback, Channels & CLI)**:
+  - **Smart ETag Polling, Channels & Multi-Version Changelog**: update checks use GitHub `If-None-Match` (`304 Not Modified`) to avoid burning API rate limits, support **Stable** vs **Pre-releases (beta / RC)** channels with full SemVer pre-release ordering, configurable check frequency (**Manual / 1 h / 6 h / Daily**), and aggregate release notes across all skipped versions (`+N releases`).
+  - **Real-Time Streaming Progress & Pre-Download Staging**: live download bar with bytes downloaded, total size, percent, and speed (MB/s), plus an optional background **Pre-download & verify** mode (`Download now` / `Restart & install`) so updates install almost instantly.
+  - **Strict Safety Checks Before Swap + 1-Click Rollback**: every downloaded binary passes constant-time **SHA-256 verification**, executable magic-header check (PE/ELF/Mach-O), and a **`--version` smoke test** before touching the active binary. The previous executable is automatically snapshotted for **1-click Rollback** (`↩ Roll back to vX.Y.Z`) if needed.
+  - **Race-Free Restart & Project Recovery**: the updated binary waits cleanly for the previous PID (`--wait-pid`) before taking the single-instance lock, gracefully restarts active permanent project servers on the new binary, automatically reconnects and reloads the UI, and displays a post-update confirmation banner.
+  - **Clickable Version Badge & New CLI Command**: click the top-bar version pill (`v3.24.0 · ⬆ v…`) to jump straight to Updates, or manage updates headless with `rebound-mcp update [--install] [--rollback] [--prerelease] [--json]`.
+- **Gemini Web Auto-Continue Polish**: prevented `Check <-> Busy` pill flicker when `mcp_busy` is waiting for a running background MCP job to finish.
+
+**Technical**:
+- Rewrote `rust/src/updater.rs` (`UpdatePrefs`, `ReleaseEntry`, `RollbackInfo`, `UpdateProgress`, `UpdateRelaunchState`, `parse_semver_full`, ETag `304` handling, `parse_releases_list`, `build_combined_release_notes`, streaming `stage_update`, `verify_binary_magic`, `smoke_test_binary`, `finalize_swap_and_relaunch`, `verify_rollback_backup`, `apply_rollback_and_relaunch`, `wait_for_pid_exit`, `run_cli_update`, and expanded unit tests).
+- Wired `--wait-pid` and `Commands::Update` in `rust/src/main.rs`; added `/api/update/status`, `/api/update/prefs`, `/api/update/stage`, `/api/update/rollback`, async non-blocking `/api/update/install` with active permanent project restart recovery, and periodic background check/pre-staging loop in `rust/src/ui.rs`.
+- Upgraded the Updates UI in `interface/index.html`, `interface/app.js`, `interface/app.css`, and `interface/textes.json` (4-step live stepper, real progress bar + throughput, channel/frequency/auto-download controls, rollback button, clickable top-bar version pill, post-update banner, auto-reconnect on restart); added `/api/update/*` E2E checks in `test-rust.js` and smoothed `mcp_busy` state transitions in `extensions/aistudio-bridge/autocontinue.js` (`3.24.0`).
+
+## [3.23.0] - 2026-12-09
+
+### Added & Improved
+
+**Plain words**:
+- **Project Folder Icon Everywhere (Dashboard, Embeds, AI Studio, Gemini Web & Web MCP Clients)**: replaced generic folder emojis with each project's real resolved folder icon (`desktop.ini`, `.directory`, project `favicon.*`/`icon.*`/`logo.*`, or HTML `<link rel="icon">`, falling back cleanly to the `rebound-mcp` logo) across every surface:
+  - **Local Dashboard & Embeds**: dynamic browser tab favicon, top-bar active project switcher & dropdown menu, Multi-Studio tile headers, Studio minimap `Project` node, Session Controls active-folder KPI, pending access-request banners, Studio empty-state quick-start buttons, Settings scope banner & active-project jump button, `Ctrl+K` Command Palette project actions, pinned folder chips, Integrate & Rename modals, and minimal Embed header bar.
+  - **Websites & Browser Overlays**: Google AI Studio floating pill, drawer header, project preset chips, connected list & extension popup now display each folder's icon; Gemini Web Auto-Continue pill and drawer display the icons and chips of active MCP projects; `/api/widgets/summary` exposes per-project `iconUrl` and `/api/project-icon` accepts `?path=`, `?slug=`, or `?port=`.
+  - **Website & Windows Icon Resolution**: extended icon discovery to common web project folders (`img`, `media`, `web`, `site`, `client/public`, `frontend/public`, etc.), `.webp` icons, HTML `<link rel="icon">` parsing, Windows-1252 `desktop.ini` decoding, generic `%VAR%` expansion, and inline `data:image/x-icon` fallback for BMP-only `.ico` files.
+- **Full UI Ergonomics & Logic Pass**:
+  - Preserved open `...` project card menus during periodic refreshes instead of closing them mid-click.
+  - Unified Multi-Studio tile MCP link copy (`api('action', { nom: 'lien', port })` + `lienValide` disabled state) with the top bar and project cards.
+  - Fixed drag-and-drop folder and missing-folder sandbox launch so the collapsible **+ Add project** drawer opens automatically instead of targeting a hidden input.
+  - Added double-click on active project cards to jump straight into Studio, left accent bar on the selected project card, visual divider between permanent and quick-launch actions, 1-click **Settings: `<active project>`** shortcut in Global Settings, contextual hiding of **Expand all / Collapse all** when fewer than 2 collapsible groups are visible, focus management on the Controls drawer, and `Esc` closing for the Factory Reset modal.
+
+**Technical**:
+- Updated `rust/src/icon.rs` (`decode_windows_1252`, generic `expand_simple_env`, `extract_smallest_png_from_ico`, `parse_html_link_icon`, `resolved_icon_to_data_url`, `default_icon_data_url`, `project_icon_data_url_or_default`, web subdirs & `.webp` support, unit tests), `server.js` (parity `parseHtmlLinkIcon`, web subdirs, BMP `.ico` fallback), `rust/src/ui.rs` (`resolve_icon_dir_from_query` supporting `path`/`port`/`slug`, `iconUrl` in `build_widgets_summary`), `rust/src/aistudio.rs` (`iconDataUrl` & `defaultIconDataUrl` in `build_state_json` and `GET_AUTOCONTINUE_GROUND_TRUTH`), `extensions/aistudio-bridge/background.js`, `content.js`, `autocontinue.js` (`3.23.0`), `popup.html`, `popup.js`, `manifest.json`, `interface/index.html`, `interface/app.js`, `interface/app.css`, `interface/textes.json`, and `test-rust.js`.
+
 ## [3.22.1] - 2026-12-09
 
 ### Fixed

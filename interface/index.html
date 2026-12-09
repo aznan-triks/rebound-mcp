@@ -19,7 +19,7 @@
     <div class="barre-identite">
       <img class="brand-logo" src="./icone.svg" alt="" width="22" height="22">
       <h1>rebound-mcp</h1>
-      <span class="brand-version" id="brand-version" hidden></span>
+      <button type="button" class="brand-version" id="brand-version" hidden data-t-title="ui.upd.open_updates" title="Open Updates"></button>
     </div>
 
     <nav class="onglets" role="tablist">
@@ -52,6 +52,8 @@
       <div class="inst-menu-wrap si-mcp" id="instances-barre" hidden>
         <button type="button" class="inst-menu-btn" id="btn-instances-menu" aria-expanded="false" aria-haspopup="true" data-t-title="ui.bar.projects_menu_title" title="Switch active project or copy an MCP link">
           <span class="inst-dot" id="inst-active-dot" aria-hidden="true"></span>
+          <img class="proj-ico inst-btn-ico" id="inst-active-ico" alt="" width="16" height="16" hidden>
+          <span class="inst-sb-badge" id="inst-active-sb" hidden aria-hidden="true">🛡</span>
           <span class="inst-single-label" id="inst-single-label"></span>
           <span class="inst-count-pill" id="inst-count-pill" hidden></span>
           <span class="inst-caret" aria-hidden="true">▾</span>
@@ -72,9 +74,16 @@
   <div id="bandeau-update" class="bandeau-update" hidden role="region" aria-live="polite">
     <span id="update-banner-txt"></span>
     <div class="bandeau-actions">
+      <button type="button" class="mini-btn" id="btn-update-details" data-t="ui.upd.open_updates">Open Updates</button>
       <a id="btn-update-notes" class="mini-btn" href="#" target="_blank" rel="noopener" hidden data-t="ui.upd.release_notes">Release notes</a>
       <button type="button" class="mini-btn principal" id="btn-update-install" data-t="ui.upd.install">Install now</button>
       <button type="button" class="mini-btn" id="btn-update-dismiss" data-t="ui.upd.dismiss">Later</button>
+    </div>
+  </div>
+  <div id="bandeau-updated-ok" class="bandeau-updated-ok" hidden role="status" aria-live="polite">
+    <span id="updated-ok-txt"></span>
+    <div class="bandeau-actions">
+      <button type="button" class="mini-btn" id="btn-updated-ok-close" aria-label="Close">✕</button>
     </div>
   </div>
   <div id="bandeau-confirm" class="bandeau-confirm" hidden role="alertdialog" aria-live="assertive">
@@ -92,6 +101,7 @@
   <div class="embed-mini-bar" id="embed-mini-bar" hidden>
     <div class="embed-mini-left">
       <span class="inst-dot" id="embed-mini-dot" aria-hidden="true"></span>
+      <img class="proj-ico embed-mini-ico" id="embed-mini-ico" alt="" width="16" height="16" hidden>
       <strong class="embed-mini-title" id="embed-mini-title">rebound-mcp</strong>
       <span class="embed-mini-ro" id="embed-mini-ro" hidden data-t="ui.integrate.embed_readonly_badge">Read-only</span>
     </div>
@@ -161,6 +171,7 @@
         <div class="proj-form-actions">
           <button type="button" class="principal" id="btn-ajouter-demarrer-perm" data-t="ui.proj.add_start_btn" data-t-title="ui.proj.add_start_title" title="Add this folder to permanent projects and start it right away">+ Add &amp; start</button>
           <button type="button" id="btn-ajouter-perm" data-t="ui.proj.add_btn" data-t-title="ui.proj.add_only_title" title="Add this folder to permanent projects without starting it">+ Add</button>
+          <span class="proj-form-sep" aria-hidden="true"></span>
           <button type="button" id="btn-lancer-temp" data-action="simple" data-t="ui.proj.quick_temp" data-t-title="ui.proj.quick_temp_title" title="Start this folder now without saving it to permanent projects">⚡ Quick launch</button>
           <button type="button" id="btn-lancer-sandbox" data-action="allumer" data-t="ui.proj.quick_sandbox" data-t-title="ui.proj.quick_sandbox_title" title="Launch this folder in the isolated Linux Docker container (safe shell + Drive sync)">🛡 Sandbox</button>
         </div>
@@ -341,7 +352,8 @@
       <div class="studio-map" id="studio-map" hidden data-zone="project">
         <div class="studio-map-nodes" role="list" data-t-aria-label="ui.studio.map_label" aria-label="Active zones">
           <div class="map-node actif" data-map-zone="project" role="listitem">
-            <span class="map-ico" aria-hidden="true">📁</span>
+            <img class="proj-ico map-proj-ico" id="map-proj-ico" alt="" width="15" height="15" hidden>
+            <span class="map-ico" id="map-proj-fallback" aria-hidden="true">📁</span>
             <span class="map-lbl" data-t="ui.studio.zone_project">Project</span>
             <span class="map-dots" data-map-dots="project"></span>
           </div>
@@ -601,7 +613,10 @@
                 <span class="kpi-label doux" data-t="ui.session.kpi_folder">Active folder</span>
                 <button type="button" class="mini-btn mini-ico" id="kpi-ouvrir-dos" data-t-title="ui.launch.open_folder" title="Open folder">📂</button>
               </div>
-              <strong class="kpi-val" id="kpi-dossier">-</strong>
+              <div class="kpi-val-row">
+                <img class="proj-ico kpi-proj-ico" id="kpi-dossier-ico" alt="" width="18" height="18" hidden>
+                <strong class="kpi-val" id="kpi-dossier">-</strong>
+              </div>
               <small class="kpi-sub doux" id="kpi-mode"></small>
             </div>
             <div class="kpi-carte" id="kpi-carte-tunnel">
@@ -685,6 +700,7 @@
       <div class="reglages-scope-head">
         <div class="reglages-scope-id">
           <span class="reglages-scope-badge" id="scope-mode-badge" data-t="ui.settings.scope_badge_global">Global</span>
+          <img class="proj-ico scope-proj-ico" id="scope-banner-ico" alt="" width="20" height="20" hidden>
           <strong class="reglages-scope-title" id="scope-banner-title" data-t="ui.settings.scope_global">Global (defaults)</strong>
           <span class="reglages-scope-path doux" id="scope-banner-path" hidden></span>
         </div>
@@ -694,6 +710,7 @@
             <select id="select-scope-projet" aria-label="Scope"></select>
           </label>
           <span id="scope-override-pill" class="badge-mode" hidden></span>
+          <button type="button" class="mini-btn btn-scope-active-proj" id="btn-scope-active-proj" hidden></button>
           <button type="button" class="mini-btn" id="btn-scope-global" hidden data-t="ui.settings.back_to_global">← Global</button>
           <label class="perm-auto-lbl" id="wrap-filtre-modifies" hidden>
             <input type="checkbox" id="cb-filtre-modifies">
@@ -1035,20 +1052,58 @@
             <span class="badge-mode" id="upd-summary-badge">v-</span>
           </summary>
           <div class="upd-card-row">
-            <div>
-              <strong id="upd-current-ver">v-</strong>
+            <div class="upd-ver-info">
+              <div class="upd-ver-top">
+                <strong id="upd-current-ver">v-</strong>
+                <span class="badge-mode" id="upd-behind-badge" hidden></span>
+                <span class="badge-mode upd-staged-pill" id="upd-staged-pill" hidden></span>
+              </div>
               <p class="doux" id="upd-status-txt">-</p>
+              <small class="doux upd-meta-line" id="upd-meta-txt" hidden></small>
+              <small class="doux upd-warn-txt" id="upd-self-warn" hidden></small>
             </div>
             <div class="upd-card-actions">
               <a id="upd-notes-link" class="mini-btn" href="#" target="_blank" rel="noopener" hidden data-t="ui.upd.release_notes">Release notes</a>
               <button type="button" class="mini-btn" id="btn-upd-check" data-t="ui.upd.check">Check</button>
+              <button type="button" class="mini-btn" id="btn-upd-stage" hidden data-t="ui.upd.stage_btn">Download now</button>
               <button type="button" class="mini-btn principal" id="btn-upd-install" hidden data-t="ui.upd.install">Install now</button>
+              <button type="button" class="mini-btn danger" id="btn-upd-rollback" hidden></button>
             </div>
           </div>
-          <div class="upd-stepper" id="upd-progress" hidden>
-            <div class="sb-step" data-upd-step="0"><span class="sb-dot"></span><span data-t="ui.upd.step_download">Download</span></div>
-            <div class="sb-step" data-upd-step="1"><span class="sb-dot"></span><span data-t="ui.upd.step_verify">SHA-256</span></div>
-            <div class="sb-step" data-upd-step="2"><span class="sb-dot"></span><span data-t="ui.upd.step_install">Install</span></div>
+          <div class="upd-prefs-bar" id="upd-prefs-bar">
+            <label class="upd-pref-item">
+              <span class="doux" data-t="ui.upd.channel_label">Channel</span>
+              <select id="upd-channel" class="select-compact">
+                <option value="stable" data-t="ui.upd.channel_stable">Stable (recommended)</option>
+                <option value="prerelease" data-t="ui.upd.channel_prerelease">Pre-releases (beta / RC)</option>
+              </select>
+            </label>
+            <label class="upd-pref-item">
+              <span class="doux" data-t="ui.upd.freq_label">Check frequency</span>
+              <select id="upd-freq" class="select-compact">
+                <option value="0" data-t="ui.upd.freq_manual">Manual</option>
+                <option value="1" data-t="ui.upd.freq_1h">Every hour</option>
+                <option value="6" data-t="ui.upd.freq_6h">Every 6 hours</option>
+                <option value="24" data-t="ui.upd.freq_24h">Daily</option>
+              </select>
+            </label>
+            <label class="perm-auto-lbl upd-pref-check">
+              <input type="checkbox" id="upd-auto-download">
+              <span data-t="ui.upd.auto_download">Pre-download &amp; verify in background</span>
+            </label>
+          </div>
+          <div class="upd-progress-wrap" id="upd-progress" hidden>
+            <div class="upd-stepper">
+              <div class="sb-step" data-upd-step="0"><span class="sb-dot"></span><span data-t="ui.upd.step_download">Download</span></div>
+              <div class="sb-step" data-upd-step="1"><span class="sb-dot"></span><span data-t="ui.upd.step_verify">SHA-256</span></div>
+              <div class="sb-step" data-upd-step="2"><span class="sb-dot"></span><span data-t="ui.upd.step_smoketest">Smoke test</span></div>
+              <div class="sb-step" data-upd-step="3"><span class="sb-dot"></span><span data-t="ui.upd.step_install">Install</span></div>
+            </div>
+            <div class="upd-bar-row">
+              <div class="upd-bar-track"><span class="upd-bar-fill" id="upd-bar-fill"></span></div>
+              <span class="upd-bar-pct" id="upd-bar-pct">0%</span>
+            </div>
+            <p class="doux upd-progress-detail" id="upd-progress-detail"></p>
           </div>
           <pre class="upd-notes-pre" id="upd-notes-pre" hidden></pre>
         </details>
@@ -1389,7 +1444,10 @@
       <h2 id="renommer-titre" data-t="ui.perm.rename_title">Rename project link</h2>
       <button type="button" class="mini-btn" id="renommer-fermer" aria-label="Close">✕</button>
     </div>
-    <p class="doux" id="renommer-dossier"></p>
+    <div class="renommer-proj-row">
+      <img class="proj-ico" id="renommer-ico" alt="" width="20" height="20" hidden>
+      <p class="doux" id="renommer-dossier"></p>
+    </div>
     <div class="perm-slug-wrap">
       <span class="perm-slug-prefix">/</span>
       <input id="renommer-input" type="text" autocomplete="off" data-t-placeholder="ui.perm.slug_placeholder" placeholder="link-name">

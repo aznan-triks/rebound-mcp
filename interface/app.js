@@ -76,6 +76,59 @@ let narrowStudioPane = 'editor';
 const $ = (s, r = document) => r.querySelector(s);
 const nomDossier = p => (p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p || '-';
 
+function urlIconeProjet(dossier) {
+  if (!dossier) return './icone.png';
+  return `/api/project-icon?path=${encodeURIComponent(dossier)}&t=${encodeURIComponent(JETON)}`;
+}
+function creerIconeProjet(dossier, cls = 'proj-ico-sm', taille = 16) {
+  const img = Object.assign(document.createElement('img'), {
+    className: `proj-ico ${cls}`.trim(),
+    alt: '',
+    width: taille,
+    height: taille,
+    loading: 'lazy',
+    src: urlIconeProjet(dossier),
+  });
+  img.onerror = () => { img.onerror = null; img.src = './icone.png'; };
+  return img;
+}
+function majIconeProjetEl(img, dossier) {
+  if (!img) return;
+  if (!dossier) {
+    img.hidden = true;
+    img.dataset.dossier = '';
+    return;
+  }
+  img.hidden = false;
+  if (img.dataset.dossier === dossier) return;
+  img.dataset.dossier = dossier;
+  img.onerror = () => { img.onerror = null; img.src = './icone.png'; };
+  img.src = urlIconeProjet(dossier);
+}
+let dernierFaviconDossier = null;
+function majFaviconFenetre(dossier) {
+  if (EMBED_MODE) return;
+  const clean = dossier || '';
+  if (clean === dernierFaviconDossier) return;
+  dernierFaviconDossier = clean;
+  const href = clean ? urlIconeProjet(clean) : './favicon.ico';
+  const links = document.querySelectorAll('link[rel="icon"], link[rel="shortcut icon"]');
+  if (links.length) {
+    for (const lnk of links) {
+      if (clean) {
+        lnk.removeAttribute('type');
+        lnk.removeAttribute('sizes');
+      }
+      lnk.href = href;
+    }
+  } else if (document.head) {
+    const lnk = document.createElement('link');
+    lnk.rel = 'icon';
+    lnk.href = href;
+    document.head.appendChild(lnk);
+  }
+}
+
 // ---- Languages ----
 let TEXTES = { fr: {}, en: {} };
 let langue = (URL_LANG === 'fr' || URL_LANG === 'en') ? URL_LANG : (localStorage.getItem('langue') || 'en');
@@ -551,6 +604,7 @@ function afficherEtat(e, depuisTexte = false) {
   a.hidden = e.etat !== 'erreur'; if (!a.hidden) a.textContent = e.msg.texte || t('ui.alert.last_op_failed');
   if (!depuisTexte && e.msg.n !== dernierMsg) { if (dernierMsg !== -1 && e.msg.texte) toast(e.msg.texte, e.msg.erreur); dernierMsg = e.msg.n; }
   if (e.update) majAffichageUpdate(e.update);
+  if (e.updateProgress) majProgressionUpdate(e.updateProgress);
   majSandboxStepper(e);
   majGlobalProgress();
   $('#connexion').hidden = true;
@@ -925,13 +979,24 @@ function afficherDirect(m) {
 // ---- Tabs, keyboard shortcuts, in-window fullscreen, recording ----
 const ORDRE_ONGLETS = ['lancer', 'studio', 'reglages'];
 let ongletActuel = localStorage.getItem('onglet') || '';
+let permRenderDiffere = false;
 function fermerMenusCartes(saufPop = null) {
+  let aFerme = false;
   for (const pop of document.querySelectorAll('.perm-more-pop:not([hidden])')) {
     if (pop === saufPop) continue;
     pop.hidden = true;
+    aFerme = true;
     const wrap = pop.closest('.perm-more-wrap');
     wrap?.querySelector('.perm-more-btn')?.setAttribute('aria-expanded', 'false');
     pop.closest('.perm-card')?.classList.remove('menu-ouvert');
+  }
+  if (aFerme && permRenderDiffere && !saufPop) {
+    permRenderDiffere = false;
+    if (dernierMcp) {
+      const cont = $('#liste-permanentes');
+      if (cont) cont.dataset.sig = '';
+      majCartePermanentes(dernierMcp.permanentes || [], dernierMcp.instances || [], dernierMcp.port || 0);
+    }
   }
 }
 function ouvrirSeanceTiroir(ouvert = true) {
@@ -939,10 +1004,14 @@ function ouvrirSeanceTiroir(ouvert = true) {
   const backdrop = $('#studio-seance-backdrop');
   const btn = $('#studio-seance-btn');
   if (!drawer) return;
+  const etaitOuvert = !drawer.hidden;
   if (ouvert) fermerTousMenus('seance-drawer');
   drawer.hidden = !ouvert;
   if (backdrop) backdrop.hidden = !ouvert;
   btn?.setAttribute('aria-expanded', String(!!ouvert));
+  if (ouvert && !etaitOuvert) {
+    requestAnimationFrame(() => $('#studio-seance-fermer')?.focus({ preventScroll: true }));
+  }
 }
 function fermerTousMenus(sauf = '') {
   if (sauf !== 'instances' && $('#instances-menu-pop') && !$('#instances-menu-pop').hidden) {
@@ -1000,6 +1069,9 @@ function ouvrirOnglet(nom, memoriserChoix = true) {
       requestAnimationFrame(() => scrollDansConteneur(cred, $('[data-panneau="reglages"]'), 'start', ANIME));
     }
   }
+  if (nom === 'reglages' && typeof majBoutonProjetActifReglages === 'function') {
+    majBoutonProjetActifReglages();
+  }
   if (nom === 'studio' && vueMultiActive) {
     if (typeof appliquerGeometrieMulti === 'function') requestAnimationFrame(appliquerGeometrieMulti);
     if (typeof sonderMultiMaintenant === 'function') sonderMultiMaintenant();
@@ -1015,6 +1087,7 @@ addEventListener('keydown', e => {
   const dansChamp = tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable);
   if (e.key === 'Escape') {
     if ($('#bandeau-confirm') && !$('#bandeau-confirm').hidden) { fermerConfirm(); return; }
+    if ($('#modal-factory-reset') && !$('#modal-factory-reset').hidden) { if (typeof fermerModalFactoryReset === 'function') fermerModalFactoryReset(); else $('#modal-factory-reset').hidden = true; return; }
     if ($('#modal-palette') && !$('#modal-palette').hidden) { window.fermerPalette?.(); return; }
     if ($('#modal-renommer') && !$('#modal-renommer').hidden) { window.fermerRenommer?.(); return; }
     if ($('#modal-doctor') && !$('#modal-doctor').hidden) { $('#modal-doctor').hidden = true; return; }
@@ -4280,7 +4353,8 @@ function afficherDemandesAcces(reqs) {
   for (const k of [...notifsEnvoyees]) {
     if (k.startsWith(`access:${instancePort || 0}:`) && !activeAccessKeys.has(k)) notifsEnvoyees.delete(k);
   }
-  const sig = pending.map(r => `${r.id}:${r.kind}:${r.target}:${r.sessionDisplay || r.sessionId || ''}`).join('|') + '|' + langue;
+  const projDir = (dernierMcp && dernierMcp.dossier) || '';
+  const sig = pending.map(r => `${r.id}:${r.kind}:${r.target}:${r.sessionDisplay || r.sessionId || ''}`).join('|') + '|' + projDir + '|' + langue;
   if (sig === dernierSigAcces) return;
   dernierSigAcces = sig;
   if (!pending.length) { box.hidden = true; box.replaceChildren(); return; }
@@ -4288,7 +4362,9 @@ function afficherDemandesAcces(reqs) {
   const rows = [];
   if (pending.length >= 2) {
     const bar = Object.assign(document.createElement('div'), { className: 'acces-batch-bar' });
-    const lbl = Object.assign(document.createElement('strong'), { textContent: t('ui.access.pending_count', { count: pending.length }) });
+    const lblWrap = Object.assign(document.createElement('span'), { className: 'acces-batch-lbl' });
+    if (projDir) lblWrap.append(creerIconeProjet(projDir, 'acces-proj-ico', 16));
+    lblWrap.append(Object.assign(document.createElement('strong'), { textContent: t('ui.access.pending_count', { count: pending.length }) }));
     const acts = Object.assign(document.createElement('div'), { className: 'acces-actions' });
     const mkBatch = (text, decision, cls) => {
       const b = Object.assign(document.createElement('button'), { type: 'button', className: cls, textContent: text });
@@ -4305,7 +4381,7 @@ function afficherDemandesAcces(reqs) {
       mkBatch(t('ui.access.allow_all_session'), 'session', 'mini-btn principal'),
       mkBatch(t('ui.access.deny_all'), 'deny', 'mini-btn danger'),
     );
-    bar.append(lbl, acts);
+    bar.append(lblWrap, acts);
     rows.push(bar);
   }
   for (const r of pending) {
@@ -4314,6 +4390,11 @@ function afficherDemandesAcces(reqs) {
     const info = document.createElement('div');
     info.className = 'acces-info';
     const cmd = r.program ? ` (${r.program}${r.args && r.args.length ? ' ' + r.args.join(' ') : ''})` : '';
+    if (projDir) {
+      const pChip = Object.assign(document.createElement('span'), { className: 'acces-proj-chip', title: projDir });
+      pChip.append(creerIconeProjet(projDir, 'acces-proj-ico', 14), Object.assign(document.createElement('span'), { textContent: projName }));
+      info.append(pChip, document.createTextNode(' '));
+    }
     const agent = libelleSessionAlerte(r.sessionId || '', r, sessList);
     if (agent && agent !== 'Agent') {
       const badge = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: agent });
@@ -5748,15 +5829,18 @@ function creerTuileMulti(st) {
   });
   const dot = document.createElement('span');
   dot.className = 'multi-tile-dot ok';
-  const ico = document.createElement('span');
-  ico.className = 'multi-tile-ico';
-  ico.setAttribute('aria-hidden', 'true');
+  const ico = creerIconeProjet(st.dossier, 'multi-tile-proj-ico', 16);
+  const sbBadge = document.createElement('span');
+  sbBadge.className = 'multi-tile-sb';
+  sbBadge.textContent = '🛡';
+  sbBadge.hidden = !st.sandbox;
+  sbBadge.setAttribute('aria-hidden', 'true');
   const nom = document.createElement('strong');
   nom.className = 'multi-tile-nom';
   const portEl = document.createElement('span');
   portEl.className = 'multi-tile-port';
   portEl.textContent = ':' + st.port;
-  ident.append(dragGrip, dot, ico, nom, portEl);
+  ident.append(dragGrip, dot, ico, sbBadge, nom, portEl);
 
   const status = document.createElement('span');
   status.className = 'multi-tile-status';
@@ -5818,11 +5902,11 @@ function creerTuileMulti(st) {
   });
   bCopy.addEventListener('click', ev => {
     ev.stopPropagation();
-    const cur = multiStates.get(st.port);
-    const link = cur && cur.mcp && cur.mcp.lien;
-    if (!link) { toast(t('ui.session.link_pending'), true); return; }
-    copierTexte(link);
-    animerCopie(bCopy);
+    avecChargement(bCopy, async () => {
+      const r = await api('action', { nom: 'lien', port: st.port }).catch(e => ({ ok: false, message: e.message }));
+      if (r.ok) animerCopie(bCopy);
+      toast(r.message, !r.ok);
+    });
   });
   const bFocus = Object.assign(document.createElement('button'), {
     type: 'button',
@@ -6115,7 +6199,7 @@ function creerTuileMulti(st) {
 
   root.append(head, accessBox, direct, body, termPane, foot, ondes, cursor);
   const refs = {
-    root, dot, ico, nom, status, bTree, bTerm, bInsp, bCopy, bFocus,
+    root, dot, ico, sbBadge, nom, status, bTree, bTerm, bInsp, bCopy, bFocus,
     accessBox, direct,
     treePane, treeFilter, treeCount, treeAllBtn, treeModBtn, treeList,
     tabs, edTitle, edStats, bDiff, bCode, bUndo, bCopyCode, bFollow, code, codePin,
@@ -6347,11 +6431,13 @@ function majTuileMulti(st, forceAll = false) {
   const isEditing = enCours.some(a => /^(write_file|write_files|edit_file|apply_patch)$/.test(a.outil));
   refs.root.classList.toggle('en-edition-live', isEditing);
   refs.root.classList.toggle('bloque-alerte', st.accessRequests.length > 0 || isErr);
-  refs.ico.textContent = st.sandbox ? '🛡' : '📁';
+  majIconeProjetEl(refs.ico, st.dossier);
+  if (refs.sbBadge) refs.sbBadge.hidden = !st.sandbox;
   refs.nom.textContent = nomDossier(st.dossier);
   refs.nom.title = st.dossier;
   refs.bCopy.title = t('ui.studio.multi_copy_link');
-  refs.bCopy.disabled = !(m && m.lien);
+  const tileLinkOk = m && (m.lienValide !== undefined ? !!m.lienValide : !!m.lien);
+  refs.bCopy.disabled = !tileLinkOk;
   refs.bFocus.textContent = '↗ ' + t('ui.studio.multi_focus');
   refs.bFocus.title = t('ui.studio.multi_focus_title');
 
@@ -6754,6 +6840,13 @@ function afficherMcp(m) {
   }
   majCartePermanentes(m.permanentes || [], insts, m.port || 0);
   if (!m.enMarche) {
+    majFaviconFenetre('');
+    majIconeProjetEl($('#inst-active-ico'), '');
+    if ($('#inst-active-sb')) $('#inst-active-sb').hidden = true;
+    majIconeProjetEl($('#kpi-dossier-ico'), '');
+    majIconeProjetEl($('#map-proj-ico'), '');
+    if ($('#map-proj-fallback')) $('#map-proj-fallback').hidden = false;
+    if (typeof majBoutonProjetActifReglages === 'function') majBoutonProjetActifReglages();
     evaluerAlertesBlocage(null);
     majMultiInstances([]);
     arreterReflexion(false);
@@ -6777,13 +6870,18 @@ function afficherMcp(m) {
 
   // Top-bar active project dropdown: always visible on every tab, lists all active projects with quick MCP link copy
   if (m.port && m.port !== instancePort) { instancePort = m.port; localStorage.setItem('instance_port', String(instancePort)); }
+  majFaviconFenetre(m.dossier || '');
   majMultiInstances(insts);
   if (instBarre && instPop) {
     instBarre.hidden = insts.length === 0;
     instBarre.classList.toggle('travaille', !!(m.enCours && m.enCours.length > 0));
     const activeInst = insts.find(i => i.port === m.port) || insts[0];
+    if (activeInst) {
+      majIconeProjetEl($('#inst-active-ico'), activeInst.dossier);
+      if ($('#inst-active-sb')) $('#inst-active-sb').hidden = !activeInst.sandbox;
+    }
     if (singleLbl && activeInst) {
-      singleLbl.textContent = `${activeInst.sandbox ? '🛡 ' : '📁 '}${nomDossier(activeInst.dossier)}`;
+      singleLbl.textContent = nomDossier(activeInst.dossier);
       singleLbl.title = activeInst.dossier;
     }
     if (countPill) {
@@ -6808,7 +6906,14 @@ function afficherMcp(m) {
           role: 'menuitem',
           title: i.dossier
         });
-        selBtn.innerHTML = `<span class="inst-dot"></span><span class="inst-menu-ico" aria-hidden="true">${i.sandbox ? '🛡' : '📁'}</span><span class="inst-menu-name">${echappeHtml(nomDossier(i.dossier))}</span><span class="inst-menu-port">:${i.port}</span>${isCurrent ? '<span class="inst-menu-check" aria-hidden="true">✓</span>' : ''}`;
+        const dotEl = Object.assign(document.createElement('span'), { className: 'inst-dot' });
+        const icoEl = creerIconeProjet(i.dossier, 'inst-menu-proj-ico', 16);
+        const nameEl = Object.assign(document.createElement('span'), { className: 'inst-menu-name', textContent: nomDossier(i.dossier) });
+        const portEl = Object.assign(document.createElement('span'), { className: 'inst-menu-port', textContent: `:${i.port}` });
+        selBtn.append(dotEl, icoEl);
+        if (i.sandbox) selBtn.append(Object.assign(document.createElement('span'), { className: 'inst-sb-badge', textContent: '🛡', 'aria-hidden': 'true' }));
+        selBtn.append(nameEl, portEl);
+        if (isCurrent) selBtn.append(Object.assign(document.createElement('span'), { className: 'inst-menu-check', textContent: '✓', 'aria-hidden': 'true' }));
         selBtn.addEventListener('click', () => {
           instPop.hidden = true;
           $('#btn-instances-menu')?.setAttribute('aria-expanded', 'false');
@@ -6950,7 +7055,11 @@ function afficherMcp(m) {
     badgeSeanceDot.classList.toggle('warn', hasWarn);
   }
 
-  // Session KPIs
+  // Session KPIs & Minimap project folder icon
+  majIconeProjetEl($('#kpi-dossier-ico'), m.dossier || '');
+  majIconeProjetEl($('#map-proj-ico'), m.dossier || '');
+  if ($('#map-proj-fallback')) $('#map-proj-fallback').hidden = !!m.dossier;
+  if (typeof majBoutonProjetActifReglages === 'function') majBoutonProjetActifReglages();
   $('#kpi-dossier').textContent = nomDossier(m.dossier);
   $('#kpi-dossier').title = m.dossier;
   if ($('#kpi-mode')) {
@@ -7233,10 +7342,13 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
     listEl.replaceChildren(...stoppedPerms.map(p => {
       const b = Object.assign(document.createElement('button'), {
         type: 'button',
-        className: 'mini-btn',
-        textContent: `▶ ${nomDossier(p.dossier)}`,
+        className: 'mini-btn vide-quick-btn',
         title: p.dossier
       });
+      b.append(
+        creerIconeProjet(p.dossier, 'quick-proj-ico', 15),
+        Object.assign(document.createElement('span'), { textContent: `▶ ${nomDossier(p.dossier)}` })
+      );
       b.addEventListener('click', () => avecChargement(b, async () => {
         const r = await api('action', { nom: 'demarrer-permanente', id: p.id }).catch(e => ({ ok: false, message: e.message }));
         toast(r.message, !r.ok); await sonder();
@@ -7295,6 +7407,11 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
   const transSig = [...projTransitions.entries()].map(([k, v]) => `${k}=${v}`).join(',');
   const sig = visibles.map(e => `${e.key}:${e.slug}:${e.dossier}:${e.port}:${e.actif ? 1 : 0}:${e.isSandbox ? 1 : 0}:${e.isSelected ? 1 : 0}:${e.tunnelOk ? 1 : 0}:${e.tunnelRepairing ? 1 : 0}:${e.linkReady ? 1 : 0}:${e.autostart ? 1 : 0}:${e.lienApercu}:${e.overrideCount}:${(e.overrideBadges || []).join(',')}:${e.gitBranch}:${favNormSet.has(normPath(e.dossier)) ? 1 : 0}`).join('|') + '|' + (sandboxCanStart ? 1 : 0) + '|' + q + '|' + projEtatFiltre + '|' + projTri + '|' + langue + '|' + transSig;
   if (cont.dataset.sig === sig) return;
+  if (cont.querySelector('.perm-more-pop:not([hidden])')) {
+    permRenderDiffere = true;
+    return;
+  }
+  permRenderDiffere = false;
   cont.dataset.sig = sig;
   const scrollSnap = getScrollPanneauActif();
   if (!visibles.length) {
@@ -7315,24 +7432,27 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
     });
     const top = Object.assign(document.createElement('div'), { className: 'perm-card-top' });
     if (p.actif) {
-      top.addEventListener('click', () => {
+      top.title = t('ui.proj.card_hint_click');
+      top.addEventListener('click', ev => {
+        if (ev.target.closest('button, a, input')) return;
         if (instancePort === p.port) return;
         instancePort = p.port; localStorage.setItem('instance_port', String(instancePort));
         sauverPrefs({ selectedPort: instancePort });
         sessionFiltre = ''; resetVueStudio(); sonder(); sonderScene();
       });
+      top.addEventListener('dblclick', ev => {
+        if (ev.target.closest('button, a, input')) return;
+        if (instancePort !== p.port) {
+          instancePort = p.port; localStorage.setItem('instance_port', String(instancePort));
+          sauverPrefs({ selectedPort: instancePort });
+          sessionFiltre = ''; resetVueStudio();
+        }
+        ouvrirOnglet('studio'); sonder(); sonderScene();
+      });
     }
     const left = Object.assign(document.createElement('div'), { className: 'perm-card-ident' });
     const dot = Object.assign(document.createElement('span'), { className: 'perm-dot' + (tr ? ' busy' : (p.actif ? ' on' : '')) });
-    const ico = Object.assign(document.createElement('img'), {
-      className: 'perm-card-ico',
-      alt: '',
-      width: 20,
-      height: 20,
-      loading: 'lazy',
-      src: `/api/project-icon?path=${encodeURIComponent(p.dossier)}&t=${encodeURIComponent(JETON)}`
-    });
-    ico.onerror = () => { ico.onerror = null; ico.src = './icone.png'; };
+    const ico = creerIconeProjet(p.dossier, 'perm-card-ico', 20);
     const nom = Object.assign(document.createElement('strong'), { className: 'perm-card-nom', textContent: nomDossier(p.dossier), title: p.dossier });
     left.append(dot, ico, nom);
     if (p.slug) {
@@ -7744,7 +7864,11 @@ function creerPuceDossier(chemin, courant) {
   const norm = chemin.trim().toLowerCase();
   const epingle = favorisDossiers.some(f => f.trim().toLowerCase() === norm);
   const wrap = Object.assign(document.createElement('div'), { className: 'puce-dossier-wrap' + (norm === courant ? ' actif' : ''), title: chemin });
-  const b = Object.assign(document.createElement('button'), { type: 'button', className: 'puce-dossier', textContent: nomDossier(chemin), title: chemin });
+  const b = Object.assign(document.createElement('button'), { type: 'button', className: 'puce-dossier', title: chemin });
+  b.append(
+    creerIconeProjet(chemin, 'puce-dossier-ico', 14),
+    Object.assign(document.createElement('span'), { textContent: nomDossier(chemin) })
+  );
   b.addEventListener('click', () => {
     const inp = $('#perm-dos');
     if (inp) {
@@ -8138,6 +8262,10 @@ function filtrerReglages() {
     }
   }
   majNavigationReglages(catOverrides, crossCat);
+  const visibleDetailsCount = document.querySelectorAll('[data-panneau="reglages"] details.groupe-reglages:not([hidden])').length;
+  const showExpandBtns = visibleDetailsCount >= 2;
+  if ($('#btn-reglages-deplier')) $('#btn-reglages-deplier').hidden = !showExpandBtns;
+  if ($('#btn-reglages-replier')) $('#btn-reglages-replier').hidden = !showExpandBtns;
   $('#reglages-vide').hidden = visibles > 0;
 }
 $('#filtre-reglages').addEventListener('input', filtrerReglages);
@@ -8889,18 +9017,157 @@ function afficherServeursMcp() {
   }
 }
 
+let updProgressTimer = null;
+let updJustUpdatedDismissed = false;
+let updRestartReconnecting = false;
+
+function formatBytesHuman(bytes) {
+  const n = Number(bytes || 0);
+  if (!n || n < 0) return '-';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function ouvrirSectionMisesAJour() {
+  ouvrirOnglet('reglages');
+  if (typeof selectSettingsCategory === 'function') {
+    selectSettingsCategory('diagnostics', { clearSearch: true, scrollTop: false });
+  }
+  const card = $('#carte-mises-a-jour');
+  if (card) {
+    card.open = true;
+    requestAnimationFrame(() => scrollDansConteneur(card, $('[data-panneau="reglages"]'), 'start', ANIME));
+  }
+}
+
+function majProgressionUpdate(prog) {
+  const box = $('#upd-progress');
+  if (!prog || !box) return;
+  const active = !!prog.active;
+  const phase = prog.phase || 'idle';
+  updInstalling = active || phase === 'restarting';
+  majGlobalProgress();
+  if (!active && phase === 'idle') {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const stepIdx = Number(prog.step || 0);
+  const isErr = phase === 'error';
+  const isDone = phase === 'done';
+  for (const el of box.querySelectorAll('[data-upd-step]')) {
+    const idx = Number(el.dataset.updStep);
+    el.classList.remove('done', 'active', 'err');
+    if (isDone) el.classList.add('done');
+    else if (isErr) {
+      if (idx < stepIdx) el.classList.add('done');
+      else if (idx === stepIdx) el.classList.add('err');
+    } else if (idx < stepIdx) {
+      el.classList.add('done');
+    } else if (idx === stepIdx) {
+      el.classList.add('active');
+    }
+  }
+  const pct = Math.max(0, Math.min(100, Number(prog.percent || 0)));
+  if ($('#upd-bar-fill')) $('#upd-bar-fill').style.width = `${pct}%`;
+  if ($('#upd-bar-pct')) {
+    $('#upd-bar-pct').textContent = prog.bytesTotal > 0 && phase === 'downloading'
+      ? `${pct}% · ${formatBytesHuman(prog.bytesDownloaded)}/${formatBytesHuman(prog.bytesTotal)}`
+      : `${pct}%`;
+  }
+  const detEl = $('#upd-progress-detail');
+  if (detEl) {
+    let txt = prog.error || prog.detail || '';
+    if (phase === 'downloading' && prog.speedBps > 0) {
+      txt = `${txt} (${formatBytesHuman(prog.speedBps)}/s)`;
+    }
+    if (phase === 'restarting') {
+      txt = t('ui.upd.restarting', { ver: prog.targetVersion || '' });
+    }
+    detEl.textContent = txt;
+    detEl.classList.toggle('err', isErr);
+  }
+  if (phase === 'restarting' && !updRestartReconnecting) {
+    updRestartReconnecting = true;
+    attendreReconnexionApresUpdate(prog.targetVersion || '');
+  }
+}
+
+function attendreReconnexionApresUpdate(targetVer) {
+  if ($('#connexion')) {
+    $('#connexion').textContent = t('ui.upd.restarting', { ver: targetVer || '?' });
+    $('#connexion').hidden = false;
+  }
+  let tries = 0;
+  const poll = setInterval(async () => {
+    tries++;
+    if (tries > 45) {
+      clearInterval(poll);
+      updRestartReconnecting = false;
+      return;
+    }
+    try {
+      const r = await api('update/status');
+      if (r && r.ok && r.update && r.update.currentVersion && r.update.currentVersion !== appVersion) {
+        clearInterval(poll);
+        location.reload();
+      }
+    } catch {
+      // Server restarting — wait for new instance
+    }
+  }, 900);
+}
+
+function demarrerSuiviProgressionUpdate() {
+  if (updProgressTimer) clearInterval(updProgressTimer);
+  updProgressTimer = setInterval(async () => {
+    try {
+      const r = await api('update/status');
+      if (r && r.update) majAffichageUpdate(r.update);
+      if (r && r.progress) {
+        majProgressionUpdate(r.progress);
+        const ph = r.progress.phase || 'idle';
+        if (!r.progress.active && ph !== 'restarting') {
+          clearInterval(updProgressTimer);
+          updProgressTimer = null;
+          if (ph === 'done') toast(r.progress.detail || 'OK');
+          else if (ph === 'error' && r.progress.error) toast(r.progress.error, true);
+        }
+      }
+    } catch {
+      if (updRestartReconnecting) {
+        clearInterval(updProgressTimer);
+        updProgressTimer = null;
+      }
+    }
+  }, 300);
+}
+
 function majAffichageUpdate(upd) {
   if (!upd) return;
   dernierUpdate = upd;
   const curVer = upd.currentVersion || appVersion || '';
+  const avail = !!upd.updateAvailable && !!upd.latestVersion;
+  const staged = avail && !!upd.stagedVersion && upd.stagedVersion === upd.latestVersion;
+  const canSelf = upd.canSelfUpdate !== false;
   if (curVer) {
     appVersion = curVer;
-    if ($('#brand-version')) {
-      $('#brand-version').textContent = 'v' + curVer;
-      $('#brand-version').hidden = false;
+    const bv = $('#brand-version');
+    if (bv) {
+      bv.textContent = avail ? `v${curVer} · ⬆ v${upd.latestVersion}` : 'v' + curVer;
+      bv.classList.toggle('has-update', avail);
+      bv.hidden = false;
     }
   }
-  const avail = !!upd.updateAvailable && !!upd.latestVersion;
+  const okBanner = $('#bandeau-updated-ok');
+  if (okBanner) {
+    const showOk = !!upd.justUpdatedFrom && upd.justUpdatedFrom !== curVer && !updJustUpdatedDismissed;
+    okBanner.hidden = !showOk;
+    if (showOk && $('#updated-ok-txt')) {
+      $('#updated-ok-txt').textContent = t('ui.upd.just_updated', { from: upd.justUpdatedFrom, to: curVer || '?' });
+    }
+  }
   const banner = $('#bandeau-update');
   if (banner) {
     banner.hidden = !avail || updateDismissedVer === upd.latestVersion;
@@ -8908,22 +9175,82 @@ function majAffichageUpdate(upd) {
       $('#update-banner-txt').textContent = t('ui.upd.banner', { latest: upd.latestVersion, current: curVer || '?' });
       const ln = $('#btn-update-notes');
       if (ln) { ln.hidden = !upd.releaseUrl; if (upd.releaseUrl) ln.href = upd.releaseUrl; }
+      const bInstTop = $('#btn-update-install');
+      if (bInstTop) {
+        bInstTop.hidden = !canSelf;
+        bInstTop.textContent = t(staged ? 'ui.upd.install_ready' : 'ui.upd.install');
+      }
     }
   }
   if ($('#upd-current-ver')) $('#upd-current-ver').textContent = t('ui.upd.current_version', { ver: curVer || '?' });
+  if ($('#upd-behind-badge')) {
+    const behind = Number(upd.releasesBehind || 0);
+    $('#upd-behind-badge').hidden = !(avail && behind > 1);
+    if (avail && behind > 1) $('#upd-behind-badge').textContent = t('ui.upd.behind_badge', { count: behind });
+  }
+  if ($('#upd-staged-pill')) {
+    $('#upd-staged-pill').hidden = !staged;
+    if (staged) $('#upd-staged-pill').textContent = t('ui.upd.staged_ready', { ver: upd.stagedVersion });
+  }
   if ($('#upd-status-txt')) {
     $('#upd-status-txt').textContent = upd.error ? upd.error
       : avail ? t('ui.upd.available', { latest: upd.latestVersion })
       : t('ui.upd.up_to_date', { ver: curVer || '?' });
   }
-  if ($('#btn-upd-install')) $('#btn-upd-install').hidden = !avail;
+  const metaEl = $('#upd-meta-txt');
+  if (metaEl) {
+    const bits = [];
+    if (avail && (upd.publishedAt || upd.assetSize)) {
+      const dt = upd.publishedAt ? String(upd.publishedAt).slice(0, 10) : '-';
+      const sz = upd.assetSize ? formatBytesHuman(upd.assetSize) : '-';
+      const sha = upd.sha256Available ? 'OK' : '-';
+      bits.push(t('ui.upd.meta_line', { date: dt, size: sz, sha }));
+    }
+    if (upd.checkedAt) {
+      const d = new Date(upd.checkedAt);
+      const hhmm = Number.isNaN(d.getTime()) ? String(upd.checkedAt).slice(11, 16) : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      bits.push(t('ui.upd.last_checked', { time: hhmm }));
+    }
+    metaEl.hidden = bits.length === 0;
+    metaEl.textContent = bits.join(' · ');
+  }
+  const warnEl = $('#upd-self-warn');
+  if (warnEl) {
+    const showWarn = avail && !canSelf && !!upd.selfUpdateReason;
+    warnEl.hidden = !showWarn;
+    if (showWarn) warnEl.textContent = t('ui.upd.cannot_self_update', { reason: upd.selfUpdateReason });
+  }
+  if ($('#btn-upd-stage')) {
+    $('#btn-upd-stage').hidden = !(avail && canSelf && !staged);
+  }
+  if ($('#btn-upd-install')) {
+    $('#btn-upd-install').hidden = !(avail && canSelf);
+    $('#btn-upd-install').textContent = t(staged ? 'ui.upd.install_ready' : 'ui.upd.install');
+  }
+  const rbBtn = $('#btn-upd-rollback');
+  if (rbBtn) {
+    const rb = upd.rollback && upd.rollback.available ? upd.rollback : null;
+    rbBtn.hidden = !rb;
+    if (rb) rbBtn.textContent = t('ui.upd.rollback_btn', { ver: rb.previousVersion });
+  }
+  if (upd.prefs) {
+    const chSel = $('#upd-channel');
+    if (chSel && document.activeElement !== chSel) chSel.value = upd.prefs.channel === 'prerelease' ? 'prerelease' : 'stable';
+    const frSel = $('#upd-freq');
+    if (frSel && document.activeElement !== frSel) {
+      frSel.value = String(upd.prefs.autoCheck ? (upd.prefs.checkIntervalHours ?? 6) : 0);
+    }
+    const adCb = $('#upd-auto-download');
+    if (adCb && document.activeElement !== adCb) adCb.checked = !!upd.prefs.autoDownload;
+  }
   if ($('#upd-notes-link')) {
     $('#upd-notes-link').hidden = !upd.releaseUrl;
     if (upd.releaseUrl) $('#upd-notes-link').href = upd.releaseUrl;
   }
   if ($('#upd-notes-pre')) {
-    $('#upd-notes-pre').hidden = !(avail && upd.releaseNotes);
-    if (avail && upd.releaseNotes) $('#upd-notes-pre').textContent = upd.releaseNotes;
+    const showNotes = !!(upd.releaseNotes && (avail || $('#carte-mises-a-jour')?.open));
+    $('#upd-notes-pre').hidden = !showNotes;
+    if (showNotes) $('#upd-notes-pre').textContent = upd.releaseNotes;
   }
   if ($('#credits-version') && curVer) $('#credits-version').textContent = t('ui.credits.version_label', { ver: curVer });
   const sumBadge = $('#upd-summary-badge');
@@ -8935,6 +9262,37 @@ function majAffichageUpdate(upd) {
   }
   if (avail && $('#carte-mises-a-jour')) $('#carte-mises-a-jour').open = true;
   if ($('#reglages-nav-upd-dot')) $('#reglages-nav-upd-dot').hidden = !avail;
+}
+
+async function sauverPrefsUpdate() {
+  const channel = $('#upd-channel')?.value || 'stable';
+  const freqVal = Number($('#upd-freq')?.value ?? 6);
+  const autoDownload = !!$('#upd-auto-download')?.checked;
+  try {
+    const r = await api('update/prefs', {
+      channel,
+      autoCheck: freqVal > 0,
+      checkIntervalHours: freqVal,
+      autoDownload,
+    });
+    if (r && r.update) majAffichageUpdate(r.update);
+    if (r && !r.ok) toast(r.message || 'Error', true);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function preTelechargerMiseAJour(btn) {
+  await avecChargement(btn, async () => {
+    try {
+      const r = await api('update/stage', {});
+      if (r && r.progress) majProgressionUpdate(r.progress);
+      if (r && r.ok) demarrerSuiviProgressionUpdate();
+      else toast((r && r.message) || 'Error', true);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  });
 }
 
 async function verifierMiseAJour(btn) {
@@ -8957,37 +9315,19 @@ async function verifierMiseAJour(btn) {
 
 async function installerMiseAJour(btn) {
   const execInstall = async () => {
-    const box = $('#upd-progress');
-    const setStep = (active, state = 'active') => {
-      if (!box) return;
-      box.hidden = false;
-      for (const el of box.querySelectorAll('[data-upd-step]')) {
-        const idx = Number(el.dataset.updStep);
-        el.classList.remove('done', 'active', 'err');
-        if (state === 'done') el.classList.add('done');
-        else if (idx < active) el.classList.add('done');
-        else if (idx === active) el.classList.add(state);
-      }
-    };
     await avecChargement(btn, async () => {
-      updInstalling = true;
-      majGlobalProgress();
-      setStep(0, 'active');
-      const t1 = setTimeout(() => setStep(1, 'active'), 1800);
-      const t2 = setTimeout(() => setStep(2, 'active'), 3600);
-      toast(t('ui.upd.installing'));
       try {
+        ouvrirSectionMisesAJour();
+        toast(t('ui.upd.installing'));
         const r = await api('update/install', {});
-        clearTimeout(t1); clearTimeout(t2);
-        setStep(2, r.ok ? 'done' : 'err');
-        toast(r.message || 'OK', !r.ok);
+        if (r && r.progress) majProgressionUpdate(r.progress);
+        if (r && r.ok) {
+          demarrerSuiviProgressionUpdate();
+        } else {
+          toast((r && r.message) || 'Error', true);
+        }
       } catch (e) {
-        clearTimeout(t1); clearTimeout(t2);
-        setStep(2, 'err');
         toast(e.message, true);
-      } finally {
-        updInstalling = false;
-        majGlobalProgress();
       }
     });
   };
@@ -8996,6 +9336,21 @@ async function installerMiseAJour(btn) {
     return;
   }
   await execInstall();
+}
+
+async function rollbackMiseAJour(btn) {
+  const prevVer = dernierUpdate && dernierUpdate.rollback && dernierUpdate.rollback.previousVersion;
+  if (!prevVer) return;
+  confirmerAction(t('ui.upd.rollback_confirm', { ver: prevVer }), () => avecChargement(btn, async () => {
+    try {
+      const r = await api('update/rollback', {});
+      if (r && r.progress) majProgressionUpdate(r.progress);
+      if (r && r.ok) demarrerSuiviProgressionUpdate();
+      else toast((r && r.message) || 'Error', true);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  }));
 }
 
 let integrerCatActive = 0;
@@ -9088,6 +9443,16 @@ async function ouvrirModalIntegrer() {
 
   const catRow = Object.assign(document.createElement('div'), { className: 'integrer-cat-tabs', role: 'tablist' });
   const catBody = document.createElement('div');
+  const activeProjDir = (dernierMcp && dernierMcp.enMarche && dernierMcp.dossier) ? dernierMcp.dossier : '';
+  let projBanner = null;
+  if (activeProjDir) {
+    projBanner = Object.assign(document.createElement('div'), { className: 'integrer-proj-banner', title: activeProjDir });
+    projBanner.append(
+      creerIconeProjet(activeProjDir, 'integrer-proj-ico', 18),
+      Object.assign(document.createElement('strong'), { textContent: nomDossier(activeProjDir) }),
+      Object.assign(document.createElement('span'), { className: 'doux', textContent: dernierMcp.port ? `:${dernierMcp.port}` : '' })
+    );
+  }
   const catDefs = [
     t('ui.integrate.cat_mcp'),
     t('ui.integrate.cat_widgets'),
@@ -9988,7 +10353,8 @@ async function ouvrirModalIntegrer() {
     b.addEventListener('click', () => showCat(idx));
     return b;
   }));
-  cont.replaceChildren(catRow, catBody);
+  if (projBanner) cont.replaceChildren(projBanner, catRow, catBody);
+  else cont.replaceChildren(catRow, catBody);
   showCat(integrerCatActive);
 }
 
@@ -10011,6 +10377,7 @@ function majEmbedMiniBar(m) {
   if (openEl) openEl.href = location.origin + '/?tab=' + encodeURIComponent(ongletActuel || 'studio');
   if (!m) return;
   if (titleEl) titleEl.textContent = m.enMarche ? nomDossier(m.dossier) : 'rebound-mcp';
+  majIconeProjetEl($('#embed-mini-ico'), m.enMarche ? (m.dossier || '') : '');
   if (dotEl) dotEl.style.background = m.enMarche ? 'var(--ok)' : 'var(--off)';
   const insts = m.instances || [];
   if (selEl) {
@@ -10442,7 +10809,7 @@ async function installerWslDepuisUi(btn) {
 let noboxCtx = null;
 async function lancerBacAvecSecurite(dossier, btn, permId, cardKey, setCardTransition) {
   if (!dossier) {
-    $('#perm-dos')?.focus();
+    ouvrirAjoutProjet(true, true);
     toast(t('srv.err.folder_missing'), true);
     return;
   }
@@ -10823,6 +11190,24 @@ async function appliquerChoixGuide(demarrerDossier, btn) {
 
 // ---- Startup ----
 let themeBranche = false, langueBranche = false, prefsInitialisees = false, scopeBranche = false;
+function majBoutonProjetActifReglages() {
+  const btn = $('#btn-scope-active-proj');
+  if (!btn) return;
+  const activeDir = (dernierMcp && dernierMcp.enMarche && dernierMcp.dossier) ? dernierMcp.dossier : '';
+  const show = !reglagesProjet && !!activeDir;
+  btn.hidden = !show;
+  if (!show) return;
+  const name = nomDossier(activeDir);
+  if (btn.dataset.dossier !== activeDir || btn.dataset.lang !== langue) {
+    btn.dataset.dossier = activeDir;
+    btn.dataset.lang = langue;
+    btn.title = t('ui.settings.edit_active_project_title');
+    btn.replaceChildren(
+      creerIconeProjet(activeDir, 'scope-quick-ico', 14),
+      Object.assign(document.createElement('span'), { textContent: t('ui.settings.edit_active_project', { name }) })
+    );
+  }
+}
 function majBarrePorteeReglages(cfg) {
   reglagesProjetsListe = Array.isArray(cfg.projects) ? cfg.projects : [];
   const isProj = cfg.scope === 'project' && !!cfg.project;
@@ -10834,6 +11219,7 @@ function majBarrePorteeReglages(cfg) {
   if (banner) banner.dataset.scope = isProj ? 'project' : 'global';
   const modeBadge = $('#scope-mode-badge');
   if (modeBadge) modeBadge.textContent = t(isProj ? 'ui.settings.scope_badge_project' : 'ui.settings.scope_badge_global');
+  majIconeProjetEl($('#scope-banner-ico'), isProj ? reglagesProjet : '');
   const titleEl = $('#scope-banner-title');
   if (titleEl) titleEl.textContent = isProj ? t('ui.settings.scope_editing_project', { name: projNom }) : t('ui.settings.scope_global');
   const pathEl = $('#scope-banner-path');
@@ -10847,6 +11233,7 @@ function majBarrePorteeReglages(cfg) {
     if (isProj) { tabBadge.textContent = projNom; tabBadge.title = reglagesProjet; }
   }
   if ($('#btn-scope-global')) $('#btn-scope-global').hidden = !isProj;
+  majBoutonProjetActifReglages();
   if ($('#btn-restaurer-global')) $('#btn-restaurer-global').hidden = isProj;
   const sel = $('#select-scope-projet');
   if (sel) {
@@ -10904,6 +11291,11 @@ function majBarrePorteeReglages(cfg) {
       filtreModifiesSeulement = false;
       if ($('#cb-filtre-modifies')) $('#cb-filtre-modifies').checked = false;
       await chargerConfig();
+    });
+    $('#btn-scope-active-proj')?.addEventListener('click', async () => {
+      const activeDir = (dernierMcp && dernierMcp.enMarche && dernierMcp.dossier) ? dernierMcp.dossier : '';
+      if (!activeDir) return;
+      await ouvrirReglagesProjet(activeDir);
     });
     $('#cb-filtre-modifies')?.addEventListener('change', ev => {
       filtreModifiesSeulement = !!ev.currentTarget.checked;
@@ -11447,9 +11839,20 @@ async function chargerConfig() {
       sauverPrefs({ dismissedUpdate: updateDismissedVer });
       if ($('#bandeau-update')) $('#bandeau-update').hidden = true;
     });
+    $('#brand-version')?.addEventListener('click', ouvrirSectionMisesAJour);
+    $('#btn-update-details')?.addEventListener('click', ouvrirSectionMisesAJour);
+    $('#btn-updated-ok-close')?.addEventListener('click', () => {
+      updJustUpdatedDismissed = true;
+      if ($('#bandeau-updated-ok')) $('#bandeau-updated-ok').hidden = true;
+    });
     $('#btn-update-install')?.addEventListener('click', ev => installerMiseAJour(ev.currentTarget));
     $('#btn-upd-install')?.addEventListener('click', ev => installerMiseAJour(ev.currentTarget));
+    $('#btn-upd-stage')?.addEventListener('click', ev => preTelechargerMiseAJour(ev.currentTarget));
+    $('#btn-upd-rollback')?.addEventListener('click', ev => rollbackMiseAJour(ev.currentTarget));
     $('#btn-upd-check')?.addEventListener('click', ev => verifierMiseAJour(ev.currentTarget));
+    $('#upd-channel')?.addEventListener('change', sauverPrefsUpdate);
+    $('#upd-freq')?.addEventListener('change', sauverPrefsUpdate);
+    $('#upd-auto-download')?.addEventListener('change', sauverPrefsUpdate);
     $('#btn-ajouter-tache')?.addEventListener('click', () => {
       const b = $('#btn-ajouter-tache');
       const name = ($('#tache-nom')?.value || '').trim();
@@ -11604,15 +12007,16 @@ async function chargerConfig() {
       if (f && f.path) chemin = f.path;
       else if (txt && !/^https?:/i.test(txt.trim())) chemin = txt.trim().replace(/^file:\/\/\//i, '').replace(/\//g, '\\').replace(/^"|"$/g, '');
       if (chemin) {
+        ouvrirOnglet('lancer');
+        ouvrirAjoutProjet(true, true);
         if ($('#perm-dos')) {
           $('#perm-dos').value = chemin;
           $('#perm-dos').dispatchEvent(new Event('change'));
         }
-        ouvrirOnglet('lancer');
         toast(nomDossier(chemin));
       } else if (f) {
         ouvrirOnglet('lancer');
-        $('#perm-dos')?.focus();
+        ouvrirAjoutProjet(true, true);
       }
     });
 
@@ -11702,6 +12106,7 @@ async function chargerConfig() {
     }
     window.ouvrirRenommer = p => {
       renommerCible = p;
+      majIconeProjetEl($('#renommer-ico'), p.dossier || '');
       if ($('#renommer-dossier')) $('#renommer-dossier').textContent = p.dossier;
       if ($('#renommer-input')) {
         $('#renommer-input').value = p.slug || '';
@@ -11915,6 +12320,7 @@ async function chargerConfig() {
         if (p.actif) {
           items.push({
             group: t('ui.palette.grp_projects'),
+            projDir: p.dossier,
             ico: '✦',
             title: t('ui.palette.cmd_studio', { name }),
             sub: `/${p.slug} · ${p.dossier}`,
@@ -11927,6 +12333,7 @@ async function chargerConfig() {
           if (p.linkReady) {
             items.push({
               group: t('ui.palette.grp_projects'),
+              projDir: p.dossier,
               ico: '🔗',
               title: t('ui.palette.cmd_copy', { name }),
               sub: p.lienApercu || `/${p.slug}`,
@@ -11939,6 +12346,7 @@ async function chargerConfig() {
           }
           items.push({
             group: t('ui.palette.grp_projects'),
+            projDir: p.dossier,
             ico: '↻',
             title: t('ui.palette.cmd_restart', { name }),
             sub: `/${p.slug}`,
@@ -11949,6 +12357,7 @@ async function chargerConfig() {
           });
           items.push({
             group: t('ui.palette.grp_projects'),
+            projDir: p.dossier,
             ico: '⏹',
             title: t('ui.palette.cmd_stop', { name }),
             sub: `/${p.slug}`,
@@ -11960,6 +12369,7 @@ async function chargerConfig() {
         } else {
           items.push({
             group: t('ui.palette.grp_projects'),
+            projDir: p.dossier,
             ico: '▶',
             title: t('ui.palette.cmd_start', { name }),
             sub: `/${p.slug} · ${p.dossier}`,
@@ -11971,6 +12381,7 @@ async function chargerConfig() {
         }
         items.push({
           group: t('ui.palette.grp_projects'),
+          projDir: p.dossier,
           ico: '⚙',
           title: t('ui.palette.cmd_settings', { name }),
           sub: p.dossier,
@@ -12059,11 +12470,18 @@ async function chargerConfig() {
         btn.setAttribute('role', 'option');
         btn.setAttribute('aria-selected', String(idx === paletteIdx));
         const main = Object.assign(document.createElement('div'), { className: 'palette-item-main' });
-        const ico = Object.assign(document.createElement('span'), { className: 'palette-item-ico', textContent: it.ico || '•' });
+        if (it.projDir) {
+          const icoWrap = Object.assign(document.createElement('span'), { className: 'palette-item-ico palette-item-ico-proj' });
+          icoWrap.append(creerIconeProjet(it.projDir, 'palette-proj-ico', 18));
+          if (it.ico) icoWrap.append(Object.assign(document.createElement('span'), { className: 'palette-proj-act', textContent: it.ico }));
+          main.append(icoWrap);
+        } else {
+          main.append(Object.assign(document.createElement('span'), { className: 'palette-item-ico', textContent: it.ico || '•' }));
+        }
         const txt = Object.assign(document.createElement('div'), { className: 'palette-item-txt' });
         txt.append(Object.assign(document.createElement('span'), { className: 'palette-item-title', textContent: it.title }));
         if (it.sub) txt.append(Object.assign(document.createElement('span'), { className: 'palette-item-sub', textContent: it.sub }));
-        main.append(ico, txt);
+        main.append(txt);
         btn.append(main);
         if (it.kbd) btn.append(Object.assign(document.createElement('span'), { className: 'palette-item-kbd', textContent: it.kbd }));
         btn.addEventListener('mouseenter', () => { paletteIdx = idx; majSelectionPalette(false); });
