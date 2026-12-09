@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.31.1';
+  const AUTOCONTINUE_VERSION = '3.31.2';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -751,6 +751,14 @@
       return wrapMatched(scored[0].srv, 'matched');
     }
     return makeNeutral('unmatched', servers.length);
+  }
+
+  const HARNESS_COMMAND = '/rebound-harness';
+
+  function buildHarnessCommandPrompt(projectName) {
+    const cleanProj = String(projectName || '').trim();
+    const scope = cleanProj ? ` for project "${cleanProj}"` : '';
+    return `${HARNESS_COMMAND}${scope} — Call use_skill(name="rebound-harness") first, inspect existing AGENTS.md, CLAUDE.md, NEXT_SESSION.md, skills, and hooks (.claude/settings.json), then intelligently audit, initialize, or synchronize the full Rebound harness without overwriting existing user rules.`;
   }
 
   function buildContinuationPrompt(snapshot, config, nextIndex) {
@@ -1521,6 +1529,8 @@
       delayTurnKey: '',
       delayIsAsyncWait: false,
       drawerOpen: false,
+      harnessConfirmOpen: false,
+      harnessDraft: '',
       inFlight: false,
       lastActionAt: 0,
       lastAllowAt: 0,
@@ -2309,6 +2319,8 @@
       .log { display: flex; flex-direction: column; gap: 4px; max-height: 130px; overflow-y: auto; }
       .log-item { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; padding: 4px 6px; border-radius: 6px; background: #0d121b; color: #cbd5e1; }
       .log-item.err { color: #fca5a5; }
+      .confirm-box { background: #142033; border: 1px solid #3b82f6; border-radius: 9px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+      .confirm-title { font-size: 11.5px; font-weight: 700; color: #bfdbfe; }
     `;
     try {
       if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
@@ -2780,8 +2792,74 @@
         state.previousTexts = [];
         render();
       });
-      btnRow.append(bManual, bReset);
+      const bHarness = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: 'btn sm',
+        textContent: 'Setup Harness',
+        title: 'Run built-in /rebound-harness skill to audit or configure hooks, AGENTS.md & skills (asks confirmation before sending)',
+      });
+      bHarness.addEventListener('click', () => {
+        const matchedName = (state.groundTruth && state.groundTruth.matchedProject)
+          || (activeProjs.length === 1 ? activeProjs[0].name : '');
+        state.harnessDraft = buildHarnessCommandPrompt(matchedName);
+        state.harnessConfirmOpen = !state.harnessConfirmOpen;
+        render();
+      });
+      btnRow.append(bManual, bHarness, bReset);
       ctrl.append(btnRow);
+
+      if (state.harnessConfirmOpen) {
+        const cBox = document.createElement('div');
+        cBox.className = 'confirm-box';
+        const cTitle = document.createElement('div');
+        cTitle.className = 'confirm-title';
+        cTitle.textContent = `Confirm sending ${HARNESS_COMMAND} prompt?`;
+        const cNote = document.createElement('div');
+        cNote.className = 'muted';
+        cNote.textContent = 'This will inject and submit the built-in Rebound Harness command into the chat composer.';
+        const cTa = Object.assign(document.createElement('textarea'), {
+          value: state.harnessDraft || buildHarnessCommandPrompt(''),
+        });
+        cTa.addEventListener('input', () => { state.harnessDraft = cTa.value; });
+        const cRow = document.createElement('div');
+        cRow.className = 'row';
+        const bSendHarness = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn primary sm',
+          textContent: `Send ${HARNESS_COMMAND}`,
+        });
+        bSendHarness.addEventListener('click', async () => {
+          const promptText = String(state.harnessDraft || buildHarnessCommandPrompt('')).trim();
+          if (!promptText) return;
+          state.harnessConfirmOpen = false;
+          render();
+          const sendRes = await adapter.submitPrompt(document, promptText, { allowNonEmpty: true });
+          const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
+          if (sentOk) {
+            state.lastSubmittedPrompt = promptText;
+            state.composerDraftArmed = false;
+          }
+          addLog(
+            'harness',
+            sentOk
+              ? `Sent ${HARNESS_COMMAND} prompt`
+              : ((sendRes && sendRes.reason) || 'Composer not found'),
+            sentOk
+          );
+        });
+        const bCancelHarness = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn sm',
+          textContent: 'Cancel',
+        });
+        bCancelHarness.addEventListener('click', () => {
+          state.harnessConfirmOpen = false;
+          render();
+        });
+        cRow.append(bSendHarness, bCancelHarness);
+        cBox.append(cTitle, cNote, cTa, cRow);
+        ctrl.append(cBox);
+      }
       drawer.append(ctrl);
 
       if (state.log.length) {
@@ -2937,6 +3015,8 @@
     isNonToolPermissionContext,
     isToolPermissionContextText,
     classifyTurnState,
+    HARNESS_COMMAND,
+    buildHarnessCommandPrompt,
     buildContinuationPrompt,
     isStaleAutoContinueText,
     mergePromptWithComposerDraft,

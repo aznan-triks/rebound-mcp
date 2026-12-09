@@ -15,6 +15,70 @@ pub struct SkillInfo {
     pub source: String,
     pub dir: PathBuf,
     pub file: PathBuf,
+    pub builtin_content: Option<&'static str>,
+}
+
+const BUILTIN_REBOUND_HARNESS_MD: &str = r#"---
+name: rebound-harness
+description: Audit, bootstrap, or synchronize a project's AI agent harness (AGENTS.md, CLAUDE.md, NEXT_SESSION.md, project skills, and .claude/settings.json hooks) for rebound-mcp.
+---
+# Rebound Harness — Intelligent Project Setup & Sync
+
+Configure or synchronize this project's AI agent harness so every AI client connected through `rebound-mcp` (Gemini Web, Claude, ChatGPT, Google AI Studio, Cursor, Codex, etc.) automatically receives consistent instructions, session state, skills, and hooks.
+
+## 1. Inspect First (Read-Only)
+Before writing anything, gather ground truth in one parallel `batch_read` / read-only pass:
+1. Call `get_current_project`, `list_directory`, and `list_skills`.
+2. Check which harness files already exist: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `NEXT_SESSION.md`, `.claude/settings.json`, `.claude/rappel.md`, `.claude/skills/`, and project manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `Makefile`, etc.).
+3. Classify the project:
+   - **Already configured** (`AGENTS.md` + hooks or project skills exist): **never overwrite or destroy** existing user rules, hooks, or work in progress. Load any required project skill via `use_skill`, audit for broken hook paths / stale references / missing pieces, and apply only targeted, non-destructive improvements.
+   - **Unconfigured or partial**: scaffold a minimal, high-signal harness tailored to the detected stack and real commands in the repo.
+
+## 2. Harness Architecture (Create or Sync Only What Is Missing)
+1. **`AGENTS.md`** — Single canonical entry point for all AI agents:
+   - Start with `@NEXT_SESSION.md` so `rebound-mcp` auto-expands current session state.
+   - State project purpose, tech stack, exact verified build/test/lint commands, architecture boundaries, and key project rules.
+2. **`CLAUDE.md`** (and `GEMINI.md` if absent) — Thin pointer (`@AGENTS.md`) so every harness reads one source of truth without drift.
+3. **`NEXT_SESSION.md`** — Compact handoff file: current status, active branch/version, immediate next priorities, and known blockers.
+4. **Project skill (`.claude/skills/project-rules/SKILL.md` or existing project skill)** — Project-specific pitfalls, non-obvious invariants, and conventions discovered automatically by `list_skills` / `use_skill`.
+5. **Harness hooks (`.claude/settings.json`)** — Compatible with both Claude Code and `rebound-mcp` auto-discovery (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`):
+   - `UserPromptSubmit`: short, fast reminder of core invariants (e.g., load project skill, verify before claiming done).
+   - `PreToolUse` (optional, e.g., `Edit|Write`): lightweight guard protecting sensitive/generated files or requiring the project skill to be loaded first.
+   - `PostToolUse` (optional): fast (<3s) non-destructive check (syntax/lint) only if a fast command exists in the repo.
+   - Keep hook scripts portable, fast, and strictly free of secrets or hardcoded personal paths.
+
+## 3. Safety & Verification
+- Never write API keys, tokens, or machine-specific private paths into repository files.
+- Preserve existing user edits and conventions; merge rather than replace.
+- After writing, verify:
+  1. Call `list_skills` to confirm project skills are discovered.
+  2. If hooks were added or modified, verify the hook JSON is valid and any referenced script exists and exits cleanly.
+- Finish with a concise summary of what was detected, what was created or updated, and which skills/hooks are now active.
+"#;
+
+fn append_builtin_skills(seen_keys: &mut HashSet<String>, out: &mut Vec<SkillInfo>) {
+    let builtins: [(&str, &[&str], &str); 1] = [(
+        "rebound-harness",
+        &["rebound-setup", "harness-setup", "harness"],
+        BUILTIN_REBOUND_HARNESS_MD,
+    )];
+    for (fallback_name, extra_aliases, raw) in builtins {
+        let (name, description) = parse_skill_frontmatter(raw, fallback_name);
+        let key = name.to_ascii_lowercase();
+        if !seen_keys.insert(key) {
+            continue;
+        }
+        let aliases = extra_aliases.iter().map(|s| (*s).to_string()).collect();
+        out.push(SkillInfo {
+            name,
+            aliases,
+            description,
+            source: "builtin".to_string(),
+            dir: PathBuf::from("builtin://rebound-mcp"),
+            file: PathBuf::from("builtin://rebound-mcp/SKILL.md"),
+            builtin_content: Some(raw),
+        });
+    }
 }
 
 pub fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
@@ -161,6 +225,7 @@ fn add_skill_file(
                     source: source.to_string(),
                     dir: skill_dir.to_path_buf(),
                     file: skill_file.to_path_buf(),
+                    builtin_content: None,
                 });
             }
         }
@@ -173,6 +238,7 @@ fn add_skill_file(
         source: source.to_string(),
         dir: skill_dir.to_path_buf(),
         file: skill_file.to_path_buf(),
+        builtin_content: None,
     });
 }
 
@@ -204,6 +270,7 @@ pub fn discover_skills(
     }
 
     if !rules.auto_discover_skills {
+        append_builtin_skills(&mut seen_keys, &mut out);
         return out;
     }
 
@@ -236,6 +303,7 @@ pub fn discover_skills(
     }
     scan(home.join(".codex").join("skills"), "global", None);
 
+    append_builtin_skills(&mut seen_keys, &mut out);
     out
 }
 
@@ -285,6 +353,16 @@ pub fn resolve_skill<'a>(skills: &'a [SkillInfo], query: &str) -> Result<&'a Ski
 }
 
 pub fn load_skill_text(skill: &SkillInfo, args: &str) -> Result<String> {
+    if let Some(builtin) = skill.builtin_content {
+        let mut out = format!("Skill: /{} ({})\nPath: builtin://rebound-mcp/{}", skill.name, skill.source, skill.name);
+        let trimmed_args = args.trim();
+        if !trimmed_args.is_empty() {
+            out.push_str(&format!("\nArguments: {trimmed_args}"));
+        }
+        out.push_str("\n\n");
+        out.push_str(builtin);
+        return Ok(out);
+    }
     let content = fs::read_to_string(&skill.file)
         .with_context(|| format!("Failed to read skill {}", skill.name))?;
     let mut extras = Vec::new();
@@ -335,6 +413,7 @@ mod tests {
                 source: "project".into(),
                 dir: PathBuf::from("."),
                 file: PathBuf::from("SKILL.md"),
+                builtin_content: None,
             },
             SkillInfo {
                 name: "code-review".into(),
@@ -343,6 +422,7 @@ mod tests {
                 source: "plugin:supermatt".into(),
                 dir: PathBuf::from("."),
                 file: PathBuf::from("SKILL.md"),
+                builtin_content: None,
             },
         ];
 
@@ -350,5 +430,20 @@ mod tests {
         assert_eq!(resolve_skill(&skills, "MY-SKILL").unwrap().name, "my-skill");
         assert_eq!(resolve_skill(&skills, "/supermatt:code-review").unwrap().name, "code-review");
         assert!(resolve_skill(&skills, "/missing-skill").is_err());
+    }
+
+    #[test]
+    fn builtin_rebound_harness_is_registered_and_loadable() {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        append_builtin_skills(&mut seen, &mut out);
+        let s = resolve_skill(&out, "/rebound-harness").unwrap();
+        assert_eq!(s.source, "builtin");
+        assert_eq!(resolve_skill(&out, "rebound-setup").unwrap().name, "rebound-harness");
+        let txt = load_skill_text(s, "audit").unwrap();
+        assert!(txt.contains("Skill: /rebound-harness (builtin)"));
+        assert!(txt.contains("Arguments: audit"));
+        assert!(txt.contains("AGENTS.md"));
+        assert!(txt.contains(".claude/settings.json"));
     }
 }

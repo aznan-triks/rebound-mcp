@@ -7475,13 +7475,14 @@ function ouvrirAjoutProjet(ouvert = true, focusChamp = true) {
     requestAnimationFrame(() => $('#perm-dos')?.focus({ preventScroll: true }));
   }
 }
+const normPath = s => String(s || '').trim().replace(/[\\/]+$/, '').toLowerCase();
+
 function majCartePermanentes(perms, insts = [], actifPort = 0) {
   const cont = $('#liste-permanentes'), cpt = $('#permanentes-compte');
   const actifsPill = $('#projets-actifs-pill'), btnMulti = $('#btn-proj-multi');
   const filtreEtatEl = $('#filtre-projets-etat'), triEl = $('#tri-projets');
   const btnAll = $('#btn-perm-all'), btnStopAll = $('#btn-perm-stop-all'), filtreEl = $('#filtre-projets');
   if (!cont) return;
-  const normPath = s => String(s || '').trim().replace(/[\\/]+$/, '').toLowerCase();
   const sandboxCanStart = !(dernierEtat && dernierEtat.boutons && dernierEtat.boutons.allumer === false);
 
   // Merge permanent projects with live running instances (sandbox or temporary CLI servers) into one unified list.
@@ -12092,11 +12093,13 @@ async function chargerDataDirUI() {
 }
 
 async function appliquerDataDir(targetPath, reset, migrate, btn) {
+  let ok = false;
   await avecChargement(btn, async () => {
     const payload = reset ? { reset: true, migrate } : { path: targetPath, migrate };
     const r = await api('data-dir', payload).catch(e => ({ ok: false, error: e.message }));
     if (r && r.status) peindreDataDir(r.status);
     if (r && r.ok) {
+      ok = true;
       const migrated = (r.result && r.result.migrated) || 0;
       toast(t('ui.datadir.saved_toast', { path: (r.result && r.result.newDir) || targetPath, count: String(migrated) }));
       await Promise.all([chargerConfig(), sonder(), chargerDebugUI()]);
@@ -12104,6 +12107,27 @@ async function appliquerDataDir(targetPath, reset, migrate, btn) {
       toast((r && (r.error || r.message)) || 'Error', true);
     }
   });
+  return ok;
+}
+
+async function syncGuideDataDirIfPending() {
+  const inp = $('#guide-datadir-inp');
+  if (!inp || inp.disabled) return true;
+  const desired = String(inp.value || '').trim().replace(/^"|"$/g, '');
+  if (!desired) return true;
+  const current = String((dernierDataDir && dernierDataDir.current) || '').trim();
+  if (current && normPath(desired) === normPath(current) && dernierDataDir && dernierDataDir.writable) {
+    return true;
+  }
+  const r = await api('data-dir', { path: desired, migrate: true }).catch(e => ({ ok: false, error: e.message }));
+  if (r && r.status) peindreDataDir(r.status);
+  if (r && r.ok) {
+    const migrated = (r.result && r.result.migrated) || 0;
+    toast(t('ui.datadir.saved_toast', { path: (r.result && r.result.newDir) || desired, count: String(migrated) }));
+    return true;
+  }
+  toast((r && (r.error || r.message)) || 'Error', true);
+  return false;
 }
 
 let factoryResetStep = 1;
@@ -12222,6 +12246,8 @@ function fermerGuide(markDone = true) {
 
 async function appliquerChoixGuide(demarrerDossier, btn) {
   await avecChargement(btn, async () => {
+    const ddOk = await syncGuideDataDirIfPending();
+    if (!ddOk) return;
     const moteur = resoudreMoteurGuide();
     const payload = {
       'bac:moteur': moteur,
@@ -12840,7 +12866,13 @@ async function chargerConfig() {
     $('#guide-skip')?.addEventListener('click', () => fermerGuide(true));
     $('#modal-guide')?.addEventListener('click', ev => { if (ev.target === $('#modal-guide')) fermerGuide(true); });
     $('#guide-prev')?.addEventListener('click', () => afficherEtapeGuide(guideStep - 1));
-    $('#guide-next')?.addEventListener('click', () => afficherEtapeGuide(guideStep + 1));
+    $('#guide-next')?.addEventListener('click', async () => {
+      if (guideStep === 0) {
+        const ddOk = await syncGuideDataDirIfPending();
+        if (!ddOk) return;
+      }
+      afficherEtapeGuide(guideStep + 1);
+    });
     $('#guide-rescan')?.addEventListener('click', ev => avecChargement(ev.currentTarget, () => chargerEnv(true)));
     for (const b of document.querySelectorAll('[data-guide-step]')) {
       b.addEventListener('click', () => afficherEtapeGuide(Number(b.dataset.guideStep)));
@@ -12877,7 +12909,16 @@ async function chargerConfig() {
       guideSelectedTrust = ev.currentTarget.value;
     });
     $('#guide-parcourir')?.addEventListener('click', ev => parcourirVers(ev.currentTarget, $('#guide-dos'), 'dossier'));
-    $('#guide-datadir-browse')?.addEventListener('click', ev => parcourirVers(ev.currentTarget, $('#guide-datadir-inp'), 'dossier'));
+    $('#guide-datadir-browse')?.addEventListener('click', async ev => {
+      const btn = ev.currentTarget;
+      const inp = $('#guide-datadir-inp');
+      const prev = inp ? inp.value : '';
+      await parcourirVers(btn, inp, 'dossier');
+      const next = (inp?.value || '').trim();
+      if (next && next !== prev) {
+        await appliquerDataDir(next, false, true, $('#guide-datadir-apply'));
+      }
+    });
     $('#guide-datadir-apply')?.addEventListener('click', ev => appliquerDataDir(($('#guide-datadir-inp')?.value || '').trim(), false, true, ev.currentTarget));
     $('#datadir-browse')?.addEventListener('click', ev => parcourirVers(ev.currentTarget, $('#datadir-inp'), 'dossier'));
     $('#datadir-apply')?.addEventListener('click', ev => appliquerDataDir(($('#datadir-inp')?.value || '').trim(), false, Boolean($('#datadir-migrate')?.checked), ev.currentTarget));

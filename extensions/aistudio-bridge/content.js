@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.31.1';
+  const BRIDGE_VERSION = '3.31.2';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -97,6 +97,14 @@
   }
 
   let drawerOpen = false;
+  let harnessConfirmOpen = false;
+  let harnessDraft = '';
+  const HARNESS_COMMAND = '/rebound-harness';
+  function buildHarnessCommandPrompt(projectName) {
+    const cleanProj = String(projectName || '').trim();
+    const scope = cleanProj ? ` for project "${cleanProj}"` : '';
+    return `${HARNESS_COMMAND}${scope} — Call use_skill(name="rebound-harness") first, inspect existing AGENTS.md, CLAUDE.md, NEXT_SESSION.md, skills, and hooks (.claude/settings.json), then intelligently audit, initialize, or synchronize the full Rebound harness without overwriting existing user rules.`;
+  }
   let executing = false;
   let aborted = false;
   let consecutiveAutoTurns = 0;
@@ -2576,6 +2584,8 @@
     .prof-btn:hover { border-color: #4f8cff; color: #fff; }
     .prof-btn.active { background: #172554; border-color: #3b82f6; color: #eff6ff; }
     .act-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; }
+    .confirm-box { background: #142033; border: 1px solid #3b82f6; border-radius: 9px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .confirm-title { font-size: 11.5px; font-weight: 700; color: #bfdbfe; }
     .muted { color: #94a3b8; font-size: 11.5px; }
     .toast { position: fixed; right: 18px; bottom: 64px; z-index: 2147483001; background: #14532d; color: #dcfce7; border: 1px solid #22c55e; padding: 8px 12px; border-radius: 9px; font-size: 12px; font-weight: 600; box-shadow: 0 8px 20px rgba(0,0,0,0.45); max-width: 340px; }
     .toast.err { background: #7f1d1d; color: #fee2e2; border-color: #ef4444; }
@@ -3332,6 +3342,17 @@
         mkAct('Context Pack', 'Generate secret-free repo digest (.md) & attach to composer', !selectedProjects.length, () => attachRepoContextPack()),
         mkAct('Studio Media', 'Attach latest Rebound Studio H.264 video or capture', false, () => attachLatestStudioMedia()),
         mkAct('Branch Tab', 'Open a fresh AI Studio tab pre-seeded with a clean handoff summary', !isDirect, () => branchToCleanHandoffTab()),
+        mkAct(
+          'Setup Harness',
+          'Run built-in /rebound-harness skill to audit or configure hooks, AGENTS.md & skills (asks confirmation before sending)',
+          !selectedProjects.length,
+          () => {
+            const projLabel = selectedProjects.length === 1 ? selectedProjects[0].name : '';
+            harnessDraft = buildHarnessCommandPrompt(projLabel);
+            harnessConfirmOpen = !harnessConfirmOpen;
+            renderUI();
+          }
+        ),
         mkAct('Models', 'List all models currently available in AI Studio', false, async () => {
           if (!PWR || typeof PWR.listAvailableModelsDom !== 'function') return;
           const res = await PWR.listAvailableModelsDom(document);
@@ -3340,6 +3361,52 @@
         })
       );
       pwrCard.append(actGrid);
+
+      if (harnessConfirmOpen) {
+        const cBox = document.createElement('div');
+        cBox.className = 'confirm-box';
+        const cTitle = document.createElement('div');
+        cTitle.className = 'confirm-title';
+        cTitle.textContent = `Confirm sending ${HARNESS_COMMAND} prompt?`;
+        const cNote = document.createElement('div');
+        cNote.className = 'muted';
+        cNote.textContent = 'This will inject and submit the built-in Rebound Harness command into the AI Studio composer.';
+        const cTa = Object.assign(document.createElement('textarea'), {
+          value: harnessDraft || buildHarnessCommandPrompt(''),
+        });
+        cTa.addEventListener('input', () => { harnessDraft = cTa.value; });
+        const cRow = document.createElement('div');
+        cRow.className = 'row';
+        const bSendHarness = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn primary sm',
+          textContent: `Send ${HARNESS_COMMAND}`,
+        });
+        bSendHarness.addEventListener('click', async () => {
+          const promptText = String(harnessDraft || buildHarnessCommandPrompt('')).trim();
+          if (!promptText) return;
+          harnessConfirmOpen = false;
+          renderUI();
+          const sentOk = await submitPromptToAiStudio(promptText, []);
+          showToast(
+            sentOk ? `Sent ${HARNESS_COMMAND} prompt to AI Studio.` : 'Could not submit /rebound-harness prompt — composer not found.',
+            !sentOk
+          );
+          addLog({ kind: 'harness', label: sentOk ? `Sent ${HARNESS_COMMAND} prompt` : `Failed to send ${HARNESS_COMMAND}`, ok: Boolean(sentOk) });
+        });
+        const bCancelHarness = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn sm',
+          textContent: 'Cancel',
+        });
+        bCancelHarness.addEventListener('click', () => {
+          harnessConfirmOpen = false;
+          renderUI();
+        });
+        cRow.append(bSendHarness, bCancelHarness);
+        cBox.append(cTitle, cNote, cTa, cRow);
+        pwrCard.append(cBox);
+      }
 
       if (surface === 'build' || selectedProjects.length) {
         const buildRow = document.createElement('div');

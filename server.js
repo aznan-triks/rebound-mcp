@@ -1092,10 +1092,66 @@ function discoverSkills() {
       try { if (fs.statSync(sf).isFile()) addFile(sub, sf, e.name, source, namespace); } catch {}
     }
   };
+  const BUILTIN_REBOUND_HARNESS_MD = `---
+name: rebound-harness
+description: Audit, bootstrap, or synchronize a project's AI agent harness (AGENTS.md, CLAUDE.md, NEXT_SESSION.md, project skills, and .claude/settings.json hooks) for rebound-mcp.
+---
+# Rebound Harness — Intelligent Project Setup & Sync
+
+Configure or synchronize this project's AI agent harness so every AI client connected through \`rebound-mcp\` (Gemini Web, Claude, ChatGPT, Google AI Studio, Cursor, Codex, etc.) automatically receives consistent instructions, session state, skills, and hooks.
+
+## 1. Inspect First (Read-Only)
+Before writing anything, gather ground truth in one parallel \`batch_read\` / read-only pass:
+1. Call \`get_current_project\`, \`list_directory\`, and \`list_skills\`.
+2. Check which harness files already exist: \`AGENTS.md\`, \`CLAUDE.md\`, \`GEMINI.md\`, \`NEXT_SESSION.md\`, \`.claude/settings.json\`, \`.claude/rappel.md\`, \`.claude/skills/\`, and project manifests (\`package.json\`, \`Cargo.toml\`, \`pyproject.toml\`, \`Makefile\`, etc.).
+3. Classify the project:
+   - **Already configured** (\`AGENTS.md\` + hooks or project skills exist): **never overwrite or destroy** existing user rules, hooks, or work in progress. Load any required project skill via \`use_skill\`, audit for broken hook paths / stale references / missing pieces, and apply only targeted, non-destructive improvements.
+   - **Unconfigured or partial**: scaffold a minimal, high-signal harness tailored to the detected stack and real commands in the repo.
+
+## 2. Harness Architecture (Create or Sync Only What Is Missing)
+1. **\`AGENTS.md\`** — Single canonical entry point for all AI agents:
+   - Start with \`@NEXT_SESSION.md\` so \`rebound-mcp\` auto-expands current session state.
+   - State project purpose, tech stack, exact verified build/test/lint commands, architecture boundaries, and key project rules.
+2. **\`CLAUDE.md\`** (and \`GEMINI.md\` if absent) — Thin pointer (\`@AGENTS.md\`) so every harness reads one source of truth without drift.
+3. **\`NEXT_SESSION.md\`** — Compact handoff file: current status, active branch/version, immediate next priorities, and known blockers.
+4. **Project skill (\`.claude/skills/project-rules/SKILL.md\` or existing project skill)** — Project-specific pitfalls, non-obvious invariants, and conventions discovered automatically by \`list_skills\` / \`use_skill\`.
+5. **Harness hooks (\`.claude/settings.json\`)** — Compatible with both Claude Code and \`rebound-mcp\` auto-discovery (\`PreToolUse\`, \`PostToolUse\`, \`UserPromptSubmit\`):
+   - \`UserPromptSubmit\`: short, fast reminder of core invariants (e.g., load project skill, verify before claiming done).
+   - \`PreToolUse\` (optional, e.g., \`Edit|Write\`): lightweight guard protecting sensitive/generated files or requiring the project skill to be loaded first.
+   - \`PostToolUse\` (optional): fast (<3s) non-destructive check (syntax/lint) only if a fast command exists in the repo.
+   - Keep hook scripts portable, fast, and strictly free of secrets or hardcoded personal paths.
+
+## 3. Safety & Verification
+- Never write API keys, tokens, or machine-specific private paths into repository files.
+- Preserve existing user edits and conventions; merge rather than replace.
+- After writing, verify:
+  1. Call \`list_skills\` to confirm project skills are discovered.
+  2. If hooks were added or modified, verify the hook JSON is valid and any referenced script exists and exits cleanly.
+- Finish with a concise summary of what was detected, what was created or updated, and which skills/hooks are now active.
+`;
+  const appendBuiltins = () => {
+    const { name, description } = parseSkillFrontmatter(BUILTIN_REBOUND_HARNESS_MD, 'rebound-harness');
+    const key = name.toLowerCase();
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      out.push({
+        name,
+        aliases: ['rebound-setup', 'harness-setup', 'harness'],
+        description,
+        source: 'builtin',
+        dir: 'builtin://rebound-mcp',
+        file: 'builtin://rebound-mcp/SKILL.md',
+        builtinContent: BUILTIN_REBOUND_HARNESS_MD,
+      });
+    }
+  };
   scan(path.join(projectRoot, '.claude', 'skills'), 'project');
   scan(path.join(projectRoot, '.agents', 'skills'), 'project');
   for (const d of rules.skillDirs) scan(expandEnvVars(d), 'config');
-  if (!rules.autoDiscoverSkills) return out;
+  if (!rules.autoDiscoverSkills) {
+    appendBuiltins();
+    return out;
+  }
   for (const name of Object.keys(getLecture()).sort()) scan(getLecture()[name], `@${name}`);
   const home = os.homedir();
   scan(path.join(home, '.claude', 'skills'), 'global');
@@ -1108,6 +1164,7 @@ function discoverSkills() {
     }
   } catch {}
   scan(path.join(home, '.codex', 'skills'), 'global');
+  appendBuiltins();
   return out;
 }
 function resolveSkill(skills, query) {
@@ -1129,6 +1186,12 @@ function resolveSkill(skills, query) {
   throw new Error(`Unknown skill '/${q}'. Call list_skills to see available skills.`);
 }
 function loadSkillText(skill, args = '') {
+  if (skill && typeof skill.builtinContent === 'string') {
+    let out = `Skill: /${skill.name} (${skill.source})\nPath: builtin://rebound-mcp/${skill.name}`;
+    const a = String(args || '').trim();
+    if (a) out += `\nArguments: ${a}`;
+    return `${out}\n\n${skill.builtinContent}`;
+  }
   const content = fs.readFileSync(skill.file, 'utf8');
   const extras = [];
   for (const sub of ['scripts', 'references', 'examples', 'resources']) {

@@ -1160,6 +1160,26 @@ function freePort() {
         contentSrc.includes('setHumanActor'),
       JSON.stringify({ hasUnlimitedPreset, hasAllHumanMeta, toggleVal, earlyHealth, lateHealth, stateTagUnlimited, wrapNotice25 })
     );
+
+    // Built-in /rebound-harness button + confirmation prompt in both autocontinue.js & content.js
+    const harnessPromptProj = AC.buildHarnessCommandPrompt('rebound-mcp');
+    const harnessPromptGen = AC.buildHarnessCommandPrompt('');
+    ok(
+      'built-in /rebound-harness button with confirmation prompt & auto-submit is wired in autocontinue.js and content.js',
+      AC.HARNESS_COMMAND === '/rebound-harness' &&
+        harnessPromptProj.includes('/rebound-harness') &&
+        harnessPromptProj.includes('rebound-mcp') &&
+        harnessPromptProj.includes('use_skill(name="rebound-harness")') &&
+        harnessPromptGen.includes('/rebound-harness') &&
+        acSrc291.includes("textContent: 'Setup Harness'") &&
+        acSrc291.includes('Confirm sending ${HARNESS_COMMAND} prompt?') &&
+        acSrc291.includes('harnessConfirmOpen') &&
+        contentSrc.includes("'Setup Harness'") &&
+        contentSrc.includes('Confirm sending ${HARNESS_COMMAND} prompt?') &&
+        contentSrc.includes('harnessConfirmOpen') &&
+        contentSrc.includes('submitPromptToAiStudio(promptText, [])'),
+      JSON.stringify({ harnessPromptProj, harnessPromptGen })
+    );
   }
 
   console.log(results.join('\n'));

@@ -3,6 +3,24 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.31.2] - 2026-12-09 — Built-In `/rebound-harness` Skill, 1-Click Integration Button & First-Run Fixes
+
+### Added & Fixed
+
+**Plain** :
+- **Built-in `/rebound-harness` skill**: every `rebound-mcp` project now ships with an integrated `/rebound-harness` skill (aliases: `rebound-setup`, `harness-setup`, `harness`) that audits the workspace read-only and initializes or synchronizes `AGENTS.md`, `CLAUDE.md`, `NEXT_SESSION.md`, project skills, and `.claude/settings.json` hooks without overwriting existing user rules.
+- **1-click `Setup Harness` button with confirmation in browser integrations**: added a **Setup Harness** button in both the Gemini Web / Claude / ChatGPT Auto-Continue drawer and the Google AI Studio cockpit. Clicking it opens an inline confirmation card with an editable prompt preview before automatically injecting and submitting `/rebound-harness` into the chat composer.
+- **First-run onboarding & spawn resilience fixes**:
+  - Choosing a custom config/data folder during the Setup Guide now applies automatically when picked via **Browse...**, when advancing to the next step, and before saving — preventing `Config directory is not writable` errors on restricted user profiles.
+  - Fixed a `normPath is not defined` UI error in Settings project scope selection.
+  - Fixed `spawn failed (...): os error 2` when launching a project if the executable was moved or renamed while `rebound-mcp` was running, with automatic fallback resolution and a clear relaunch message if still missing.
+
+**Technical** :
+- `rust/src/skills.rs`, `server.js`: added embedded `BUILTIN_REBOUND_HARNESS_MD` (`source = "builtin"`), preserved built-in skills even when `autoDiscoverSkills = false`, and added unit & E2E coverage in `rust/src/skills.rs`, `test-rust.js`, and `test-durci.js`.
+- `extensions/aistudio-bridge/autocontinue.js`, `extensions/aistudio-bridge/content.js`: added `HARNESS_COMMAND`, `buildHarnessCommandPrompt()`, inline `.confirm-box` confirmation state (`harnessConfirmOpen` / `harnessDraft`), and auto-submit via `adapter.submitPrompt` / `submitPromptToAiStudio`, verified in `test-aistudio-bridge.js`.
+- `interface/app.js`: hoisted `normPath` to module scope, added `syncGuideDataDirIfPending()` triggered on `#guide-datadir-browse`, `#guide-next` (step 0), and `appliquerChoixGuide()`.
+- `rust/src/ui.rs`: added `resolve_rebound_exe()` / `resolve_rebound_exe_from()` (with unit test `resolve_rebound_exe_recovers_renamed_or_moved_binary`) used by both `spawn_permanent_child` and simple start.
+
 ## [3.31.1] - 2026-12-09 — Single-Row Adaptive Top Bar Compaction & Non-Blocking Releases
 
 ### Changed

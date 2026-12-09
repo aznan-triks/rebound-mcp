@@ -170,9 +170,11 @@ let srv = null, log = '';
     rules: { autoDiscoverSkills: false, skillDirs: [path.join(proj, 'extra-skills')] }
   }));
   const skListOff = await call4('list_skills', {});
-  ok('skills: autoDiscoverSkills=false skips global skills while keeping project & skillDirs', skListOff.includes('/my-skill') && skListOff.includes('/global-only') && !skListOff.includes('/user-global-skill'));
+  ok('skills: autoDiscoverSkills=false skips global skills while keeping project, skillDirs & builtin', skListOff.includes('/my-skill') && skListOff.includes('/global-only') && skListOff.includes('/rebound-harness') && !skListOff.includes('/user-global-skill'));
   const skUse = await call4('use_skill', { name: '/my-skill', args: 'arg1' });
   ok('skills: use_skill resolves /name in read-only mode with args', skUse.includes('Project skill body.') && skUse.includes('Arguments: arg1'));
+  const skBuiltin = await call4('use_skill', { name: '/rebound-harness', args: 'sync' });
+  ok('skills: built-in /rebound-harness loads in Node server with args', skBuiltin.includes('Skill: /rebound-harness (builtin)') && skBuiltin.includes('Arguments: sync') && skBuiltin.includes('AGENTS.md'));
   const prList = await rpc4('prompts/list', {});
   ok('skills: prompts/list exposes skills', Array.isArray(prList?.result?.prompts) && prList.result.prompts.some(p => p.name === 'my-skill'));
   const prGet = await rpc4('prompts/get', { name: '/global-only', arguments: { args: 'p1' } });

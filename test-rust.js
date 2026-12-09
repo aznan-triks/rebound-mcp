@@ -1161,7 +1161,9 @@ async function call(name, args, sessionId = '') {
   curCfg.rules.autoDiscoverSkills = false;
   fs.writeFileSync(cfgFile, JSON.stringify(curCfg, null, 2));
   const rListSkillsOff = await call('list_skills', {}, s1);
-  ok('skills: Rust autoDiscoverSkills=false skips global skills while keeping project skills', rListSkillsOff.includes('/rust-skill') && !rListSkillsOff.includes('/global-skill'), rListSkillsOff);
+  ok('skills: Rust autoDiscoverSkills=false skips global skills while keeping project and builtin skills', rListSkillsOff.includes('/rust-skill') && rListSkillsOff.includes('/rebound-harness') && !rListSkillsOff.includes('/global-skill'), rListSkillsOff);
+  const rBuiltinHarness = await call('use_skill', { name: '/rebound-harness', args: 'audit' }, s1);
+  ok('skills: Rust built-in /rebound-harness skill loads with args & harness guidance', rBuiltinHarness.includes('Skill: /rebound-harness (builtin)') && rBuiltinHarness.includes('Arguments: audit') && rBuiltinHarness.includes('AGENTS.md') && rBuiltinHarness.includes('.claude/settings.json'), rBuiltinHarness);
 
   // Universal auto-discovery of harness hooks (.claude/settings.json + transcript_path guard) & first-call project context injection
   const skillGuardJs = path.join(proj, '.claude', 'skill-guard.js');

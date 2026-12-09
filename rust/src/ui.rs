@@ -4889,41 +4889,48 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                 };
             }
             let port = find_free_port(9494);
-            if let Ok(exe_raw) = std::env::current_exe() {
-                let exe = PathBuf::from(crate::config::display_path(&exe_raw));
-                let log_path = crate::debug_log::serve_log_path(port);
-                if let Some(parent) = log_path.parent() {
-                    let _ = fs::create_dir_all(parent);
+            match resolve_rebound_exe() {
+                Ok(exe) => {
+                    let log_path = crate::debug_log::serve_log_path(port);
+                    if let Some(parent) = log_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let stderr_stdio = fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .write(true)
+                        .open(&log_path)
+                        .map(Stdio::from)
+                        .unwrap_or_else(|_| Stdio::null());
+                    let mut cmd = std::process::Command::new(&exe);
+                    cmd.args(["serve", "--port", &port.to_string(), "--no-open", "--", dir])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(stderr_stdio);
+                    if crate::config::is_custom_data_dir() {
+                        cmd.env("REBOUND_MCP_HOME", easy_mcp_home());
+                    }
+                    if crate::debug_log::is_debug_enabled() {
+                        cmd.env("REBOUND_MCP_DEBUG", "1");
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    crate::debug_log::info("ui.action", format!("simple start port={port} dir={dir} exe={}", exe.display()));
+                    if let Err(e) = cmd.spawn() {
+                        let msg = format!("spawn failed ({}): {e}", exe.display());
+                        crate::debug_log::error("ui.action", &msg);
+                        return Json(json!({ "ok": false, "message": msg })).into_response();
+                    }
+                    add_recent_project(dir);
+                    Json(json!({ "ok": true, "message": state.t("srv.act.simple_started", &[("dir", dir.to_string())]) })).into_response()
                 }
-                let stderr_stdio = fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(&log_path)
-                    .map(Stdio::from)
-                    .unwrap_or_else(|_| Stdio::null());
-                let mut cmd = std::process::Command::new(&exe);
-                cmd.args(["serve", "--port", &port.to_string(), "--no-open", "--", dir])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(stderr_stdio);
-                if crate::config::is_custom_data_dir() {
-                    cmd.env("REBOUND_MCP_HOME", easy_mcp_home());
+                Err(msg) => {
+                    crate::debug_log::error("ui.action", &msg);
+                    Json(json!({ "ok": false, "message": msg })).into_response()
                 }
-                if crate::debug_log::is_debug_enabled() {
-                    cmd.env("REBOUND_MCP_DEBUG", "1");
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(0x0800_0000);
-                }
-                crate::debug_log::info("ui.action", format!("simple start port={port} dir={dir}"));
-                let _ = cmd.spawn();
-                add_recent_project(dir);
-                Json(json!({ "ok": true, "message": state.t("srv.act.simple_started", &[("dir", dir.to_string())]) })).into_response()
-            } else {
-                Json(json!({ "ok": false, "message": "failed to locate executable" })).into_response()
             }
         }
         "ajouter-permanente" => {
@@ -7166,11 +7173,55 @@ fn find_free_port(start: u16) -> u16 {
     start
 }
 
+fn resolve_rebound_exe_from(current: &Path, extra_dirs: &[PathBuf]) -> std::result::Result<PathBuf, String> {
+    let cleaned = PathBuf::from(crate::config::display_path(current));
+    if cleaned.is_file() {
+        return Ok(cleaned);
+    }
+    #[cfg(target_os = "windows")]
+    let names = ["rebound-mcp.exe", "rebound-mcp-windows-x64.exe", "easy-mcp.exe"];
+    #[cfg(not(target_os = "windows"))]
+    let names = ["rebound-mcp", "easy-mcp"];
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = cleaned.parent() {
+        search_dirs.push(parent.to_path_buf());
+    }
+    for d in extra_dirs {
+        if !search_dirs.iter().any(|x| x == d) {
+            search_dirs.push(d.clone());
+        }
+    }
+    for dir in &search_dirs {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Ok(PathBuf::from(crate::config::display_path(&cand)));
+            }
+        }
+    }
+    Err(format!(
+        "Executable not found at {} (it may have been moved or renamed while rebound-mcp was running). Close rebound-mcp and relaunch it from its new location.",
+        cleaned.display()
+    ))
+}
+
+fn resolve_rebound_exe() -> std::result::Result<PathBuf, String> {
+    let exe_raw = std::env::current_exe().map_err(|_| "failed to locate executable".to_string())?;
+    let mut extra = vec![easy_mcp_home()];
+    if let Ok(cwd) = std::env::current_dir() {
+        extra.push(cwd);
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            extra.push(dir);
+        }
+    }
+    resolve_rebound_exe_from(&exe_raw, &extra)
+}
+
 fn spawn_permanent_child(inst: &PermanentInstance) -> std::result::Result<std::process::Child, String> {
-    let Ok(exe_raw) = std::env::current_exe() else {
-        return Err("failed to locate executable".to_string());
-    };
-    let exe = PathBuf::from(crate::config::display_path(&exe_raw));
+    let exe = resolve_rebound_exe()?;
     let tunnel_mode = effective_tunnel_mode_for_folder(&inst.folder);
     let mut args = vec![
         "serve".to_string(),
@@ -7793,5 +7844,29 @@ mod tests {
             "confirmWord": "R\u{00C9}INITIALISER"
         }))
         .is_ok());
+    }
+
+    #[test]
+    fn resolve_rebound_exe_recovers_renamed_or_moved_binary() {
+        let base = std::env::temp_dir().join(format!("rebound-exe-test-{}", crate::config::random_hex(6)));
+        let _ = fs::create_dir_all(&base);
+        let fallback_dir = base.join("alt");
+        let _ = fs::create_dir_all(&fallback_dir);
+
+        #[cfg(target_os = "windows")]
+        let bin_name = "rebound-mcp.exe";
+        #[cfg(not(target_os = "windows"))]
+        let bin_name = "rebound-mcp";
+
+        let missing = base.join("rebound-mcp-windows-x64.exe");
+        let err = resolve_rebound_exe_from(&missing, &[]).unwrap_err();
+        assert!(err.contains("moved or renamed"));
+
+        let alt_bin = fallback_dir.join(bin_name);
+        fs::write(&alt_bin, b"stub").unwrap();
+        let found = resolve_rebound_exe_from(&missing, &[fallback_dir.clone()]).unwrap();
+        assert_eq!(found, PathBuf::from(crate::config::display_path(&alt_bin)));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
