@@ -57,6 +57,10 @@
         <span data-t="ui.tab.studio">Studio</span>
         <span class="tab-dot" id="badge-studio" hidden></span>
       </button>
+      <button type="button" role="tab" data-onglet="integrer" aria-selected="false" data-t-title="ui.bar.integrate_title" title="MCP client snippets &amp; iframe embedding">
+        <span class="tab-ico" aria-hidden="true">🔌</span>
+        <span data-t="ui.bar.integrate">Integrate</span>
+      </button>
       <button type="button" role="tab" data-onglet="reglages" aria-selected="false">
         <span class="tab-ico" aria-hidden="true">⚙</span>
         <span data-t="ui.tab.settings">Settings</span>
@@ -74,6 +78,7 @@
       <button type="button" class="barre-agents-pill si-mcp" id="barre-agents-pill" hidden data-t-title="ui.studio.session_title" title="AI sessions on this project"></button>
 
       <div class="inst-menu-wrap si-mcp" id="instances-barre" hidden>
+        <div class="inst-inline-list" id="instances-inline" role="group" data-t-aria-label="ui.bar.projects_menu_title" aria-label="Switch active project or copy an MCP link"></div>
         <button type="button" class="inst-menu-btn" id="btn-instances-menu" aria-expanded="false" aria-haspopup="true" data-t-title="ui.bar.projects_menu_title" title="Switch active project or copy an MCP link">
           <span class="inst-dot" id="inst-active-dot" aria-hidden="true"></span>
           <img class="proj-ico inst-btn-ico" id="inst-active-ico" alt="" width="16" height="16" hidden>
@@ -85,12 +90,7 @@
         <div class="inst-menu-pop" id="instances-menu-pop" hidden role="menu"></div>
       </div>
 
-      <div class="boutons-barre si-mcp">
-        <button type="button" class="principal" data-action="lien" data-t="ui.btn.copy_link">Copy MCP link</button>
-        <button type="button" class="mini-btn" id="btn-integrer" data-t="ui.bar.integrate" data-t-title="ui.bar.integrate_title" title="MCP client snippets &amp; iframe embedding">Integrate</button>
-      </div>
       <button type="button" class="mini-btn btn-palette-top" id="btn-palette" data-t-title="ui.palette.open_title" title="Command palette (Ctrl+K)"><span aria-hidden="true">⌘</span> <kbd>Ctrl+K</kbd></button>
-      <button type="button" class="mini-btn btn-guide-top" id="btn-guide" data-t-title="ui.bar.guide_title" title="Open or replay the setup guide"><span aria-hidden="true">🧭</span> <span data-t="ui.bar.guide">Guide</span></button>
     </div>
   </header>
 
@@ -721,6 +721,17 @@
     </div>
   </section>
 
+  <!-- Integrate: MCP client snippets, AI Studio bridge & modular widget embed -->
+  <section class="panneau" data-panneau="integrer" id="panneau-integrer" hidden>
+    <div class="carte panneau-integrer-carte">
+      <div class="entete-carte-inline">
+        <h2 id="integrer-titre" data-t="ui.integrate.title">Integrate rebound-mcp anywhere</h2>
+      </div>
+      <p class="doux" data-t="ui.integrate.desc">Copy the URL or config snippet for your MCP client, or embed modular live widgets inside any dashboard, site, or server.</p>
+      <div class="integrer-blocs" id="integrer-blocs"></div>
+    </div>
+  </section>
+
   <!-- Settings: sticky scope banner + compact toolbar + 2-column category layout -->
   <section class="panneau" data-panneau="reglages" id="panneau-reglages" hidden>
     <div class="carte reglages-scope-banner" id="reglages-scope-banner" data-scope="global">
@@ -795,6 +806,10 @@
           <span class="reglages-nav-ico" aria-hidden="true">🩺</span>
           <span class="reglages-nav-lbl" data-t="ui.settings.cat_diagnostics">Updates &amp; Debug</span>
           <span class="reglages-nav-dot" id="reglages-nav-upd-dot" hidden aria-hidden="true"></span>
+        </button>
+        <button type="button" class="reglages-nav-btn" id="btn-nav-guide" data-cat-global="1" data-t-title="ui.bar.guide_title" title="Open or replay the setup guide">
+          <span class="reglages-nav-ico" aria-hidden="true">🧭</span>
+          <span class="reglages-nav-lbl" data-t="ui.bar.guide">Guide</span>
         </button>
         <div class="reglages-nav-sep" role="separator"></div>
         <button type="button" class="reglages-nav-btn" role="tab" data-reg-cat="all" aria-selected="false">
@@ -1269,7 +1284,7 @@
       <li><kbd>Ctrl+K</kbd> <span data-t="ui.shortcuts.palette">Open universal command palette</span></li>
       <li><kbd>Ctrl+P</kbd> <span data-t="ui.shortcuts.quick_open">Quick-open any project file (Studio)</span></li>
       <li><kbd>?</kbd> <span data-t="ui.shortcuts.help_open">Show this shortcuts dialog</span></li>
-      <li><kbd>Alt+1..3</kbd> <span data-t="ui.shortcuts.tabs">Switch tab (Projects -&gt; Settings)</span></li>
+      <li><kbd>Alt+1..4</kbd> <span data-t="ui.shortcuts.tabs">Switch tab (Projects -&gt; Settings)</span></li>
       <li><kbd>Ctrl+M</kbd> <span data-t="ui.shortcuts.multi">Toggle Multi-Studio grid (2+ active projects)</span></li>
       <li><kbd>Alt+↑ / ↓</kbd> <span data-t="ui.shortcuts.hunks">Jump to previous / next diff change (Studio)</span></li>
       <li><kbd>Alt+D</kbd> <span data-t="ui.shortcuts.diff_mode">Switch Diff / Code view (Studio)</span></li>
@@ -1279,17 +1294,6 @@
       <li><kbd>Ctrl+F</kbd> <span data-t="ui.shortcuts.find">Find in open file (Studio)</span></li>
       <li><kbd>Esc</kbd> <span data-t="ui.shortcuts.esc">Close modal or exit fullscreen</span></li>
     </ul>
-  </div>
-</div>
-
-<div class="film-modal-fond" id="modal-integrer" hidden role="dialog" aria-modal="true" aria-labelledby="integrer-titre">
-  <div class="film-modal carte modal-integrer modal-integrer-lg">
-    <div class="film-modal-entete">
-      <h2 id="integrer-titre" data-t="ui.integrate.title">Integrate rebound-mcp anywhere</h2>
-      <button type="button" class="mini-btn" id="integrer-fermer" aria-label="Close">✕</button>
-    </div>
-    <p class="doux" data-t="ui.integrate.desc">Copy the URL or config snippet for your MCP client, or embed modular live widgets inside any dashboard, site, or server.</p>
-    <div class="integrer-blocs" id="integrer-blocs"></div>
   </div>
 </div>
 

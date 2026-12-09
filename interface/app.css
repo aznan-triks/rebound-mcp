@@ -210,6 +210,69 @@ body[data-etat=erreur] .pastille { background: var(--erreur); color: var(--erreu
   flex: 0 1 220px;
   max-width: 220px;
 }
+.inst-menu-wrap.mode-inline {
+  flex: 0 1 auto;
+  max-width: none;
+  min-width: 0;
+}
+.inst-inline-list {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+.inst-menu-wrap.mode-inline .inst-inline-list {
+  display: inline-flex;
+}
+.inst-menu-wrap.mode-inline .inst-menu-btn {
+  display: none;
+}
+.inst-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 3px 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--champ-fond) 80%, transparent);
+  border: 1px solid var(--carte-bord);
+  transition: border-color .15s, background .15s;
+  white-space: nowrap;
+  flex: none;
+}
+.inst-pill:hover {
+  border-color: color-mix(in srgb, var(--champ-focus) 65%, var(--carte-bord));
+}
+.inst-pill.actif {
+  background: color-mix(in srgb, var(--champ-focus) 15%, var(--champ-fond));
+  border-color: color-mix(in srgb, var(--champ-focus) 65%, var(--carte-bord));
+}
+.inst-pill-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--texte);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.inst-pill-main:hover { border: 0; box-shadow: none; background: transparent; }
+.inst-pill-copy {
+  flex: none;
+  height: 22px;
+  min-width: 22px;
+  padding: 0 5px;
+  font-size: 11px;
+  border-radius: 999px;
+}
+.panneau-integrer-carte {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
 .inst-menu-btn {
   display: inline-flex;
   align-items: center;
@@ -6078,8 +6141,11 @@ body.embed-bg-transparent .deco { display: none !important; }
 
 body.embed-readonly [data-action="lien"],
 body.embed-readonly .inst-menu-copy,
+body.embed-readonly .inst-pill-copy,
+body.embed-readonly [data-onglet="integrer"],
 body.embed-readonly #btn-integrer,
 body.embed-readonly #btn-guide,
+body.embed-readonly #btn-nav-guide,
 body.embed-readonly #btn-perm-all,
 body.embed-readonly #btn-perm-stop-all,
 body.embed-readonly #carte-ajout-projet,

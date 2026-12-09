@@ -3,6 +3,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.30.1] - 2026-12-09 — Cleaner Top Bar, Inline Project Pills & Accurate Blocked-Agent Alerts
+
+### Changed
+
+**Plain** :
+- **Streamlined top bar**: **Integrate** is now a first-class main tab (`Alt+3`, Settings is `Alt+4`), the **Guide** button moved out of the top bar into the Settings sidebar, and the redundant top-bar **Copy MCP link** button was removed.
+- **Inline project pills when space allows**: active projects now display directly in the top bar with their quick link-copy (`🔗`) button whenever they fit, falling back to the compact dropdown selector automatically only when the bar runs out of horizontal room.
+- **No more false "Agent blocked" alerts**: removed the 45-second mid-burst silence heuristic that triggered after normal turns, raised active-call stuck thresholds (90 s standard, 180 s for long-running commands/jobs/pushes/external MCP calls), and required 4 consecutive recent errors (within 2 minutes) before flagging an error streak.
+
+**Technical** :
+- `interface/index.html`, `interface/app.js`, `interface/app.css`: converted `#modal-integrer` into `<section data-panneau="integrer">`, updated `ORDRE_ONGLETS` to `['lancer', 'studio', 'integrer', 'reglages']`, added `#btn-nav-guide` in `#reglages-nav`, removed `.boutons-barre` and `#btn-guide` from `.barre-droite`, and added `#instances-inline` + `ajusterModeInstancesBarre()` (with `ResizeObserver` on `.barre`).
+- `interface/app.js` (`evaluerAlertesBlocage`) & `rust/src/ui.rs` (`collect_background_alerts`, `/api/mcp` `derniers`): removed `sitewait` false-positive heuristic, added tool-aware stuck-call thresholds (`180_000` ms for `execute_command`/`interact_job`/`run_task`/`git_push`/`batch`/`ext_call`/`start_job`, `90_000` ms otherwise), exposed `ts` on recent calls, and required `streak >= 4` with latest error within `120 s`.
+
 ## [3.30.0] - 2026-12-09 — Independent Virtual Mouse & Physical Mouse Protection
 
 ### Added

@@ -572,9 +572,13 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
                                     .map(|dt| (now_utc - dt.with_timezone(&chrono::Utc)).num_milliseconds().max(0) as u64)
                                     .unwrap_or(0)
                             });
-                        if ms >= 35_000 {
+                        let tool = call.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
+                        let stuck_threshold_ms = match tool {
+                            "execute_command" | "interact_job" | "run_task" | "git_push" | "batch" | "ext_call" | "start_job" => 180_000,
+                            _ => 90_000,
+                        };
+                        if ms >= stuck_threshold_ms {
                             let id = call.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let tool = call.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
                             let target = call
                                 .get("cible")
                                 .or_else(|| call.get("target"))
@@ -633,14 +637,20 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
                     }
                     for (sid, calls) in by_sess {
                         let mut streak = 0usize;
-                        for c in calls.iter().take(5) {
+                        for c in calls.iter().take(6) {
                             if c.get("ok").and_then(|v| v.as_bool()) == Some(false) {
                                 streak += 1;
                             } else {
                                 break;
                             }
                         }
-                        if streak >= 3 {
+                        let top_recent = calls
+                            .first()
+                            .and_then(|c| c.get("ts").and_then(|v| v.as_str()))
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds() <= 120)
+                            .unwrap_or(false);
+                        if streak >= 4 && top_recent {
                             let top = calls[0];
                             let top_id = top
                                 .get("id")
@@ -3421,6 +3431,7 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>, read_on
         .map(|c| {
             json!({
                 "id": c["id"],
+                "ts": c["ts"],
                 "heure": fmt_time(c["ts"].as_str().unwrap_or("")),
                 "outil": c["tool"],
                 "ok": c["ok"],

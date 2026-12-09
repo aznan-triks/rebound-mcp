@@ -1049,7 +1049,7 @@ function afficherDirect(m) {
 }
 
 // ---- Tabs, keyboard shortcuts, in-window fullscreen, recording ----
-const ORDRE_ONGLETS = ['lancer', 'studio', 'reglages'];
+const ORDRE_ONGLETS = ['lancer', 'studio', 'integrer', 'reglages'];
 let ongletActuel = localStorage.getItem('onglet') || '';
 let permRenderDiffere = false;
 function fermerMenusCartes(saufPop = null) {
@@ -1144,6 +1144,9 @@ function ouvrirOnglet(nom, memoriserChoix = true) {
   if (nom === 'reglages' && typeof majBoutonProjetActifReglages === 'function') {
     majBoutonProjetActifReglages();
   }
+  if (nom === 'integrer' && typeof rendrePanneauIntegrer === 'function') {
+    rendrePanneauIntegrer();
+  }
   if (nom === 'studio' && vueMultiActive) {
     if (typeof appliquerGeometrieMulti === 'function') requestAnimationFrame(appliquerGeometrieMulti);
     if (typeof sonderMultiMaintenant === 'function') sonderMultiMaintenant();
@@ -1166,7 +1169,6 @@ addEventListener('keydown', e => {
     if ($('#modal-changelog') && !$('#modal-changelog').hidden) { if (typeof fermerModalChangelog === 'function') fermerModalChangelog(); else $('#modal-changelog').hidden = true; return; }
     if ($('#modal-guide') && !$('#modal-guide').hidden) { fermerGuide(true); return; }
     if ($('#modal-sans-bac') && !$('#modal-sans-bac').hidden) { $('#modal-sans-bac').hidden = true; return; }
-    if ($('#modal-integrer') && !$('#modal-integrer').hidden) { $('#modal-integrer').hidden = true; return; }
     if ($('#modal-raccourcis') && !$('#modal-raccourcis').hidden) { $('#modal-raccourcis').hidden = true; return; }
     if ($('#studio-seance-drawer') && !$('#studio-seance-drawer').hidden) { ouvrirSeanceTiroir(false); $('#studio-seance-btn')?.focus({ preventScroll: true }); return; }
     if (document.querySelector('.perm-more-pop:not([hidden])')) { fermerMenusCartes(); return; }
@@ -1193,7 +1195,7 @@ addEventListener('keydown', e => {
     pleinEcran(!document.body.classList.contains('plein'));
     return;
   }
-  if (e.altKey && !e.ctrlKey && !e.shiftKey && /^[1-3]$/.test(e.key)) {
+  if (e.altKey && !e.ctrlKey && !e.shiftKey && /^[1-4]$/.test(e.key)) {
     e.preventDefault();
     ouvrirOnglet(ORDRE_ONGLETS[Number(e.key) - 1]);
   }
@@ -4317,13 +4319,13 @@ function evaluerAlertesBlocage(m) {
     }
   }
 
-  // 2. Active tool call stuck > 25s (per session)
+  // 2. Active tool call stuck (tool-aware threshold: 180s for long-running tools, 90s otherwise)
+  const LONG_RUNNING_TOOLS = /^(execute_command|interact_job|run_task|git_push|batch|ext_call|start_job)$/;
   const enCours = Array.isArray(m.enCours) ? m.enCours : [];
-  const activeSessSet = new Set();
   for (const a of enCours) {
-    if (a.sessionId) activeSessSet.add(a.sessionId);
     const ms = Number(a.ms || 0) || (a.debut ? Math.max(0, now - Date.parse(a.debut)) : 0);
-    if (ms >= 25000) {
+    const stuckThresholdMs = LONG_RUNNING_TOOLS.test(String(a.outil || '')) ? 180000 : 90000;
+    if (ms >= stuckThresholdMs) {
       const sec = Math.round(ms / 1000);
       const agent = libelleSessionAlerte(a.sessionId || '', a, sessList);
       const key = `stuck:${portKey}:${a.sessionId || ''}:${a.id || a.outil}`;
@@ -4341,7 +4343,7 @@ function evaluerAlertesBlocage(m) {
     }
   }
 
-  // 3. Repeated consecutive tool errors & mid-burst pause heuristic (tracked per sessionId)
+  // 3. Repeated consecutive tool errors (per sessionId, >= 4 recent errors within 2 minutes)
   const derniers = Array.isArray(m.derniers) ? m.derniers : [];
   const derniersParSess = new Map();
   for (const d of derniers) {
@@ -4352,33 +4354,17 @@ function evaluerAlertesBlocage(m) {
   for (const [sid, list] of derniersParSess.entries()) {
     const top = list[0];
     const topId = String(top.id ?? `${top.heure}:${top.outil}`);
-    const bKey = `${portKey}:${sid}`;
-    let bst = burstParSession.get(bKey);
-    if (!bst) {
-      bst = { lastCallSeenId: '', count: 0, ts: 0, endTs: 0, tool: '' };
-      burstParSession.set(bKey, bst);
-    }
-    if (topId !== bst.lastCallSeenId) {
-      bst.lastCallSeenId = topId;
-      if (now - bst.ts < 45000) bst.count++;
-      else bst.count = 1;
-      bst.ts = now;
-      bst.endTs = 0;
-      bst.tool = top.outil || '';
-      const swPrefix = `sitewait:${portKey}:${sid}:`;
-      for (const k of [...alertesBloqueIgnorees]) {
-        if (k.startsWith(swPrefix)) alertesBloqueIgnorees.delete(k);
-      }
-    }
+    const topTs = top.ts ? Date.parse(top.ts) : NaN;
+    const isRecent = Number.isFinite(topTs) ? (now - topTs <= 120000) : false;
     const realSid = sid === '_default' ? '' : sid;
     const agent = libelleSessionAlerte(realSid, top, sessList);
 
     let streak = 0;
-    for (const d of list.slice(0, 5)) {
+    for (const d of list.slice(0, 6)) {
       if (d.ok === false) streak++;
       else break;
     }
-    if (streak >= 3) {
+    if (streak >= 4 && isRecent) {
       const key = `errstreak:${portKey}:${sid}:${topId}`;
       if (!alertesBloqueIgnorees.has(key)) {
         alertes.push({
@@ -4390,28 +4376,6 @@ function evaluerAlertesBlocage(m) {
           notifTitle: t('ui.notif.blocked_title', { project: `${proj} · ${agent}` }),
           critical: true,
         });
-      }
-    }
-
-    // 4. Mid-burst pause heuristic per session
-    const sessBusy = realSid ? activeSessSet.has(realSid) : enCours.length > 0;
-    if (!sessBusy && bst.count >= 3 && pendingAccessCount === 0) {
-      if (!bst.endTs) bst.endTs = bst.ts;
-      const silentMs = now - bst.endTs;
-      const unfinishedTool = /^(read_file|read_files|batch_read|search_files|find_files|list_directory|edit_file|write_file|execute_command|request_access|ext_search)$/.test(bst.tool);
-      if (unfinishedTool && silentMs >= 45000 && silentMs < 300000) {
-        const key = `sitewait:${portKey}:${sid}:${bst.endTs}`;
-        if (!alertesBloqueIgnorees.has(key)) {
-          alertes.push({
-            key,
-            level: 'warn',
-            ico: '🌐',
-            msg: t('ui.notif.agent_site_wait', { agent }),
-            action: '',
-            notifTitle: t('ui.notif.blocked_title', { project: `${proj} · ${agent}` }),
-            critical: false,
-          });
-        }
       }
     }
   }
@@ -7026,7 +6990,7 @@ function afficherMcp(m) {
     arreterReflexion(false);
     $('#mcp-resume').textContent = m.erreur || t('ui.bar.mcp_stopped_hint');
     $('#mcp-resume').title = '';
-    const btnLien = document.querySelector('[data-action="lien"]');
+    const btnLien = document.querySelector('.boutons-barre [data-action="lien"]');
     if (btnLien) {
       btnLien.textContent = t('ui.btn.copy_link');
       btnLien.disabled = true;
@@ -7099,6 +7063,7 @@ function afficherMcp(m) {
           resetVueStudio();
           sonder();
           sonderScene();
+          if (ongletActuel === 'integrer' && typeof rendrePanneauIntegrer === 'function') rendrePanneauIntegrer();
         });
         const copyBtn = Object.assign(document.createElement('button'), {
           type: 'button',
@@ -7119,6 +7084,56 @@ function afficherMcp(m) {
       });
       instPop.replaceChildren(hdr, ...rows);
     }
+    const instInline = $('#instances-inline');
+    if (instInline && instInline.dataset.sig !== sigInst) {
+      instInline.dataset.sig = sigInst;
+      const pills = insts.map(i => {
+        const isCurrent = i.port === m.port;
+        const pill = Object.assign(document.createElement('div'), {
+          className: 'inst-pill' + (isCurrent ? ' actif' : '')
+        });
+        const selBtn = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'inst-pill-main',
+          title: i.dossier
+        });
+        const dotEl = Object.assign(document.createElement('span'), { className: 'inst-dot' });
+        const icoEl = creerIconeProjet(i.dossier, 'inst-menu-proj-ico', 14);
+        const nameEl = Object.assign(document.createElement('span'), { textContent: nomDossier(i.dossier) });
+        selBtn.append(dotEl, icoEl);
+        if (i.sandbox) selBtn.append(Object.assign(document.createElement('span'), { className: 'inst-sb-badge', textContent: '🛡', 'aria-hidden': 'true' }));
+        selBtn.append(nameEl);
+        selBtn.addEventListener('click', () => {
+          if (i.port === instancePort) return;
+          instancePort = i.port;
+          localStorage.setItem('instance_port', String(instancePort));
+          sauverPrefs({ selectedPort: instancePort });
+          sessionFiltre = '';
+          resetVueStudio();
+          sonder();
+          sonderScene();
+          if (ongletActuel === 'integrer' && typeof rendrePanneauIntegrer === 'function') rendrePanneauIntegrer();
+        });
+        const copyBtn = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'mini-btn mini-ico inst-pill-copy',
+          textContent: '🔗',
+          title: t('ui.bar.copy_this_link')
+        });
+        copyBtn.addEventListener('click', ev => {
+          ev.stopPropagation();
+          avecChargement(copyBtn, async () => {
+            const r = await api('action', { nom: 'lien', port: i.port }).catch(e => ({ ok: false, message: e.message }));
+            if (r.ok) animerCopie(copyBtn);
+            toast(r.message, !r.ok);
+          });
+        });
+        pill.append(selBtn, copyBtn);
+        return pill;
+      });
+      instInline.replaceChildren(...pills);
+    }
+    if (typeof ajusterModeInstancesBarre === 'function') ajusterModeInstancesBarre();
   }
 
   // Multi-session compact dropdown (Studio, single-line even with 10+ chats), live roster strip & Connected Sessions list
@@ -7243,7 +7258,7 @@ function afficherMcp(m) {
   $('#mcp-resume').textContent = t('ui.bar.mcp_summary', { folder: nomDossier(m.dossier), calls: m.appels, min: m.minutes });
   $('#mcp-resume').title = m.dossier;
   const lienOk = m.lienValide !== undefined ? !!m.lienValide : !!m.lien;
-  const btnLien = document.querySelector('[data-action="lien"]');
+  const btnLien = document.querySelector('.boutons-barre [data-action="lien"]');
   if (btnLien) {
     btnLien.textContent = insts.length > 1
       ? t('ui.bar.copy_link_folder', { folder: nomDossier(m.dossier) })
@@ -10290,10 +10305,9 @@ const INTEGRER_SIZE_PRESETS = {
   banner: { w: '100%', h: '64px' },
 };
 
-async function ouvrirModalIntegrer() {
-  const modal = $('#modal-integrer'), cont = $('#integrer-blocs');
-  if (!modal || !cont) return;
-  modal.hidden = false;
+async function rendrePanneauIntegrer() {
+  const cont = $('#integrer-blocs');
+  if (!cont) return;
   let snips = null;
   try { snips = await api('snippets' + (instancePort ? '?port=' + instancePort : '')); }
   catch {
@@ -12503,6 +12517,40 @@ async function chargerConfig() {
     };
     $('#btn-densite-confort')?.addEventListener('click', () => setDensite(false));
     $('#btn-densite-compact')?.addEventListener('click', () => setDensite(true));
+    function ajusterModeInstancesBarre() {
+      const wrap = $('#instances-barre');
+      const inline = $('#instances-inline');
+      const droite = $('.barre-droite');
+      const barre = $('.barre');
+      if (!wrap || !inline || !droite || !barre || wrap.hidden) return;
+      if (!inline.children.length) {
+        wrap.classList.remove('mode-inline');
+        return;
+      }
+      wrap.classList.add('mode-inline');
+      const fits = (droite.scrollWidth <= droite.clientWidth + 2) && (barre.scrollWidth <= barre.clientWidth + 2);
+      if (fits) {
+        const pop = $('#instances-menu-pop');
+        if (pop && !pop.hidden) {
+          pop.hidden = true;
+          $('#btn-instances-menu')?.setAttribute('aria-expanded', 'false');
+        }
+      } else {
+        wrap.classList.remove('mode-inline');
+      }
+    }
+    window.ajusterModeInstancesBarre = ajusterModeInstancesBarre;
+    if (typeof ResizeObserver !== 'undefined') {
+      const barreEl = $('.barre');
+      if (barreEl) {
+        let roRaf = 0;
+        new ResizeObserver(() => {
+          if (roRaf) cancelAnimationFrame(roRaf);
+          roRaf = requestAnimationFrame(ajusterModeInstancesBarre);
+        }).observe(barreEl);
+      }
+    }
+    addEventListener('resize', () => requestAnimationFrame(ajusterModeInstancesBarre));
     $('#btn-instances-menu')?.addEventListener('click', ev => {
       ev.stopPropagation();
       const pop = $('#instances-menu-pop');
@@ -12633,9 +12681,7 @@ async function chargerConfig() {
     $('#btn-raccourcis')?.addEventListener('click', () => { if ($('#modal-raccourcis')) $('#modal-raccourcis').hidden = false; });
     $('#raccourcis-fermer')?.addEventListener('click', () => { if ($('#modal-raccourcis')) $('#modal-raccourcis').hidden = true; });
     $('#modal-raccourcis')?.addEventListener('click', ev => { if (ev.target === $('#modal-raccourcis')) $('#modal-raccourcis').hidden = true; });
-    $('#btn-integrer')?.addEventListener('click', ouvrirModalIntegrer);
-    $('#integrer-fermer')?.addEventListener('click', () => { if ($('#modal-integrer')) $('#modal-integrer').hidden = true; });
-    $('#modal-integrer')?.addEventListener('click', ev => { if (ev.target === $('#modal-integrer')) $('#modal-integrer').hidden = true; });
+    $('#btn-nav-guide')?.addEventListener('click', () => ouvrirGuide(true));
 
     // Settings Essential / All view toggle
     const setSettingsView = next => {
@@ -13422,7 +13468,7 @@ async function chargerConfig() {
         { group: t('ui.palette.grp_actions'), ico: '🩺', title: t('ui.palette.cmd_doctor'), sub: '', run: ouvrirDoctor },
         { group: t('ui.palette.grp_actions'), ico: '⬇', title: t('ui.palette.cmd_backup'), sub: '', run: telechargerBackup },
         { group: t('ui.palette.grp_actions'), ico: '🧭', title: t('ui.palette.cmd_guide'), sub: '', run: () => ouvrirGuide(true) },
-        { group: t('ui.palette.grp_actions'), ico: '🔌', title: t('ui.palette.cmd_integrate'), sub: '', run: ouvrirModalIntegrer },
+        { group: t('ui.palette.grp_actions'), ico: '🔌', title: t('ui.palette.cmd_integrate'), sub: '', run: () => ouvrirOnglet('integrer') },
       );
       if (dernierMcp && dernierMcp.enMarche) {
         items.push(
@@ -13457,8 +13503,9 @@ async function chargerConfig() {
       items.push(
         { group: t('ui.palette.grp_nav'), ico: '📁', title: t('ui.tab.projects'), sub: '', kbd: 'Alt+1', run: () => ouvrirOnglet('lancer') },
         { group: t('ui.palette.grp_nav'), ico: '✦', title: t('ui.tab.studio'), sub: '', kbd: 'Alt+2', run: () => ouvrirOnglet('studio') },
+        { group: t('ui.palette.grp_nav'), ico: '🔌', title: t('ui.bar.integrate'), sub: '', kbd: 'Alt+3', run: () => ouvrirOnglet('integrer') },
         { group: t('ui.palette.grp_nav'), ico: '⚡', title: t('ui.studio.session_drawer_heading'), sub: t('ui.tab.studio'), run: () => ouvrirOnglet('seance') },
-        { group: t('ui.palette.grp_nav'), ico: '⚙', title: t('ui.tab.settings'), sub: '', kbd: 'Alt+3', run: () => ouvrirOnglet('reglages') },
+        { group: t('ui.palette.grp_nav'), ico: '⚙', title: t('ui.tab.settings'), sub: '', kbd: 'Alt+4', run: () => ouvrirOnglet('reglages') },
         {
           group: t('ui.palette.grp_nav'),
           ico: '🌐',
