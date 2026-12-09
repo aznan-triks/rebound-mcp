@@ -10080,10 +10080,14 @@ function majAffichageUpdate(upd) {
   if ($('#credits-version') && curVer) $('#credits-version').textContent = t('ui.credits.version_label', { ver: curVer });
   const sumBadge = $('#upd-summary-badge');
   if (sumBadge) {
+    const hasErr = !!upd.error;
     sumBadge.classList.toggle('avail', avail);
+    sumBadge.classList.toggle('err', !avail && hasErr);
     sumBadge.textContent = avail
       ? t('ui.upd.badge_new', { latest: upd.latestVersion })
-      : `v${curVer || '?'} · ✓ ${t('ui.upd.badge_ok')}`;
+      : hasErr
+        ? `v${curVer || '?'} · ⚠ ${t('ui.upd.badge_err')}`
+        : `v${curVer || '?'} · ✓ ${t('ui.upd.badge_ok')}`;
   }
   if (avail && $('#carte-mises-a-jour')) $('#carte-mises-a-jour').open = true;
   if ($('#reglages-nav-upd-dot')) $('#reglages-nav-upd-dot').hidden = !avail;

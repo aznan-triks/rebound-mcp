@@ -3674,6 +3674,12 @@ kbd {
   color: var(--ok);
   font-weight: 600;
 }
+#upd-summary-badge.err {
+  background: color-mix(in srgb, var(--attente) 18%, transparent);
+  border-color: color-mix(in srgb, var(--attente) 55%, transparent);
+  color: var(--attente);
+  font-weight: 600;
+}
 .drop-overlay {
   position: fixed;
   inset: 0;

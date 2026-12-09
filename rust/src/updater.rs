@@ -687,6 +687,137 @@ fn parse_releases_list(
     Some((filtered[best_idx].clone(), entries))
 }
 
+fn default_asset_name_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some("rebound-mcp-windows-x64.exe"),
+        ("linux", "x86_64") => Some("rebound-mcp-linux-x64.tar.gz"),
+        ("linux", "aarch64") => Some("rebound-mcp-linux-arm64.tar.gz"),
+        ("macos", "aarch64") => Some("rebound-mcp-macos-arm64.tar.gz"),
+        ("macos", "x86_64") => Some("rebound-mcp-macos-x64.tar.gz"),
+        _ => None,
+    }
+}
+
+fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let clean = url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/');
+    let (_, tag) = clean.rsplit_once("/releases/tag/")?;
+    let trimmed = tag.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn format_rate_limit_error(reset_header: Option<&str>) -> String {
+    if let Some(raw) = reset_header {
+        if let Ok(reset_epoch) = raw.trim().parse::<i64>() {
+            let now = Utc::now().timestamp();
+            let diff = reset_epoch - now;
+            if diff > 0 && diff < 7200 {
+                let mins = ((diff + 59) / 60).max(1);
+                return format!("GitHub API rate limit reached (resets in ~{mins} min)");
+            }
+        }
+    }
+    "GitHub API rate limit reached (try again later)".to_string()
+}
+
+fn merge_cached_on_error(info: &mut UpdateInfo, cached_opt: Option<UpdateInfo>) {
+    let Some(cached) = cached_opt else {
+        return;
+    };
+    if !cached.error.is_empty() || !cached.channel.eq_ignore_ascii_case(&info.channel) {
+        return;
+    }
+    if info.latest_version.is_empty() {
+        info.latest_version = cached.latest_version;
+    }
+    if info.published_at.is_empty() {
+        info.published_at = cached.published_at;
+    }
+    if info.release_url.is_empty() {
+        info.release_url = cached.release_url;
+    }
+    if info.release_notes.is_empty() {
+        info.release_notes = cached.release_notes;
+    }
+    if info.releases.is_empty() {
+        info.releases = cached.releases;
+        info.releases_behind = cached.releases_behind;
+    }
+    if info.asset_name.is_empty() {
+        info.asset_name = cached.asset_name;
+        info.asset_url = cached.asset_url;
+        info.asset_size = cached.asset_size;
+        info.checksum_url = cached.checksum_url;
+    }
+    if info.etag.is_empty() {
+        info.etag = cached.etag;
+    }
+}
+
+async fn check_latest_via_web_redirect(
+    client: &reqwest::Client,
+    cached_opt: Option<&UpdateInfo>,
+    clean_prefs: &UpdatePrefs,
+) -> Option<UpdateInfo> {
+    let web_url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
+    let resp = client
+        .head(&web_url)
+        .header("User-Agent", format!("rebound-mcp/{APP_VERSION}"))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    let tag = extract_tag_from_release_url(resp.url().as_str())?;
+    let latest = tag.trim_start_matches(['v', 'V']).to_string();
+    if latest.is_empty() {
+        return None;
+    }
+    let mut info = UpdateInfo {
+        current_version: APP_VERSION.to_string(),
+        latest_version: latest.clone(),
+        release_url: format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}"),
+        checked_at: Utc::now().to_rfc3339(),
+        channel: clean_prefs.channel.clone(),
+        prefs: clean_prefs.clone(),
+        ..Default::default()
+    };
+    if let Some(asset_name) = default_asset_name_for(std::env::consts::OS, std::env::consts::ARCH) {
+        info.asset_name = asset_name.to_string();
+        info.asset_url = format!(
+            "https://github.com/{GITHUB_REPO}/releases/download/{tag}/{asset_name}"
+        );
+        info.checksum_url = format!(
+            "https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.txt"
+        );
+    }
+    if let Some(cached) = cached_opt {
+        if cached.error.is_empty() && cached.channel.eq_ignore_ascii_case(&clean_prefs.channel) {
+            info.releases = cached.releases.clone();
+            if cached.latest_version == latest {
+                info.published_at = cached.published_at.clone();
+                info.release_notes = cached.release_notes.clone();
+                info.releases_behind = cached.releases_behind;
+                if cached.asset_size > 0 {
+                    info.asset_size = cached.asset_size;
+                }
+            } else if !info.releases.is_empty() {
+                let (notes, behind) =
+                    build_combined_release_notes(&info.releases, APP_VERSION, &latest);
+                info.release_notes = notes;
+                info.releases_behind = behind.max(usize::from(is_newer(&latest, APP_VERSION)));
+            }
+        }
+    }
+    if info.releases_behind == 0 && is_newer(&latest, APP_VERSION) {
+        info.releases_behind = 1;
+    }
+    enrich_update_info(&mut info, "");
+    save_cached_update(&info);
+    Some(info)
+}
+
 pub async fn check_for_update_with_prefs(
     client: &reqwest::Client,
     force: bool,
@@ -741,6 +872,7 @@ pub async fn check_for_update_with_prefs(
         Ok(r) => r,
         Err(e) => {
             info.error = format!("GitHub unreachable: {e}");
+            merge_cached_on_error(&mut info, cached_opt);
             enrich_update_info(&mut info, "");
             return info;
         }
@@ -772,11 +904,24 @@ pub async fn check_for_update_with_prefs(
             .get("x-ratelimit-remaining")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if code == 403 && rate_rem == "0" {
-            info.error = "GitHub API rate limit reached (try again later)".to_string();
+        let rate_reset = resp
+            .headers()
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let is_rate_limited = (code == 403 && rate_rem == "0") || code == 429;
+        if is_rate_limited {
+            // Quota-free fallback: resolve GitHub's /releases/latest web redirect (no REST API quota).
+            if let Some(fallback) =
+                check_latest_via_web_redirect(client, cached_opt.as_ref(), &clean_prefs).await
+            {
+                return fallback;
+            }
+            info.error = format_rate_limit_error(rate_reset.as_deref());
         } else {
             info.error = format!("GitHub API HTTP {code}");
         }
+        merge_cached_on_error(&mut info, cached_opt);
         enrich_update_info(&mut info, "");
         return info;
     }
@@ -1729,5 +1874,47 @@ mod tests {
             "--debug".into(),
         ]);
         assert_eq!(cleaned, vec!["ui", "--debug"]);
+    }
+
+    #[test]
+    fn quota_free_redirect_helpers_and_cache_merge_work() {
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/aznan-triks/rebound-mcp/releases/tag/v3.29.2").as_deref(),
+            Some("v3.29.2")
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/aznan-triks/rebound-mcp/releases/tag/v3.29.2/?foo=1").as_deref(),
+            Some("v3.29.2")
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/aznan-triks/rebound-mcp/releases"),
+            None
+        );
+        assert_eq!(default_asset_name_for("windows", "x86_64"), Some("rebound-mcp-windows-x64.exe"));
+        assert_eq!(default_asset_name_for("linux", "aarch64"), Some("rebound-mcp-linux-arm64.tar.gz"));
+        assert_eq!(default_asset_name_for("macos", "aarch64"), Some("rebound-mcp-macos-arm64.tar.gz"));
+
+        let future = (Utc::now().timestamp() + 600).to_string();
+        let msg = format_rate_limit_error(Some(&future));
+        assert!(msg.contains("resets in ~"), "got: {msg}");
+
+        let cached = UpdateInfo {
+            current_version: "3.28.0".into(),
+            latest_version: "3.29.1".into(),
+            channel: "stable".into(),
+            release_notes: "Cached notes".into(),
+            release_url: "https://example.invalid/rel".into(),
+            ..Default::default()
+        };
+        let mut failed = UpdateInfo {
+            current_version: "3.28.0".into(),
+            channel: "stable".into(),
+            error: "GitHub API rate limit reached".into(),
+            ..Default::default()
+        };
+        merge_cached_on_error(&mut failed, Some(cached));
+        assert_eq!(failed.latest_version, "3.29.1");
+        assert_eq!(failed.release_notes, "Cached notes");
+        assert!(!failed.error.is_empty());
     }
 }

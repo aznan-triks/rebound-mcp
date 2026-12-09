@@ -3,6 +3,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.29.2] - 2026-12-09 — Quota-Free GitHub Update Fallback & Honest Error Badge
+
+### Fixed
+
+**Plain** :
+- **Quota-free GitHub update fallback**: when `api.github.com` hits its 60 req/h anonymous limit (HTTP 403/429), rebound-mcp now falls back to `/releases/latest` redirects to detect new versions and build direct download links.
+- **Honest update error badge**: when a check fails, the Settings badge now shows `⚠ Check failed` instead of `✓ Up to date`, keeps cached release notes intact, and shows the rate-limit reset countdown when available.
+
+**Technical** :
+- `rust/src/updater.rs`: added `check_latest_via_web_redirect`, `extract_tag_from_release_url`, `default_asset_name_for`, `format_rate_limit_error` (`x-ratelimit-reset` parsing), and `merge_cached_on_error` in `check_for_update_with_prefs`, plus unit test `quota_free_redirect_helpers_and_cache_merge_work`.
+- `interface/app.js`, `interface/app.css`, `interface/textes.json`: added `ui.upd.badge_err` (FR/EN) and `#upd-summary-badge.err` state so `majAffichageUpdate` never renders `✓ Up to date` when `upd.error` is non-empty.
+
 ## [3.29.1] - 2026-12-09 — Per-Tab Auto-Continue Isolation, Smooth Changelog UI & Polished Studio Animations
 
 ### Changed
