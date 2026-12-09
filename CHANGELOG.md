@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.30.0] - 2026-12-09 — Independent Virtual Mouse & Physical Mouse Protection
+
+### Added
+
+**Plain** :
+- **Built-in independent virtual mouse (`virtual_mouse`)**: AI agents can now inspect windows, capture off-screen screenshots, click, scroll, type, and press keys in the background using their own colored click-through overlay cursor — without ever moving your physical mouse or stealing window focus.
+- **User physical mouse protection (`rules.protectUserMouse`, ON by default)**: prevents AIs from hijacking your real mouse cursor or focus across external MCP servers and shell commands — enforces background mode and a per-session overlay cursor on `cua-driver`, blocks `foreground`/`desktop`/`bring_to_front` escalations, blocks physical-mouse MCP tools (`windows-mcp`), and blocks shell mouse-hijack scripts (`SetCursorPos`, `SendInput`, `pyautogui`, `xdotool`, `cliclick`, `nircmd`).
+- **Isolated Windows session preset (`anode`) & mouse-mode badges**: added the 1-click `anode` preset (Windows 10/11 Pro isolated child session with its own dedicated mouse/keyboard) and clear badges (*Virtual mouse*, *Isolated session*, *Browser CDP*, *Physical mouse*) on every Computer Use preset in Settings.
+
+**Technical** :
+- `rust/src/virtual_mouse.rs` (new server module, added to `rust/src/main.rs` & `publish.json`) + `rust/Cargo.toml`: implemented native Win32 click-through layered overlay cursor (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST` with smooth glide, session-colored pointer, AI badge, and click ripples), `EnumWindows`, `PrintWindow(PW_RENDERFULLCONTENT)` background capture + local OCR, Windows UI Automation (`Invoke`/`Toggle`/`Select`/`Expand`/`Value`), and `PostMessageW` mouse/wheel/char/key dispatch, plus clean cross-platform compilation stubs on Linux/macOS.
+- `rust/src/config.rs`, `rust/src/security.rs`, `rust/src/mcp_hub.rs`, `rust/src/tools.rs`, `rust/src/mcp.rs`, `rust/src/ui.rs`, `reglages/donnees.ps1`, `server.js`, `interface/app.js`, `interface/textes.json`: added `rules.protectUserMouse` (default `true`), `guard_virtual_mouse_ext_call`, `assert_command_respects_user_mouse`, consolidated `virtual_mouse` MCP tool with live Studio scene events, `anode` preset + `mouseMode` UI metadata, and updated `server_instructions`.
+- Covered by new Rust unit tests (`virtual_mouse::tests`, `mcp_hub::tests::protect_user_mouse_guards_cua_driver_and_physical_mouse_mcps`, `security::tests`) and E2E checks in `test-rust.js`.
+
 ## [3.29.3] - 2026-12-09 — Multi-Studio Layout, No-Spoiler Studio Animations & Skill Carryover
 
 ### Changed

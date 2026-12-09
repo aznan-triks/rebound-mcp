@@ -291,6 +291,9 @@ function serverInstructions() {
   const drive = (process.env.EASY_MCP_DRIVE ?? effCfg.driveGemini ?? 'IA-Projets').trim();
   if (drive) lines.push(`Google Drive: keep the folder "${drive}/${path.basename(projectRoot)}" up to date at the root of this account's Drive using your Drive access (create it if missing). At the end of each task, copy the project state notes there (NEXT_SESSION.md, DECISIONS.md, modified notes) so they remain available when this PC is off. If you cannot write to Drive, tell the user.`);
   const rules = loadRules();
+  if (rules.protectUserMouse) {
+    lines.push("Independent virtual mouse (protectUserMouse=ON): NEVER move/click the user's physical mouse or steal active focus (no SendInput, SetCursorPos, foreground/desktop escalation, bring_to_front, or pyautogui). Always use virtual_mouse or cua-driver strictly with delivery_mode='background'.");
+  }
   if (!registre && !rules.extraInstructions && !rules.instructionsFile) return lines.join('\n');
   if (registre) {
     try {
@@ -567,6 +570,7 @@ function normalizeRules(raw) {
     autoDiscoverSkills: r.autoDiscoverSkills !== false,
     autoDiscoverHooks: r.autoDiscoverHooks !== false,
     autoInjectProjectContext: r.autoInjectProjectContext !== false,
+    protectUserMouse: r.protectUserMouse !== false,
     skillDirs: arr('skillDirs'),
     extraInstructions: typeof r.extraInstructions === 'string' ? r.extraInstructions.trim() : '',
     instructionsFile: typeof r.instructionsFile === 'string' ? r.instructionsFile.trim() : '',
@@ -651,9 +655,16 @@ function readRuleWarning(abs) {
 const UNSAFE_GIT_FORCE = /(?:^|[\s;&|(])git\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)*push\b[^;&|\n]*(?:\s|^)(-f|--force(?:-with-lease)?)(?:\s|=|$)/i;
 const UNSAFE_GIT_NOVERIFY = /(?:^|[\s;&|(])git\s+[^;&|\n]*(?:\s|^)--no-verify(?:\s|$)/i;
 const UNSAFE_GIT_ADD_ALL = /(?:^|[\s;&|(])git\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)*add\b[^;&|\n]*(?:\s|^)(-A|--all)(?:\s|$)/;
+const MOUSE_GUARD_DEV_PREFIX = /^(?:git|cargo|rustc|npm|npx|pnpm|yarn|rg|grep|egrep|fgrep|findstr|select-string|pytest|jest|vitest)\b/i;
+const MOUSE_GUARD_TEST_RUNNER = /^(?:node|pwsh|powershell(?:\.exe)?)\s+(?:[^\n]*\b)?(?:test[-_a-z0-9./\\]*\.(?:js|ps1)|-file\s+\S*test\S*)/i;
+const MOUSE_HIJACK_RE = /(?:\b(?:SetCursorPos|mouse_event|SendInput)\s*\()|(?:\[System\.Windows\.Forms\.Cursor\]::Position\s*=)|(?:\.AppActivate\s*\()|(?:\b(?:pyautogui|pydirectinput)\.(?:moveTo|moveRel|move|click|doubleClick|rightClick|mouseDown|mouseUp|dragTo|dragRel|scroll|hscroll|vscroll)\s*\()|(?:\bpynput\.mouse\b)|(?:(?:^|[\s;&|(])(?:xdotool|ydotool)\s+[^;&|\n]*\b(?:mousemove|mousemove_relative|click|mousedown|mouseup)\b)|(?:(?:^|[\s;&|(])cliclick\s+)|(?:(?:^|[\s;&|(])nircmd(?:\.exe)?\s+(?:setcursor|movecursor|sendmouse)\b)/i;
 function assertCommandAllowed(command) {
   const rules = loadRules();
   const cmd = String(command || '');
+  const trimmed = cmd.trim();
+  if (rules.protectUserMouse && trimmed && !MOUSE_GUARD_DEV_PREFIX.test(trimmed) && !MOUSE_GUARD_TEST_RUNNER.test(trimmed) && MOUSE_HIJACK_RE.test(trimmed)) {
+    throw new Error('Blocked by rules.protectUserMouse: moving or clicking the user\'s physical mouse or stealing focus is forbidden. Use virtual_mouse or cua-driver in background mode instead.');
+  }
   if (rules.blockUnsafeGit && (UNSAFE_GIT_FORCE.test(cmd) || UNSAFE_GIT_NOVERIFY.test(cmd) || UNSAFE_GIT_ADD_ALL.test(cmd))) {
     throw new Error('Unsafe git command blocked by rules (force-push, --no-verify, and git add -A are not allowed)');
   }

@@ -677,6 +677,12 @@ pub fn server_instructions(
         .map(|(k, _)| k.clone())
         .collect();
     let has_enabled_ext = !enabled_ext.is_empty();
+    if rules.protect_user_mouse {
+        lines.push(
+            "Independent virtual mouse (protectUserMouse=ON): NEVER move/click the user's physical mouse or steal active focus (no SendInput, SetCursorPos, foreground/desktop escalation, bring_to_front, or pyautogui). Always use the built-in virtual_mouse tool (independent colored overlay cursor + background UIA/PostMessage/PrintWindow), cua-driver strictly with delivery_mode='background' + element_token or browser_click (CDP), playwright/chrome-devtools for web pages, or anode for an isolated Windows child session."
+                .to_string(),
+        );
+    }
     if has_enabled_ext {
         let mut sorted = enabled_ext;
         sorted.sort();

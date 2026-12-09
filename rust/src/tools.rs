@@ -664,6 +664,8 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, allow_private_network: b
             json!({"type":"object","properties":{"query":{"type":"string"},"server":{"type":"string"},"include_schema":{"type":"boolean"},"refresh":{"type":"boolean"}}}), true, false),
         def("ext_call", "Call a tool on an external MCP server (policy-gated: auto, ask via UI approval, or deny). Supports optional idempotency_key.",
             json!({"type":"object","properties":{"server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},"idempotency_key":{"type":"string"}},"required":["server","tool"]}), false, false),
+        def("virtual_mouse", "Control an independent virtual mouse with its own visual overlay cursor and background window input (UIA Invoke/Value + PostMessage + PrintWindow). NEVER moves the user's physical mouse cursor or steals window focus. Actions: status, list_windows, inspect, screenshot, move, click, double_click, right_click, scroll, type_text, press_key, hide.",
+            json!({"type":"object","properties":{"action":{"type":"string","enum":["status","list_windows","inspect","screenshot","move","click","double_click","right_click","scroll","type_text","press_key","hide"]},"hwnd":{"type":"integer","description":"Target window handle from list_windows"},"pid":{"type":"integer","description":"Optional target process ID"},"title":{"type":"string","description":"Optional case-insensitive window title/process filter"},"query":{"type":"string","description":"Optional filter for list_windows or inspect"},"x":{"type":"number","description":"Window-local X pixel (or screen X for move without window)"},"y":{"type":"number","description":"Window-local Y pixel (or screen Y for move without window)"},"element_name":{"type":"string","description":"UI Automation element Name for background Invoke/Value"},"automation_id":{"type":"string","description":"UI Automation AutomationId for background Invoke/Value"},"text":{"type":"string","description":"Text to write via background UIA ValuePattern or WM_CHAR"},"key":{"type":"string","description":"Key name for press_key (enter, tab, escape, space, arrows, f1-f12, a-z, 0-9)"},"delta_y":{"type":"integer","description":"Vertical wheel delta (default -120 = scroll down)"},"delta_x":{"type":"integer","description":"Horizontal wheel delta"},"max_elements":{"type":"integer","description":"Max UIA elements returned by inspect (default 100)"}},"required":["action"]}), false, false),
         def("request_access", "Ask the user (via the rebound-mcp UI) to grant access to an extra folder, a host task, a read-only file override, a discovered external MCP server (ext_server), or an external MCP tool (ext_tool).",
             json!({"type":"object","properties":{"kind":{"type":"string","enum":["folder","task","read_only_override","ext_tool","ext_server"]},"target":{"type":"string"},"reason":{"type":"string"},"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["kind","target","reason"]}), true, false),
         def("check_access_request", "Check the user's decision on a pending access request created by request_access or run_task.",
@@ -791,6 +793,20 @@ pub fn extract_target(name: &str, args: &Value) -> String {
             return format!("{srv}/{t}");
         }
     }
+    if name == "virtual_mouse" {
+        let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+        let tgt = args
+            .get("element_name")
+            .and_then(|v| v.as_str())
+            .or_else(|| args.get("title").and_then(|v| v.as_str()))
+            .or_else(|| args.get("query").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        return if tgt.is_empty() {
+            act.to_string()
+        } else {
+            format!("{act} {tgt}")
+        };
+    }
     if matches!(name, "interact_job" | "job_status" | "stop_job") {
         if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
             return id.to_string();
@@ -833,7 +849,13 @@ pub async fn execute_tool_rich(
     let disable_shell = *ctx.disable_shell.read().unwrap();
     let skip_jail = *ctx.skip_jail.read().unwrap();
 
-    if read_only && !is_read_only_tool(name) {
+    let vm_read_only = name == "virtual_mouse"
+        && args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(crate::virtual_mouse::is_read_only_virtual_mouse_action)
+            .unwrap_or(true);
+    if read_only && !is_read_only_tool(name) && !vm_read_only {
         bail!("Read-only mode is ON: tool '{name}' is blocked");
     }
     if disable_shell && is_shell_tool(name) {
@@ -1052,6 +1074,39 @@ fn record_scene_call(
                 .lock()
                 .unwrap()
                 .set_session_activity(session_id, name, cmd_str, "project");
+        }
+        ctx.scene.lock().unwrap().push(ev);
+        return;
+    }
+
+    if name == "virtual_mouse" {
+        let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+        let target_lbl = format!("virtual_mouse/{act}");
+        let mut ev = Map::new();
+        ev.insert("type".into(), json!("ext"));
+        ev.insert("zone".into(), json!("ext"));
+        ev.insert("outil".into(), json!(name));
+        ev.insert("server".into(), json!("virtual-mouse"));
+        ev.insert("tool".into(), json!(act));
+        ev.insert("cible".into(), json!(target_lbl));
+        ev.insert("ok".into(), json!(ok));
+        if let Some((cap_name, dims)) = extract_capture_meta(text) {
+            ev.insert("capture".into(), json!(cap_name));
+            if !dims.is_empty() {
+                ev.insert("dims".into(), json!(dims));
+            }
+        }
+        if let Some(click) = extract_click_coords(args) {
+            ev.insert("click".into(), click);
+        }
+        let summary: String = text.chars().take(260).collect();
+        ev.insert("summary".into(), json!(summary));
+        if !session_id.is_empty() {
+            ev.insert("sessionId".into(), json!(session_id));
+            ctx.hub
+                .lock()
+                .unwrap()
+                .set_session_activity(session_id, name, &target_lbl, "ext");
         }
         ctx.scene.lock().unwrap().push(ev);
         return;
@@ -3322,6 +3377,14 @@ async fn execute_single_tool(
                     .to_string());
                 }
             }
+            let call_args = crate::mcp_hub::guard_virtual_mouse_ext_call(
+                server_name,
+                &cfg,
+                tool_name,
+                call_args,
+                session_id,
+                rules.protect_user_mouse,
+            )?;
             let hook_note = run_pre_tool_hook(
                 &rules,
                 &format!("mcp__{server_name}__{tool_name}"),
@@ -3344,6 +3407,37 @@ async fn execute_single_tool(
                     rules.pass_external_images,
                 )
                 .await?;
+            if !out.images.is_empty() {
+                out_images.extend(out.images);
+            }
+            Ok(with_hook_note(out.text, hook_note))
+        }
+        "virtual_mouse" => {
+            let hook_note = run_pre_tool_hook(
+                &rules,
+                "virtual_mouse",
+                args.clone(),
+                &root,
+                session_id,
+            )
+            .await?;
+            let configured_ext: Vec<String> = crate::config::current_mcp_servers_for_project(&root)
+                .iter()
+                .filter(|(_, c)| c.enabled)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let out = crate::virtual_mouse::execute_virtual_mouse(
+                &args,
+                session_id,
+                rules.protect_user_mouse,
+                rules.ocr_external_images,
+                rules.pass_external_images,
+                &crate::config::captures_dir(),
+                &configured_ext,
+                remaining,
+            )
+            .await?;
             if !out.images.is_empty() {
                 out_images.extend(out.images);
             }

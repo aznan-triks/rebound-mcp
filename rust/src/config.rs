@@ -1310,6 +1310,9 @@ pub struct RulesConfig {
     pub ocr_external_images: bool,
     #[serde(default)]
     pub pass_external_images: bool,
+    /// Protect the user's physical mouse and active focus: enforce background virtual-cursor mode on cua-driver, block physical-mouse MCP/shell hijacking.
+    #[serde(default = "default_true")]
+    pub protect_user_mouse: bool,
     /// read_file on an image (png, jpg, gif, webp) returns it as an MCP image block up to this size.
     #[serde(default = "default_image_max_bytes")]
     pub image_max_bytes: u64,
@@ -1344,6 +1347,7 @@ impl Default for RulesConfig {
             mcp_config_files: Vec::new(),
             ocr_external_images: true,
             pass_external_images: false,
+            protect_user_mouse: true,
             image_max_bytes: default_image_max_bytes(),
             extra_instructions: String::new(),
             instructions_file: String::new(),

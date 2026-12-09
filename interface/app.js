@@ -9252,9 +9252,18 @@ function afficherServeursMcp() {
       const top = Object.assign(document.createElement('div'), { className: 'mcp-srv-top' });
       const ident = Object.assign(document.createElement('div'), { className: 'mcp-srv-ident' });
       const catKey = p.category === 'desktop' ? 'ui.settings.mcp_preset_cat_desktop' : 'ui.settings.mcp_preset_cat_browser';
+      const mouseKey = p.mouseMode === 'isolated_session'
+        ? 'ui.settings.mcp_preset_mouse_isolated'
+        : p.mouseMode === 'browser_cdp'
+          ? 'ui.settings.mcp_preset_mouse_cdp'
+          : p.mouseMode === 'physical'
+            ? 'ui.settings.mcp_preset_mouse_physical'
+            : 'ui.settings.mcp_preset_mouse_virtual';
+      const mouseCls = p.mouseMode === 'physical' ? 'badge-surcharge' : 'badge-herite';
       ident.append(
         Object.assign(document.createElement('strong'), { textContent: p.id }),
         Object.assign(document.createElement('span'), { className: 'badge-mode', textContent: t(catKey) }),
+        Object.assign(document.createElement('span'), { className: mouseCls, textContent: t(mouseKey) }),
         Object.assign(document.createElement('span'), {
           className: p.available ? 'badge-herite' : 'badge-surcharge',
           textContent: p.available ? t('ui.settings.mcp_preset_ready') : t('ui.settings.mcp_preset_missing', { bin: p.requires || '' }),

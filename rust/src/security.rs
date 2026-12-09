@@ -440,7 +440,55 @@ pub fn read_rule_warning(rules: &RulesConfig, rel: &str, abs: &Path) -> String {
     }
 }
 
+/// Blocks shell commands that directly hijack the user's physical mouse cursor or steal window focus.
+/// Deliberately skips dev/search commands (git, cargo, npm, node test-*, rg, grep, findstr, pytest)
+/// so mentioning Win32/pyautogui symbols in source code or tests never causes false positives.
+pub fn assert_command_respects_user_mouse(command: &str) -> Result<()> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    static DEV_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let dev_prefix = DEV_PREFIX_RE.get_or_init(|| {
+        Regex::new(r#"(?i)^(?:git|cargo|rustc|npm|npx|pnpm|yarn|rg|grep|egrep|fgrep|findstr|select-string|pytest|jest|vitest)\b"#).unwrap()
+    });
+    if dev_prefix.is_match(trimmed) {
+        return Ok(());
+    }
+    static TEST_RUNNER_RE: OnceLock<Regex> = OnceLock::new();
+    let test_runner = TEST_RUNNER_RE.get_or_init(|| {
+        Regex::new(r#"(?i)^(?:node|pwsh|powershell(?:\.exe)?)\s+(?:[^\n]*\b)?(?:test[-_a-z0-9./\\]*\.(?:js|ps1)|-file\s+\S*test\S*)"#).unwrap()
+    });
+    if test_runner.is_match(trimmed) {
+        return Ok(());
+    }
+    static HIJACK_RE: OnceLock<Regex> = OnceLock::new();
+    let hijack = HIJACK_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)",
+            r"(?:\b(?:SetCursorPos|mouse_event|SendInput)\s*\()",
+            r"|(?:\[System\.Windows\.Forms\.Cursor\]::Position\s*=)",
+            r"|(?:\.AppActivate\s*\()",
+            r"|(?:\b(?:pyautogui|pydirectinput)\.(?:moveTo|moveRel|move|click|doubleClick|rightClick|mouseDown|mouseUp|dragTo|dragRel|scroll|hscroll|vscroll)\s*\()",
+            r"|(?:\bpynput\.mouse\b)",
+            r"|(?:(?:^|[\s;&|(])(?:xdotool|ydotool)\s+[^;&|\n]*\b(?:mousemove|mousemove_relative|click|mousedown|mouseup)\b)",
+            r"|(?:(?:^|[\s;&|(])cliclick\s+)",
+            r"|(?:(?:^|[\s;&|(])nircmd(?:\.exe)?\s+(?:setcursor|movecursor|sendmouse)\b)"
+        )).unwrap()
+    });
+    if let Some(m) = hijack.find(trimmed) {
+        bail!(
+            "Blocked by rules.protectUserMouse (matched '{}'): moving or clicking the user's physical mouse or stealing focus is forbidden. Use virtual_mouse (independent background cursor overlay) or ext_call cua-driver with delivery_mode='background' + element_token / browser_click instead.",
+            m.as_str().trim()
+        );
+    }
+    Ok(())
+}
+
 pub fn assert_command_allowed(rules: &RulesConfig, command: &str) -> Result<()> {
+    if rules.protect_user_mouse {
+        assert_command_respects_user_mouse(command)?;
+    }
     if rules.block_unsafe_git {
         static FORCE_RE: OnceLock<Regex> = OnceLock::new();
         static NOVERIFY_RE: OnceLock<Regex> = OnceLock::new();
@@ -611,6 +659,21 @@ mod rules_tests {
         assert!(assert_command_allowed(&r, "git add -A").is_err());
         assert!(assert_command_allowed(&r, "git add -- a.txt").is_ok());
         assert!(assert_command_allowed(&r, "rm -rf /tmp").is_err());
+
+        // protect_user_mouse blocks physical mouse hijacking while preserving dev/search commands
+        assert!(assert_command_allowed(&r, "python -c \"import pyautogui; pyautogui.click(100, 200)\"").is_err());
+        assert!(assert_command_allowed(&r, "pwsh -Command \"[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(10,10)\"").is_err());
+        assert!(assert_command_allowed(&r, "powershell -Command \"Add-Type ... SetCursorPos(10, 20)\"").is_err());
+        assert!(assert_command_allowed(&r, "xdotool mousemove 100 200 click 1").is_err());
+        assert!(assert_command_allowed(&r, "cliclick c:100,200").is_err());
+        assert!(assert_command_allowed(&r, "nircmd setcursor 50 50").is_err());
+        assert!(assert_command_allowed(&r, "rg SetCursorPos rust/src").is_ok());
+        assert!(assert_command_allowed(&r, "git grep SendInput").is_ok());
+        assert!(assert_command_allowed(&r, "cargo test --release").is_ok());
+        assert!(assert_command_allowed(&r, "node test-rust.js").is_ok());
+        r.protect_user_mouse = false;
+        assert!(assert_command_allowed(&r, "cliclick c:100,200").is_ok());
+        r.protect_user_mouse = true;
 
         assert!(assert_read_allowed(&r, ".env", Path::new("D:/p/.env"), ".env").is_err());
         r.allow_secret_files = true;

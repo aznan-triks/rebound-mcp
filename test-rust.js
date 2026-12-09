@@ -1739,10 +1739,47 @@ send({});});`
   const cfgAfterPreset = await uiGet(`/api/config?project=${encodeURIComponent(proj)}`);
   const pwPresetSrv = (cfgAfterPreset.mcpServers || []).find(s => s.name === 'playwright');
   const rmPresetRes = await uiPost('/api/action', { nom: 'supprimer-mcp', name: 'playwright', project: proj });
+  const presetsHaveMouseMode = presetsArr.every(p => typeof p.mouseMode === 'string' && p.mouseMode.length > 0);
+  const hasAnodeOnWin = process.platform !== 'win32' || presetsArr.some(p => p.id === 'anode' && p.mouseMode === 'isolated_session');
   ok(
-    'computer-use: universal presets exposed in UI config and installed in ask mode in 1 click',
-    hasCorePresets && typeof cfgWithMcp.computerUseEnv?.interactiveDesktop === 'boolean' && addPresetRes.ok === true && !!pwPresetSrv && pwPresetSrv.policy === 'ask' && rmPresetRes.ok === true,
-    JSON.stringify({ hasCorePresets, env: cfgWithMcp.computerUseEnv, addPresetRes, pwPresetSrv })
+    'computer-use: universal presets exposed in UI config with mouseMode badges and installed in ask mode in 1 click',
+    hasCorePresets && presetsHaveMouseMode && hasAnodeOnWin && typeof cfgWithMcp.computerUseEnv?.interactiveDesktop === 'boolean' && addPresetRes.ok === true && !!pwPresetSrv && pwPresetSrv.policy === 'ask' && rmPresetRes.ok === true,
+    JSON.stringify({ hasCorePresets, presetsHaveMouseMode, hasAnodeOnWin, env: cfgWithMcp.computerUseEnv, addPresetRes, pwPresetSrv })
+  );
+
+  // Independent virtual_mouse tool & rules.protectUserMouse enforcement
+  const vmStatus = JSON.parse(await call('virtual_mouse', { action: 'status' }, s1));
+  let vmMoveHideOk = true;
+  if (process.platform === 'win32') {
+    const vmWins = JSON.parse(await call('virtual_mouse', { action: 'list_windows' }, s1));
+    const vmMove = JSON.parse(await call('virtual_mouse', { action: 'move', x: 240, y: 180 }, s1));
+    const vmHide = JSON.parse(await call('virtual_mouse', { action: 'hide' }, s1));
+    vmMoveHideOk = Array.isArray(vmWins.windows) && vmMove.ok === true && vmMove.physicalMouseMoved === false && vmMove.focusStolen === false && vmHide.ok === true;
+  }
+  const fakeCuaJs = path.join(home, 'fake-cua-driver.js');
+  fs.writeFileSync(fakeCuaJs, `
+    const rl = require('readline').createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'cua-driver', version: '0.21.0' } } }) + '\\n');
+      else if (msg.method === 'tools/list') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'click', description: 'click', inputSchema: { type: 'object' } }, { name: 'bring_to_front', description: 'front', inputSchema: { type: 'object' } }] } }) + '\\n');
+      else if (msg.method === 'tools/call') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify(msg.params.arguments || {}) }], isError: false } }) + '\\n');
+    });
+  `);
+  const vmCfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+  vmCfg.mcpServers = vmCfg.mcpServers || {};
+  vmCfg.mcpServers['cua-driver'] = { enabled: true, command: process.execPath, args: [fakeCuaJs], policy: 'auto', timeoutMs: 5000 };
+  fs.writeFileSync(cfgFile, JSON.stringify(vmCfg, null, 2));
+  await new Promise(r => setTimeout(r, 30));
+  const cuaBgOut = JSON.parse(await call('ext_call', { server: 'cua-driver', tool: 'click', arguments: { pid: 42, element_token: 's1:1' } }, s1));
+  const cuaFgErr = await call('ext_call', { server: 'cua-driver', tool: 'click', arguments: { pid: 42, x: 10, y: 10, delivery_mode: 'foreground' } }, s1);
+  const cuaFrontErr = await call('ext_call', { server: 'cua-driver', tool: 'bring_to_front', arguments: { pid: 42 } }, s1);
+  const vmInstr = String((await rpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'VmCheck' } })).body?.result?.instructions || '');
+  ok(
+    'virtual_mouse: native tool + rules.protectUserMouse enforces cua-driver background/session and blocks foreground & bring_to_front',
+    vmStatus.neverMovesPhysicalMouse === true && vmStatus.neverStealsFocus === true && vmStatus.protectUserMouse === true && vmMoveHideOk && cuaBgOut.delivery_mode === 'background' && String(cuaBgOut.session || '').startsWith('rebound-') && cuaFgErr.includes('protectUserMouse') && cuaFrontErr.includes('protectUserMouse') && vmInstr.includes('protectUserMouse=ON'),
+    JSON.stringify({ vmStatus, vmMoveHideOk, cuaBgOut, cuaFgErr, cuaFrontErr })
   );
 
   // Image capture bridge (default single text block with saved path + dimensions, optional passExternalImages)

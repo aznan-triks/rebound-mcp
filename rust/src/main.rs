@@ -23,6 +23,7 @@ mod tools;
 mod tunnel;
 mod ui;
 mod updater;
+mod virtual_mouse;
 mod worktree;
 
 use std::path::PathBuf;

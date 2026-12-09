@@ -547,7 +547,7 @@ fn sanitize_slug(s: &str) -> String {
     out
 }
 
-fn save_external_capture(
+pub(crate) fn save_external_capture(
     dir: &Path,
     server_name: &str,
     tool_name: &str,
@@ -664,7 +664,7 @@ fn parse_tesseract_tsv(tsv: &str) -> String {
 }
 
 /// Runs fast local OS OCR on a saved capture, returning clickable `[x,y] line` annotations.
-async fn run_local_ocr(image_path: &Path, budget: Duration) -> Option<(&'static str, String)> {
+pub(crate) async fn run_local_ocr(image_path: &Path, budget: Duration) -> Option<(&'static str, String)> {
     let timeout = budget.min(Duration::from_millis(3500));
     if timeout < Duration::from_millis(300) {
         return None;
@@ -2021,10 +2021,132 @@ pub fn server_ui_summary(cfg: &ExternalMcpServerConfig) -> Value {
     })
 }
 
+/// Enforces `rules.protectUserMouse` on external MCP tool calls:
+/// - For `cua-driver`: refuses `bring_to_front`, `delivery_mode="foreground"`, and desktop scope
+///   (which move the user's physical mouse / steal focus), forces `delivery_mode="background"`,
+///   forces `scope="window"` on `move_cursor`, and injects a stable per-session `session` label
+///   so each rebound-mcp agent gets its own independent overlay cursor.
+/// - For physical-mouse MCP servers (`windows-mcp`, `pyautogui`, `xdotool`, `cliclick`, etc.):
+///   allows read-only inspection/screenshots and blocks pointer/keyboard calls that hijack the
+///   user's physical mouse.
+pub fn guard_virtual_mouse_ext_call(
+    server_name: &str,
+    cfg: &ExternalMcpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+    session_id: &str,
+    protect_user_mouse: bool,
+) -> Result<Value> {
+    if !protect_user_mouse {
+        return Ok(arguments);
+    }
+    let srv_low = server_name.trim().to_ascii_lowercase();
+    let cmd_low = cfg.command.trim().to_ascii_lowercase();
+    let args_low = cfg.args.join(" ").to_ascii_lowercase();
+    let tool_low = tool_name.trim().to_ascii_lowercase();
+
+    let is_cua = srv_low.contains("cua-driver")
+        || srv_low == "cua"
+        || cmd_low.contains("cua-driver")
+        || args_low.contains("cua-driver");
+
+    if is_cua {
+        if tool_low == "bring_to_front" {
+            bail!(
+                "Blocked by rules.protectUserMouse: cua-driver/bring_to_front steals the user's active window focus. Keep driving the window in the background with delivery_mode='background' and element_token (or browser_click via CDP)."
+            );
+        }
+        let mut obj = match arguments {
+            Value::Object(m) => m,
+            Value::Null => Map::new(),
+            other => return Ok(other),
+        };
+        let is_input_action = matches!(
+            tool_low.as_str(),
+            "click" | "double_click" | "right_click" | "drag" | "scroll" | "type_text" | "press_key" | "hotkey"
+        );
+        let is_cursor_or_input = is_input_action || tool_low == "move_cursor";
+
+        if let Some(dm) = obj.get("delivery_mode").and_then(|v| v.as_str()) {
+            if dm.trim().eq_ignore_ascii_case("foreground") {
+                bail!(
+                    "Blocked by rules.protectUserMouse: cua-driver/{tool_name} with delivery_mode='foreground' uses SendInput and steals the user's physical mouse and focus. Use delivery_mode='background' with element_token, virtual_mouse, browser_click (CDP), or an isolated Anode child session instead."
+                );
+            }
+        } else if is_input_action {
+            obj.insert("delivery_mode".to_string(), json!("background"));
+        }
+
+        let scope_is_desktop = obj
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("desktop"));
+        let target_is_desktop = obj
+            .get("target")
+            .and_then(|t| t.get("kind"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("desktop"));
+        if is_cursor_or_input && (scope_is_desktop || target_is_desktop) {
+            bail!(
+                "Blocked by rules.protectUserMouse: cua-driver/{tool_name} in desktop scope moves the user's real OS mouse cursor. Target a specific window (scope='window', pid + window_id) so only the independent agent cursor overlay moves."
+            );
+        }
+        if tool_low == "move_cursor" && !obj.contains_key("scope") && !obj.contains_key("target") {
+            obj.insert("scope".to_string(), json!("window"));
+        }
+
+        let accepts_session = is_cursor_or_input
+            || matches!(
+                tool_low.as_str(),
+                "get_window_state" | "get_browser_state" | "browser_click" | "browser_type" | "browser_pointer" | "browser_navigate" | "start_session" | "get_session" | "end_session" | "set_agent_cursor_enabled" | "set_agent_cursor_theme" | "set_agent_cursor_motion" | "get_agent_cursor_state"
+            );
+        if accepts_session && !obj.contains_key("session") {
+            let short_sid: String = session_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(16)
+                .collect();
+            let label = if short_sid.is_empty() {
+                "rebound-agent".to_string()
+            } else {
+                format!("rebound-{short_sid}")
+            };
+            obj.insert("session".to_string(), json!(label));
+        }
+        return Ok(Value::Object(obj));
+    }
+
+    let is_physical_mouse_server = srv_low.contains("windows-mcp")
+        || cmd_low.contains("windows-mcp")
+        || args_low.contains("windows-mcp")
+        || srv_low.contains("pyautogui")
+        || srv_low.contains("xdotool")
+        || srv_low.contains("cliclick");
+
+    if is_physical_mouse_server {
+        let is_read_only_tool = tool_low.starts_with("get")
+            || tool_low.starts_with("list")
+            || tool_low.starts_with("read")
+            || tool_low.contains("state")
+            || tool_low.contains("screenshot")
+            || tool_low.contains("snapshot")
+            || tool_low == "status"
+            || tool_low == "info";
+        if !is_read_only_tool {
+            bail!(
+                "Blocked by rules.protectUserMouse: '{server_name}/{tool_name}' moves or clicks the user's physical mouse cursor. Use the built-in virtual_mouse tool (independent overlay cursor + background UIA/PostMessage), cua-driver (delivery_mode='background'), playwright/chrome-devtools (CDP), or anode (isolated Windows child session). Disable rules.protectUserMouse in Settings only if you explicitly want the AI to take over your physical mouse."
+            );
+        }
+    }
+
+    Ok(arguments)
+}
+
 #[derive(Debug, Clone)]
 pub struct ComputerUsePreset {
     pub id: &'static str,
     pub category: &'static str, // "desktop" | "browser"
+    pub mouse_mode: &'static str, // "virtual" | "isolated_session" | "browser_cdp" | "physical"
     pub desc_key: &'static str,
     pub requires: &'static str,
     pub install_hint: &'static str,
@@ -2036,6 +2158,7 @@ pub struct ComputerUsePreset {
 /// Every preset defaults to `policy: "ask"` so users must explicitly approve sensitive actions.
 pub fn computer_use_presets() -> Vec<ComputerUsePreset> {
     let has_cua = resolve_command("cua-driver", &[]).is_some();
+    let has_anode = resolve_command("anode", &[]).is_some();
     let pw_bin = resolve_command("playwright-mcp", &[]);
     let has_npx = resolve_command("npx", &[]).is_some();
     let has_uvx = resolve_command("uvx", &[]).is_some();
@@ -2068,6 +2191,7 @@ pub fn computer_use_presets() -> Vec<ComputerUsePreset> {
         ComputerUsePreset {
             id: "cua-driver",
             category: "desktop",
+            mouse_mode: "virtual",
             desc_key: "ui.settings.mcp_preset_cua_desc",
             requires: "cua-driver",
             install_hint: "https://cua.ai/docs/cua-driver",
@@ -2077,6 +2201,7 @@ pub fn computer_use_presets() -> Vec<ComputerUsePreset> {
         ComputerUsePreset {
             id: "playwright",
             category: "browser",
+            mouse_mode: "browser_cdp",
             desc_key: "ui.settings.mcp_preset_pw_desc",
             requires: if pw_bin.is_some() { "playwright-mcp" } else { "npx" },
             install_hint: "npm i -g @playwright/mcp",
@@ -2086,6 +2211,7 @@ pub fn computer_use_presets() -> Vec<ComputerUsePreset> {
         ComputerUsePreset {
             id: "playwright-chrome",
             category: "browser",
+            mouse_mode: "browser_cdp",
             desc_key: "ui.settings.mcp_preset_pw_chrome_desc",
             requires: if pw_bin.is_some() { "playwright-mcp" } else { "npx" },
             install_hint: "Install Playwright MCP Bridge extension in Chrome",
@@ -2095,6 +2221,7 @@ pub fn computer_use_presets() -> Vec<ComputerUsePreset> {
         ComputerUsePreset {
             id: "chrome-devtools",
             category: "browser",
+            mouse_mode: "browser_cdp",
             desc_key: "ui.settings.mcp_preset_cdp_desc",
             requires: "npx",
             install_hint: "Enable chrome://inspect/#remote-debugging in Chrome 144+",
@@ -2108,17 +2235,30 @@ pub fn computer_use_presets() -> Vec<ComputerUsePreset> {
     ];
 
     #[cfg(target_os = "windows")]
-    list.push(ComputerUsePreset {
-        id: "windows-mcp",
-        category: "desktop",
-        desc_key: "ui.settings.mcp_preset_winmcp_desc",
-        requires: "uvx",
-        install_hint: "https://github.com/CursorTouch/Windows-MCP",
-        available: has_uvx,
-        config: mk_cfg("uvx".into(), vec!["windows-mcp".into()], 20_000),
-    });
+    {
+        list.push(ComputerUsePreset {
+            id: "anode",
+            category: "desktop",
+            mouse_mode: "isolated_session",
+            desc_key: "ui.settings.mcp_preset_anode_desc",
+            requires: "anode",
+            install_hint: "https://github.com/skulitom/Anode",
+            available: has_anode,
+            config: mk_cfg("anode".into(), vec!["mcp".into()], 20_000),
+        });
+        list.push(ComputerUsePreset {
+            id: "windows-mcp",
+            category: "desktop",
+            mouse_mode: "physical",
+            desc_key: "ui.settings.mcp_preset_winmcp_desc",
+            requires: "uvx",
+            install_hint: "https://github.com/CursorTouch/Windows-MCP",
+            available: has_uvx,
+            config: mk_cfg("uvx".into(), vec!["windows-mcp".into()], 20_000),
+        });
+    }
     #[cfg(not(target_os = "windows"))]
-    let _ = has_uvx;
+    let _ = (has_uvx, has_anode);
 
     list
 }
@@ -2140,6 +2280,7 @@ pub fn computer_use_presets_ui(configured_names: &HashSet<String>) -> Vec<Value>
             json!({
                 "id": p.id,
                 "category": p.category,
+                "mouseMode": p.mouse_mode,
                 "descKey": p.desc_key,
                 "requires": p.requires,
                 "installHint": p.install_hint,
@@ -2339,5 +2480,97 @@ other_section:
         );
         let parsed_ocr = parse_tesseract_tsv(sample_tsv);
         assert_eq!(parsed_ocr, "[30,25] Sign in\n[130,90] Submit");
+    }
+
+    #[test]
+    fn protect_user_mouse_guards_cua_driver_and_physical_mouse_mcps() {
+        let cua_cfg = computer_use_preset_config("cua-driver").unwrap();
+        let guarded = guard_virtual_mouse_ext_call(
+            "cua-driver",
+            &cua_cfg,
+            "click",
+            json!({ "pid": 123, "element_token": "s1:2" }),
+            "sess-abc",
+            true,
+        )
+        .unwrap();
+        assert_eq!(guarded["delivery_mode"], "background");
+        assert_eq!(guarded["session"], "rebound-sess-abc");
+
+        assert!(guard_virtual_mouse_ext_call(
+            "cua-driver",
+            &cua_cfg,
+            "click",
+            json!({ "pid": 123, "x": 10, "y": 20, "delivery_mode": "foreground" }),
+            "sess-abc",
+            true,
+        )
+        .is_err());
+        assert!(guard_virtual_mouse_ext_call(
+            "cua-driver",
+            &cua_cfg,
+            "click",
+            json!({ "scope": "desktop", "x": 10, "y": 20 }),
+            "sess-abc",
+            true,
+        )
+        .is_err());
+        assert!(guard_virtual_mouse_ext_call(
+            "cua-driver",
+            &cua_cfg,
+            "move_cursor",
+            json!({ "target": { "kind": "desktop", "display_id": "primary" }, "x": 10, "y": 20 }),
+            "sess-abc",
+            true,
+        )
+        .is_err());
+        assert!(guard_virtual_mouse_ext_call(
+            "cua-driver",
+            &cua_cfg,
+            "bring_to_front",
+            json!({ "pid": 123 }),
+            "sess-abc",
+            true,
+        )
+        .is_err());
+
+        let mv = guard_virtual_mouse_ext_call(
+            "cua-driver",
+            &cua_cfg,
+            "move_cursor",
+            json!({ "x": 100, "y": 200 }),
+            "sess-abc",
+            true,
+        )
+        .unwrap();
+        assert_eq!(mv["scope"], "window");
+
+        let raw = guard_virtual_mouse_ext_call(
+            "cua-driver",
+            &cua_cfg,
+            "bring_to_front",
+            json!({ "pid": 123 }),
+            "sess-abc",
+            false,
+        )
+        .unwrap();
+        assert_eq!(raw["pid"], 123);
+
+        let winmcp_cfg = ExternalMcpServerConfig {
+            enabled: true,
+            command: "uvx".into(),
+            args: vec!["windows-mcp".into()],
+            env: HashMap::new(),
+            cwd: String::new(),
+            url: String::new(),
+            headers: HashMap::new(),
+            policy: "ask".into(),
+            allow_tools: vec![],
+            deny_tools: vec![],
+            auto_tools: vec![],
+            timeout_ms: 20_000,
+        };
+        assert!(guard_virtual_mouse_ext_call("windows-mcp", &winmcp_cfg, "click-tool", json!({"x": 1, "y": 2}), "s", true).is_err());
+        assert!(guard_virtual_mouse_ext_call("windows-mcp", &winmcp_cfg, "state-tool", json!({}), "s", true).is_ok());
     }
 }

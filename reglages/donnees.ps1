@@ -101,6 +101,8 @@ $Champs = @(
      Aide = 'cfg.aistudio_auto_approve.help' }
   @{ Fichier = 'easy'; Cle = 'rules.mcpConfigFiles'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.mcp_config_files.label'; Type = 'liste'; Requis = $false
      Aide = 'cfg.mcp_config_files.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.protectUserMouse'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.protect_user_mouse.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
+     Aide = 'cfg.protect_user_mouse.help' }
   @{ Fichier = 'easy'; Cle = 'rules.ocrExternalImages'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.ocr_ext_images.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
      Aide = 'cfg.ocr_ext_images.help' }
   @{ Fichier = 'easy'; Cle = 'rules.passExternalImages'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.pass_ext_images.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
