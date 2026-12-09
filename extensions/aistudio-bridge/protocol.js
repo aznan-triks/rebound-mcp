@@ -57,6 +57,74 @@
     return h.toString(16).padStart(8, '0');
   }
 
+  const AISTUDIO_META_TOOLS = [
+    {
+      name: 'aistudio_get_state',
+      description: 'Inspect current AI Studio runtime settings (active model, thinking level, temperature, output length, Google Search / URL Context / Code Execution / Function Calling toggles, context usage %).',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'aistudio_configure',
+      description: 'Dynamically change your own AI Studio settings for subsequent turns (model, thinking, thinkingBudget, temperature, outputLength or "max", googleSearch, urlContext, codeExecution, functionCalling).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          model: { type: 'string', description: 'Model name hint (e.g. "gemini 3 pro", "gemini 2.5 pro", "flash")' },
+          thinking: { type: 'string', enum: ['off', 'low', 'medium', 'high'], description: 'Thinking level' },
+          thinkingBudget: { type: 'integer', description: 'Optional thinking token budget (0..32768)' },
+          temperature: { type: 'number', description: 'Sampling temperature (0.0..2.0)' },
+          outputLength: { type: 'string', description: 'Max output tokens number or "max"' },
+          googleSearch: { type: 'boolean', description: 'Enable/disable Grounding with Google Search' },
+          urlContext: { type: 'boolean', description: 'Enable/disable URL Context' },
+          codeExecution: { type: 'boolean', description: 'Enable/disable Code Execution' },
+          functionCalling: { type: 'boolean', description: 'Enable/disable Native Function Calling' },
+        },
+      },
+    },
+    {
+      name: 'aistudio_apply_profile',
+      description: 'Apply a complete AI Studio Run Settings preset profile in one call.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          profile: { type: 'string', enum: ['architect', 'deep_code', 'fast_exec', 'debug_audit', 'multimodal'], description: 'Target profile id' },
+        },
+        required: ['profile'],
+      },
+    },
+    {
+      name: 'aistudio_branch_handoff',
+      description: 'Open a fresh AI Studio tab pre-seeded with a clean context handoff summary (recommended when context >60% full or changing phase).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          summary: { type: 'string', description: 'Optional concise progress summary to include in the handoff' },
+          nextSteps: { type: 'string', description: 'Optional next steps for the fresh tab' },
+        },
+      },
+    },
+    {
+      name: 'aistudio_spawn_swarm',
+      description: 'Launch parallel AI Studio worker tabs (with optional isolated Git worktrees and Compare review tab) to divide independent subtasks.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          goal: { type: 'string', description: 'Overall goal shared by all swarm workers' },
+          tasks: { type: 'array', items: { type: 'string' }, description: '2 to 5 independent worker tasks' },
+          useWorktrees: { type: 'boolean', description: 'Isolate each worker in its own Git worktree (default true)' },
+          openCompare: { type: 'boolean', description: 'Open a Compare review tab (default true)' },
+        },
+        required: ['tasks'],
+      },
+    },
+  ];
+
+  const AISTUDIO_META_TOOL_NAMES = new Set(AISTUDIO_META_TOOLS.map(t => t.name));
+
+  function isAiStudioMetaTool(toolName) {
+    return AISTUDIO_META_TOOL_NAMES.has(String(toolName || '').trim());
+  }
+
   function isWriteTool(toolName) {
     return WRITE_TOOLS.has(String(toolName || '').trim());
   }
@@ -572,6 +640,12 @@
       }
     }
 
+    lines.push('', '## AI Studio self-control tools (dynamic runtime)');
+    lines.push('You can dynamically inspect and adapt AI Studio itself (model, thinking, temperature, output length, Google Search, URL Context, Code Execution, profiles, clean branch handoff, or parallel Swarm tabs) using the same <rebound_call> JSON syntax whenever the task requires it (for example: enable googleSearch/urlContext for up-to-date docs, switch to fast_exec for quick edits, deep_code for multi-file refactors, debug_audit with codeExecution for tricky bugs, set outputLength:"max" before large outputs, or branch when context >60%):');
+    for (const mt of AISTUDIO_META_TOOLS) {
+      lines.push(compactToolLine(mt));
+    }
+
     lines.push('', '## Available tools (* = required)');
     for (const group of toolSignatures.values()) {
       if (toolSignatures.size > 1) {
@@ -987,12 +1061,42 @@
     return out;
   }
 
+  function formatStateMetaTag(stateMeta) {
+    if (!stateMeta || typeof stateMeta !== 'object') return '';
+    const attrs = [];
+    const pushAttr = (k, v) => {
+      if (v === undefined || v === null || v === '') return;
+      attrs.push(`${k}="${String(v).replace(/"/g, "'")}"`);
+    };
+    pushAttr('model', stateMeta.model);
+    pushAttr('profile', stateMeta.profile);
+    pushAttr('thinking', stateMeta.thinkingLevel);
+    if (typeof stateMeta.temperature === 'number') pushAttr('temp', stateMeta.temperature);
+    if (Number(stateMeta.outputLength) > 0) {
+      pushAttr('output', stateMeta.outputMax ? `${stateMeta.outputLength}/${stateMeta.outputMax}` : stateMeta.outputLength);
+    }
+    if (stateMeta.tools && typeof stateMeta.tools === 'object') {
+      const enabledTools = Object.entries(stateMeta.tools)
+        .filter(([, v]) => v === true)
+        .map(([k]) => k);
+      if (enabledTools.length) pushAttr('tools_on', enabledTools.join(','));
+    }
+    if (stateMeta.context && Number(stateMeta.context.used) > 0) {
+      pushAttr('context', `${stateMeta.context.used}/${stateMeta.context.limit} (${stateMeta.context.pct}%)`);
+    }
+    if (stateMeta.surface) pushAttr('surface', stateMeta.surface);
+    if (!attrs.length) return '';
+    return `<aistudio_state ${attrs.join(' ')} />`;
+  }
+
   function formatToolResults(results, opts) {
     const list = Array.isArray(results) ? results : [];
     const explicitMaxPer = opts && opts.maxCharsPerResult ? Number(opts.maxCharsPerResult) : 0;
     const maxTotal = (opts && opts.maxTotalChars) || 220000;
     const parts = ['<rebound_results>'];
-    let budget = maxTotal - 120;
+    const stateTag = formatStateMetaTag(opts && opts.stateMeta);
+    if (stateTag) parts.push(stateTag);
+    let budget = maxTotal - 120 - stateTag.length;
 
     for (let i = 0; i < list.length; i++) {
       const r = list[i];
@@ -1112,6 +1216,9 @@
         }
       }
     }
+    for (const mt of AISTUDIO_META_TOOLS) {
+      if (!byName.has(mt.name)) byName.set(mt.name, mt);
+    }
     return toGeminiFunctionDeclarations([...byName.values()], { projectNames });
   }
 
@@ -1137,6 +1244,9 @@
   return {
     MARKER_START,
     MARKER_END,
+    AISTUDIO_META_TOOLS,
+    isAiStudioMetaTool,
+    formatStateMetaTag,
     fnv1aHex,
     isWriteTool,
     supportsIdempotencyKey,

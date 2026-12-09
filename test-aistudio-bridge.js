@@ -620,7 +620,7 @@ function freePort() {
       buildFiles.length === 1 && buildFiles[0].path === 'src/App.tsx' &&
       surfBuild === 'build' && surfLive === 'live' && surfCmp === 'compare' &&
       liveTrig && liveTrig.command === 'run tests now' &&
-      multiDecls.length === 2 && multiDecls[0].parameters.properties.project.enum.length === 2 &&
+      multiDecls.length === 2 + P.AISTUDIO_META_TOOLS.length && multiDecls[0].parameters.properties.project.enum.length === 2 &&
       swarmPrompt.includes('rebound-swarm-w1') && comparePrompt.includes('merge verdict'),
     JSON.stringify({ thinkErr, thinkSubErr, thinkMaxTok, thinkSmooth, clampMax, clamp8k, telJson, telStream, domCnt, healthWarn, healthCrit, nativeCall, buildFiles })
   );
@@ -794,6 +794,170 @@ function freePort() {
   } finally {
     srv.kill();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3.26.0: Auto-Continue smart wait ([REBOUND_WAIT:Ns], async cues, progressive backoff, pill countdown)
+  {
+    const wTag = AC.parseWaitDirective('Build launched. Will check output shortly. [REBOUND_WAIT:45s]');
+    ok('parseWaitDirective parses [REBOUND_WAIT:45s]', wTag && wTag.waitSeconds === 45 && wTag.source === 'protocol_tag', JSON.stringify(wTag));
+
+    const wMin = AC.parseWaitDirective('Deep research running [REBOUND_WAIT:2m]');
+    ok('parseWaitDirective parses minute unit [REBOUND_WAIT:2m]', wMin && wMin.waitSeconds === 120, JSON.stringify(wMin));
+
+    const wQuoted = AC.parseWaitDirective('Remember you can use `[REBOUND_WAIT:30s]` if needed.');
+    ok('parseWaitDirective ignores backtick-quoted examples', wQuoted === null, JSON.stringify(wQuoted));
+
+    const asyncFr = AC.detectAsyncProcessWaitCue('La g\u00e9n\u00e9ration est lanc\u00e9e, il faudra v\u00e9rifier plus tard quand ce sera termin\u00e9.', { defaultSec: 20, streak: 0, backoffEnabled: true });
+    const asyncFr2 = AC.detectAsyncProcessWaitCue('La g\u00e9n\u00e9ration est toujours en cours, pas encore termin\u00e9e.', { defaultSec: 20, streak: 2, backoffEnabled: true });
+    ok(
+      'detectAsyncProcessWaitCue detects French check-later / in-progress cues and applies progressive backoff',
+      asyncFr && asyncFr.waitSeconds === 20 && asyncFr2 && asyncFr2.waitSeconds === 45,
+      JSON.stringify({ asyncFr, asyncFr2 })
+    );
+
+    const asyncDur = AC.detectAsyncProcessWaitCue('Please check back in 35 seconds once the render finishes.');
+    ok('detectAsyncProcessWaitCue honors explicit wait duration in text', asyncDur && asyncDur.waitSeconds === 35, JSON.stringify(asyncDur));
+
+    const dWait = AC.classifyTurnState(
+      { isGenerating: false, hasConfirmButton: true, lastTurnText: 'G\u00e9n\u00e9ration lanc\u00e9e. Il va falloir v\u00e9rifier plus tard.' },
+      { continueMode: 'until_done', asyncWaitDefaultSec: 25, asyncWaitStreak: 0, backoffEnabled: true }
+    );
+    ok(
+      'classifyTurnState attaches delaySec even when confirm button is visible if async process is running',
+      dWait.action === 'click_confirm' && dWait.delaySec === 25 && dWait.isAsyncWait === true,
+      JSON.stringify(dWait)
+    );
+
+    const dMin = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: '\u00c9tape 1 termin\u00e9e, je passe \u00e0 la suite.' },
+      { continueMode: 'until_done', minDelaySec: 12 }
+    );
+    ok('classifyTurnState honors configurable minDelaySec', dMin.action === 'send_prompt' && dMin.delaySec === 12, JSON.stringify(dMin));
+
+    const pillWait = AC.formatPillSummary({ enabled: true, status: 'cooldown', delayUntil: Date.now() + 18500, consecutiveCount: 2, maxConsecutive: 8 });
+    ok('formatPillSummary renders Wait Ns countdown badge', /^Wait \d+s$/.test(pillWait.shortState), JSON.stringify(pillWait));
+
+    // 3.26.0 audit hardening: FR cues, mcp_busy -> smart wait escalation, conversation scope isolation, stop/busy false-positive guards, square UI CSS
+    ok(
+      'hasExplicitContinueCue catches broadened FR cutoff & release phrases',
+      AC.hasExplicitContinueCue("J'ai atteint la limite d'appels, on reprend juste apr\u00e8s.") &&
+        AC.hasExplicitContinueCue('Il reste \u00e0 mettre \u00e0 jour le changelog et finaliser la release.') &&
+        AC.hasExplicitContinueCue('Reste \u00e0 commiter, pousser, reconstruire et tester la version.') &&
+        AC.hasExplicitContinueCue('Reste \u00e0 publier v3.26.0.'),
+      'FR continue cue check'
+    );
+
+    const busyShort = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: 'Build en cours...', groundTruth: { connectedServers: 1, runningJobs: 1, activeCalls: 0 } },
+      { continueMode: 'until_done', mcpBusyElapsedMs: 4000, asyncWaitDefaultSec: 20 }
+    );
+    const busyLong = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: 'Build toujours actif.', groundTruth: { connectedServers: 1, runningJobs: 1, activeCalls: 0 } },
+      { continueMode: 'until_done', mcpBusyElapsedMs: 22000, asyncWaitDefaultSec: 20, asyncWaitStreak: 1, backoffEnabled: true }
+    );
+    ok(
+      'classifyTurnState waits briefly on mcp_busy then escalates to smart wait with progressive backoff',
+      busyShort.state === 'mcp_busy' && busyShort.action === 'wait' &&
+        busyLong.action === 'send_prompt' && busyLong.delaySec === 30 && busyLong.isAsyncWait === true &&
+        String(busyLong.delayReason || '').includes('mcp_busy_wait'),
+      JSON.stringify({ busyShort, busyLong })
+    );
+
+    const emptyWithPlan = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: '', groundTruth: { connectedServers: 1, hasPlan: true, totalSteps: 3, remainingSteps: 2, blockedSteps: 0 } },
+      { continueMode: 'until_done' }
+    );
+    ok(
+      'classifyTurnState stays idle on empty chat even when another project has an active plan',
+      emptyWithPlan.state === 'idle' && emptyWithPlan.action === 'wait',
+      JSON.stringify(emptyWithPlan)
+    );
+
+    ok(
+      'conversation scope helpers allow new-chat transitions and block cross-conversation switches',
+      AC.isSameConversationUrl('https://gemini.google.com/app', 'https://gemini.google.com/app/abc123') === true &&
+        AC.isSameConversationUrl('https://gemini.google.com/gem/mygem', 'https://gemini.google.com/gem/mygem/chat9') === true &&
+        AC.isSameConversationUrl('https://gemini.google.com/app/abc123', 'https://gemini.google.com/app/def456') === false &&
+        AC.isSameConversationUrl('https://gemini.google.com/app/abc123', 'https://gemini.google.com/app') === false,
+      'conversation scope check'
+    );
+
+    const acSrc = fs.readFileSync(path.join(ROOT, 'extensions/aistudio-bridge/autocontinue.js'), 'utf8');
+    const cssSrc = fs.readFileSync(path.join(ROOT, 'interface/app.css'), 'utf8');
+    ok(
+      'autocontinue.js guards stop/busy false positives & pauses on conversation switch',
+      acSrc.includes('guardConversationScope') &&
+        acSrc.includes('Paused: switched conversation') &&
+        acSrc.includes('lastTurnHasActions') &&
+        !acSrc.includes("svg rect')"),
+      'autocontinue.js source guards'
+    );
+    ok(
+      'app.css keeps #brand-version visible on small square windows and keeps geo-square .studio-topbar single-row',
+      !cssSrc.includes('.brand-version { display: none; }') &&
+        cssSrc.includes('body.geo-square .studio-topbar {') &&
+        cssSrc.includes('flex-direction: row;') &&
+        cssSrc.includes('.barre-statut-pill #barre-tunnel-txt { display: none; }'),
+      'app.css small-square layout guards'
+    );
+  }
+
+  // 3.26.0: AI Studio self-control meta-tools & live <aistudio_state /> metadata injection
+  {
+    ok(
+      'protocol exposes all 5 AI Studio self-control meta-tools',
+      Array.isArray(P.AISTUDIO_META_TOOLS) &&
+        P.AISTUDIO_META_TOOLS.length === 5 &&
+        P.isAiStudioMetaTool('aistudio_get_state') &&
+        P.isAiStudioMetaTool('aistudio_configure') &&
+        P.isAiStudioMetaTool('aistudio_apply_profile') &&
+        P.isAiStudioMetaTool('aistudio_branch_handoff') &&
+        P.isAiStudioMetaTool('aistudio_spawn_swarm') &&
+        !P.isAiStudioMetaTool('read_file')
+    );
+
+    const sys = P.buildSystemInstructions({
+      projects: [{ id: 'p1', name: 'demo', folder: 'D:/demo', enabled: true, connected: true }],
+      toolsByProject: { p1: [{ name: 'read_file', description: 'Read file', inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }] },
+    });
+    ok(
+      'buildSystemInstructions documents AI Studio self-control meta-tools',
+      sys.includes('## AI Studio self-control tools') && sys.includes('aistudio_configure') && sys.includes('aistudio_spawn_swarm')
+    );
+
+    const fcDecls = P.buildGeminiFunctionDeclarationsForProjects(
+      [{ id: 'p1', name: 'demo', enabled: true, connected: true }],
+      { p1: [{ name: 'read_file', description: 'Read file', inputSchema: { type: 'object', properties: { path: { type: 'string' } } } }] }
+    );
+    ok(
+      'buildGeminiFunctionDeclarationsForProjects includes AI Studio self-control meta-tools',
+      fcDecls.some(d => d.name === 'aistudio_configure') && fcDecls.some(d => d.name === 'aistudio_apply_profile')
+    );
+
+    const formattedWithMeta = P.formatToolResults(
+      [{ ok: true, tool: 'read_file', project: 'demo', ms: 12, text: 'hello' }],
+      {
+        stateMeta: {
+          model: 'gemini-3-pro',
+          profile: 'deep_code',
+          thinkingLevel: 'high',
+          temperature: 0.15,
+          outputLength: 65536,
+          outputMax: 65536,
+          tools: { googleSearch: true, codeExecution: false },
+          context: { used: 42000, limit: 1048576, pct: 4.0 },
+          surface: 'chat',
+        },
+      }
+    );
+    ok(
+      'formatToolResults injects live <aistudio_state ... /> metadata tag',
+      formattedWithMeta.includes('<aistudio_state ') &&
+        formattedWithMeta.includes('model="gemini-3-pro"') &&
+        formattedWithMeta.includes('tools_on="googleSearch"') &&
+        formattedWithMeta.includes('context="42000/1048576 (4%)"'),
+      formattedWithMeta.slice(0, 300)
+    );
   }
 
   console.log(results.join('\n'));

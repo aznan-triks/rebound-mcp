@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.26.0] - 2026-12-09
+
+### Added & Improved
+
+**Plain words**:
+- **Smart Auto-Continue Delay & Async Process Detection (`autocontinue.js`, `mcp.rs`, `server.js`)**:
+  - Added protocol tag `[REBOUND_WAIT:Ns]` / `[REBOUND_WAIT:Nm]` and automatic FR/EN detection of in-progress or check-later wording (*"check later"*, *"still running"*, *"en cours"*, explicit wait durations, ETAs) so Auto-Continue waits instead of tight-looping while an external/async process is still running.
+  - Added progressive backoff (`1x -> 1.5x -> 2.25x -> 3x -> 4x`, capped at 300 s), a live pill countdown (`Wait 20s`), a 1-click **Continue now** skip button in the drawer, and configurable **Delay before continue (s)**, **Async / check-later wait (s)**, and **Progressive backoff** controls.
+  - Hardened Gemini Web Auto-Continue reliability & multi-chat isolation: eliminated `findStopButton` / `isGenerating` false positives (`svg rect` on Send icons and stale `aria-busy`/progress bars in finished or earlier turns), broadened FR/EN cutoff & release phrases, escalated long-running `mcp_busy` states to the smart wait timer, and automatically paused Auto-Continue when switching to a different conversation (while preserving new-chat `/app -> /app/<id>` and `/gem/<g> -> /gem/<g>/<id>` transitions).
+- **Simultaneous Multi-Browser CDP Pool (Chrome + Brave + Edge + Vivaldi), Per-Browser Auto-Link & PID Deduplication (`rust/src/aistudio.rs`, `rust/src/ui.rs`, `interface/app.js`, `interface/textes.json`)**:
+  - Replaced the single-browser slot in `AiStudioManager` with a concurrent multi-browser pool keyed by process identity (`pid:<pid>` / `port:<port>`) with strict port + PID deduplication and awaited slot teardown before re-attaching, so Chrome and Brave stay linked simultaneously without duplicate process attachments.
+  - Added per-browser **Auto-link** checkboxes (`aistudio.autoLinkBrowsers`) with a background auto-link watcher and individual **Link / Unlink** buttons in *Integrate -> Google AI Studio & Gemini Web*.
+  - Hardened the Windows remote-debugging auto-approver for Brave (`Brave (AI Studio)` process normalization, broader FR/EN dialog/button patterns, 6-level UIA ancestor walk, keyboard fallback when `InvokePattern` is unavailable, and Debug log traces).
+- **Direct Update Actions in the Topbar & Small Square Window Ergonomics (`interface/index.html`, `interface/app.js`, `interface/app.css`, `interface/textes.json`)**:
+  - Added an inline **Update** / **Restart & install** action button (with live `%` progress) right next to the topbar version pill, plus a clickable version popover with **Install now**, **Download now**, **Check now**, **Release notes**, **Rollback**, **Update settings**, and an embedded live progress bar — all usable without leaving Studio or Projects.
+  - Improved small square window (`400–560 px` / `geo-square`) layout: kept `#brand-version` visible in compact form so the update popover stays reachable, compacted status pills instead of hiding them early, tightened the double topbar spacing, and kept `.studio-topbar` on a single compact row in `geo-square`.
+- **AI Studio Agent Auto-Pilot & Self-Configuration Meta-Tools (`extensions/aistudio-bridge/protocol.js`, `power.js`, `content.js`)**:
+  - Exposed 5 dynamic AI Studio self-control tools directly to the model (`aistudio_get_state`, `aistudio_configure`, `aistudio_apply_profile`, `aistudio_branch_handoff`, `aistudio_spawn_swarm`) in both `<rebound_call>` System Instructions and Native Function Calling schemas.
+  - Injected live `<aistudio_state ... />` runtime telemetry (active model, profile, thinking level, temperature, output length, enabled Google Search / URL Context / Code Execution / Function Calling tools, context usage %) into `<rebound_results>`.
+  - Enabled bounded **Agent Auto-Pilot** by default (per-tab toggle, max 3 self-config changes & 1 branch/swarm per turn, anti-oscillation Dynamic Thinking cooldown + automatic `MAX_TOKENS -> Max Output` recovery).
+
+**Technical**:
+- Updated `extensions/aistudio-bridge/autocontinue.js` (`AUTOCONTINUE_VERSION` `3.26.0`, `parseWaitDirective`, `detectAsyncProcessWaitCue`, `delaySec`/`isAsyncWait` in `classifyTurnState`, `cooldown` countdown state, drawer delay/async/backoff controls), `rust/src/mcp.rs`, and `server.js`.
+- Updated `rust/src/aistudio.rs` (`normalize_browser_family`, `endpoint_identity_key`, `deduplicate_cdp_endpoints`, `ConnectedBrowserInfo`, `BrowserConnSlot`, multi-browser `AiStudioManager`, `auto_link_browsers`, `ensure_auto_link_watcher`, `disconnect_browser`, hardened `build_windows_cdp_approver_script` & `spawn_cdp_prompt_auto_approver`), `rust/src/ui.rs` (`aistudio-prefs` `autoLinkBrowsers`, per-browser `aistudio-disconnect`), `interface/app.js`, and `interface/textes.json`.
+- Updated `interface/index.html`, `interface/app.js`, `interface/app.css`, and `interface/textes.json` (`.brand-upd-wrap`, `#btn-topbar-upd-install`, `#topbar-upd-pop`, `stayOnTab` install mode, topbar live progress).
+- Updated `extensions/aistudio-bridge/protocol.js` (`AISTUDIO_META_TOOLS`, `isAiStudioMetaTool`, `formatStateMetaTag`), `extensions/aistudio-bridge/power.js` (`readToggleState`, `readRunSettingsStateDom`, `configureAiStudioDom`), `extensions/aistudio-bridge/content.js` (`executeAiStudioMetaTool`, mixed MCP/meta-tool dispatch, `autoPilotEnabled` ON by default with oscillation guard), `extensions/aistudio-bridge/manifest.json`, `test-aistudio-bridge.js`, and Rust unit tests.
+
 ## [3.25.0] - 2026-12-09
 
 ### Added & Improved

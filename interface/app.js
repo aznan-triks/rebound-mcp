@@ -9029,7 +9029,32 @@ function formatBytesHuman(bytes) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function fermerMenuUpdateTopbar() {
+  const pop = $('#topbar-upd-pop');
+  const btn = $('#brand-version');
+  if (pop) pop.hidden = true;
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function basculerMenuUpdateTopbar(ev) {
+  if (ev) ev.stopPropagation();
+  const pop = $('#topbar-upd-pop');
+  const btn = $('#brand-version');
+  if (!pop || !btn) {
+    ouvrirSectionMisesAJour();
+    return;
+  }
+  const willOpen = pop.hidden;
+  if (typeof fermerMenuInstances === 'function') fermerMenuInstances();
+  pop.hidden = !willOpen;
+  btn.setAttribute('aria-expanded', String(willOpen));
+  if (willOpen && dernierUpdate) {
+    majAffichageUpdate(dernierUpdate);
+  }
+}
+
 function ouvrirSectionMisesAJour() {
+  fermerMenuUpdateTopbar();
   ouvrirOnglet('reglages');
   if (typeof selectSettingsCategory === 'function') {
     selectSettingsCategory('diagnostics', { clearSearch: true, scrollTop: false });
@@ -9043,50 +9068,72 @@ function ouvrirSectionMisesAJour() {
 
 function majProgressionUpdate(prog) {
   const box = $('#upd-progress');
-  if (!prog || !box) return;
+  const popProg = $('#topbar-upd-prog');
+  const quickBtn = $('#btn-topbar-upd-install');
+  if (!prog) return;
   const active = !!prog.active;
   const phase = prog.phase || 'idle';
   updInstalling = active || phase === 'restarting';
   majGlobalProgress();
   if (!active && phase === 'idle') {
-    box.hidden = true;
+    if (box) box.hidden = true;
+    if (popProg) popProg.hidden = true;
     return;
   }
-  box.hidden = false;
+  if (box) box.hidden = false;
+  if (popProg) popProg.hidden = false;
   const stepIdx = Number(prog.step || 0);
   const isErr = phase === 'error';
   const isDone = phase === 'done';
-  for (const el of box.querySelectorAll('[data-upd-step]')) {
-    const idx = Number(el.dataset.updStep);
-    el.classList.remove('done', 'active', 'err');
-    if (isDone) el.classList.add('done');
-    else if (isErr) {
-      if (idx < stepIdx) el.classList.add('done');
-      else if (idx === stepIdx) el.classList.add('err');
-    } else if (idx < stepIdx) {
-      el.classList.add('done');
-    } else if (idx === stepIdx) {
-      el.classList.add('active');
+  if (box) {
+    for (const el of box.querySelectorAll('[data-upd-step]')) {
+      const idx = Number(el.dataset.updStep);
+      el.classList.remove('done', 'active', 'err');
+      if (isDone) el.classList.add('done');
+      else if (isErr) {
+        if (idx < stepIdx) el.classList.add('done');
+        else if (idx === stepIdx) el.classList.add('err');
+      } else if (idx < stepIdx) {
+        el.classList.add('done');
+      } else if (idx === stepIdx) {
+        el.classList.add('active');
+      }
     }
   }
   const pct = Math.max(0, Math.min(100, Number(prog.percent || 0)));
   if ($('#upd-bar-fill')) $('#upd-bar-fill').style.width = `${pct}%`;
+  if ($('#topbar-upd-bar-fill')) $('#topbar-upd-bar-fill').style.width = `${pct}%`;
   if ($('#upd-bar-pct')) {
     $('#upd-bar-pct').textContent = prog.bytesTotal > 0 && phase === 'downloading'
       ? `${pct}% · ${formatBytesHuman(prog.bytesDownloaded)}/${formatBytesHuman(prog.bytesTotal)}`
       : `${pct}%`;
   }
+  let detailTxt = prog.error || prog.detail || '';
+  if (phase === 'downloading' && prog.speedBps > 0) {
+    detailTxt = `${detailTxt} (${formatBytesHuman(prog.speedBps)}/s)`;
+  }
+  if (phase === 'restarting') {
+    detailTxt = t('ui.upd.restarting', { ver: prog.targetVersion || '' });
+  }
   const detEl = $('#upd-progress-detail');
   if (detEl) {
-    let txt = prog.error || prog.detail || '';
-    if (phase === 'downloading' && prog.speedBps > 0) {
-      txt = `${txt} (${formatBytesHuman(prog.speedBps)}/s)`;
-    }
-    if (phase === 'restarting') {
-      txt = t('ui.upd.restarting', { ver: prog.targetVersion || '' });
-    }
-    detEl.textContent = txt;
+    detEl.textContent = detailTxt;
     detEl.classList.toggle('err', isErr);
+  }
+  const popTxt = $('#topbar-upd-prog-txt');
+  if (popTxt) {
+    popTxt.textContent = detailTxt ? `${pct}% · ${detailTxt}` : `${pct}%`;
+    popTxt.classList.toggle('err', isErr);
+  }
+  if (quickBtn && !quickBtn.hidden) {
+    if (active) {
+      quickBtn.disabled = true;
+      quickBtn.textContent = phase === 'restarting' ? '↻ …' : `${pct}%`;
+    } else {
+      quickBtn.disabled = false;
+      const staged = dernierUpdate && dernierUpdate.stagedVersion && dernierUpdate.stagedVersion === dernierUpdate.latestVersion;
+      quickBtn.textContent = t(staged ? 'ui.upd.install_ready' : 'ui.upd.quick_install');
+    }
   }
   if (phase === 'restarting' && !updRestartReconnecting) {
     updRestartReconnecting = true;
@@ -9160,6 +9207,44 @@ function majAffichageUpdate(upd) {
       bv.hidden = false;
     }
   }
+  const quickInst = $('#btn-topbar-upd-install');
+  if (quickInst) {
+    quickInst.hidden = !(avail && canSelf);
+    if (avail && canSelf && !updInstalling) {
+      quickInst.textContent = t(staged ? 'ui.upd.install_ready' : 'ui.upd.quick_install');
+      quickInst.title = t('ui.upd.banner', { latest: upd.latestVersion, current: curVer || '?' });
+    }
+  }
+  if ($('#topbar-upd-ver')) {
+    $('#topbar-upd-ver').textContent = avail ? `v${curVer || '?'} → v${upd.latestVersion}` : (curVer ? 'v' + curVer : '');
+  }
+  if ($('#topbar-upd-status')) {
+    $('#topbar-upd-status').textContent = upd.error ? upd.error
+      : staged ? t('ui.upd.staged_ready', { ver: upd.stagedVersion })
+      : avail ? t('ui.upd.available', { latest: upd.latestVersion })
+      : t('ui.upd.up_to_date', { ver: curVer || '?' });
+  }
+  if ($('#topbar-upd-warn')) {
+    const showWarnPop = avail && !canSelf && !!upd.selfUpdateReason;
+    $('#topbar-upd-warn').hidden = !showWarnPop;
+    if (showWarnPop) $('#topbar-upd-warn').textContent = t('ui.upd.cannot_self_update', { reason: upd.selfUpdateReason });
+  }
+  if ($('#btn-pop-upd-install')) {
+    $('#btn-pop-upd-install').hidden = !(avail && canSelf);
+    $('#btn-pop-upd-install').textContent = t(staged ? 'ui.upd.install_ready' : 'ui.upd.install');
+  }
+  if ($('#btn-pop-upd-stage')) {
+    $('#btn-pop-upd-stage').hidden = !(avail && canSelf && !staged);
+  }
+  if ($('#btn-pop-upd-notes')) {
+    $('#btn-pop-upd-notes').hidden = !upd.releaseUrl;
+    if (upd.releaseUrl) $('#btn-pop-upd-notes').href = upd.releaseUrl;
+  }
+  if ($('#btn-pop-upd-rollback')) {
+    const rbPop = upd.rollback && upd.rollback.available ? upd.rollback : null;
+    $('#btn-pop-upd-rollback').hidden = !rbPop;
+    if (rbPop) $('#btn-pop-upd-rollback').textContent = t('ui.upd.rollback_btn', { ver: rbPop.previousVersion });
+  }
   const okBanner = $('#bandeau-updated-ok');
   if (okBanner) {
     const showOk = !!upd.justUpdatedFrom && upd.justUpdatedFrom !== curVer && !updJustUpdatedDismissed;
@@ -9213,6 +9298,10 @@ function majAffichageUpdate(upd) {
     }
     metaEl.hidden = bits.length === 0;
     metaEl.textContent = bits.join(' · ');
+    if ($('#topbar-upd-meta')) {
+      $('#topbar-upd-meta').hidden = bits.length === 0;
+      $('#topbar-upd-meta').textContent = bits.join(' · ');
+    }
   }
   const warnEl = $('#upd-self-warn');
   if (warnEl) {
@@ -9313,11 +9402,12 @@ async function verifierMiseAJour(btn) {
   if (btn) btn.textContent = t('ui.upd.check') || orig;
 }
 
-async function installerMiseAJour(btn) {
+async function installerMiseAJour(btn, opts) {
+  const stayOnTab = Boolean(opts && opts.stayOnTab);
   const execInstall = async () => {
     await avecChargement(btn, async () => {
       try {
-        ouvrirSectionMisesAJour();
+        if (!stayOnTab) ouvrirSectionMisesAJour();
         toast(t('ui.upd.installing'));
         const r = await api('update/install', {});
         if (r && r.progress) majProgressionUpdate(r.progress);
@@ -9593,9 +9683,16 @@ async function ouvrirModalIntegrer() {
         return 'chrome://inspect/#remote-debugging';
       };
 
+      let currentAutoLink = [];
+
       const renderBrowserDiag = (st) => {
         const installed = Array.isArray(st.installedBrowsers) ? st.installedBrowsers : [];
         const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
+        const conns = Array.isArray(st.connectedBrowsers) ? st.connectedBrowsers : [];
+        if (Array.isArray(st.autoLinkBrowsers)) {
+          currentAutoLink = [...st.autoLinkBrowsers];
+        }
+        const autoLinkSet = new Set(currentAutoLink);
         const seenFam = new Set();
         const rows = [];
         for (const b of installed) {
@@ -9603,11 +9700,16 @@ async function ouvrirModalIntegrer() {
           if (!fam || seenFam.has(fam)) continue;
           seenFam.add(fam);
           const liveHit = det.find(d => normalizeBrowserFamily(d.browser) === fam);
+          const connHit = conns.find(c => normalizeBrowserFamily(c.family || c.browser) === fam && (c.connected || c.running));
           rows.push({
             name: b.name || fam,
             fam,
             ready: Boolean(liveHit),
-            port: liveHit ? liveHit.port : 0,
+            port: (connHit && connHit.cdpPort) || (liveHit ? liveHit.port : 0),
+            connected: Boolean(connHit && connHit.connected),
+            connPhase: connHit ? connHit.phase : '',
+            connTabs: connHit ? Number(connHit.attachedTabs || 0) : 0,
+            connKey: connHit ? connHit.key : '',
             inspectUrl: inspectUrlForBrowser(fam),
           });
         }
@@ -9615,11 +9717,16 @@ async function ouvrirModalIntegrer() {
           const fam = normalizeBrowserFamily(d.browser);
           if (fam && seenFam.has(fam)) continue;
           if (fam) seenFam.add(fam);
+          const connHit = conns.find(c => normalizeBrowserFamily(c.family || c.browser) === fam && (c.connected || c.running));
           rows.push({
             name: d.browser || 'Browser',
             fam: fam || 'chrome',
             ready: true,
             port: d.port || 0,
+            connected: Boolean(connHit && connHit.connected),
+            connPhase: connHit ? connHit.phase : '',
+            connTabs: connHit ? Number(connHit.attachedTabs || 0) : 0,
+            connKey: connHit ? connHit.key : '',
             inspectUrl: inspectUrlForBrowser(fam || 'chrome'),
           });
         }
@@ -9641,16 +9748,88 @@ async function ouvrirModalIntegrer() {
         for (const row of rows) {
           const line = Object.assign(document.createElement('div'), { className: 'aistudio-win-row' });
           const info = Object.assign(document.createElement('div'), { className: 'aistudio-win-info' });
-          const nameEl = Object.assign(document.createElement('strong'), { className: 'aistudio-win-title', textContent: row.name });
-          const badge = Object.assign(document.createElement('span'), {
-            className: 'aistudio-cdp-pill ' + (row.ready ? 'ready' : 'off'),
-            textContent: row.ready
-              ? t('ui.integrate.aistudio_cdp_ready') + (row.port ? ' :' + row.port : '')
-              : t('ui.integrate.aistudio_cdp_off'),
+          const alLbl = Object.assign(document.createElement('label'), {
+            className: 'perm-auto-lbl',
+            title: t('ui.integrate.aistudio_autolink_tip', { browser: row.name }),
           });
-          info.append(nameEl, badge);
+          const alCb = Object.assign(document.createElement('input'), {
+            type: 'checkbox',
+            checked: autoLinkSet.has(row.fam),
+          });
+          alCb.addEventListener('change', async () => {
+            const next = new Set(currentAutoLink);
+            if (alCb.checked) next.add(row.fam);
+            else next.delete(row.fam);
+            currentAutoLink = [...next];
+            try {
+              const r = await api('action', {
+                nom: 'aistudio-prefs',
+                browser: bSel.value || 'auto',
+                persistent: !!pCb.checked,
+                autoApproveCdpPrompt: !!aaCb.checked,
+                autoLinkBrowsers: currentAutoLink,
+              });
+              if (r && r.status) paintStatus(r.status);
+              if (alCb.checked && row.ready && !row.connected) {
+                const cr = await api('action', {
+                  nom: 'aistudio-connect',
+                  browser: row.fam,
+                  autoOpen: false,
+                  persistent: true,
+                  autoApproveCdpPrompt: !!aaCb.checked,
+                });
+                if (cr && cr.status) paintStatus(cr.status);
+              }
+            } catch { /* ignore */ }
+          });
+          const nameEl = Object.assign(document.createElement('strong'), { className: 'aistudio-win-title', textContent: row.name });
+          alLbl.append(alCb, nameEl);
+          const badge = Object.assign(document.createElement('span'), {
+            className: 'aistudio-cdp-pill ' + (row.connected ? 'ready' : (row.ready ? 'ready' : 'off')),
+            textContent: row.connected
+              ? t('ui.integrate.aistudio_browser_linked', { tabs: String(row.connTabs) })
+              : row.ready
+                ? t('ui.integrate.aistudio_cdp_ready') + (row.port ? ' :' + row.port : '')
+                : t('ui.integrate.aistudio_cdp_off'),
+          });
+          info.append(alLbl, badge);
           line.append(info);
-          if (!row.ready) {
+          if (row.connected) {
+            const bDiscOne = Object.assign(document.createElement('button'), {
+              type: 'button',
+              className: 'mini-btn',
+              textContent: t('ui.integrate.aistudio_disconnect_one'),
+            });
+            bDiscOne.addEventListener('click', async () => {
+              bDiscOne.disabled = true;
+              try {
+                const r = await api('action', { nom: 'aistudio-disconnect', browser: row.connKey || row.fam });
+                if (r && r.status) paintStatus(r.status);
+              } finally { bDiscOne.disabled = false; }
+            });
+            line.append(bDiscOne);
+          } else if (row.ready) {
+            const bConnOne = Object.assign(document.createElement('button'), {
+              type: 'button',
+              className: 'mini-btn principal',
+              textContent: t('ui.integrate.aistudio_connect_one'),
+            });
+            bConnOne.addEventListener('click', async () => {
+              bConnOne.disabled = true;
+              try {
+                const r = await api('action', {
+                  nom: 'aistudio-connect',
+                  browser: row.fam,
+                  autoOpen: false,
+                  persistent: !!pCb.checked || autoLinkSet.has(row.fam),
+                  autoApproveCdpPrompt: !!aaCb.checked,
+                });
+                if (r && r.status) paintStatus(r.status);
+                if (r && !r.ok) toast((r && r.error) || 'Connection failed', true);
+              } finally { bConnOne.disabled = false; }
+            });
+            line.append(bConnOne);
+          } else {
             hasInactive = true;
             const urlCode = Object.assign(document.createElement('code'), {
               className: 'aistudio-inspect-url',
@@ -9666,12 +9845,10 @@ async function ouvrirModalIntegrer() {
           }
           dDiag.append(line);
         }
-        if (hasInactive) {
-          dDiag.append(Object.assign(document.createElement('p'), {
-            className: 'aide doux aistudio-win-note',
-            textContent: t('ui.integrate.aistudio_diag_help'),
-          }));
-        }
+        dDiag.append(Object.assign(document.createElement('p'), {
+          className: 'aide doux aistudio-win-note',
+          textContent: hasInactive ? t('ui.integrate.aistudio_diag_help') : t('ui.integrate.aistudio_autolink_help'),
+        }));
       };
 
       const renderAttachedTabs = (st) => {
@@ -9700,7 +9877,7 @@ async function ouvrirModalIntegrer() {
           const chip = Object.assign(document.createElement('span'), { className: 'aistudio-tab-chip' });
           const kind = Object.assign(document.createElement('span'), {
             className: 'aistudio-win-prof ' + (isGemini ? 'gemini' : 'aistudio'),
-            textContent: isGemini ? 'Gemini Web' : 'AI Studio',
+            textContent: (tab.browser ? tab.browser + ' · ' : '') + (isGemini ? 'Gemini Web' : 'AI Studio'),
           });
           const ttl = Object.assign(document.createElement('span'), {
             className: 'aistudio-win-title',
@@ -9821,6 +9998,7 @@ async function ouvrirModalIntegrer() {
           browser: bSel.value || 'auto',
           persistent: !!pCb.checked,
           autoApproveCdpPrompt: !!aaCb.checked,
+          autoLinkBrowsers: currentAutoLink,
         }).catch(() => {});
       };
       bSel.addEventListener('change', savePrefsOnly);
@@ -11839,13 +12017,29 @@ async function chargerConfig() {
       sauverPrefs({ dismissedUpdate: updateDismissedVer });
       if ($('#bandeau-update')) $('#bandeau-update').hidden = true;
     });
-    $('#brand-version')?.addEventListener('click', ouvrirSectionMisesAJour);
+    $('#brand-version')?.addEventListener('click', basculerMenuUpdateTopbar);
+    $('#btn-topbar-upd-install')?.addEventListener('click', ev => {
+      ev.stopPropagation();
+      installerMiseAJour(ev.currentTarget, { stayOnTab: true });
+    });
+    $('#btn-pop-upd-install')?.addEventListener('click', ev => installerMiseAJour(ev.currentTarget, { stayOnTab: true }));
+    $('#btn-pop-upd-stage')?.addEventListener('click', ev => preTelechargerMiseAJour(ev.currentTarget));
+    $('#btn-pop-upd-check')?.addEventListener('click', ev => verifierMiseAJour(ev.currentTarget));
+    $('#btn-pop-upd-rollback')?.addEventListener('click', ev => rollbackMiseAJour(ev.currentTarget));
+    $('#btn-pop-upd-settings')?.addEventListener('click', ouvrirSectionMisesAJour);
+    document.addEventListener('click', ev => {
+      const wrap = $('#brand-upd-wrap');
+      if (wrap && !wrap.contains(ev.target)) fermerMenuUpdateTopbar();
+    });
+    document.addEventListener('keydown', ev => {
+      if (ev.key === 'Escape') fermerMenuUpdateTopbar();
+    });
     $('#btn-update-details')?.addEventListener('click', ouvrirSectionMisesAJour);
     $('#btn-updated-ok-close')?.addEventListener('click', () => {
       updJustUpdatedDismissed = true;
       if ($('#bandeau-updated-ok')) $('#bandeau-updated-ok').hidden = true;
     });
-    $('#btn-update-install')?.addEventListener('click', ev => installerMiseAJour(ev.currentTarget));
+    $('#btn-update-install')?.addEventListener('click', ev => installerMiseAJour(ev.currentTarget, { stayOnTab: true }));
     $('#btn-upd-install')?.addEventListener('click', ev => installerMiseAJour(ev.currentTarget));
     $('#btn-upd-stage')?.addEventListener('click', ev => preTelechargerMiseAJour(ev.currentTarget));
     $('#btn-upd-rollback')?.addEventListener('click', ev => rollbackMiseAJour(ev.currentTarget));

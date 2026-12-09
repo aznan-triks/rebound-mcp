@@ -69,7 +69,9 @@
   let consecutiveSmoothTurns = 0;
   let activeProfileId = '';
   let currentThinkingLevel = 'medium';
-  let dynamicThinkingEnabled = false;
+  let autoPilotEnabled = true;
+  let dynamicThinkingEnabled = true;
+  let lastAutoThinkingTurn = -99;
   let lastOutputLength = 0;
   let liveTelemetry = { promptTokens: 0, outputTokens: 0, thoughtsTokens: 0, totalTokens: 0, contextWindow: 1048576, finishReason: '', model: '' };
   let lastReportedTelemetryAt = 0;
@@ -90,6 +92,7 @@
   const PRESET_SEL_STORAGE_KEY = 'rebound_aistudio_preset_projects_v1';
   const PRESET_SEL_TAB_KEY = 'rebound_aistudio_tab_preset_v1';
   const PROFILE_TAB_KEY = 'rebound_aistudio_tab_profile_v1';
+  const AUTOPILOT_TAB_KEY = 'rebound_aistudio_tab_autopilot_v1';
   let selectedProjectIds = null; // null = default to all connected; Set<string> = explicit user subset
   let userClearedSelection = false;
 
@@ -110,6 +113,14 @@
         activeProfileId = savedProf;
         const pObj = PWR && typeof PWR.getAgentProfile === 'function' ? PWR.getAgentProfile(savedProf) : null;
         if (pObj && pObj.thinking) currentThinkingLevel = pObj.thinking;
+      }
+      const savedAutoPilot = sessionStorage.getItem(AUTOPILOT_TAB_KEY);
+      if (savedAutoPilot === '0') {
+        autoPilotEnabled = false;
+        dynamicThinkingEnabled = false;
+      } else if (savedAutoPilot === '1') {
+        autoPilotEnabled = true;
+        dynamicThinkingEnabled = true;
       }
     } catch {
       // ignore storage restrictions
@@ -1542,6 +1553,149 @@
     });
   }
 
+  function getLiveAiStudioStateMeta() {
+    if (PWR && typeof PWR.readRunSettingsStateDom === 'function') {
+      return PWR.readRunSettingsStateDom(document, {
+        model: liveTelemetry.model,
+        activeProfileId,
+        currentThinkingLevel,
+        lastOutputLength,
+        totalTokens: liveTelemetry.totalTokens,
+        contextWindow: liveTelemetry.contextWindow,
+        finishReason: liveTelemetry.finishReason,
+        autoPilotEnabled,
+      });
+    }
+    return {
+      model: liveTelemetry.model || 'unknown',
+      profile: activeProfileId,
+      thinkingLevel: currentThinkingLevel,
+      outputLength: lastOutputLength,
+      context: {
+        used: liveTelemetry.totalTokens || 0,
+        limit: liveTelemetry.contextWindow || 1048576,
+        pct: liveTelemetry.totalTokens ? Math.round((liveTelemetry.totalTokens / (liveTelemetry.contextWindow || 1048576)) * 1000) / 10 : 0,
+      },
+      autoPilot: autoPilotEnabled,
+    };
+  }
+
+  async function executeAiStudioMetaTool(call, budgetState) {
+    const t0 = Date.now();
+    const tool = String((call && call.tool) || '').trim();
+    const args = (call && call.arguments && typeof call.arguments === 'object') ? call.arguments : {};
+    const makeRes = (ok, text, error) => ({
+      ok: Boolean(ok),
+      tool,
+      project: 'aistudio',
+      ms: Date.now() - t0,
+      text: ok ? String(text || '') : '',
+      error: ok ? '' : String(error || 'AI Studio meta-tool error'),
+    });
+
+    if (tool === 'aistudio_get_state') {
+      const st = getLiveAiStudioStateMeta();
+      return makeRes(true, JSON.stringify(st, null, 2));
+    }
+
+    if (!autoPilotEnabled) {
+      return makeRes(false, '', 'Agent Auto-Pilot is disabled in the AI Studio Power Suite drawer. Ask the user to enable Auto-Pilot to allow self-reconfiguration.');
+    }
+
+    if (tool === 'aistudio_configure') {
+      if (budgetState.configChanges >= 3) {
+        return makeRes(false, '', 'Per-turn self-configuration limit reached (max 3 per turn).');
+      }
+      if (!PWR || typeof PWR.configureAiStudioDom !== 'function') {
+        return makeRes(false, '', 'AI Studio Power Suite DOM controller unavailable.');
+      }
+      budgetState.configChanges += 1;
+      const res = await PWR.configureAiStudioDom(document, args);
+      if (res.thinkingLevel) currentThinkingLevel = res.thinkingLevel;
+      if (res.outputLength) lastOutputLength = res.outputLength;
+      const liveSt = getLiveAiStudioStateMeta();
+      const summary = res.applied.length ? res.applied.join(', ') : 'no changes applied';
+      addLog({ kind: 'info', label: `Agent self-config: ${summary}`, ok: res.ok });
+      renderUI();
+      return makeRes(
+        res.ok,
+        JSON.stringify({ applied: res.applied, skipped: res.skipped, state: liveSt }, null, 2),
+        res.ok ? '' : `Could not apply requested settings (skipped: ${res.skipped.join(', ')})`
+      );
+    }
+
+    if (tool === 'aistudio_apply_profile') {
+      if (budgetState.configChanges >= 3) {
+        return makeRes(false, '', 'Per-turn self-configuration limit reached (max 3 per turn).');
+      }
+      const profileId = String(args.profile || '').trim();
+      if (!profileId) return makeRes(false, '', 'Missing required "profile" argument.');
+      budgetState.configChanges += 1;
+      const ok = await applyAgentProfile(profileId);
+      const liveSt = getLiveAiStudioStateMeta();
+      return makeRes(
+        ok,
+        JSON.stringify({ profile: activeProfileId || profileId, state: liveSt }, null, 2),
+        ok ? '' : `Unknown or unapplicable profile "${profileId}".`
+      );
+    }
+
+    if (tool === 'aistudio_branch_handoff') {
+      if (budgetState.tabActions >= 1) {
+        return makeRes(false, '', 'Only 1 branch/swarm tab action is allowed per turn.');
+      }
+      budgetState.tabActions += 1;
+      const turns = findModelTurns();
+      const lastText = turns.length ? extractCleanTurnText(turns[turns.length - 1]) : '';
+      const bundle = getTargetInstructionBundle();
+      const customBlocks = [];
+      if (args.summary) customBlocks.push(`## Agent handoff summary\n${String(args.summary).trim()}`);
+      if (args.nextSteps) customBlocks.push(`## Next steps\n${String(args.nextSteps).trim()}`);
+      const basePrompt = PWR && typeof PWR.buildHandoffPrompt === 'function'
+        ? PWR.buildHandoffPrompt({
+            projects: bundle.projects,
+            activityLog,
+            lastModelText: lastText,
+            telemetry: liveTelemetry,
+          })
+        : '';
+      const prompt = customBlocks.length ? `${customBlocks.join('\n\n')}\n\n${basePrompt}` : basePrompt;
+      const resp = await sendBg({ type: 'OPEN_HANDOFF_TAB', prompt });
+      if (resp && resp.ok) {
+        addLog({ kind: 'info', label: 'Agent branched clean handoff tab', ok: true });
+        return makeRes(true, 'Opened a fresh AI Studio handoff tab with your summary and next steps.');
+      }
+      return makeRes(false, '', (resp && resp.error) || 'OPEN_HANDOFF_TAB requires Direct CDP mode.');
+    }
+
+    if (tool === 'aistudio_spawn_swarm') {
+      if (budgetState.tabActions >= 1) {
+        return makeRes(false, '', 'Only 1 branch/swarm tab action is allowed per turn.');
+      }
+      const rawTasks = Array.isArray(args.tasks) ? args.tasks.map(s => String(s || '').trim()).filter(Boolean) : [];
+      if (!rawTasks.length) {
+        return makeRes(false, '', 'Missing required non-empty "tasks" array.');
+      }
+      budgetState.tabActions += 1;
+      const defaultProj = resolveDefaultProjectName();
+      const resp = await sendBg({
+        type: 'SPAWN_SWARM',
+        project: defaultProj || '',
+        goal: String(args.goal || '').trim(),
+        tasks: rawTasks.slice(0, 5),
+        useWorktrees: args.useWorktrees !== false,
+        openCompare: args.openCompare !== false,
+      });
+      if (resp && resp.ok) {
+        addLog({ kind: 'info', label: `Agent launched Swarm (${rawTasks.slice(0, 5).length} workers)`, ok: true });
+        return makeRes(true, JSON.stringify(resp.result || { ok: true, count: rawTasks.slice(0, 5).length }, null, 2));
+      }
+      return makeRes(false, '', (resp && resp.error) || 'SPAWN_SWARM requires Direct CDP mode.');
+    }
+
+    return makeRes(false, '', `Unknown AI Studio meta-tool: ${tool}`);
+  }
+
   async function executeAndReply(calls, turnId, turnSig) {
     if (!isOwnerActive() || executing) return;
     executing = true;
@@ -1562,7 +1716,28 @@
         sendBg({ type: 'SET_CHAT_TITLE', title: chatTitle, project: defaultProj || undefined }).catch(() => {});
       }
 
-      const resp = await sendBg({ type: 'EXECUTE_CALLS', calls: routedCalls, turnId });
+      const isMeta = c => Boolean(c && c.valid && typeof P.isAiStudioMetaTool === 'function' && P.isAiStudioMetaTool(c.tool));
+      const mcpCalls = [];
+      const mcpPositions = [];
+      const orderedResults = new Array(routedCalls.length);
+      const metaBudget = { configChanges: 0, tabActions: 0 };
+      let hasMetaCalls = false;
+
+      for (let i = 0; i < routedCalls.length; i++) {
+        const c = routedCalls[i];
+        if (isMeta(c)) {
+          hasMetaCalls = true;
+          orderedResults[i] = await executeAiStudioMetaTool(c, metaBudget);
+        } else {
+          mcpPositions.push(i);
+          mcpCalls.push(c);
+        }
+      }
+
+      let resp = { ok: true, results: [], formatted: '', images: [] };
+      if (mcpCalls.length) {
+        resp = await sendBg({ type: 'EXECUTE_CALLS', calls: mcpCalls, turnId });
+      }
       if (!isOwnerActive()) return;
       if (aborted) {
         addLog({ kind: 'info', label: 'Stopped by user before replying', ok: false });
@@ -1574,7 +1749,11 @@
         return;
       }
 
-      const resultsList = resp.results || [];
+      const mcpResList = resp.results || [];
+      for (let k = 0; k < mcpPositions.length; k++) {
+        orderedResults[mcpPositions[k]] = mcpResList[k] || { ok: false, tool: mcpCalls[k]?.tool || 'unknown', error: 'Missing tool result' };
+      }
+      const resultsList = orderedResults.filter(Boolean);
       let hadError = false;
       let hadSubError = false;
       for (const r of resultsList) {
@@ -1600,7 +1779,8 @@
       } else {
         consecutiveSmoothTurns += 1;
       }
-      if (dynamicThinkingEnabled && PWR && typeof PWR.suggestThinkingLevel === 'function') {
+      const selfAdjustedThinking = hasMetaCalls && routedCalls.some(c => c && (c.tool === 'aistudio_configure' || c.tool === 'aistudio_apply_profile'));
+      if ((dynamicThinkingEnabled || autoPilotEnabled) && !selfAdjustedThinking && PWR && typeof PWR.suggestThinkingLevel === 'function') {
         const suggestion = PWR.suggestThinkingLevel({
           currentLevel: currentThinkingLevel,
           hadToolError: hadError,
@@ -1616,11 +1796,24 @@
             addLog({ kind: 'info', label: `Max output -> ${outRes.value} (MAX_TOKENS)`, ok: true });
           }
         }
-        if (suggestion.changed && typeof PWR.applyThinkingDom === 'function') {
+        const canShift = (consecutiveAutoTurns - lastAutoThinkingTurn) >= 2 || suggestion.level === 'high';
+        if (suggestion.changed && canShift && typeof PWR.applyThinkingDom === 'function') {
           await PWR.applyThinkingDom(document, suggestion.level, suggestion.budget);
           currentThinkingLevel = suggestion.level;
+          lastAutoThinkingTurn = consecutiveAutoTurns;
           addLog({ kind: 'info', label: `Dynamic thinking -> ${suggestion.level} (${suggestion.reason})`, ok: true });
         }
+      }
+
+      const stateMeta = getLiveAiStudioStateMeta();
+      let formattedPayload = '';
+      if (hasMetaCalls || !resp.formatted) {
+        formattedPayload = P.formatToolResults(resultsList, { stateMeta });
+      } else {
+        const stateTag = typeof P.formatStateMetaTag === 'function' ? P.formatStateMetaTag(stateMeta) : '';
+        formattedPayload = stateTag && resp.formatted.startsWith('<rebound_results>\n')
+          ? `<rebound_results>\n${stateTag}\n${resp.formatted.slice('<rebound_results>\n'.length)}`
+          : resp.formatted;
       }
 
       const rawDelay = bridgeState.settings && typeof bridgeState.settings.turnDelayMs === 'number'
@@ -1653,7 +1846,7 @@
         if (runBtn) runBtn.click();
         sent = true;
       } else {
-        sent = await submitPromptToAiStudio(resp.formatted, resp.images || []);
+        sent = await submitPromptToAiStudio(formattedPayload, resp.images || []);
         if (!sent) {
           addLog({ kind: 'error', label: 'Failed to submit results to AI Studio composer', ok: false });
         }
@@ -2510,19 +2703,23 @@
       }
       pwrCard.append(profGrid);
 
-      const dynRow = document.createElement('label');
-      dynRow.className = 'row muted';
-      dynRow.style.cursor = 'pointer';
-      const dynCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: dynamicThinkingEnabled });
-      dynCb.addEventListener('change', () => {
-        dynamicThinkingEnabled = dynCb.checked;
-        showToast(dynamicThinkingEnabled ? 'Dynamic Thinking enabled (auto-adjusts on errors/streaks).' : 'Dynamic Thinking disabled.', false);
+      const apRow = document.createElement('label');
+      apRow.className = 'row muted';
+      apRow.style.cursor = 'pointer';
+      const apCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: autoPilotEnabled });
+      apCb.addEventListener('change', () => {
+        autoPilotEnabled = apCb.checked;
+        dynamicThinkingEnabled = autoPilotEnabled;
+        try { sessionStorage.setItem(AUTOPILOT_TAB_KEY, autoPilotEnabled ? '1' : '0'); } catch { /* ignore */ }
+        showToast(autoPilotEnabled
+          ? 'Agent Auto-Pilot ON (self-config tools + Dynamic Thinking + auto Max Output).'
+          : 'Agent Auto-Pilot OFF (manual Run Settings control).', false);
         renderUI();
       });
-      const dynTxt = document.createElement('span');
-      dynTxt.textContent = `Dynamic Thinking (${currentThinkingLevel}, isolated from tools) + auto Max Output`;
-      dynRow.append(dynCb, dynTxt);
-      pwrCard.append(dynRow);
+      const apTxt = document.createElement('span');
+      apTxt.textContent = `Agent Auto-Pilot (${currentThinkingLevel}, self-config tools + Max Output)`;
+      apRow.append(apCb, apTxt);
+      pwrCard.append(apRow);
 
       // Core Power Actions: Max Output, Native FC, Repo Context Pack, Studio Media, Branch Handoff, Build Sync
       const actGrid = document.createElement('div');

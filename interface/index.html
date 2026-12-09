@@ -19,7 +19,31 @@
     <div class="barre-identite">
       <img class="brand-logo" src="./icone.svg" alt="" width="22" height="22">
       <h1>rebound-mcp</h1>
-      <button type="button" class="brand-version" id="brand-version" hidden data-t-title="ui.upd.open_updates" title="Open Updates"></button>
+      <div class="brand-upd-wrap" id="brand-upd-wrap">
+        <button type="button" class="brand-version" id="brand-version" hidden aria-expanded="false" aria-haspopup="true" data-t-title="ui.upd.open_updates" title="Updates"></button>
+        <button type="button" class="mini-btn principal brand-upd-quick" id="btn-topbar-upd-install" hidden data-t="ui.upd.quick_install">Update</button>
+        <div class="brand-upd-pop" id="topbar-upd-pop" hidden role="dialog" aria-label="Updates">
+          <div class="brand-upd-pop-head">
+            <strong id="topbar-upd-title" data-t="ui.upd.open_updates">Updates</strong>
+            <span class="doux" id="topbar-upd-ver"></span>
+          </div>
+          <div class="brand-upd-pop-status" id="topbar-upd-status"></div>
+          <div class="brand-upd-pop-meta doux" id="topbar-upd-meta" hidden></div>
+          <div class="brand-upd-pop-warn" id="topbar-upd-warn" hidden></div>
+          <div class="brand-upd-prog" id="topbar-upd-prog" hidden>
+            <div class="upd-bar"><span id="topbar-upd-bar-fill"></span></div>
+            <div class="brand-upd-prog-txt doux" id="topbar-upd-prog-txt"></div>
+          </div>
+          <div class="brand-upd-pop-actions">
+            <button type="button" class="mini-btn principal" id="btn-pop-upd-install" hidden data-t="ui.upd.install">Install now</button>
+            <button type="button" class="mini-btn" id="btn-pop-upd-stage" hidden data-t="ui.upd.stage_btn">Download now</button>
+            <button type="button" class="mini-btn" id="btn-pop-upd-check" data-t="ui.upd.check">Check now</button>
+            <a id="btn-pop-upd-notes" class="mini-btn" href="#" target="_blank" rel="noopener" hidden data-t="ui.upd.release_notes">Release notes</a>
+            <button type="button" class="mini-btn" id="btn-pop-upd-rollback" hidden></button>
+            <button type="button" class="mini-btn" id="btn-pop-upd-settings" data-t="ui.upd.settings_link">Update settings</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <nav class="onglets" role="tablist">

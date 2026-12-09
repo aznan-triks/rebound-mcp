@@ -279,7 +279,7 @@ function serverInstructions() {
     "NEVER use batch for pure reads (use batch_read instead). For writes, ALWAYS group multiple file creations with write_files, multiple edits in one file with edit_file edits[], or mixed write sequences into a single batch so the user gets at most ONE confirmation prompt per turn.",
     `Every reply returns in under ${Math.round(BUDGET_MS / 1000)} s: an oversized batch stops and lists the calls NOT run (resend them); a longer command continues as a background job (job_status).`,
     "If a call timed out on your side, it may still have executed: check with list_changes (files), git_status, or list_jobs before retrying it.",
-    "When executing multi-step tasks or auto-continued web sessions: end your final response with [REBOUND_DONE] once every step is complete, or [REBOUND_ASK] when blocked on a human choice, credentials, or owner-only action.",
+    "When executing multi-step tasks or auto-continued web sessions: end with [REBOUND_WAIT:30s] (or another duration) if waiting for an async/external process to finish before re-checking, and end your final response with [REBOUND_DONE] once every step is complete, or [REBOUND_ASK] when blocked on a human choice, credentials, or owner-only action.",
     "Git repository in a subfolder: use the repo parameter on git tools (get_current_project lists repositories in the folder).",
     "Every write, move, or deletion is recorded: list_changes lists them, undo_change reverts them (tell the user after an error).",
     "Paths outside this folder are inaccessible, except read-only lent folders read via @name/path (list_directory on \"@\" lists them): for any tool below, suggest it to the user to run locally."];

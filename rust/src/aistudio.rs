@@ -515,6 +515,57 @@ pub struct OpenBrowserWindow {
 pub struct AttachedTabInfo {
     pub title: String,
     pub url: String,
+    #[serde(default)]
+    pub browser: String,
+}
+
+pub fn normalize_browser_family(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() || low == "auto" {
+        return "auto".to_string();
+    }
+    if low.contains("brave") {
+        return "brave".to_string();
+    }
+    if low.contains("edge") || low.contains("msedge") {
+        return "edge".to_string();
+    }
+    if low.contains("vivaldi") {
+        return "vivaldi".to_string();
+    }
+    if low.contains("chromium") {
+        return "chromium".to_string();
+    }
+    if low.contains("chrome") {
+        return "chrome".to_string();
+    }
+    low
+}
+
+pub fn endpoint_identity_key(ep: &CdpEndpoint) -> String {
+    if let Some(pid) = ep.pid.filter(|&p| p > 0) {
+        format!("pid:{pid}")
+    } else {
+        format!("port:{}", ep.port)
+    }
+}
+
+pub fn deduplicate_cdp_endpoints(endpoints: Vec<CdpEndpoint>) -> Vec<CdpEndpoint> {
+    let mut found = Vec::with_capacity(endpoints.len());
+    let mut seen_ports: HashSet<u16> = HashSet::new();
+    let mut seen_pids: HashSet<u32> = HashSet::new();
+    for ep in endpoints {
+        if !seen_ports.insert(ep.port) {
+            continue;
+        }
+        if let Some(pid) = ep.pid.filter(|&p| p > 0) {
+            if !seen_pids.insert(pid) {
+                continue;
+            }
+        }
+        found.push(ep);
+    }
+    found
 }
 
 fn parse_devtools_active_port(content: &str) -> Option<(u16, String)> {
@@ -742,15 +793,7 @@ pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpo
     }
     ranked.sort_by_key(|(idx, _)| *idx);
 
-    let mut found = Vec::with_capacity(ranked.len());
-    let mut seen_ports: HashSet<u16> = HashSet::new();
-    for (_, ep) in ranked {
-        if seen_ports.insert(ep.port) {
-            found.push(ep);
-        }
-    }
-
-    found
+    deduplicate_cdp_endpoints(ranked.into_iter().map(|(_, ep)| ep).collect())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -768,6 +811,8 @@ pub struct AiStudioPrefs {
     pub persistent: bool,
     #[serde(default)]
     pub auto_approve_cdp_prompt: bool,
+    #[serde(default)]
+    pub auto_link_browsers: Vec<String>,
 }
 
 impl Default for AiStudioPrefs {
@@ -776,8 +821,24 @@ impl Default for AiStudioPrefs {
             browser: "auto".to_string(),
             persistent: false,
             auto_approve_cdp_prompt: false,
+            auto_link_browsers: Vec::new(),
         }
     }
+}
+
+fn normalize_auto_link_list(items: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in items {
+        let fam = normalize_browser_family(raw);
+        if fam.is_empty() || fam == "auto" {
+            continue;
+        }
+        if seen.insert(fam.clone()) {
+            out.push(fam);
+        }
+    }
+    out
 }
 
 pub fn load_aistudio_prefs() -> AiStudioPrefs {
@@ -800,10 +861,21 @@ pub fn load_aistudio_prefs() -> AiStudioPrefs {
         .get("autoApproveCdpPrompt")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let raw_auto_link: Vec<String> = obj
+        .get("autoLinkBrowsers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let auto_link_browsers = normalize_auto_link_list(&raw_auto_link);
     AiStudioPrefs {
         browser,
         persistent,
         auto_approve_cdp_prompt,
+        auto_link_browsers,
     }
 }
 
@@ -811,6 +883,7 @@ pub fn save_aistudio_prefs(
     browser: Option<&str>,
     persistent: Option<bool>,
     auto_approve_cdp_prompt: Option<bool>,
+    auto_link_browsers: Option<&[String]>,
 ) -> AiStudioPrefs {
     let mut cur = load_aistudio_prefs();
     if let Some(b) = browser {
@@ -827,6 +900,9 @@ pub fn save_aistudio_prefs(
     if let Some(a) = auto_approve_cdp_prompt {
         cur.auto_approve_cdp_prompt = a;
     }
+    if let Some(list) = auto_link_browsers {
+        cur.auto_link_browsers = normalize_auto_link_list(list);
+    }
     let mut patch = serde_json::Map::new();
     patch.insert("aistudio.browser".to_string(), json!(cur.browser));
     patch.insert("aistudio.persistent".to_string(), json!(cur.persistent));
@@ -834,16 +910,21 @@ pub fn save_aistudio_prefs(
         "aistudio.autoApproveCdpPrompt".to_string(),
         json!(cur.auto_approve_cdp_prompt),
     );
+    patch.insert(
+        "aistudio.autoLinkBrowsers".to_string(),
+        json!(cur.auto_link_browsers),
+    );
     let _ = crate::config::save_config_patch(patch);
     cur
 }
 
 /// Builds the Windows UI Automation script that clicks "Allow" / "Autoriser"
-/// ONLY on Chromium's remote-debugging confirmation modal ("Allow remote debugging?"),
+/// ONLY on Chromium/Brave's remote-debugging confirmation modal ("Allow remote debugging?"),
 /// identified by its unique "Turn off in settings" / "Desactiver dans les parametres" button
-/// or dialog title inside a Chromium browser window.
+/// or dialog title inside a Chromium/Brave browser window.
 pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
-    let proc_filter = match browser_hint.trim().to_ascii_lowercase().as_str() {
+    let fam = normalize_browser_family(browser_hint);
+    let proc_filter = match fam.as_str() {
         "chrome" | "chrome-beta" | "chrome-canary" | "chromium" => "^chrome$",
         "brave" => "^brave$",
         "edge" | "edge-beta" => "^msedge$",
@@ -856,38 +937,42 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
             "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;",
             "$e=[char]0x00E9;$eg=[char]0x00E8;$a=[char]0x00E0;$o=[char]0x00F3;",
             "$reProc='{proc_filter}';",
-            "$reOff=\"Turn off in settings|D${{e}}sactiver dans les param${{eg}}tres|In den Einstellungen deaktivieren|Desactivar en la configuraci${{o}}n|Disattiva nelle impostazioni\";",
-            "$reTitle=\"Allow remote debugging|Autoriser le d${{e}}bogage ${{a}} distance|Remote-Debugging zulassen|Permitir depuraci${{o}}n remota|Consentire il debug remoto\";",
-            "$reAllow='^(Allow|Autoriser|Zulassen|Permitir|Consenti)$';",
+            "$reOff=\"Turn off in settings|Open settings|D${{e}}sactiver dans les param${{eg}}tres|D${{e}}sactiver dans les r${{e}}glages|In den Einstellungen deaktivieren|Desactivar en la configuraci${{o}}n|Disattiva nelle impostazioni\";",
+            "$reTitle=\"Allow remote debugging|remote debugging|Autoriser le d${{e}}bogage|D${{e}}bogage ${{a}} distance|D${{e}}bogage distant|Remote-Debugging|Permitir depuraci${{o}}n remota|Consentire il debug remoto\";",
+            "$reAllow='^(Allow|Allow once|Autoriser|Autoriser une fois|Zulassen|Permitir|Consenti)$';",
             "$root=[System.Windows.Automation.AutomationElement]::RootElement;",
             "$btnCond=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button);",
             "$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker;",
-            "$deadline=[DateTime]::UtcNow.AddSeconds(14);",
+            "$deadline=[DateTime]::UtcNow.AddSeconds(16);",
             "while([DateTime]::UtcNow -lt $deadline){{",
             "  $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition);",
             "  foreach($w in $wins){{",
             "    $pn=''; try{{$pn=(Get-Process -Id $w.Current.ProcessId).ProcessName}}catch{{}};",
             "    if($pn -notmatch $reProc){{continue}};",
             "    $btns=$w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$btnCond);",
-            "    $offBtn=$null;",
-            "    foreach($b in $btns){{if($b.Current.Name -match $reOff){{$offBtn=$b;break}}}};",
-            "    $scope=$null;",
-            "    if($offBtn -ne $null){{",
-            "      $p1=$walker.GetParent($offBtn); $p2=if($p1){{$walker.GetParent($p1)}}else{{$null}};",
-            "      $scope=if($p2){{$p2}}elseif($p1){{$p1}}else{{$w}};",
-            "    }} else {{",
+            "    $anchor=$null;",
+            "    foreach($b in $btns){{if($b.Current.Name -match $reOff){{$anchor=$b;break}}}};",
+            "    if($anchor -eq $null){{",
             "      $all=$w.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition);",
-            "      foreach($el in $all){{if($el.Current.Name -match $reTitle){{$p=$walker.GetParent($el);$scope=if($p){{$p}}else{{$w}};break}}}};",
+            "      foreach($el in $all){{if($el.Current.Name -match $reTitle){{$anchor=$el;break}}}};",
             "    }}",
-            "    if($scope -ne $null){{",
-            "      $cands=$scope.FindAll([System.Windows.Automation.TreeScope]::Descendants,$btnCond);",
-            "      foreach($cb in $cands){{",
-            "        if($cb.Current.Name -match $reAllow){{",
-            "          $inv=$null;",
-            "          if($cb.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$inv)){{",
-            "            $inv.Invoke(); Write-Output 'APPROVED'; exit 0;",
+            "    if($anchor -ne $null){{",
+            "      $scope=$anchor;",
+            "      for($lvl=0; $lvl -lt 6; $lvl++){{",
+            "        $p=$walker.GetParent($scope);",
+            "        if($p -eq $null -or $p -eq $root){{break}};",
+            "        $scope=$p;",
+            "        $cands=$scope.FindAll([System.Windows.Automation.TreeScope]::Descendants,$btnCond);",
+            "        foreach($cb in $cands){{",
+            "          if($cb.Current.Name -match $reAllow){{",
+            "            $inv=$null;",
+            "            if($cb.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$inv)){{",
+            "              $inv.Invoke(); Write-Output ('APPROVED:'+$pn+':'+$cb.Current.Name); exit 0;",
+            "            }}",
+            "            try{{$cb.SetFocus(); Start-Sleep -Milliseconds 60; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait(' '); Write-Output ('APPROVED_KEY:'+$pn+':'+$cb.Current.Name); exit 0;}}catch{{}}",
             "          }}",
             "        }}",
+            "        if($scope -eq $w){{break}};",
             "      }}",
             "    }}",
             "  }}",
@@ -902,6 +987,7 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
 fn spawn_cdp_prompt_auto_approver(browser_hint: &str) -> Option<tokio::task::JoinHandle<()>> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let hint_owned = browser_hint.to_string();
     let script = build_windows_cdp_approver_script(browser_hint);
     let mut utf16 = Vec::with_capacity(script.len() * 2);
     for u in script.encode_utf16() {
@@ -909,7 +995,7 @@ fn spawn_cdp_prompt_auto_approver(browser_hint: &str) -> Option<tokio::task::Joi
     }
     let encoded = base64_encode(&utf16);
     Some(tokio::task::spawn_blocking(move || {
-        let _ = StdCommand::new("powershell.exe")
+        match StdCommand::new("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -921,9 +1007,20 @@ fn spawn_cdp_prompt_auto_approver(browser_hint: &str) -> Option<tokio::task::Joi
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(out) => {
+                let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !txt.is_empty() {
+                    crate::debug_log::info("aistudio.approver", format!("[{hint_owned}] {txt}"));
+                }
+            }
+            Err(e) => {
+                crate::debug_log::warn("aistudio.approver", format!("[{hint_owned}] failed: {e}"));
+            }
+        }
     }))
 }
 
@@ -3919,11 +4016,39 @@ pub struct AiStudioStatus {
     pub swarm_workers: Vec<SwarmWorkerInfo>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectedBrowserInfo {
+    pub key: String,
+    pub browser: String,
+    pub family: String,
+    pub cdp_port: u16,
+    pub pid: Option<u32>,
+    pub running: bool,
+    pub connected: bool,
+    pub phase: String,
+    pub attached_tabs: usize,
+    pub error: String,
+}
+
+#[derive(Clone)]
+struct BrowserConnSlot {
+    key: String,
+    family: String,
+    cdp_port: u16,
+    pid: Option<u32>,
+    stop: Arc<Notify>,
+    done: Arc<Notify>,
+    status: Arc<Mutex<AiStudioStatus>>,
+    ctrl_tx: Arc<Mutex<Option<mpsc::UnboundedSender<CdpControlCmd>>>>,
+}
+
 #[derive(Clone)]
 pub struct AiStudioManager {
     status: Arc<Mutex<AiStudioStatus>>,
-    stop_notify: Arc<Mutex<Option<Arc<Notify>>>>,
-    ctrl_tx: Arc<Mutex<Option<mpsc::UnboundedSender<CdpControlCmd>>>>,
+    connections: Arc<Mutex<HashMap<String, BrowserConnSlot>>>,
+    watcher_stop: Arc<Mutex<Option<Arc<Notify>>>>,
+    failed_backoff: Arc<Mutex<HashMap<String, Instant>>>,
     total_calls: Arc<AtomicU64>,
 }
 
@@ -3942,8 +4067,9 @@ impl Default for AiStudioManager {
                 },
                 ..Default::default()
             })),
-            stop_notify: Arc::new(Mutex::new(None)),
-            ctrl_tx: Arc::new(Mutex::new(None)),
+            connections: Arc::new(Mutex::new(HashMap::new())),
+            watcher_stop: Arc::new(Mutex::new(None)),
+            failed_backoff: Arc::new(Mutex::new(HashMap::new())),
             total_calls: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -3962,34 +4088,206 @@ fn cdp_reconnect_delay_secs(consecutive_failures: u32) -> u64 {
 }
 
 impl AiStudioManager {
-    pub async fn status_json(&self) -> Value {
-        let mut st = self.status.lock().unwrap().clone();
-        st.total_calls = self.total_calls.load(Ordering::Relaxed);
-        let prefs = load_aistudio_prefs();
-        if st.selected_browser.is_empty() {
-            st.selected_browser = prefs.browser;
+    fn pick_active_ctrl_tx(&self, preferred_browser: Option<&str>) -> Option<mpsc::UnboundedSender<CdpControlCmd>> {
+        let pref_fam = preferred_browser
+            .map(normalize_browser_family)
+            .filter(|f| !f.is_empty() && f != "auto");
+        let map = self.connections.lock().unwrap();
+        if let Some(fam) = pref_fam {
+            for slot in map.values() {
+                if slot.family == fam {
+                    if let Some(tx) = slot.ctrl_tx.lock().unwrap().clone() {
+                        return Some(tx);
+                    }
+                }
+            }
         }
-        st.auto_approve_cdp_prompt = prefs.auto_approve_cdp_prompt;
+        let mut keys: Vec<String> = map.keys().cloned().collect();
+        keys.sort();
+        for k in keys {
+            if let Some(slot) = map.get(&k) {
+                if let Some(tx) = slot.ctrl_tx.lock().unwrap().clone() {
+                    return Some(tx);
+                }
+            }
+        }
+        None
+    }
+
+    fn has_active_slot_for(&self, ep: &CdpEndpoint) -> bool {
+        let ep_key = endpoint_identity_key(ep);
+        let map = self.connections.lock().unwrap();
+        for slot in map.values() {
+            let same_identity = slot.key == ep_key
+                || (ep.pid.filter(|&p| p > 0).is_some() && slot.pid == ep.pid)
+                || (ep.port > 0 && slot.cdp_port == ep.port);
+            if same_identity {
+                let st = slot.status.lock().unwrap();
+                if st.running || st.connected || st.phase == "connecting" || st.phase == "reconnecting" {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    async fn stop_conflicting_slots(&self, ep: &CdpEndpoint) {
+        let ep_key = endpoint_identity_key(ep);
+        let to_stop: Vec<(Arc<Notify>, Arc<Notify>)> = {
+            let mut map = self.connections.lock().unwrap();
+            let mut matched_keys = Vec::new();
+            for (k, slot) in map.iter() {
+                let same_identity = *k == ep_key
+                    || (ep.pid.filter(|&p| p > 0).is_some() && slot.pid == ep.pid)
+                    || (ep.port > 0 && slot.cdp_port == ep.port);
+                if same_identity {
+                    matched_keys.push(k.clone());
+                }
+            }
+            let mut stops = Vec::new();
+            for k in matched_keys {
+                if let Some(slot) = map.remove(&k) {
+                    slot.stop.notify_waiters();
+                    stops.push((slot.stop, slot.done));
+                }
+            }
+            stops
+        };
+        for (_, done) in to_stop {
+            let _ = tokio::time::timeout(Duration::from_millis(1200), done.notified()).await;
+        }
+    }
+
+    pub async fn status_json(&self) -> Value {
+        let base = self.status.lock().unwrap().clone();
+        let total_calls = self.total_calls.load(Ordering::Relaxed);
+        let prefs = load_aistudio_prefs();
+        let selected_browser = if base.selected_browser.is_empty() {
+            prefs.browser.clone()
+        } else {
+            base.selected_browser.clone()
+        };
+
+        let mut connected_browsers: Vec<ConnectedBrowserInfo> = Vec::new();
+        let mut combined_tabs: Vec<AttachedTabInfo> = Vec::new();
+        let mut combined_swarm: Vec<SwarmWorkerInfo> = Vec::new();
+        let mut connected_names: Vec<String> = Vec::new();
+        let mut any_running = false;
+        let mut any_connected = false;
+        let mut any_reconnecting = false;
+        let mut any_connecting = false;
+        let mut primary_port: u16 = 0;
+        let mut primary_title = String::new();
+        let mut primary_url = String::new();
+        let mut latest_telemetry = base.telemetry.clone();
+        let mut first_error = String::new();
+
+        {
+            let map = self.connections.lock().unwrap();
+            let mut keys: Vec<String> = map.keys().cloned().collect();
+            keys.sort();
+            for k in keys {
+                if let Some(slot) = map.get(&k) {
+                    let st = slot.status.lock().unwrap().clone();
+                    if st.running {
+                        any_running = true;
+                    }
+                    if st.connected {
+                        any_connected = true;
+                        if !st.browser.is_empty() && !connected_names.contains(&st.browser) {
+                            connected_names.push(st.browser.clone());
+                        }
+                        if primary_port == 0 {
+                            primary_port = st.cdp_port;
+                        }
+                        if primary_title.is_empty() && !st.tab_title.is_empty() {
+                            primary_title = st.tab_title.clone();
+                        }
+                        if primary_url.is_empty() && !st.tab_url.is_empty() {
+                            primary_url = st.tab_url.clone();
+                        }
+                    } else if st.phase == "reconnecting" {
+                        any_reconnecting = true;
+                    } else if st.phase == "connecting" {
+                        any_connecting = true;
+                    }
+                    if first_error.is_empty() && !st.error.is_empty() {
+                        first_error = st.error.clone();
+                    }
+                    if st.telemetry.updated_at_ms >= latest_telemetry.updated_at_ms && st.telemetry.total_tokens > 0 {
+                        latest_telemetry = st.telemetry.clone();
+                    }
+                    combined_tabs.extend(st.attached_tab_list.clone());
+                    combined_swarm.extend(st.swarm_workers.clone());
+                    connected_browsers.push(ConnectedBrowserInfo {
+                        key: slot.key.clone(),
+                        browser: if st.browser.is_empty() { slot.family.clone() } else { st.browser.clone() },
+                        family: slot.family.clone(),
+                        cdp_port: if st.cdp_port > 0 { st.cdp_port } else { slot.cdp_port },
+                        pid: slot.pid,
+                        running: st.running,
+                        connected: st.connected,
+                        phase: st.phase.clone(),
+                        attached_tabs: st.attached_tabs,
+                        error: st.error.clone(),
+                    });
+                }
+            }
+        }
+
+        let watcher_active = self.watcher_stop.lock().unwrap().is_some();
+        let phase = if any_connected {
+            "connected".to_string()
+        } else if any_reconnecting {
+            "reconnecting".to_string()
+        } else if any_connecting {
+            "connecting".to_string()
+        } else if !first_error.is_empty() || !base.error.is_empty() {
+            "error".to_string()
+        } else {
+            "idle".to_string()
+        };
+        let browser_label = if !connected_names.is_empty() {
+            connected_names.join(", ")
+        } else if !connected_browsers.is_empty() {
+            connected_browsers
+                .iter()
+                .map(|c| c.browser.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            base.browser.clone()
+        };
+        let effective_error = if any_connected {
+            String::new()
+        } else if !first_error.is_empty() {
+            first_error
+        } else {
+            base.error.clone()
+        };
+
         let detected = discover_cdp_endpoints(None).await;
         let open_windows: Vec<OpenBrowserWindow> = Vec::new();
         let installed = discover_installed_browsers();
         json!({
-            "running": st.running,
-            "connected": st.connected,
-            "phase": st.phase,
-            "browser": st.browser,
-            "selectedBrowser": st.selected_browser,
-            "persistent": st.persistent,
-            "autoApproveCdpPrompt": st.auto_approve_cdp_prompt,
-            "attachedTabs": st.attached_tabs,
-            "attachedTabList": st.attached_tab_list,
-            "cdpPort": st.cdp_port,
-            "tabTitle": st.tab_title,
-            "tabUrl": st.tab_url,
-            "error": st.error,
-            "totalCalls": st.total_calls,
-            "telemetry": st.telemetry,
-            "swarmWorkers": st.swarm_workers,
+            "running": any_running || watcher_active,
+            "connected": any_connected,
+            "phase": phase,
+            "browser": browser_label,
+            "selectedBrowser": selected_browser,
+            "persistent": prefs.persistent,
+            "autoApproveCdpPrompt": prefs.auto_approve_cdp_prompt,
+            "autoLinkBrowsers": prefs.auto_link_browsers,
+            "connectedBrowsers": connected_browsers,
+            "attachedTabs": combined_tabs.len(),
+            "attachedTabList": combined_tabs,
+            "cdpPort": primary_port,
+            "tabTitle": primary_title,
+            "tabUrl": primary_url,
+            "error": effective_error,
+            "totalCalls": total_calls,
+            "telemetry": latest_telemetry,
+            "swarmWorkers": combined_swarm,
             "detectedBrowsers": detected,
             "openWindows": open_windows,
             "installedBrowsers": installed,
@@ -3997,11 +4295,9 @@ impl AiStudioManager {
     }
 
     pub async fn open_surface_tab(&self, surface: &str, seed_prompt: Option<String>) -> Result<Value> {
+        let selected = self.status.lock().unwrap().selected_browser.clone();
         let tx = self
-            .ctrl_tx
-            .lock()
-            .unwrap()
-            .clone()
+            .pick_active_ctrl_tx(Some(&selected))
             .ok_or_else(|| anyhow!("Connect the Direct CDP bridge first before opening AI Studio tabs."))?;
         let url = match surface {
             "compare" => format!("https://{AISTUDIO_HOST}/prompts/new_chat?compare=true"),
@@ -4037,11 +4333,9 @@ impl AiStudioManager {
         use_worktrees: bool,
         open_compare: bool,
     ) -> Result<Value> {
+        let selected = self.status.lock().unwrap().selected_browser.clone();
         let tx = self
-            .ctrl_tx
-            .lock()
-            .unwrap()
-            .clone()
+            .pick_active_ctrl_tx(Some(&selected))
             .ok_or_else(|| anyhow!("Connect the Direct CDP bridge first before launching a Swarm."))?;
         if tasks.is_empty() {
             bail!("At least one worker task is required.");
@@ -4050,12 +4344,16 @@ impl AiStudioManager {
     }
 
     pub fn stop_swarm(&self) -> Value {
-        if let Some(tx) = self.ctrl_tx.lock().unwrap().clone() {
-            let _ = tx.send(CdpControlCmd::CloseSwarmTabs);
+        let mut closed = 0usize;
+        let map = self.connections.lock().unwrap();
+        for slot in map.values() {
+            if let Some(tx) = slot.ctrl_tx.lock().unwrap().clone() {
+                let _ = tx.send(CdpControlCmd::CloseSwarmTabs);
+            }
+            let mut st = slot.status.lock().unwrap();
+            closed += st.swarm_workers.len();
+            st.swarm_workers.clear();
         }
-        let mut st = self.status.lock().unwrap();
-        let closed = st.swarm_workers.len();
-        st.swarm_workers.clear();
         json!({ "ok": true, "closed": closed })
     }
 
@@ -4089,20 +4387,148 @@ impl AiStudioManager {
         browser: Option<&str>,
         persistent: Option<bool>,
         auto_approve_cdp_prompt: Option<bool>,
+        auto_link_browsers: Option<&[String]>,
     ) -> AiStudioPrefs {
-        let saved = save_aistudio_prefs(browser, persistent, auto_approve_cdp_prompt);
-        let mut st = self.status.lock().unwrap();
-        st.selected_browser = saved.browser.clone();
-        st.persistent = saved.persistent;
-        st.auto_approve_cdp_prompt = saved.auto_approve_cdp_prompt;
+        let saved = save_aistudio_prefs(browser, persistent, auto_approve_cdp_prompt, auto_link_browsers);
+        {
+            let mut st = self.status.lock().unwrap();
+            st.selected_browser = saved.browser.clone();
+            st.persistent = saved.persistent;
+            st.auto_approve_cdp_prompt = saved.auto_approve_cdp_prompt;
+        }
+        if saved.persistent || !saved.auto_link_browsers.is_empty() {
+            self.ensure_auto_link_watcher();
+        } else {
+            self.stop_auto_link_watcher();
+        }
         saved
     }
 
-    pub fn disconnect(&self) {
-        if let Some(n) = self.stop_notify.lock().unwrap().take() {
+    fn stop_auto_link_watcher(&self) {
+        if let Some(n) = self.watcher_stop.lock().unwrap().take() {
             n.notify_waiters();
         }
-        *self.ctrl_tx.lock().unwrap() = None;
+    }
+
+    pub fn ensure_auto_link_watcher(&self) {
+        let stop = {
+            let mut slot = self.watcher_stop.lock().unwrap();
+            if slot.is_some() {
+                return;
+            }
+            let s = Arc::new(Notify::new());
+            *slot = Some(s.clone());
+            s
+        };
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                Duration::from_secs(4),
+            );
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = stop.notified() => break,
+                    _ = tick.tick() => {}
+                }
+                let prefs = load_aistudio_prefs();
+                if !prefs.persistent && prefs.auto_link_browsers.is_empty() {
+                    break;
+                }
+                let endpoints = discover_cdp_endpoints(None).await;
+                let now = Instant::now();
+                for ep in endpoints {
+                    let fam = normalize_browser_family(&ep.browser);
+                    let wanted = if !prefs.auto_link_browsers.is_empty() {
+                        prefs.auto_link_browsers.iter().any(|b| b == &fam)
+                    } else {
+                        prefs.persistent && endpoint_matches_browser(&ep, &prefs.browser)
+                    };
+                    if !wanted {
+                        continue;
+                    }
+                    if mgr.has_active_slot_for(&ep) {
+                        continue;
+                    }
+                    let key = endpoint_identity_key(&ep);
+                    let in_backoff = mgr
+                        .failed_backoff
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .map(|until| *until > now)
+                        .unwrap_or(false);
+                    if in_backoff {
+                        continue;
+                    }
+                    let res = mgr
+                        .attach_endpoint_slot(
+                            ep.clone(),
+                            false,
+                            true,
+                            prefs.auto_approve_cdp_prompt,
+                            prefs.browser.clone(),
+                            None,
+                        )
+                        .await;
+                    if let Err(e) = res {
+                        let wait_secs = if is_cdp_handshake_rejection(&e.to_string()) { 30 } else { 12 };
+                        mgr.failed_backoff
+                            .lock()
+                            .unwrap()
+                            .insert(key, Instant::now() + Duration::from_secs(wait_secs));
+                    } else {
+                        mgr.failed_backoff.lock().unwrap().remove(&key);
+                    }
+                }
+            }
+            let mut slot = mgr.watcher_stop.lock().unwrap();
+            if let Some(cur) = slot.as_ref() {
+                if Arc::ptr_eq(cur, &stop) {
+                    *slot = None;
+                }
+            }
+        });
+    }
+
+    pub fn disconnect_browser(&self, target: &str) {
+        let wanted = target.trim().to_ascii_lowercase();
+        if wanted.is_empty() {
+            return;
+        }
+        let wanted_fam = normalize_browser_family(&wanted);
+        let mut map = self.connections.lock().unwrap();
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(k, slot)| {
+                k.to_ascii_lowercase() == wanted
+                    || slot.family == wanted_fam
+                    || format!("port:{}", slot.cdp_port) == wanted
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            if let Some(slot) = map.remove(&k) {
+                slot.stop.notify_waiters();
+                self.failed_backoff
+                    .lock()
+                    .unwrap()
+                    .insert(k, Instant::now() + Duration::from_secs(60));
+            }
+        }
+    }
+
+    pub fn disconnect(&self) {
+        self.stop_auto_link_watcher();
+        let slots: Vec<BrowserConnSlot> = {
+            let mut map = self.connections.lock().unwrap();
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for slot in slots {
+            slot.stop.notify_waiters();
+        }
+        self.failed_backoff.lock().unwrap().clear();
         let mut st = self.status.lock().unwrap();
         st.running = false;
         st.connected = false;
@@ -4117,14 +4543,17 @@ impl AiStudioManager {
 
     pub fn disconnect_and_clear_persistent(&self) {
         self.disconnect();
-        self.update_prefs(None, Some(false), None);
+        let _ = save_aistudio_prefs(None, Some(false), None, None);
+        let mut st = self.status.lock().unwrap();
+        st.persistent = false;
     }
 
     pub fn start_persistent_background(&self) {
         let prefs = load_aistudio_prefs();
-        if !prefs.persistent {
+        if !prefs.persistent && prefs.auto_link_browsers.is_empty() {
             return;
         }
+        self.ensure_auto_link_watcher();
         let mgr = self.clone();
         tokio::spawn(async move {
             let _ = mgr
@@ -4132,7 +4561,7 @@ impl AiStudioManager {
                     None,
                     Some(&prefs.browser),
                     false,
-                    true,
+                    prefs.persistent,
                     Some(prefs.auto_approve_cdp_prompt),
                 )
                 .await;
@@ -4151,12 +4580,26 @@ impl AiStudioManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("auto");
-        let saved = self.update_prefs(Some(pref_str), Some(persistent), auto_approve_cdp_prompt);
+        let saved = self.update_prefs(Some(pref_str), Some(persistent), auto_approve_cdp_prompt, None);
         let auto_approve = saved.auto_approve_cdp_prompt;
+        self.failed_backoff.lock().unwrap().clear();
 
         let all_endpoints = discover_cdp_endpoints(preferred_port).await;
         let endpoints: Vec<CdpEndpoint> = if pref_str.eq_ignore_ascii_case("auto") {
-            all_endpoints
+            if !saved.auto_link_browsers.is_empty() {
+                let filtered: Vec<CdpEndpoint> = all_endpoints
+                    .iter()
+                    .filter(|ep| saved.auto_link_browsers.contains(&normalize_browser_family(&ep.browser)))
+                    .cloned()
+                    .collect();
+                if !filtered.is_empty() {
+                    filtered
+                } else {
+                    all_endpoints
+                }
+            } else {
+                all_endpoints
+            }
         } else {
             all_endpoints
                 .into_iter()
@@ -4173,35 +4616,45 @@ impl AiStudioManager {
                 "No browser with remote debugging found. Open chrome://inspect/#remote-debugging (or edge://inspect/#remote-debugging / brave://inspect/#remote-debugging) and enable \"Allow remote debugging\", or run `rebound-mcp aistudio --launch` for a dedicated window."
             ));
         }
-        // When multiple browsers (Chrome, Edge, Brave...) expose CDP at once,
-        // first try to attach to whichever browser already has an AI Studio tab open.
-        if endpoints.len() > 1 {
-            for ep in &endpoints {
-                if let Ok(st) = self
-                    .start_with_endpoint(
-                        ep.clone(),
-                        false,
-                        persistent,
-                        auto_approve,
-                        pref_str.to_string(),
-                        preferred_port,
-                    )
-                    .await
-                {
-                    return Ok(st);
+
+        let mut connected_any = false;
+        let mut last_err: Option<anyhow::Error> = None;
+        let multi = endpoints.len() > 1;
+        for (idx, ep) in endpoints.into_iter().enumerate() {
+            if self.has_active_slot_for(&ep) {
+                connected_any = true;
+                continue;
+            }
+            let open_here = auto_open_tab && (!multi || idx == 0);
+            match self
+                .attach_endpoint_slot(
+                    ep,
+                    open_here,
+                    persistent || !saved.auto_link_browsers.is_empty(),
+                    auto_approve,
+                    pref_str.to_string(),
+                    preferred_port,
+                )
+                .await
+            {
+                Ok(_) => {
+                    connected_any = true;
+                }
+                Err(e) => {
+                    last_err = Some(e);
                 }
             }
         }
-        let first = endpoints.into_iter().next().unwrap();
-        self.start_with_endpoint(
-            first,
-            auto_open_tab,
-            persistent,
-            auto_approve,
-            pref_str.to_string(),
-            preferred_port,
-        )
-        .await
+
+        if persistent || !saved.auto_link_browsers.is_empty() {
+            self.ensure_auto_link_watcher();
+        }
+
+        if connected_any {
+            Ok(self.status_json().await)
+        } else {
+            Err(last_err.unwrap_or_else(|| anyhow!("Failed to connect to browser CDP endpoint.")))
+        }
     }
 
     pub async fn launch_and_connect(
@@ -4215,10 +4668,10 @@ impl AiStudioManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("auto");
-        let saved = self.update_prefs(Some(pref_str), Some(persistent), auto_approve_cdp_prompt);
+        let saved = self.update_prefs(Some(pref_str), Some(persistent), auto_approve_cdp_prompt, None);
         let port = cdp_port.filter(|&p| p > 0).unwrap_or(DEFAULT_LAUNCH_CDP_PORT);
         let ep = launch_dedicated_browser(port, Some(pref_str)).await?;
-        self.start_with_endpoint(
+        self.attach_endpoint_slot(
             ep,
             true,
             persistent,
@@ -4226,7 +4679,8 @@ impl AiStudioManager {
             pref_str.to_string(),
             Some(port),
         )
-        .await
+        .await?;
+        Ok(self.status_json().await)
     }
 
     async fn start_with_endpoint(
@@ -4238,28 +4692,82 @@ impl AiStudioManager {
         selected_browser: String,
         preferred_port: Option<u16>,
     ) -> Result<Value> {
-        self.disconnect();
+        self.stop_conflicting_slots(&ep).await;
+        self.attach_endpoint_slot(
+            ep,
+            auto_open_tab,
+            persistent,
+            auto_approve_cdp_prompt,
+            selected_browser,
+            preferred_port,
+        )
+        .await?;
+        Ok(self.status_json().await)
+    }
+
+    async fn attach_endpoint_slot(
+        &self,
+        ep: CdpEndpoint,
+        auto_open_tab: bool,
+        persistent: bool,
+        auto_approve_cdp_prompt: bool,
+        selected_browser: String,
+        preferred_port: Option<u16>,
+    ) -> Result<()> {
+        if self.has_active_slot_for(&ep) {
+            return Ok(());
+        }
+        self.stop_conflicting_slots(&ep).await;
+
+        let key = endpoint_identity_key(&ep);
+        let family = normalize_browser_family(&ep.browser);
         let stop = Arc::new(Notify::new());
-        *self.stop_notify.lock().unwrap() = Some(stop.clone());
+        let done = Arc::new(Notify::new());
+        let slot_status = Arc::new(Mutex::new(AiStudioStatus {
+            running: true,
+            connected: false,
+            attached_tabs: 0,
+            phase: "connecting".to_string(),
+            browser: ep.browser.clone(),
+            selected_browser: selected_browser.clone(),
+            persistent,
+            auto_approve_cdp_prompt,
+            cdp_port: ep.port,
+            telemetry: TelemetrySnapshot {
+                context_window: 1_048_576,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let ctrl_slot: Arc<Mutex<Option<mpsc::UnboundedSender<CdpControlCmd>>>> =
+            Arc::new(Mutex::new(None));
+
         {
-            let mut st = self.status.lock().unwrap();
-            st.running = true;
-            st.connected = false;
-            st.attached_tabs = 0;
-            st.phase = "connecting".to_string();
-            st.browser = ep.browser.clone();
-            st.selected_browser = selected_browser.clone();
-            st.persistent = persistent;
-            st.auto_approve_cdp_prompt = auto_approve_cdp_prompt;
-            st.cdp_port = ep.port;
-            st.error.clear();
+            let mut map = self.connections.lock().unwrap();
+            map.insert(
+                key.clone(),
+                BrowserConnSlot {
+                    key: key.clone(),
+                    family: family.clone(),
+                    cdp_port: ep.port,
+                    pid: ep.pid,
+                    stop: stop.clone(),
+                    done: done.clone(),
+                    status: slot_status.clone(),
+                    ctrl_tx: ctrl_slot.clone(),
+                },
+            );
         }
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
-        let status_arc = self.status.clone();
+        let status_arc = slot_status.clone();
         let total_calls = self.total_calls.clone();
-        let ctrl_slot = self.ctrl_tx.clone();
+        let connections_arc = self.connections.clone();
+        let key_for_task = key.clone();
+        let family_for_task = family.clone();
+        let done_for_task = done.clone();
         let mut current_ep = ep.clone();
+
         tokio::spawn(async move {
             let mut ready_opt = Some(ready_tx);
             let mut first_attempt = true;
@@ -4349,8 +4857,6 @@ impl AiStudioManager {
                     st.phase = "reconnecting".to_string();
                 }
 
-                // Wait with exponential backoff until a live endpoint is found (never blindly
-                // reconnect to a stale DevToolsActivePort endpoint and spam Chrome's approval dialog).
                 let found_next: CdpEndpoint;
                 let mut wait_tries: u32 = 0;
                 loop {
@@ -4364,6 +4870,7 @@ impl AiStudioManager {
                             st.connected = false;
                             st.attached_tabs = 0;
                             st.phase = "idle".to_string();
+                            done_for_task.notify_waiters();
                             return;
                         }
                         _ = tokio::time::sleep(delay) => {}
@@ -4371,11 +4878,15 @@ impl AiStudioManager {
                     {
                         let st = status_arc.lock().unwrap();
                         if !st.running {
+                            done_for_task.notify_waiters();
                             return;
                         }
                     }
                     let found = discover_cdp_endpoints(preferred_port).await;
-                    if let Some(next_ep) = found.into_iter().find(|e| endpoint_matches_browser(e, &selected_browser)) {
+                    if let Some(next_ep) = found
+                        .into_iter()
+                        .find(|e| normalize_browser_family(&e.browser) == family_for_task || endpoint_matches_browser(e, &selected_browser))
+                    {
                         found_next = next_ep;
                         break;
                     }
@@ -4386,15 +4897,33 @@ impl AiStudioManager {
                 st.browser = current_ep.browser.clone();
                 st.cdp_port = current_ep.port;
             }
+
+            {
+                let mut map = connections_arc.lock().unwrap();
+                let remove_it = map
+                    .get(&key_for_task)
+                    .map(|s| Arc::ptr_eq(&s.stop, &stop))
+                    .unwrap_or(false);
+                if remove_it {
+                    map.remove(&key_for_task);
+                }
+            }
+            done_for_task.notify_waiters();
         });
 
         match tokio::time::timeout(Duration::from_secs(30), ready_rx).await {
-            Ok(Ok(Ok(()))) => Ok(self.status_json().await),
+            Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err(anyhow!("AI Studio bridge stopped unexpectedly.")),
-            Err(_) => Err(anyhow!(
-                "Timed out waiting for Chrome/Edge/Brave to approve remote debugging or attach to AI Studio."
-            )),
+            Err(_) => {
+                let mut map = self.connections.lock().unwrap();
+                if let Some(s) = map.remove(&key) {
+                    s.stop.notify_waiters();
+                }
+                Err(anyhow!(
+                    "Timed out waiting for Chrome/Edge/Brave to approve remote debugging or attach to AI Studio."
+                ))
+            }
         }
     }
 }
@@ -4612,6 +5141,7 @@ async fn run_cdp_bridge_loop(
             AttachedTabInfo {
                 title: first_title.clone(),
                 url: first_url.clone(),
+                browser: ep.browser.clone(),
             },
         );
         attached_targets.insert(first_tid);
@@ -4872,6 +5402,7 @@ async fn run_cdp_bridge_loop(
                                         AttachedTabInfo {
                                             title: title.clone(),
                                             url: url.clone(),
+                                            browser: ep.browser.clone(),
                                         },
                                     );
                                     let target_script = match kind {
@@ -4943,7 +5474,11 @@ async fn run_cdp_bridge_loop(
                                             if changed {
                                                 attached_tab_meta.insert(
                                                     sid.clone(),
-                                                    AttachedTabInfo { title, url },
+                                                    AttachedTabInfo {
+                                                        title,
+                                                        url,
+                                                        browser: ep.browser.clone(),
+                                                    },
                                                 );
                                                 status.lock().unwrap().attached_tab_list =
                                                     attached_tab_meta.values().cloned().collect();
@@ -6146,5 +6681,56 @@ mod tests {
             bridge.effective_session_id("", "local_9101"),
             ("shared-sid-1".to_string(), TabSessionMode::Shared)
         );
+    }
+
+    #[test]
+    fn deduplicate_cdp_endpoints_removes_duplicate_ports_and_pids() {
+        let eps = vec![
+            CdpEndpoint {
+                browser: "Chrome".to_string(),
+                port: 9222,
+                ws_path: "/devtools/browser/1".to_string(),
+                source: "DevToolsActivePort".to_string(),
+                pid: Some(4200),
+                profiles: Vec::new(),
+                window_titles: Vec::new(),
+            },
+            CdpEndpoint {
+                browser: "Chrome".to_string(),
+                port: 9223,
+                ws_path: "/devtools/browser/1-dup-pid".to_string(),
+                source: "http".to_string(),
+                pid: Some(4200),
+                profiles: Vec::new(),
+                window_titles: Vec::new(),
+            },
+            CdpEndpoint {
+                browser: "Brave".to_string(),
+                port: 9224,
+                ws_path: "/devtools/browser/2".to_string(),
+                source: "DevToolsActivePort".to_string(),
+                pid: Some(5300),
+                profiles: Vec::new(),
+                window_titles: Vec::new(),
+            },
+            CdpEndpoint {
+                browser: "Brave".to_string(),
+                port: 9224,
+                ws_path: "/devtools/browser/2-dup-port".to_string(),
+                source: "http".to_string(),
+                pid: Some(5301),
+                profiles: Vec::new(),
+                window_titles: Vec::new(),
+            },
+        ];
+        let deduped = deduplicate_cdp_endpoints(eps);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].browser, "Chrome");
+        assert_eq!(deduped[1].browser, "Brave");
+        assert_eq!(normalize_browser_family("Brave (AI Studio)"), "brave");
+        let s_brave = build_windows_cdp_approver_script("Brave (AI Studio)");
+        assert!(s_brave.contains("^brave$"));
+        assert!(s_brave.contains("SendKeys"));
+        assert!(s_brave.contains("Allow once"));
     }
 }

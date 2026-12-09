@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.25.0';
+  const AUTOCONTINUE_VERSION = '3.26.0';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -27,6 +27,10 @@
     allowSettleMs: 380,
     cooldownMs: 1600,
     allowCooldownMs: 1100,
+    minDelaySec: 0, // Optional user-configured minimum wait (seconds) before every auto-continue
+    asyncWaitDefaultSec: 20, // Smart wait (seconds) when the model mentions an in-progress / check-later task
+    maxAsyncWaitSec: 300, // Upper bound for smart wait & progressive backoff
+    backoffEnabled: true, // Progressive backoff on consecutive pending/in-progress wait turns
     customPrompt: '',
   };
 
@@ -106,7 +110,7 @@
     const tail = raw.slice(-2600);
     const ascii = tail.normalize ? tail.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : tail;
     const patterns = [
-      /\blimite d['’]appels d['’]outils\b/i,
+      /\blimite d['’]appels(?:\s+d['’]outils)?\b/i,
       /\btool[\s-]*call limit\b/i,
       /\bturn limit\b/i,
       /\benvoie\s*[\u00ab"']?\s*continue\s*[\u00bb"']?/i,
@@ -119,14 +123,14 @@
       /\bsuite immediate\b/i,
       /\bprochaines? etapes?\b[\s\S]{0,400}\bcontinue/i,
       /\bremaining steps?\b[\s\S]{0,400}\bcontinue/i,
-      /\b(?:restant|reste)\s+a\s+(?:executer|faire|traiter|terminer|completer|lancer|uploader|verifier|corriger)\b/i,
+      /\b(?:restant|reste)\s+a\s+(?:executer|faire|traiter|terminer|completer|lancer|uploader|verifier|corriger|mettre\s+a\s+jour|finaliser|publier|commiter|pousser|reconstruire|compiler|tester|valider|deployer)\b/i,
       /\b(?:prochaine\s+(?:relance|passe|etape|reponse)|au\s+prochain\s+[\u00ab"'`]?(?:tour|continue|go|message|prompt|envoi)|prochain\s+[\u00ab"'`]?(?:tour|continue|go|message|prompt))\b/i,
-      /\b(?:remaining|left)\s+to\s+(?:run|execute|do|complete|finish|upload|process|check)\b/i,
+      /\b(?:remaining|left)\s+to\s+(?:run|execute|do|complete|finish|upload|process|check|update|finalize|publish|commit|push|rebuild|build|test|verify|deploy)\b/i,
       /\bnext\s+[\u00ab"'`]?(?:continue|prompt|message|turn|pass|run)\b/i,
       /\b(?<!(?:aucun|aucune|pas de|sans|0)\s)(?:[1-9]\d*\s+(?:[\w-]+\s+){0,2}restant(?:e?s)?|(?:etapes?|taches?|fichiers?|actions?|clips?|tests?|elements?|points?|parties?|blocs?)\s+restant(?:e?s)?)\b/i,
       /\b(?<!(?:aucun|aucune|no|nothing|0)\s)(?:[1-9]\d*\s+(?:[\w-]+\s+){0,2}remaining|remaining\s+(?:steps?|tasks?|files?|items?|clips?|tests?|work))\b/i,
       /\bil\s+(?:nous\s+)?reste\s+(?!(?:rien|plus\s+rien|aucun|aucune|0)\b)\S/i,
-      /\b(?:encore\s+a\s+(?:faire|executer|traiter|terminer|lancer|uploader|verifier|corriger|completer)|still\s+(?:left|remaining|need(?:s)?\s+to|to\s+(?:do|run|finish|complete|upload)))\b/i,
+      /\b(?:encore\s+a\s+(?:faire|executer|traiter|terminer|lancer|uploader|verifier|corriger|completer|mettre\s+a\s+jour|finaliser|publier|commiter|pousser|reconstruire|compiler|tester|valider|deployer)|still\s+(?:left|remaining|need(?:s)?\s+to|to\s+(?:do|run|finish|complete|upload|update|finalize|publish|commit|push|rebuild|build|test|verify|deploy)))\b/i,
       /\b(?:prochaines?\s+etapes?|suite\s+a\s+faire|a\s+faire\s+ensuite|next\s+steps?)\s*:/i,
       /\bshall i continue\b/i,
       /\bveux-tu que je continue\b/i,
@@ -144,16 +148,42 @@
     return patterns.some(re => re.test(ascii));
   }
 
+  function getChatConversationKey(rawUrl) {
+    try {
+      const u = new URL(String(rawUrl || ''));
+      const path = u.pathname.replace(/\/+$/, '') || '/';
+      return `${u.origin.toLowerCase()}${path}`;
+    } catch {
+      return String(rawUrl || '').trim();
+    }
+  }
+
   function isNewChatUrlTransition(prevUrl, nextUrl) {
     try {
-      const p1 = new URL(String(prevUrl || '')).pathname.replace(/\/+$/, '');
-      const p2 = new URL(String(nextUrl || '')).pathname.replace(/\/+$/, '');
-      const wasNew = /^\/(?:u\/\d+\/)?app$/i.test(p1);
-      const isSaved = /^\/(?:u\/\d+\/)?app\/[^/]+$/i.test(p2);
-      return wasNew && isSaved;
+      const u1 = new URL(String(prevUrl || ''));
+      const u2 = new URL(String(nextUrl || ''));
+      if (u1.origin.toLowerCase() !== u2.origin.toLowerCase()) return false;
+      const p1 = u1.pathname.replace(/\/+$/, '');
+      const p2 = u2.pathname.replace(/\/+$/, '');
+      if (/^\/(?:u\/\d+\/)?app$/i.test(p1) && /^\/(?:u\/\d+\/)?app\/[^/]+$/i.test(p2)) {
+        return true;
+      }
+      const gemNew = p1.match(/^(\/(?:u\/\d+\/)?gem\/[^/]+)$/i);
+      if (gemNew && p2.toLowerCase().startsWith(`${gemNew[1].toLowerCase()}/`)) {
+        const rest = p2.slice(gemNew[1].length + 1);
+        return Boolean(rest && !rest.includes('/'));
+      }
+      return false;
     } catch {
       return false;
     }
+  }
+
+  function isSameConversationUrl(prevUrl, nextUrl) {
+    const k1 = getChatConversationKey(prevUrl);
+    const k2 = getChatConversationKey(nextUrl);
+    if (!k1 || !k2) return true;
+    return k1 === k2 || isNewChatUrlTransition(prevUrl, nextUrl);
   }
 
   function isConfirmButtonLabel(rawText, allowBareYes) {
@@ -228,7 +258,99 @@
     return String(text || '')
       .replace(/```[\s\S]*?```/g, ' ')
       .replace(/`[^`\n]*`/g, ' ')
-      .replace(/[\u00ab"']\s*\[REBOUND_(?:DONE|ASK|CONTINUE)\]\s*[\u00bb"']/gi, ' ');
+      .replace(/[\u00ab"']\s*\[REBOUND_(?:DONE|ASK|CONTINUE|WAIT(?::[^\]]*)?)\]\s*[\u00bb"']/gi, ' ');
+  }
+
+  function parseWaitDirective(text) {
+    const raw = String(text || '');
+    if (!raw.trim()) return null;
+    const unquotedTail = stripQuotedProtocolTags(raw).slice(-1400);
+    const m = unquotedTail.match(/\[REBOUND_WAIT\s*:\s*(\d+)\s*(s|sec|secs|secondes?|m|min|mins|minutes?)?\]/i);
+    if (!m) return null;
+    const n = parseInt(m[1], 10);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    const unit = String(m[2] || 's').toLowerCase();
+    const rawSec = unit.startsWith('m') ? n * 60 : n;
+    const clamped = Math.max(3, Math.min(600, rawSec));
+    return {
+      waitSeconds: clamped,
+      source: 'protocol_tag',
+      reason: `protocol_wait (${clamped}s)`,
+    };
+  }
+
+  function detectAsyncProcessWaitCue(text, opts) {
+    const raw = String(text || '');
+    if (!raw.trim()) return null;
+    const cfg = opts || {};
+    const defaultSec = Math.max(5, Math.min(300, Number(cfg.defaultSec || DEFAULT_CONFIG.asyncWaitDefaultSec) || 20));
+    const maxSec = Math.max(defaultSec, Math.min(600, Number(cfg.maxSec || DEFAULT_CONFIG.maxAsyncWaitSec) || 300));
+    const streak = Math.max(0, Number(cfg.streak || 0) || 0);
+    const backoffEnabled = cfg.backoffEnabled !== false;
+
+    const explicitTag = parseWaitDirective(raw);
+    if (explicitTag) return explicitTag;
+
+    const tail = raw.slice(-2200);
+    const ascii = tail.normalize ? tail.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : tail;
+
+    // 1. Explicit duration mentioned with wait / check-back / retry wording
+    const explicitDurPatterns = [
+      /\b(?:attend(?:s|re|ez)?|patiente(?:z)?|reviens|revenir|revien(?:s|dra)|verifi(?:e|er|era|ez)|re-?verifi(?:e|er|ez)|relanc(?:e|er|ez)|reessaye(?:r|z)?)\s+(?:un\s+peu\s+)?(?:dans|d['’]ici|apres|environ|pendant|encore|~)?\s*(\d{1,3})\s*(s|sec|secs|secondes?|m|min|mins|minutes?)\b/i,
+      /\b(?:wait|check(?:\s+back)?|try\s+again|poll\s+again|verify|recheck|re-?check|retry|continue|come\s+back)\s+(?:in|after|for|about|roughly|~)?\s*(\d{1,3})\s*(s|sec|secs|seconds?|m|min|mins|minutes?)\b/i,
+    ];
+    for (const re of explicitDurPatterns) {
+      const m = ascii.match(re);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > 0) {
+          const unit = String(m[2] || 's').toLowerCase();
+          const sec = Math.max(5, Math.min(maxSec, unit.startsWith('m') ? n * 60 : n));
+          return {
+            waitSeconds: sec,
+            source: 'explicit_duration',
+            reason: `async_wait_hint (${sec}s)`,
+          };
+        }
+      }
+    }
+
+    // 2. Async/in-progress task phrases ("check later", "still running", FR/EN equivalents)
+    const asyncCuePatterns = [
+      /\b(?:verifi(?:er|e|ez|era)|re-?verifi(?:er|e)|controler|regarder|revenir|tester|relancer)\s+(?:un\s+peu\s+)?plus\s+tard\b/i,
+      /\b(?:il\s+(?:va\s+)?falloir|faudra|on\s+pourra|je\s+(?:vais|pourrai))\s+(?:[\w'’]+\s+){0,3}(?:plus\s+tard|apres\s+la\s+fin|une\s+fois\s+(?:termine|fini|pret))\b/i,
+      /\b(?:generation|compilation|build|rendu|upload|telechargement|traitement|processus|job|tache|script|analyse|recherche|deep\s+research|export)\s+(?:est\s+)?(?:toujours\s+|encore\s+)?(?:en\s+cours|lancee?|demarree?|non\s+terminee?|pas\s+encore\s+(?:terminee?|finie?|prete?))\b/i,
+      /\b(?:pas\s+encore\s+(?:terminee?|finie?|prete?)|toujours\s+en\s+(?:cours|train\s+de\s+(?:tourner|generer|compiler|charger|traiter|calculer|executer))|tourne\s+(?:encore|toujours|en\s+arriere[- ]plan)|en\s+arriere[- ]plan)\b/i,
+      /\b(?:patiente(?:z)?|attends?\s+un\s+(?:peu|moment|instant))\b/i,
+      /\b(?:check(?:\s+back)?|verify|recheck|come\s+back|poll)\s+(?:a\s+bit\s+)?later\b/i,
+      /\b(?:generation|build|compilation|render(?:ing)?|upload|download|processing|process|job|task|script|analysis|deep\s+research|export)\s+(?:is\s+)?(?:still\s+)?(?:in\s+progress|running|underway|started|queued|pending|not\s+(?:yet\s+)?(?:finished|complete|done|ready))\b/i,
+      /\b(?:still\s+(?:running|generating|building|compiling|rendering|processing|loading|in\s+progress)|not\s+(?:yet\s+)?(?:finished|done|ready)|running\s+in\s+(?:the\s+)?background)\b/i,
+    ];
+    if (!asyncCuePatterns.some(re => re.test(ascii))) {
+      return null;
+    }
+
+    const etaMatch = ascii.match(/\b(?:prend(?:ra)?|va\s+prendre|takes?|will\s+take|eta|environ|about|roughly)\s*(?:~|environ|about)?\s*(\d{1,3})\s*(s|sec|secs|secondes?|seconds?|m|min|mins|minutes?)\b/i);
+    let baseSec = defaultSec;
+    if (etaMatch) {
+      const n = parseInt(etaMatch[1], 10);
+      if (Number.isFinite(n) && n > 0) {
+        const unit = String(etaMatch[2] || 's').toLowerCase();
+        const fullSec = unit.startsWith('m') ? n * 60 : n;
+        baseSec = Math.max(defaultSec, Math.min(maxSec, Math.round(fullSec * 0.6)));
+      }
+    }
+
+    const mults = [1, 1.5, 2.25, 3, 4];
+    const mult = backoffEnabled ? mults[Math.min(streak, mults.length - 1)] : 1;
+    const waitSeconds = Math.max(5, Math.min(maxSec, Math.round(baseSec * mult)));
+    return {
+      waitSeconds,
+      source: streak > 0 && backoffEnabled ? 'async_backoff' : 'async_cue',
+      reason: streak > 0 && backoffEnabled
+        ? `async_in_progress_backoff (${waitSeconds}s, #${streak + 1})`
+        : `async_in_progress (${waitSeconds}s)`,
+    };
   }
 
   function hasExplicitCompletionCue(text) {
@@ -323,15 +445,23 @@
 
     // Server ground truth (live MCP jobs, active tool calls, pending access approvals, plan_manage state)
     const gt = snap.groundTruth && Number(snap.groundTruth.connectedServers || 0) > 0 ? snap.groundTruth : null;
+    let mcpBusyEscalated = false;
+    let mcpBusyReason = '';
     if (gt) {
       const runningJobs = Number(gt.runningJobs || 0);
       const activeCalls = Number(gt.activeCalls || 0);
       if (runningJobs > 0 || activeCalls > 0) {
-        return {
-          state: 'mcp_busy',
-          action: 'wait',
-          reason: runningJobs > 0 ? `mcp_jobs_running (${runningJobs})` : `mcp_calls_active (${activeCalls})`,
-        };
+        mcpBusyReason = runningJobs > 0 ? `mcp_jobs_running (${runningJobs})` : `mcp_calls_active (${activeCalls})`;
+        const busyElapsedMs = Math.max(0, Number(hist.mcpBusyElapsedMs || 0) || 0);
+        const busyFallbackMs = Math.max(5000, Number(hist.mcpBusyFallbackMs || 18000) || 18000);
+        if (busyElapsedMs < busyFallbackMs) {
+          return {
+            state: 'mcp_busy',
+            action: 'wait',
+            reason: mcpBusyReason,
+          };
+        }
+        mcpBusyEscalated = true;
       }
       const pendingAccess = Number(gt.pendingAccessCount || 0);
       if (pendingAccess > 0) {
@@ -360,11 +490,44 @@
       return { state: 'limit_reached', action: 'stop', reason: `max_consecutive_reached (${maxConsecutive})` };
     }
 
-    const hasRemainingPlan = Boolean(gt && gt.hasPlan && Number(gt.remainingSteps || 0) > Number(gt.blockedSteps || 0));
     const text = String(snap.lastTurnText || '').trim();
-    if (!text && !snap.hasContinueButton && !hasRemainingPlan) {
+    if (!text && !snap.hasContinueButton) {
       return { state: 'idle', action: 'wait', reason: 'no_turn_text' };
     }
+
+    const withDelay = decision => {
+      if (!decision || (decision.action !== 'send_prompt' && decision.action !== 'click_continue' && decision.action !== 'click_confirm')) {
+        return decision;
+      }
+      const minDelaySec = Math.max(0, Math.min(300, Number(hist.minDelaySec || 0) || 0));
+      const asyncCue = detectAsyncProcessWaitCue(text, {
+        defaultSec: hist.asyncWaitDefaultSec,
+        maxSec: hist.maxAsyncWaitSec,
+        streak: hist.asyncWaitStreak,
+        backoffEnabled: hist.backoffEnabled,
+      });
+      let asyncSec = asyncCue ? asyncCue.waitSeconds : 0;
+      let asyncReason = asyncCue ? asyncCue.reason : '';
+      if (mcpBusyEscalated) {
+        const defaultSec = Math.max(5, Math.min(300, Number(hist.asyncWaitDefaultSec || DEFAULT_CONFIG.asyncWaitDefaultSec) || 20));
+        const maxSec = Math.max(defaultSec, Math.min(600, Number(hist.maxAsyncWaitSec || DEFAULT_CONFIG.maxAsyncWaitSec) || 300));
+        const streak = Math.max(0, Number(hist.asyncWaitStreak || 0) || 0);
+        const mults = [1, 1.5, 2.25, 3, 4];
+        const mult = hist.backoffEnabled !== false ? mults[Math.min(streak, mults.length - 1)] : 1;
+        const busyWaitSec = Math.max(5, Math.min(maxSec, Math.round(defaultSec * mult)));
+        if (busyWaitSec > asyncSec) {
+          asyncSec = busyWaitSec;
+          asyncReason = `mcp_busy_wait (${busyWaitSec}s, ${mcpBusyReason})`;
+        }
+      }
+      const delaySec = Math.max(minDelaySec, asyncSec);
+      if (delaySec <= 0) return decision;
+      return Object.assign({}, decision, {
+        delaySec,
+        delayReason: asyncSec >= minDelaySec && asyncReason ? asyncReason : `min_delay (${minDelaySec}s)`,
+        isAsyncWait: Boolean(asyncCue || mcpBusyEscalated),
+      });
+    };
 
     const stag = detectStagnation(text, hist.previousTexts);
     if (stag.stagnated) {
@@ -372,7 +535,7 @@
     }
 
     if (snap.hasContinueButton) {
-      return { state: 'needs_continue_button', action: 'click_continue', reason: 'continue_button_visible' };
+      return withDelay({ state: 'needs_continue_button', action: 'click_continue', reason: 'continue_button_visible' });
     }
 
     const explicitContinue = hasExplicitContinueCue(text);
@@ -380,23 +543,28 @@
     const openChecklist = hasOpenChecklistItems(text);
     const explicitDone = hasExplicitCompletionCue(text);
     const continueMode = String(hist.continueMode || DEFAULT_CONFIG.continueMode).toLowerCase();
+    const waitDirective = parseWaitDirective(text);
 
-    if (explicitDone && !explicitContinue && !unclosedFence && !openChecklist) {
+    if (explicitDone && !explicitContinue && !unclosedFence && !openChecklist && !waitDirective) {
       return { state: 'done', action: 'stop', reason: 'explicit_completion' };
     }
 
     if (snap.hasConfirmButton) {
-      return { state: 'needs_confirm_button', action: 'click_confirm', reason: 'confirm_button_visible' };
+      return withDelay({ state: 'needs_confirm_button', action: 'click_confirm', reason: 'confirm_button_visible' });
+    }
+
+    if (waitDirective) {
+      return withDelay({ state: 'needs_continue_prompt', action: 'send_prompt', reason: waitDirective.reason });
     }
 
     if (unclosedFence) {
-      return { state: 'needs_continue_prompt', action: 'send_prompt', reason: 'unclosed_code_fence' };
+      return withDelay({ state: 'needs_continue_prompt', action: 'send_prompt', reason: 'unclosed_code_fence' });
     }
     if (explicitContinue) {
-      return { state: 'needs_continue_prompt', action: 'send_prompt', reason: 'explicit_continue_cue' };
+      return withDelay({ state: 'needs_continue_prompt', action: 'send_prompt', reason: 'explicit_continue_cue' });
     }
     if (openChecklist) {
-      return { state: 'needs_continue_prompt', action: 'send_prompt', reason: 'open_checklist_items' };
+      return withDelay({ state: 'needs_continue_prompt', action: 'send_prompt', reason: 'open_checklist_items' });
     }
 
     if (hasBlockingUserQuestion(text)) {
@@ -411,12 +579,12 @@
         if (blockedSteps > 0 && remainingSteps === blockedSteps) {
           return { state: 'done', action: 'stop', reason: 'mcp_plan_blocked' };
         }
-        return {
+        return withDelay({
           state: 'needs_continue_prompt',
           action: 'send_prompt',
           reason: 'mcp_plan_remaining',
           nextStepTitle: String(gt.nextStepTitle || ''),
-        };
+        });
       }
       if (totalSteps > 0 && remainingSteps === 0) {
         return { state: 'done', action: 'stop', reason: 'mcp_plan_complete' };
@@ -424,7 +592,7 @@
     }
 
     if (continueMode !== 'cues_only') {
-      return { state: 'needs_continue_prompt', action: 'send_prompt', reason: 'until_done_active' };
+      return withDelay({ state: 'needs_continue_prompt', action: 'send_prompt', reason: 'until_done_active' });
     }
 
     return { state: 'done', action: 'stop', reason: 'completed_turn' };
@@ -453,12 +621,12 @@
     const stepHintEn = nextStep ? ` Next plan step: "${nextStep}".` : '';
     if (preset === 'dev') {
       return isFrench
-        ? `Continue (relance auto #${stepNum}) : termine les \u00e9tapes restantes en cours (tests, v\u00e9rification, commit/livraison si pr\u00e9vu) sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait.${stepHintFr} D\u00e8s que la t\u00e2che est compl\u00e8tement termin\u00e9e, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).`
-        : `Continue (auto-continue #${stepNum}): complete the remaining steps in progress (tests, verification, commit/release if applicable) without repeating completed work.${stepHintEn} Once the task is fully finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).`;
+        ? `Continue (relance auto #${stepNum}) : termine les \u00e9tapes restantes en cours (tests, v\u00e9rification, commit/livraison si pr\u00e9vu) sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait.${stepHintFr} Si un processus externe est encore en cours, termine par [REBOUND_WAIT:30s] (ou dur\u00e9e adapt\u00e9e). D\u00e8s que la t\u00e2che est compl\u00e8tement termin\u00e9e, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).`
+        : `Continue (auto-continue #${stepNum}): complete the remaining steps in progress (tests, verification, commit/release if applicable) without repeating completed work.${stepHintEn} If an async process is still running, end with [REBOUND_WAIT:30s] (or appropriate duration). Once the task is fully finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).`;
     }
     return isFrench
-      ? `Continue (relance auto #${stepNum}) : poursuis exactement o\u00f9 tu t\u2019es arr\u00eat\u00e9 et termine les \u00e9tapes restantes sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait.${stepHintFr} D\u00e8s que tout est termin\u00e9, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).`
-      : `Continue (auto-continue #${stepNum}): pick up right where you left off and complete the remaining steps without repeating completed work.${stepHintEn} Once everything is finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).`;
+      ? `Continue (relance auto #${stepNum}) : poursuis exactement o\u00f9 tu t\u2019es arr\u00eat\u00e9 et termine les \u00e9tapes restantes sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait.${stepHintFr} Si une g\u00e9n\u00e9ration ou t\u00e2che est encore en cours, termine par [REBOUND_WAIT:30s]. D\u00e8s que tout est termin\u00e9, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).`
+      : `Continue (auto-continue #${stepNum}): pick up right where you left off and complete the remaining steps without repeating completed work.${stepHintEn} If a generation or async task is still running, end with [REBOUND_WAIT:30s]. Once everything is finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).`;
   }
 
   function isStaleAutoContinueText(draftText, basePrompt, lastSubmittedPrompt) {
@@ -682,29 +850,61 @@
       const nodes = root.querySelectorAll(GEMINI_STOP_QUERY);
       for (const n of nodes) {
         const btn = n.tagName === 'BUTTON' ? n : n.closest('button');
-        if (btn && !btn.closest('#rebound-autocontinue-host') && isVisible(btn)) return btn;
+        if (!btn || btn.closest('#rebound-autocontinue-host') || btn.closest('model-response')) continue;
+        if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || !isVisible(btn)) continue;
+        return btn;
       }
       const sendBtns = root.querySelectorAll('button.send-button, button[aria-label*="Send" i], button[aria-label*="Envoyer" i]');
       for (const sendBtn of sendBtns) {
         if (sendBtn.closest('#rebound-autocontinue-host') || !isVisible(sendBtn)) continue;
+        if (sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true') continue;
         const lbl = `${sendBtn.getAttribute('aria-label') || ''} ${cleanButtonLabel(sendBtn)}`;
         const ascii = lbl.normalize ? lbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : lbl;
         if (/\b(feedback|commentaire|signaler)\b/i.test(ascii)) continue;
         if (/\b(stop|arreter|interrompre)\b/i.test(ascii)) return sendBtn;
         const iconTxt = (sendBtn.querySelector('mat-icon, .google-symbols')?.textContent || '').trim();
         if (/^stop(_circle)?$/i.test(iconTxt)) return sendBtn;
-        if (sendBtn.querySelector('.stop-icon, [class*="stop-icon"], svg rect')) return sendBtn;
+        if (sendBtn.querySelector('.stop-icon, [class*="stop-icon"]')) return sendBtn;
+        // Only treat an inline SVG <rect> as a Stop square when the button is NOT explicitly labeled Send/Envoyer
+        // and the SVG has no arrow <path>/<polygon> (avoids false positives on clipPath/bounding-box rects).
+        if (!/\b(send|envoyer|submit)\b/i.test(ascii)) {
+          const svgs = sendBtn.querySelectorAll('svg');
+          for (const svg of svgs) {
+            if (svg.querySelector('path, polygon')) continue;
+            const rects = [...svg.querySelectorAll('rect')].filter(r => {
+              if (r.closest('defs, clipPath, mask')) return false;
+              const fill = String(r.getAttribute('fill') || '').trim().toLowerCase();
+              return fill !== 'none' && fill !== 'transparent';
+            });
+            if (rects.length === 1) return sendBtn;
+          }
+        }
       }
       return null;
     },
     isGenerating(doc) {
       const root = doc || document;
       if (this.findStopButton(root)) return true;
-      const busyNodes = root.querySelectorAll(
-        'model-response [aria-busy="true"], model-response mat-progress-bar, bard-avatar[is-loading="true"], .response-streaming, [data-streaming="true"]'
+      const turns = this.findModelTurns(root);
+      const lastTurn = turns.length ? turns[turns.length - 1] : null;
+      const isInEarlierTurn = el => {
+        if (!lastTurn || turns.length <= 1) return false;
+        const ownerTurn = el.closest('model-response, message-content.model-response-text, .model-response-text, [data-message-author-role="model"], [data-turn-role="model"]');
+        return Boolean(ownerTurn && ownerTurn !== lastTurn && !lastTurn.contains(ownerTurn));
+      };
+      const lastTurnHasActions = Boolean(
+        lastTurn &&
+        [...lastTurn.querySelectorAll('message-actions, .response-footer, .buttons-container')].some(isVisible)
+      );
+      const busyScope = lastTurn || root;
+      const busyNodes = busyScope.querySelectorAll(
+        '[aria-busy="true"], mat-progress-bar, bard-avatar[is-loading="true"], .response-streaming, [data-streaming="true"]'
       );
       for (const n of busyNodes) {
-        if (!n.closest('#rebound-autocontinue-host') && isVisible(n)) return true;
+        if (n.closest('#rebound-autocontinue-host') || isInEarlierTurn(n) || !isVisible(n)) continue;
+        // After a tool-call limit cutoff, Gemini can leave a stale aria-busy or progress bar on a finished turn that already rendered message-actions.
+        if (lastTurnHasActions && n.matches('[aria-busy="true"], mat-progress-bar')) continue;
+        return true;
       }
       return false;
     },
@@ -1030,23 +1230,28 @@
         tooltip: s.statusReason ? `Auto-Continue OFF — ${s.statusReason}` : 'Auto-Continue OFF — click ON to enable',
       };
     }
+    const delayRemSec = s.status === 'cooldown' && Number(s.delayUntil || 0) > 0
+      ? Math.max(1, Math.ceil((Number(s.delayUntil) - Date.now()) / 1000))
+      : 0;
     const shortState = s.status === 'allowing'
       ? 'Allow'
       : s.status === 'generating'
         ? 'Live'
         : s.status === 'mcp_busy'
           ? 'Busy'
-          : s.status === 'waiting'
-            ? 'Check'
-            : s.status === 'sent'
-              ? 'Sent'
-              : s.status === 'done'
-                ? (s.statusReason === 'Task marked complete' || s.statusReason === 'All plan steps completed'
-                  ? 'Done'
-                  : s.statusReason === 'Waiting for your answer / choice' || String(s.statusReason || '').startsWith('MCP approval needed')
-                    ? 'Ask'
-                    : 'Idle')
-                : 'Watch';
+          : s.status === 'cooldown'
+            ? (delayRemSec > 0 ? `Wait ${delayRemSec}s` : 'Wait')
+            : s.status === 'waiting'
+              ? 'Check'
+              : s.status === 'sent'
+                ? 'Sent'
+                : s.status === 'done'
+                  ? (s.statusReason === 'Task marked complete' || s.statusReason === 'All plan steps completed'
+                    ? 'Done'
+                    : s.statusReason === 'Waiting for your answer / choice' || String(s.statusReason || '').startsWith('MCP approval needed')
+                      ? 'Ask'
+                      : 'Idle')
+                  : 'Watch';
     return {
       label: `Rebound · Auto (${count}/${max})`,
       shortState,
@@ -1094,12 +1299,22 @@
       allowSettleMs: DEFAULT_CONFIG.allowSettleMs,
       cooldownMs: DEFAULT_CONFIG.cooldownMs,
       allowCooldownMs: DEFAULT_CONFIG.allowCooldownMs,
+      minDelaySec: DEFAULT_CONFIG.minDelaySec,
+      asyncWaitDefaultSec: DEFAULT_CONFIG.asyncWaitDefaultSec,
+      maxAsyncWaitSec: DEFAULT_CONFIG.maxAsyncWaitSec,
+      backoffEnabled: DEFAULT_CONFIG.backoffEnabled,
       customPrompt: '',
       consecutiveCount: 0,
       consecutiveRetries: 0,
       allowCount: 0,
-      status: 'off', // off | watching | generating | allowing | waiting | sent | stopped | done
+      asyncWaitStreak: 0,
+      status: 'off', // off | watching | generating | allowing | cooldown | waiting | sent | stopped | done
       statusReason: '',
+      delayUntil: 0,
+      delayTotalSec: 0,
+      delayReason: '',
+      delayTurnKey: '',
+      delayIsAsyncWait: false,
       drawerOpen: false,
       inFlight: false,
       lastActionAt: 0,
@@ -1108,6 +1323,8 @@
       composerDraftArmed: false,
       lastSubmittedPrompt: '',
       lastUrl: location.href,
+      boundConversationUrl: location.href,
+      mcpBusySince: 0,
       groundTruth: null,
       previousTexts: [],
       log: [],
@@ -1134,8 +1351,10 @@
     let pendingSettleSig = '';
     let pendingSettleDueAt = 0;
     let pendingAllowDueAt = 0;
+    let waitedTurnKey = '';
     let settleTimer = null;
     let allowTimer = null;
+    let delayTimer = null;
     let mutationTimer = null;
     let watchTimer = null;
     let observer = null;
@@ -1146,9 +1365,22 @@
       render();
     }
 
+    function clearDelayState() {
+      state.delayUntil = 0;
+      state.delayTotalSec = 0;
+      state.delayReason = '';
+      state.delayTurnKey = '';
+      state.delayIsAsyncWait = false;
+      if (delayTimer) {
+        clearTimeout(delayTimer);
+        delayTimer = null;
+      }
+    }
+
     function clearTimers() {
       pendingSettleDueAt = 0;
       pendingAllowDueAt = 0;
+      clearDelayState();
       if (settleTimer) {
         clearTimeout(settleTimer);
         settleTimer = null;
@@ -1177,12 +1409,36 @@
     function stopNow(reason, isErr) {
       state.enabled = false;
       state.inFlight = false;
+      state.mcpBusySince = 0;
       state.status = 'stopped';
       state.statusReason = reason || 'Stopped by user';
       clearTimers();
       disconnectObserver();
       addLog('stop', state.statusReason, !isErr);
       render();
+    }
+
+    function guardConversationScope() {
+      const curUrl = location.href;
+      if (curUrl === state.lastUrl) return true;
+      const prevUrl = state.lastUrl;
+      state.lastUrl = curUrl;
+      if (isSameConversationUrl(prevUrl, curUrl) && isSameConversationUrl(state.boundConversationUrl, curUrl)) {
+        state.boundConversationUrl = curUrl;
+        return true;
+      }
+      state.boundConversationUrl = curUrl;
+      state.consecutiveCount = 0;
+      state.consecutiveRetries = 0;
+      state.allowCount = 0;
+      state.asyncWaitStreak = 0;
+      state.mcpBusySince = 0;
+      state.composerDraftArmed = false;
+      waitedTurnKey = '';
+      state.previousTexts = [];
+      snapshotCurrentTurns();
+      stopNow('Paused: switched conversation', false);
+      return false;
     }
 
     function disconnectObserver() {
@@ -1230,6 +1486,11 @@
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
         state.allowCount = 0;
+        state.asyncWaitStreak = 0;
+        state.mcpBusySince = 0;
+        state.lastUrl = location.href;
+        state.boundConversationUrl = location.href;
+        waitedTurnKey = '';
         state.previousTexts = [];
         state.status = 'watching';
         state.statusReason = 'Watching for turn end';
@@ -1260,19 +1521,7 @@
     async function evaluatePage() {
       if (!state.enabled || state.inFlight) return;
 
-      if (location.href !== state.lastUrl) {
-        const prevUrl = state.lastUrl;
-        state.lastUrl = location.href;
-        if (!isNewChatUrlTransition(prevUrl, state.lastUrl)) {
-          state.consecutiveCount = 0;
-          state.consecutiveRetries = 0;
-          state.allowCount = 0;
-          state.previousTexts = [];
-          snapshotCurrentTurns();
-          render();
-          return;
-        }
-      }
+      if (!guardConversationScope()) return;
 
       // 1. Check Allow / Autoriser permission buttons FIRST — they often appear MID-TURN while isGenerating is true.
       if (state.autoAllow && typeof adapter.findAllowButton === 'function') {
@@ -1306,6 +1555,8 @@
       const generating = adapter.isGenerating(document);
       if (generating) {
         pendingSettleDueAt = 0;
+        state.mcpBusySince = 0;
+        clearDelayState();
         if (settleTimer) {
           clearTimeout(settleTimer);
           settleTimer = null;
@@ -1315,6 +1566,29 @@
           state.statusReason = 'Model responding...';
           render();
         }
+        return;
+      }
+
+      // If we are counting down a smart delay / async wait on this turn, update countdown or fire when due
+      if (state.delayUntil > 0) {
+        const nowTs = Date.now();
+        if (nowTs < state.delayUntil) {
+          const rem = Math.max(1, Math.ceil((state.delayUntil - nowTs) / 1000));
+          state.status = 'cooldown';
+          state.statusReason = `Waiting ${rem}s / ${state.delayTotalSec}s (${state.delayReason})`;
+          render();
+          return;
+        }
+        const finishedKey = state.delayTurnKey;
+        const wasAsync = state.delayIsAsyncWait;
+        clearDelayState();
+        waitedTurnKey = finishedKey || '__waited__';
+        if (wasAsync) {
+          state.asyncWaitStreak += 1;
+        } else {
+          state.asyncWaitStreak = 0;
+        }
+        await actAfterSettle();
         return;
       }
 
@@ -1397,6 +1671,7 @@
 
     async function clickAllowAfterSettle() {
       if (!state.enabled || !state.autoAllow || state.inFlight) return;
+      if (!guardConversationScope()) return;
       if (typeof adapter.findAllowButton !== 'function') return;
       const allowBtn = adapter.findAllowButton(document);
       if (!allowBtn) return;
@@ -1424,6 +1699,7 @@
 
     async function actAfterSettle() {
       if (!state.enabled || state.inFlight) return;
+      if (!guardConversationScope()) return;
       if (adapter.isGenerating(document)) {
         pendingSettleSig = '';
         state.status = 'generating';
@@ -1458,6 +1734,17 @@
       pendingSettleDueAt = 0;
 
       const groundTruth = await fetchGroundTruth();
+      if (!state.enabled || !guardConversationScope()) return;
+      const gtRunning = Boolean(
+        groundTruth &&
+        Number(groundTruth.connectedServers || 0) > 0 &&
+        (Number(groundTruth.runningJobs || 0) > 0 || Number(groundTruth.activeCalls || 0) > 0)
+      );
+      if (gtRunning) {
+        if (!state.mcpBusySince) state.mcpBusySince = Date.now();
+      } else {
+        state.mcpBusySince = 0;
+      }
       const snapshot = {
         isGenerating: false,
         hasContinueButton: Boolean(continueBtn),
@@ -1474,6 +1761,12 @@
         maxConsecutive: state.maxConsecutive,
         maxRetries: state.maxRetries,
         continueMode: state.continueMode,
+        minDelaySec: state.minDelaySec,
+        asyncWaitDefaultSec: state.asyncWaitDefaultSec,
+        maxAsyncWaitSec: state.maxAsyncWaitSec,
+        asyncWaitStreak: state.asyncWaitStreak,
+        backoffEnabled: state.backoffEnabled,
+        mcpBusyElapsedMs: state.mcpBusySince ? (Date.now() - state.mcpBusySince) : 0,
       });
 
       const compNow = adapter.findComposer(document);
@@ -1485,7 +1778,11 @@
       if (hasUserDraft && state.composerDraftArmed && decision.state === 'done') {
         effectiveDecision = { state: 'needs_continue_prompt', action: 'send_prompt', reason: 'queued_composer_draft' };
       } else if (hasUserDraft && (decision.action === 'click_continue' || decision.action === 'click_confirm')) {
-        effectiveDecision = { state: 'needs_continue_prompt', action: 'send_prompt', reason: `${decision.reason}+composer_draft` };
+        effectiveDecision = Object.assign({}, decision, {
+          state: 'needs_continue_prompt',
+          action: 'send_prompt',
+          reason: `${decision.reason}+composer_draft`,
+        });
       }
 
       if (effectiveDecision.action === 'wait') {
@@ -1493,6 +1790,34 @@
         state.statusReason = effectiveDecision.reason;
         render();
         return;
+      }
+
+      // Smart pre-continue delay / async-process wait countdown (avoids tight-looping while an external task is still running)
+      const neededDelaySec = Number(effectiveDecision.delaySec || 0);
+      if (
+        neededDelaySec > 0 &&
+        waitedTurnKey !== turnKey &&
+        (effectiveDecision.action === 'send_prompt' || effectiveDecision.action === 'click_continue' || effectiveDecision.action === 'click_confirm')
+      ) {
+        clearDelayState();
+        state.delayTotalSec = neededDelaySec;
+        state.delayUntil = Date.now() + neededDelaySec * 1000;
+        state.delayReason = effectiveDecision.delayReason || `${neededDelaySec}s`;
+        state.delayTurnKey = turnKey;
+        state.delayIsAsyncWait = Boolean(effectiveDecision.isAsyncWait);
+        state.status = 'cooldown';
+        state.statusReason = `Waiting ${neededDelaySec}s / ${neededDelaySec}s (${state.delayReason})`;
+        addLog('wait', `Waiting ${neededDelaySec}s before continuing (${state.delayReason})`, true);
+        delayTimer = setTimeout(() => {
+          delayTimer = null;
+          if (!state.enabled || state.inFlight) return;
+          evaluatePage().catch(() => {});
+        }, neededDelaySec * 1000 + 80);
+        render();
+        return;
+      }
+      if (!effectiveDecision.isAsyncWait) {
+        state.asyncWaitStreak = 0;
       }
 
       if (effectiveDecision.action === 'stop') {
@@ -1675,6 +2000,9 @@
       state.consecutiveCount = 0;
       state.consecutiveRetries = 0;
       state.allowCount = 0;
+      state.asyncWaitStreak = 0;
+      waitedTurnKey = '';
+      clearDelayState();
       state.previousTexts = [];
     };
     const onDocClick = ev => {
@@ -1809,7 +2137,7 @@
     function render() {
       const dotCls = !state.enabled
         ? ''
-        : state.status === 'generating' || state.status === 'waiting' || state.status === 'allowing' || state.status === 'mcp_busy'
+        : state.status === 'generating' || state.status === 'waiting' || state.status === 'allowing' || state.status === 'mcp_busy' || state.status === 'cooldown'
           ? 'busy'
           : state.status === 'stopped'
             ? 'warn'
@@ -1964,6 +2292,24 @@
         : `Status: ${state.status} (${state.consecutiveCount}/${state.maxConsecutive})`;
       ctrl.append(statusLine);
 
+      if (state.status === 'cooldown' && state.delayUntil > Date.now()) {
+        const cdRow = document.createElement('div');
+        cdRow.className = 'row';
+        const cdTxt = document.createElement('span');
+        cdTxt.className = 'muted';
+        const rem = Math.max(1, Math.ceil((state.delayUntil - Date.now()) / 1000));
+        cdTxt.textContent = `Smart delay active (${rem}s left)`;
+        const bSkipDelay = Object.assign(document.createElement('button'), { type: 'button', className: 'btn primary sm', textContent: 'Continue now' });
+        bSkipDelay.addEventListener('click', () => {
+          const key = state.delayTurnKey || '__skipped__';
+          clearDelayState();
+          waitedTurnKey = key;
+          actAfterSettle().catch(() => {});
+        });
+        cdRow.append(cdTxt, bSkipDelay);
+        ctrl.append(cdRow);
+      }
+
       const gtLine = document.createElement('div');
       gtLine.className = 'muted';
       const gt = state.groundTruth;
@@ -2017,6 +2363,67 @@
       });
       maxRow.append(maxLbl, maxInp);
       ctrl.append(maxRow);
+
+      const delayRow = document.createElement('div');
+      delayRow.className = 'row';
+      const delayLbl = document.createElement('span');
+      delayLbl.className = 'muted';
+      delayLbl.textContent = 'Delay before continue (s)';
+      const delayInp = Object.assign(document.createElement('input'), {
+        type: 'number',
+        min: '0',
+        max: '300',
+        value: String(state.minDelaySec || 0),
+        title: 'Minimum wait in seconds before each auto-continue (0 = instant unless async process detected)',
+      });
+      delayInp.addEventListener('change', () => {
+        const v = Math.max(0, Math.min(300, parseInt(delayInp.value, 10) || 0));
+        state.minDelaySec = v;
+        delayInp.value = String(v);
+        render();
+      });
+      delayRow.append(delayLbl, delayInp);
+      ctrl.append(delayRow);
+
+      const asyncRow = document.createElement('div');
+      asyncRow.className = 'row';
+      const asyncLbl = document.createElement('span');
+      asyncLbl.className = 'muted';
+      asyncLbl.textContent = 'Async / check-later wait (s)';
+      const asyncInp = Object.assign(document.createElement('input'), {
+        type: 'number',
+        min: '5',
+        max: '300',
+        value: String(state.asyncWaitDefaultSec || DEFAULT_CONFIG.asyncWaitDefaultSec),
+        title: 'Default wait (with progressive backoff) when the model says a task is still running or to check later',
+      });
+      asyncInp.addEventListener('change', () => {
+        const v = Math.max(5, Math.min(300, parseInt(asyncInp.value, 10) || DEFAULT_CONFIG.asyncWaitDefaultSec));
+        state.asyncWaitDefaultSec = v;
+        asyncInp.value = String(v);
+        render();
+      });
+      asyncRow.append(asyncLbl, asyncInp);
+      ctrl.append(asyncRow);
+
+      const backoffRow = document.createElement('div');
+      backoffRow.className = 'row';
+      const backoffLbl = document.createElement('label');
+      backoffLbl.style.display = 'inline-flex';
+      backoffLbl.style.alignItems = 'center';
+      backoffLbl.style.gap = '7px';
+      backoffLbl.style.cursor = 'pointer';
+      const backoffCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: state.backoffEnabled !== false });
+      backoffCb.addEventListener('change', () => {
+        state.backoffEnabled = backoffCb.checked;
+        render();
+      });
+      const backoffTxt = document.createElement('span');
+      backoffTxt.className = 'muted';
+      backoffTxt.textContent = 'Progressive backoff on pending tasks';
+      backoffLbl.append(backoffCb, backoffTxt);
+      backoffRow.append(backoffLbl);
+      ctrl.append(backoffRow);
 
       const modeRow = document.createElement('div');
       modeRow.className = 'row';
@@ -2112,6 +2519,9 @@
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
         state.allowCount = 0;
+        state.asyncWaitStreak = 0;
+        waitedTurnKey = '';
+        clearDelayState();
         state.previousTexts = [];
         render();
       });
@@ -2189,6 +2599,10 @@
             actAfterSettle().catch(() => {});
             return;
           }
+          if (state.delayUntil > 0 && now >= state.delayUntil) {
+            evaluatePage().catch(() => {});
+            return;
+          }
           evaluatePage().catch(() => {});
         })
       : () => {};
@@ -2254,8 +2668,12 @@
     hasExplicitContinueCue,
     hasExplicitCompletionCue,
     hasBlockingUserQuestion,
+    parseWaitDirective,
+    detectAsyncProcessWaitCue,
     isTransientErrorText,
+    getChatConversationKey,
     isNewChatUrlTransition,
+    isSameConversationUrl,
     isConfirmButtonLabel,
     isAllowButtonLabel,
     isNonToolPermissionContext,

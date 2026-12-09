@@ -876,6 +876,159 @@
     return { ok: applied.length > 0, level: targetLvl, applied };
   }
 
+  function readToggleState(doc, regex) {
+    const toggle = findRunSettingsToggle(doc, regex);
+    if (!toggle) return null;
+    const isChecked = toggle.type === 'checkbox'
+      ? Boolean(toggle.checked)
+      : toggle.getAttribute('aria-checked') === 'true';
+    return isChecked;
+  }
+
+  function readRunSettingsStateDom(doc, extra) {
+    const root = doc || document;
+    const ext = extra || {};
+    const trigger = root.querySelector(
+      'ms-model-selector button, ms-model-selector, [data-test-id*="model-selector" i], button[aria-label*="model" i], mat-select[aria-label*="model" i]'
+    );
+    const domModel = trigger ? (trigger.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+    const model = domModel || String(ext.model || '').replace(/^models\//, '');
+
+    const outEl = findOutputLengthInput(root);
+    const outputLength = outEl && Number.isFinite(Number(outEl.value)) && Number(outEl.value) > 0
+      ? Number(outEl.value)
+      : (Number(ext.lastOutputLength || 0) || 0);
+    const outputMax = outEl && Number.isFinite(Number(outEl.max || outEl.getAttribute('aria-valuemax')))
+      ? Number(outEl.max || outEl.getAttribute('aria-valuemax'))
+      : 0;
+
+    const tempEl = [...root.querySelectorAll('input[type="range"], input[type="number"], mat-slider input')]
+      .filter(isVisible)
+      .find(el => {
+        const ctx = `${el.getAttribute('aria-label') || ''} ${el.closest('.settings-item, .setting-row, div')?.textContent || ''}`;
+        return /temperature|temp\u00e9rature/i.test(ctx) && !/thinking|budget|output/i.test(el.getAttribute('aria-label') || '');
+      });
+    const temperature = tempEl && Number.isFinite(Number(tempEl.value)) ? Number(tempEl.value) : null;
+
+    const tools = {
+      googleSearch: readToggleState(root, /grounding with google search|google search/i),
+      urlContext: readToggleState(root, /url context|browse the url/i),
+      codeExecution: readToggleState(root, /code execution/i),
+      functionCalling: readToggleState(root, /function calling/i),
+      thinking: readToggleState(root, /\bthinking\b/i),
+    };
+
+    const domTok = readDomTokenCount(root);
+    const totalTokens = Number(ext.totalTokens || 0) || (domTok ? domTok.totalTokens : 0);
+    const contextWindow = Number(ext.contextWindow || 0) || (domTok ? domTok.contextWindow : DEFAULT_CONTEXT_WINDOW) || DEFAULT_CONTEXT_WINDOW;
+    const contextPct = totalTokens > 0 ? Math.round((totalTokens / contextWindow) * 1000) / 10 : 0;
+
+    return {
+      surface: detectAiStudioSurface(typeof location !== 'undefined' ? location.href : ''),
+      model: model || 'unknown',
+      profile: ext.activeProfileId || '',
+      thinkingLevel: ext.currentThinkingLevel || 'medium',
+      temperature,
+      outputLength,
+      outputMax,
+      tools,
+      context: {
+        used: totalTokens,
+        limit: contextWindow,
+        pct: contextPct,
+      },
+      finishReason: ext.finishReason || '',
+      autoPilot: ext.autoPilotEnabled !== false,
+    };
+  }
+
+  /**
+   * Granular self-configuration handler used by the agent's `aistudio_configure` meta-tool.
+   * Applies only the fields explicitly supplied in `patch`, auto-opening Run Settings / Advanced Settings when needed.
+   */
+  async function configureAiStudioDom(doc, patch) {
+    const root = doc || document;
+    const p = patch && typeof patch === 'object' ? patch : {};
+    const applied = [];
+    const skipped = [];
+
+    await ensureRunSettingsPanelOpen(root);
+
+    if (p.model != null && String(p.model).trim()) {
+      const rawModel = String(p.model).trim();
+      const hints = Array.isArray(p.model) ? p.model : [rawModel];
+      const mRes = await selectModelDom(root, hints);
+      if (mRes.found) {
+        applied.push(mRes.changed ? `Model: ${mRes.model}` : `Model: ${mRes.model} (already active)`);
+      } else {
+        skipped.push(`Model (${rawModel})`);
+      }
+    }
+
+    const toolSpecs = [
+      ['googleSearch', 'Google Search', /grounding with google search|google search/i],
+      ['urlContext', 'URL Context', /url context|browse the url/i],
+      ['codeExecution', 'Code Execution', /code execution/i],
+      ['functionCalling', 'Function Calling', /function calling/i],
+    ];
+    for (const [key, label, re] of toolSpecs) {
+      if (typeof p[key] === 'boolean') {
+        const res = setToggleState(root, re, p[key]);
+        if (res.found) applied.push(`${label}: ${p[key] ? 'ON' : 'OFF'}`);
+        else skipped.push(label);
+      }
+    }
+
+    let nextThinking = '';
+    if (p.thinking != null || typeof p.thinkingBudget === 'number') {
+      const lvl = p.thinking != null ? String(p.thinking).trim().toLowerCase() : 'medium';
+      const defaultBudget = lvl === 'off' ? 0 : lvl === 'low' ? 2048 : lvl === 'high' ? 24576 : 10240;
+      const budget = typeof p.thinkingBudget === 'number' ? p.thinkingBudget : defaultBudget;
+      const tRes = await applyThinkingDom(root, lvl, budget);
+      if (tRes.applied.length) {
+        nextThinking = tRes.level;
+        applied.push(...tRes.applied);
+      } else {
+        skipped.push('Thinking');
+      }
+    }
+
+    let appliedTemp = null;
+    if (typeof p.temperature === 'number' && Number.isFinite(p.temperature)) {
+      const clampedT = Math.max(0, Math.min(2, p.temperature));
+      const tRes = setTemperatureDom(root, clampedT);
+      if (tRes.found) {
+        appliedTemp = tRes.value;
+        applied.push(`Temp: ${tRes.value}`);
+      } else {
+        skipped.push('Temperature');
+      }
+    }
+
+    let appliedOutput = 0;
+    if (p.outputLength != null) {
+      const desiredOut = String(p.outputLength).trim().toLowerCase() === 'max'
+        ? 'max'
+        : Number(p.outputLength);
+      const oRes = await setOutputLengthDom(root, desiredOut);
+      if (oRes.found) {
+        appliedOutput = oRes.value;
+        applied.push(`Output: ${oRes.value}${oRes.clamped ? ' (max)' : ''}`);
+      } else {
+        skipped.push('Output length');
+      }
+    }
+
+    return {
+      ok: applied.length > 0 || skipped.length === 0,
+      applied,
+      skipped,
+      thinkingLevel: nextThinking,
+      temperature: appliedTemp,
+      outputLength: appliedOutput,
+    };
+  }
+
   async function applyRunSettingsProfileDom(doc, profileId, opts) {
     const root = doc || document;
     const o = opts || {};
@@ -1154,6 +1307,8 @@
     setTemperatureDom,
     selectModelDom,
     applyThinkingDom,
+    readRunSettingsStateDom,
+    configureAiStudioDom,
     applyRunSettingsProfileDom,
     installPassiveNetworkTelemetry,
     readDomTokenCount,

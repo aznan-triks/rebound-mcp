@@ -6252,11 +6252,28 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             let browser = b.get("browser").and_then(|v| v.as_str());
             let persistent = b.get("persistent").and_then(|v| v.as_bool());
             let auto_approve = b.get("autoApproveCdpPrompt").and_then(|v| v.as_bool());
-            state.aistudio.update_prefs(browser, persistent, auto_approve);
+            let auto_link: Option<Vec<String>> = b
+                .get("autoLinkBrowsers")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                });
+            state.aistudio.update_prefs(
+                browser,
+                persistent,
+                auto_approve,
+                auto_link.as_deref(),
+            );
             Json(json!({ "ok": true, "status": state.aistudio.status_json().await })).into_response()
         }
         "aistudio-disconnect" => {
-            state.aistudio.disconnect_and_clear_persistent();
+            if let Some(target) = b.get("browser").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all")) {
+                state.aistudio.disconnect_browser(target);
+            } else {
+                state.aistudio.disconnect_and_clear_persistent();
+            }
             Json(json!({ "ok": true, "status": state.aistudio.status_json().await })).into_response()
         }
         "aistudio-focus" => {
