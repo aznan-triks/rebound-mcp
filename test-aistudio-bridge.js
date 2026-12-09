@@ -526,15 +526,16 @@ function freePort() {
       AC.isConfirmButtonLabel('Yes', false) === false &&
       AC.isConfirmButtonLabel('Yes', true) === true &&
       AC.isConfirmButtonLabel('No', true) === false &&
+      AC.isAllowButtonLabel('Always allow', false) === 5 &&
+      AC.isAllowButtonLabel('Toujours autoriser', false) === 5 &&
+      AC.isAllowButtonLabel('Always allow for this tool', false) === 5 &&
       AC.isAllowButtonLabel('Allow for this chat', false) === 4 &&
       AC.isAllowButtonLabel('Autoriser pour cette discussion', false) === 4 &&
       AC.isAllowButtonLabel('Allow', false) === 3 &&
       AC.isAllowButtonLabel('Autoriser', false) === 3 &&
-      AC.isAllowButtonLabel('Allow once', false) === 3 &&
-      AC.isAllowButtonLabel('Autoriser une fois', false) === 3 &&
       AC.isAllowButtonLabel('Approuver', false) === 3 &&
-      AC.isAllowButtonLabel('Always allow', false) === 2 &&
-      AC.isAllowButtonLabel('Toujours autoriser', false) === 2 &&
+      AC.isAllowButtonLabel('Allow once', false) === 2 &&
+      AC.isAllowButtonLabel('Autoriser une fois', false) === 2 &&
       AC.isAllowButtonLabel('Confirm', false) === 0 &&
       AC.isAllowButtonLabel('Confirm', true) === 1 &&
       AC.isAllowButtonLabel('Accepter', false) === 0 &&
@@ -905,12 +906,17 @@ function freePort() {
   // 3.26.0: AI Studio self-control meta-tools & live <aistudio_state /> metadata injection
   {
     ok(
-      'protocol exposes all 5 AI Studio self-control meta-tools',
+      'protocol exposes all AI Studio self-control meta-tools',
       Array.isArray(P.AISTUDIO_META_TOOLS) &&
-        P.AISTUDIO_META_TOOLS.length === 5 &&
+        P.AISTUDIO_META_TOOLS.length >= 10 &&
         P.isAiStudioMetaTool('aistudio_get_state') &&
+        P.isAiStudioMetaTool('aistudio_list_models') &&
         P.isAiStudioMetaTool('aistudio_configure') &&
         P.isAiStudioMetaTool('aistudio_apply_profile') &&
+        P.isAiStudioMetaTool('aistudio_ui_action') &&
+        P.isAiStudioMetaTool('aistudio_attach_files') &&
+        P.isAiStudioMetaTool('aistudio_sync_native_fc') &&
+        P.isAiStudioMetaTool('aistudio_set_settings') &&
         P.isAiStudioMetaTool('aistudio_branch_handoff') &&
         P.isAiStudioMetaTool('aistudio_spawn_swarm') &&
         !P.isAiStudioMetaTool('read_file')
@@ -1083,6 +1089,76 @@ function freePort() {
         stDoneTagWins.reason === 'explicit_completion' &&
         !acSrc291.includes("reason: 'queued_composer_draft'"),
       JSON.stringify({ scopedUnrelated, scopedMatched, stAskWinsOverContinue, stDoneTagWins })
+    );
+
+    // 3.31.0: configurable presets (zero hardcoded 25-turn cap), custom profiles, readToggleState fix, human-control meta-tools & virtual cursor wiring
+    const hasUnlimitedPreset = Array.isArray(P.TURN_LIMIT_PRESETS) && P.TURN_LIMIT_PRESETS.some(pr => pr.value === 0);
+    const metaNames = new Set((P.AISTUDIO_META_TOOLS || []).map(t => t.name));
+    const hasAllHumanMeta = [
+      'aistudio_get_state',
+      'aistudio_list_models',
+      'aistudio_configure',
+      'aistudio_apply_profile',
+      'aistudio_ui_action',
+      'aistudio_attach_files',
+      'aistudio_sync_native_fc',
+      'aistudio_set_settings',
+      'aistudio_branch_handoff',
+      'aistudio_spawn_swarm',
+    ].every(n => metaNames.has(n));
+    const customList = PWR.listAgentProfiles([
+      { id: 'my_custom', label: 'My Custom', thinking: 'low', temperature: 0.25, topP: 0.9, googleSearch: true },
+    ]);
+    const fetchedCustom = PWR.getAgentProfile('my_custom', customList);
+    const earlyHealth = PWR.evaluateContextHealth(550000, 1000000, { warnPct: 50, criticalPct: 70 });
+    const lateHealth = PWR.evaluateContextHealth(550000, 1000000, { warnPct: 75, criticalPct: 90 });
+    // Regression check: readToggleState must read `found.checked` without crashing on { el, checked }
+    const fakeSwitch = {
+      isConnected: true,
+      tagName: 'MAT-SLIDE-TOGGLE',
+      textContent: 'Grounding with Google Search',
+      getAttribute: k => (k === 'aria-checked' ? 'true' : ''),
+      getClientRects: () => [{ width: 20, height: 10 }],
+      getBoundingClientRect: () => ({ left: 10, top: 10, width: 20, height: 10 }),
+      closest: () => null,
+      querySelector: () => null,
+    };
+    const fakeDoc = { querySelectorAll: () => [fakeSwitch] };
+    const toggleVal = PWR.readToggleState(fakeDoc, /google search/i);
+    const stateTagUnlimited = P.formatStateMetaTag({
+      model: 'gemini-3-pro',
+      thinkingLevel: 'high',
+      topP: 0.92,
+      mediaResolution: 'high',
+      turns: { used: 31, max: 0 },
+    });
+    const wrapNotice25 = P.buildTurnLimitWrapUpNotice(25, 25);
+    const wrapNoticeMid = P.buildTurnLimitWrapUpNotice(10, 25);
+    const wrapNoticeUnl = P.buildTurnLimitWrapUpNotice(50, 0);
+    ok(
+      'v3.31.0 presets (including Unlimited=0), custom profiles, configurable context thresholds, readToggleState fix, turn-limit wrap-up notice & human-control meta-tools work',
+      hasUnlimitedPreset &&
+        Array.isArray(P.TURN_DELAY_PRESETS) && P.TURN_DELAY_PRESETS.length >= 3 &&
+        Array.isArray(P.RESULT_BUDGET_PRESETS) && P.RESULT_BUDGET_PRESETS.length >= 3 &&
+        hasAllHumanMeta &&
+        Boolean(fetchedCustom && fetchedCustom.custom && fetchedCustom.topP === 0.9) &&
+        earlyHealth.level === 'warn' &&
+        lateHealth.level === 'ok' &&
+        toggleVal === true &&
+        stateTagUnlimited.includes('top_p="0.92"') &&
+        stateTagUnlimited.includes('media_res="high"') &&
+        stateTagUnlimited.includes('turns="31/unlimited"') &&
+        wrapNotice25.includes('TURN LIMIT REACHED (25/25)') &&
+        wrapNotice25.includes('Wrap up cleanly for the next session') &&
+        wrapNoticeMid === '' &&
+        wrapNoticeUnl === '' &&
+        contentSrc.includes('function getTurnCap()') &&
+        contentSrc.includes('maxTurns > 0 && consecutiveAutoTurns >= maxTurns') &&
+        contentSrc.includes('buildTurnLimitWrapUpNotice') &&
+        contentSrc.includes('aistudio_ui_action') &&
+        contentSrc.includes('aistudio_attach_files') &&
+        contentSrc.includes('setHumanActor'),
+      JSON.stringify({ hasUnlimitedPreset, hasAllHumanMeta, toggleVal, earlyHealth, lateHealth, stateTagUnlimited, wrapNotice25 })
     );
   }
 

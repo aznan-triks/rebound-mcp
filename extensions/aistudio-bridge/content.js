@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.30.2';
+  const BRIDGE_VERSION = '3.31.0';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -56,11 +56,45 @@
 
   let bridgeState = {
     projects: [],
-    settings: { mode: 'full_auto', autoInject: false, maxConsecutiveTurns: 25, turnDelayMs: 120 },
+    settings: {
+      mode: 'full_auto',
+      autoInject: false,
+      maxConsecutiveTurns: 25, // 0 = unlimited
+      turnDelayMs: 120,
+      resultBudgetChars: 220000,
+      contextWarnPct: 60,
+      contextCriticalPct: 80,
+      virtualCursor: true,
+      autoSubmitSeed: true,
+      autoPilot: true,
+      dynamicThinking: true,
+      defaultProfile: '',
+      customProfiles: [],
+    },
     systemPrompt: '',
     instructionConfig: null,
     stateVersion: '',
   };
+
+  function getTurnCap() {
+    const raw = bridgeState.settings && bridgeState.settings.maxConsecutiveTurns;
+    if (raw === 0 || raw === '0') return 0; // unlimited
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n) : 25;
+  }
+
+  function syncRuntimeFromBridgeSettings() {
+    const s = (bridgeState && bridgeState.settings) || {};
+    if (PWR && typeof PWR.setVirtualCursorEnabled === 'function') {
+      PWR.setVirtualCursorEnabled(s.virtualCursor !== false);
+    }
+    try {
+      if (sessionStorage.getItem(AUTOPILOT_TAB_KEY) == null) {
+        if (typeof s.autoPilot === 'boolean') autoPilotEnabled = s.autoPilot;
+        if (typeof s.dynamicThinking === 'boolean') dynamicThinkingEnabled = s.dynamicThinking;
+      }
+    } catch { /* ignore */ }
+  }
 
   let drawerOpen = false;
   let executing = false;
@@ -786,6 +820,7 @@
       }
       if (r && r.state) {
         bridgeState = r.state;
+        syncRuntimeFromBridgeSettings();
         renderUI();
       }
       return bridgeState;
@@ -1481,10 +1516,11 @@
 
   async function applyAgentProfile(profileId) {
     if (!PWR || typeof PWR.applyRunSettingsProfileDom !== 'function') return false;
-    const res = await PWR.applyRunSettingsProfileDom(document, profileId);
+    const customProfiles = (bridgeState.settings && bridgeState.settings.customProfiles) || [];
+    const res = await PWR.applyRunSettingsProfileDom(document, profileId, { customProfiles });
     if (res && res.ok) {
       activeProfileId = res.profile;
-      const pObj = typeof PWR.getAgentProfile === 'function' ? PWR.getAgentProfile(res.profile) : null;
+      const pObj = typeof PWR.getAgentProfile === 'function' ? PWR.getAgentProfile(res.profile, customProfiles) : null;
       if (pObj && pObj.thinking) currentThinkingLevel = pObj.thinking;
       if (res.outputLength) lastOutputLength = res.outputLength;
       try { sessionStorage.setItem(PROFILE_TAB_KEY, activeProfileId); } catch { /* ignore */ }
@@ -1496,6 +1532,48 @@
     }
     showToast((res && res.error) || 'Failed to apply profile.', true);
     return false;
+  }
+
+  async function saveCurrentAsCustomProfile() {
+    if (!PWR || typeof PWR.readRunSettingsStateDom !== 'function') return false;
+    const st = getLiveAiStudioStateMeta();
+    const rawName = typeof window.prompt === 'function'
+      ? window.prompt('Preset name (saved to rebound-mcp config):', st.model && st.model !== 'unknown' ? `Custom ${st.model.slice(0, 16)}` : 'My Preset')
+      : '';
+    const label = String(rawName || '').trim().slice(0, 48);
+    if (!label) return false;
+    const id = 'custom_' + label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 28) + '_' + P.fnv1aHex(label).slice(0, 4);
+    const entry = {
+      id,
+      label,
+      short: label.slice(0, 20),
+      description: `Saved preset (${st.model}, thinking=${st.thinkingLevel}${st.temperature != null ? `, temp=${st.temperature}` : ''})`,
+      modelHints: st.model && st.model !== 'unknown' ? [st.model] : [],
+      thinking: st.thinkingLevel || 'medium',
+      thinkingBudget: st.thinkingLevel === 'high' ? 24576 : st.thinkingLevel === 'low' ? 2048 : 10240,
+      maxOutputTokens: st.outputLength > 0 ? st.outputLength : 'max',
+      temperature: typeof st.temperature === 'number' ? st.temperature : null,
+      topP: typeof st.topP === 'number' ? st.topP : null,
+      mediaResolution: st.mediaResolution || '',
+      googleSearch: st.tools && typeof st.tools.googleSearch === 'boolean' ? st.tools.googleSearch : null,
+      urlContext: st.tools && typeof st.tools.urlContext === 'boolean' ? st.tools.urlContext : null,
+      codeExecution: st.tools && typeof st.tools.codeExecution === 'boolean' ? st.tools.codeExecution : null,
+      functionCalling: st.tools && typeof st.tools.functionCalling === 'boolean' ? st.tools.functionCalling : null,
+      structuredOutput: st.tools && typeof st.tools.structuredOutput === 'boolean' ? st.tools.structuredOutput : null,
+    };
+    const existing = Array.isArray(bridgeState.settings && bridgeState.settings.customProfiles)
+      ? bridgeState.settings.customProfiles.filter(p => p && p.id !== id)
+      : [];
+    const nextList = [...existing, entry];
+    const r = await sendBg({ type: 'SET_SETTINGS', patch: { customProfiles: nextList } });
+    if (r && r.state) {
+      bridgeState = r.state;
+      syncRuntimeFromBridgeSettings();
+    }
+    showToast(`Saved custom preset "${label}".`, false);
+    addLog({ kind: 'info', label: `Saved preset: ${label}`, ok: true });
+    renderUI();
+    return true;
   }
 
   async function maximizeOutputLength() {
@@ -1520,13 +1598,23 @@
       showToast('Select a target project before syncing Build files.', true);
       return false;
     }
-    // Inspect Build/Apps code editors or latest model turn markdown code blocks
-    const codeTexts = [];
+    // Inspect both Build/Apps DOM Monaco editors and latest model turn markdown code blocks
+    const mergedMap = new Map();
+    if (typeof PWR.extractBuildDomFiles === 'function') {
+      for (const f of PWR.extractBuildDomFiles(document)) {
+        if (f && f.path) mergedMap.set(f.path, f);
+      }
+    }
     const turns = findModelTurns();
-    if (turns.length) codeTexts.push(extractCleanTurnText(turns[turns.length - 1]));
-    const docFiles = PWR.extractBuildExportFiles(codeTexts.join('\n\n'));
+    if (turns.length) {
+      const mdFiles = PWR.extractBuildExportFiles(extractCleanTurnText(turns[turns.length - 1]));
+      for (const f of mdFiles) {
+        if (f && f.path && !mergedMap.has(f.path)) mergedMap.set(f.path, f);
+      }
+    }
+    const docFiles = [...mergedMap.values()];
     if (!docFiles.length) {
-      showToast('No file-tagged code blocks found (e.g. ```tsx // file: src/App.tsx).', true);
+      showToast('No Build editor files or file-tagged code blocks found (e.g. ```tsx // file: src/App.tsx).', true);
       return false;
     }
     const resp = await sendBg({ type: 'SYNC_BUILD_FILES', project: targetProj.name, files: docFiles });
@@ -1571,9 +1659,13 @@
   }
 
   async function deliverPendingSeedPrompt() {
-    const seed = window.__reboundPendingSeedPrompt;
+    const payload = window.__reboundPendingSeedPayload && typeof window.__reboundPendingSeedPayload === 'object'
+      ? window.__reboundPendingSeedPayload
+      : null;
+    const seed = (payload && typeof payload.prompt === 'string' && payload.prompt) || window.__reboundPendingSeedPrompt;
     if (!seed || typeof seed !== 'string' || !seed.trim()) return;
     delete window.__reboundPendingSeedPrompt;
+    delete window.__reboundPendingSeedPayload;
     const seedKey = 'rebound_seed_delivered_' + P.fnv1aHex(seed);
     try {
       if (sessionStorage.getItem(seedKey)) return;
@@ -1581,8 +1673,33 @@
     } catch {
       // ignore storage errors
     }
-    const ready = await waitForCondition(() => Boolean(findPromptInput()), 12000);
+    const ready = await waitForCondition(() => Boolean(findPromptInput()), 14000);
     if (!ready) return;
+
+    if (payload && payload.injectInstructions !== false && getConnectedProjects().length) {
+      try {
+        await injectSystemInstructions({ silent: true, forceNew: false });
+      } catch { /* best-effort */ }
+    }
+    if (payload && payload.profile) {
+      try {
+        await applyAgentProfile(payload.profile);
+      } catch { /* best-effort */ }
+    }
+
+    const shouldAutoSubmit = payload
+      ? Boolean(payload.autoSubmit)
+      : Boolean(bridgeState.settings && bridgeState.settings.autoSubmitSeed);
+
+    if (shouldAutoSubmit) {
+      const sent = await submitPromptToAiStudio(seed, []);
+      if (sent) {
+        showToast('Auto-started handoff / swarm prompt in new tab.', false);
+        addLog({ kind: 'info', label: 'Auto-started seeded tab', ok: true });
+        return;
+      }
+    }
+
     const inp = findPromptInput();
     if (inp) {
       setNativeInputValue(inp, seed);
@@ -1615,6 +1732,7 @@
   }
 
   function getLiveAiStudioStateMeta() {
+    const turnsInfo = { used: consecutiveAutoTurns, max: getTurnCap() };
     if (PWR && typeof PWR.readRunSettingsStateDom === 'function') {
       return PWR.readRunSettingsStateDom(document, {
         model: liveTelemetry.model,
@@ -1625,6 +1743,7 @@
         contextWindow: liveTelemetry.contextWindow,
         finishReason: liveTelemetry.finishReason,
         autoPilotEnabled,
+        turns: turnsInfo,
       });
     }
     return {
@@ -1637,6 +1756,7 @@
         limit: liveTelemetry.contextWindow || 1048576,
         pct: liveTelemetry.totalTokens ? Math.round((liveTelemetry.totalTokens / (liveTelemetry.contextWindow || 1048576)) * 1000) / 10 : 0,
       },
+      turns: turnsInfo,
       autoPilot: autoPilotEnabled,
     };
   }
@@ -1645,18 +1765,172 @@
     const t0 = Date.now();
     const tool = String((call && call.tool) || '').trim();
     const args = (call && call.arguments && typeof call.arguments === 'object') ? call.arguments : {};
-    const makeRes = (ok, text, error) => ({
+    const makeRes = (ok, text, error, extra) => Object.assign({
       ok: Boolean(ok),
       tool,
       project: 'aistudio',
       ms: Date.now() - t0,
       text: ok ? String(text || '') : '',
       error: ok ? '' : String(error || 'AI Studio meta-tool error'),
-    });
+    }, extra || {});
 
     if (tool === 'aistudio_get_state') {
       const st = getLiveAiStudioStateMeta();
-      return makeRes(true, JSON.stringify(st, null, 2));
+      const s = bridgeState.settings || {};
+      const customProfiles = (s.customProfiles || []).map(p => p && p.id).filter(Boolean);
+      return makeRes(true, JSON.stringify({
+        state: st,
+        bridgeSettings: {
+          mode: s.mode || 'full_auto',
+          maxConsecutiveTurns: getTurnCap(),
+          turnDelayMs: Number(s.turnDelayMs ?? 120),
+          resultBudgetChars: Number(s.resultBudgetChars || 220000),
+          contextWarnPct: Number(s.contextWarnPct || 60),
+          contextCriticalPct: Number(s.contextCriticalPct || 80),
+          virtualCursor: s.virtualCursor !== false,
+          autoSubmitSeed: s.autoSubmitSeed !== false,
+          customProfiles,
+        },
+      }, null, 2));
+    }
+
+    if (tool === 'aistudio_list_models') {
+      if (!PWR || typeof PWR.listAvailableModelsDom !== 'function') {
+        return makeRes(false, '', 'Model discovery unavailable.');
+      }
+      const mRes = await PWR.listAvailableModelsDom(document);
+      addLog({ kind: 'info', label: `Listed ${mRes.models.length} models`, ok: mRes.ok });
+      return makeRes(mRes.ok, JSON.stringify(mRes, null, 2), mRes.ok ? '' : 'Model selector not found in AI Studio.');
+    }
+
+    if (tool === 'aistudio_attach_files') {
+      const paths = Array.isArray(args.paths) ? args.paths.map(s => String(s || '').trim()).filter(Boolean) : [];
+      const includeStudio = Boolean(args.includeLatestStudioMedia);
+      if (!paths.length && !includeStudio) {
+        return makeRes(false, '', 'Provide paths[] and/or includeLatestStudioMedia=true.');
+      }
+      const mediaToAttach = [];
+      const warnings = [];
+      if (paths.length) {
+        const projName = String(args.project || resolveDefaultProjectName() || '').trim();
+        const resp = await sendBg({ type: 'READ_PROJECT_FILES_FOR_ATTACH', project: projName, paths });
+        if (resp && resp.ok && Array.isArray(resp.items)) {
+          mediaToAttach.push(...resp.items);
+          if (Array.isArray(resp.errors) && resp.errors.length) warnings.push(...resp.errors);
+        } else {
+          warnings.push((resp && resp.error) || 'Failed to read project files for attachment.');
+        }
+      }
+      if (includeStudio) {
+        const sResp = await sendBg({ type: 'GET_LATEST_STUDIO_MEDIA' });
+        if (sResp && sResp.ok && sResp.data) {
+          mediaToAttach.push({
+            filename: sResp.filename || 'studio-media',
+            mimeType: sResp.mimeType || 'video/mp4',
+            data: sResp.data,
+          });
+        } else {
+          warnings.push((sResp && sResp.error) || 'No Studio media found.');
+        }
+      }
+      if (!mediaToAttach.length) {
+        return makeRes(false, '', warnings.join('; ') || 'No attachments prepared.');
+      }
+      addLog({ kind: 'info', label: `Queued ${mediaToAttach.length} file attachment(s)`, ok: true });
+      return makeRes(
+        true,
+        JSON.stringify({
+          queuedAttachments: mediaToAttach.map(m => ({ filename: m.filename, mimeType: m.mimeType })),
+          warnings,
+        }, null, 2),
+        '',
+        { images: mediaToAttach }
+      );
+    }
+
+    if (tool === 'aistudio_sync_native_fc') {
+      const ok = await syncNativeFunctionDeclarations();
+      return makeRes(ok, ok ? 'Synced native Gemini Function Calling declarations into AI Studio.' : '', ok ? '' : 'Could not sync native Function Calling.');
+    }
+
+    if (tool === 'aistudio_set_settings') {
+      if (!autoPilotEnabled) {
+        return makeRes(false, '', 'Agent Auto-Pilot is disabled. Ask the user to enable Auto-Pilot to change bridge settings.');
+      }
+      const patch = {};
+      if (typeof args.mode === 'string' && ['full_auto', 'read_auto', 'manual'].includes(args.mode)) patch.mode = args.mode;
+      if (typeof args.maxConsecutiveTurns === 'number' && Number.isFinite(args.maxConsecutiveTurns)) patch.maxConsecutiveTurns = Math.max(0, Math.min(5000, Math.round(args.maxConsecutiveTurns)));
+      if (typeof args.turnDelayMs === 'number' && Number.isFinite(args.turnDelayMs)) patch.turnDelayMs = Math.max(0, Math.min(30000, Math.round(args.turnDelayMs)));
+      if (typeof args.resultBudgetChars === 'number' && Number.isFinite(args.resultBudgetChars)) patch.resultBudgetChars = Math.max(32000, Math.min(800000, Math.round(args.resultBudgetChars)));
+      if (typeof args.virtualCursor === 'boolean') patch.virtualCursor = args.virtualCursor;
+      if (typeof args.autoSubmitSeed === 'boolean') patch.autoSubmitSeed = args.autoSubmitSeed;
+      if (!Object.keys(patch).length) {
+        return makeRes(false, '', 'No valid bridge settings supplied.');
+      }
+      const r = await sendBg({ type: 'SET_SETTINGS', patch });
+      if (r && r.state) {
+        bridgeState = r.state;
+        syncRuntimeFromBridgeSettings();
+        renderUI();
+      }
+      addLog({ kind: 'info', label: `Bridge settings updated: ${Object.keys(patch).join(', ')}`, ok: true });
+      return makeRes(true, JSON.stringify({ updated: patch, settings: bridgeState.settings }, null, 2));
+    }
+
+    if (tool === 'aistudio_ui_action') {
+      const act = String(args.action || '').trim().toLowerCase();
+      if (act !== 'inspect_controls' && act !== 'read_notices' && !autoPilotEnabled) {
+        return makeRes(false, '', 'Agent Auto-Pilot is disabled. Ask the user to enable Auto-Pilot for UI actions.');
+      }
+      if (act === 'open_surface' || act === 'new_chat') {
+        if (budgetState.tabActions >= 1) return makeRes(false, '', 'Only 1 tab action is allowed per turn.');
+        budgetState.tabActions += 1;
+        const surface = act === 'new_chat' ? 'chat' : String(args.surface || 'chat');
+        const resp = await sendBg({
+          type: 'OPEN_SURFACE_TAB',
+          surface,
+          prompt: String(args.prompt || ''),
+          autoSubmit: Boolean(args.autoSubmit),
+        });
+        if (resp && resp.ok) {
+          addLog({ kind: 'info', label: `Opened ${surface} tab`, ok: true });
+          return makeRes(true, JSON.stringify(resp, null, 2));
+        }
+        return makeRes(false, '', (resp && resp.error) || 'OPEN_SURFACE_TAB requires Direct CDP mode.');
+      }
+      if (act === 'compact_context') {
+        const turns = findModelTurns();
+        const compacted = turns.slice(0, Math.max(0, turns.length - 2)).map(t => {
+          const raw = extractCleanTurnText(t);
+          return raw.includes('<rebound_results') && PWR && typeof PWR.compactOldToolResultsText === 'function'
+            ? PWR.compactOldToolResultsText(raw)
+            : raw.slice(0, 280);
+        }).filter(Boolean);
+        return makeRes(true, JSON.stringify({
+          ok: true,
+          compactedTurns: compacted.length,
+          digest: compacted.slice(-8).join('\n---\n'),
+          tip: 'Call aistudio_branch_handoff with a concise summary to continue in a clean 0%-context tab.',
+        }, null, 2));
+      }
+      if (act === 'open_panel' && String(args.panel || '').toLowerCase() === 'system_instructions') {
+        const ta = findSystemInstructionsTextarea();
+        if (ta) return makeRes(true, JSON.stringify({ ok: true, panel: 'system_instructions', alreadyOpen: true }));
+        const btn = document.querySelector('button[aria-label*="System instructions" i], button[aria-label*="Instructions syst" i], ms-system-instructions button, button.system-instructions-card');
+        if (btn && isVisible(btn)) {
+          if (PWR && typeof PWR.humanClick === 'function') await PWR.humanClick(btn);
+          else btn.click();
+          await new Promise(r => setTimeout(r, 260));
+          return makeRes(Boolean(findSystemInstructionsTextarea()), JSON.stringify({ ok: true, panel: 'system_instructions' }));
+        }
+        return makeRes(false, '', 'System instructions button not found.');
+      }
+      if (!PWR || typeof PWR.performUiActionDom !== 'function') {
+        return makeRes(false, '', 'UI action controller unavailable.');
+      }
+      const uiRes = await PWR.performUiActionDom(document, args);
+      addLog({ kind: 'info', label: `UI ${act}${args.target ? ': ' + String(args.target).slice(0, 28) : ''}`, ok: Boolean(uiRes && uiRes.ok) });
+      return makeRes(Boolean(uiRes && uiRes.ok), JSON.stringify(uiRes, null, 2), (uiRes && uiRes.error) || 'UI action failed');
     }
 
     if (!autoPilotEnabled) {
@@ -1664,8 +1938,8 @@
     }
 
     if (tool === 'aistudio_configure') {
-      if (budgetState.configChanges >= 3) {
-        return makeRes(false, '', 'Per-turn self-configuration limit reached (max 3 per turn).');
+      if (budgetState.configChanges >= 4) {
+        return makeRes(false, '', 'Per-turn self-configuration limit reached (max 4 per turn).');
       }
       if (!PWR || typeof PWR.configureAiStudioDom !== 'function') {
         return makeRes(false, '', 'AI Studio Power Suite DOM controller unavailable.');
@@ -1686,8 +1960,8 @@
     }
 
     if (tool === 'aistudio_apply_profile') {
-      if (budgetState.configChanges >= 3) {
-        return makeRes(false, '', 'Per-turn self-configuration limit reached (max 3 per turn).');
+      if (budgetState.configChanges >= 4) {
+        return makeRes(false, '', 'Per-turn self-configuration limit reached (max 4 per turn).');
       }
       const profileId = String(args.profile || '').trim();
       if (!profileId) return makeRes(false, '', 'Missing required "profile" argument.');
@@ -1721,10 +1995,18 @@
           })
         : '';
       const prompt = customBlocks.length ? `${customBlocks.join('\n\n')}\n\n${basePrompt}` : basePrompt;
-      const resp = await sendBg({ type: 'OPEN_HANDOFF_TAB', prompt });
+      const autoSubmit = typeof args.autoSubmit === 'boolean'
+        ? args.autoSubmit
+        : Boolean(bridgeState.settings && bridgeState.settings.autoSubmitSeed !== false);
+      const resp = await sendBg({
+        type: 'OPEN_HANDOFF_TAB',
+        prompt,
+        autoSubmit,
+        profile: typeof args.profile === 'string' ? args.profile.trim() : '',
+      });
       if (resp && resp.ok) {
-        addLog({ kind: 'info', label: 'Agent branched clean handoff tab', ok: true });
-        return makeRes(true, 'Opened a fresh AI Studio handoff tab with your summary and next steps.');
+        addLog({ kind: 'info', label: `Agent branched handoff tab${autoSubmit ? ' (auto-start)' : ''}`, ok: true });
+        return makeRes(true, `Opened a fresh AI Studio handoff tab${autoSubmit ? ' (auto-submitting)' : ''} with your summary and next steps.`);
       }
       return makeRes(false, '', (resp && resp.error) || 'OPEN_HANDOFF_TAB requires Direct CDP mode.');
     }
@@ -1739,17 +2021,22 @@
       }
       budgetState.tabActions += 1;
       const defaultProj = resolveDefaultProjectName();
+      const autoSubmit = typeof args.autoSubmit === 'boolean'
+        ? args.autoSubmit
+        : Boolean(bridgeState.settings && bridgeState.settings.autoSubmitSeed !== false);
       const resp = await sendBg({
         type: 'SPAWN_SWARM',
         project: defaultProj || '',
         goal: String(args.goal || '').trim(),
-        tasks: rawTasks.slice(0, 5),
+        tasks: rawTasks.slice(0, 10),
         useWorktrees: args.useWorktrees !== false,
         openCompare: args.openCompare !== false,
+        autoSubmit,
+        profile: typeof args.profile === 'string' ? args.profile.trim() : '',
       });
       if (resp && resp.ok) {
-        addLog({ kind: 'info', label: `Agent launched Swarm (${rawTasks.slice(0, 5).length} workers)`, ok: true });
-        return makeRes(true, JSON.stringify(resp.result || { ok: true, count: rawTasks.slice(0, 5).length }, null, 2));
+        addLog({ kind: 'info', label: `Agent launched Swarm (${rawTasks.slice(0, 10).length} workers)`, ok: true });
+        return makeRes(true, JSON.stringify(resp.result || resp, null, 2));
       }
       return makeRes(false, '', (resp && resp.error) || 'SPAWN_SWARM requires Direct CDP mode.');
     }
@@ -1888,13 +2175,28 @@
         stateMeta = null;
       }
       let formattedPayload = '';
+      const budgetChars = Number(bridgeState.settings && bridgeState.settings.resultBudgetChars) || 220000;
+      const metaAttachments = resultsList.flatMap(r => (r && Array.isArray(r.images)) ? r.images : []);
+      const allMedia = [...(resp.images || []), ...metaAttachments];
       if (hasMetaCalls || !resp.formatted) {
-        formattedPayload = P.formatToolResults(resultsList, { stateMeta });
+        formattedPayload = P.formatToolResults(resultsList, { stateMeta, maxTotalChars: budgetChars });
       } else {
         const stateTag = typeof P.formatStateMetaTag === 'function' ? P.formatStateMetaTag(stateMeta) : '';
         formattedPayload = stateTag && resp.formatted.startsWith('<rebound_results>\n')
           ? `<rebound_results>\n${stateTag}\n${resp.formatted.slice('<rebound_results>\n'.length)}`
           : resp.formatted;
+      }
+
+      const maxTurnsNow = getTurnCap();
+      const nextTurnNum = consecutiveAutoTurns + 1;
+      if (maxTurnsNow > 0 && nextTurnNum >= maxTurnsNow && typeof P.buildTurnLimitWrapUpNotice === 'function') {
+        const wrapNotice = P.buildTurnLimitWrapUpNotice(nextTurnNum, maxTurnsNow);
+        if (wrapNotice) {
+          formattedPayload = formattedPayload.endsWith('</rebound_results>')
+            ? `${formattedPayload.slice(0, -'</rebound_results>'.length)}${wrapNotice}\n</rebound_results>`
+            : `${formattedPayload}\n${wrapNotice}`;
+          addLog({ kind: 'info', label: `Final turn (${nextTurnNum}/${maxTurnsNow}): sent wrap-up notice`, ok: true });
+        }
       }
 
       const rawDelay = bridgeState.settings && typeof bridgeState.settings.turnDelayMs === 'number'
@@ -1927,7 +2229,7 @@
         if (runBtn) runBtn.click();
         sent = true;
       } else {
-        sent = await submitPromptToAiStudio(formattedPayload, resp.images || []);
+        sent = await submitPromptToAiStudio(formattedPayload, allMedia);
         if (!sent) {
           showToast('Failed to submit <rebound_results> to AI Studio composer — click Run manually.', true);
           addLog({ kind: 'error', label: 'Failed to submit results to AI Studio composer', ok: false });
@@ -2042,10 +2344,29 @@
     const nativeCalls = (PWR && typeof PWR.findNativeFunctionCallWidgets === 'function')
       ? PWR.findNativeFunctionCallWidgets(lastTurn)
       : [];
+    const surfaceNow = (PWR && typeof PWR.detectAiStudioSurface === 'function')
+      ? PWR.detectAiStudioSurface(location.href)
+      : 'chat';
+    const liveVoiceTrigger = (surfaceNow === 'live' && PWR && typeof PWR.parseLiveVoiceTrigger === 'function')
+      ? PWR.parseLiveVoiceTrigger(rawText)
+      : null;
     const hasTagCall = Boolean(rawText && rawText.includes('<rebound_call'));
-    if (!hasTagCall && !nativeCalls.length) {
+    if (!hasTagCall && !nativeCalls.length && !liveVoiceTrigger) {
       lastProcessedTurnEl = lastTurn;
       lastProcessedRaw = rawText;
+      return;
+    }
+
+    if (liveVoiceTrigger && !hasTagCall && !nativeCalls.length) {
+      const vSig = `live:${lastIdx}:${P.fnv1aHex(liveVoiceTrigger.command)}`;
+      if (!seenTurnSignatures.has(vSig)) {
+        seenTurnSignatures.add(vSig);
+        lastProcessedTurnEl = lastTurn;
+        lastProcessedRaw = rawText;
+        addLog({ kind: 'info', label: `Live trigger: ${liveVoiceTrigger.command.slice(0, 48)}`, ok: true });
+        showToast(`Live command detected: "${liveVoiceTrigger.command.slice(0, 60)}"`, false);
+        renderUI();
+      }
       return;
     }
 
@@ -2102,16 +2423,19 @@
     }
 
     const mode = bridgeState.settings.mode || 'full_auto';
-    const maxTurns = Number(bridgeState.settings.maxConsecutiveTurns || 25);
+    const maxTurns = getTurnCap(); // 0 = unlimited
+    const turnLimitHit = maxTurns > 0 && consecutiveAutoTurns >= maxTurns;
     const hasWrite = calls.some(c => c.isWrite);
 
-    if (mode === 'manual' || (mode === 'read_auto' && hasWrite) || consecutiveAutoTurns >= maxTurns) {
+    if (mode === 'manual' || (mode === 'read_auto' && hasWrite) || turnLimitHit) {
       pendingManual = {
         calls,
         turnId: `${lastIdx}-${P.fnv1aHex(txt)}`,
         turnSig,
-        reason: consecutiveAutoTurns >= maxTurns
-          ? `Paused after ${maxTurns} consecutive auto turns`
+        turnLimitHit,
+        maxTurns,
+        reason: turnLimitHit
+          ? `Turn limit reached (${maxTurns}/${maxTurns}) — session complete, wrap up for next session`
           : (mode === 'read_auto' ? 'Write tool requires approval' : 'Manual approval mode'),
       };
       lastProcessedTurnEl = lastTurn;
@@ -2439,7 +2763,27 @@
         pendingManual = null;
         renderUI();
       });
-      pRow.append(bRun, bSkip);
+      if (pendingManual.turnLimitHit && typeof P.buildTurnLimitWrapUpNotice === 'function') {
+        const bWrap = Object.assign(document.createElement('button'), {
+          className: 'btn sm',
+          textContent: 'Send wrap-up',
+          title: 'Tell the agent the turn limit is reached and ask it to wrap up cleanly for the next session',
+        });
+        bWrap.addEventListener('click', async () => {
+          const pm = pendingManual;
+          seenTurnSignatures.add(pm.turnSig);
+          pendingManual = null;
+          renderUI();
+          const notice = P.buildTurnLimitWrapUpNotice(pm.maxTurns || consecutiveAutoTurns, pm.maxTurns || consecutiveAutoTurns);
+          if (notice) {
+            await submitPromptToAiStudio(notice, []);
+            addLog({ kind: 'info', label: 'Sent session wrap-up instruction', ok: true });
+          }
+        });
+        pRow.append(bRun, bWrap, bSkip);
+      } else {
+        pRow.append(bRun, bSkip);
+      }
       pCard.append(pTitle, pList, pRow);
       drawer.append(pCard);
     }
@@ -2691,7 +3035,7 @@
     }
     drawer.append(instCard);
 
-    // Compact tool execution card
+    // Compact tool execution & presets card (zero hardcoded caps)
     const ctrlCard = document.createElement('div');
     ctrlCard.className = 'card';
     const modeRow = document.createElement('div');
@@ -2707,7 +3051,7 @@
     }
     modeSel.addEventListener('change', async () => {
       const r = await sendBg({ type: 'SET_SETTINGS', patch: { mode: modeSel.value } });
-      if (r && r.state) bridgeState = r.state;
+      if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
       renderUI();
     });
     const bUndo = Object.assign(document.createElement('button'), {
@@ -2728,13 +3072,155 @@
     });
     modeRow.append(modeSel, bUndo);
     ctrlCard.append(modeRow);
+
+    // Turn limit & delay presets (replaces hardcoded 25-turn cap)
+    const curTurnCap = getTurnCap();
+    const curDelayMs = Number(bridgeState.settings && bridgeState.settings.turnDelayMs != null ? bridgeState.settings.turnDelayMs : 120);
+    const curBudget = Number(bridgeState.settings && bridgeState.settings.resultBudgetChars) || 220000;
+    const presetRow = document.createElement('div');
+    presetRow.className = 'row';
+    const turnSel = document.createElement('select');
+    turnSel.style.flex = '1';
+    turnSel.title = 'Consecutive auto-execution turns before pausing (0 = unlimited)';
+    const turnPresets = Array.isArray(P.TURN_LIMIT_PRESETS) ? P.TURN_LIMIT_PRESETS : [
+      { value: 10, label: '10 turns' },
+      { value: 25, label: '25 turns' },
+      { value: 50, label: '50 turns' },
+      { value: 100, label: '100 turns' },
+      { value: 0, label: 'Unlimited' },
+    ];
+    let hasCurTurn = false;
+    for (const pr of turnPresets) {
+      const sel = pr.value === curTurnCap;
+      if (sel) hasCurTurn = true;
+      turnSel.add(new Option(`Turns: ${pr.label}`, String(pr.value), sel, sel));
+    }
+    if (!hasCurTurn) {
+      turnSel.add(new Option(`Turns: ${curTurnCap} (custom)`, String(curTurnCap), true, true));
+    }
+    turnSel.add(new Option('Custom turn cap...', '__custom__', false, false));
+    turnSel.addEventListener('change', async () => {
+      let nextVal = Number(turnSel.value);
+      if (turnSel.value === '__custom__') {
+        const entered = typeof window.prompt === 'function'
+          ? window.prompt('Max consecutive auto turns (0 = unlimited, 1..5000):', String(curTurnCap))
+          : '';
+        if (entered == null || entered.trim() === '') { renderUI(); return; }
+        nextVal = Math.max(0, Math.min(5000, Math.round(Number(entered))));
+        if (!Number.isFinite(nextVal)) { renderUI(); return; }
+      }
+      const r = await sendBg({ type: 'SET_SETTINGS', patch: { maxConsecutiveTurns: nextVal } });
+      if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
+      showToast(nextVal === 0 ? 'Turn cap set to Unlimited.' : `Turn cap set to ${nextVal} turns.`, false);
+      renderUI();
+    });
+    const turnCounter = document.createElement('span');
+    turnCounter.className = 'muted';
+    turnCounter.textContent = curTurnCap === 0 ? `${consecutiveAutoTurns}/∞` : `${consecutiveAutoTurns}/${curTurnCap}`;
+    turnCounter.title = 'Consecutive auto turns used in this run';
+    presetRow.append(turnSel, turnCounter);
+    ctrlCard.append(presetRow);
+
+    const tuneDet = document.createElement('details');
+    tuneDet.className = 'preview-box';
+    const tuneSum = document.createElement('summary');
+    tuneSum.textContent = `Loop & Human Control Presets (${curDelayMs}ms · ${Math.round(curBudget / 1000)}k)`;
+    const tuneBody = document.createElement('div');
+    tuneBody.style.display = 'flex';
+    tuneBody.style.flexDirection = 'column';
+    tuneBody.style.gap = '6px';
+    tuneBody.style.marginTop = '6px';
+
+    const delaySel = document.createElement('select');
+    const delayPresets = Array.isArray(P.TURN_DELAY_PRESETS) ? P.TURN_DELAY_PRESETS : [{ value: 120, label: '120 ms' }];
+    for (const pr of delayPresets) {
+      delaySel.add(new Option(`Reply delay: ${pr.label}`, String(pr.value), pr.value === curDelayMs, pr.value === curDelayMs));
+    }
+    if (!delayPresets.some(pr => pr.value === curDelayMs)) {
+      delaySel.add(new Option(`Reply delay: ${curDelayMs} ms`, String(curDelayMs), true, true));
+    }
+    delaySel.addEventListener('change', async () => {
+      const r = await sendBg({ type: 'SET_SETTINGS', patch: { turnDelayMs: Number(delaySel.value) } });
+      if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
+      renderUI();
+    });
+
+    const budSel = document.createElement('select');
+    const budPresets = Array.isArray(P.RESULT_BUDGET_PRESETS) ? P.RESULT_BUDGET_PRESETS : [{ value: 220000, label: '220k chars' }];
+    for (const pr of budPresets) {
+      budSel.add(new Option(`Result budget: ${pr.label}`, String(pr.value), pr.value === curBudget, pr.value === curBudget));
+    }
+    if (!budPresets.some(pr => pr.value === curBudget)) {
+      budSel.add(new Option(`Result budget: ${Math.round(curBudget / 1000)}k chars`, String(curBudget), true, true));
+    }
+    budSel.addEventListener('change', async () => {
+      const r = await sendBg({ type: 'SET_SETTINGS', patch: { resultBudgetChars: Number(budSel.value) } });
+      if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
+      renderUI();
+    });
+
+    const curWarn = Number(bridgeState.settings && bridgeState.settings.contextWarnPct) || 60;
+    const curCrit = Number(bridgeState.settings && bridgeState.settings.contextCriticalPct) || 80;
+    const ctxSel = document.createElement('select');
+    const ctxPresets = Array.isArray(P.CONTEXT_THRESHOLD_PRESETS) ? P.CONTEXT_THRESHOLD_PRESETS : [{ id: 'balanced', label: 'Balanced (60% / 80%)', warn: 60, critical: 80 }];
+    let matchedCtx = false;
+    for (const pr of ctxPresets) {
+      const isCur = pr.warn === curWarn && pr.critical === curCrit;
+      if (isCur) matchedCtx = true;
+      ctxSel.add(new Option(`Context alerts: ${pr.label}`, `${pr.warn}:${pr.critical}`, isCur, isCur));
+    }
+    if (!matchedCtx) {
+      ctxSel.add(new Option(`Context alerts: ${curWarn}% / ${curCrit}%`, `${curWarn}:${curCrit}`, true, true));
+    }
+    ctxSel.addEventListener('change', async () => {
+      const [w, c] = ctxSel.value.split(':').map(Number);
+      const r = await sendBg({ type: 'SET_SETTINGS', patch: { contextWarnPct: w, contextCriticalPct: c } });
+      if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
+      renderUI();
+    });
+
+    const mkToggle = (label, checked, onChange) => {
+      const l = document.createElement('label');
+      l.className = 'row muted';
+      l.style.cursor = 'pointer';
+      const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: Boolean(checked) });
+      cb.addEventListener('change', () => onChange(cb.checked));
+      l.append(cb, document.createTextNode(label));
+      return l;
+    };
+
+    const vcToggle = mkToggle(
+      'Independent virtual cursor overlay (no physical mouse)',
+      bridgeState.settings && bridgeState.settings.virtualCursor !== false,
+      async val => {
+        const r = await sendBg({ type: 'SET_SETTINGS', patch: { virtualCursor: val } });
+        if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
+        renderUI();
+      }
+    );
+    const seedToggle = mkToggle(
+      'Auto-start Handoff & Swarm prompts in new tabs',
+      bridgeState.settings && bridgeState.settings.autoSubmitSeed !== false,
+      async val => {
+        const r = await sendBg({ type: 'SET_SETTINGS', patch: { autoSubmitSeed: val } });
+        if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
+        renderUI();
+      }
+    );
+
+    tuneBody.append(delaySel, budSel, ctxSel, vcToggle, seedToggle);
+    tuneDet.append(tuneSum, tuneBody);
+    ctrlCard.append(tuneDet);
     drawer.append(ctrlCard);
 
     // AI Studio Power Suite Card: Telemetry, Agent Profiles, Native FC, Context Pack, Multimodal, Swarm & Surfaces
     if (PWR) {
       const surface = typeof PWR.detectAiStudioSurface === 'function' ? PWR.detectAiStudioSurface(location.href) : 'chat';
       const health = typeof PWR.evaluateContextHealth === 'function'
-        ? PWR.evaluateContextHealth(liveTelemetry.totalTokens, liveTelemetry.contextWindow)
+        ? PWR.evaluateContextHealth(liveTelemetry.totalTokens, liveTelemetry.contextWindow, {
+            warnPct: Number(bridgeState.settings && bridgeState.settings.contextWarnPct) || 60,
+            criticalPct: Number(bridgeState.settings && bridgeState.settings.contextCriticalPct) || 80,
+          })
         : { used: 0, limit: 1048576, pct: 0, level: 'ok', recommendation: '' };
 
       const pwrCard = document.createElement('div');
@@ -2776,30 +3262,49 @@
       }
       pwrCard.append(mWrap);
 
-      // Agent Profiles (Run Settings presets) + Dynamic Thinking toggle
+      // Agent Profiles (built-in + user-saved custom presets) + Dynamic Thinking toggle
+      const customProfiles = (bridgeState.settings && bridgeState.settings.customProfiles) || [];
       const profGrid = document.createElement('div');
       profGrid.className = 'prof-grid';
-      for (const prof of PWR.listAgentProfiles()) {
+      for (const prof of PWR.listAgentProfiles(customProfiles)) {
         const b = document.createElement('button');
         b.type = 'button';
         b.className = 'prof-btn' + (activeProfileId === prof.id ? ' active' : '');
-        b.textContent = prof.short;
-        b.title = prof.description;
+        b.textContent = prof.custom ? `★ ${prof.short}` : prof.short;
+        b.title = prof.description + (prof.custom ? ' (right-click to delete custom preset)' : '');
         b.addEventListener('click', () => applyAgentProfile(prof.id));
+        if (prof.custom) {
+          b.addEventListener('contextmenu', async ev => {
+            ev.preventDefault();
+            const remaining = customProfiles.filter(cp => cp && cp.id !== prof.id);
+            const r = await sendBg({ type: 'SET_SETTINGS', patch: { customProfiles: remaining } });
+            if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
+            showToast(`Removed custom preset "${prof.short}".`, false);
+            renderUI();
+          });
+        }
         profGrid.append(b);
       }
+      const bSaveProf = document.createElement('button');
+      bSaveProf.type = 'button';
+      bSaveProf.className = 'prof-btn';
+      bSaveProf.textContent = '+ Save preset';
+      bSaveProf.title = 'Save current AI Studio Run Settings as a reusable custom preset';
+      bSaveProf.addEventListener('click', () => saveCurrentAsCustomProfile());
+      profGrid.append(bSaveProf);
       pwrCard.append(profGrid);
 
       const apRow = document.createElement('label');
       apRow.className = 'row muted';
       apRow.style.cursor = 'pointer';
       const apCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: autoPilotEnabled });
-      apCb.addEventListener('change', () => {
+      apCb.addEventListener('change', async () => {
         autoPilotEnabled = apCb.checked;
         dynamicThinkingEnabled = autoPilotEnabled;
         try { sessionStorage.setItem(AUTOPILOT_TAB_KEY, autoPilotEnabled ? '1' : '0'); } catch { /* ignore */ }
+        await sendBg({ type: 'SET_SETTINGS', patch: { autoPilot: autoPilotEnabled, dynamicThinking: dynamicThinkingEnabled } });
         showToast(autoPilotEnabled
-          ? 'Agent Auto-Pilot ON (self-config tools + Dynamic Thinking + auto Max Output).'
+          ? 'Agent Auto-Pilot ON (self-config + human UI tools + Dynamic Thinking + Max Output).'
           : 'Agent Auto-Pilot OFF (manual Run Settings control).', false);
         renderUI();
       });
@@ -2826,7 +3331,13 @@
         mkAct('Sync Native FC', 'Push Gemini Function Calling JSON declarations into AI Studio', !selectedProjects.length, () => syncNativeFunctionDeclarations()),
         mkAct('Context Pack', 'Generate secret-free repo digest (.md) & attach to composer', !selectedProjects.length, () => attachRepoContextPack()),
         mkAct('Studio Media', 'Attach latest Rebound Studio H.264 video or capture', false, () => attachLatestStudioMedia()),
-        mkAct('Branch Tab', 'Open a fresh AI Studio tab pre-seeded with a clean handoff summary', !isDirect, () => branchToCleanHandoffTab())
+        mkAct('Branch Tab', 'Open a fresh AI Studio tab pre-seeded with a clean handoff summary', !isDirect, () => branchToCleanHandoffTab()),
+        mkAct('Models', 'List all models currently available in AI Studio', false, async () => {
+          if (!PWR || typeof PWR.listAvailableModelsDom !== 'function') return;
+          const res = await PWR.listAvailableModelsDom(document);
+          showToast(res.ok ? `Models (${res.models.length}): ${res.models.slice(0, 4).join(', ')}` : 'Model selector not found.', !res.ok);
+          addLog({ kind: 'info', label: `Models: ${res.models.length} detected`, ok: res.ok });
+        })
       );
       pwrCard.append(actGrid);
 
@@ -3037,9 +3548,13 @@
     if (PWR && typeof PWR.installPassiveNetworkTelemetry === 'function') {
       PWR.installPassiveNetworkTelemetry(updateTelemetry);
     }
+    if (PWR && typeof PWR.setHumanActor === 'function' && typeof window.__reboundCdpSend === 'function') {
+      PWR.setHumanActor(sendBg, { showVirtualCursor: true });
+    }
     const r = await sendBg({ type: 'GET_STATE', autoConnect: true });
     if (r && r.state) {
       bridgeState = r.state;
+      syncRuntimeFromBridgeSettings();
     }
     lastStateRefreshAt = Date.now();
     renderUI();

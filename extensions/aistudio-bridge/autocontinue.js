@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.30.2';
+  const AUTOCONTINUE_VERSION = '3.31.0';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -200,30 +200,32 @@
   }
 
   /**
-   * Returns a preference score (0 = not an allow button, 1..4 = higher preferred)
-   * for tool / MCP permission buttons ("Allow", "Autoriser", "Allow once", etc.).
+   * Returns a preference score (0 = not an allow button, 1..5 = higher preferred)
+   * for tool / MCP permission buttons. Prefers "Always allow" / "Toujours autoriser"
+   * by default so long autonomous sessions do not stall on repetitive prompts.
    */
   function isAllowButtonLabel(rawText, hasContextOrNegativeSibling) {
     const raw = String(rawText || '').replace(/\s+/g, ' ').trim();
-    if (!raw || raw.length > 56) return 0;
+    if (!raw || raw.length > 64) return 0;
     const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
     // Explicitly reject negative / refusal labels
     if (/^(?:don['’]?t|do\s+not|never|ne\s+pas|ne\s+jamais|disallow|deny|decline|reject|cancel|refuser|rejeter|annuler|ignorer|bloquer)\b/i.test(ascii)) {
       return 0;
     }
-    // Priority 4: chat/session-scoped allow (best UX without widening global perms)
+    // Priority 5: "Always allow" / "Toujours autoriser" (preferred for uninterrupted autonomous runs)
+    if (/^(?:always\s+allow|allow\s+always|toujours\s+autoriser|autoriser\s+toujours|always\s+approve|toujours\s+approuver)(?:\s+(?:for\s+this\s+\w+|this\s+\w+|pour\s+cet\s+\w+|pour\s+cette\s+\w+|cet\s+\w+|cette\s+\w+))?$/i.test(ascii)) {
+      return 5;
+    }
+    // Priority 4: chat/session-scoped allow
     if (/^(?:allow|autoriser)\s+(?:for\s+this\s+(?:chat|conversation|session|thread)|in\s+this\s+(?:chat|conversation)|this\s+(?:chat|conversation|session)|pour\s+(?:cette\s+(?:discussion|conversation|session)|ce\s+chat)|cette\s+discussion)$/i.test(ascii)) {
       return 4;
     }
-    // Priority 3: explicit single-use or bare permission verbs
+    // Priority 3: bare permission verbs ("Allow" / "Autoriser" / "Approve")
     if (/^(?:allow|autoriser|approve|approuver|authorize|authorise|permit|grant(?:\s+access)?|accorder(?:\s+l['’]?acces)?)$/i.test(ascii)) {
       return 3;
     }
+    // Priority 2: single-use allow ("Allow once" / "Autoriser une fois")
     if (/^(?:allow|autoriser|approve|approuver)\s+(?:once|this\s+time|for\s+now|une\s+fois|cette\s+fois(?:-ci)?|pour\s+l['’]instant)$/i.test(ascii)) {
-      return 3;
-    }
-    // Priority 2: always allow (fallback when no once/chat-scoped button exists)
-    if (/^(?:always\s+allow|allow\s+always|toujours\s+autoriser|autoriser\s+toujours|always\s+approve|toujours\s+approuver)$/i.test(ascii)) {
       return 2;
     }
     // Priority 1: generic confirmation/execution labels — ONLY when paired with a refusal sibling or tool context
@@ -2508,7 +2510,7 @@
       });
       const allowTxt = document.createElement('span');
       allowTxt.className = 'muted';
-      allowTxt.textContent = 'Auto-accept Allow / Autoriser prompts';
+      allowTxt.textContent = 'Auto-accept prompts (prefers Always allow)';
       allowLbl.append(allowCb, allowTxt);
       const allowCnt = document.createElement('span');
       allowCnt.className = 'muted';

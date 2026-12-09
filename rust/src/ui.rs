@@ -6274,12 +6274,19 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                         .filter_map(|v| v.as_str().map(str::to_string))
                         .collect()
                 });
-            state.aistudio.update_prefs(
-                browser,
-                persistent,
-                auto_approve,
-                auto_link.as_deref(),
-            );
+            if browser.is_some() || persistent.is_some() || auto_approve.is_some() || auto_link.is_some() {
+                state.aistudio.update_prefs(
+                    browser,
+                    persistent,
+                    auto_approve,
+                    auto_link.as_deref(),
+                );
+            }
+            if let Some(bs) = b.get("bridgeSettings").and_then(|v| v.as_object()) {
+                state.aistudio.update_bridge_settings(bs);
+            } else if let Some(obj) = b.as_object() {
+                state.aistudio.update_bridge_settings(obj);
+            }
             Json(json!({ "ok": true, "status": state.aistudio.status_json().await })).into_response()
         }
         "aistudio-disconnect" => {

@@ -57,23 +57,60 @@
     return h.toString(16).padStart(8, '0');
   }
 
+  const TURN_LIMIT_PRESETS = [
+    { value: 10, label: '10 turns (cautious)' },
+    { value: 25, label: '25 turns (default)' },
+    { value: 50, label: '50 turns (deep run)' },
+    { value: 100, label: '100 turns (marathon)' },
+    { value: 0, label: 'Unlimited (no turn cap)' },
+  ];
+
+  const TURN_DELAY_PRESETS = [
+    { value: 0, label: '0 ms (instant)' },
+    { value: 120, label: '120 ms (default)' },
+    { value: 400, label: '400 ms (paced)' },
+    { value: 1000, label: '1000 ms (slow)' },
+  ];
+
+  const RESULT_BUDGET_PRESETS = [
+    { value: 120000, label: '120k chars (compact)' },
+    { value: 220000, label: '220k chars (default)' },
+    { value: 400000, label: '400k chars (large)' },
+    { value: 650000, label: '650k chars (max)' },
+  ];
+
+  const CONTEXT_THRESHOLD_PRESETS = [
+    { id: 'early', label: 'Early (50% / 70%)', warn: 50, critical: 70 },
+    { id: 'balanced', label: 'Balanced (60% / 80%)', warn: 60, critical: 80 },
+    { id: 'late', label: 'Late (75% / 90%)', warn: 75, critical: 90 },
+  ];
+
   const AISTUDIO_META_TOOLS = [
     {
       name: 'aistudio_get_state',
-      description: 'Inspect current AI Studio runtime settings (active model, thinking level, temperature, output length, Google Search / URL Context / Code Execution / Function Calling toggles, context usage %).',
+      description: 'Inspect full AI Studio runtime state: active model, thinking, temperature, topP, output length, media resolution, structured output, stop sequences, native tools, context usage %, surface, and bridge settings.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'aistudio_list_models',
+      description: 'Open the AI Studio model selector and list all models currently available in this session so you can pick an exact model name.',
       inputSchema: { type: 'object', properties: {} },
     },
     {
       name: 'aistudio_configure',
-      description: 'Dynamically change your own AI Studio settings for subsequent turns (model, thinking, thinkingBudget, temperature, outputLength or "max", googleSearch, urlContext, codeExecution, functionCalling).',
+      description: 'Dynamically change your own AI Studio Run Settings for subsequent turns (model, thinking, thinkingBudget, temperature, topP, outputLength or "max", mediaResolution, structuredOutput, stopSequences, googleSearch, urlContext, codeExecution, functionCalling).',
       inputSchema: {
         type: 'object',
         properties: {
-          model: { type: 'string', description: 'Model name hint (e.g. "gemini 3 pro", "gemini 2.5 pro", "flash")' },
+          model: { type: 'string', description: 'Exact or partial model name from aistudio_list_models (e.g. "gemini 3 pro", "gemini 2.5 pro", "flash")' },
           thinking: { type: 'string', enum: ['off', 'low', 'medium', 'high'], description: 'Thinking level' },
           thinkingBudget: { type: 'integer', description: 'Optional thinking token budget (0..32768)' },
           temperature: { type: 'number', description: 'Sampling temperature (0.0..2.0)' },
+          topP: { type: 'number', description: 'Nucleus sampling Top-P (0.0..1.0)' },
           outputLength: { type: 'string', description: 'Max output tokens number or "max"' },
+          mediaResolution: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Multimodal media resolution' },
+          structuredOutput: { type: 'boolean', description: 'Enable/disable Structured output' },
+          stopSequences: { type: 'array', items: { type: 'string' }, description: 'Optional stop sequences to add' },
           googleSearch: { type: 'boolean', description: 'Enable/disable Grounding with Google Search' },
           urlContext: { type: 'boolean', description: 'Enable/disable URL Context' },
           codeExecution: { type: 'boolean', description: 'Enable/disable Code Execution' },
@@ -83,36 +120,94 @@
     },
     {
       name: 'aistudio_apply_profile',
-      description: 'Apply a complete AI Studio Run Settings preset profile in one call.',
+      description: 'Apply a built-in or user-saved AI Studio Run Settings preset profile in one call (architect, deep_code, fast_exec, debug_audit, multimodal, or custom profile id).',
       inputSchema: {
         type: 'object',
         properties: {
-          profile: { type: 'string', enum: ['architect', 'deep_code', 'fast_exec', 'debug_audit', 'multimodal'], description: 'Target profile id' },
+          profile: { type: 'string', description: 'Target profile id (architect, deep_code, fast_exec, debug_audit, multimodal, or custom id)' },
         },
         required: ['profile'],
       },
     },
     {
+      name: 'aistudio_ui_action',
+      description: 'Operate the Google AI Studio interface like a human via background CDP input + independent virtual cursor (never touches physical mouse or focus): inspect visible controls, click by label/selector, open/close panels, scroll, press keys, read notices/errors, switch surfaces, or start a new chat.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['inspect_controls', 'click', 'open_panel', 'close_panel', 'scroll', 'press_key', 'read_notices', 'open_surface', 'new_chat', 'compact_context'],
+            description: 'UI action to perform',
+          },
+          target: { type: 'string', description: 'Visible text, aria-label, or CSS selector (for click / inspect_controls filter)' },
+          panel: { type: 'string', enum: ['run_settings', 'advanced', 'tools', 'system_instructions'], description: 'Target AI Studio panel (for open_panel/close_panel)' },
+          surface: { type: 'string', enum: ['chat', 'compare', 'build', 'live'], description: 'Target surface (for open_surface)' },
+          key: { type: 'string', description: 'Key name for press_key (e.g. Escape, Enter, Tab, ArrowDown)' },
+          deltaY: { type: 'integer', description: 'Vertical scroll delta in pixels (positive = down, negative = up)' },
+          prompt: { type: 'string', description: 'Optional seed prompt (for open_surface / new_chat)' },
+          autoSubmit: { type: 'boolean', description: 'Auto-submit seed prompt when opening a new tab' },
+        },
+        required: ['action'],
+      },
+    },
+    {
+      name: 'aistudio_attach_files',
+      description: 'Attach local project files (images, video, audio, PDFs, markdown, or code) directly into the AI Studio composer for multimodal inspection.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Connected project name (optional if single project active)' },
+          paths: { type: 'array', items: { type: 'string' }, description: '1 to 6 relative file paths inside the project folder' },
+          includeLatestStudioMedia: { type: 'boolean', description: 'Attach the latest rebound-mcp Studio capture or H.264 recording' },
+        },
+      },
+    },
+    {
+      name: 'aistudio_sync_native_fc',
+      description: 'Sync all connected project MCP tools into AI Studio Native Function Calling declarations.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'aistudio_set_settings',
+      description: 'Adjust bridge presets (turn cap including 0=unlimited, turn delay, result budget, mode, virtual cursor, autoSubmitSeed).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          mode: { type: 'string', enum: ['full_auto', 'read_auto', 'manual'], description: 'Execution mode' },
+          maxConsecutiveTurns: { type: 'integer', description: 'Consecutive auto-turn cap (0 = unlimited, or 1..5000)' },
+          turnDelayMs: { type: 'integer', description: 'Delay before auto-reply in ms (0..30000)' },
+          resultBudgetChars: { type: 'integer', description: 'Max XML result characters per turn (32000..800000)' },
+          virtualCursor: { type: 'boolean', description: 'Show independent overlay virtual cursor during AI Studio UI actions' },
+          autoSubmitSeed: { type: 'boolean', description: 'Auto-submit handoff and swarm prompts in newly spawned tabs' },
+        },
+      },
+    },
+    {
       name: 'aistudio_branch_handoff',
-      description: 'Open a fresh AI Studio tab pre-seeded with a clean context handoff summary (recommended when context >60% full or changing phase).',
+      description: 'Open a fresh AI Studio tab pre-seeded with a clean context handoff summary (recommended when context exceeds warn threshold or changing phase).',
       inputSchema: {
         type: 'object',
         properties: {
           summary: { type: 'string', description: 'Optional concise progress summary to include in the handoff' },
           nextSteps: { type: 'string', description: 'Optional next steps for the fresh tab' },
+          autoSubmit: { type: 'boolean', description: 'Automatically inject instructions and submit the handoff prompt (default from bridge preset)' },
+          profile: { type: 'string', description: 'Optional Run Settings profile to apply in the new tab' },
         },
       },
     },
     {
       name: 'aistudio_spawn_swarm',
-      description: 'Launch parallel AI Studio worker tabs (with optional isolated Git worktrees and Compare review tab) to divide independent subtasks.',
+      description: 'Launch parallel AI Studio worker tabs (with optional isolated Git worktrees, auto-start, and Compare review tab) to divide independent subtasks.',
       inputSchema: {
         type: 'object',
         properties: {
           goal: { type: 'string', description: 'Overall goal shared by all swarm workers' },
-          tasks: { type: 'array', items: { type: 'string' }, description: '2 to 5 independent worker tasks' },
+          tasks: { type: 'array', items: { type: 'string' }, description: '1 to 10 independent worker tasks' },
           useWorktrees: { type: 'boolean', description: 'Isolate each worker in its own Git worktree (default true)' },
           openCompare: { type: 'boolean', description: 'Open a Compare review tab (default true)' },
+          autoSubmit: { type: 'boolean', description: 'Automatically start each worker tab (default from bridge preset)' },
+          profile: { type: 'string', description: 'Optional Run Settings profile for each worker tab' },
         },
         required: ['tasks'],
       },
@@ -640,8 +735,8 @@
       }
     }
 
-    lines.push('', '## AI Studio self-control tools (dynamic runtime)');
-    lines.push('You can dynamically inspect and adapt AI Studio itself (model, thinking, temperature, output length, Google Search, URL Context, Code Execution, profiles, clean branch handoff, or parallel Swarm tabs) using the same <rebound_call> JSON syntax whenever the task requires it (for example: enable googleSearch/urlContext for up-to-date docs, switch to fast_exec for quick edits, deep_code for multi-file refactors, debug_audit with codeExecution for tricky bugs, set outputLength:"max" before large outputs, or branch when context >60%):');
+    lines.push('', '## AI Studio self-control tools (dynamic runtime & human-like UI)');
+    lines.push('You can operate Google AI Studio itself like a human (list & pick models, adjust thinking, temperature, topP, outputLength, mediaResolution, structuredOutput, stopSequences, Google Search, URL Context, Code Execution, Function Calling, attach local project files/media, inspect/click UI controls via background CDP + independent virtual cursor, change bridge presets/turn cap, branch clean handoff tabs, or launch auto-starting Swarm workers) using the same <rebound_call> JSON syntax:');
     for (const mt of AISTUDIO_META_TOOLS) {
       lines.push(compactToolLine(mt));
     }
@@ -1072,6 +1167,8 @@
     pushAttr('profile', stateMeta.profile);
     pushAttr('thinking', stateMeta.thinkingLevel);
     if (typeof stateMeta.temperature === 'number') pushAttr('temp', stateMeta.temperature);
+    if (typeof stateMeta.topP === 'number') pushAttr('top_p', stateMeta.topP);
+    if (stateMeta.mediaResolution) pushAttr('media_res', stateMeta.mediaResolution);
     if (Number(stateMeta.outputLength) > 0) {
       pushAttr('output', stateMeta.outputMax ? `${stateMeta.outputLength}/${stateMeta.outputMax}` : stateMeta.outputLength);
     }
@@ -1084,9 +1181,21 @@
     if (stateMeta.context && Number(stateMeta.context.used) > 0) {
       pushAttr('context', `${stateMeta.context.used}/${stateMeta.context.limit} (${stateMeta.context.pct}%)`);
     }
+    if (stateMeta.turns && typeof stateMeta.turns === 'object') {
+      const usedT = Number(stateMeta.turns.used || 0);
+      const maxT = Number(stateMeta.turns.max);
+      pushAttr('turns', maxT === 0 ? `${usedT}/unlimited` : `${usedT}/${maxT || 25}`);
+    }
     if (stateMeta.surface) pushAttr('surface', stateMeta.surface);
     if (!attrs.length) return '';
     return `<aistudio_state ${attrs.join(' ')} />`;
+  }
+
+  function buildTurnLimitWrapUpNotice(usedTurns, maxTurns) {
+    const cap = Number(maxTurns || 0);
+    const used = Number(usedTurns || 0);
+    if (!Number.isFinite(cap) || cap <= 0 || used < cap) return '';
+    return `<rebound_notice type="turn_limit_reached" turns="${used}/${cap}">\nTURN LIMIT REACHED (${used}/${cap}): Automated execution is ending now. Wrap up cleanly for the next session: summarize what is completed, state exact current status and remaining next steps (update NEXT_SESSION.md / session plan if applicable), and end with a clear handoff response without starting new work or emitting further <rebound_call> blocks.\n</rebound_notice>`;
   }
 
   function formatToolResults(results, opts) {
@@ -1244,9 +1353,14 @@
   return {
     MARKER_START,
     MARKER_END,
+    TURN_LIMIT_PRESETS,
+    TURN_DELAY_PRESETS,
+    RESULT_BUDGET_PRESETS,
+    CONTEXT_THRESHOLD_PRESETS,
     AISTUDIO_META_TOOLS,
     isAiStudioMetaTool,
     formatStateMetaTag,
+    buildTurnLimitWrapUpNotice,
     fnv1aHex,
     isWriteTool,
     supportsIdempotencyKey,

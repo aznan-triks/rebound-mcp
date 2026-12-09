@@ -27,6 +27,7 @@ const EMBED_AUTOCONTINUE_JS: &str = include_str!("../../extensions/aistudio-brid
 const AISTUDIO_HOST: &str = "aistudio.google.com";
 const GEMINI_WEB_HOST: &str = "gemini.google.com";
 const DEFAULT_LAUNCH_CDP_PORT: u16 = 9229;
+static AISTUDIO_PREFS_REV: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CdpTargetKind {
@@ -954,6 +955,55 @@ pub struct AiStudioPrefs {
     pub auto_approve_cdp_prompt: bool,
     #[serde(default)]
     pub auto_link_browsers: Vec<String>,
+    #[serde(default = "default_bridge_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub auto_inject: bool,
+    /// Consecutive auto-execution turn cap; 0 = unlimited.
+    #[serde(default = "default_max_consecutive_turns")]
+    pub max_consecutive_turns: u32,
+    #[serde(default = "default_turn_delay_ms")]
+    pub turn_delay_ms: u64,
+    #[serde(default = "default_result_budget_chars")]
+    pub result_budget_chars: usize,
+    #[serde(default = "default_context_warn_pct")]
+    pub context_warn_pct: u8,
+    #[serde(default = "default_context_critical_pct")]
+    pub context_critical_pct: u8,
+    #[serde(default = "default_true_bool")]
+    pub virtual_cursor: bool,
+    #[serde(default = "default_true_bool")]
+    pub auto_submit_seed: bool,
+    #[serde(default = "default_true_bool")]
+    pub auto_pilot: bool,
+    #[serde(default = "default_true_bool")]
+    pub dynamic_thinking: bool,
+    #[serde(default)]
+    pub default_profile: String,
+    #[serde(default)]
+    pub custom_profiles: Vec<Value>,
+}
+
+fn default_bridge_mode() -> String {
+    "full_auto".to_string()
+}
+fn default_max_consecutive_turns() -> u32 {
+    25
+}
+fn default_turn_delay_ms() -> u64 {
+    120
+}
+fn default_result_budget_chars() -> usize {
+    220_000
+}
+fn default_context_warn_pct() -> u8 {
+    60
+}
+fn default_context_critical_pct() -> u8 {
+    80
+}
+fn default_true_bool() -> bool {
+    true
 }
 
 impl Default for AiStudioPrefs {
@@ -963,6 +1013,19 @@ impl Default for AiStudioPrefs {
             persistent: false,
             auto_approve_cdp_prompt: false,
             auto_link_browsers: Vec::new(),
+            mode: default_bridge_mode(),
+            auto_inject: false,
+            max_consecutive_turns: default_max_consecutive_turns(),
+            turn_delay_ms: default_turn_delay_ms(),
+            result_budget_chars: default_result_budget_chars(),
+            context_warn_pct: default_context_warn_pct(),
+            context_critical_pct: default_context_critical_pct(),
+            virtual_cursor: true,
+            auto_submit_seed: true,
+            auto_pilot: true,
+            dynamic_thinking: true,
+            default_profile: String::new(),
+            custom_profiles: Vec::new(),
         }
     }
 }
@@ -1012,12 +1075,186 @@ pub fn load_aistudio_prefs() -> AiStudioPrefs {
         })
         .unwrap_or_default();
     let auto_link_browsers = normalize_auto_link_list(&raw_auto_link);
+    let mode = obj
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .filter(|m| matches!(*m, "full_auto" | "read_auto" | "manual"))
+        .unwrap_or("full_auto")
+        .to_string();
+    let auto_inject = obj
+        .get("autoInject")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let max_consecutive_turns = obj
+        .get("maxConsecutiveTurns")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(5000) as u32)
+        .unwrap_or(25);
+    let turn_delay_ms = obj
+        .get("turnDelayMs")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(30_000))
+        .unwrap_or(120);
+    let result_budget_chars = obj
+        .get("resultBudgetChars")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(32_000, 800_000))
+        .unwrap_or(220_000);
+    let context_warn_pct = obj
+        .get("contextWarnPct")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(20, 95) as u8)
+        .unwrap_or(60);
+    let context_critical_pct = obj
+        .get("contextCriticalPct")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp((context_warn_pct as u64).saturating_add(5), 99) as u8)
+        .unwrap_or(80u8.max(context_warn_pct.saturating_add(5).min(99)));
+    let virtual_cursor = obj
+        .get("virtualCursor")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let auto_submit_seed = obj
+        .get("autoSubmitSeed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let auto_pilot = obj
+        .get("autoPilot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let dynamic_thinking = obj
+        .get("dynamicThinking")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let default_profile = obj
+        .get("defaultProfile")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let custom_profiles = obj
+        .get("customProfiles")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     AiStudioPrefs {
         browser,
         persistent,
         auto_approve_cdp_prompt,
         auto_link_browsers,
+        mode,
+        auto_inject,
+        max_consecutive_turns,
+        turn_delay_ms,
+        result_budget_chars,
+        context_warn_pct,
+        context_critical_pct,
+        virtual_cursor,
+        auto_submit_seed,
+        auto_pilot,
+        dynamic_thinking,
+        default_profile,
+        custom_profiles,
     }
+}
+
+pub fn save_aistudio_bridge_patch(patch_obj: &serde_json::Map<String, Value>) -> AiStudioPrefs {
+    let mut cur = load_aistudio_prefs();
+    let mut cfg_patch = serde_json::Map::new();
+    if let Some(m) = patch_obj.get("mode").and_then(|v| v.as_str()) {
+        if matches!(m, "full_auto" | "read_auto" | "manual") {
+            cur.mode = m.to_string();
+            cfg_patch.insert("aistudio.mode".to_string(), json!(cur.mode));
+        }
+    }
+    if let Some(ai) = patch_obj.get("autoInject").and_then(|v| v.as_bool()) {
+        cur.auto_inject = ai;
+        cfg_patch.insert("aistudio.autoInject".to_string(), json!(cur.auto_inject));
+    }
+    if let Some(mt) = patch_obj.get("maxConsecutiveTurns").and_then(|v| v.as_u64()) {
+        cur.max_consecutive_turns = mt.min(5000) as u32;
+        cfg_patch.insert(
+            "aistudio.maxConsecutiveTurns".to_string(),
+            json!(cur.max_consecutive_turns),
+        );
+    }
+    if let Some(td) = patch_obj.get("turnDelayMs").and_then(|v| v.as_u64()) {
+        cur.turn_delay_ms = td.min(30_000);
+        cfg_patch.insert("aistudio.turnDelayMs".to_string(), json!(cur.turn_delay_ms));
+    }
+    if let Some(rb) = patch_obj.get("resultBudgetChars").and_then(|v| v.as_u64()) {
+        cur.result_budget_chars = (rb as usize).clamp(32_000, 800_000);
+        cfg_patch.insert(
+            "aistudio.resultBudgetChars".to_string(),
+            json!(cur.result_budget_chars),
+        );
+    }
+    if let Some(cw) = patch_obj.get("contextWarnPct").and_then(|v| v.as_u64()) {
+        cur.context_warn_pct = cw.clamp(20, 95) as u8;
+        if cur.context_critical_pct <= cur.context_warn_pct {
+            cur.context_critical_pct = (cur.context_warn_pct + 5).min(99);
+            cfg_patch.insert(
+                "aistudio.contextCriticalPct".to_string(),
+                json!(cur.context_critical_pct),
+            );
+        }
+        cfg_patch.insert(
+            "aistudio.contextWarnPct".to_string(),
+            json!(cur.context_warn_pct),
+        );
+    }
+    if let Some(cc) = patch_obj.get("contextCriticalPct").and_then(|v| v.as_u64()) {
+        cur.context_critical_pct =
+            cc.clamp((cur.context_warn_pct as u64).saturating_add(5), 99) as u8;
+        cfg_patch.insert(
+            "aistudio.contextCriticalPct".to_string(),
+            json!(cur.context_critical_pct),
+        );
+    }
+    if let Some(vc) = patch_obj.get("virtualCursor").and_then(|v| v.as_bool()) {
+        cur.virtual_cursor = vc;
+        cfg_patch.insert(
+            "aistudio.virtualCursor".to_string(),
+            json!(cur.virtual_cursor),
+        );
+    }
+    if let Some(asb) = patch_obj.get("autoSubmitSeed").and_then(|v| v.as_bool()) {
+        cur.auto_submit_seed = asb;
+        cfg_patch.insert(
+            "aistudio.autoSubmitSeed".to_string(),
+            json!(cur.auto_submit_seed),
+        );
+    }
+    if let Some(ap) = patch_obj.get("autoPilot").and_then(|v| v.as_bool()) {
+        cur.auto_pilot = ap;
+        cfg_patch.insert("aistudio.autoPilot".to_string(), json!(cur.auto_pilot));
+    }
+    if let Some(dt) = patch_obj.get("dynamicThinking").and_then(|v| v.as_bool()) {
+        cur.dynamic_thinking = dt;
+        cfg_patch.insert(
+            "aistudio.dynamicThinking".to_string(),
+            json!(cur.dynamic_thinking),
+        );
+    }
+    if let Some(dp) = patch_obj.get("defaultProfile").and_then(|v| v.as_str()) {
+        cur.default_profile = dp.trim().chars().take(48).collect();
+        cfg_patch.insert(
+            "aistudio.defaultProfile".to_string(),
+            json!(cur.default_profile),
+        );
+    }
+    if let Some(cp) = patch_obj.get("customProfiles").and_then(|v| v.as_array()) {
+        cur.custom_profiles = cp.iter().take(24).cloned().collect();
+        cfg_patch.insert(
+            "aistudio.customProfiles".to_string(),
+            json!(cur.custom_profiles),
+        );
+    }
+    if !cfg_patch.is_empty() {
+        let _ = crate::config::save_config_patch(cfg_patch);
+        AISTUDIO_PREFS_REV.fetch_add(1, Ordering::Relaxed);
+    }
+    cur
 }
 
 pub fn save_aistudio_prefs(
@@ -1657,16 +1894,110 @@ struct BridgeSettings {
     auto_inject: bool,
     max_consecutive_turns: u32,
     turn_delay_ms: u64,
+    result_budget_chars: usize,
+    context_warn_pct: u8,
+    context_critical_pct: u8,
+    virtual_cursor: bool,
+    auto_submit_seed: bool,
+    auto_pilot: bool,
+    dynamic_thinking: bool,
+    default_profile: String,
+    custom_profiles: Vec<Value>,
 }
 
 impl Default for BridgeSettings {
     fn default() -> Self {
+        Self::from_prefs(&load_aistudio_prefs())
+    }
+}
+
+impl BridgeSettings {
+    fn from_prefs(p: &AiStudioPrefs) -> Self {
         Self {
-            mode: "full_auto".to_string(),
-            auto_inject: false,
-            max_consecutive_turns: 25,
-            turn_delay_ms: 120,
+            mode: p.mode.clone(),
+            auto_inject: p.auto_inject,
+            max_consecutive_turns: p.max_consecutive_turns,
+            turn_delay_ms: p.turn_delay_ms,
+            result_budget_chars: p.result_budget_chars,
+            context_warn_pct: p.context_warn_pct,
+            context_critical_pct: p.context_critical_pct,
+            virtual_cursor: p.virtual_cursor,
+            auto_submit_seed: p.auto_submit_seed,
+            auto_pilot: p.auto_pilot,
+            dynamic_thinking: p.dynamic_thinking,
+            default_profile: p.default_profile.clone(),
+            custom_profiles: p.custom_profiles.clone(),
         }
+    }
+
+    fn apply_patch(&mut self, patch: &serde_json::Map<String, Value>, persist: bool) {
+        if let Some(m) = patch.get("mode").and_then(|v| v.as_str()) {
+            if matches!(m, "full_auto" | "read_auto" | "manual") {
+                self.mode = m.to_string();
+            }
+        }
+        if let Some(ai) = patch.get("autoInject").and_then(|v| v.as_bool()) {
+            self.auto_inject = ai;
+        }
+        if let Some(mt) = patch.get("maxConsecutiveTurns").and_then(|v| v.as_u64()) {
+            // 0 = unlimited; non-zero clamped up to 5000 (no artificial 25 or 100 hardcap)
+            self.max_consecutive_turns = mt.min(5000) as u32;
+        }
+        if let Some(td) = patch.get("turnDelayMs").and_then(|v| v.as_u64()) {
+            self.turn_delay_ms = td.min(30_000);
+        }
+        if let Some(rb) = patch.get("resultBudgetChars").and_then(|v| v.as_u64()) {
+            self.result_budget_chars = (rb as usize).clamp(32_000, 800_000);
+        }
+        if let Some(cw) = patch.get("contextWarnPct").and_then(|v| v.as_u64()) {
+            self.context_warn_pct = cw.clamp(20, 95) as u8;
+            if self.context_critical_pct <= self.context_warn_pct {
+                self.context_critical_pct = (self.context_warn_pct + 5).min(99);
+            }
+        }
+        if let Some(cc) = patch.get("contextCriticalPct").and_then(|v| v.as_u64()) {
+            self.context_critical_pct =
+                cc.clamp((self.context_warn_pct as u64).saturating_add(5), 99) as u8;
+        }
+        if let Some(vc) = patch.get("virtualCursor").and_then(|v| v.as_bool()) {
+            self.virtual_cursor = vc;
+        }
+        if let Some(asb) = patch.get("autoSubmitSeed").and_then(|v| v.as_bool()) {
+            self.auto_submit_seed = asb;
+        }
+        if let Some(ap) = patch.get("autoPilot").and_then(|v| v.as_bool()) {
+            self.auto_pilot = ap;
+        }
+        if let Some(dt) = patch.get("dynamicThinking").and_then(|v| v.as_bool()) {
+            self.dynamic_thinking = dt;
+        }
+        if let Some(dp) = patch.get("defaultProfile").and_then(|v| v.as_str()) {
+            self.default_profile = dp.trim().chars().take(48).collect();
+        }
+        if let Some(cp) = patch.get("customProfiles").and_then(|v| v.as_array()) {
+            self.custom_profiles = cp.iter().take(24).cloned().collect();
+        }
+        if persist {
+            let _ = save_aistudio_bridge_patch(patch);
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "mode": self.mode,
+            "autoInject": self.auto_inject,
+            "maxConsecutiveTurns": self.max_consecutive_turns,
+            "turnDelayMs": self.turn_delay_ms,
+            "resultBudgetChars": self.result_budget_chars,
+            "contextWarnPct": self.context_warn_pct,
+            "contextCriticalPct": self.context_critical_pct,
+            "virtualCursor": self.virtual_cursor,
+            "autoSubmitSeed": self.auto_submit_seed,
+            "autoPilot": self.auto_pilot,
+            "dynamicThinking": self.dynamic_thinking,
+            "defaultProfile": self.default_profile,
+            "customProfiles": self.custom_profiles,
+        })
     }
 }
 
@@ -1682,6 +2013,7 @@ struct LocalMcpBridge {
     projects: HashMap<String, ConnectedProject>,
     disabled_ids: HashSet<String>,
     settings: BridgeSettings,
+    prefs_rev: u64,
     rpc_seq: Arc<AtomicU64>,
     last_synced_title: String,
     tab_synced_titles: HashMap<(String, String), String>,
@@ -1815,6 +2147,7 @@ impl LocalMcpBridge {
             projects: HashMap::new(),
             disabled_ids: HashSet::new(),
             settings: BridgeSettings::default(),
+            prefs_rev: AISTUDIO_PREFS_REV.load(Ordering::Relaxed),
             rpc_seq: Arc::new(AtomicU64::new(1)),
             last_synced_title: String::new(),
             tab_synced_titles: HashMap::new(),
@@ -1885,11 +2218,20 @@ impl LocalMcpBridge {
         let mut list: Vec<&ConnectedProject> = self.projects.values().collect();
         list.sort_by_key(|p| p.port);
         let mut sig = format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.settings.mode,
             self.settings.auto_inject,
             self.settings.max_consecutive_turns,
-            self.settings.turn_delay_ms
+            self.settings.turn_delay_ms,
+            self.settings.result_budget_chars,
+            self.settings.context_warn_pct,
+            self.settings.context_critical_pct,
+            self.settings.virtual_cursor,
+            self.settings.auto_submit_seed,
+            self.settings.auto_pilot,
+            self.settings.dynamic_thinking,
+            self.settings.default_profile,
+            self.settings.custom_profiles.len()
         );
         for p in list {
             sig.push_str(&format!(
@@ -2258,12 +2600,7 @@ impl LocalMcpBridge {
             "projects": proj_json,
             "toolsByProject": Value::Object(tools_map),
             "instructionsByProject": Value::Object(inst_map),
-            "settings": {
-                "mode": self.settings.mode,
-                "autoInject": self.settings.auto_inject,
-                "maxConsecutiveTurns": self.settings.max_consecutive_turns,
-                "turnDelayMs": self.settings.turn_delay_ms,
-            },
+            "settings": self.settings.to_json(),
             "systemPrompt": "",
         })
     }
@@ -2310,6 +2647,11 @@ impl LocalMcpBridge {
             }
             "GET_STATE" => {
                 self.refresh_projects_if_stale(Duration::from_secs(2)).await;
+                let rev = AISTUDIO_PREFS_REV.load(Ordering::Relaxed);
+                if rev != self.prefs_rev {
+                    self.settings = BridgeSettings::from_prefs(&load_aistudio_prefs());
+                    self.prefs_rev = rev;
+                }
                 let known = msg.get("knownVersion").and_then(|v| v.as_str()).unwrap_or("");
                 let cur_ver = self.state_version();
                 if !known.is_empty() && known == cur_ver {
@@ -2339,19 +2681,10 @@ impl LocalMcpBridge {
             }
             "SET_SETTINGS" => {
                 if let Some(patch) = msg.get("patch").and_then(|v| v.as_object()) {
-                    if let Some(m) = patch.get("mode").and_then(|v| v.as_str()) {
-                        if matches!(m, "full_auto" | "read_auto" | "manual") {
-                            self.settings.mode = m.to_string();
-                        }
-                    }
-                    if let Some(ai) = patch.get("autoInject").and_then(|v| v.as_bool()) {
-                        self.settings.auto_inject = ai;
-                    }
-                    if let Some(mt) = patch.get("maxConsecutiveTurns").and_then(|v| v.as_u64()) {
-                        self.settings.max_consecutive_turns = mt.clamp(1, 100) as u32;
-                    }
-                    if let Some(td) = patch.get("turnDelayMs").and_then(|v| v.as_u64()) {
-                        self.settings.turn_delay_ms = td.clamp(0, 10_000);
+                    let persist = msg.get("persist").and_then(|v| v.as_bool()).unwrap_or(true);
+                    self.settings.apply_patch(patch, persist);
+                    if persist {
+                        self.prefs_rev = AISTUDIO_PREFS_REV.load(Ordering::Relaxed);
                     }
                 }
                 json!({ "ok": true, "state": self.build_state_json() })
@@ -2553,6 +2886,27 @@ impl LocalMcpBridge {
             }
             "OPEN_HANDOFF_TAB" => {
                 let prompt = msg["prompt"].as_str().unwrap_or("").to_string();
+                let auto_submit = msg
+                    .get("autoSubmit")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(self.settings.auto_submit_seed);
+                let profile = msg
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if self.settings.default_profile.is_empty() {
+                            None
+                        } else {
+                            Some(self.settings.default_profile.clone())
+                        }
+                    });
+                let inject_instructions = msg
+                    .get("injectInstructions")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 let url = msg
                     .get("url")
                     .and_then(|v| v.as_str())
@@ -2563,9 +2917,19 @@ impl LocalMcpBridge {
                     return json!({ "ok": false, "error": "CDP tab orchestration is only available in Direct CDP mode." });
                 };
                 let (rtx, rrx) = tokio::sync::oneshot::channel();
+                let seed_payload = if prompt.trim().is_empty() {
+                    None
+                } else {
+                    Some(SeedTabPayload {
+                        prompt,
+                        auto_submit,
+                        profile,
+                        inject_instructions,
+                    })
+                };
                 let _ = tx.send(CdpControlCmd::OpenTab {
                     url,
-                    seed_prompt: if prompt.trim().is_empty() { None } else { Some(prompt) },
+                    seed_payload,
                     role: None,
                     project: None,
                     branch: None,
@@ -2581,14 +2945,28 @@ impl LocalMcpBridge {
             }
             "OPEN_COMPARE_TAB" => {
                 let prompt = msg["prompt"].as_str().unwrap_or("").to_string();
+                let auto_submit = msg
+                    .get("autoSubmit")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(self.settings.auto_submit_seed);
                 let url = format!("https://{AISTUDIO_HOST}/prompts/new_chat?compare=true");
                 let Some(ref tx) = self.ctrl_tx else {
                     return json!({ "ok": false, "error": "CDP tab orchestration is only available in Direct CDP mode." });
                 };
                 let (rtx, rrx) = tokio::sync::oneshot::channel();
+                let seed_payload = if prompt.trim().is_empty() {
+                    None
+                } else {
+                    Some(SeedTabPayload {
+                        prompt,
+                        auto_submit,
+                        profile: None,
+                        inject_instructions: true,
+                    })
+                };
                 let _ = tx.send(CdpControlCmd::OpenTab {
                     url,
-                    seed_prompt: if prompt.trim().is_empty() { None } else { Some(prompt) },
+                    seed_payload,
                     role: Some("Compare / Reviewer".to_string()),
                     project: None,
                     branch: None,
@@ -2604,19 +2982,36 @@ impl LocalMcpBridge {
             }
             "OPEN_SURFACE_TAB" => {
                 let surface = msg["surface"].as_str().unwrap_or("chat");
+                let prompt = msg
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let auto_submit = msg
+                    .get("autoSubmit")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let url = match surface {
                     "build" | "apps" => format!("https://{AISTUDIO_HOST}/apps"),
                     "live" => format!("https://{AISTUDIO_HOST}/live"),
                     "compare" => format!("https://{AISTUDIO_HOST}/prompts/new_chat?compare=true"),
+                    "gemini" => format!("https://{GEMINI_WEB_HOST}/app"),
                     _ => aistudio_new_chat_url(),
                 };
                 let Some(ref tx) = self.ctrl_tx else {
                     return json!({ "ok": false, "error": "Direct CDP mode required to open surface tabs." });
                 };
                 let (rtx, rrx) = tokio::sync::oneshot::channel();
+                let seed_payload = prompt.map(|p| SeedTabPayload {
+                    prompt: p,
+                    auto_submit,
+                    profile: None,
+                    inject_instructions: false,
+                });
                 let _ = tx.send(CdpControlCmd::OpenTab {
                     url,
-                    seed_prompt: None,
+                    seed_payload,
                     role: None,
                     project: None,
                     branch: None,
@@ -2628,6 +3023,42 @@ impl LocalMcpBridge {
                     Ok(Ok(Ok(v))) => v,
                     Ok(Ok(Err(e))) => json!({ "ok": false, "error": e.to_string() }),
                     _ => json!({ "ok": false, "error": "Timed out opening AI Studio surface tab." }),
+                }
+            }
+            "READ_PROJECT_FILES_FOR_ATTACH" => {
+                self.refresh_projects_if_stale(Duration::from_secs(5)).await;
+                let req_proj = msg["project"].as_str().unwrap_or("").trim();
+                let (pid, pname) = match self.resolve_project_id(req_proj) {
+                    Ok(v) => v,
+                    Err(e) => return json!({ "ok": false, "error": e }),
+                };
+                let folder = self
+                    .projects
+                    .get(&pid)
+                    .map(|p| PathBuf::from(&p.folder))
+                    .unwrap_or_default();
+                let paths: Vec<String> = msg
+                    .get("paths")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .take(6)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if paths.is_empty() {
+                    return json!({ "ok": false, "error": "Provide at least one relative file path to attach." });
+                }
+                let res = tokio::task::spawn_blocking(move || {
+                    read_project_files_for_attachment(&folder, &pname, &paths)
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow!("Attachment read task failed: {e}")));
+                match res {
+                    Ok(v) => v,
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 }
             }
             "SPAWN_SWARM" => {
@@ -2646,9 +3077,26 @@ impl LocalMcpBridge {
                 let goal = msg["goal"].as_str().unwrap_or("").trim().to_string();
                 let use_worktrees = msg["useWorktrees"].as_bool().unwrap_or(true);
                 let open_compare = msg["openCompare"].as_bool().unwrap_or(false);
+                let auto_submit = msg
+                    .get("autoSubmit")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(self.settings.auto_submit_seed);
+                let profile = msg
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if self.settings.default_profile.is_empty() {
+                            None
+                        } else {
+                            Some(self.settings.default_profile.clone())
+                        }
+                    });
                 let raw_tasks = msg["tasks"].as_array().cloned().unwrap_or_default();
                 let mut tasks: Vec<(String, String)> = Vec::new();
-                for (idx, item) in raw_tasks.iter().take(6).enumerate() {
+                for (idx, item) in raw_tasks.iter().take(10).enumerate() {
                     if let Some(s) = item.as_str() {
                         if !s.trim().is_empty() {
                             tasks.push((format!("Worker-{}", idx + 1), s.trim().to_string()));
@@ -2670,7 +3118,18 @@ impl LocalMcpBridge {
                 if tasks.is_empty() {
                     return json!({ "ok": false, "error": "Provide at least one worker task for Swarm." });
                 }
-                spawn_swarm_via_ctrl(tx, &proj_name, &proj_folder, &goal, tasks, use_worktrees, open_compare).await
+                spawn_swarm_via_ctrl(
+                    tx,
+                    &proj_name,
+                    &proj_folder,
+                    &goal,
+                    tasks,
+                    use_worktrees,
+                    open_compare,
+                    auto_submit,
+                    profile,
+                )
+                .await
             }
             "STOP_SWARM" => {
                 if let Some(ref tx) = self.ctrl_tx {
@@ -2877,7 +3336,7 @@ impl LocalMcpBridge {
                     }
                 }
 
-                let formatted = format_tool_results_xml(&results);
+                let formatted = format_tool_results_xml_with_budget(&results, self.settings.result_budget_chars);
                 let compact_results = msg
                     .get("compactResults")
                     .and_then(|v| v.as_bool())
@@ -3080,7 +3539,7 @@ async fn execute_calls_concurrent(
 
     let mut slots: Vec<Option<(Value, Vec<Value>)>> = vec![None; calls.len()];
     let mut prepared: Vec<PreparedCall> = Vec::with_capacity(calls.len());
-    let (client, seq, total_calls) = {
+    let (client, seq, total_calls, result_budget) = {
         let mut b = bridge.lock().await;
         b.refresh_projects_if_stale(Duration::from_secs(10)).await;
         let needs_fresh = calls.iter().any(|c| {
@@ -3180,7 +3639,7 @@ async fn execute_calls_concurrent(
                 args,
             });
         }
-        (b.client.clone(), b.rpc_seq.clone(), b.total_calls.clone())
+        (b.client.clone(), b.rpc_seq.clone(), b.total_calls.clone(), b.settings.result_budget_chars)
     }; // bridge lock dropped BEFORE any MCP tool HTTP I/O!
 
     let mut session_updates: Vec<(String, TabSessionMode, String)> = Vec::new();
@@ -3252,7 +3711,7 @@ async fn execute_calls_concurrent(
         results.push(slot.0);
         images.extend(slot.1);
     }
-    let formatted = format_tool_results_xml(&results);
+    let formatted = format_tool_results_xml_with_budget(&results, result_budget);
     let compact_results = msg
         .get("compactResults")
         .and_then(|v| v.as_bool())
@@ -3585,9 +4044,14 @@ fn truncate_batch_sections(s: &str, max_chars: usize) -> String {
     out
 }
 
+#[allow(dead_code)]
 fn format_tool_results_xml(results: &[Value]) -> String {
+    format_tool_results_xml_with_budget(results, 220_000)
+}
+
+fn format_tool_results_xml_with_budget(results: &[Value], max_budget: usize) -> String {
     let mut parts = vec!["<rebound_results>".to_string()];
-    let mut budget: usize = 220_000;
+    let mut budget: usize = max_budget.clamp(32_000, 800_000);
     let total = results.len();
     for (i, r) in results.iter().enumerate() {
         let remaining = total.saturating_sub(i).max(1);
@@ -3881,9 +4345,110 @@ fn media_mime_from_ext(ext: &str) -> Option<&'static str> {
         "mp3" => Some("audio/mpeg"),
         "wav" => Some("audio/wav"),
         "ogg" => Some("audio/ogg"),
+        "m4a" => Some("audio/mp4"),
+        "flac" => Some("audio/flac"),
         "pdf" => Some("application/pdf"),
         _ => None,
     }
+}
+
+fn attachment_mime_from_ext(ext: &str) -> &'static str {
+    if let Some(m) = media_mime_from_ext(ext) {
+        return m;
+    }
+    match ext {
+        "md" | "markdown" => "text/markdown",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "xml" | "svg" => "text/xml",
+        _ => "text/plain",
+    }
+}
+
+fn read_project_files_for_attachment(
+    folder: &Path,
+    project_name: &str,
+    rel_paths: &[String],
+) -> Result<Value> {
+    if !folder.is_dir() {
+        bail!("Project folder not found: {}", folder.display());
+    }
+    let root_canon = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let mut items: Vec<Value> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for raw in rel_paths.iter().take(6) {
+        let rel = raw.trim().replace('\\', "/").trim_start_matches('/').to_string();
+        if rel.is_empty()
+            || rel.contains("..")
+            || rel.starts_with('/')
+            || Path::new(&rel).is_absolute()
+        {
+            errors.push(format!("{raw}: invalid relative path"));
+            continue;
+        }
+        if crate::security::is_secret_rel_path(&rel) {
+            errors.push(format!("{rel}: blocked secret file"));
+            continue;
+        }
+        let abs = folder.join(&rel);
+        let Ok(canon) = fs::canonicalize(&abs) else {
+            errors.push(format!("{rel}: file not found"));
+            continue;
+        };
+        if !canon.starts_with(&root_canon) || !canon.is_file() {
+            errors.push(format!("{rel}: outside project folder or not a file"));
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&canon) else {
+            errors.push(format!("{rel}: cannot read metadata"));
+            continue;
+        };
+        let len = meta.len();
+        if len == 0 {
+            errors.push(format!("{rel}: empty file"));
+            continue;
+        }
+        if len > 32 * 1024 * 1024 {
+            errors.push(format!("{rel}: exceeds 32 MB attachment limit"));
+            continue;
+        }
+        match fs::read(&canon) {
+            Ok(bytes) => {
+                let ext = canon
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let mime = attachment_mime_from_ext(&ext);
+                let fname = canon
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("attachment")
+                    .to_string();
+                items.push(json!({
+                    "path": rel,
+                    "filename": fname,
+                    "mimeType": mime,
+                    "size": len,
+                    "data": base64_encode(&bytes),
+                }));
+            }
+            Err(e) => errors.push(format!("{rel}: {e}")),
+        }
+    }
+    if items.is_empty() {
+        bail!(
+            "No files could be prepared for attachment ({})",
+            errors.join("; ")
+        );
+    }
+    Ok(json!({
+        "ok": true,
+        "project": project_name,
+        "items": items,
+        "errors": errors,
+    }))
 }
 
 fn collect_latest_media_in_dirs(dirs: &[PathBuf]) -> Result<Value> {
@@ -4002,6 +4567,7 @@ async fn prepare_swarm_project_endpoint(
     Some((format!("local_{}", rec.port), local_url, wt_active))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_swarm_via_ctrl(
     tx: &mpsc::UnboundedSender<CdpControlCmd>,
     proj_name: &str,
@@ -4010,6 +4576,8 @@ async fn spawn_swarm_via_ctrl(
     tasks: Vec<(String, String)>,
     use_worktrees: bool,
     open_compare: bool,
+    auto_submit: bool,
+    profile: Option<String>,
 ) -> Value {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -4052,7 +4620,12 @@ async fn spawn_swarm_via_ctrl(
         let (rtx, rrx) = tokio::sync::oneshot::channel();
         let _ = tx.send(CdpControlCmd::OpenTab {
             url: aistudio_new_chat_url(),
-            seed_prompt: Some(prompt),
+            seed_payload: Some(SeedTabPayload {
+                prompt,
+                auto_submit,
+                profile: profile.clone(),
+                inject_instructions: true,
+            }),
             role: Some(role.clone()),
             project: Some(proj_name.to_string()),
             branch: branch.clone(),
@@ -4102,7 +4675,12 @@ async fn spawn_swarm_via_ctrl(
         let (rtx, rrx) = tokio::sync::oneshot::channel();
         let _ = tx.send(CdpControlCmd::OpenTab {
             url: format!("https://{AISTUDIO_HOST}/prompts/new_chat?compare=true"),
-            seed_prompt: Some(review_lines.join("\n")),
+            seed_payload: Some(SeedTabPayload {
+                prompt: review_lines.join("\n"),
+                auto_submit: false,
+                profile: None,
+                inject_instructions: true,
+            }),
             role: Some("Reviewer (Compare)".to_string()),
             project: Some(proj_name.to_string()),
             branch: None,
@@ -4149,10 +4727,20 @@ pub struct SwarmWorkerInfo {
     pub url: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SeedTabPayload {
+    prompt: String,
+    auto_submit: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    inject_instructions: bool,
+}
+
 enum CdpControlCmd {
     OpenTab {
         url: String,
-        seed_prompt: Option<String>,
+        seed_payload: Option<SeedTabPayload>,
         role: Option<String>,
         project: Option<String>,
         branch: Option<String>,
@@ -4446,6 +5034,21 @@ impl AiStudioManager {
             "persistent": prefs.persistent,
             "autoApproveCdpPrompt": prefs.auto_approve_cdp_prompt,
             "autoLinkBrowsers": prefs.auto_link_browsers,
+            "bridgeSettings": {
+                "mode": prefs.mode,
+                "autoInject": prefs.auto_inject,
+                "maxConsecutiveTurns": prefs.max_consecutive_turns,
+                "turnDelayMs": prefs.turn_delay_ms,
+                "resultBudgetChars": prefs.result_budget_chars,
+                "contextWarnPct": prefs.context_warn_pct,
+                "contextCriticalPct": prefs.context_critical_pct,
+                "virtualCursor": prefs.virtual_cursor,
+                "autoSubmitSeed": prefs.auto_submit_seed,
+                "autoPilot": prefs.auto_pilot,
+                "dynamicThinking": prefs.dynamic_thinking,
+                "defaultProfile": prefs.default_profile,
+                "customProfiles": prefs.custom_profiles,
+            },
             "connectedBrowsers": connected_browsers,
             "attachedTabs": combined_tabs.len(),
             "attachedTabList": combined_tabs,
@@ -4475,9 +5078,20 @@ impl AiStudioManager {
             _ => aistudio_new_chat_url(),
         };
         let (rtx, rrx) = tokio::sync::oneshot::channel();
+        let prefs = load_aistudio_prefs();
+        let seed_payload = seed_prompt.map(|prompt| SeedTabPayload {
+            prompt,
+            auto_submit: prefs.auto_submit_seed,
+            profile: if prefs.default_profile.is_empty() {
+                None
+            } else {
+                Some(prefs.default_profile)
+            },
+            inject_instructions: true,
+        });
         tx.send(CdpControlCmd::OpenTab {
             url,
-            seed_prompt,
+            seed_payload,
             role: None,
             project: None,
             branch: None,
@@ -4508,7 +5122,24 @@ impl AiStudioManager {
         if tasks.is_empty() {
             bail!("At least one worker task is required.");
         }
-        Ok(spawn_swarm_via_ctrl(&tx, project_name, project_folder, goal, tasks, use_worktrees, open_compare).await)
+        let prefs = load_aistudio_prefs();
+        let prof = if prefs.default_profile.is_empty() {
+            None
+        } else {
+            Some(prefs.default_profile)
+        };
+        Ok(spawn_swarm_via_ctrl(
+            &tx,
+            project_name,
+            project_folder,
+            goal,
+            tasks,
+            use_worktrees,
+            open_compare,
+            prefs.auto_submit_seed,
+            prof,
+        )
+        .await)
     }
 
     pub fn stop_swarm(&self) -> Value {
@@ -4548,6 +5179,10 @@ impl AiStudioManager {
         tokio::task::spawn_blocking(move || focus_browser_window_blocking(hwnd, resolved_pid, &pref))
             .await
             .map_err(|e| anyhow!("Focus task failed: {e}"))?
+    }
+
+    pub fn update_bridge_settings(&self, patch: &serde_json::Map<String, Value>) -> AiStudioPrefs {
+        save_aistudio_bridge_patch(patch)
     }
 
     pub fn update_prefs(
@@ -5381,7 +6016,7 @@ async fn run_cdp_bridge_loop(
 
     struct PendingCreateTab {
         url: String,
-        seed_prompt: Option<String>,
+        seed_payload: Option<SeedTabPayload>,
         role: Option<String>,
         project: Option<String>,
         branch: Option<String>,
@@ -5391,7 +6026,7 @@ async fn run_cdp_bridge_loop(
     }
     let mut pending_creates: HashMap<u64, PendingCreateTab> = HashMap::new();
     let mut pending_eval_replies: HashMap<u64, (String, String, bool)> = HashMap::new(); // eval_id -> (session_id, req_id, is_fallback)
-    let mut pending_seed_prompts: HashMap<String, String> = HashMap::new(); // targetId -> seed prompt
+    let mut pending_seed_payloads: HashMap<String, SeedTabPayload> = HashMap::new(); // targetId -> seed payload
     let mut pending_worker_sessions: HashMap<String, (String, String, String)> = HashMap::new(); // targetId -> (proj_id, mcp_sid, mcp_url)
     let mut swarm_target_ids: HashSet<String> = HashSet::new();
     let mut swarm_cleanup_sessions: Vec<(String, String)> = Vec::new(); // (mcp_url, mcp_sid)
@@ -5436,11 +6071,11 @@ async fn run_cdp_bridge_loop(
             }
             Some(ctrl_cmd) = ctrl_rx.recv() => {
                 match ctrl_cmd {
-                    CdpControlCmd::OpenTab { url, seed_prompt, role, project, branch, task, worker_session, reply } => {
+                    CdpControlCmd::OpenTab { url, seed_payload, role, project, branch, task, worker_session, reply } => {
                         let cid = next_id();
                         pending_creates.insert(cid, PendingCreateTab {
                             url: url.clone(),
-                            seed_prompt,
+                            seed_payload,
                             role,
                             project,
                             branch,
@@ -5518,8 +6153,8 @@ async fn run_cdp_bridge_loop(
                                     }
                                     continue;
                                 }
-                                if let Some(seed) = pc.seed_prompt {
-                                    pending_seed_prompts.insert(tid.clone(), seed);
+                                if let Some(seed) = pc.seed_payload {
+                                    pending_seed_payloads.insert(tid.clone(), seed);
                                 }
                                 if let Some(ws) = pc.worker_session {
                                     pending_worker_sessions.insert(tid.clone(), ws);
@@ -5584,9 +6219,10 @@ async fn run_cdp_bridge_loop(
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Emulation.setFocusEmulationEnabled", "params": { "enabled": true } }),
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }),
                                     ];
-                                    let final_script = if let Some(seed) = pending_seed_prompts.remove(&tid) {
-                                        let seed_js = serde_json::to_string(&seed).unwrap_or_else(|_| "\"\"".to_string());
-                                        format!("window.__reboundPendingSeedPrompt = {seed_js};\n{target_script}")
+                                    let final_script = if let Some(seed) = pending_seed_payloads.remove(&tid) {
+                                        let seed_js = serde_json::to_string(&seed.prompt).unwrap_or_else(|_| "\"\"".to_string());
+                                        let payload_js = serde_json::to_string(&seed).unwrap_or_else(|_| "null".to_string());
+                                        format!("window.__reboundPendingSeedPrompt = {seed_js};\nwindow.__reboundPendingSeedPayload = {payload_js};\n{target_script}")
                                     } else {
                                         target_script.clone()
                                     };
@@ -5820,6 +6456,241 @@ async fn run_cdp_bridge_loop(
                                             let _ = tx.send(key_down.to_string());
                                             let _ = tx.send(key_up.to_string());
                                             tokio::time::sleep(Duration::from_millis(30)).await;
+                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
+                                            let expr = format!(
+                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
+                                            );
+                                            let cmd = json!({
+                                                "id": eval_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Runtime.evaluate",
+                                                "params": { "expression": expr, "silent": true }
+                                            });
+                                            let _ = tx.send(cmd.to_string());
+                                        });
+                                        continue;
+                                    }
+                                    if msg_type == "CDP_CLICK_POINT" {
+                                        let x = msg.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        let y = msg.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        let button = msg
+                                            .get("button")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|b| matches!(*b, "left" | "right" | "middle"))
+                                            .unwrap_or("left")
+                                            .to_string();
+                                        let click_count = msg
+                                            .get("clickCount")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(1)
+                                            .clamp(1, 2);
+                                        let show_cursor = msg
+                                            .get("showCursor")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false);
+                                        let sx = msg.get("screenX").and_then(|v| v.as_f64()).map(|n| n.round() as i32);
+                                        let sy = msg.get("screenY").and_then(|v| v.as_f64()).map(|n| n.round() as i32);
+                                        let tx = out_tx.clone();
+                                        let move_id = next_id();
+                                        let down_id = next_id();
+                                        let up_id = next_id();
+                                        let down2_id = next_id();
+                                        let up2_id = next_id();
+                                        let eval_id = next_id();
+                                        tokio::spawn(async move {
+                                            if show_cursor {
+                                                if let (Some(cx), Some(cy)) = (sx, sy) {
+                                                    crate::virtual_mouse::animate_overlay_at(
+                                                        cx,
+                                                        cy,
+                                                        "aistudio",
+                                                        true,
+                                                        button == "right",
+                                                    );
+                                                }
+                                            }
+                                            let mv = json!({
+                                                "id": move_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Input.dispatchMouseEvent",
+                                                "params": { "type": "mouseMoved", "x": x, "y": y, "button": "none", "clickCount": 0 }
+                                            });
+                                            let down = json!({
+                                                "id": down_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Input.dispatchMouseEvent",
+                                                "params": { "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": 1 }
+                                            });
+                                            let up = json!({
+                                                "id": up_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Input.dispatchMouseEvent",
+                                                "params": { "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": 1 }
+                                            });
+                                            let _ = tx.send(mv.to_string());
+                                            tokio::time::sleep(Duration::from_millis(18)).await;
+                                            let _ = tx.send(down.to_string());
+                                            tokio::time::sleep(Duration::from_millis(16)).await;
+                                            let _ = tx.send(up.to_string());
+                                            if click_count == 2 {
+                                                tokio::time::sleep(Duration::from_millis(24)).await;
+                                                let down2 = json!({
+                                                    "id": down2_id,
+                                                    "sessionId": ev_sid,
+                                                    "method": "Input.dispatchMouseEvent",
+                                                    "params": { "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": 2 }
+                                                });
+                                                let up2 = json!({
+                                                    "id": up2_id,
+                                                    "sessionId": ev_sid,
+                                                    "method": "Input.dispatchMouseEvent",
+                                                    "params": { "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": 2 }
+                                                });
+                                                let _ = tx.send(down2.to_string());
+                                                tokio::time::sleep(Duration::from_millis(14)).await;
+                                                let _ = tx.send(up2.to_string());
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(22)).await;
+                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
+                                            let expr = format!(
+                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
+                                            );
+                                            let cmd = json!({
+                                                "id": eval_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Runtime.evaluate",
+                                                "params": { "expression": expr, "silent": true }
+                                            });
+                                            let _ = tx.send(cmd.to_string());
+                                        });
+                                        continue;
+                                    }
+                                    if msg_type == "CDP_MOVE_POINT" {
+                                        let x = msg.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        let y = msg.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        let show_cursor = msg.get("showCursor").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let sx = msg.get("screenX").and_then(|v| v.as_f64()).map(|n| n.round() as i32);
+                                        let sy = msg.get("screenY").and_then(|v| v.as_f64()).map(|n| n.round() as i32);
+                                        let tx = out_tx.clone();
+                                        let move_id = next_id();
+                                        let eval_id = next_id();
+                                        tokio::spawn(async move {
+                                            if show_cursor {
+                                                if let (Some(cx), Some(cy)) = (sx, sy) {
+                                                    crate::virtual_mouse::animate_overlay_at(cx, cy, "aistudio", false, false);
+                                                }
+                                            }
+                                            let mv = json!({
+                                                "id": move_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Input.dispatchMouseEvent",
+                                                "params": { "type": "mouseMoved", "x": x, "y": y, "button": "none", "clickCount": 0 }
+                                            });
+                                            let _ = tx.send(mv.to_string());
+                                            tokio::time::sleep(Duration::from_millis(16)).await;
+                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
+                                            let expr = format!(
+                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
+                                            );
+                                            let cmd = json!({
+                                                "id": eval_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Runtime.evaluate",
+                                                "params": { "expression": expr, "silent": true }
+                                            });
+                                            let _ = tx.send(cmd.to_string());
+                                        });
+                                        continue;
+                                    }
+                                    if msg_type == "CDP_SCROLL_POINT" {
+                                        let x = msg.get("x").and_then(|v| v.as_f64()).unwrap_or(300.0);
+                                        let y = msg.get("y").and_then(|v| v.as_f64()).unwrap_or(300.0);
+                                        let dx = msg.get("deltaX").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        let dy = msg.get("deltaY").and_then(|v| v.as_f64()).unwrap_or(360.0);
+                                        let show_cursor = msg.get("showCursor").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let sx = msg.get("screenX").and_then(|v| v.as_f64()).map(|n| n.round() as i32);
+                                        let sy = msg.get("screenY").and_then(|v| v.as_f64()).map(|n| n.round() as i32);
+                                        let tx = out_tx.clone();
+                                        let wheel_id = next_id();
+                                        let eval_id = next_id();
+                                        tokio::spawn(async move {
+                                            if show_cursor {
+                                                if let (Some(cx), Some(cy)) = (sx, sy) {
+                                                    crate::virtual_mouse::animate_overlay_at(cx, cy, "aistudio", false, false);
+                                                }
+                                            }
+                                            let wheel = json!({
+                                                "id": wheel_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Input.dispatchMouseEvent",
+                                                "params": { "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy }
+                                            });
+                                            let _ = tx.send(wheel.to_string());
+                                            tokio::time::sleep(Duration::from_millis(24)).await;
+                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
+                                            let expr = format!(
+                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
+                                            );
+                                            let cmd = json!({
+                                                "id": eval_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Runtime.evaluate",
+                                                "params": { "expression": expr, "silent": true }
+                                            });
+                                            let _ = tx.send(cmd.to_string());
+                                        });
+                                        continue;
+                                    }
+                                    if msg_type == "CDP_PRESS_KEY" {
+                                        let key = msg.get("key").and_then(|v| v.as_str()).unwrap_or("Enter").to_string();
+                                        let code = msg.get("code").and_then(|v| v.as_str()).unwrap_or(&key).to_string();
+                                        let ctrl = msg.get("ctrlKey").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let alt = msg.get("altKey").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let meta = msg.get("metaKey").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let shift = msg.get("shiftKey").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let modifiers: u64 = (if alt { 1 } else { 0 })
+                                            | (if ctrl { 2 } else { 0 })
+                                            | (if meta { 4 } else { 0 })
+                                            | (if shift { 8 } else { 0 });
+                                        let vk = msg
+                                            .get("windowsVirtualKeyCode")
+                                            .and_then(|v| v.as_u64())
+                                            .or_else(|| crate::virtual_mouse::map_key_name_to_vk(&key).map(u64::from))
+                                            .unwrap_or(0);
+                                        let tx = out_tx.clone();
+                                        let down_id = next_id();
+                                        let up_id = next_id();
+                                        let eval_id = next_id();
+                                        tokio::spawn(async move {
+                                            let key_down = json!({
+                                                "id": down_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Input.dispatchKeyEvent",
+                                                "params": {
+                                                    "type": "rawKeyDown",
+                                                    "key": key,
+                                                    "code": code,
+                                                    "windowsVirtualKeyCode": vk,
+                                                    "nativeVirtualKeyCode": vk,
+                                                    "modifiers": modifiers
+                                                }
+                                            });
+                                            let key_up = json!({
+                                                "id": up_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Input.dispatchKeyEvent",
+                                                "params": {
+                                                    "type": "keyUp",
+                                                    "key": key,
+                                                    "code": code,
+                                                    "windowsVirtualKeyCode": vk,
+                                                    "nativeVirtualKeyCode": vk,
+                                                    "modifiers": modifiers
+                                                }
+                                            });
+                                            let _ = tx.send(key_down.to_string());
+                                            let _ = tx.send(key_up.to_string());
+                                            tokio::time::sleep(Duration::from_millis(24)).await;
                                             let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
                                             let expr = format!(
                                                 "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
@@ -6987,5 +7858,57 @@ mod tests {
         let shim = build_cdp_rpc_shim();
         assert!(shim.contains("__reboundCdpFlushPending"));
         assert!(shim.contains("CDP bridge reply timed out"));
+    }
+
+    #[test]
+    fn bridge_settings_unlimited_turns_presets_and_safe_attachments_work() {
+        let mut bs = BridgeSettings::from_prefs(&AiStudioPrefs::default());
+        assert_eq!(bs.max_consecutive_turns, 25);
+        assert!(bs.virtual_cursor);
+        assert!(bs.auto_submit_seed);
+
+        let patch_val = json!({
+            "maxConsecutiveTurns": 0,
+            "turnDelayMs": 400,
+            "resultBudgetChars": 400000,
+            "contextWarnPct": 50,
+            "contextCriticalPct": 70,
+            "virtualCursor": false,
+            "autoSubmitSeed": true,
+            "customProfiles": [{ "id": "p1", "label": "Fast" }]
+        });
+        bs.apply_patch(patch_val.as_object().unwrap(), false);
+        assert_eq!(bs.max_consecutive_turns, 0);
+        assert_eq!(bs.turn_delay_ms, 400);
+        assert_eq!(bs.result_budget_chars, 400_000);
+        assert_eq!(bs.context_warn_pct, 50);
+        assert_eq!(bs.context_critical_pct, 70);
+        assert!(!bs.virtual_cursor);
+        assert_eq!(bs.custom_profiles.len(), 1);
+
+        let tmp = std::env::temp_dir().join(format!("rebound-att-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("notes.md"), b"# Hello attachment\n").unwrap();
+        fs::write(tmp.join(".env"), b"SECRET=123\n").unwrap();
+
+        let att = read_project_files_for_attachment(
+            &tmp,
+            "demo",
+            &[
+                "notes.md".to_string(),
+                ".env".to_string(),
+                "../escape.txt".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(att["ok"].as_bool(), Some(true));
+        let items = att["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["filename"].as_str(), Some("notes.md"));
+        assert_eq!(items[0]["mimeType"].as_str(), Some("text/markdown"));
+        let errs = att["errors"].as_array().unwrap();
+        assert_eq!(errs.len(), 2);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

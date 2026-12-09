@@ -6,8 +6,17 @@ importScripts('protocol.js');
 const DEFAULT_SETTINGS = {
   mode: 'full_auto', // 'full_auto' | 'read_auto' | 'manual'
   autoInject: false,
-  maxConsecutiveTurns: 25,
+  maxConsecutiveTurns: 25, // 0 = unlimited
   turnDelayMs: 120,
+  resultBudgetChars: 220000,
+  contextWarnPct: 60,
+  contextCriticalPct: 80,
+  virtualCursor: true,
+  autoSubmitSeed: true,
+  autoPilot: true,
+  dynamicThinking: true,
+  defaultProfile: '',
+  customProfiles: [],
 };
 
 // Runtime in-memory MCP connection state per project ID (survives across tab messages while SW is alive).
@@ -450,7 +459,31 @@ async function handleMessage(msg) {
 
     case 'SET_SETTINGS': {
       const { settings } = await loadStore();
-      const next = Object.assign({}, settings, msg.patch || {});
+      const patch = (msg.patch && typeof msg.patch === 'object') ? msg.patch : {};
+      const next = Object.assign({}, settings);
+      if (patch.mode && ['full_auto', 'read_auto', 'manual'].includes(patch.mode)) next.mode = patch.mode;
+      if (typeof patch.autoInject === 'boolean') next.autoInject = patch.autoInject;
+      if (typeof patch.maxConsecutiveTurns === 'number' && Number.isFinite(patch.maxConsecutiveTurns)) {
+        next.maxConsecutiveTurns = Math.max(0, Math.min(5000, Math.round(patch.maxConsecutiveTurns)));
+      }
+      if (typeof patch.turnDelayMs === 'number' && Number.isFinite(patch.turnDelayMs)) {
+        next.turnDelayMs = Math.max(0, Math.min(30000, Math.round(patch.turnDelayMs)));
+      }
+      if (typeof patch.resultBudgetChars === 'number' && Number.isFinite(patch.resultBudgetChars)) {
+        next.resultBudgetChars = Math.max(32000, Math.min(800000, Math.round(patch.resultBudgetChars)));
+      }
+      if (typeof patch.contextWarnPct === 'number' && Number.isFinite(patch.contextWarnPct)) {
+        next.contextWarnPct = Math.max(20, Math.min(95, Math.round(patch.contextWarnPct)));
+      }
+      if (typeof patch.contextCriticalPct === 'number' && Number.isFinite(patch.contextCriticalPct)) {
+        next.contextCriticalPct = Math.max((next.contextWarnPct || 60) + 5, Math.min(99, Math.round(patch.contextCriticalPct)));
+      }
+      if (typeof patch.virtualCursor === 'boolean') next.virtualCursor = patch.virtualCursor;
+      if (typeof patch.autoSubmitSeed === 'boolean') next.autoSubmitSeed = patch.autoSubmitSeed;
+      if (typeof patch.autoPilot === 'boolean') next.autoPilot = patch.autoPilot;
+      if (typeof patch.dynamicThinking === 'boolean') next.dynamicThinking = patch.dynamicThinking;
+      if (typeof patch.defaultProfile === 'string') next.defaultProfile = patch.defaultProfile.trim().slice(0, 48);
+      if (Array.isArray(patch.customProfiles)) next.customProfiles = patch.customProfiles.slice(0, 24);
       await saveStore({ settings: next });
       return { ok: true, state: await buildFullState() };
     }
@@ -554,7 +587,9 @@ async function handleMessage(msg) {
 
       const images = results.flatMap(r => r.images || []);
       results.forEach(r => { delete r.images; });
-      const formatted = ReboundProtocol.formatToolResults(results);
+      const { settings } = await loadStore();
+      const budgetChars = Number(settings && settings.resultBudgetChars) || 220000;
+      const formatted = ReboundProtocol.formatToolResults(results, { maxTotalChars: budgetChars });
       if (msg && msg.compactResults) {
         results.forEach(r => { r.text = ''; });
       }

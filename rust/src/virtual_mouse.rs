@@ -1730,6 +1730,35 @@ pub async fn execute_virtual_mouse(
     }
 }
 
+/// Moves the independent click-through overlay cursor to `(screen_x, screen_y)` with an optional
+/// click ripple, without ever moving the user's physical mouse or stealing window focus.
+/// No-op on platforms without a Win32 layered overlay.
+pub fn animate_overlay_at(
+    screen_x: i32,
+    screen_y: i32,
+    session_id: &str,
+    click_ripple: bool,
+    right_click: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::send_overlay_move(screen_x, screen_y, session_id, click_ripple, right_click);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (screen_x, screen_y, session_id, click_ripple, right_click);
+    }
+}
+
+/// Hides the independent virtual cursor overlay if currently visible.
+#[allow(dead_code)]
+pub fn hide_overlay() {
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::send_overlay_hide();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,6 +3,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.31.0] - 2026-12-09 — AI Studio Power Suite Overhaul: Zero Hardcoded Limits, Human-Like Virtual Cursor Control & Persistent Presets
+
+### Added
+
+**Plain** :
+- **Configurable presets with zero hardcoded limits**: replaced the hardcoded 25-turn cap with persistent presets (**10**, **25**, **50**, **100**, **Unlimited**, or custom `0..5000`) plus presets for reply delay (`0..1000 ms`), result budget (`120k..650k`), context-alert thresholds (`50/70%`, `60/80%`, `75/90%`), and user-saved custom Run Settings profiles (`+ Save preset`), all synced between the AI Studio cockpit and *Integrate -> Google AI Studio*.
+- **Human-like AI Studio operation with independent virtual cursor**: AI agents can now list real available models (`aistudio_list_models`), configure **Top-P**, **Media Resolution**, **Structured Output**, **Stop Sequences**, and auto-expand the *Tools* section, inspect and click any visible AI Studio UI control via background CDP input + the click-through virtual cursor overlay (`aistudio_ui_action`, never moving your physical mouse or stealing focus), attach local project files/media directly (`aistudio_attach_files`), sync Native Function Calling (`aistudio_sync_native_fc`), and adjust bridge presets (`aistudio_set_settings`).
+- **Auto-starting Handoff & Swarm tabs + Dedicated Window button**: newly opened Handoff and Swarm tabs can automatically inject instructions, apply a preset profile, and submit their seed prompt; added the 1-click **Launch dedicated window** button directly in *Integrate -> Google AI Studio*, Monaco editor extraction for Build/Apps sync, and `Rebound:` voice-trigger detection on `/live`.
+- **Gemini Web Auto-Continue prefers Always allow**: automatic tool-permission approval now prioritizes **Always allow / Toujours autoriser** ahead of chat-scoped or single-use buttons so long autonomous runs do not stall on repetitive prompts.
+
+**Technical** :
+- `rust/src/virtual_mouse.rs`, `rust/src/aistudio.rs`, `rust/src/ui.rs`: added `animate_overlay_at()` / `hide_overlay()`, persisted `AiStudioPrefs` / `BridgeSettings` (`mode`, `autoInject`, `maxConsecutiveTurns` with `0` = unlimited, `turnDelayMs`, `resultBudgetChars`, `contextWarnPct`/`contextCriticalPct`, `virtualCursor`, `autoSubmitSeed`, `autoPilot`, `dynamicThinking`, `defaultProfile`, `customProfiles`) in `config.json`, added background CDP primitives (`CDP_CLICK_POINT`, `CDP_MOVE_POINT`, `CDP_SCROLL_POINT`, `CDP_PRESS_KEY`), `READ_PROJECT_FILES_FOR_ATTACH` (with project boundary & secret guards), `SeedTabPayload`, and `format_tool_results_xml_with_budget`.
+- `extensions/aistudio-bridge/protocol.js`, `power.js`, `content.js`, `background.js`, `autocontinue.js`: fixed `readToggleState()` (`found.checked` instead of calling DOM methods on the wrapper object), fixed `selectModelDom()` exact-hint matching, added `humanClick`/`humanPressKey`/`humanScroll`, `ensureToolsSectionOpen`, `listAvailableModelsDom`, `setTopPDom`, `setMediaResolutionDom`, `addStopSequencesDom`, `inspectUiControlsDom`, `performUiActionDom`, `extractBuildDomFiles`, `getTurnCap()` supporting `0` = unlimited, 5 new self-control meta-tools, and Priority 5 for `Always allow` / `Toujours autoriser` in `isAllowButtonLabel()`.
+- `interface/app.js`, `interface/textes.json`, `extensions/aistudio-bridge/README.md`: added the persistent Power Suite presets panel and `aistudio-launch` button in *Integrate -> Google AI Studio* (FR/EN parity).
+- Covered by expanded tests in `test-aistudio-bridge.js` and `rust/src/aistudio.rs` (`bridge_settings_unlimited_turns_presets_and_safe_attachments_work`).
+
 ## [3.30.2] - 2026-12-09 — Split Project Selector with 1-Click Link Copy & Local Windows Release Upload
 
 ### Changed

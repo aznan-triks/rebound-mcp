@@ -10409,9 +10409,79 @@ async function rendrePanneauIntegrer() {
       const dWins = Object.assign(document.createElement('div'), { className: 'aistudio-wins', hidden: true });
       const dActions = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
       const bAttach = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.aistudio_attach_btn') });
+      const bLaunch = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.aistudio_launch_btn') });
       const bDisc = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', hidden: true, textContent: t('ui.integrate.aistudio_disconnect_btn') });
       const dErr = Object.assign(document.createElement('p'), { className: 'aide', hidden: true });
-      dActions.append(bAttach, bDisc);
+      dActions.append(bAttach, bLaunch, bDisc);
+
+      // Persistent Power Suite presets (no hardcoded turn/delay/budget caps)
+      const presetBox = Object.assign(document.createElement('div'), { className: 'aistudio-power-box' });
+      const prTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
+      prTop.append(Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.aistudio_presets_title') }));
+      const prRow1 = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
+      const modeSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_mode_label') });
+      modeSel.add(new Option(t('ui.integrate.aistudio_mode_full'), 'full_auto'));
+      modeSel.add(new Option(t('ui.integrate.aistudio_mode_read'), 'read_auto'));
+      modeSel.add(new Option(t('ui.integrate.aistudio_mode_manual'), 'manual'));
+      const turnSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_turns_label') });
+      for (const [val, lbl] of [
+        ['10', '10'],
+        ['25', '25'],
+        ['50', '50'],
+        ['100', '100'],
+        ['0', t('ui.integrate.aistudio_turns_unlimited')],
+      ]) {
+        turnSel.add(new Option(`${t('ui.integrate.aistudio_turns_label')}: ${lbl}`, val));
+      }
+      const delaySel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_delay_label') });
+      for (const ms of [0, 120, 400, 1000]) {
+        delaySel.add(new Option(`${t('ui.integrate.aistudio_delay_label')}: ${ms}ms`, String(ms)));
+      }
+      const budgetSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_budget_label') });
+      for (const [val, lbl] of [['120000', '120k'], ['220000', '220k'], ['400000', '400k'], ['650000', '650k']]) {
+        budgetSel.add(new Option(`${t('ui.integrate.aistudio_budget_label')}: ${lbl}`, val));
+      }
+      prRow1.append(modeSel, turnSel, delaySel, budgetSel);
+
+      const prRow2 = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
+      const mkPrCb = (key, defVal) => {
+        const lbl = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
+        const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: defVal });
+        lbl.append(cb, Object.assign(document.createElement('span'), { textContent: t(key) }));
+        return { lbl, cb };
+      };
+      const vcOpt = mkPrCb('ui.integrate.aistudio_vcursor_label', true);
+      const asOpt = mkPrCb('ui.integrate.aistudio_autosubmit_label', true);
+      const apOpt = mkPrCb('ui.integrate.aistudio_autopilot_label', true);
+      prRow2.append(vcOpt.lbl, asOpt.lbl, apOpt.lbl);
+      presetBox.append(prTop, prRow1, prRow2);
+
+      const saveBridgePresets = async () => {
+        try {
+          const r = await api('action', {
+            nom: 'aistudio-prefs',
+            bridgeSettings: {
+              mode: modeSel.value || 'full_auto',
+              maxConsecutiveTurns: Number(turnSel.value),
+              turnDelayMs: Number(delaySel.value),
+              resultBudgetChars: Number(budgetSel.value),
+              virtualCursor: !!vcOpt.cb.checked,
+              autoSubmitSeed: !!asOpt.cb.checked,
+              autoPilot: !!apOpt.cb.checked,
+              dynamicThinking: !!apOpt.cb.checked,
+            },
+          });
+          if (r && r.status) paintStatus(r.status);
+          toast(t('ui.integrate.aistudio_presets_saved'));
+        } catch { /* ignore */ }
+      };
+      modeSel.addEventListener('change', saveBridgePresets);
+      turnSel.addEventListener('change', saveBridgePresets);
+      delaySel.addEventListener('change', saveBridgePresets);
+      budgetSel.addEventListener('change', saveBridgePresets);
+      vcOpt.cb.addEventListener('change', saveBridgePresets);
+      asOpt.cb.addEventListener('change', saveBridgePresets);
+      apOpt.cb.addEventListener('change', saveBridgePresets);
 
       // Power Suite live telemetry + Surfaces (Compare / Build / Live) + Multi-Tab Swarm controls
       const pwrBox = Object.assign(document.createElement('div'), { className: 'aistudio-power-box', hidden: true });
@@ -10482,7 +10552,7 @@ async function rendrePanneauIntegrer() {
         } finally { bSwarmStop.disabled = false; }
       });
 
-      directCard.append(dTop, dDesc, dOpts, dDiag, dWins, dActions, pwrBox, dErr);
+      directCard.append(dTop, dDesc, dOpts, dDiag, dWins, dActions, presetBox, pwrBox, dErr);
 
       const inspectUrlForBrowser = (fam) => {
         if (fam === 'brave') return 'brave://inspect/#remote-debugging';
@@ -10742,6 +10812,36 @@ async function rendrePanneauIntegrer() {
         if ([...bSel.options].some(o => o.value === wanted)) bSel.value = wanted;
         if (typeof st.persistent === 'boolean' && document.activeElement !== pCb) pCb.checked = st.persistent;
         if (typeof st.autoApproveCdpPrompt === 'boolean' && document.activeElement !== aaCb) aaCb.checked = st.autoApproveCdpPrompt;
+        const bs = st.bridgeSettings;
+        if (bs && typeof bs === 'object') {
+          if (bs.mode && document.activeElement !== modeSel && [...modeSel.options].some(o => o.value === bs.mode)) {
+            modeSel.value = bs.mode;
+          }
+          if (typeof bs.maxConsecutiveTurns === 'number' && document.activeElement !== turnSel) {
+            const vStr = String(bs.maxConsecutiveTurns);
+            if (![...turnSel.options].some(o => o.value === vStr)) {
+              turnSel.add(new Option(`${t('ui.integrate.aistudio_turns_label')}: ${vStr}`, vStr));
+            }
+            turnSel.value = vStr;
+          }
+          if (typeof bs.turnDelayMs === 'number' && document.activeElement !== delaySel) {
+            const dStr = String(bs.turnDelayMs);
+            if (![...delaySel.options].some(o => o.value === dStr)) {
+              delaySel.add(new Option(`${t('ui.integrate.aistudio_delay_label')}: ${dStr}ms`, dStr));
+            }
+            delaySel.value = dStr;
+          }
+          if (typeof bs.resultBudgetChars === 'number' && document.activeElement !== budgetSel) {
+            const bStr = String(bs.resultBudgetChars);
+            if (![...budgetSel.options].some(o => o.value === bStr)) {
+              budgetSel.add(new Option(`${t('ui.integrate.aistudio_budget_label')}: ${Math.round(bs.resultBudgetChars / 1000)}k`, bStr));
+            }
+            budgetSel.value = bStr;
+          }
+          if (typeof bs.virtualCursor === 'boolean' && document.activeElement !== vcOpt.cb) vcOpt.cb.checked = bs.virtualCursor;
+          if (typeof bs.autoSubmitSeed === 'boolean' && document.activeElement !== asOpt.cb) asOpt.cb.checked = bs.autoSubmitSeed;
+          if (typeof bs.autoPilot === 'boolean' && document.activeElement !== apOpt.cb) apOpt.cb.checked = bs.autoPilot;
+        }
       };
 
       const paintStatus = (st) => {
@@ -10816,6 +10916,7 @@ async function rendrePanneauIntegrer() {
 
       const runDirectAction = async (nom, btn) => {
         bAttach.disabled = true;
+        bLaunch.disabled = true;
         bDisc.disabled = true;
         dErr.hidden = true;
         try {
@@ -10842,12 +10943,14 @@ async function rendrePanneauIntegrer() {
           toast(errMsg, true);
         } finally {
           bAttach.disabled = false;
+          bLaunch.disabled = false;
           bDisc.disabled = false;
           void btn;
         }
       };
 
       bAttach.addEventListener('click', () => runDirectAction('aistudio-connect', bAttach));
+      bLaunch.addEventListener('click', () => runDirectAction('aistudio-launch', bLaunch));
       bDisc.addEventListener('click', () => runDirectAction('aistudio-disconnect', bDisc));
       refreshDirect();
 
