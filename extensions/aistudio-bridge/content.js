@@ -112,13 +112,45 @@
     renderUI();
   }
 
+  function bgSleep(ms) {
+    const wait = Math.max(0, Number(ms) || 0);
+    if (
+      wait > 0 &&
+      typeof document !== 'undefined' &&
+      document.hidden &&
+      typeof window !== 'undefined' &&
+      typeof window.__reboundCdpSend === 'function'
+    ) {
+      return new Promise(resolve => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(fallback);
+          resolve();
+        };
+        const fallback = setTimeout(finish, wait + 1500);
+        Promise.resolve(window.__reboundCdpSend({ type: 'SLEEP_MS', ms: wait }))
+          .then(finish, finish);
+      });
+    }
+    return new Promise(resolve => setTimeout(resolve, wait));
+  }
+
   // ---- AI Studio DOM Adapters (multi-strategy, resilient to Angular updates) ----
 
   function isVisible(el) {
     if (!el || !el.isConnected) return false;
-    if (el.getClientRects().length === 0) return false;
-    const rect = el.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) return false;
+    if (el.closest && el.closest('[hidden]')) return false;
+    const minimized = typeof document !== 'undefined' &&
+      document.hidden &&
+      typeof window !== 'undefined' &&
+      (window.innerWidth === 0 || window.innerHeight === 0);
+    if (!minimized) {
+      if (el.getClientRects().length === 0) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return false;
+    }
     const style = getComputedStyle(el);
     return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
   }
@@ -1058,16 +1090,13 @@
     return new File([bytes], fname, { type: mime });
   }
 
-  function waitForCondition(check, timeoutMs) {
-    return new Promise(resolve => {
-      const t0 = Date.now();
-      const tick = () => {
-        if (check()) return resolve(true);
-        if (Date.now() - t0 >= timeoutMs) return resolve(false);
-        setTimeout(tick, 150);
-      };
-      tick();
-    });
+  async function waitForCondition(check, timeoutMs) {
+    const t0 = Date.now();
+    while (true) {
+      if (check()) return true;
+      if (Date.now() - t0 >= timeoutMs) return false;
+      await bgSleep(150);
+    }
   }
 
   // Attach multimodal files (images, video, audio, PDF, context markdown) to the AI Studio composer
@@ -1143,30 +1172,21 @@
     let runBtn = null;
     const deadline = Date.now() + 1200;
     while (Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 25));
+      await bgSleep(25);
       runBtn = findRunButton(input);
       if (runBtn) break;
     }
     const readInputText = () => (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT')
       ? String(input.value || '')
       : String(input.textContent || '');
+    const didSubmit = () => isGenerating() || readInputText().trim() !== text.trim();
     if (runBtn) {
       runBtn.click();
-      // Verify composer cleared or generation started; if Angular ignored the click, fall back once to Ctrl+Enter.
-      await new Promise(r => setTimeout(r, 180));
-      if (!isGenerating() && readInputText().trim() === text.trim()) {
-        input.focus();
-        input.dispatchEvent(new KeyboardEvent('keydown', {
-          key: 'Enter',
-          code: 'Enter',
-          ctrlKey: true,
-          bubbles: true,
-          cancelable: true,
-        }));
-      }
-      return true;
+      // Verify composer cleared or generation started; if Angular ignored the click, fall back to Ctrl+Enter.
+      await bgSleep(180);
+      if (didSubmit()) return true;
     }
-    // Keyboard fallback (Ctrl+Enter submits in Google AI Studio)
+    // Synthetic keyboard fallback (Ctrl+Enter submits in Google AI Studio)
     input.focus();
     input.dispatchEvent(new KeyboardEvent('keydown', {
       key: 'Enter',
@@ -1175,6 +1195,14 @@
       bubbles: true,
       cancelable: true,
     }));
+    await bgSleep(180);
+    if (didSubmit()) return true;
+    // Trusted CDP Ctrl+Enter fallback (works in background tabs without stealing focus)
+    if (typeof window.__reboundCdpSend === 'function') {
+      input.focus();
+      await sendBg({ type: 'CDP_DISPATCH_ENTER', ctrlKey: true });
+      await bgSleep(220);
+    }
     return true;
   }
 
@@ -1498,7 +1526,7 @@
         : 120;
       const delay = Math.max(0, rawDelay);
       if (delay > 0) {
-        await new Promise(r => setTimeout(r, delay));
+        await bgSleep(delay);
       }
       if (aborted) return;
 
@@ -1717,7 +1745,7 @@
 
   // Reset consecutive auto-turn counter when the user manually types/sends a message.
   document.addEventListener('keydown', ev => {
-    if (ev.isTrusted && (ev.key === 'Enter')) {
+    if (ev.isTrusted && !executing && (ev.key === 'Enter')) {
       if (ev.target === host || (ev.target && host.contains(ev.target))) return;
       consecutiveAutoTurns = 0;
       aborted = false;
@@ -1726,7 +1754,7 @@
   }, true);
 
   document.addEventListener('click', ev => {
-    if (ev.isTrusted) {
+    if (ev.isTrusted && !executing) {
       const runBtn = ev.target && ev.target.closest && ev.target.closest('ms-run-button, button.run-button');
       if (runBtn) {
         consecutiveAutoTurns = 0;
@@ -2589,6 +2617,17 @@
     const observeTarget = document.body || document.documentElement;
     if (observeTarget) {
       observer.observe(observeTarget, { childList: true, subtree: true, characterData: true });
+    }
+
+    // Host-driven unthrottled CDP tick keeps background AI Studio tabs alive without bringing them to the front.
+    if (typeof window.__reboundOnCdpTick === 'function') {
+      window.__reboundOnCdpTick(() => {
+        mountHost();
+        if (Date.now() - lastStateRefreshAt >= 15000) {
+          refreshBridgeState(false).catch(() => {});
+        }
+        scanLatestTurn().catch(() => {});
+      });
     }
 
     // Light fallback interval for route transitions & host re-mount

@@ -47,6 +47,19 @@ fn classify_cdp_target_url(url: &str) -> Option<CdpTargetKind> {
 
 fn build_cdp_rpc_shim() -> &'static str {
     r#"(function() {
+  if (!window.__reboundOnCdpTick) {
+    const tickHandlers = new Set();
+    window.__reboundOnCdpTick = function(fn) {
+      if (typeof fn !== 'function') return function() {};
+      tickHandlers.add(fn);
+      return function() { tickHandlers.delete(fn); };
+    };
+    window.__reboundCdpTick = function() {
+      tickHandlers.forEach(function(fn) {
+        try { fn(); } catch (e) {}
+      });
+    };
+  }
   if (window.__reboundCdpShimInstalled) return;
   window.__reboundCdpShimInstalled = true;
   let seq = 1;
@@ -4038,7 +4051,7 @@ async fn run_cdp_bridge_loop(
             bail!("Missing CDP sessionId after attaching to browser tab.");
         }
 
-        // 3. Enable Page + Runtime, register RPC binding, persist across reloads, and inject live script
+        // 3. Enable Page + Runtime + Focus Emulation (background tab reliability), register RPC binding, persist across reloads, and inject live script
         let target_script = match first_kind {
             CdpTargetKind::AiStudio => &script,
             CdpTargetKind::GeminiWeb => &gemini_script,
@@ -4046,6 +4059,7 @@ async fn run_cdp_bridge_loop(
         let setup_cmds = vec![
             json!({ "id": next_id(), "sessionId": first_session_id, "method": "Page.enable", "params": {} }),
             json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.enable", "params": {} }),
+            json!({ "id": next_id(), "sessionId": first_session_id, "method": "Emulation.setFocusEmulationEnabled", "params": { "enabled": true } }),
             json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }),
             json!({ "id": next_id(), "sessionId": first_session_id, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": target_script } }),
             json!({ "id": next_id(), "sessionId": first_session_id, "method": "Runtime.evaluate", "params": { "expression": target_script, "silent": false } }),
@@ -4064,27 +4078,28 @@ async fn run_cdp_bridge_loop(
         attached_targets.insert(first_tid);
     }
 
+    // Always attach to all already-open AI Studio / Gemini Web tabs in this browser (even when non-persistent)
+    for (tid, title, url, kind) in initial_targets {
+        if !attached_targets.contains(&tid) {
+            attached_targets.insert(tid.clone());
+            let aid = next_id();
+            pending_attaches.insert(aid, (tid.clone(), title, url, kind));
+            let _ = ws_tx
+                .send_text(&json!({
+                    "id": aid,
+                    "method": "Target.attachToTarget",
+                    "params": { "targetId": tid, "flatten": true }
+                }).to_string())
+                .await;
+        }
+    }
+
     // Enable live discovery of new or navigated AI Studio / Gemini Web tabs when persistent mode is active
     if persistent {
         let disc_id = next_id();
         let _ = ws_tx
             .send_text(&json!({ "id": disc_id, "method": "Target.setDiscoverTargets", "params": { "discover": true } }).to_string())
             .await;
-        // Attach to any other already-open AI Studio / Gemini Web tabs in this browser
-        for (tid, title, url, kind) in initial_targets {
-            if !attached_targets.contains(&tid) {
-                attached_targets.insert(tid.clone());
-                let aid = next_id();
-                pending_attaches.insert(aid, (tid.clone(), title, url, kind));
-                let _ = ws_tx
-                    .send_text(&json!({
-                        "id": aid,
-                        "method": "Target.attachToTarget",
-                        "params": { "targetId": tid, "flatten": true }
-                    }).to_string())
-                    .await;
-            }
-        }
     }
 
     {
@@ -4137,11 +4152,43 @@ async fn run_cdp_bridge_loop(
     let mut swarm_target_ids: HashSet<String> = HashSet::new();
     let mut swarm_cleanup_sessions: Vec<(String, String)> = Vec::new(); // (mcp_url, mcp_sid)
 
+    // Unthrottled host-driven tick keeps background AI Studio & Gemini Web tabs responsive
+    // even when Chromium clamps page setTimeout/setInterval to 1s-60s in inactive tabs.
+    let mut bg_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(1200),
+        Duration::from_millis(1200),
+    );
+    bg_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         tokio::select! {
             _ = stop.notified() => {
                 let _ = ws_tx.send_close().await;
                 break;
+            }
+            _ = bg_tick.tick() => {
+                if !attached_sessions.is_empty() {
+                    let sids: Vec<String> = attached_sessions.keys().cloned().collect();
+                    let mut closed = false;
+                    for sid in sids {
+                        let cmd = json!({
+                            "id": next_id(),
+                            "sessionId": sid,
+                            "method": "Runtime.evaluate",
+                            "params": {
+                                "expression": "window.__reboundCdpTick && window.__reboundCdpTick();",
+                                "silent": true
+                            }
+                        });
+                        if ws_tx.send_text(&cmd.to_string()).await.is_err() {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if closed {
+                        break;
+                    }
+                }
             }
             Some(ctrl_cmd) = ctrl_rx.recv() => {
                 match ctrl_cmd {
@@ -4289,6 +4336,7 @@ async fn run_cdp_bridge_loop(
                                     let mut cmds = vec![
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Page.enable", "params": {} }),
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.enable", "params": {} }),
+                                        json!({ "id": next_id(), "sessionId": sid, "method": "Emulation.setFocusEmulationEnabled", "params": { "enabled": true } }),
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } }),
                                     ];
                                     let final_script = if let Some(seed) = pending_seed_prompts.remove(&tid) {
@@ -4378,6 +4426,108 @@ async fn run_cdp_bridge_loop(
                                 let req_id = req["id"].as_str().unwrap_or("").to_string();
                                 let msg = req["msg"].clone();
                                 if !req_id.is_empty() {
+                                    let msg_type = msg.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                                    if msg_type == "SLEEP_MS" {
+                                        let ms = msg.get("ms").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 10_000);
+                                        let tx = out_tx.clone();
+                                        let eval_id = next_id();
+                                        tokio::spawn(async move {
+                                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
+                                            let expr = format!(
+                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
+                                            );
+                                            let cmd = json!({
+                                                "id": eval_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Runtime.evaluate",
+                                                "params": { "expression": expr, "silent": true }
+                                            });
+                                            let _ = tx.send(cmd.to_string());
+                                        });
+                                        continue;
+                                    }
+                                    if msg_type == "CDP_INSERT_TEXT" {
+                                        let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                        let tx = out_tx.clone();
+                                        let ins_id = next_id();
+                                        let eval_id = next_id();
+                                        tokio::spawn(async move {
+                                            let ins_cmd = json!({
+                                                "id": ins_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Input.insertText",
+                                                "params": { "text": text }
+                                            });
+                                            let _ = tx.send(ins_cmd.to_string());
+                                            tokio::time::sleep(Duration::from_millis(25)).await;
+                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
+                                            let expr = format!(
+                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
+                                            );
+                                            let cmd = json!({
+                                                "id": eval_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Runtime.evaluate",
+                                                "params": { "expression": expr, "silent": true }
+                                            });
+                                            let _ = tx.send(cmd.to_string());
+                                        });
+                                        continue;
+                                    }
+                                    if msg_type == "CDP_DISPATCH_ENTER" {
+                                        let ctrl = msg.get("ctrlKey").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let modifiers: u64 = if ctrl { 2 } else { 0 };
+                                        let tx = out_tx.clone();
+                                        let down_id = next_id();
+                                        let up_id = next_id();
+                                        let eval_id = next_id();
+                                        tokio::spawn(async move {
+                                            let key_down = json!({
+                                                "id": down_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Input.dispatchKeyEvent",
+                                                "params": {
+                                                    "type": "rawKeyDown",
+                                                    "key": "Enter",
+                                                    "code": "Enter",
+                                                    "windowsVirtualKeyCode": 13,
+                                                    "nativeVirtualKeyCode": 13,
+                                                    "modifiers": modifiers,
+                                                    "text": if ctrl { "" } else { "\r" },
+                                                    "unmodifiedText": if ctrl { "" } else { "\r" }
+                                                }
+                                            });
+                                            let key_up = json!({
+                                                "id": up_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Input.dispatchKeyEvent",
+                                                "params": {
+                                                    "type": "keyUp",
+                                                    "key": "Enter",
+                                                    "code": "Enter",
+                                                    "windowsVirtualKeyCode": 13,
+                                                    "nativeVirtualKeyCode": 13,
+                                                    "modifiers": modifiers
+                                                }
+                                            });
+                                            let _ = tx.send(key_down.to_string());
+                                            let _ = tx.send(key_up.to_string());
+                                            tokio::time::sleep(Duration::from_millis(30)).await;
+                                            let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
+                                            let expr = format!(
+                                                "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {{\"ok\":true}});"
+                                            );
+                                            let cmd = json!({
+                                                "id": eval_id,
+                                                "sessionId": ev_sid,
+                                                "method": "Runtime.evaluate",
+                                                "params": { "expression": expr, "silent": true }
+                                            });
+                                            let _ = tx.send(cmd.to_string());
+                                        });
+                                        continue;
+                                    }
                                     let b = bridge.clone();
                                     let tx = out_tx.clone();
                                     let eval_id = next_id();
@@ -4601,11 +4751,15 @@ mod tests {
             )
             .await;
 
-            // Read 5 setup commands (Page.enable, Runtime.enable, Runtime.addBinding, addScript, evaluate)
+            // Read 6 setup commands (Page.enable, Runtime.enable, Emulation.setFocusEmulationEnabled, Runtime.addBinding, addScript, evaluate)
             let mut saw_binding = false;
             let mut saw_inject = false;
-            for _ in 0..5 {
+            let mut saw_focus = false;
+            for _ in 0..6 {
                 let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+                if m["method"] == "Emulation.setFocusEmulationEnabled" && m["params"]["enabled"] == true {
+                    saw_focus = true;
+                }
                 if m["method"] == "Runtime.addBinding" && m["params"]["name"] == "__reboundCdpCall" {
                     saw_binding = true;
                 }
@@ -4618,7 +4772,7 @@ mod tests {
                     saw_inject = true;
                 }
             }
-            assert!(saw_binding && saw_inject);
+            assert!(saw_focus && saw_binding && saw_inject);
 
             // Simulate page invoking __reboundCdpCall with GET_STATE
             write_ws_server_text(
@@ -4766,9 +4920,9 @@ mod tests {
             )
             .await;
 
-            // 3. Read 5 setup commands + Target.setDiscoverTargets
+            // 3. Read 6 setup commands + Target.setDiscoverTargets
             let mut saw_discover = false;
-            for _ in 0..6 {
+            for _ in 0..7 {
                 let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
                 if m["method"] == "Target.setDiscoverTargets" && m["params"]["discover"] == true {
                     saw_discover = true;
@@ -4805,9 +4959,9 @@ mod tests {
             )
             .await;
 
-            // 6. Expect 5 setup commands targeting S-TAB-2
+            // 6. Expect 6 setup commands targeting S-TAB-2
             let mut saw_tab2_inject = false;
-            for _ in 0..5 {
+            for _ in 0..6 {
                 let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
                 assert_eq!(m["sessionId"], "S-TAB-2");
                 if m["method"] == "Page.addScriptToEvaluateOnNewDocument" {
@@ -5056,22 +5210,45 @@ mod tests {
             )
             .await;
 
-            // Expect 5 commands (Page.enable, Runtime.enable, Runtime.addBinding, Page.addScriptToEvaluateOnNewDocument, Runtime.evaluate)
+            // Expect 6 commands (Page.enable, Runtime.enable, Emulation.setFocusEmulationEnabled, Runtime.addBinding, Page.addScriptToEvaluateOnNewDocument, Runtime.evaluate)
             let mut saw_autocontinue = false;
             let mut saw_binding = false;
-            for _ in 0..5 {
+            let mut saw_focus = false;
+            for _ in 0..6 {
                 let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+                if m["method"] == "Emulation.setFocusEmulationEnabled" && m["params"]["enabled"] == true {
+                    saw_focus = true;
+                }
                 if m["method"] == "Runtime.addBinding" && m["params"]["name"] == "__reboundCdpCall" {
                     saw_binding = true;
                 }
                 if m["method"] == "Runtime.evaluate" {
                     let expr = m["params"]["expression"].as_str().unwrap_or("");
-                    if expr.contains("ReboundAutoContinue") && expr.contains("__reboundCdpSend") {
+                    if expr.contains("ReboundAutoContinue") && expr.contains("__reboundCdpSend") && expr.contains("__reboundOnCdpTick") {
                         saw_autocontinue = true;
                     }
                 }
             }
-            let _ = done_tx.send(saw_autocontinue && saw_binding);
+            // Verify unthrottled SLEEP_MS helper works via __reboundCdpCall without blocking
+            write_ws_server_text(
+                &mut sock,
+                &json!({
+                    "method": "Runtime.bindingCalled",
+                    "sessionId": "S-GEM",
+                    "params": {
+                        "name": "__reboundCdpCall",
+                        "payload": json!({ "id": "cdp_sleep", "msg": { "type": "SLEEP_MS", "ms": 10 } }).to_string()
+                    }
+                })
+                .to_string(),
+            )
+            .await;
+            let sleep_reply: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            let sleep_ok = sleep_reply["params"]["expression"]
+                .as_str()
+                .unwrap_or("")
+                .contains("__reboundCdpReply(\"cdp_sleep\"");
+            let _ = done_tx.send(saw_focus && saw_autocontinue && saw_binding && sleep_ok);
         });
 
         let mgr = AiStudioManager::default();

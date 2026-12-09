@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.22.0';
+  const AUTOCONTINUE_VERSION = '3.22.1';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -503,11 +503,43 @@
     return null;
   }
 
+  function bgSleep(ms) {
+    const wait = Math.max(0, Number(ms) || 0);
+    if (
+      wait > 0 &&
+      typeof document !== 'undefined' &&
+      document.hidden &&
+      typeof window !== 'undefined' &&
+      typeof window.__reboundCdpSend === 'function'
+    ) {
+      return new Promise(resolve => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(fallback);
+          resolve();
+        };
+        const fallback = setTimeout(finish, wait + 1500);
+        Promise.resolve(window.__reboundCdpSend({ type: 'SLEEP_MS', ms: wait }))
+          .then(finish, finish);
+      });
+    }
+    return new Promise(resolve => setTimeout(resolve, wait));
+  }
+
   function isVisible(el) {
     if (!el || !el.isConnected) return false;
-    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
-    const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { width: 1, height: 1 };
-    if (rect.width === 0 && rect.height === 0) return false;
+    if (el.closest && el.closest('[hidden]')) return false;
+    const minimized = typeof document !== 'undefined' &&
+      document.hidden &&
+      typeof window !== 'undefined' &&
+      (window.innerWidth === 0 || window.innerHeight === 0);
+    if (!minimized) {
+      if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
+      const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { width: 1, height: 1 };
+      if (rect.width === 0 && rect.height === 0) return false;
+    }
     if (typeof getComputedStyle === 'function') {
       const style = getComputedStyle(el);
       return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
@@ -908,10 +940,29 @@
       if (!setEditableValue(composer, text)) {
         return { ok: false, reason: 'Failed to write prompt into composer' };
       }
+      if (
+        normalizeForCompare(getEditableText(composer)) !== normalizeForCompare(text) &&
+        typeof window !== 'undefined' &&
+        typeof window.__reboundCdpSend === 'function'
+      ) {
+        try {
+          if (typeof composer.focus === 'function') composer.focus();
+          const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+          if (sel && typeof document.createRange === 'function') {
+            const range = document.createRange();
+            range.selectNodeContents(composer);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          await window.__reboundCdpSend({ type: 'CDP_INSERT_TEXT', text });
+        } catch {
+          // ignore CDP insert error and continue with DOM value
+        }
+      }
       let sendBtn = null;
       const deadline = Date.now() + 1200;
       while (Date.now() < deadline) {
-        await new Promise(r => setTimeout(r, 35));
+        await bgSleep(35);
         if (this.isGenerating(root)) return { ok: true };
         sendBtn = this.findSendButton(root);
         if (sendBtn) break;
@@ -921,13 +972,13 @@
         sendBtn.click();
         const confirmEnd = Date.now() + 850;
         while (Date.now() < confirmEnd) {
-          await new Promise(r => setTimeout(r, 45));
+          await bgSleep(45);
           if (this.isGenerating(root) || !getEditableText(composer)) {
             return { ok: true };
           }
         }
       }
-      // Fallback: focus composer and dispatch Enter key sequence.
+      // Fallback 1: focus composer and dispatch synthetic Enter key sequence.
       if (typeof composer.focus === 'function') composer.focus();
       for (const type of ['keydown', 'keypress', 'keyup']) {
         composer.dispatchEvent(new KeyboardEvent(type, {
@@ -939,11 +990,23 @@
           cancelable: true,
         }));
       }
-      const enterEnd = Date.now() + 850;
+      const enterEnd = Date.now() + 650;
       while (Date.now() < enterEnd) {
-        await new Promise(r => setTimeout(r, 45));
+        await bgSleep(45);
         if (this.isGenerating(root) || !getEditableText(composer)) {
           return { ok: true };
+        }
+      }
+      // Fallback 2: trusted CDP Input.dispatchKeyEvent(Enter) — works even in background tabs without stealing focus.
+      if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+        if (typeof composer.focus === 'function') composer.focus();
+        await window.__reboundCdpSend({ type: 'CDP_DISPATCH_ENTER', ctrlKey: false }).catch(() => {});
+        const cdpEnd = Date.now() + 750;
+        while (Date.now() < cdpEnd) {
+          await bgSleep(45);
+          if (this.isGenerating(root) || !getEditableText(composer)) {
+            return { ok: true };
+          }
         }
       }
       return {
@@ -1069,6 +1132,8 @@
     let lastProcessedEl = null;
     let lastProcessedRaw = '';
     let pendingSettleSig = '';
+    let pendingSettleDueAt = 0;
+    let pendingAllowDueAt = 0;
     let settleTimer = null;
     let allowTimer = null;
     let mutationTimer = null;
@@ -1082,6 +1147,8 @@
     }
 
     function clearTimers() {
+      pendingSettleDueAt = 0;
+      pendingAllowDueAt = 0;
       if (settleTimer) {
         clearTimeout(settleTimer);
         settleTimer = null;
@@ -1225,8 +1292,10 @@
             state.status = 'allowing';
             state.statusReason = `Accepting "${cleanButtonLabel(allowBtn) || 'Allow'}"...`;
             render();
+            pendingAllowDueAt = Date.now() + waitMs;
             allowTimer = setTimeout(() => {
               allowTimer = null;
+              pendingAllowDueAt = 0;
               clickAllowAfterSettle().catch(() => {});
             }, waitMs);
           }
@@ -1236,6 +1305,7 @@
 
       const generating = adapter.isGenerating(document);
       if (generating) {
+        pendingSettleDueAt = 0;
         if (settleTimer) {
           clearTimeout(settleTimer);
           settleTimer = null;
@@ -1311,11 +1381,13 @@
       if (!settleTimer || pendingSettleSig !== currentSig) {
         if (settleTimer) clearTimeout(settleTimer);
         pendingSettleSig = currentSig;
+        pendingSettleDueAt = Date.now() + state.settleMs;
         state.status = 'waiting';
         state.statusReason = 'Checking turn state...';
         render();
         settleTimer = setTimeout(() => {
           settleTimer = null;
+          pendingSettleDueAt = 0;
           actAfterSettle().catch(() => {});
         }, state.settleMs);
       }
@@ -1372,13 +1444,16 @@
       if (pendingSettleSig && settledSig !== pendingSettleSig) {
         // Content or controls changed during settleMs -> still streaming; wait another settle window.
         pendingSettleSig = settledSig;
+        pendingSettleDueAt = Date.now() + state.settleMs;
         settleTimer = setTimeout(() => {
           settleTimer = null;
+          pendingSettleDueAt = 0;
           actAfterSettle().catch(() => {});
         }, state.settleMs);
         return;
       }
       pendingSettleSig = '';
+      pendingSettleDueAt = 0;
 
       const groundTruth = await fetchGroundTruth();
       const snapshot = {
@@ -1575,7 +1650,7 @@
 
     // Track user typing inside the chat composer & reset counters on manual submit
     const onDocInput = ev => {
-      if (!ev.isTrusted) return;
+      if (!ev.isTrusted || state.inFlight) return;
       const target = ev.target;
       if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
       const composer = adapter.findComposer(document);
@@ -1589,7 +1664,7 @@
       }
     };
     const onDocKeydown = ev => {
-      if (!ev.isTrusted || ev.key !== 'Enter' || ev.shiftKey) return;
+      if (!ev.isTrusted || state.inFlight || ev.key !== 'Enter' || ev.shiftKey) return;
       const target = ev.target;
       if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
       const composer = adapter.findComposer(document);
@@ -1601,7 +1676,7 @@
       state.previousTexts = [];
     };
     const onDocClick = ev => {
-      if (ev.isTrusted && ev.target && ev.target.closest && ev.target.closest('button.send-button')) {
+      if (ev.isTrusted && !state.inFlight && ev.target && ev.target.closest && ev.target.closest('button.send-button')) {
         state.composerDraftArmed = false;
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
@@ -2003,6 +2078,38 @@
     };
     document.addEventListener('rebound-autocontinue-takeover', onTakeover);
 
+    // Host-driven unthrottled CDP tick: keeps background tabs firing even when Chromium clamps page timers.
+    const unsubCdpTick = typeof window.__reboundOnCdpTick === 'function'
+      ? window.__reboundOnCdpTick(() => {
+          if (docRoot && docRoot.dataset && docRoot.dataset.reboundAcOwner && docRoot.dataset.reboundAcOwner !== instanceId) {
+            unmountSelf();
+            return;
+          }
+          mountHost();
+          if (!state.enabled || state.inFlight) return;
+          const now = Date.now();
+          if (pendingAllowDueAt && now >= pendingAllowDueAt) {
+            if (allowTimer) {
+              clearTimeout(allowTimer);
+              allowTimer = null;
+            }
+            pendingAllowDueAt = 0;
+            clickAllowAfterSettle().catch(() => {});
+            return;
+          }
+          if (pendingSettleDueAt && now >= pendingSettleDueAt) {
+            if (settleTimer) {
+              clearTimeout(settleTimer);
+              settleTimer = null;
+            }
+            pendingSettleDueAt = 0;
+            actAfterSettle().catch(() => {});
+            return;
+          }
+          evaluatePage().catch(() => {});
+        })
+      : () => {};
+
     // Lightweight host re-mount guard only (zero DOM polling when disabled)
     const hostGuardTimer = setInterval(() => {
       if (docRoot && docRoot.dataset && docRoot.dataset.reboundAcOwner && docRoot.dataset.reboundAcOwner !== instanceId) {
@@ -2016,6 +2123,7 @@
     }, 3000);
 
     function unmountSelf() {
+      unsubCdpTick();
       clearTimers();
       disconnectObserver();
       clearInterval(hostGuardTimer);

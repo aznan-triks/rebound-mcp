@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.22.1] - 2026-12-09
+
+### Fixed
+
+**Plain words**:
+- **AI Studio & Gemini Web Auto-Continue Now Work Reliably in Background Tabs (No Need to Focus the Tab)**: fixed Chromium background-tab stalls where AI Studio tool execution or Gemini Web Auto-Continue paused until you switched back to the tab.
+  - Enabled CDP **Focus Emulation** (`Emulation.setFocusEmulationEnabled`) on every attached AI Studio and Gemini Web tab so Blink keeps focus active for Quill/Angular inputs without stealing your active window or switching tabs.
+  - Added an unthrottled host-driven CDP heartbeat (`1.2 s`) + unthrottled `SLEEP_MS` RPC so settle timers, tool scans, state refreshes, and Send/Run polling no longer freeze when Chromium clamps background `setTimeout`/`setInterval` to 60 s.
+  - Added trusted background CDP input fallbacks (`Input.insertText` + `Input.dispatchKeyEvent` `Enter` / `Ctrl+Enter`), guarded against minimized-window `0x0` rect false negatives, and attached all already-open AI Studio and Gemini Web tabs immediately even when persistent mode is off.
+
+**Technical**:
+- Updated `rust/src/aistudio.rs` (`build_cdp_rpc_shim` `__reboundOnCdpTick`/`__reboundCdpTick`, `Emulation.setFocusEmulationEnabled`, unconditional attachment of all open matching targets, 1.2 s unthrottled `bg_tick` loop, non-blocking `SLEEP_MS`, `CDP_INSERT_TEXT`, and `CDP_DISPATCH_ENTER` CDP handlers, updated Rust unit tests), `extensions/aistudio-bridge/autocontinue.js` (`AUTOCONTINUE_VERSION` `3.22.1`, `bgSleep`, minimized-window `isVisible`, timestamped `pendingSettleDueAt`/`pendingAllowDueAt` driven by `__reboundOnCdpTick`, CDP insert/Enter fallbacks, `state.inFlight` event guards), `extensions/aistudio-bridge/content.js` (`bgSleep`, minimized-window `isVisible`, `__reboundOnCdpTick` background scan + periodic state refresh, CDP `Ctrl+Enter` fallback, `executing` event guards), and `extensions/aistudio-bridge/manifest.json`.
+
 ## [3.22.0] - 2026-12-08
 
 ### Added & Improved
