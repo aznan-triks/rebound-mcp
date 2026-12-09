@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and attach binaries to (e.g. v3.28.0)"
+        description: "Release tag to build and attach binaries to (e.g. v3.31.0)"
         required: true
         type: string
 
@@ -22,7 +22,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  build-linux:
     name: Build ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -36,15 +36,11 @@ jobs:
           - label: Linux arm64
             os: ubuntu-24.04-arm
             platform: linux-arm64
-          - label: macOS arm64 + x64
-            os: macos-15
-            platform: macos-all
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
       - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -63,10 +59,6 @@ jobs:
         if: matrix.platform == 'linux-arm64'
         with:
           targets: aarch64-unknown-linux-gnu
-      - uses: dtolnay/rust-toolchain@stable
-        if: matrix.platform == 'macos-all'
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -93,8 +85,75 @@ jobs:
           chmod +x dist/stage/rebound-mcp
           tar -czf "dist/rebound-mcp-linux-arm64.tar.gz" -C dist/stage rebound-mcp
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-${{ matrix.platform }}
+          path: dist/rebound-mcp-*
+
+  publish-linux:
+    name: Publish Linux & Refresh Release
+    needs: build-linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Download existing release binaries (Windows / macOS if already attached)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p all-assets
+          gh release download "$TAG" --pattern "rebound-mcp-*" --dir all-assets --clobber || true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: assets-linux-*
+          path: all-assets
+          merge-multiple: true
+      - name: Verify Linux binaries & compute SHA256SUMS.txt
+        run: |
+          cd all-assets
+          for f in rebound-mcp-linux-x64.tar.gz rebound-mcp-linux-arm64.tar.gz; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Missing or empty Linux release asset: $f"
+              ls -la
+              exit 1
+            fi
+          done
+          sha256sum rebound-mcp-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload Linux assets & ensure release is public Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              all-assets/rebound-mcp-linux-x64.tar.gz \
+              all-assets/rebound-mcp-linux-arm64.tar.gz \
+              all-assets/SHA256SUMS.txt \
+              --clobber
+            gh release edit "$TAG" --draft=false --latest
+          else
+            gh release create "$TAG" all-assets/* --title "rebound-mcp $TAG" --generate-notes --latest
+          fi
+
+  build-macos:
+    name: Build macOS arm64 + x64
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: macos-all
       - name: Build & package macOS arm64 + x64
-        if: matrix.platform == 'macos-all'
         shell: bash
         run: |
           mkdir -p dist
@@ -109,58 +168,54 @@ jobs:
             tar -czf "dist/$asset" -C dist/stage rebound-mcp
             echo "::endgroup::"
           done
-
       - uses: actions/upload-artifact@v4
         with:
-          name: assets-${{ matrix.platform }}
+          name: assets-macos-all
           path: dist/rebound-mcp-*
 
-  publish:
-    name: Publish GitHub Release
-    needs: build
+  publish-macos:
+    name: Attach macOS Binaries & Refresh Checksums
+    needs: [build-macos, publish-linux]
+    if: always() && needs.build-macos.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/download-artifact@v4
-        with:
-          path: all-assets
-          merge-multiple: true
-      - name: Download pre-built Windows x64 binary from draft release
+      - name: Download existing release binaries (Windows / Linux)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release download "$TAG" --pattern "rebound-mcp-windows-x64.exe" --dir all-assets --clobber
-      - name: Verify all 5 platform binaries are present
+          mkdir -p all-assets
+          gh release download "$TAG" --pattern "rebound-mcp-*" --dir all-assets --clobber || true
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets-macos-all
+          path: all-assets
+      - name: Verify macOS binaries & recompute SHA256SUMS.txt
         run: |
           cd all-assets
-          missing=0
-          for f in \
-            rebound-mcp-linux-x64.tar.gz \
-            rebound-mcp-linux-arm64.tar.gz \
-            rebound-mcp-macos-arm64.tar.gz \
-            rebound-mcp-macos-x64.tar.gz \
-            rebound-mcp-windows-x64.exe; do
+          for f in rebound-mcp-macos-arm64.tar.gz rebound-mcp-macos-x64.tar.gz; do
             if [ ! -s "$f" ]; then
-              echo "::error::Missing or empty release asset: $f"
-              missing=1
+              echo "::error::Missing or empty macOS release asset: $f"
+              ls -la
+              exit 1
             fi
           done
-          if [ "$missing" -ne 0 ]; then
-            ls -la
-            exit 1
-          fi
           sha256sum rebound-mcp-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Upload assets and publish GitHub Release
+      - name: Upload macOS assets & updated SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" all-assets/rebound-mcp-linux-* all-assets/rebound-mcp-macos-* all-assets/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" \
+              all-assets/rebound-mcp-macos-arm64.tar.gz \
+              all-assets/rebound-mcp-macos-x64.tar.gz \
+              all-assets/SHA256SUMS.txt \
+              --clobber
             gh release edit "$TAG" --draft=false --latest
           else
             gh release create "$TAG" all-assets/* --title "rebound-mcp $TAG" --generate-notes --latest
