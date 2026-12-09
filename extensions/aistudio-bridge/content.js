@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.31.2';
+  const BRIDGE_VERSION = '3.31.3';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {

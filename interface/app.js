@@ -10355,28 +10355,46 @@ async function rendrePanneauIntegrer() {
   }
   const catDefs = [
     t('ui.integrate.cat_mcp'),
+    t('ui.integrate.tab_aistudio'),
     t('ui.integrate.cat_widgets'),
     t('ui.integrate.cat_servers'),
   ];
 
-  const renderMcpPane = () => {
+  const getAiStudioSection = () => {
     const linkFallbackMsg = (snips && snips.linkError) || t('ui.session.link_pending');
     const aiStudioHint = t('ui.integrate.aistudio_hint', { dir: (snips && snips.aiStudioExtDir) || 'extensions/aistudio-bridge' });
     const aiStudioVal = (snips && (snips.aiStudioBundle || snips.localMcpUrl || snips.mcpUrl)) || '';
+    return { id: 'aistudio', titre: t('ui.integrate.tab_aistudio'), val: aiStudioVal || linkFallbackMsg, vide: !aiStudioVal, aide: aiStudioHint };
+  };
+
+  const renderMcpPane = () => {
+    const linkFallbackMsg = (snips && snips.linkError) || t('ui.session.link_pending');
     const geminiCliVal = (snips && snips.geminiCli) || '';
     const sections = [
-      { id: 'mcp', titre: t('ui.integrate.tab_mcp'), val: snips.mcpUrl || linkFallbackMsg, vide: !snips.mcpUrl },
-      { id: 'aistudio', titre: t('ui.integrate.tab_aistudio'), val: aiStudioVal || linkFallbackMsg, vide: !aiStudioVal, aide: aiStudioHint },
-      { id: 'gemini_cli', titre: t('ui.integrate.tab_gemini_cli'), val: geminiCliVal || linkFallbackMsg, vide: !geminiCliVal, aide: t('ui.integrate.gemini_cli_hint') },
+      { id: 'mcp', titre: t('ui.integrate.tab_mcp'), val: snips.mcpUrl || linkFallbackMsg, vide: !snips.mcpUrl, full: true },
       { id: 'claude', titre: t('ui.integrate.tab_claude'), val: snips.claudeDesktop || linkFallbackMsg, vide: !snips.claudeDesktop },
+      { id: 'gemini_cli', titre: t('ui.integrate.tab_gemini_cli'), val: geminiCliVal || linkFallbackMsg, vide: !geminiCliVal, aide: t('ui.integrate.gemini_cli_hint') },
       { id: 'vscode', titre: t('ui.integrate.tab_vscode'), val: snips.vscode || linkFallbackMsg, vide: !snips.vscode },
       { id: 'sse', titre: t('ui.integrate.tab_sse'), val: snips.sseUrl || linkFallbackMsg, vide: !snips.sseUrl },
     ];
-    if (integrerMcpTab >= sections.length) integrerMcpTab = 0;
-    const tabsRow = Object.assign(document.createElement('div'), { className: 'integrer-tabs', role: 'tablist' });
-    const paneHost = document.createElement('div');
-    paneHost.className = 'integrer-blocs';
+    const grid = Object.assign(document.createElement('div'), { className: 'integrer-cards-grid' });
+    for (const sec of sections) {
+      const card = Object.assign(document.createElement('div'), { className: 'integrer-item' + (sec.full ? ' integrer-item-full' : '') });
+      const top = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
+      const titleEl = Object.assign(document.createElement('strong'), { textContent: sec.titre });
+      const bCopy = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy'), disabled: sec.vide });
+      const hintEl = Object.assign(document.createElement('p'), { className: 'aide doux', hidden: !sec.aide, textContent: sec.aide || '' });
+      const pre = Object.assign(document.createElement('pre'), { className: 'integrer-pre', textContent: sec.val });
+      bCopy.addEventListener('click', () => { if (!sec.vide) copyText(sec.val, bCopy); });
+      top.append(titleEl, bCopy);
+      card.append(top, hintEl, pre);
+      grid.append(card);
+    }
+    catBody.replaceChildren(grid);
+  };
 
+  const renderAiStudioPane = () => {
+    const sec = getAiStudioSection();
     const renderAiStudioView = (sec) => {
       const wrap = document.createElement('div');
       wrap.className = 'integrer-blocs';
@@ -10971,33 +10989,7 @@ async function rendrePanneauIntegrer() {
       return wrap;
     };
 
-    const show = idx => {
-      integrerMcpTab = idx;
-      const sec = sections[idx];
-      for (const [i, btn] of [...tabsRow.children].entries()) btn.setAttribute('aria-selected', String(i === idx));
-      if (sec.id === 'aistudio') {
-        paneHost.replaceChildren(renderAiStudioView(sec));
-        return;
-      }
-      const card = Object.assign(document.createElement('div'), { className: 'integrer-item' });
-      const top = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-      const titleEl = Object.assign(document.createElement('strong'), { textContent: sec.titre });
-      const bCopy = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy'), disabled: sec.vide });
-      const hintEl = Object.assign(document.createElement('p'), { className: 'aide doux', hidden: !sec.aide, textContent: sec.aide || '' });
-      const pre = Object.assign(document.createElement('pre'), { className: 'integrer-pre', textContent: sec.val });
-      bCopy.addEventListener('click', () => { if (!sec.vide) copyText(sec.val, bCopy); });
-      top.append(titleEl, bCopy);
-      card.append(top, hintEl, pre);
-      paneHost.replaceChildren(card);
-    };
-
-    tabsRow.replaceChildren(...sections.map((sec, idx) => {
-      const b = Object.assign(document.createElement('button'), { type: 'button', role: 'tab', className: 'integrer-tab-btn', textContent: sec.titre });
-      b.addEventListener('click', () => show(idx));
-      return b;
-    }));
-    catBody.replaceChildren(tabsRow, paneHost);
-    show(integrerMcpTab);
+    catBody.replaceChildren(renderAiStudioView(sec));
   };
 
   const renderWidgetsPane = () => {
@@ -11406,37 +11398,28 @@ async function rendrePanneauIntegrer() {
         val: `// ==UserScript==\n// @name         rebound-mcp Agent Site Blocker Watcher\n// @match        https://gemini.google.com/*\n// @match        https://claude.ai/*\n// @match        https://chatgpt.com/*\n// @grant        GM_notification\n// ==/UserScript==\n// Alerts you when the AI website asks for tool approval ("Allow" / "Autoriser") or hits a blocking error.\n(() => {\n  const RE_WAIT = /\\b(allow once|always allow|allow tool|autoriser|toujours autoriser|something went wrong|rate limit|try again|network error)\\b/i;\n  let lastSig = '';\n  const notify = (msg) => {\n    if (typeof GM_notification === 'function') { GM_notification({ title: 'rebound-mcp - Agent needs you', text: msg, timeout: 6000 }); return; }\n    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification('rebound-mcp - Agent needs you', { body: msg });\n  };\n  if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission();\n  setInterval(() => {\n    const btns = [...document.querySelectorAll('button, [role="alert"], [role="dialog"]')];\n    const hit = btns.find(el => el.offsetParent && RE_WAIT.test((el.textContent || '').trim()));\n    const sig = hit ? (hit.textContent || '').trim().slice(0, 80) : '';\n    if (sig && sig !== lastSig) { lastSig = sig; notify(sig); }\n    if (!sig) lastSig = '';\n  }, 2500);\n})();`,
       },
     ];
-    if (integrerSrvTab >= templates.length) integrerSrvTab = 0;
-    const srvTabs = Object.assign(document.createElement('div'), { className: 'integrer-tabs', role: 'tablist' });
-    const srvCard = Object.assign(document.createElement('div'), { className: 'integrer-item' });
-    const srvTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-    const srvTitle = document.createElement('strong');
-    const bCopySrv = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy') });
-    const srvPre = Object.assign(document.createElement('pre'), { className: 'integrer-pre' });
-    srvTop.append(srvTitle, bCopySrv);
-    srvCard.append(srvTop, srvPre);
-    const showSrv = idx => {
-      integrerSrvTab = idx;
-      const tpl = templates[idx];
-      for (const [i, btn] of [...srvTabs.children].entries()) btn.setAttribute('aria-selected', String(i === idx));
-      srvTitle.textContent = tpl.titre;
-      srvPre.textContent = tpl.val;
-    };
-    bCopySrv.addEventListener('click', () => copyText(templates[integrerSrvTab].val, bCopySrv));
-    srvTabs.replaceChildren(...templates.map((tpl, idx) => {
-      const b = Object.assign(document.createElement('button'), { type: 'button', role: 'tab', className: 'integrer-tab-btn', textContent: tpl.titre });
-      b.addEventListener('click', () => showSrv(idx));
-      return b;
-    }));
-    showSrv(integrerSrvTab);
-    catBody.replaceChildren(roBox, netBox, srvTabs, srvCard);
+    const srvGrid = Object.assign(document.createElement('div'), { className: 'integrer-cards-grid' });
+    for (const tpl of templates) {
+      const srvCard = Object.assign(document.createElement('div'), { className: 'integrer-item' });
+      const srvTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
+      const srvTitle = Object.assign(document.createElement('strong'), { textContent: tpl.titre });
+      const bCopySrv = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy') });
+      const srvPre = Object.assign(document.createElement('pre'), { className: 'integrer-pre', textContent: tpl.val });
+      bCopySrv.addEventListener('click', () => copyText(tpl.val, bCopySrv));
+      srvTop.append(srvTitle, bCopySrv);
+      srvCard.append(srvTop, srvPre);
+      srvGrid.append(srvCard);
+    }
+    catBody.replaceChildren(roBox, netBox, srvGrid);
   };
 
   const showCat = idx => {
+    if (idx < 0 || idx >= catDefs.length) idx = 0;
     integrerCatActive = idx;
     for (const [i, b] of [...catRow.children].entries()) b.setAttribute('aria-selected', String(i === idx));
     if (idx === 0) renderMcpPane();
-    else if (idx === 1) renderWidgetsPane();
+    else if (idx === 1) renderAiStudioPane();
+    else if (idx === 2) renderWidgetsPane();
     else renderServersPane();
   };
   catRow.replaceChildren(...catDefs.map((lbl, idx) => {

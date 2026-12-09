@@ -6395,6 +6395,18 @@ body.widget-compose .panneau { display: none !important; }
   border-color: var(--champ-focus);
   background: color-mix(in srgb, var(--champ-focus) 16%, var(--champ-fond));
 }
+.integrer-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-items: start;
+}
+.integrer-item-full {
+  grid-column: 1 / -1;
+}
+@media (max-width: 820px) {
+  .integrer-cards-grid { grid-template-columns: 1fr; }
+}
 .integrer-builder-grid {
   display: grid;
   grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);

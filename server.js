@@ -1094,21 +1094,21 @@ function discoverSkills() {
   };
   const BUILTIN_REBOUND_HARNESS_MD = `---
 name: rebound-harness
-description: Audit, bootstrap, or synchronize a project's AI agent harness (AGENTS.md, CLAUDE.md, NEXT_SESSION.md, project skills, and .claude/settings.json hooks) for rebound-mcp.
+description: Audit, bootstrap, or synchronize a project's AI agent harness (AGENTS.md, CLAUDE.md, NEXT_SESSION.md, project skills, .claude/settings.json hooks) AND align rebound-mcp settings with installed machine harnesses (Claude Code, Claude Desktop, Gemini, Codex, Cursor).
 ---
-# Rebound Harness — Intelligent Project Setup & Sync
+# Rebound Harness — Intelligent Project & Rebound Config Setup
 
-Configure or synchronize this project's AI agent harness so every AI client connected through \`rebound-mcp\` (Gemini Web, Claude, ChatGPT, Google AI Studio, Cursor, Codex, etc.) automatically receives consistent instructions, session state, skills, and hooks.
+Configure or synchronize **both** this project's AI agent harness and your \`rebound-mcp\` integration settings so every AI client connected through \`rebound-mcp\` (Gemini Web, Claude, ChatGPT, Google AI Studio, Cursor, Codex, etc.) automatically receives consistent instructions, session state, skills, MCP servers, and hooks — with zero redundant hardcoded paths.
 
 ## 1. Inspect First (Read-Only)
 Before writing anything, gather ground truth in one parallel \`batch_read\` / read-only pass:
-1. Call \`get_current_project\`, \`list_directory\`, and \`list_skills\`.
-2. Check which harness files already exist: \`AGENTS.md\`, \`CLAUDE.md\`, \`GEMINI.md\`, \`NEXT_SESSION.md\`, \`.claude/settings.json\`, \`.claude/rappel.md\`, \`.claude/skills/\`, and project manifests (\`package.json\`, \`Cargo.toml\`, \`pyproject.toml\`, \`Makefile\`, etc.).
+1. Call \`get_current_project\`, \`list_directory\`, \`list_skills\`, and \`ext_search\` (to see already auto-discovered MCP servers).
+2. Check which project harness files already exist: \`AGENTS.md\`, \`CLAUDE.md\`, \`GEMINI.md\`, \`NEXT_SESSION.md\`, \`.claude/settings.json\`, \`.claude/rappel.md\`, \`.claude/skills/\`, and project manifests (\`package.json\`, \`Cargo.toml\`, \`pyproject.toml\`, \`Makefile\`, etc.).
 3. Classify the project:
    - **Already configured** (\`AGENTS.md\` + hooks or project skills exist): **never overwrite or destroy** existing user rules, hooks, or work in progress. Load any required project skill via \`use_skill\`, audit for broken hook paths / stale references / missing pieces, and apply only targeted, non-destructive improvements.
    - **Unconfigured or partial**: scaffold a minimal, high-signal harness tailored to the detected stack and real commands in the repo.
 
-## 2. Harness Architecture (Create or Sync Only What Is Missing)
+## 2. Project Harness Architecture (Create or Sync Only What Is Missing)
 1. **\`AGENTS.md\`** — Single canonical entry point for all AI agents:
    - Start with \`@NEXT_SESSION.md\` so \`rebound-mcp\` auto-expands current session state.
    - State project purpose, tech stack, exact verified build/test/lint commands, architecture boundaries, and key project rules.
@@ -1121,13 +1121,28 @@ Before writing anything, gather ground truth in one parallel \`batch_read\` / re
    - \`PostToolUse\` (optional): fast (<3s) non-destructive check (syntax/lint) only if a fast command exists in the repo.
    - Keep hook scripts portable, fast, and strictly free of secrets or hardcoded personal paths.
 
-## 3. Safety & Verification
+## 3. Rebound Settings Alignment (*Settings -> AI, MCP & Tools*)
+Audit what \`rebound-mcp\` already auto-discovers natively vs. what should be configured in Rebound's **Settings -> AI, MCP & Tools** (report concrete recommendations to the user; never leak tokens or secrets):
+- **Auto-discovered natively (no manual path needed):**
+  - Skills from project \`.claude/skills/\`, \`.agents/skills/\`, global \`~/.claude/skills/\`, \`~/.claude/plugins/cache/*/*/*/skills/\`, Claude Desktop MSIX (\`Packages/Claude_*/LocalCache/Roaming/Claude/\`), \`~/.gemini/config/skills/\`, \`~/.gemini/config/plugins/*/skills/\`, \`~/.codex/skills/\`, and \`@lecture\` folders.
+  - External MCP configs from \`.mcp.json\`, \`~/.claude.json\`, \`~/.claude/.claude.json\`, \`~/.claude/plugins/cache/*/*/*/.mcp.json\`, Claude Desktop (classic & MSIX), Cursor, Windsurf, Gemini, Codex, VS Code, Zed, Hermes.
+  - Hooks from project & global \`.claude/settings.json\`, \`.claude/settings.local.json\`, \`.gemini/settings.json\`, \`.cursor/hooks.json\`, \`.agents/hooks.json\`.
+- **Recommended Rebound rules to verify / align:**
+  - \`blockedPaths\`: include \`.obsidian\`, \`__pycache__\`, \`node_modules\`, \`.venv\` (and any private/generated folders).
+  - \`readOnlyFiles\`: protect generated/tracker files (e.g., \`KANBAN.md\`, \`recu-verif.json\`, methodology files like \`METHODE.md\` if used).
+  - \`warnOnRead\`: add files that agents must read carefully without editing directly (e.g., \`KANBAN.md\`).
+  - \`instructionsFile\`: prefer relative \`AGENTS.md\` (resolves per project) over a single hardcoded absolute file unless a shared global file is intentional.
+  - \`extraInstructions\`: add concise cross-project workflow reminders (startup reading order, verification command before commit, \`@lecture\` folder map).
+  - \`passExternalImages\`: enable for multimodal clients (Claude, ChatGPT, AI Studio); keep off for strict single-text-block clients if needed.
+  - \`skillDirs\` / \`mcpConfigFiles\`: keep empty for standard Claude/Gemini/Codex paths (already auto-discovered); add only custom kit/methodology folders outside standard locations.
+
+## 4. Safety & Verification
 - Never write API keys, tokens, or machine-specific private paths into repository files.
 - Preserve existing user edits and conventions; merge rather than replace.
 - After writing, verify:
-  1. Call \`list_skills\` to confirm project skills are discovered.
+  1. Call \`list_skills\` to confirm project and global/plugin skills are discovered.
   2. If hooks were added or modified, verify the hook JSON is valid and any referenced script exists and exits cleanly.
-- Finish with a concise summary of what was detected, what was created or updated, and which skills/hooks are now active.
+- Finish with a concise summary of: (a) what was detected, (b) what was created or updated in the project, and (c) any recommended *Settings -> AI, MCP & Tools* adjustments for \`rebound-mcp\`.
 `;
   const appendBuiltins = () => {
     const { name, description } = parseSkillFrontmatter(BUILTIN_REBOUND_HARNESS_MD, 'rebound-harness');
@@ -1164,6 +1179,43 @@ Before writing anything, gather ground truth in one parallel \`batch_read\` / re
     }
   } catch {}
   scan(path.join(home, '.codex', 'skills'), 'global');
+  // Claude Code plugins cache (~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/skills)
+  const claudeCache = path.join(home, '.claude', 'plugins', 'cache');
+  try {
+    for (const mkt of fs.readdirSync(claudeCache, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!mkt.isDirectory()) continue;
+      const mktDir = path.join(claudeCache, mkt.name);
+      for (const pl of fs.readdirSync(mktDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!pl.isDirectory()) continue;
+        const pdir = path.join(mktDir, pl.name);
+        const direct = path.join(pdir, 'skills');
+        try {
+          if (fs.statSync(direct).isDirectory()) {
+            scan(direct, `claude-plugin:${pl.name}`, pl.name);
+            continue;
+          }
+        } catch {}
+        try {
+          const vers = fs.readdirSync(pdir, { withFileTypes: true })
+            .filter(v => v.isDirectory())
+            .map(v => path.join(pdir, v.name))
+            .filter(vp => { try { return fs.statSync(path.join(vp, 'skills')).isDirectory(); } catch { return false; } })
+            .sort();
+          if (vers.length) scan(path.join(vers[vers.length - 1], 'skills'), `claude-plugin:${pl.name}`, pl.name);
+        } catch {}
+      }
+    }
+  } catch {}
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    const pkgsDir = path.join(process.env.LOCALAPPDATA, 'Packages');
+    try {
+      for (const pkg of fs.readdirSync(pkgsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!pkg.isDirectory() || !pkg.name.startsWith('Claude_')) continue;
+        const base = path.join(pkgsDir, pkg.name, 'LocalCache', 'Roaming', 'Claude');
+        scan(path.join(base, 'skills'), 'claude-desktop');
+      }
+    } catch {}
+  }
   appendBuiltins();
   return out;
 }

@@ -1894,6 +1894,7 @@ pub fn discover_machine_mcp_servers(
 
     let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
     let mut global_sources: Vec<(PathBuf, &str)> = vec![
+        (home.join(".claude").join(".claude.json"), "Claude Code"),
         (home.join(".cursor").join("mcp.json"), "Cursor"),
         (home.join(".codeium").join("windsurf").join("mcp_config.json"), "Windsurf"),
         (home.join(".gemini").join("settings.json"), "Gemini CLI"),
@@ -1950,6 +1951,16 @@ pub fn discover_machine_mcp_servers(
             "Roo Code",
         ));
         global_sources.push((ad.join("Zed").join("settings.json"), "Zed"));
+    }
+
+    // Claude Code plugins cache (~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/.mcp.json)
+    for mcp_file in collect_claude_plugin_cache_mcp_files(&home) {
+        global_sources.push((mcp_file, "Claude Code Plugin"));
+    }
+
+    // Claude Desktop MSIX packages on Windows (%LOCALAPPDATA%/Packages/Claude_*/LocalCache/Roaming/Claude/claude_desktop_config.json)
+    for msix_cfg in collect_claude_desktop_msix_mcp_files() {
+        global_sources.push((msix_cfg, "Claude Desktop"));
     }
 
     for (path, harness) in global_sources {
@@ -2294,6 +2305,78 @@ pub fn computer_use_presets_ui(configured_names: &HashSet<String>) -> Vec<Value>
         .collect()
 }
 
+fn collect_claude_plugin_cache_mcp_files(home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let cache_root = home.join(".claude").join("plugins").join("cache");
+    let Ok(mkts) = fs::read_dir(&cache_root) else {
+        return out;
+    };
+    let mut mkt_dirs: Vec<PathBuf> = mkts.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    mkt_dirs.sort();
+    for mkt in mkt_dirs {
+        let Ok(plugins) = fs::read_dir(&mkt) else {
+            continue;
+        };
+        let mut plug_dirs: Vec<PathBuf> = plugins.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        plug_dirs.sort();
+        for pdir in plug_dirs {
+            let direct = pdir.join(".mcp.json");
+            if direct.is_file() {
+                out.push(direct);
+                continue;
+            }
+            let Ok(vers) = fs::read_dir(&pdir) else {
+                continue;
+            };
+            let mut ver_dirs: Vec<PathBuf> = vers
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && p.join(".mcp.json").is_file())
+                .collect();
+            ver_dirs.sort();
+            if let Some(latest) = ver_dirs.pop() {
+                out.push(latest.join(".mcp.json"));
+            }
+        }
+    }
+    out
+}
+
+fn collect_claude_desktop_msix_mcp_files() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let pkgs = local.join("Packages");
+            if let Ok(rd) = fs::read_dir(&pkgs) {
+                let mut dirs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_dir()
+                            && p.file_name()
+                                .and_then(|s| s.to_str())
+                                .map(|n| n.starts_with("Claude_"))
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                dirs.sort();
+                for pkg in dirs {
+                    let cfg = pkg
+                        .join("LocalCache")
+                        .join("Roaming")
+                        .join("Claude")
+                        .join("claude_desktop_config.json");
+                    if cfg.is_file() {
+                        out.push(cfg);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2572,5 +2655,22 @@ other_section:
         };
         assert!(guard_virtual_mouse_ext_call("windows-mcp", &winmcp_cfg, "click-tool", json!({"x": 1, "y": 2}), "s", true).is_err());
         assert!(guard_virtual_mouse_ext_call("windows-mcp", &winmcp_cfg, "state-tool", json!({}), "s", true).is_ok());
+    }
+
+    #[test]
+    fn claude_plugin_cache_mcp_discovery_picks_latest_version() {
+        let base = std::env::temp_dir().join(format!("rebound-mcp-cache-{}", crate::config::random_hex(6)));
+        let v1 = base.join(".claude/plugins/cache/ecc/ecc/2.1.0");
+        let v2 = base.join(".claude/plugins/cache/ecc/ecc/2.2.3");
+        fs::create_dir_all(&v1).unwrap();
+        fs::create_dir_all(&v2).unwrap();
+        fs::write(v1.join(".mcp.json"), r#"{"mcpServers":{"old":{"command":"node"}}}"#).unwrap();
+        fs::write(v2.join(".mcp.json"), r#"{"mcpServers":{"new":{"command":"node"}}}"#).unwrap();
+
+        let files = collect_claude_plugin_cache_mcp_files(&base);
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with(Path::new("2.2.3").join(".mcp.json")));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

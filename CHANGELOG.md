@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.31.3] - 2026-12-09 — Native Claude Plugin Cache & MSIX Auto-Discovery + Full Rebound Config Audit in `/rebound-harness`
+
+### Added
+
+**Plain** :
+- **Zero-config Claude plugin & Claude Desktop MSIX auto-discovery**: `rebound-mcp` now automatically discovers skills and MCP servers from `~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/` (picking the latest version per plugin), `~/.claude/.claude.json`, and Windows Store / MSIX Claude Desktop packages (`%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\...`) — eliminating manual path entry in *Settings -> AI, MCP & Tools*.
+- **Full Rebound config alignment in `/rebound-harness`**: the built-in `/rebound-harness` skill now audits both the project harness (`AGENTS.md`, `CLAUDE.md`, `NEXT_SESSION.md`, skills, hooks) and your *Settings -> AI, MCP & Tools* rules (`blockedPaths`, `readOnlyFiles`, `warnOnRead`, `instructionsFile`, `extraInstructions`, `passExternalImages`) against what `rebound-mcp` already auto-discovers natively.
+- **Flatter, 1-click Integrate UI (no nested sub-menus)**: removed nested tab bars inside *Integrate*; **MCP Clients** now shows all client snippets (`MCP URL`, `Claude Desktop`, `Gemini CLI`, `VS Code`, `SSE`) simultaneously in a 2-column card grid with 1-click Copy, **Google AI Studio** is promoted to a direct top-level tab, and **Servers & API** displays all templates directly as cards.
+
+**Technical** :
+- `interface/app.js`, `interface/app.css`: flattened `rendrePanneauIntegrer()` to 4 direct top-level views (`MCP Clients`, `Google AI Studio`, `Widgets`, `Servers & API`) and replaced nested `integrer-tabs` inside MCP Clients & Servers with responsive 2-column `.integrer-cards-grid` cards.
+- `rust/src/skills.rs`, `server.js`: added `collect_claude_plugin_cache_skill_dirs()` (latest version per plugin in `~/.claude/plugins/cache`) and `collect_claude_desktop_msix_skill_dirs()` (Windows MSIX `Packages/Claude_*/LocalCache/Roaming/Claude/{skills,local-agent-mode-sessions/skills-plugin}`), updated `BUILTIN_REBOUND_HARNESS_MD`, and added unit test `claude_plugin_cache_picks_latest_version_skills_dir`.
+- `rust/src/mcp_hub.rs`: added `~/.claude/.claude.json`, `collect_claude_plugin_cache_mcp_files()` (latest `.mcp.json` per plugin), and `collect_claude_desktop_msix_mcp_files()` to `discover_machine_mcp_servers()`, plus unit test `claude_plugin_cache_mcp_discovery_picks_latest_version`.
+
 ## [3.31.2] - 2026-12-09 — Built-In `/rebound-harness` Skill, 1-Click Integration Button & First-Run Fixes
 
 ### Added & Fixed
