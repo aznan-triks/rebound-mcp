@@ -692,6 +692,22 @@ pub fn parse_root_funnel_proxy_json(bytes: &[u8]) -> Option<String> {
     None
 }
 
+/// Returns true when a Funnel proxy target URL points to `127.0.0.1:<port>` or `localhost:<port>`
+/// for one of the given local Rebound ports.
+pub fn is_local_target_in_ports(target: &str, ports: &std::collections::HashSet<u16>) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| lower.strip_prefix("https://127.0.0.1:"))
+        .or_else(|| lower.strip_prefix("http://localhost:"))
+        .or_else(|| lower.strip_prefix("https://localhost:"))
+    else {
+        return false;
+    };
+    let port_str = rest.split(['/', '?', '#']).next().unwrap_or("");
+    port_str.parse::<u16>().is_ok_and(|p| ports.contains(&p))
+}
+
 /// Queries `tailscale funnel status --json` and returns the root `/` proxy target if present.
 pub async fn query_root_funnel_proxy() -> Option<String> {
     if !tailscale_installed() {
@@ -1530,5 +1546,16 @@ mod tests {
         assert!(!is_cgnat_tailscale_ip(pub_v4));
         assert!(is_cgnat_tailscale_ip(ula_v6));
         assert!(!is_cgnat_tailscale_ip(pub_v6));
+    }
+
+    #[test]
+    fn is_local_target_in_ports_matches_known_localhost_ports_only() {
+        let ports: std::collections::HashSet<u16> = [9497, 9510].into_iter().collect();
+        assert!(is_local_target_in_ports("http://127.0.0.1:9497", &ports));
+        assert!(is_local_target_in_ports("http://127.0.0.1:9497/foo", &ports));
+        assert!(is_local_target_in_ports("https://localhost:9510?x=1", &ports));
+        assert!(!is_local_target_in_ports("http://127.0.0.1:8083", &ports));
+        assert!(!is_local_target_in_ports("http://192.168.2.23:8083", &ports));
+        assert!(!is_local_target_in_ports("", &ports));
     }
 }

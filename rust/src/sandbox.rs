@@ -725,6 +725,90 @@ pub async fn build_doctor_report() -> Value {
         next_steps.push("Add your first project folder with `rebound-mcp init --add-project <path>` or open `rebound-mcp` and follow the 4-step Guide.".into());
     }
 
+    let skip_public_probe = std::env::var("EASY_MCP_SKIP_ENV_PROBES").ok().as_deref() == Some("1")
+        || std::env::var("EASY_MCP_NO_TS_BOUNCE").is_ok()
+        || !env.tailscale_funnel_enabled
+        || env.tailscale_host.trim().is_empty();
+
+    let public_funnel_check = if skip_public_probe {
+        json!({
+            "checked": false,
+            "skipped": true,
+            "host": env.tailscale_host,
+            "publicIp": Value::Null,
+            "wellKnownOk": Value::Null,
+            "rootProxyTarget": Value::Null,
+            "rootRouteBlocked": false,
+            "routes": [],
+        })
+    } else {
+        let host = env.tailscale_host.trim().trim_end_matches('.').to_string();
+        let pub_ip = crate::tunnel::resolve_public_funnel_ip(&host).await;
+        let client = crate::tunnel::probe_http_client_for_host(&host, pub_ip);
+        let (root_target, well_known_ok) = tokio::join!(
+            crate::tunnel::query_root_funnel_proxy(),
+            crate::tunnel::probe_root_well_known(&client, &host)
+        );
+        let mut known_ports: std::collections::HashSet<u16> =
+            running.iter().map(|r| r.port).collect();
+        for p in &perms {
+            known_ports.insert(p.port);
+        }
+        let root_blocked = root_target
+            .as_deref()
+            .is_some_and(|t| !crate::tunnel::is_local_target_in_ports(t, &known_ports))
+            && !well_known_ok;
+        if root_blocked {
+            next_steps.push(format!(
+                "Dead Tailscale root Funnel route / -> {} is blocking /.well-known/* for Gemini/Claude. Remove it with `tailscale funnel --https=443 --set-path=/ off` or the 1-click button in the dashboard.",
+                root_target.as_deref().unwrap_or("/")
+            ));
+        }
+
+        let active_funnel_perms: Vec<&crate::config::PermanentInstance> = perms
+            .iter()
+            .filter(|p| {
+                running.iter().any(|r| r.port == p.port)
+                    && crate::config::effective_tunnel_mode_for_folder(&p.folder) == "funnel"
+            })
+            .collect();
+        let route_futs = active_funnel_perms.iter().map(|p| {
+            let client = &client;
+            let host = &host;
+            async move {
+                let reachable =
+                    crate::tunnel::probe_public_funnel_route(client, host, &p.slug).await;
+                json!({
+                    "slug": p.slug,
+                    "port": p.port,
+                    "reachable": reachable,
+                })
+            }
+        });
+        let routes_json: Vec<Value> = futures_util::future::join_all(route_futs).await;
+        let dead_slugs: Vec<String> = routes_json
+            .iter()
+            .filter(|r| r["reachable"].as_bool() == Some(false))
+            .filter_map(|r| r["slug"].as_str().map(|s| format!("/{s}")))
+            .collect();
+        if !dead_slugs.is_empty() {
+            next_steps.push(format!(
+                "Unreachable public Funnel route(s): {} -- click Repair Tailscale in the dashboard or restart the project.",
+                dead_slugs.join(", ")
+            ));
+        }
+        json!({
+            "checked": true,
+            "skipped": false,
+            "host": host,
+            "publicIp": pub_ip.map(|ip| Value::String(ip.to_string())).unwrap_or(Value::Null),
+            "wellKnownOk": well_known_ok,
+            "rootProxyTarget": root_target.map(Value::String).unwrap_or(Value::Null),
+            "rootRouteBlocked": root_blocked,
+            "routes": routes_json,
+        })
+    };
+
     let permanent_projects: Vec<Value> = perms
         .iter()
         .map(|p| {
@@ -753,6 +837,7 @@ pub async fn build_doctor_report() -> Value {
             "disableShell": easy_cfg.get("disableShell").and_then(|v| v.as_bool()).unwrap_or(true),
         },
         "environment": env,
+        "publicFunnelCheck": public_funnel_check,
         "runningInstances": running.len(),
         "permanentProjects": permanent_projects,
         "nextSteps": next_steps,

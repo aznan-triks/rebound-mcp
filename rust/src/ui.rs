@@ -1594,21 +1594,12 @@ async fn reconnect_tailscale_and_routes(state: &UiState) -> (bool, usize, String
 }
 
 fn is_local_rebound_target(target: &str, state: &UiState) -> bool {
-    let lower = target.trim().to_ascii_lowercase();
-    let Some(rest) = lower
-        .strip_prefix("http://127.0.0.1:")
-        .or_else(|| lower.strip_prefix("https://127.0.0.1:"))
-        .or_else(|| lower.strip_prefix("http://localhost:"))
-        .or_else(|| lower.strip_prefix("https://localhost:"))
-    else {
-        return false;
-    };
-    let port_part = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let Ok(p) = port_part.parse::<u16>() else {
-        return false;
-    };
-    state.list_instances().iter().any(|r| r.port == p)
-        || load_permanent_instances().iter().any(|inst| inst.port == p)
+    let mut ports: std::collections::HashSet<u16> =
+        state.list_instances().into_iter().map(|r| r.port).collect();
+    for inst in load_permanent_instances() {
+        ports.insert(inst.port);
+    }
+    crate::tunnel::is_local_target_in_ports(target, &ports)
 }
 
 /// Checks whether an unrelated root `/` Funnel handler (such as a stale LAN proxy from a previous
@@ -1724,33 +1715,72 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
 
     check_root_funnel_conflict(state).await;
 
-    let Some(sample) = active_funnel.first() else {
-        return;
-    };
-    let local_ok = std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], sample.port)),
-        Duration::from_millis(500),
-    )
-    .is_ok();
-    if !local_ok {
+    let local_healthy: Vec<&PermanentInstance> = active_funnel
+        .iter()
+        .filter(|inst| {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], inst.port)),
+                Duration::from_millis(500),
+            )
+            .is_ok()
+        })
+        .collect();
+    if local_healthy.is_empty() {
         return;
     }
 
     let pub_ip = resolve_public_funnel_ip(&host).await;
     let probe_client = probe_http_client_for_host(&host, pub_ip);
-    if probe_public_funnel_route(&probe_client, &host, &sample.slug).await {
+    let (ok_routes, failed_routes) = probe_routes_partition(&probe_client, &host, &local_healthy).await;
+    for inst in &ok_routes {
+        tracker.reset(&inst.slug);
+    }
+    if failed_routes.is_empty() {
         tracker.reset("__gateway_probe__");
         *state.network_status_note.write().unwrap() = String::new();
         return;
     }
+
+    // Partial outage: only some active routes are unreachable, cycle only those without disturbing healthy routes.
+    if failed_routes.len() < local_healthy.len() {
+        for inst in failed_routes {
+            if !tracker.should_attempt(&inst.slug, now) {
+                continue;
+            }
+            append_supervisor_log(&format!(
+                "Public Tailscale Funnel route /{} unreachable while 127.0.0.1:{} is healthy -- cycling route",
+                inst.slug, inst.port
+            ));
+            if cycle_funnel_path(inst.port, &inst.slug).await {
+                sync_served_public_url(state, inst.port, &format!("https://{host}/{}", inst.slug)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let recheck_client = probe_http_client_for_host(&host, pub_ip);
+            if probe_public_funnel_route(&recheck_client, &host, &inst.slug).await {
+                tracker.reset(&inst.slug);
+                append_supervisor_log(&format!(
+                    "Public Tailscale Funnel route /{} recovered",
+                    inst.slug
+                ));
+            } else {
+                let wait = tracker.record_failure(&inst.slug, Instant::now());
+                append_supervisor_log(&format!(
+                    "Public Tailscale Funnel route /{} still unreachable (next retry in {}s)",
+                    inst.slug, wait.as_secs()
+                ));
+            }
+        }
+        return;
+    }
+
     if !tracker.should_attempt("__gateway_probe__", now) {
         return;
     }
     append_supervisor_log(&format!(
-        "Public Tailscale Funnel gateway probe failed for /{} while 127.0.0.1:{} is healthy — cycling routes",
-        sample.slug, sample.port
+        "Public Tailscale Funnel gateway probe failed for all {} active route(s) while localhost is healthy -- cycling routes",
+        local_healthy.len()
     ));
-    for inst in &active_funnel {
+    for inst in &local_healthy {
         if cycle_funnel_path(inst.port, &inst.slug).await {
             sync_served_public_url(state, inst.port, &format!("https://{host}/{}", inst.slug)).await;
         }
@@ -1758,7 +1788,12 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
     refresh_funnel_routes(state).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let probe_after_cycle = probe_http_client_for_host(&host, pub_ip);
-    if probe_public_funnel_route(&probe_after_cycle, &host, &sample.slug).await {
+    let (ok_after_cycle, fail_after_cycle) =
+        probe_routes_partition(&probe_after_cycle, &host, &local_healthy).await;
+    for inst in &ok_after_cycle {
+        tracker.reset(&inst.slug);
+    }
+    if fail_after_cycle.is_empty() {
         tracker.reset("__gateway_probe__");
         *state.network_status_note.write().unwrap() = String::new();
         append_supervisor_log("Public Tailscale Funnel gateway recovered after route cycle");
@@ -1771,7 +1806,12 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let check_ip = resolve_public_funnel_ip(&check_host).await;
         let probe_after_bounce = probe_http_client_for_host(&check_host, check_ip);
-        if probe_public_funnel_route(&probe_after_bounce, &check_host, &sample.slug).await {
+        let (ok_after_bounce, fail_after_bounce) =
+            probe_routes_partition(&probe_after_bounce, &check_host, &local_healthy).await;
+        for inst in &ok_after_bounce {
+            tracker.reset(&inst.slug);
+        }
+        if fail_after_bounce.is_empty() {
             tracker.reset("__gateway_probe__");
             *state.network_status_note.write().unwrap() = String::new();
             append_supervisor_log("Public Tailscale Funnel gateway recovered after Tailscale reconnect");
@@ -1785,17 +1825,30 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
     ));
 }
 
+async fn probe_routes_partition<'a>(
+    client: &reqwest::Client,
+    host: &str,
+    routes: &[&'a PermanentInstance],
+) -> (Vec<&'a PermanentInstance>, Vec<&'a PermanentInstance>) {
+    let futs = routes.iter().map(|inst| async move {
+        let ok = probe_public_funnel_route(client, host, &inst.slug).await;
+        (*inst, ok)
+    });
+    let results = futures_util::future::join_all(futs).await;
+    let mut ok_list = Vec::new();
+    let mut fail_list = Vec::new();
+    for (inst, ok) in results {
+        if ok {
+            ok_list.push(inst);
+        } else {
+            fail_list.push(inst);
+        }
+    }
+    (ok_list, fail_list)
+}
+
 fn effective_tunnel_mode_for_folder(folder: &str) -> String {
-    let cfg = if folder.trim().is_empty() {
-        load_config()
-    } else {
-        crate::config::effective_config_for_project(Path::new(folder))
-    };
-    cfg.get("tunnel")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| matches!(s.as_str(), "funnel" | "cloudflare" | "none"))
-        .unwrap_or_else(|| "funnel".to_string())
+    crate::config::effective_tunnel_mode_for_folder(folder)
 }
 
 async fn auto_repair_permanent_funnel_routes(state: &UiState, tracker: &mut FunnelRepairTracker) {

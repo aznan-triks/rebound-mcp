@@ -394,6 +394,23 @@ fn main() -> Result<()> {
                         env["tailscaleHost"].as_str().unwrap_or("-"),
                         env["cloudflaredInstalled"].as_bool().unwrap_or(false)
                     );
+                    if report["publicFunnelCheck"]["checked"].as_bool() == Some(true) {
+                        let pfc = &report["publicFunnelCheck"];
+                        let routes = pfc["routes"].as_array().map(|a| a.len()).unwrap_or(0);
+                        let ok_routes = pfc["routes"]
+                            .as_array()
+                            .map(|a| a.iter().filter(|r| r["reachable"].as_bool() == Some(true)).count())
+                            .unwrap_or(0);
+                        println!(
+                            "  Public URL : host={} (publicIp={}), /.well-known={}, rootBlocked={}, routes={}/{}",
+                            pfc["host"].as_str().unwrap_or("-"),
+                            pfc["publicIp"].as_str().unwrap_or("dns-fallback"),
+                            if pfc["wellKnownOk"].as_bool() == Some(true) { "OK" } else { "FAILED" },
+                            pfc["rootRouteBlocked"].as_bool().unwrap_or(false),
+                            ok_routes,
+                            routes
+                        );
+                    }
                     println!(
                         "  Desktop    : interactive={}, shortcut={}, ocr={}, ffmpeg={}",
                         env["interactiveDesktop"].as_bool().unwrap_or(false),

@@ -154,9 +154,31 @@ async function call(name, args, sessionId = '') {
   ok('SSRF ::ffff:7f00:1 blocked', /Blocked|private/i.test(await call('fetch_url', { url: 'https://[::ffff:7f00:1]/' }, s1)));
   ok('secret .env refused in read_file', /Secret file/i.test(await call('read_file', { path: '.env' }, s1)));
 
-  // 2. Web agent compatibility
+  // 2. Web agent compatibility (RFC 9728 OAuth discovery, CORS, HEAD, tools/list, SSE)
+  const reg = await fetch(`${B}/oauth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ redirect_uris: ['https://x.example/cb'], token_endpoint_auth_method: 'none' }),
+  });
+  ok('OAuth register refused without token (HTTP 401)', reg.status === 401, reg.status);
+  const wkRes = await fetch(`${B}/.well-known/oauth-protected-resource`);
+  const wkAuth = await fetch(`${B}/.well-known/oauth-authorization-server`);
+  const wkOpt = await fetch(`${B}/.well-known/oauth-protected-resource`, { method: 'OPTIONS' });
+  ok(
+    'RFC 9728 /.well-known/* returns clean 404/204 with CORS',
+    wkRes.status === 404 &&
+      wkRes.headers.get('access-control-allow-origin') === '*' &&
+      wkAuth.status === 404 &&
+      wkAuth.headers.get('access-control-allow-origin') === '*' &&
+      wkOpt.status === 204 &&
+      wkOpt.headers.get('access-control-allow-origin') === '*',
+    JSON.stringify({ wkRes: wkRes.status, wkAuth: wkAuth.status, wkOpt: wkOpt.status })
+  );
   const head = await fetch(`${B}/mcp/${TOKEN}`, { method: 'HEAD' });
   ok('HEAD /mcp/<token> returns 200', head.status === 200 && !!head.headers.get('mcp-protocol-version'));
+  await rpc('notifications/initialized', {}, s1);
+  const tl = await rpc('tools/list', {}, s1);
+  ok('tools/list returns non-empty tool list', Array.isArray(tl.body?.result?.tools) && tl.body.result.tools.length > 0);
   const ssePost = await fetch(`${B}/mcp/${TOKEN}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', 'Mcp-Session-Id': s1 },
@@ -990,6 +1012,7 @@ async function call(name, args, sessionId = '') {
       docJson.configured?.tunnel === 'cloudflare' &&
       docJson.configured?.trustMode === 'undoable' &&
       docJson.environment?.shortcutExists === true &&
+      typeof docJson.publicFunnelCheck?.checked === 'boolean' &&
       Array.isArray(docJson.permanentProjects) &&
       docJson.permanentProjects.length === 1,
     JSON.stringify({ initJson, docCfg: docJson.configured, envShort: docJson.environment?.shortcutExists, perms: docJson.permanentProjects })
@@ -1022,12 +1045,14 @@ async function call(name, args, sessionId = '') {
   // v3.13.0 QoL endpoints: /api/doctor, /api/config-backup & /api/config-restore, /api/project-icon, renommer-permanente, /api/mcp-annuler-tout, gitBranch
   const uiDoctor = await fetch(`${uiBase}/api/doctor`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
   ok(
-    'UI /api/doctor returns version, configured settings, environment, and nextSteps',
+    'UI /api/doctor returns version, configured settings, environment, publicFunnelCheck, and nextSteps',
     typeof uiDoctor.version === 'string' &&
       typeof uiDoctor.configured?.tunnel === 'string' &&
       typeof uiDoctor.environment?.os === 'string' &&
+      typeof uiDoctor.publicFunnelCheck?.checked === 'boolean' &&
+      uiDoctor.publicFunnelCheck?.rootRouteBlocked === false &&
       Array.isArray(uiDoctor.nextSteps),
-    JSON.stringify({ version: uiDoctor.version, configured: uiDoctor.configured })
+    JSON.stringify({ version: uiDoctor.version, configured: uiDoctor.configured, pfc: uiDoctor.publicFunnelCheck })
   );
 
   const backupJson = await fetch(`${uiBase}/api/config-backup`, { headers: { 'X-Token': uiTok } }).then(r => r.json());

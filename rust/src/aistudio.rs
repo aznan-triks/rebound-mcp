@@ -5546,6 +5546,7 @@ impl AiStudioManager {
         Ok(self.status_json().await)
     }
 
+    #[cfg(test)]
     async fn start_with_endpoint(
         &self,
         ep: CdpEndpoint,

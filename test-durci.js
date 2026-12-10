@@ -38,17 +38,32 @@ let srv = null, log = '';
   await waitReady(PORT);
   const res = [];
   const ok = (n, c) => { res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n); };
-  // 1. OAuth bypass closed
+  // 1. OAuth bypass closed & RFC 9728 discovery + CORS
   const reg = await fetch(`${B}/oauth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ redirect_uris: ['https://x.example/cb'], token_endpoint_auth_method: 'none' }) });
   ok(`OAuth register refused without token (HTTP ${reg.status})`, reg.status === 401);
-  // 2. bad token refused, good token works
+  const wkRes = await fetch(`${B}/.well-known/oauth-protected-resource`);
+  const wkAuth = await fetch(`${B}/.well-known/oauth-authorization-server`);
+  const wkOpt = await fetch(`${B}/.well-known/oauth-protected-resource`, { method: 'OPTIONS' });
+  ok(
+    'RFC 9728 /.well-known/* returns clean 404/204 with CORS',
+    wkRes.status === 404 &&
+      wkRes.headers.get('access-control-allow-origin') === '*' &&
+      wkAuth.status === 404 &&
+      wkAuth.headers.get('access-control-allow-origin') === '*' &&
+      wkOpt.status === 204 &&
+      wkOpt.headers.get('access-control-allow-origin') === '*'
+  );
+  // 2. bad token refused, good token works, HEAD + tools/list
   ok('bad token refused', (await rpc('initialize', {}, 'b'.repeat(48))).status === 401);
+  ok('HEAD /mcp/<token> returns 200', (await fetch(`${B}/mcp/${TOKEN}`, { method: 'HEAD' })).status === 200);
   const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
   ok(`valid token accepted (HTTP ${init.status})`, init.status === 200);
   const ins = init.body?.result?.instructions || '';
   ok('instructions: Drive folder IA-Projets/<project>', ins.includes('IA-Projets/' + path.basename(proj)));
   ok('instructions: AGENTS.md + public tools, not internal ones', ins.includes('AGENTS.md') && ins.includes('OutilCite') && ins.includes('CarnetCite') && !ins.includes('OutilInterne'));
   await rpc('notifications/initialized', {});
+  const tl = await rpc('tools/list', {});
+  ok('tools/list returns non-empty tool list', Array.isArray(tl.body?.result?.tools) && tl.body.result.tools.length > 0);
   ok('read file', (await call('read_file', { path: 'hello.txt' })).includes('hello'));
   { const a = JSON.parse(fs.readFileSync(path.join(proj, '.easy-mcp', `activite-${PORT}.json`), 'utf8'));
     ok('activity file: server PID + last call', a.pid === srv.pid && Date.now() - Date.parse(a.dernierAppel) < 10000 && a.tachesEnCours === 0); }

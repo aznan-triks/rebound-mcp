@@ -637,6 +637,20 @@ pub fn effective_config_for_project(project_root: &Path) -> Map<String, Value> {
     merge_project_config(&global, &proj)
 }
 
+/// Returns the effective tunnel mode (`"funnel"`, `"cloudflare"`, or `"none"`) for a project folder.
+pub fn effective_tunnel_mode_for_folder(folder: &str) -> String {
+    let cfg = if folder.trim().is_empty() {
+        load_config()
+    } else {
+        effective_config_for_project(Path::new(folder))
+    };
+    cfg.get("tunnel")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "funnel" | "cloudflare" | "none"))
+        .unwrap_or_else(|| "funnel".to_string())
+}
+
 pub fn load_sandbox_overrides_for_project(project_root: &Path) -> Map<String, Value> {
     load_project_overrides_from(&load_config(), project_root)
         .get("sandbox")

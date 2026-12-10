@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.33.2] - 2026-12-10 — All-Route Public Funnel Watchdog, Live Public Doctor & RFC 9728 / Zero-Warning CI
+
+### Added & Fixed
+
+**Plain** :
+- **All active Funnel project routes monitored & repaired automatically**: instead of probing only the first project, `rebound-mcp` now checks every active Tailscale Funnel project route in parallel over the real public ingress IP and repairs only unreachable routes without disturbing healthy ones (falling back to a full reconnect if all routes drop).
+- **Live public Funnel check inside Doctor (CLI & Studio modal)**: `rebound-mcp doctor` (both `--json` and text output) and the Studio Health Check modal now show your resolved public Funnel IP, `/.well-known/*` discovery health, any blocking root `/` route with a 1-click cleanup button right inside Doctor, and per-project reachability (without ever logging or exposing tokens).
+- **Automated web-client discovery & zero-warning CI hardening**: both Node and Rust test suites now assert RFC 9728 `/.well-known/*` `404` + CORS headers, `401` on `/oauth/register`, `HEAD /mcp/<token>`, and `tools/list`, and CI enforces `RUSTFLAGS="-D warnings"`.
+
+**Technical** :
+- `rust/src/tunnel.rs`, `rust/src/config.rs`, `rust/src/ui.rs`: added `is_local_target_in_ports()` (with unit test), moved `effective_tunnel_mode_for_folder()` into `config.rs`, and upgraded `verify_and_heal_public_funnel_gateway()` with parallel `probe_routes_partition()` and per-slug partial-outage cycling.
+- `rust/src/sandbox.rs`, `rust/src/main.rs`, `interface/{app.js,textes.json}`: added `publicFunnelCheck` to `build_doctor_report()` (gated under `EASY_MCP_SKIP_ENV_PROBES=1` / `EASY_MCP_NO_TS_BOUNCE`), CLI summary line in `Commands::Doctor`, Doctor modal card (`ui.doctor.card_public_funnel`) + 1-click root cleanup button (`ui.doctor.fix_root_btn`).
+- `test-durci.js`, `test-rust.js`, `rust/src/aistudio.rs`, `.github/workflows/ci.yml`: added RFC 9728 / CORS / `tools/list` / `publicFunnelCheck` assertions, gated test-only `AiStudioManager::start_with_endpoint` under `#[cfg(test)]`, and set `RUSTFLAGS: "-D warnings"`.
+
 ## [3.33.1] - 2026-12-10 — Real Public Funnel IP Probe, Stale Root Route Detection & OAuth Well-Known 404
 
 ### Added & Fixed

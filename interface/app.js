@@ -14113,6 +14113,38 @@ async function chargerConfig() {
           ]
         ),
       );
+      const pfc = report.publicFunnelCheck || {};
+      if (pfc.checked) {
+        const routes = Array.isArray(pfc.routes) ? pfc.routes : [];
+        const okRoutes = routes.filter(r => r && r.reachable === true).length;
+        const pubOk = !pfc.rootRouteBlocked && pfc.wellKnownOk !== false && (routes.length === 0 || okRoutes === routes.length);
+        const pubCard = mkCard(
+          t('ui.doctor.card_public_funnel'),
+          pubOk ? 'OK' : 'ISSUE',
+          pubOk,
+          [
+            `Public IP: ${pfc.publicIp || 'DNS fallback'}`,
+            `/.well-known: ${pfc.rootRouteBlocked ? 'BLOCKED (' + (pfc.rootProxyTarget || '/') + ')' : (pfc.wellKnownOk ? 'OK' : 'timeout')}`,
+            `Routes: ${routes.length ? okRoutes + '/' + routes.length + ' reachable' : 'none active'}`,
+          ]
+        );
+        if (pfc.rootRouteBlocked) {
+          const fixBtn = Object.assign(document.createElement('button'), {
+            type: 'button',
+            className: 'mini-btn danger',
+            textContent: t('ui.doctor.fix_root_btn'),
+          });
+          fixBtn.addEventListener('click', async () => {
+            fixBtn.disabled = true;
+            const res = await api('action', { nom: 'nettoyer-route-racine' }).catch(e => ({ ok: false, message: e.message }));
+            toast(res.message || '', !res.ok);
+            await ouvrirDoctor();
+            await sonder();
+          });
+          pubCard.append(fixBtn);
+        }
+        grid.append(pubCard);
+      }
       const wrap = document.createDocumentFragment();
       wrap.append(grid);
       const steps = Array.isArray(report.nextSteps) ? report.nextSteps : [];
