@@ -421,6 +421,7 @@ pub fn effective_tool_policy(
 pub struct ExternalCallOutput {
     pub text: String,
     pub images: Vec<(String, String)>,
+    pub saved_captures: Vec<(String, String)>,
 }
 
 const MAX_SAVED_CAPTURES: usize = 40;
@@ -732,6 +733,7 @@ pub async fn process_mcp_call_result(
     let is_error = result.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut parts: Vec<String> = Vec::new();
     let mut images: Vec<(String, String)> = Vec::new();
+    let mut saved_captures: Vec<(String, String)> = Vec::new();
     let mut img_idx = 0usize;
     let started = std::time::Instant::now();
 
@@ -758,6 +760,9 @@ pub async fn process_mcp_call_result(
                         if let Some(saved_path) =
                             save_external_capture(capture_root, server_name, tool_name, mime, &bytes, img_idx)
                         {
+                            if let Some(fname) = saved_path.file_name().and_then(|s| s.to_str()) {
+                                saved_captures.push((fname.to_string(), mime.to_string()));
+                            }
                             let mut block = format!(
                                 "[image {mime}{dims}, {} bytes, saved: {}]",
                                 bytes.len(),
@@ -807,7 +812,7 @@ pub async fn process_mcp_call_result(
     if is_error {
         bail!("{joined}");
     }
-    Ok(ExternalCallOutput { text: joined, images })
+    Ok(ExternalCallOutput { text: joined, images, saved_captures })
 }
 
 #[allow(dead_code)]

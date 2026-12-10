@@ -230,6 +230,7 @@ async fn fetch_autocontinue_ground_truth(
     let mut active_calls = 0usize;
     let mut pending_access_count = 0usize;
     let mut pending_access_summary = String::new();
+    let mut pending_attachments_count = 0usize;
     let mut has_plan = false;
     let mut total_steps = 0usize;
     let mut done_steps = 0usize;
@@ -329,6 +330,13 @@ async fn fetch_autocontinue_ground_truth(
             }
         }
 
+        let srv_pending_attachments: Vec<Value> = dash
+            .get("pendingAttachments")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        pending_attachments_count += srv_pending_attachments.len();
+
         let srv_folder = dash
             .get("project")
             .and_then(|v| v.as_str())
@@ -350,6 +358,7 @@ async fn fetch_autocontinue_ground_truth(
             "activeCalls": srv_calls,
             "pendingAccessCount": srv_pending_count,
             "pendingAccessSummary": srv_pending_summary,
+            "pendingAttachments": srv_pending_attachments,
             "hasPlan": srv_has_plan,
             "totalSteps": srv_total_steps,
             "doneSteps": srv_done_steps,
@@ -369,6 +378,7 @@ async fn fetch_autocontinue_ground_truth(
         "activeCalls": active_calls,
         "pendingAccessCount": pending_access_count,
         "pendingAccessSummary": pending_access_summary,
+        "pendingAttachmentsCount": pending_attachments_count,
         "hasPlan": has_plan,
         "totalSteps": total_steps,
         "doneSteps": done_steps,
@@ -3276,15 +3286,10 @@ impl LocalMcpBridge {
             "READ_PROJECT_FILES_FOR_ATTACH" => {
                 self.refresh_projects_if_stale(Duration::from_secs(5)).await;
                 let req_proj = msg["project"].as_str().unwrap_or("").trim();
-                let (pid, pname) = match self.resolve_project_id(req_proj) {
-                    Ok(v) => v,
-                    Err(e) => return json!({ "ok": false, "error": e }),
-                };
-                let folder = self
-                    .projects
-                    .get(&pid)
-                    .map(|p| PathBuf::from(&p.folder))
-                    .unwrap_or_default();
+                let include_studio = msg
+                    .get("includeLatestStudioMedia")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let paths: Vec<String> = msg
                     .get("paths")
                     .and_then(|v| v.as_array())
@@ -3296,11 +3301,99 @@ impl LocalMcpBridge {
                             .collect()
                     })
                     .unwrap_or_default();
-                if paths.is_empty() {
-                    return json!({ "ok": false, "error": "Provide at least one relative file path to attach." });
+                let capture_paths: Vec<String> = msg
+                    .get("capturePaths")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .take(6)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if paths.is_empty() && capture_paths.is_empty() && !include_studio {
+                    return json!({ "ok": false, "error": "Provide at least one relative file path or capture to attach." });
+                }
+                let resolved_proj = if !paths.is_empty() {
+                    match self.resolve_project_id(req_proj) {
+                        Ok((pid, pname)) => {
+                            let folder = self
+                                .projects
+                                .get(&pid)
+                                .map(|p| PathBuf::from(&p.folder))
+                                .unwrap_or_default();
+                            Ok(Some((folder, pname)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(None)
+                };
+                let (folder_opt, pname_opt, early_err) = match resolved_proj {
+                    Ok(Some((f, n))) => (Some(f), Some(n), None),
+                    Ok(None) => (None, None, None),
+                    Err(e) => (None, None, Some(e)),
+                };
+                if let Some(e) = early_err {
+                    if capture_paths.is_empty() && !include_studio {
+                        return json!({ "ok": false, "error": e });
+                    }
                 }
                 let res = tokio::task::spawn_blocking(move || {
-                    read_project_files_for_attachment(&folder, &pname, &paths)
+                    let mut items: Vec<Value> = Vec::new();
+                    let mut errors: Vec<String> = Vec::new();
+                    let mut proj_label = pname_opt.unwrap_or_default();
+                    if let Some(folder) = folder_opt {
+                        match read_project_files_for_attachment(&folder, &proj_label, &paths) {
+                            Ok(v) => {
+                                if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
+                                    items.extend(arr.iter().cloned());
+                                }
+                                if let Some(errs) = v.get("errors").and_then(|x| x.as_array()) {
+                                    errors.extend(errs.iter().filter_map(|x| x.as_str().map(str::to_string)));
+                                }
+                                if proj_label.is_empty() {
+                                    proj_label = v["project"].as_str().unwrap_or("").to_string();
+                                }
+                            }
+                            Err(e) => errors.push(e.to_string()),
+                        }
+                    }
+                    if !capture_paths.is_empty() {
+                        let (cap_items, cap_errs) = read_capture_files_for_attachment(&capture_paths);
+                        items.extend(cap_items);
+                        errors.extend(cap_errs);
+                    }
+                    if include_studio {
+                        match collect_latest_studio_media() {
+                            Ok(sm) => {
+                                if let Some(data) = sm["data"].as_str().filter(|s| !s.is_empty()) {
+                                    items.push(json!({
+                                        "path": sm["filename"].as_str().unwrap_or("studio-media"),
+                                        "filename": sm["filename"].as_str().unwrap_or("studio-media"),
+                                        "mimeType": sm["mimeType"].as_str().unwrap_or("image/png"),
+                                        "size": sm["size"].as_u64().unwrap_or(0),
+                                        "data": data,
+                                    }));
+                                }
+                            }
+                            Err(e) => errors.push(e.to_string()),
+                        }
+                    }
+                    items.truncate(6);
+                    if items.is_empty() {
+                        bail!(
+                            "No files could be prepared for attachment ({})",
+                            errors.join("; ")
+                        );
+                    }
+                    Ok(json!({
+                        "ok": true,
+                        "project": proj_label,
+                        "items": items,
+                        "errors": errors,
+                    }))
                 })
                 .await
                 .unwrap_or_else(|e| Err(anyhow!("Attachment read task failed: {e}")));
@@ -3418,6 +3511,59 @@ impl LocalMcpBridge {
             }
             _ => json!({ "ok": false, "error": format!("Unknown message type: {kind}") }),
         }
+    }
+}
+
+async fn handle_ack_pending_attachments_unlocked(client: reqwest::Client, msg: Value) -> Value {
+    let req_port = msg.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    let req_proj = msg
+        .get("project")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let clear_all = msg.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ids: Vec<u64> = msg
+        .get("ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
+        .unwrap_or_default();
+    if !clear_all && ids.is_empty() {
+        return json!({ "ok": true, "removed": 0 });
+    }
+    let records = LocalMcpBridge::list_live_admin_records();
+    let target = if req_port > 0 {
+        records.into_iter().find(|r| r.port == req_port)
+    } else if !req_proj.is_empty() {
+        records.into_iter().find(|r| {
+            Path::new(&r.project)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(&req_proj))
+        })
+    } else if records.len() == 1 {
+        records.into_iter().next()
+    } else {
+        None
+    };
+    let Some(rec) = target else {
+        return json!({ "ok": false, "error": "No matching live rebound-mcp server for attachment ack." });
+    };
+    let url = loopback_url(rec.port, "/api/attachments/ack");
+    match client
+        .post(&url)
+        .header("X-Easy-Mcp-Admin", &rec.admin)
+        .json(&json!({ "ids": ids, "all": clear_all }))
+        .timeout(Duration::from_millis(1200))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<Value>()
+            .await
+            .unwrap_or_else(|_| json!({ "ok": true, "removed": ids.len() })),
+        Ok(resp) => json!({ "ok": false, "error": format!("Ack HTTP {}", resp.status()) }),
+        Err(e) => json!({ "ok": false, "error": e.to_string() }),
     }
 }
 
@@ -4812,6 +4958,92 @@ fn collect_latest_media_in_dirs(dirs: &[PathBuf]) -> Result<Value> {
         "path": path.to_string_lossy(),
         "data": base64_encode(&bytes),
     }))
+}
+
+/// Validates and resolves capture filenames strictly inside `captures_dir()` for native CDP attachment.
+fn resolve_capture_attachment_paths(capture_names: &[String]) -> (Vec<String>, Vec<String>) {
+    let cap_root = crate::config::captures_dir();
+    resolve_capture_attachment_paths_in(&cap_root, capture_names)
+}
+
+fn resolve_capture_attachment_paths_in(
+    cap_root: &Path,
+    capture_names: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut abs_paths: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for raw in capture_names.iter().take(6) {
+        let name = raw.trim();
+        let Some(full) = crate::scene::resolve_capture_file(cap_root, name) else {
+            errors.push(format!("{raw}: capture not found or invalid"));
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&full) else {
+            errors.push(format!("{name}: cannot read metadata"));
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > 64 * 1024 * 1024 {
+            errors.push(format!("{name}: invalid capture size"));
+            continue;
+        }
+        let path_str = full.to_string_lossy().to_string();
+        let clean = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str).to_string();
+        abs_paths.push(clean);
+    }
+    (abs_paths, errors)
+}
+
+fn read_capture_files_for_attachment(capture_names: &[String]) -> (Vec<Value>, Vec<String>) {
+    let cap_root = crate::config::captures_dir();
+    read_capture_files_for_attachment_in(&cap_root, capture_names)
+}
+
+fn read_capture_files_for_attachment_in(
+    cap_root: &Path,
+    capture_names: &[String],
+) -> (Vec<Value>, Vec<String>) {
+    let mut items: Vec<Value> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for raw in capture_names.iter().take(6) {
+        let name = raw.trim();
+        let Some(full) = crate::scene::resolve_capture_file(cap_root, name) else {
+            errors.push(format!("{raw}: capture not found or invalid"));
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&full) else {
+            errors.push(format!("{name}: cannot read metadata"));
+            continue;
+        };
+        let len = meta.len();
+        if len == 0 || len > 32 * 1024 * 1024 {
+            errors.push(format!("{name}: invalid capture size"));
+            continue;
+        }
+        match fs::read(&full) {
+            Ok(bytes) => {
+                let ext = full
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let mime = attachment_mime_from_ext(&ext);
+                let fname = full
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("capture.png")
+                    .to_string();
+                items.push(json!({
+                    "path": fname,
+                    "filename": fname,
+                    "mimeType": mime,
+                    "size": len,
+                    "data": base64_encode(&bytes),
+                }));
+            }
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+    (items, errors)
 }
 
 fn collect_latest_studio_media() -> Result<Value> {
@@ -7175,6 +7407,17 @@ async fn run_cdp_bridge_loop(
                                                     .collect()
                                             })
                                             .unwrap_or_default();
+                                        let capture_paths: Vec<String> = msg
+                                            .get("capturePaths")
+                                            .and_then(|v| v.as_array())
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                                                    .filter(|s| !s.is_empty())
+                                                    .take(6)
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
                                         let b_clone = bridge.clone();
                                         let atx = attach_ready_tx.clone();
                                         let sid_owned = ev_sid.clone();
@@ -7205,6 +7448,11 @@ async fn run_cdp_bridge_loop(
                                                         Err(e) => warns.push(e.to_string()),
                                                     }
                                                 }
+                                                if !capture_paths.is_empty() {
+                                                    let (cap_abs, cap_errs) = resolve_capture_attachment_paths(&capture_paths);
+                                                    files.extend(cap_abs);
+                                                    warns.extend(cap_errs);
+                                                }
                                                 if include_studio {
                                                     if let Ok(sm) = collect_latest_studio_media() {
                                                         if let Some(p) = sm["path"].as_str().filter(|s| !s.is_empty()) {
@@ -7215,6 +7463,7 @@ async fn run_cdp_bridge_loop(
                                                         warns.push("No recent Studio media found.".to_string());
                                                     }
                                                 }
+                                                files.truncate(6);
                                                 (files, warns)
                                             })
                                             .await
@@ -7233,6 +7482,8 @@ async fn run_cdp_bridge_loop(
                                         let msg_kind = msg.get("type").and_then(|t| t.as_str()).unwrap_or("");
                                         let resp = if msg_kind == "GET_AUTOCONTINUE_GROUND_TRUTH" {
                                             handle_ground_truth_unlocked(gt_c).await
+                                        } else if msg_kind == "ACK_PENDING_ATTACHMENTS" {
+                                            handle_ack_pending_attachments_unlocked(gt_c, msg).await
                                         } else if msg_kind == "EXECUTE_CALLS" {
                                             execute_calls_concurrent(b, ev_sid.clone(), msg).await
                                         } else {
@@ -8551,6 +8802,45 @@ mod tests {
         assert!(!tmp.join("locked").exists());
 
         let _ = fs::remove_dir_all(crate::history::hist_dir(&tmp));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn capture_attachment_helpers_confine_to_captures_dir() {
+        let tmp = std::env::temp_dir().join(format!("rebound-cap-att-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let png_bytes = crate::mcp_hub::decode_base64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        )
+        .unwrap();
+        fs::write(tmp.join("vm_shot_1.png"), &png_bytes).unwrap();
+        fs::write(tmp.join("empty.png"), b"").unwrap();
+        fs::write(tmp.join("notes.txt"), b"not an image").unwrap();
+
+        let (abs, errs) = resolve_capture_attachment_paths_in(
+            &tmp,
+            &[
+                "vm_shot_1.png".to_string(),
+                "../escape.png".to_string(),
+                "notes.txt".to_string(),
+                "empty.png".to_string(),
+            ],
+        );
+        assert_eq!(abs.len(), 1);
+        assert!(abs[0].ends_with("vm_shot_1.png"));
+        assert_eq!(errs.len(), 3);
+
+        let (items, read_errs) = read_capture_files_for_attachment_in(
+            &tmp,
+            &["vm_shot_1.png".to_string(), "../escape.png".to_string()],
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["filename"].as_str(), Some("vm_shot_1.png"));
+        assert_eq!(items[0]["mimeType"].as_str(), Some("image/png"));
+        assert!(!items[0]["data"].as_str().unwrap_or("").is_empty());
+        assert_eq!(read_errs.len(), 1);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

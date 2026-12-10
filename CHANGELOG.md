@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.35.0] - 2026-12-10 — Gemini Web Auto-Attach (MCP Media Queue + [REBOUND_ATTACH]) & Media Extraction ([REBOUND_EXTRACT])
+
+### Added & Fixed
+
+**Plain** :
+- **Automatic file & screenshot attachment on Gemini Web**: web AI clients that ignore base64 images returned over MCP (such as Gemini Web) can now truly see local project images, PDFs, audio, video, and `virtual_mouse` / external MCP captures automatically while Auto mode is enabled. Whenever `read_file`, `virtual_mouse(action="screenshot")`, or `ext_call` returns multimodal media, `rebound-mcp` queues it per server and Auto uploads it directly into the Gemini Web chat composer (or on explicit `[REBOUND_ATTACH: file.png, @latest-capture]` directives) via native CDP `DOM.setFileInputFiles` with automatic paste/drag-and-drop fallback, loop protection, and per-tab project isolation.
+- **Generated media extraction on Gemini Web**: Auto now recognizes `[REBOUND_EXTRACT]` / `[REBOUND_EXTRACT: folder/name.png]` (and adds a 1-click **Extract media** button in the Gemini Web drawer) to pull generated images, SVGs, audio, and video from the latest Gemini Web response directly into the connected project folder with full path confinement, write-rule enforcement, and `undo_change` history support.
+- **Multi-Studio header & topbar layout polish**: hid the wide `"Idle"` / `"En attente"` pill in Multi-Studio tile headers when idle (keeping the status dot tooltip and showing the pill only during live activity or errors), fixed the `🗺 1/4` plan pill overlapping the project name/port via strict `overflow: hidden` + responsive port/progress compaction on narrow tiles, and moved the `Solo | Multi` switch outside the scrollable `.studio-topbar-gauche` container so `"Multi"` is never clipped.
+
+**Technical** :
+- `rust/src/{mcp.rs,tools.rs,virtual_mouse.rs,mcp_hub.rs,server.rs}`: added `PendingAttachment` queue in `SessionHub` (15-min TTL, deduplicated, capped at 16) with `enqueue_attachment`, `list_pending_attachments`, and `ack_pending_attachments`; auto-enqueued multimodal outputs from `read_file`, `virtual_mouse(screenshot)`, and `ext_call`; exposed `pendingAttachments` in `GET /api/dashboard` and added admin endpoint `POST /api/attachments/ack`.
+- `rust/src/aistudio.rs`: relayed per-server `pendingAttachments` in `fetch_autocontinue_ground_truth`, added `resolve_capture_attachment_paths` / `read_capture_files_for_attachment` strictly confined to `captures_dir()`, extended `CDP_ATTACH_FILES` and `READ_PROJECT_FILES_FOR_ATTACH` with `capturePaths`, and added `ACK_PENDING_ATTACHMENTS`.
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: added `parseAttachDirectives`, `parseExtractDirectives`, `collectPendingAttachments`, `extractMediaFromTurnDom`, hybrid CDP + `DataTransfer` (`paste`/`drop`/`file-input`) `attachFiles`, auto-attach toggle + **Extract media** button in the Gemini Web cockpit, loop guards (`consumedAttachmentIds`, `attachedTurnKeys`, `extractedTurnKeys`), and full JS + Rust unit tests.
+
 ## [3.34.1] - 2026-12-10 — SuperMatt Hardening, AI Studio Click/Overlay Fix, Multi-Studio Capture Fix & Architecture Cleanup
 
 ### Added & Fixed

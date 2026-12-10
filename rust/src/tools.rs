@@ -1699,12 +1699,24 @@ async fn execute_single_tool(
             if let Some(mime) = image_mime_for_path(&abs) {
                 let bytes = fs::read(&abs).with_context(|| format!("Failed to read {p}"))?;
                 let text = attach_image(&rel, mime, &bytes, rules.image_max_bytes, out_images)?;
+                if !rel.starts_with('@') && !Path::new(&rel).is_absolute() {
+                    ctx.hub
+                        .lock()
+                        .unwrap()
+                        .enqueue_attachment("project", &rel, mime, "read_file", session_id);
+                }
                 let warn = read_rule_warning(&rules, &rel, &abs);
                 return Ok(with_hook_note(format!("{text}{warn}\n"), hook_note));
             }
             if let Some(mime) = multimodal_media_mime_for_path(&abs) {
                 let bytes = fs::read(&abs).with_context(|| format!("Failed to read {p}"))?;
                 let text = attach_media(&rel, mime, &bytes, rules.image_max_bytes, out_images)?;
+                if !rel.starts_with('@') && !Path::new(&rel).is_absolute() {
+                    ctx.hub
+                        .lock()
+                        .unwrap()
+                        .enqueue_attachment("project", &rel, mime, "read_file", session_id);
+                }
                 let warn = read_rule_warning(&rules, &rel, &abs);
                 return Ok(with_hook_note(format!("{text}{warn}\n"), hook_note));
             }
@@ -3393,6 +3405,13 @@ async fn execute_single_tool(
             if !out.images.is_empty() {
                 out_images.extend(out.images);
             }
+            if !out.saved_captures.is_empty() {
+                let mut hub = ctx.hub.lock().unwrap();
+                let tool_tag = format!("ext_call:{server_name}/{tool_name}");
+                for (fname, mime) in out.saved_captures {
+                    hub.enqueue_attachment("capture", &fname, &mime, &tool_tag, session_id);
+                }
+            }
             Ok(with_hook_note(out.text, hook_note))
         }
         "virtual_mouse" => {
@@ -3423,6 +3442,12 @@ async fn execute_single_tool(
             .await?;
             if !out.images.is_empty() {
                 out_images.extend(out.images);
+            }
+            if !out.saved_captures.is_empty() {
+                let mut hub = ctx.hub.lock().unwrap();
+                for (fname, mime) in out.saved_captures {
+                    hub.enqueue_attachment("capture", &fname, &mime, "virtual_mouse", session_id);
+                }
             }
             Ok(with_hook_note(out.text, hook_note))
         }

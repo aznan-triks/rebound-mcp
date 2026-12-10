@@ -13,11 +13,13 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.34.1';
+  const AUTOCONTINUE_VERSION = '3.35.0';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
     autoAllow: true, // Auto-accept Allow / Autoriser tool permission prompts while enabled
+    autoAttach: true, // Auto-attach MCP-queued media & [REBOUND_ATTACH: ...] files into the chat
+    autoExtract: true, // Auto-extract generated media on [REBOUND_EXTRACT...] directives
     continueMode: 'until_done', // 'until_done' (default: continue until explicit done or user question) | 'cues_only'
     promptPreset: 'general', // 'general' (neutral default) | 'dev' (tests/verification/commit)
     maxConsecutive: 8,
@@ -262,7 +264,116 @@
     return String(text || '')
       .replace(/```[\s\S]*?```/g, ' ')
       .replace(/`[^`\n]*`/g, ' ')
-      .replace(/[\u00ab"']\s*\[REBOUND_(?:DONE|ASK|CONTINUE|WAIT(?::[^\]]*)?)\]\s*[\u00bb"']/gi, ' ');
+      .replace(/[\u00ab"']\s*\[REBOUND_(?:DONE|ASK|CONTINUE|WAIT(?::[^\]]*)?|ATTACH(?::[^\]]*)?|EXTRACT(?::[^\]]*)?)\]\s*[\u00bb"']/gi, ' ');
+  }
+
+  function parseAttachDirectives(text) {
+    const raw = String(text || '');
+    if (!raw.trim()) return null;
+    const unquotedTail = stripQuotedProtocolTags(raw).slice(-2400);
+    const re = /\[REBOUND_ATTACH\s*:\s*([^\]]+)\]/gi;
+    const paths = [];
+    const seen = new Set();
+    let includeLatestStudioMedia = false;
+    let m;
+    while ((m = re.exec(unquotedTail)) !== null) {
+      const inner = String(m[1] || '');
+      const parts = inner.split(/[,;|\n]+/);
+      for (const part of parts) {
+        const cleaned = part.trim().replace(/^["'`\u00ab]+|["'`\u00bb]+$/g, '').trim();
+        if (!cleaned) continue;
+        const low = cleaned.toLowerCase();
+        if (low === '@latest-capture' || low === '@latest' || low === 'latest-capture' || low === 'studio-media') {
+          includeLatestStudioMedia = true;
+          continue;
+        }
+        const norm = cleaned.replace(/\\/g, '/').replace(/^\/+/, '');
+        if (!norm || seen.has(norm.toLowerCase())) continue;
+        seen.add(norm.toLowerCase());
+        paths.push(norm);
+        if (paths.length >= 6) break;
+      }
+      if (paths.length >= 6) break;
+    }
+    if (!paths.length && !includeLatestStudioMedia) return null;
+    return { paths, includeLatestStudioMedia };
+  }
+
+  function parseExtractDirectives(text) {
+    const raw = String(text || '');
+    if (!raw.trim()) return null;
+    const unquotedTail = stripQuotedProtocolTags(raw).slice(-2400);
+    const m = unquotedTail.match(/\[REBOUND_EXTRACT(?:\s*:\s*([^\]]*))?\]/i);
+    if (!m) return null;
+    const rawTarget = String(m[1] || '').trim().replace(/^["'`\u00ab]+|["'`\u00bb]+$/g, '').trim();
+    if (!rawTarget) {
+      return { outputDir: 'gemini-media', filenamePrefix: 'gemini-asset' };
+    }
+    const norm = rawTarget.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!norm) {
+      return { outputDir: 'gemini-media', filenamePrefix: 'gemini-asset' };
+    }
+    const segs = norm.split('/').filter(Boolean);
+    const last = segs[segs.length - 1] || '';
+    if (/\.(?:png|jpe?g|webp|gif|svg|wav|mp3|ogg|mp4|webm)$/i.test(last)) {
+      const stem = last.replace(/\.[^.]+$/, '') || 'gemini-asset';
+      const dir = segs.length > 1 ? segs.slice(0, -1).join('/') : 'gemini-media';
+      return { outputDir: dir, filenamePrefix: stem };
+    }
+    return { outputDir: norm, filenamePrefix: 'gemini-asset' };
+  }
+
+  function collectPendingAttachments(groundTruth, consumedIds) {
+    const empty = { projectPaths: [], capturePaths: [], ids: [], labels: [] };
+    if (!groundTruth || groundTruth.scopeMatched === false) return empty;
+    const list = Array.isArray(groundTruth.pendingAttachments) ? groundTruth.pendingAttachments : [];
+    if (!list.length) return empty;
+    const consumed = consumedIds instanceof Set
+      ? consumedIds
+      : new Set(Array.isArray(consumedIds) ? consumedIds : []);
+    const projectPaths = [];
+    const capturePaths = [];
+    const ids = [];
+    const labels = [];
+    const seenKeys = new Set();
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const id = Number(item.id || 0);
+      if (id > 0 && consumed.has(id)) continue;
+      const kind = item.kind === 'capture' ? 'capture' : 'project';
+      const p = String(item.path || '').trim();
+      if (!p) continue;
+      const key = `${kind}:${p.toLowerCase()}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      if (kind === 'capture') {
+        capturePaths.push(p);
+      } else {
+        projectPaths.push(p);
+      }
+      if (id > 0) ids.push(id);
+      labels.push(p);
+      if (projectPaths.length + capturePaths.length >= 6) break;
+    }
+    return { projectPaths, capturePaths, ids, labels };
+  }
+
+  function buildAttachmentFollowUpPrompt(labels, opts) {
+    const list = Array.isArray(labels) ? labels.filter(Boolean) : [];
+    const isFrench = Boolean(opts && opts.isFrench);
+    const joined = list.length ? list.join(', ') : (isFrench ? 'le(s) fichier(s)' : 'the requested file(s)');
+    return isFrench
+      ? `Rebound Auto a joint directement dans cette conversation : ${joined}. Inspecte visuellement la pi\u00e8ce jointe et poursuis la t\u00e2che en cours. Termine par [REBOUND_DONE] d\u00e8s que tout est fini (ou [REBOUND_ASK] si tu attends un choix humain).`
+      : `Rebound Auto attached directly to this chat: ${joined}. Visually inspect the attachment(s) and continue the current task. End with [REBOUND_DONE] when finished (or [REBOUND_ASK] if waiting for human input).`;
+  }
+
+  function buildExtractionFollowUpPrompt(savedFiles, opts) {
+    const list = Array.isArray(savedFiles) ? savedFiles.filter(Boolean) : [];
+    const isFrench = Boolean(opts && opts.isFrench);
+    const joined = list.length ? list.join(', ') : (isFrench ? 'les m\u00e9dias g\u00e9n\u00e9r\u00e9s' : 'the generated media');
+    return isFrench
+      ? `Rebound Auto a extrait et enregistr\u00e9 les m\u00e9dias g\u00e9n\u00e9r\u00e9s dans le projet : ${joined}. Poursuis les \u00e9tapes restantes ou termine par [REBOUND_DONE].`
+      : `Rebound Auto extracted and saved the generated media into the project: ${joined}. Continue remaining steps or end with [REBOUND_DONE].`;
   }
 
   function parseWaitDirective(text) {
@@ -562,10 +673,60 @@
     const explicitDone = hasExplicitCompletionCue(text);
     const continueMode = String(hist.continueMode || DEFAULT_CONFIG.continueMode).toLowerCase();
     const waitDirective = parseWaitDirective(text);
+    const attachDir = hist.autoAttach !== false && !hist.alreadyAttachedTurn ? parseAttachDirectives(text) : null;
+    const extractDir = hist.autoExtract !== false && !hist.alreadyExtractedTurn ? parseExtractDirectives(text) : null;
+    const queuedAttach = hist.autoAttach !== false && !hist.alreadyAttachedTurn
+      ? collectPendingAttachments(gt, hist.consumedAttachmentIds)
+      : { projectPaths: [], capturePaths: [], ids: [], labels: [] };
 
     // Deterministic protocol tags always take precedence over heuristic continue cues & confirm buttons.
     if (explicitAskTag) {
       return { state: 'done', action: 'stop', reason: 'needs_user_input' };
+    }
+    if (extractDir) {
+      const doneAfter = Boolean(
+        (explicitDoneTag && !unclosedFence && !waitDirective && !attachDir) ||
+        (explicitDone && !explicitContinue && !unclosedFence && !openChecklist && !waitDirective && !attachDir)
+      );
+      return {
+        state: 'needs_extract',
+        action: 'extract_media',
+        reason: 'protocol_extract',
+        extractDir,
+        doneAfter,
+      };
+    }
+    const hasAutoAttachWork = Boolean(
+      attachDir ||
+      (queuedAttach.ids.length > 0 && !explicitDoneTag)
+    );
+    if (hasAutoAttachWork) {
+      const mergedPaths = [];
+      const seenP = new Set();
+      for (const p of [...(attachDir ? attachDir.paths : []), ...queuedAttach.projectPaths]) {
+        const k = p.toLowerCase();
+        if (!seenP.has(k) && mergedPaths.length < 6) {
+          seenP.add(k);
+          mergedPaths.push(p);
+        }
+      }
+      const capturePaths = queuedAttach.capturePaths.slice(0, Math.max(0, 6 - mergedPaths.length));
+      const includeLatestStudioMedia = Boolean(attachDir && attachDir.includeLatestStudioMedia);
+      const attachLabels = [
+        ...mergedPaths,
+        ...capturePaths,
+        ...(includeLatestStudioMedia ? ['latest Studio capture'] : []),
+      ];
+      return withDelay({
+        state: 'needs_attach',
+        action: 'attach_and_send',
+        reason: attachDir ? 'protocol_attach' : 'mcp_auto_attach',
+        attachPaths: mergedPaths,
+        capturePaths,
+        includeLatestStudioMedia,
+        attachmentIds: queuedAttach.ids,
+        attachLabels,
+      });
     }
     if (explicitDoneTag && !unclosedFence && !waitDirective) {
       return { state: 'done', action: 'stop', reason: 'explicit_completion' };
@@ -665,6 +826,7 @@
       activeCalls: 0,
       pendingAccessCount: 0,
       pendingAccessSummary: '',
+      pendingAttachments: [],
       hasPlan: false,
       totalSteps: 0,
       doneSteps: 0,
@@ -700,6 +862,7 @@
       activeCalls: Number(srv.activeCalls || 0),
       pendingAccessCount: Number(srv.pendingAccessCount || 0),
       pendingAccessSummary: String(srv.pendingAccessSummary || ''),
+      pendingAttachments: Array.isArray(srv.pendingAttachments) ? srv.pendingAttachments : [],
       hasPlan: Boolean(srv.hasPlan),
       totalSteps: Number(srv.totalSteps || 0),
       doneSteps: Number(srv.doneSteps || 0),
@@ -852,6 +1015,196 @@
       }
     }
     return null;
+  }
+
+  function extForMediaMime(mime) {
+    const m = String(mime || '').split(';')[0].trim().toLowerCase();
+    const map = {
+      'image/png': 'png',
+      'image/jpeg': 'jpg',
+      'image/jpg': 'jpg',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'image/svg+xml': 'svg',
+      'audio/wav': 'wav',
+      'audio/x-wav': 'wav',
+      'audio/mpeg': 'mp3',
+      'audio/ogg': 'ogg',
+      'video/mp4': 'mp4',
+      'video/webm': 'webm',
+      'application/pdf': 'pdf',
+    };
+    return map[m] || 'bin';
+  }
+
+  function base64ToFile(item) {
+    const mime = String((item && item.mimeType) || 'application/octet-stream');
+    const name = String((item && item.filename) || `attachment.${extForMediaMime(mime)}`);
+    const bin = atob(String((item && item.data) || ''));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new File([bytes], name, { type: mime });
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      if (typeof FileReader !== 'function') {
+        reject(new Error('FileReader unavailable'));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || '');
+        const idx = res.indexOf(',');
+        resolve(idx >= 0 ? res.slice(idx + 1) : '');
+      };
+      reader.onerror = () => reject(reader.error || new Error('FileReader error'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function extractMediaFromTurnDom(turnEl, opts) {
+    if (!turnEl || typeof turnEl.querySelectorAll !== 'function') return [];
+    const prefix = String((opts && opts.filenamePrefix) || 'gemini-asset')
+      .replace(/[^a-zA-Z0-9_-]+/g, '-')
+      .replace(/^-|-$/g, '') || 'gemini-asset';
+    const items = [];
+    const seenUrls = new Set();
+    let seq = 1;
+
+    const pushFromSrc = async (src, fallbackMime, kind, imgEl) => {
+      const s = String(src || '').trim();
+      if (!s || seenUrls.has(s)) return;
+      seenUrls.add(s);
+      if (s.startsWith('data:')) {
+        const m = s.match(/^data:([^;,]+)(?:;charset=[^;,]+)?;base64,([\s\S]+)$/i);
+        if (!m) return;
+        const mimeType = m[1].toLowerCase();
+        items.push({
+          kind,
+          mimeType,
+          filename: `${prefix}-${seq++}.${extForMediaMime(mimeType)}`,
+          data: m[2].replace(/\s+/g, ''),
+        });
+        return;
+      }
+      if (typeof fetch === 'function') {
+        try {
+          const resp = await fetch(s, { credentials: 'include' });
+          if (resp.ok) {
+            const blob = await resp.blob();
+            if (blob && blob.size > 0 && blob.size <= 48 * 1024 * 1024) {
+              const mimeType = (blob.type || fallbackMime || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+              const data = await blobToBase64(blob);
+              if (data) {
+                items.push({
+                  kind,
+                  mimeType,
+                  filename: `${prefix}-${seq++}.${extForMediaMime(mimeType)}`,
+                  data,
+                });
+                return;
+              }
+            }
+          }
+        } catch {
+          // fall through to canvas fallback for loaded images
+        }
+      }
+      if (imgEl && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        try {
+          const w = Number(imgEl.naturalWidth || imgEl.width || 0);
+          const h = Number(imgEl.naturalHeight || imgEl.height || 0);
+          if (w >= 64 && h >= 64) {
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const ctx2d = canvas.getContext && canvas.getContext('2d');
+            if (ctx2d) {
+              ctx2d.drawImage(imgEl, 0, 0);
+              const dataUrl = canvas.toDataURL('image/png');
+              const m = dataUrl.match(/^data:([^;,]+);base64,([\s\S]+)$/i);
+              if (m) {
+                items.push({
+                  kind,
+                  mimeType: m[1].toLowerCase(),
+                  filename: `${prefix}-${seq++}.png`,
+                  data: m[2],
+                });
+              }
+            }
+          }
+        } catch {
+          // tainted cross-origin canvas; skip
+        }
+      }
+    };
+
+    const imgs = [...turnEl.querySelectorAll('img')].filter(img => {
+      if (img.closest && img.closest('#rebound-autocontinue-host, model-thoughts, .thoughts-container, .thought-panel, bard-avatar, message-actions')) {
+        return false;
+      }
+      const cls = String(img.className || '');
+      const alt = String(img.getAttribute && img.getAttribute('alt') || '');
+      if (/\b(?:avatar|profile-pic|user-icon|favicon)\b/i.test(`${cls} ${alt}`)) return false;
+      const w = Number(img.naturalWidth || img.width || 0);
+      const h = Number(img.naturalHeight || img.height || 0);
+      if (w > 0 && w < 64 && h > 0 && h < 64) return false;
+      return Boolean(img.currentSrc || img.src);
+    });
+    for (const img of imgs) {
+      await pushFromSrc(img.currentSrc || img.src, 'image/png', 'image', img);
+    }
+
+    const svgs = [...turnEl.querySelectorAll('svg')].filter(svg => {
+      if (svg.closest && svg.closest('#rebound-autocontinue-host, button, mat-icon, model-thoughts, .thoughts-container, message-actions')) {
+        return false;
+      }
+      const rect = typeof svg.getBoundingClientRect === 'function' ? svg.getBoundingClientRect() : { width: 0, height: 0 };
+      return rect.width >= 96 || rect.height >= 96;
+    });
+    for (const svg of svgs) {
+      try {
+        const markup = svg.outerHTML || '';
+        if (markup.length < 120) continue;
+        let b64 = '';
+        if (typeof TextEncoder === 'function' && typeof btoa === 'function') {
+          const bytes = new TextEncoder().encode(markup);
+          let bin = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+          }
+          b64 = btoa(bin);
+        } else if (typeof Buffer !== 'undefined') {
+          b64 = Buffer.from(markup, 'utf8').toString('base64');
+        }
+        if (b64) {
+          items.push({
+            kind: 'svg',
+            mimeType: 'image/svg+xml',
+            filename: `${prefix}-${seq++}.svg`,
+            data: b64,
+          });
+        }
+      } catch {
+        // ignore invalid svg
+      }
+    }
+
+    const audios = [...turnEl.querySelectorAll('audio, audio source')];
+    for (const a of audios) {
+      const src = a.currentSrc || a.src || (a.getAttribute && a.getAttribute('src')) || '';
+      if (src) await pushFromSrc(src, 'audio/wav', 'audio', null);
+    }
+
+    const videos = [...turnEl.querySelectorAll('video, video source')];
+    for (const v of videos) {
+      const src = v.currentSrc || v.src || (v.getAttribute && v.getAttribute('src')) || '';
+      if (src) await pushFromSrc(src, 'video/mp4', 'video', null);
+    }
+
+    return items;
   }
 
   function bgSleep(ms) {
@@ -1352,6 +1705,74 @@
       }
       return null;
     },
+    async attachFiles(doc, items) {
+      const root = doc || document;
+      if (!Array.isArray(items) || !items.length) return { attached: 0, via: '' };
+      const composer = this.findComposer(root);
+      if (!composer) return { attached: 0, via: '', error: 'Chat composer not found' };
+      const files = items.map(base64ToFile);
+      const zone = (composer.closest && composer.closest('input-container, .input-area-container, .input-area, .bottom-container, form, footer'))
+        || (composer.parentElement && composer.parentElement.parentElement)
+        || composer.parentElement
+        || composer;
+      let changed = false;
+      const obs = typeof MutationObserver === 'function'
+        ? new MutationObserver(muts => {
+            if (muts.some(m => [...m.addedNodes].some(n => n && n.nodeType === 1))) changed = true;
+          })
+        : null;
+      if (obs) obs.observe(zone, { childList: true, subtree: true });
+      const makeDt = () => {
+        const dt = new DataTransfer();
+        files.forEach(f => dt.items.add(f));
+        return dt;
+      };
+      const ways = [
+        ['paste', () => {
+          if (typeof composer.focus === 'function') composer.focus();
+          composer.dispatchEvent(new ClipboardEvent('paste', { clipboardData: makeDt(), bubbles: true, cancelable: true }));
+        }],
+        ['drop', () => {
+          const dt = makeDt();
+          for (const type of ['dragenter', 'dragover', 'drop']) {
+            zone.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
+          }
+        }],
+        ['file-input', () => {
+          const allFi = [...root.querySelectorAll('input[type="file"]')];
+          const fi = allFi.find(i => !i.accept || i.accept === '*' || i.accept.includes('*/*'))
+            || allFi.find(i => !i.accept || /image|video|audio|pdf|text|\*/.test(i.accept))
+            || allFi[0];
+          if (!fi) return;
+          fi.files = makeDt().files;
+          fi.dispatchEvent(new Event('change', { bubbles: true }));
+        }],
+      ];
+      try {
+        for (const [via, run] of ways) {
+          changed = false;
+          try { run(); } catch { continue; }
+          const deadline = Date.now() + 3600;
+          while (Date.now() < deadline && !changed) {
+            await bgSleep(75);
+          }
+          if (changed) {
+            // Wait briefly for upload preview/spinner to settle before submitting
+            const settleEnd = Date.now() + 12000;
+            while (Date.now() < settleEnd) {
+              const spinner = zone.querySelector && zone.querySelector('mat-progress-spinner, mat-progress-bar, [aria-busy="true"]');
+              if (!spinner || !isVisible(spinner)) break;
+              await bgSleep(150);
+            }
+            await bgSleep(250);
+            return { attached: files.length, via };
+          }
+        }
+        return { attached: 0, via: '', error: 'Gemini composer did not accept synthetic file attachment.' };
+      } finally {
+        if (obs) obs.disconnect();
+      }
+    },
     async submitPrompt(doc, text, opts) {
       const root = doc || document;
       const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
@@ -1461,8 +1882,12 @@
       : 0;
     const shortState = s.status === 'allowing'
       ? 'Allow'
-      : s.status === 'generating'
-        ? 'Live'
+      : s.status === 'attaching'
+        ? 'Attach'
+        : s.status === 'extracting'
+          ? 'Extract'
+          : s.status === 'generating'
+            ? 'Live'
         : s.status === 'mcp_busy'
           ? 'Busy'
           : s.status === 'cooldown'
@@ -1516,6 +1941,8 @@
     const state = {
       enabled: false, // Always starts OFF per tab
       autoAllow: DEFAULT_CONFIG.autoAllow,
+      autoAttach: DEFAULT_CONFIG.autoAttach,
+      autoExtract: DEFAULT_CONFIG.autoExtract,
       continueMode: DEFAULT_CONFIG.continueMode,
       promptPreset: DEFAULT_CONFIG.promptPreset,
       maxConsecutive: DEFAULT_CONFIG.maxConsecutive,
@@ -1602,6 +2029,9 @@
     }
 
     const seenTurnKeys = new Set();
+    const consumedAttachmentIds = new Set();
+    const attachedTurnKeys = new Set();
+    const extractedTurnKeys = new Set();
     const clickedAllowButtons = new WeakMap();
     let lastProcessedEl = null;
     let lastProcessedRaw = '';
@@ -1693,6 +2123,8 @@
       state.composerDraftArmed = false;
       waitedTurnKey = '';
       state.previousTexts = [];
+      attachedTurnKeys.clear();
+      extractedTurnKeys.clear();
       snapshotCurrentTurns();
       stopNow('Paused: switched conversation', false);
       return false;
@@ -1864,8 +2296,12 @@
         compForSkip &&
         !isStaleAutoContinueText(getEditableText(compForSkip), '', state.lastSubmittedPrompt)
       );
+      const hasQueuedAttach = Boolean(
+        state.autoAttach &&
+        collectPendingAttachments(state.groundTruth, consumedAttachmentIds).ids.length > 0
+      );
 
-      // O(1) idle skip when nothing changed and no continue/confirm/retry control, busy MCP job, or armed draft is pending
+      // O(1) idle skip when nothing changed and no continue/confirm/retry control, busy MCP job, queued attachment, or armed draft is pending
       if (
         state.status !== 'mcp_busy' &&
         !continueBtn &&
@@ -1873,6 +2309,7 @@
         !retryBtn &&
         !errorText &&
         !hasArmedDraft &&
+        !hasQueuedAttach &&
         lastTurn === lastProcessedEl &&
         rawText === lastProcessedRaw
       ) {
@@ -1889,6 +2326,7 @@
         !retryBtn &&
         !errorText &&
         !hasArmedDraft &&
+        !hasQueuedAttach &&
         seenTurnKeys.has(turnKey)
       ) {
         lastProcessedEl = lastTurn;
@@ -1952,6 +2390,131 @@
         state.inFlight = false;
         render();
       }
+    }
+
+    function resolveActiveProjectName() {
+      const gt = state.groundTruth;
+      if (gt && gt.matchedProject) return String(gt.matchedProject).trim();
+      const projs = gt && Array.isArray(gt.projects) ? gt.projects : [];
+      if (projs.length === 1 && projs[0] && projs[0].name) return String(projs[0].name).trim();
+      return '';
+    }
+
+    async function attachViaBridgeOrDom(req) {
+      if (typeof window.__reboundCdpSend !== 'function') {
+        return { ok: false, attached: 0, error: 'Direct CDP bridge required for local file attachment.' };
+      }
+      const projName = String(req.project || resolveActiveProjectName() || '').trim();
+      const paths = Array.isArray(req.paths) ? req.paths : [];
+      const capturePaths = Array.isArray(req.capturePaths) ? req.capturePaths : [];
+      const includeLatestStudioMedia = Boolean(req.includeLatestStudioMedia);
+
+      // 1. Try native CDP DOM.setFileInputFiles first (zero base64 overhead, handles large videos/PDFs up to 64 MB)
+      try {
+        const composer = adapter.findComposer(document);
+        const zone = (composer && composer.closest && composer.closest('input-container, .input-area-container, .input-area, .bottom-container, form, footer'))
+          || (composer && composer.parentElement && composer.parentElement.parentElement)
+          || document.body;
+        let domMutated = false;
+        const obs = zone && typeof MutationObserver === 'function'
+          ? new MutationObserver(muts => {
+              if (muts.some(m => [...m.addedNodes].some(n => n && n.nodeType === 1))) domMutated = true;
+            })
+          : null;
+        if (obs) obs.observe(zone, { childList: true, subtree: true });
+        try {
+          const cdpResp = await window.__reboundCdpSend({
+            type: 'CDP_ATTACH_FILES',
+            project: projName,
+            paths,
+            capturePaths,
+            includeLatestStudioMedia,
+          });
+          if (cdpResp && cdpResp.ok && Number(cdpResp.attached || 0) > 0) {
+            const waitEnd = Date.now() + 2600;
+            while (Date.now() < waitEnd && !domMutated) {
+              await bgSleep(80);
+            }
+            if (domMutated) {
+              const settleEnd = Date.now() + 12000;
+              while (Date.now() < settleEnd) {
+                const spinner = zone && zone.querySelector && zone.querySelector('mat-progress-spinner, mat-progress-bar, [aria-busy="true"]');
+                if (!spinner || !isVisible(spinner)) break;
+                await bgSleep(150);
+              }
+              await bgSleep(220);
+              return { ok: true, attached: Number(cdpResp.attached), via: 'cdp-native', warnings: cdpResp.warnings || [] };
+            }
+          }
+        } finally {
+          if (obs) obs.disconnect();
+        }
+      } catch {
+        // fall through to DataTransfer paste/drop fallback
+      }
+
+      // 2. Fallback: read files via bridge and inject via paste / drag-and-drop into Gemini's composer
+      const readResp = await window.__reboundCdpSend({
+        type: 'READ_PROJECT_FILES_FOR_ATTACH',
+        project: projName,
+        paths,
+        capturePaths,
+        includeLatestStudioMedia,
+      });
+      if (!readResp || !readResp.ok || !Array.isArray(readResp.items) || !readResp.items.length) {
+        return {
+          ok: false,
+          attached: 0,
+          error: (readResp && readResp.error) || 'Failed to read files for attachment.',
+        };
+      }
+      if (typeof adapter.attachFiles !== 'function') {
+        return { ok: false, attached: 0, error: 'Site adapter does not support DOM file attachment.' };
+      }
+      const domRes = await adapter.attachFiles(document, readResp.items);
+      if (domRes && domRes.attached > 0) {
+        return { ok: true, attached: domRes.attached, via: domRes.via || 'dom', warnings: readResp.errors || [] };
+      }
+      return { ok: false, attached: 0, error: (domRes && domRes.error) || 'Failed to attach files to composer.' };
+    }
+
+    async function extractLatestTurnMedia(opts) {
+      if (typeof window.__reboundCdpSend !== 'function') {
+        return { ok: false, error: 'Direct CDP bridge required to save extracted media.' };
+      }
+      const o = opts || {};
+      const turns = adapter.findModelTurns(document);
+      const targetTurn = o.turnEl || (turns.length ? turns[turns.length - 1] : null);
+      if (!targetTurn) {
+        return { ok: false, error: 'No model response turn found.' };
+      }
+      const items = await extractMediaFromTurnDom(targetTurn, {
+        filenamePrefix: o.filenamePrefix || 'gemini-asset',
+      });
+      if (!items.length) {
+        return { ok: false, error: 'No generated image, SVG, audio, or video found in the latest response.' };
+      }
+      const projName = String(o.project || resolveActiveProjectName() || '').trim();
+      const outputDir = String(o.outputDir || 'gemini-media').trim() || 'gemini-media';
+      const resp = await window.__reboundCdpSend({
+        type: 'SAVE_GENERATED_MEDIA',
+        project: projName,
+        outputDir,
+        items,
+      });
+      if (resp && resp.ok) {
+        const savedList = Array.isArray(resp.saved)
+          ? resp.saved.map(s => s && (s.path || s.filename)).filter(Boolean)
+          : [];
+        return {
+          ok: true,
+          count: Number(resp.count || savedList.length || items.length),
+          project: resp.project || projName,
+          outputDir: resp.outputDir || outputDir,
+          savedPaths: savedList,
+        };
+      }
+      return { ok: false, error: (resp && resp.error) || 'Failed to save generated media.' };
     }
 
     async function actAfterSettle() {
@@ -2018,6 +2581,11 @@
         maxConsecutive: state.maxConsecutive,
         maxRetries: state.maxRetries,
         continueMode: state.continueMode,
+        autoAttach: state.autoAttach,
+        autoExtract: state.autoExtract,
+        alreadyAttachedTurn: attachedTurnKeys.has(turnKey),
+        alreadyExtractedTurn: extractedTurnKeys.has(turnKey),
+        consumedAttachmentIds,
         minDelaySec: state.minDelaySec,
         asyncWaitDefaultSec: state.asyncWaitDefaultSec,
         maxAsyncWaitSec: state.maxAsyncWaitSec,
@@ -2125,6 +2693,119 @@
 
       state.inFlight = true;
       try {
+        if (effectiveDecision.action === 'extract_media') {
+          extractedTurnKeys.add(turnKey);
+          state.status = 'extracting';
+          state.statusReason = 'Extracting generated media...';
+          render();
+          const exDir = effectiveDecision.extractDir || { outputDir: 'gemini-media', filenamePrefix: 'gemini-asset' };
+          const exRes = await extractLatestTurnMedia({
+            turnEl: lastTurn,
+            outputDir: exDir.outputDir,
+            filenamePrefix: exDir.filenamePrefix,
+          });
+          if (exRes && exRes.ok) {
+            addLog('extract', `Saved ${exRes.count} media -> ${exRes.outputDir}`, true);
+            if (effectiveDecision.doneAfter) {
+              lastProcessedEl = lastTurn;
+              lastProcessedRaw = rawText;
+              if (cleanText) seenTurnKeys.add(turnKey);
+              state.status = 'done';
+              state.statusReason = `Saved ${exRes.count} media -> ${exRes.outputDir}`;
+              state.consecutiveCount = 0;
+              state.consecutiveRetries = 0;
+              return;
+            }
+            const isFr = /\b(etape|suite|termine|fichier|image|enregistre|dossier|genere)\b/i.test(
+              cleanText.normalize ? cleanText.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : cleanText
+            );
+            const follow = buildExtractionFollowUpPrompt(exRes.savedPaths, { isFrench: isFr });
+            const merged = mergePromptWithComposerDraft(follow, rawComposerDraft, state.lastSubmittedPrompt);
+            const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
+            const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
+            if (sentOk) {
+              state.lastSubmittedPrompt = merged.text;
+              state.composerDraftArmed = false;
+              state.consecutiveCount += 1;
+              state.consecutiveRetries = 0;
+              state.lastActionAt = Date.now();
+              if (cleanText) {
+                state.previousTexts.push(cleanText);
+                if (state.previousTexts.length > 6) state.previousTexts.shift();
+                seenTurnKeys.add(turnKey);
+              }
+              lastProcessedEl = lastTurn;
+              lastProcessedRaw = rawText;
+              state.status = 'sent';
+              state.statusReason = `Extracted ${exRes.count} media & continued`;
+            }
+          } else {
+            addLog('extract', (exRes && exRes.error) || 'Media extraction failed', false);
+            if (effectiveDecision.doneAfter) {
+              lastProcessedEl = lastTurn;
+              lastProcessedRaw = rawText;
+              if (cleanText) seenTurnKeys.add(turnKey);
+              state.status = 'done';
+              state.statusReason = 'Turn complete (no media extracted)';
+            }
+          }
+          return;
+        }
+        if (effectiveDecision.action === 'attach_and_send') {
+          attachedTurnKeys.add(turnKey);
+          const attIds = Array.isArray(effectiveDecision.attachmentIds) ? effectiveDecision.attachmentIds : [];
+          for (const id of attIds) consumedAttachmentIds.add(id);
+          state.status = 'attaching';
+          state.statusReason = `Attaching ${(effectiveDecision.attachLabels || []).length || 1} file(s)...`;
+          render();
+          const attRes = await attachViaBridgeOrDom({
+            project: resolveActiveProjectName(),
+            paths: effectiveDecision.attachPaths || [],
+            capturePaths: effectiveDecision.capturePaths || [],
+            includeLatestStudioMedia: Boolean(effectiveDecision.includeLatestStudioMedia),
+          });
+          if (attIds.length && typeof window.__reboundCdpSend === 'function') {
+            window.__reboundCdpSend({
+              type: 'ACK_PENDING_ATTACHMENTS',
+              port: groundTruth && groundTruth.matchedPort ? groundTruth.matchedPort : 0,
+              project: resolveActiveProjectName(),
+              ids: attIds,
+            }).catch(() => {});
+          }
+          if (attRes && attRes.ok && attRes.attached > 0) {
+            const isFr = /\b(etape|suite|termine|fichier|image|capture|voir|regarde|analyse|continu)\b/i.test(
+              cleanText.normalize ? cleanText.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : cleanText
+            );
+            const basePrompt = buildAttachmentFollowUpPrompt(effectiveDecision.attachLabels || [], { isFrench: isFr });
+            const merged = mergePromptWithComposerDraft(basePrompt, rawComposerDraft, state.lastSubmittedPrompt);
+            const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
+            const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
+            if (sentOk) {
+              state.lastSubmittedPrompt = merged.text;
+              state.composerDraftArmed = false;
+              state.consecutiveCount += 1;
+              state.consecutiveRetries = 0;
+              state.lastActionAt = Date.now();
+              if (cleanText) {
+                state.previousTexts.push(cleanText);
+                if (state.previousTexts.length > 6) state.previousTexts.shift();
+                seenTurnKeys.add(turnKey);
+              }
+              lastProcessedEl = lastTurn;
+              lastProcessedRaw = rawText;
+              state.status = 'sent';
+              state.statusReason = `Attached ${attRes.attached} file(s) (${attRes.via})`;
+              addLog('attach', `Attached ${attRes.attached} file(s) via ${attRes.via}: ${(effectiveDecision.attachLabels || []).join(', ')}`, true);
+            } else {
+              stopNow((sendRes && sendRes.reason) || 'Attached files, but could not submit prompt', true);
+            }
+          } else {
+            addLog('attach', `Attach failed: ${(attRes && attRes.error) || 'unknown error'}`, false);
+            state.status = 'watching';
+            state.statusReason = 'Attach failed — watching';
+          }
+          return;
+        }
         if (effectiveDecision.action === 'click_retry' && retryBtn) {
           state.consecutiveRetries += 1;
           state.lastActionAt = Date.now();
@@ -2552,6 +3233,31 @@
       allowRow.append(allowLbl, allowCnt);
       ctrl.append(allowRow);
 
+      const attachRow = document.createElement('div');
+      attachRow.className = 'row';
+      const attachLbl = document.createElement('label');
+      attachLbl.style.display = 'inline-flex';
+      attachLbl.style.alignItems = 'center';
+      attachLbl.style.gap = '7px';
+      attachLbl.style.cursor = 'pointer';
+      const attachCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: state.autoAttach !== false });
+      attachCb.addEventListener('change', () => {
+        state.autoAttach = attachCb.checked;
+        addLog('info', state.autoAttach ? 'Auto-attach MCP files ON' : 'Auto-attach MCP files OFF', true);
+        if (state.enabled && state.autoAttach) evaluatePage().catch(() => {});
+        render();
+      });
+      const attachTxt = document.createElement('span');
+      attachTxt.className = 'muted';
+      attachTxt.textContent = 'Auto-attach MCP files & [REBOUND_ATTACH]';
+      attachLbl.append(attachCb, attachTxt);
+      const pendingAttCount = collectPendingAttachments(state.groundTruth, consumedAttachmentIds).ids.length;
+      const attachCnt = document.createElement('span');
+      attachCnt.className = 'muted';
+      attachCnt.textContent = pendingAttCount ? `${pendingAttCount} queued` : '';
+      attachRow.append(attachLbl, attachCnt);
+      ctrl.append(attachRow);
+
       const statusLine = document.createElement('div');
       statusLine.className = 'muted';
       statusLine.setAttribute('data-rebound-status-line', '1');
@@ -2861,7 +3567,26 @@
         state.harnessConfirmOpen = !state.harnessConfirmOpen;
         render();
       });
-      btnRow.append(bManual, bHarness, bReset);
+      const bExtract = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: 'btn sm',
+        textContent: 'Extract media',
+        title: 'Save generated images, SVGs, audio, or video from the latest response into your connected project folder',
+      });
+      bExtract.addEventListener('click', async () => {
+        bExtract.disabled = true;
+        try {
+          const exRes = await extractLatestTurnMedia({ outputDir: 'gemini-media', filenamePrefix: 'gemini-asset' });
+          if (exRes && exRes.ok) {
+            addLog('extract', `Saved ${exRes.count} media -> ${exRes.project}/${exRes.outputDir}`, true);
+          } else {
+            addLog('extract', (exRes && exRes.error) || 'No generated media found', false);
+          }
+        } finally {
+          bExtract.disabled = false;
+        }
+      });
+      btnRow.append(bManual, bExtract, bHarness, bReset);
       ctrl.append(btnRow);
 
       if (state.harnessConfirmOpen) {
@@ -3006,7 +3731,14 @@
       mountHost();
       gtTickCount++;
       if (gtTickCount % 5 === 0 && typeof window.__reboundCdpSend === 'function') {
-        fetchGroundTruth().then(gt => { if (gt) render(); });
+        fetchGroundTruth().then(gt => {
+          if (gt) {
+            render();
+            if (state.enabled && state.autoAttach && collectPendingAttachments(gt, consumedAttachmentIds).ids.length > 0) {
+              evaluatePage().catch(() => {});
+            }
+          }
+        });
       }
       if (state.enabled && location.href !== state.lastUrl) {
         evaluatePage().catch(() => {});
@@ -3061,6 +3793,12 @@
     hasBlockingUserQuestion,
     resolveScopedGroundTruth,
     parseWaitDirective,
+    parseAttachDirectives,
+    parseExtractDirectives,
+    collectPendingAttachments,
+    buildAttachmentFollowUpPrompt,
+    buildExtractionFollowUpPrompt,
+    extractMediaFromTurnDom,
     detectAsyncProcessWaitCue,
     isTransientErrorText,
     getChatConversationKey,

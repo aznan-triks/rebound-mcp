@@ -1353,8 +1353,107 @@ function freePort() {
         !appJsSrc.includes('/api/capture/${') &&
         appJsSrc.includes('/api/scene-capture?name=') &&
         appJsSrc.includes('function appliquerBadgeModeEditeur(') &&
-        appJsSrc.includes('function collecterHunksEditeur('),
+        appJsSrc.includes('function collecterHunksEditeur(') &&
+        appJsSrc.includes('refs.status.hidden = !showStatusPill') &&
+        fs.readFileSync(path.join(__dirname, 'interface', 'app.css'), 'utf8').includes('.multi-tile-status[hidden]'),
       JSON.stringify({ selGuardRes, clicked: !!fakeUnrelatedBtn.clicked, clickRes, cdpClickCount, domFallbackClicked })
+    );
+
+    // Gemini Web Auto-Attach (MCP queue + [REBOUND_ATTACH]) & Media Extraction ([REBOUND_EXTRACT])
+    const attParsed = AC.parseAttachDirectives(
+      'Regarde ```\n[REBOUND_ATTACH: ignored.png]\n``` et `[REBOUND_ATTACH: quoted.png]` puis [REBOUND_ATTACH: shots/ui.png, spec.pdf, shots/ui.png, @latest-capture]'
+    );
+    const exDefault = AC.parseExtractDirectives('Render ready. [REBOUND_EXTRACT]');
+    const exFile = AC.parseExtractDirectives('Image ready. [REBOUND_EXTRACT: assets/hero/banner.png]');
+    const exDir = AC.parseExtractDirectives('Export `[REBOUND_EXTRACT: quoted/no.png]` -> [REBOUND_EXTRACT: exports/renders]');
+    const rawGtAtt = {
+      connectedServers: 2,
+      servers: [
+        {
+          port: 9011,
+          name: 'alpha-proj',
+          folder: 'D:/work/alpha-proj',
+          sessionTitles: ['UI Audit'],
+          pendingAttachments: [
+            { id: 101, kind: 'project', path: 'shots/screen.png', mimeType: 'image/png' },
+            { id: 102, kind: 'capture', path: 'vm_1.png', mimeType: 'image/png' },
+          ],
+        },
+        {
+          port: 9012,
+          name: 'beta-proj',
+          folder: 'D:/work/beta-proj',
+          sessionTitles: ['Other Chat'],
+          pendingAttachments: [
+            { id: 201, kind: 'project', path: 'beta.png', mimeType: 'image/png' },
+          ],
+        },
+      ],
+    };
+    const scopedAlpha = AC.resolveScopedGroundTruth(rawGtAtt, { projectScope: 'auto', chatTitle: 'UI Audit', lastTurnText: '' });
+    const scopedUnmatched = AC.resolveScopedGroundTruth(rawGtAtt, { projectScope: 'auto', chatTitle: 'Random Recipe', lastTurnText: '' });
+    const colUnmatched = AC.collectPendingAttachments(scopedUnmatched, new Set());
+    const colAlpha = AC.collectPendingAttachments(scopedAlpha, new Set([101]));
+    const dAutoAtt = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: 'Just read the screenshot.', groundTruth: scopedAlpha },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8, continueMode: 'cues_only', consumedAttachmentIds: new Set() }
+    );
+    const dAutoAttLoopGuard = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: 'Just read the screenshot.', groundTruth: scopedAlpha },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8, continueMode: 'cues_only', consumedAttachmentIds: new Set([101, 102]) }
+    );
+    const dTagAtt = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: 'Please attach the diagram [REBOUND_ATTACH: docs/arch.png]', groundTruth: scopedUnmatched },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8, continueMode: 'cues_only' }
+    );
+    const dExtractDone = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: 'Image generated. [REBOUND_EXTRACT: out/pic.png] [REBOUND_DONE]', groundTruth: scopedAlpha },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8, continueMode: 'until_done' }
+    );
+    const dAskBeatsAtt = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: 'Which variant do you prefer? [REBOUND_ASK]', groundTruth: scopedAlpha },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8, continueMode: 'until_done', consumedAttachmentIds: new Set() }
+    );
+    const fakeMediaTurn = {
+      querySelectorAll(sel) {
+        if (sel === 'img') {
+          return [
+            { src: 'data:image/png;base64,iVBORw0KGgo=', naturalWidth: 512, naturalHeight: 512, className: 'generated', getAttribute: () => '', closest: () => null },
+            { src: 'data:image/png;base64,AAAA', naturalWidth: 24, naturalHeight: 24, className: 'avatar', getAttribute: () => 'user avatar', closest: () => null },
+          ];
+        }
+        if (sel === 'svg') {
+          return [
+            { outerHTML: '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">' + '<rect x="0" y="0" width="200" height="200" fill="red"/>'.repeat(3) + '</svg>', getBoundingClientRect: () => ({ width: 200, height: 200 }), closest: () => null },
+            { outerHTML: '<svg><path d="M0 0"/></svg>', getBoundingClientRect: () => ({ width: 20, height: 20 }), closest: () => null },
+          ];
+        }
+        return [];
+      },
+    };
+    const extractedDom = await AC.extractMediaFromTurnDom(fakeMediaTurn, { filenamePrefix: 'hero' });
+    const pillAtt = AC.formatPillSummary({ enabled: true, status: 'attaching', consecutiveCount: 1, maxConsecutive: 8 });
+    const pillExt = AC.formatPillSummary({ enabled: true, status: 'extracting', consecutiveCount: 1, maxConsecutive: 8 });
+
+    ok(
+      'Gemini Web Auto-Attach (MCP queue + [REBOUND_ATTACH]) & Media Extraction ([REBOUND_EXTRACT]) work with tab scoping and loop guards',
+      attParsed && attParsed.paths.length === 2 && attParsed.paths[0] === 'shots/ui.png' && attParsed.paths[1] === 'spec.pdf' && attParsed.includeLatestStudioMedia === true &&
+        exDefault && exDefault.outputDir === 'gemini-media' && exDefault.filenamePrefix === 'gemini-asset' &&
+        exFile && exFile.outputDir === 'assets/hero' && exFile.filenamePrefix === 'banner' &&
+        exDir && exDir.outputDir === 'exports/renders' &&
+        scopedAlpha.pendingAttachments.length === 2 &&
+        colUnmatched.ids.length === 0 &&
+        colAlpha.ids.length === 1 && colAlpha.capturePaths[0] === 'vm_1.png' &&
+        dAutoAtt.action === 'attach_and_send' && dAutoAtt.reason === 'mcp_auto_attach' &&
+        dAutoAtt.attachPaths[0] === 'shots/screen.png' && dAutoAtt.capturePaths[0] === 'vm_1.png' &&
+        dAutoAttLoopGuard.action === 'stop' &&
+        dTagAtt.action === 'attach_and_send' && dTagAtt.reason === 'protocol_attach' && dTagAtt.attachPaths[0] === 'docs/arch.png' &&
+        dExtractDone.action === 'extract_media' && dExtractDone.doneAfter === true && dExtractDone.extractDir.outputDir === 'out' &&
+        dAskBeatsAtt.action === 'stop' && dAskBeatsAtt.reason === 'needs_user_input' &&
+        extractedDom.length === 2 && extractedDom[0].kind === 'image' && extractedDom[0].filename === 'hero-1.png' &&
+        extractedDom[1].kind === 'svg' && extractedDom[1].filename === 'hero-2.svg' &&
+        pillAtt.shortState === 'Attach' && pillExt.shortState === 'Extract',
+      JSON.stringify({ attParsed, exDefault, exFile, exDir, dAutoAtt, dAutoAttLoopGuard, dTagAtt, dExtractDone, dAskBeatsAtt, extractedDom: extractedDom.map(x => ({ kind: x.kind, filename: x.filename })) })
     );
   }
 

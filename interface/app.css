@@ -2918,8 +2918,9 @@ mark.ed-match.courant { background: rgba(250, 204, 21, .82); color: #0b0f19; box
 /* ---- Studio v2: Clean command bar, Full-width Live Strip, Display Popover, 3-Tab Inspector, Timeline, Cursor Swarm & Camera Framing ---- */
 .studio-topbar { flex-wrap: nowrap; gap: 6px 8px; min-height: 30px; margin-bottom: 6px; position: relative; z-index: 28; }
 .studio-topbar-gauche { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px 8px; flex: 1 1 0; min-width: 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
-.studio-topbar .live-statut { height: 28px; min-width: 140px; padding: 3px 10px; flex: none; }
-.zone-studio.vue-multi .studio-topbar .live-statut { min-width: 156px; }
+.studio-topbar .live-statut { height: 28px; min-width: 0; padding: 3px 9px; flex: 0 1 auto; }
+.zone-studio.vue-multi .studio-topbar .live-statut { min-width: 0; max-width: 170px; }
+.zone-studio.vue-multi .studio-topbar .live-plan-pill { max-width: 185px; }
 .studio-topbar .live-texte { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .studio-controles { flex: 0 1 auto; min-width: 0; max-width: 100%; flex-wrap: nowrap; overflow: visible; }
 .studio-controles > .btn-toggle,
@@ -4060,8 +4061,8 @@ button.barre-statut-pill:not(:disabled):hover { filter: brightness(1.12); }
 .multi-tile-plan {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 1px 7px;
+  gap: 4px;
+  padding: 1px 6px;
   border-radius: 999px;
   font-size: 10.5px;
   font-weight: 600;
@@ -4071,6 +4072,7 @@ button.barre-statut-pill:not(:disabled):hover { filter: brightness(1.12); }
   white-space: nowrap;
   flex: none;
 }
+.multi-tile-plan .mini-progress-track { width: 22px; }
 .multi-tile-plan[hidden] { display: none; }
 .multi-ed-find {
   display: flex;
@@ -4574,11 +4576,11 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   align-items: center;
   justify-content: space-between;
   flex-wrap: nowrap;
-  gap: 8px;
+  gap: 6px;
   height: 34px;
   min-height: 34px;
   max-height: 34px;
-  padding: 5px 9px;
+  padding: 4px 8px;
   background: var(--carte-fond);
   border-bottom: 1px solid var(--champ-bord);
   flex: none;
@@ -4587,9 +4589,10 @@ body.vue-studio.vue-studio-multi .studio-topbar {
 .multi-tile-ident {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 0;
+  overflow: hidden;
 }
 .multi-tile-dot {
   width: 8px;
@@ -4610,6 +4613,8 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   font-size: 12.5px;
   font-weight: 700;
   color: var(--texte);
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4626,7 +4631,10 @@ body.vue-studio.vue-studio-multi .studio-topbar {
 .multi-tile-status {
   font-size: 11px;
   font-weight: 600;
-  min-width: 84px;
+  min-width: 0;
+  max-width: 128px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   text-align: center;
   padding: 2px 7px;
   border-radius: 999px;
@@ -4635,6 +4643,7 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   white-space: nowrap;
   flex: none;
 }
+.multi-tile-status[hidden] { display: none; }
 .multi-tile-status.actif {
   color: var(--champ-focus);
   background: color-mix(in srgb, var(--champ-focus) 16%, transparent);
@@ -5221,6 +5230,10 @@ body.vue-studio.vue-studio-multi .studio-topbar {
 @container tile (max-width: 440px) {
   .multi-ed-bar { padding: 2px 6px; }
   .multi-ed-tools .btn-suivre { display: none; }
+}
+@container tile (max-width: 480px) {
+  .multi-tile-port { display: none; }
+  .multi-tile-plan .mini-progress-track { display: none; }
 }
 @container tile (max-width: 390px) {
   .multi-tile-head { padding: 5px 7px; gap: 5px; }

@@ -6272,6 +6272,7 @@ function creerTuileMulti(st) {
 
   const status = document.createElement('span');
   status.className = 'multi-tile-status';
+  status.hidden = true;
   const tilePlan = Object.assign(document.createElement('span'), { className: 'multi-tile-plan', hidden: true });
   const tilePlanTxt = document.createElement('span');
   const tilePlanTrack = Object.assign(document.createElement('span'), { className: 'mini-progress-track' });
@@ -7067,8 +7068,11 @@ function majTuileMulti(st, forceAll = false) {
       statusCls += ' err';
     }
   }
+  const showStatusPill = isActif || isErr;
+  refs.status.hidden = !showStatusPill;
+  refs.dot.title = statusTxt;
   if (refs.status.className !== statusCls) refs.status.className = statusCls;
-  if (refs.status.textContent !== statusTxt) refs.status.textContent = statusTxt;
+  if (showStatusPill && refs.status.textContent !== statusTxt) refs.status.textContent = statusTxt;
   if (refs.tilePlan) {
     const pl = m && m.plan;
     const hasPl = Boolean(pl && pl.hasPlan && Number(pl.totalSteps || 0) > 0);

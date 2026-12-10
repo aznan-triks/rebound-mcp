@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 pub struct VirtualMouseOutput {
     pub text: String,
     pub images: Vec<(String, String)>,
+    pub saved_captures: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1349,6 +1350,7 @@ pub async fn execute_virtual_mouse(
         return Ok(VirtualMouseOutput {
             text: serde_json::to_string_pretty(&payload)?,
             images: Vec::new(),
+                    saved_captures: Vec::new(),
         });
     }
 
@@ -1362,6 +1364,7 @@ pub async fn execute_virtual_mouse(
             return Ok(VirtualMouseOutput {
                 text: json!({ "ok": true, "action": "hide", "physicalMouseMoved": false }).to_string(),
                 images: Vec::new(),
+                    saved_captures: Vec::new(),
             });
         }
         bail!(
@@ -1399,6 +1402,7 @@ pub async fn execute_virtual_mouse(
                 Ok(VirtualMouseOutput {
                     text: json!({ "ok": true, "action": "hide", "physicalMouseMoved": false, "focusStolen": false }).to_string(),
                     images: Vec::new(),
+                    saved_captures: Vec::new(),
                 })
             }
             "list_windows" => {
@@ -1432,6 +1436,7 @@ pub async fn execute_virtual_mouse(
                         "focusStolen": false
                     }))?,
                     images: Vec::new(),
+                    saved_captures: Vec::new(),
                 })
             }
             "inspect" => {
@@ -1459,6 +1464,7 @@ pub async fn execute_virtual_mouse(
                         "focusStolen": false
                     }))?,
                     images: Vec::new(),
+                    saved_captures: Vec::new(),
                 })
             }
             "screenshot" => {
@@ -1488,7 +1494,11 @@ pub async fn execute_virtual_mouse(
                     win.title,
                     png_bytes.len()
                 );
+                let mut saved_captures = Vec::new();
                 if let Some(saved_path) = saved {
+                    if let Some(fname) = saved_path.file_name().and_then(|s| s.to_str()) {
+                        saved_captures.push((fname.to_string(), "image/png".to_string()));
+                    }
                     text.push_str(&format!(
                         "\n[image image/png {w}x{h}, {} bytes, saved: {}]",
                         png_bytes.len(),
@@ -1504,7 +1514,7 @@ pub async fn execute_virtual_mouse(
                         }
                     }
                 }
-                Ok(VirtualMouseOutput { text, images })
+                Ok(VirtualMouseOutput { text, images, saved_captures })
             }
             "move" => {
                 let x = x_opt.context("Missing x coordinate for virtual_mouse move")?;
@@ -1528,6 +1538,7 @@ pub async fn execute_virtual_mouse(
                     })
                     .to_string(),
                     images: Vec::new(),
+                    saved_captures: Vec::new(),
                 })
             }
             "click" | "double_click" | "right_click" => {
@@ -1557,6 +1568,7 @@ pub async fn execute_virtual_mouse(
                             })
                             .to_string(),
                             images: Vec::new(),
+                    saved_captures: Vec::new(),
                         });
                     }
                 }
@@ -1590,6 +1602,7 @@ pub async fn execute_virtual_mouse(
                             })
                             .to_string(),
                             images: Vec::new(),
+                    saved_captures: Vec::new(),
                         });
                     }
                 }
@@ -1622,6 +1635,7 @@ pub async fn execute_virtual_mouse(
                 Ok(VirtualMouseOutput {
                     text: res.to_string(),
                     images: Vec::new(),
+                    saved_captures: Vec::new(),
                 })
             }
             "scroll" => {
@@ -1649,6 +1663,7 @@ pub async fn execute_virtual_mouse(
                     })
                     .to_string(),
                     images: Vec::new(),
+                    saved_captures: Vec::new(),
                 })
             }
             "type_text" => {
@@ -1675,6 +1690,7 @@ pub async fn execute_virtual_mouse(
                             })
                             .to_string(),
                             images: Vec::new(),
+                    saved_captures: Vec::new(),
                         });
                     }
                 }
@@ -1694,6 +1710,7 @@ pub async fn execute_virtual_mouse(
                     })
                     .to_string(),
                     images: Vec::new(),
+                    saved_captures: Vec::new(),
                 })
             }
             "press_key" => {
@@ -1721,6 +1738,7 @@ pub async fn execute_virtual_mouse(
                     })
                     .to_string(),
                     images: Vec::new(),
+                    saved_captures: Vec::new(),
                 })
             }
             other => bail!(

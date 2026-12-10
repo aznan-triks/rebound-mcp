@@ -60,6 +60,22 @@ pub struct McpSession {
     pub context_injected: bool,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PendingAttachment {
+    pub id: u64,
+    pub kind: String,
+    pub path: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    pub tool: String,
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(skip)]
+    pub created_dt: DateTime<Utc>,
+}
+
 #[derive(Debug, Default)]
 pub struct SessionHub {
     pub sessions: HashMap<String, McpSession>,
@@ -72,6 +88,8 @@ pub struct SessionHub {
     pub total_calls: u64,
     pub total_errors: u64,
     pub last_call_at: Option<String>,
+    pub attachment_seq: u64,
+    pub pending_attachments: VecDeque<PendingAttachment>,
 }
 
 fn readable_client_name(raw: &str) -> String {
@@ -304,6 +322,81 @@ impl SessionHub {
                 s.title = clean;
             }
         }
+    }
+
+    fn prune_expired_attachments(&mut self) {
+        let now = Utc::now();
+        self.pending_attachments
+            .retain(|a| (now - a.created_dt).num_seconds() <= 900);
+    }
+
+    pub fn enqueue_attachment(
+        &mut self,
+        kind: &str,
+        path: &str,
+        mime_type: &str,
+        tool: &str,
+        session_id: &str,
+    ) -> Option<u64> {
+        let norm_path = path.trim().replace('\\', "/").trim_start_matches('/').to_string();
+        let norm_kind = if kind == "capture" { "capture" } else { "project" };
+        if norm_path.is_empty() {
+            return None;
+        }
+        self.prune_expired_attachments();
+        let now = Utc::now();
+        if let Some(existing) = self
+            .pending_attachments
+            .iter_mut()
+            .find(|a| a.kind == norm_kind && a.path == norm_path)
+        {
+            existing.created_dt = now;
+            existing.created_at = now.to_rfc3339();
+            if !session_id.is_empty() {
+                existing.session_id = session_id.to_string();
+            }
+            if !mime_type.is_empty() {
+                existing.mime_type = mime_type.to_string();
+            }
+            return Some(existing.id);
+        }
+        self.attachment_seq = self.attachment_seq.saturating_add(1);
+        let id = self.attachment_seq;
+        self.pending_attachments.push_back(PendingAttachment {
+            id,
+            kind: norm_kind.to_string(),
+            path: norm_path,
+            mime_type: mime_type.to_string(),
+            tool: tool.to_string(),
+            session_id: session_id.to_string(),
+            created_at: now.to_rfc3339(),
+            created_dt: now,
+        });
+        while self.pending_attachments.len() > 16 {
+            self.pending_attachments.pop_front();
+        }
+        Some(id)
+    }
+
+    pub fn list_pending_attachments(&mut self) -> Vec<PendingAttachment> {
+        self.prune_expired_attachments();
+        self.pending_attachments.iter().cloned().collect()
+    }
+
+    pub fn ack_pending_attachments(&mut self, ids: &[u64], clear_all: bool) -> usize {
+        self.prune_expired_attachments();
+        if clear_all {
+            let n = self.pending_attachments.len();
+            self.pending_attachments.clear();
+            return n;
+        }
+        if ids.is_empty() {
+            return 0;
+        }
+        let id_set: HashSet<u64> = ids.iter().copied().collect();
+        let before = self.pending_attachments.len();
+        self.pending_attachments.retain(|a| !id_set.contains(&a.id));
+        before.saturating_sub(self.pending_attachments.len())
     }
 
     fn visible_sessions_ranked(&self) -> Vec<(&McpSession, u64, u64, u64, String)> {
@@ -1221,5 +1314,46 @@ mod tests {
         let list_sse = hub3.list_sessions();
         assert_eq!(list_sse.len(), 1, "idle SSE reconnects from same client must collapse to 1: {list_sse:?}");
         assert_eq!(list_sse[0]["calls"], 5);
+    }
+
+    #[test]
+    fn pending_attachments_queue_dedup_cap_and_ack() {
+        let mut hub = SessionHub::default();
+        assert_eq!(hub.enqueue_attachment("project", "   ", "image/png", "read_file", "s1"), None);
+        let id1 = hub
+            .enqueue_attachment("project", "shots\\ui.png", "image/png", "read_file", "s1")
+            .unwrap();
+        // Same (kind, normalized path) deduplicates and keeps the same id
+        let id1_dup = hub
+            .enqueue_attachment("project", "/shots/ui.png", "image/png", "read_file", "s2")
+            .unwrap();
+        assert_eq!(id1, id1_dup);
+        let id2 = hub
+            .enqueue_attachment("capture", "vm_shot_1.png", "image/png", "virtual_mouse", "s1")
+            .unwrap();
+        assert_ne!(id1, id2);
+        let list = hub.list_pending_attachments();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].kind, "project");
+        assert_eq!(list[0].path, "shots/ui.png");
+        assert_eq!(list[1].kind, "capture");
+        assert_eq!(list[1].path, "vm_shot_1.png");
+
+        // Selective ack removes only requested IDs
+        assert_eq!(hub.ack_pending_attachments(&[id1], false), 1);
+        let after_ack = hub.list_pending_attachments();
+        assert_eq!(after_ack.len(), 1);
+        assert_eq!(after_ack[0].id, id2);
+
+        // Cap at 16 items
+        for i in 0..20 {
+            hub.enqueue_attachment("project", &format!("img_{i}.png"), "image/png", "read_file", "s1");
+        }
+        assert_eq!(hub.list_pending_attachments().len(), 16);
+
+        // Clear all
+        let cleared = hub.ack_pending_attachments(&[], true);
+        assert_eq!(cleared, 16);
+        assert!(hub.list_pending_attachments().is_empty());
     }
 }

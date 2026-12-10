@@ -307,6 +307,7 @@ impl AppState {
         let eff_rules = crate::config::current_rules_for_project(&root);
         let auto_approve = self.tool_ctx.active_auto_approve_mode(&eff_rules);
         let plan_summary = self.tool_ctx.plans.lock().unwrap().summary_json();
+        let pending_attachments = self.hub.lock().unwrap().list_pending_attachments();
         let pending_access: Vec<Value> = self
             .tool_ctx
             .access
@@ -358,6 +359,7 @@ impl AppState {
             "jobs": jobs,
             "plan": plan_summary,
             "pendingAccessRequests": pending_access,
+            "pendingAttachments": pending_attachments,
             "publicUrl": if pub_url.is_empty() { Value::Null } else { json!(pub_url) },
             "tunnelMode": tunnel_mode,
             "tunnelError": if tunnel_err.is_empty() { Value::Null } else { json!(tunnel_err) },
@@ -1499,6 +1501,21 @@ async fn handle_admin(
                 }
                 None => (StatusCode::NOT_FOUND, Json(json!({ "error": "Request not found" }))).into_response(),
             }
+        }
+        (Method::POST, "/api/attachments/ack") => {
+            let b = parse_body();
+            let clear_all = b.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ids: Vec<u64> = b
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
+                .unwrap_or_default();
+            let removed = state
+                .hub
+                .lock()
+                .unwrap()
+                .ack_pending_attachments(&ids, clear_all);
+            Json(json!({ "ok": true, "removed": removed })).into_response()
         }
         (Method::GET, "/api/settings") => {
             let ro = *state.tool_ctx.read_only.read().unwrap();
