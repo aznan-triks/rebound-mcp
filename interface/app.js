@@ -1825,15 +1825,38 @@ if ($('#apercu-recharger')) $('#apercu-recharger').addEventListener('click', () 
 $('#mode-diff').addEventListener('click', () => { modeEditeur = 'diff'; localStorage.setItem('studio_mode', 'diff'); majDispositionStudio(); sauverPrefs({ editorMode: 'diff' }); if (fichierAffiche) afficherFichierEditeur(fichierAffiche, false); });
 $('#mode-code').addEventListener('click', () => { modeEditeur = 'code'; localStorage.setItem('studio_mode', 'code'); majDispositionStudio(); sauverPrefs({ editorMode: 'code' }); if (fichierAffiche) afficherFichierEditeur(fichierAffiche, false); });
 
-function majHunks() {
-  const lignes = [...$('#ed-code').children];
-  hunksActuels = [];
+// Shared Studio Solo/Multi helpers (A2: single source of truth for editor badge & hunk collection)
+const ED_MODE_BADGE_MAP = {
+  r: ['badge-lu', 'ui.studio.badge_read'],
+  m: ['badge-m', 'ui.studio.badge_edit'],
+  n: ['badge-n', 'ui.studio.badge_new'],
+  d: ['badge-d', 'ui.studio.badge_deleted'],
+};
+function appliquerBadgeModeEditeur(el, etat) {
+  if (!el) return;
+  const cfg = ED_MODE_BADGE_MAP[etat];
+  if (cfg) {
+    el.className = 'ed-mode-badge ' + cfg[0];
+    el.textContent = t(cfg[1]);
+    el.hidden = false;
+  } else {
+    el.hidden = true;
+  }
+}
+function collecterHunksEditeur(codeEl) {
+  if (!codeEl) return [];
+  const hunks = [];
   let dansHunk = false;
-  for (const el of lignes) {
+  for (const el of [...codeEl.children]) {
     const mod = el.classList.contains('plus') || el.classList.contains('moins');
-    if (mod && !dansHunk) { hunksActuels.push(el); dansHunk = true; }
+    if (mod && !dansHunk) { hunks.push(el); dansHunk = true; }
     else if (!mod) dansHunk = false;
   }
+  return hunks;
+}
+
+function majHunks() {
+  hunksActuels = collecterHunksEditeur($('#ed-code'));
   hunkIndex = hunksActuels.length ? 0 : -1;
   const desactive = hunksActuels.length === 0;
   $('#ed-prev-hunk').disabled = desactive;
@@ -3444,13 +3467,7 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
       sessBadgeEl.innerHTML = '';
     }
   }
-  const badgeMode = $('#ed-badge');
-  if (badgeMode) {
-    const mapBadge = { r: ['badge-lu', 'ui.studio.badge_read'], m: ['badge-m', 'ui.studio.badge_edit'], n: ['badge-n', 'ui.studio.badge_new'], d: ['badge-d', 'ui.studio.badge_deleted'] };
-    const cfg = mapBadge[e.etat];
-    if (cfg) { badgeMode.className = 'ed-mode-badge ' + cfg[0]; badgeMode.textContent = t(cfg[1]); badgeMode.hidden = false; }
-    else badgeMode.hidden = true;
-  }
+  appliquerBadgeModeEditeur($('#ed-badge'), e.etat);
   titre.textContent = `${e.outil} → ${e.chemin}${e.existe ? '' : t('ui.studio.deleted_tag')}`; titre.className = 'actif';
   const debutLuInit = Number(e.debut) || 0;
   const horsFenetre = Array.isArray(e.lignesHtml) && debutLuInit > 0
@@ -5382,6 +5399,7 @@ function ingererSceneMulti(st, s) {
       if (st.apercuBase && /\.(html?|css|js|svg|json)$/i.test(e.chemin)) {
         const cibleHtml = /\.html?$/i.test(e.chemin) && e.existe ? e.chemin : st.apercuPage;
         if (cibleHtml) {
+          st.apercuCapture = null;
           st.apercuPage = cibleHtml;
           st.apercuDirty = true;
         }
@@ -5997,7 +6015,7 @@ function appliquerPanneauxTuileMulti(refs, st) {
 function chargerApercuTuileMulti(refs, st, flash = false) {
   if (!refs || !st) return;
   if (st.apercuCapture && st.apercuCapture.name) {
-    const capUrl = `/api/capture/${encodeURIComponent(st.apercuCapture.name)}?port=${encodeURIComponent(st.port)}&_t=${Date.now()}`;
+    const capUrl = `/api/scene-capture?name=${encodeURIComponent(st.apercuCapture.name)}&port=${encodeURIComponent(st.port)}&_t=${Date.now()}`;
     refs.apercuNom.textContent = st.apercuCapture.label || st.apercuCapture.name;
     refs.apercuOpen.href = capUrl;
     refs.apercuOpen.hidden = false;
@@ -6433,16 +6451,13 @@ function creerTuileMulti(st) {
     type: 'button', className: 'mini-btn mini-ico', disabled: true, hidden: true, textContent: '↓', title: t('ui.studio.next_change')
   });
   const allerHunkTuileMulti = delta => {
-    const hunks = [];
-    let inHunk = false;
-    for (const el of [...code.children]) {
-      const mod = el.classList.contains('plus') || el.classList.contains('moins');
-      if (mod && !inHunk) { hunks.push(el); inHunk = true; }
-      else if (!mod) inHunk = false;
-    }
+    const hunks = collecterHunksEditeur(code);
     if (!hunks.length) return;
-    const curIdx = Number(code.dataset.hunkIdx || 0) || 0;
-    const nextIdx = (curIdx + delta + hunks.length) % hunks.length;
+    const rawIdx = Number(code.dataset.hunkIdx);
+    const curIdx = Number.isFinite(rawIdx) ? rawIdx : -1;
+    const nextIdx = curIdx < 0
+      ? (delta < 0 ? hunks.length - 1 : 0)
+      : (curIdx + delta + hunks.length) % hunks.length;
     code.dataset.hunkIdx = String(nextIdx);
     centrer(code, hunks[nextIdx]);
   };
@@ -6836,12 +6851,7 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
     majPinTuileMulti(refs, st);
     return;
   }
-  if (refs.edBadge) {
-    const isRead = info.etat === 'r';
-    refs.edBadge.hidden = false;
-    refs.edBadge.className = 'ed-mode-badge ' + (isRead ? 'read' : 'write');
-    refs.edBadge.textContent = isRead ? 'READ' : 'EDIT';
-  }
+  appliquerBadgeModeEditeur(refs.edBadge, info.etat);
   if (refs.edTitle) { refs.edTitle.textContent = info.chemin; refs.edTitle.title = info.chemin; }
   if (refs.bCopyPath) refs.bCopyPath.disabled = !info.chemin;
   if (refs.bOpenOs) refs.bOpenOs.disabled = !info.chemin || !info.existe;
@@ -6987,7 +6997,8 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
   }
   if (scrollTarget && !differeLecture) scrollTarget.classList.add('multi-line-active');
   code.replaceChildren(refs.codePin, frag);
-  const hasHunks = Boolean(code.querySelector('.plus, .moins'));
+  code.dataset.hunkIdx = '-1';
+  const hasHunks = collecterHunksEditeur(code).length > 0;
   if (refs.bPrevHunk) { refs.bPrevHunk.disabled = !hasHunks; refs.bPrevHunk.hidden = !hasHunks; }
   if (refs.bNextHunk) { refs.bNextHunk.disabled = !hasHunks; refs.bNextHunk.hidden = !hasHunks; }
   majPinTuileMulti(refs, st);

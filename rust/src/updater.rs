@@ -275,7 +275,7 @@ fn check_exe_dir_writable(exe: &Path) -> (bool, String) {
         return (false, "Cannot determine executable directory".to_string());
     };
     let probe = dir.join(format!(".rebound-write-probe-{}", std::process::id()));
-    match fs::OpenOptions::new().create(true).write(true).open(&probe) {
+    match fs::OpenOptions::new().create(true).write(true).truncate(true).open(&probe) {
         Ok(_) => {
             let _ = fs::remove_file(&probe);
             (true, String::new())

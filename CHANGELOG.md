@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.34.1] - 2026-12-10 — SuperMatt Hardening, AI Studio Click/Overlay Fix, Multi-Studio Capture Fix & Architecture Cleanup
+
+### Added & Fixed
+
+**Plain** :
+- **Reliable mode & profile clicks on AI Studio and Gemini Web + pill anchored above the AI Studio chat bar**: fixed surface clicks accidentally hitting the floating Rebound pill/drawer instead of the underlying control (automated CDP clicks now temporarily make Rebound overlays click-through and fall back directly to the target DOM control if occluded), replaced flaky native `<select>` mode dropdowns with instant segmented buttons (`Full Auto` / `Read Auto` / `Manual` on AI Studio; `Until done` / `Cues only` and `General` / `Dev / Code` on Gemini Web), prevented live timer ticks from wiping open drawers, and anchored the AI Studio Rebound pill directly above the chat input bar instead of covering the bottom-right corner.
+- **Multi-Studio capture preview & Solo/Multi badge parity**: fixed broken capture image previews in Multi view (`/api/scene-capture`), properly cleared stale captures when HTML previews refresh, and unified Solo/Multi editor mode badges and hunk navigation so both views render identical localized styles.
+- **Security, undoable media saves & Rust architecture cleanup**: enforced project `blocked_paths` / `read_only_files` rules and pre-create symlink confinement on AI Studio file attachments and media saves, recorded `aistudio_extract_media` outputs in `undo_change` history without overwriting after 999 collisions, unified MIME tables (`config.rs`) and `BridgeSettings`/`AiStudioPrefs` into single sources of truth, broke the `sandbox <-> ui` dependency cycle, and resolved all Rust `clippy` correctness/suspicious/perf warnings.
+
+**Technical** :
+- `extensions/aistudio-bridge/{power.js,content.js,autocontinue.js,background.js}`: added `withReboundHostsPassthrough()` + `isElementExposedAtPoint()` in `humanClick()`/`humanScroll()`, CSS `:host([data-rebound-passthrough="1"])` passthrough, `positionWrapAboveChatBar()` dynamic anchoring above `ms-prompt-input-wrapper`, segmented `.seg-modes` controls replacing native `<select>` mode dropdowns, `renderPill()` non-destructive timer updates, `activeMediaTask.saving` re-entrancy guard, `labelRegex` row scoping in `setSelectSettingDom()`, and `TextEncoder` + full MIME mapping in `background.js`.
+- `interface/app.js`: fixed Multi tile capture URL (`/api/scene-capture?name=...&port=...`), reset `st.apercuCapture` on HTML updates, extracted shared `appliquerBadgeModeEditeur()` and `collecterHunksEditeur()` helpers for Solo/Multi parity, and reset `code.dataset.hunkIdx` per file.
+- `rust/src/{config.rs,supervisor.rs,sandbox.rs,ui.rs,tools.rs,mcp.rs,aistudio.rs,scene.rs,updater.rs,platform.rs}`: centralized MIME helpers in `config.rs`, moved `list_running_instances()` to `supervisor.rs` (breaking `sandbox <-> ui` cycle), unified `BridgeSettings(AiStudioPrefs)`, enforced `assert_read_allowed`/`assert_write_allowed`/`realpath_or_ancestor` + `Component::ParentDir` + `history::record_change()` in `aistudio.rs`, fixed `clippy::never_loop`, `suspicious_open_options`, `large_enum_variant`, `drain_collect`, `collapsible_str_replace`, `cloned_ref_to_slice_refs`, and added unit tests in Rust and `test-aistudio-bridge.js`.
+
 ## [3.34.0] - 2026-12-10 — AI Studio 2026 Overhaul, Auto-Retry Transient Errors, Bidirectional Media & Studio Solo/Multi Live Parity
 
 ### Added & Fixed

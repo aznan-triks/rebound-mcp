@@ -1318,126 +1318,184 @@ pub fn load_aistudio_prefs() -> AiStudioPrefs {
     }
 }
 
-pub fn save_aistudio_bridge_patch(patch_obj: &serde_json::Map<String, Value>) -> AiStudioPrefs {
-    let mut cur = load_aistudio_prefs();
-    let mut cfg_patch = serde_json::Map::new();
-    if let Some(m) = patch_obj.get("mode").and_then(|v| v.as_str()) {
-        if matches!(m, "full_auto" | "read_auto" | "manual") {
-            cur.mode = m.to_string();
-            cfg_patch.insert("aistudio.mode".to_string(), json!(cur.mode));
+impl AiStudioPrefs {
+    /// Single source of truth for applying and clamping bridge setting patches
+    /// (shared by both persisted `save_aistudio_bridge_patch` and runtime `BridgeSettings`).
+    fn apply_bridge_patch(
+        &mut self,
+        patch_obj: &serde_json::Map<String, Value>,
+    ) -> serde_json::Map<String, Value> {
+        let mut cfg_patch = serde_json::Map::new();
+        if let Some(m) = patch_obj.get("mode").and_then(|v| v.as_str()) {
+            if matches!(m, "full_auto" | "read_auto" | "manual") {
+                self.mode = m.to_string();
+                cfg_patch.insert("aistudio.mode".to_string(), json!(self.mode));
+            }
         }
-    }
-    if let Some(ai) = patch_obj.get("autoInject").and_then(|v| v.as_bool()) {
-        cur.auto_inject = ai;
-        cfg_patch.insert("aistudio.autoInject".to_string(), json!(cur.auto_inject));
-    }
-    if let Some(mt) = patch_obj.get("maxConsecutiveTurns").and_then(|v| v.as_u64()) {
-        cur.max_consecutive_turns = mt.min(5000) as u32;
-        cfg_patch.insert(
-            "aistudio.maxConsecutiveTurns".to_string(),
-            json!(cur.max_consecutive_turns),
-        );
-    }
-    if let Some(td) = patch_obj.get("turnDelayMs").and_then(|v| v.as_u64()) {
-        cur.turn_delay_ms = td.min(30_000);
-        cfg_patch.insert("aistudio.turnDelayMs".to_string(), json!(cur.turn_delay_ms));
-    }
-    if let Some(rb) = patch_obj.get("resultBudgetChars").and_then(|v| v.as_u64()) {
-        cur.result_budget_chars = (rb as usize).clamp(32_000, 800_000);
-        cfg_patch.insert(
-            "aistudio.resultBudgetChars".to_string(),
-            json!(cur.result_budget_chars),
-        );
-    }
-    if let Some(cw) = patch_obj.get("contextWarnPct").and_then(|v| v.as_u64()) {
-        cur.context_warn_pct = cw.clamp(20, 95) as u8;
-        if cur.context_critical_pct <= cur.context_warn_pct {
-            cur.context_critical_pct = (cur.context_warn_pct + 5).min(99);
+        if let Some(ai) = patch_obj.get("autoInject").and_then(|v| v.as_bool()) {
+            self.auto_inject = ai;
+            cfg_patch.insert("aistudio.autoInject".to_string(), json!(self.auto_inject));
+        }
+        if let Some(mt) = patch_obj.get("maxConsecutiveTurns").and_then(|v| v.as_u64()) {
+            // 0 = unlimited; non-zero clamped up to 5000 (no artificial 25 or 100 hardcap)
+            self.max_consecutive_turns = mt.min(5000) as u32;
             cfg_patch.insert(
-                "aistudio.contextCriticalPct".to_string(),
-                json!(cur.context_critical_pct),
+                "aistudio.maxConsecutiveTurns".to_string(),
+                json!(self.max_consecutive_turns),
             );
         }
-        cfg_patch.insert(
-            "aistudio.contextWarnPct".to_string(),
-            json!(cur.context_warn_pct),
-        );
+        if let Some(td) = patch_obj.get("turnDelayMs").and_then(|v| v.as_u64()) {
+            self.turn_delay_ms = td.min(30_000);
+            cfg_patch.insert("aistudio.turnDelayMs".to_string(), json!(self.turn_delay_ms));
+        }
+        if let Some(rb) = patch_obj.get("resultBudgetChars").and_then(|v| v.as_u64()) {
+            self.result_budget_chars = (rb as usize).clamp(32_000, 800_000);
+            cfg_patch.insert(
+                "aistudio.resultBudgetChars".to_string(),
+                json!(self.result_budget_chars),
+            );
+        }
+        if let Some(cw) = patch_obj.get("contextWarnPct").and_then(|v| v.as_u64()) {
+            self.context_warn_pct = cw.clamp(20, 95) as u8;
+            if self.context_critical_pct <= self.context_warn_pct {
+                self.context_critical_pct = (self.context_warn_pct + 5).min(99);
+                cfg_patch.insert(
+                    "aistudio.contextCriticalPct".to_string(),
+                    json!(self.context_critical_pct),
+                );
+            }
+            cfg_patch.insert(
+                "aistudio.contextWarnPct".to_string(),
+                json!(self.context_warn_pct),
+            );
+        }
+        if let Some(cc) = patch_obj.get("contextCriticalPct").and_then(|v| v.as_u64()) {
+            self.context_critical_pct =
+                cc.clamp((self.context_warn_pct as u64).saturating_add(5), 99) as u8;
+            cfg_patch.insert(
+                "aistudio.contextCriticalPct".to_string(),
+                json!(self.context_critical_pct),
+            );
+        }
+        if let Some(aw) = patch_obj.get("autoWrapUpEnabled").and_then(|v| v.as_bool()) {
+            self.auto_wrap_up_enabled = aw;
+            cfg_patch.insert(
+                "aistudio.autoWrapUpEnabled".to_string(),
+                json!(self.auto_wrap_up_enabled),
+            );
+        }
+        if let Some(awp) = patch_obj.get("autoWrapUpPct").and_then(|v| v.as_u64()) {
+            self.auto_wrap_up_pct = awp.clamp(50, 99) as u8;
+            cfg_patch.insert(
+                "aistudio.autoWrapUpPct".to_string(),
+                json!(self.auto_wrap_up_pct),
+            );
+        }
+        if let Some(amo) = patch_obj.get("autoMaxOutput").and_then(|v| v.as_bool()) {
+            self.auto_max_output = amo;
+            cfg_patch.insert(
+                "aistudio.autoMaxOutput".to_string(),
+                json!(self.auto_max_output),
+            );
+        }
+        if let Some(are) = patch_obj.get("autoRetryErrors").and_then(|v| v.as_bool()) {
+            self.auto_retry_errors = are;
+            cfg_patch.insert(
+                "aistudio.autoRetryErrors".to_string(),
+                json!(self.auto_retry_errors),
+            );
+        }
+        if let Some(vc) = patch_obj.get("virtualCursor").and_then(|v| v.as_bool()) {
+            self.virtual_cursor = vc;
+            cfg_patch.insert(
+                "aistudio.virtualCursor".to_string(),
+                json!(self.virtual_cursor),
+            );
+        }
+        if let Some(asb) = patch_obj.get("autoSubmitSeed").and_then(|v| v.as_bool()) {
+            self.auto_submit_seed = asb;
+            cfg_patch.insert(
+                "aistudio.autoSubmitSeed".to_string(),
+                json!(self.auto_submit_seed),
+            );
+        }
+        if let Some(ap) = patch_obj.get("autoPilot").and_then(|v| v.as_bool()) {
+            self.auto_pilot = ap;
+            cfg_patch.insert("aistudio.autoPilot".to_string(), json!(self.auto_pilot));
+        }
+        if let Some(dt) = patch_obj.get("dynamicThinking").and_then(|v| v.as_bool()) {
+            self.dynamic_thinking = dt;
+            cfg_patch.insert(
+                "aistudio.dynamicThinking".to_string(),
+                json!(self.dynamic_thinking),
+            );
+        }
+        if let Some(dp) = patch_obj.get("defaultProfile").and_then(|v| v.as_str()) {
+            self.default_profile = dp.trim().chars().take(48).collect();
+            cfg_patch.insert(
+                "aistudio.defaultProfile".to_string(),
+                json!(self.default_profile),
+            );
+        }
+        if let Some(cp) = patch_obj.get("customProfiles").and_then(|v| v.as_array()) {
+            self.custom_profiles = cp.iter().take(24).cloned().collect();
+            cfg_patch.insert(
+                "aistudio.customProfiles".to_string(),
+                json!(self.custom_profiles),
+            );
+        }
+        cfg_patch
     }
-    if let Some(cc) = patch_obj.get("contextCriticalPct").and_then(|v| v.as_u64()) {
-        cur.context_critical_pct =
-            cc.clamp((cur.context_warn_pct as u64).saturating_add(5), 99) as u8;
-        cfg_patch.insert(
-            "aistudio.contextCriticalPct".to_string(),
-            json!(cur.context_critical_pct),
-        );
+
+    fn bridge_settings_json(&self) -> Value {
+        json!({
+            "mode": self.mode,
+            "autoInject": self.auto_inject,
+            "maxConsecutiveTurns": self.max_consecutive_turns,
+            "turnDelayMs": self.turn_delay_ms,
+            "resultBudgetChars": self.result_budget_chars,
+            "contextWarnPct": self.context_warn_pct,
+            "contextCriticalPct": self.context_critical_pct,
+            "autoWrapUpEnabled": self.auto_wrap_up_enabled,
+            "autoWrapUpPct": self.auto_wrap_up_pct,
+            "autoMaxOutput": self.auto_max_output,
+            "autoRetryErrors": self.auto_retry_errors,
+            "virtualCursor": self.virtual_cursor,
+            "autoSubmitSeed": self.auto_submit_seed,
+            "autoPilot": self.auto_pilot,
+            "dynamicThinking": self.dynamic_thinking,
+            "defaultProfile": self.default_profile,
+            "customProfiles": self.custom_profiles,
+        })
     }
-    if let Some(aw) = patch_obj.get("autoWrapUpEnabled").and_then(|v| v.as_bool()) {
-        cur.auto_wrap_up_enabled = aw;
-        cfg_patch.insert(
-            "aistudio.autoWrapUpEnabled".to_string(),
-            json!(cur.auto_wrap_up_enabled),
-        );
+
+    fn bridge_settings_sig(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.mode,
+            self.auto_inject,
+            self.max_consecutive_turns,
+            self.turn_delay_ms,
+            self.result_budget_chars,
+            self.context_warn_pct,
+            self.context_critical_pct,
+            self.auto_wrap_up_enabled,
+            self.auto_wrap_up_pct,
+            self.auto_max_output,
+            self.auto_retry_errors,
+            self.virtual_cursor,
+            self.auto_submit_seed,
+            self.auto_pilot,
+            self.dynamic_thinking,
+            self.default_profile,
+            self.custom_profiles.len()
+        )
     }
-    if let Some(awp) = patch_obj.get("autoWrapUpPct").and_then(|v| v.as_u64()) {
-        cur.auto_wrap_up_pct = awp.clamp(50, 99) as u8;
-        cfg_patch.insert(
-            "aistudio.autoWrapUpPct".to_string(),
-            json!(cur.auto_wrap_up_pct),
-        );
-    }
-    if let Some(amo) = patch_obj.get("autoMaxOutput").and_then(|v| v.as_bool()) {
-        cur.auto_max_output = amo;
-        cfg_patch.insert(
-            "aistudio.autoMaxOutput".to_string(),
-            json!(cur.auto_max_output),
-        );
-    }
-    if let Some(are) = patch_obj.get("autoRetryErrors").and_then(|v| v.as_bool()) {
-        cur.auto_retry_errors = are;
-        cfg_patch.insert(
-            "aistudio.autoRetryErrors".to_string(),
-            json!(cur.auto_retry_errors),
-        );
-    }
-    if let Some(vc) = patch_obj.get("virtualCursor").and_then(|v| v.as_bool()) {
-        cur.virtual_cursor = vc;
-        cfg_patch.insert(
-            "aistudio.virtualCursor".to_string(),
-            json!(cur.virtual_cursor),
-        );
-    }
-    if let Some(asb) = patch_obj.get("autoSubmitSeed").and_then(|v| v.as_bool()) {
-        cur.auto_submit_seed = asb;
-        cfg_patch.insert(
-            "aistudio.autoSubmitSeed".to_string(),
-            json!(cur.auto_submit_seed),
-        );
-    }
-    if let Some(ap) = patch_obj.get("autoPilot").and_then(|v| v.as_bool()) {
-        cur.auto_pilot = ap;
-        cfg_patch.insert("aistudio.autoPilot".to_string(), json!(cur.auto_pilot));
-    }
-    if let Some(dt) = patch_obj.get("dynamicThinking").and_then(|v| v.as_bool()) {
-        cur.dynamic_thinking = dt;
-        cfg_patch.insert(
-            "aistudio.dynamicThinking".to_string(),
-            json!(cur.dynamic_thinking),
-        );
-    }
-    if let Some(dp) = patch_obj.get("defaultProfile").and_then(|v| v.as_str()) {
-        cur.default_profile = dp.trim().chars().take(48).collect();
-        cfg_patch.insert(
-            "aistudio.defaultProfile".to_string(),
-            json!(cur.default_profile),
-        );
-    }
-    if let Some(cp) = patch_obj.get("customProfiles").and_then(|v| v.as_array()) {
-        cur.custom_profiles = cp.iter().take(24).cloned().collect();
-        cfg_patch.insert(
-            "aistudio.customProfiles".to_string(),
-            json!(cur.custom_profiles),
-        );
-    }
+}
+
+pub fn save_aistudio_bridge_patch(patch_obj: &serde_json::Map<String, Value>) -> AiStudioPrefs {
+    let mut cur = load_aistudio_prefs();
+    let cfg_patch = cur.apply_bridge_patch(patch_obj);
     if !cfg_patch.is_empty() {
         let _ = crate::config::save_config_patch(cfg_patch);
         AISTUDIO_PREFS_REV.fetch_add(1, Ordering::Relaxed);
@@ -1597,8 +1655,7 @@ fn spawn_cdp_prompt_auto_approver(_browser_hint: &str) -> Option<tokio::task::Jo
 
 pub fn clean_browser_window_title(raw: &str) -> String {
     let mut s = raw
-        .replace('\u{200b}', "")
-        .replace('\u{feff}', "")
+        .replace(['\u{200b}', '\u{feff}'], "")
         .trim()
         .to_string();
     for suffix in [
@@ -2077,24 +2134,20 @@ struct ConnectedProject {
     last_error: String,
 }
 
-struct BridgeSettings {
-    mode: String,
-    auto_inject: bool,
-    max_consecutive_turns: u32,
-    turn_delay_ms: u64,
-    result_budget_chars: usize,
-    context_warn_pct: u8,
-    context_critical_pct: u8,
-    auto_wrap_up_enabled: bool,
-    auto_wrap_up_pct: u8,
-    auto_max_output: bool,
-    auto_retry_errors: bool,
-    virtual_cursor: bool,
-    auto_submit_seed: bool,
-    auto_pilot: bool,
-    dynamic_thinking: bool,
-    default_profile: String,
-    custom_profiles: Vec<Value>,
+/// Runtime wrapper over `AiStudioPrefs` (A1: single source of truth — zero duplicated setting fields).
+struct BridgeSettings(AiStudioPrefs);
+
+impl std::ops::Deref for BridgeSettings {
+    type Target = AiStudioPrefs;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for BridgeSettings {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl Default for BridgeSettings {
@@ -2105,111 +2158,18 @@ impl Default for BridgeSettings {
 
 impl BridgeSettings {
     fn from_prefs(p: &AiStudioPrefs) -> Self {
-        Self {
-            mode: p.mode.clone(),
-            auto_inject: p.auto_inject,
-            max_consecutive_turns: p.max_consecutive_turns,
-            turn_delay_ms: p.turn_delay_ms,
-            result_budget_chars: p.result_budget_chars,
-            context_warn_pct: p.context_warn_pct,
-            context_critical_pct: p.context_critical_pct,
-            auto_wrap_up_enabled: p.auto_wrap_up_enabled,
-            auto_wrap_up_pct: p.auto_wrap_up_pct,
-            auto_max_output: p.auto_max_output,
-            auto_retry_errors: p.auto_retry_errors,
-            virtual_cursor: p.virtual_cursor,
-            auto_submit_seed: p.auto_submit_seed,
-            auto_pilot: p.auto_pilot,
-            dynamic_thinking: p.dynamic_thinking,
-            default_profile: p.default_profile.clone(),
-            custom_profiles: p.custom_profiles.clone(),
-        }
+        Self(p.clone())
     }
 
     fn apply_patch(&mut self, patch: &serde_json::Map<String, Value>, persist: bool) {
-        if let Some(m) = patch.get("mode").and_then(|v| v.as_str()) {
-            if matches!(m, "full_auto" | "read_auto" | "manual") {
-                self.mode = m.to_string();
-            }
-        }
-        if let Some(ai) = patch.get("autoInject").and_then(|v| v.as_bool()) {
-            self.auto_inject = ai;
-        }
-        if let Some(mt) = patch.get("maxConsecutiveTurns").and_then(|v| v.as_u64()) {
-            // 0 = unlimited; non-zero clamped up to 5000 (no artificial 25 or 100 hardcap)
-            self.max_consecutive_turns = mt.min(5000) as u32;
-        }
-        if let Some(td) = patch.get("turnDelayMs").and_then(|v| v.as_u64()) {
-            self.turn_delay_ms = td.min(30_000);
-        }
-        if let Some(rb) = patch.get("resultBudgetChars").and_then(|v| v.as_u64()) {
-            self.result_budget_chars = (rb as usize).clamp(32_000, 800_000);
-        }
-        if let Some(cw) = patch.get("contextWarnPct").and_then(|v| v.as_u64()) {
-            self.context_warn_pct = cw.clamp(20, 95) as u8;
-            if self.context_critical_pct <= self.context_warn_pct {
-                self.context_critical_pct = (self.context_warn_pct + 5).min(99);
-            }
-        }
-        if let Some(cc) = patch.get("contextCriticalPct").and_then(|v| v.as_u64()) {
-            self.context_critical_pct =
-                cc.clamp((self.context_warn_pct as u64).saturating_add(5), 99) as u8;
-        }
-        if let Some(aw) = patch.get("autoWrapUpEnabled").and_then(|v| v.as_bool()) {
-            self.auto_wrap_up_enabled = aw;
-        }
-        if let Some(awp) = patch.get("autoWrapUpPct").and_then(|v| v.as_u64()) {
-            self.auto_wrap_up_pct = awp.clamp(50, 99) as u8;
-        }
-        if let Some(amo) = patch.get("autoMaxOutput").and_then(|v| v.as_bool()) {
-            self.auto_max_output = amo;
-        }
-        if let Some(are) = patch.get("autoRetryErrors").and_then(|v| v.as_bool()) {
-            self.auto_retry_errors = are;
-        }
-        if let Some(vc) = patch.get("virtualCursor").and_then(|v| v.as_bool()) {
-            self.virtual_cursor = vc;
-        }
-        if let Some(asb) = patch.get("autoSubmitSeed").and_then(|v| v.as_bool()) {
-            self.auto_submit_seed = asb;
-        }
-        if let Some(ap) = patch.get("autoPilot").and_then(|v| v.as_bool()) {
-            self.auto_pilot = ap;
-        }
-        if let Some(dt) = patch.get("dynamicThinking").and_then(|v| v.as_bool()) {
-            self.dynamic_thinking = dt;
-        }
-        if let Some(dp) = patch.get("defaultProfile").and_then(|v| v.as_str()) {
-            self.default_profile = dp.trim().chars().take(48).collect();
-        }
-        if let Some(cp) = patch.get("customProfiles").and_then(|v| v.as_array()) {
-            self.custom_profiles = cp.iter().take(24).cloned().collect();
-        }
+        let _ = self.0.apply_bridge_patch(patch);
         if persist {
             let _ = save_aistudio_bridge_patch(patch);
         }
     }
 
     fn to_json(&self) -> Value {
-        json!({
-            "mode": self.mode,
-            "autoInject": self.auto_inject,
-            "maxConsecutiveTurns": self.max_consecutive_turns,
-            "turnDelayMs": self.turn_delay_ms,
-            "resultBudgetChars": self.result_budget_chars,
-            "contextWarnPct": self.context_warn_pct,
-            "contextCriticalPct": self.context_critical_pct,
-            "autoWrapUpEnabled": self.auto_wrap_up_enabled,
-            "autoWrapUpPct": self.auto_wrap_up_pct,
-            "autoMaxOutput": self.auto_max_output,
-            "autoRetryErrors": self.auto_retry_errors,
-            "virtualCursor": self.virtual_cursor,
-            "autoSubmitSeed": self.auto_submit_seed,
-            "autoPilot": self.auto_pilot,
-            "dynamicThinking": self.dynamic_thinking,
-            "defaultProfile": self.default_profile,
-            "customProfiles": self.custom_profiles,
-        })
+        self.0.bridge_settings_json()
     }
 }
 
@@ -2429,26 +2389,7 @@ impl LocalMcpBridge {
     fn state_version(&self) -> String {
         let mut list: Vec<&ConnectedProject> = self.projects.values().collect();
         list.sort_by_key(|p| p.port);
-        let mut sig = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-            self.settings.mode,
-            self.settings.auto_inject,
-            self.settings.max_consecutive_turns,
-            self.settings.turn_delay_ms,
-            self.settings.result_budget_chars,
-            self.settings.context_warn_pct,
-            self.settings.context_critical_pct,
-            self.settings.auto_wrap_up_enabled,
-            self.settings.auto_wrap_up_pct,
-            self.settings.auto_max_output,
-            self.settings.auto_retry_errors,
-            self.settings.virtual_cursor,
-            self.settings.auto_submit_seed,
-            self.settings.auto_pilot,
-            self.settings.dynamic_thinking,
-            self.settings.default_profile,
-            self.settings.custom_profiles.len()
-        );
+        let mut sig = self.settings.0.bridge_settings_sig();
         for p in list {
             sig.push_str(&format!(
                 ";{}:{}:{}:{}:{}:{}:{}:{}",
@@ -3118,7 +3059,7 @@ impl LocalMcpBridge {
                         media_task: None,
                     })
                 };
-                let _ = tx.send(CdpControlCmd::OpenTab {
+                let _ = tx.send(CdpControlCmd::OpenTab(Box::new(PendingCreateTab {
                     url,
                     seed_payload,
                     role: None,
@@ -3127,7 +3068,7 @@ impl LocalMcpBridge {
                     task: None,
                     worker_session: None,
                     reply: Some(rtx),
-                });
+                })));
                 match tokio::time::timeout(Duration::from_secs(6), rrx).await {
                     Ok(Ok(Ok(v))) => v,
                     Ok(Ok(Err(e))) => json!({ "ok": false, "error": e.to_string() }),
@@ -3162,7 +3103,7 @@ impl LocalMcpBridge {
                         media_task: None,
                     })
                 };
-                let _ = tx.send(CdpControlCmd::OpenTab {
+                let _ = tx.send(CdpControlCmd::OpenTab(Box::new(PendingCreateTab {
                     url,
                     seed_payload,
                     role: Some("Compare / Reviewer".to_string()),
@@ -3171,7 +3112,7 @@ impl LocalMcpBridge {
                     task: Some("Compare & review".to_string()),
                     worker_session: None,
                     reply: Some(rtx),
-                });
+                })));
                 match tokio::time::timeout(Duration::from_secs(6), rrx).await {
                     Ok(Ok(Ok(v))) => v,
                     Ok(Ok(Err(e))) => json!({ "ok": false, "error": e.to_string() }),
@@ -3208,7 +3149,7 @@ impl LocalMcpBridge {
                     inject_instructions: false,
                     media_task: None,
                 });
-                let _ = tx.send(CdpControlCmd::OpenTab {
+                let _ = tx.send(CdpControlCmd::OpenTab(Box::new(PendingCreateTab {
                     url,
                     seed_payload,
                     role: None,
@@ -3217,7 +3158,7 @@ impl LocalMcpBridge {
                     task: None,
                     worker_session: None,
                     reply: Some(rtx),
-                });
+                })));
                 match tokio::time::timeout(Duration::from_secs(6), rrx).await {
                     Ok(Ok(Ok(v))) => v,
                     Ok(Ok(Err(e))) => json!({ "ok": false, "error": e.to_string() }),
@@ -3267,7 +3208,7 @@ impl LocalMcpBridge {
                     "referencePaths": msg.get("referencePaths").cloned().unwrap_or_else(|| json!([])),
                 });
                 let (rtx, rrx) = tokio::sync::oneshot::channel();
-                let _ = tx.send(CdpControlCmd::OpenTab {
+                let _ = tx.send(CdpControlCmd::OpenTab(Box::new(PendingCreateTab {
                     url: url.clone(),
                     seed_payload: Some(SeedTabPayload {
                         prompt,
@@ -3282,7 +3223,7 @@ impl LocalMcpBridge {
                     task: Some(format!("Generate {kind} via {model}")),
                     worker_session: None,
                     reply: Some(rtx),
-                });
+                })));
                 match tokio::time::timeout(Duration::from_secs(6), rrx).await {
                     Ok(Ok(Ok(mut v))) => {
                         if let Some(obj) = v.as_object_mut() {
@@ -4465,54 +4406,34 @@ fn build_multi_repo_context_pack(targets: &[(String, PathBuf)], max_chars: usize
 }
 
 fn media_mime_from_ext(ext: &str) -> Option<&'static str> {
-    match ext {
-        "mp4" => Some("video/mp4"),
-        "webm" => Some("video/webm"),
-        "mov" => Some("video/quicktime"),
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        "mp3" => Some("audio/mpeg"),
-        "wav" => Some("audio/wav"),
-        "ogg" => Some("audio/ogg"),
-        "m4a" => Some("audio/mp4"),
-        "flac" => Some("audio/flac"),
-        "pdf" => Some("application/pdf"),
-        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
-        "doc" => Some("application/msword"),
-        "dotx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.template"),
-        "odt" => Some("application/vnd.oasis.opendocument.text"),
-        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
-        "ppt" => Some("application/vnd.ms-powerpoint"),
-        "odp" => Some("application/vnd.oasis.opendocument.presentation"),
-        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-        "xls" => Some("application/vnd.ms-excel"),
-        "ods" => Some("application/vnd.oasis.opendocument.spreadsheet"),
-        _ => None,
-    }
+    crate::config::media_mime_for_ext(ext)
 }
 
 fn attachment_mime_from_ext(ext: &str) -> &'static str {
-    if let Some(m) = media_mime_from_ext(ext) {
-        return m;
-    }
-    match ext {
-        "md" | "markdown" => "text/markdown",
-        "json" => "application/json",
-        "csv" => "text/csv",
-        "html" | "htm" => "text/html",
-        "svg" => "image/svg+xml",
-        "xml" => "text/xml",
-        _ => "text/plain",
-    }
+    crate::config::attachment_mime_for_ext(ext)
+}
+
+fn has_parent_dir_component(rel: &str) -> bool {
+    Path::new(rel)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
 /// Validates and resolves 1..=6 relative paths inside `folder` for native CDP `DOM.setFileInputFiles`
-/// (zero base64 overhead, supports large videos/PDFs/Office docs up to 64 MB while blocking traversal & secrets).
+/// (zero base64 overhead, supports large videos/PDFs/Office docs up to 64 MB while enforcing
+/// project boundary, secret-file guards, and `rules.blocked_paths`).
 fn resolve_project_attachment_paths(
     folder: &Path,
     rel_paths: &[String],
+) -> Result<(Vec<String>, Vec<String>)> {
+    let rules = crate::config::current_rules_for_project(folder);
+    resolve_project_attachment_paths_with_rules(folder, rel_paths, &rules)
+}
+
+fn resolve_project_attachment_paths_with_rules(
+    folder: &Path,
+    rel_paths: &[String],
+    rules: &crate::config::RulesConfig,
 ) -> Result<(Vec<String>, Vec<String>)> {
     if !folder.is_dir() {
         bail!("Project folder not found: {}", folder.display());
@@ -4523,7 +4444,7 @@ fn resolve_project_attachment_paths(
     for raw in rel_paths.iter().take(6) {
         let rel = raw.trim().replace('\\', "/").trim_start_matches('/').to_string();
         if rel.is_empty()
-            || rel.contains("..")
+            || has_parent_dir_component(&rel)
             || rel.starts_with('/')
             || Path::new(&rel).is_absolute()
         {
@@ -4541,6 +4462,10 @@ fn resolve_project_attachment_paths(
         };
         if !canon.starts_with(&root_canon) || !canon.is_file() {
             errors.push(format!("{rel}: outside project folder or not a file"));
+            continue;
+        }
+        if let Err(e) = crate::security::assert_read_allowed(rules, &rel, &canon, &rel) {
+            errors.push(e.to_string());
             continue;
         }
         let Ok(meta) = fs::metadata(&canon) else {
@@ -4567,12 +4492,24 @@ fn resolve_project_attachment_paths(
 }
 
 /// Decodes and writes generated AI Studio media (PNG, JPEG, WebP, SVG, WAV, MP3, MP4) safely inside
-/// `<project>/<output_dir>/` with project boundary checks, secret-path guards, and unique filenames.
+/// `<project>/<output_dir>/` with pre-create symlink confinement, project write-rule checks,
+/// non-overwriting unique filenames, and undoable history tracking (`undo_change`).
 fn save_generated_media_to_project(
     folder: &Path,
     project_name: &str,
     output_dir: &str,
     items: &[Value],
+) -> Result<Value> {
+    let rules = crate::config::current_rules_for_project(folder);
+    save_generated_media_to_project_with_rules(folder, project_name, output_dir, items, &rules)
+}
+
+fn save_generated_media_to_project_with_rules(
+    folder: &Path,
+    project_name: &str,
+    output_dir: &str,
+    items: &[Value],
+    rules: &crate::config::RulesConfig,
 ) -> Result<Value> {
     if !folder.is_dir() {
         bail!("Project folder not found: {}", folder.display());
@@ -4583,7 +4520,7 @@ fn save_generated_media_to_project(
         .trim_matches('/')
         .to_string();
     if rel_dir.is_empty()
-        || rel_dir.contains("..")
+        || has_parent_dir_component(&rel_dir)
         || Path::new(&rel_dir).is_absolute()
         || crate::security::is_secret_rel_path(&rel_dir)
     {
@@ -4591,6 +4528,12 @@ fn save_generated_media_to_project(
     }
     let root_canon = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
     let dest_dir = folder.join(&rel_dir);
+    // Verify symlink confinement BEFORE creating any directories on disk.
+    let pre_canon = crate::security::realpath_or_ancestor(&dest_dir);
+    if !pre_canon.starts_with(&root_canon) {
+        bail!("Output directory escapes project folder");
+    }
+    crate::security::assert_write_allowed(rules, &rel_dir, &pre_canon, &rel_dir)?;
     fs::create_dir_all(&dest_dir)
         .with_context(|| format!("failed to create output directory {}", dest_dir.display()))?;
     let dest_dir_canon = fs::canonicalize(&dest_dir).unwrap_or_else(|_| dest_dir.clone());
@@ -4598,8 +4541,10 @@ fn save_generated_media_to_project(
         bail!("Output directory escapes project folder");
     }
 
+    let empty_ro: HashMap<String, PathBuf> = HashMap::new();
     let mut saved: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut hist_steps: Vec<crate::history::HistoryStep> = Vec::new();
     for (idx, item) in items.iter().take(12).enumerate() {
         let Some(b64) = item.get("data").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
             errors.push(format!("item #{}: missing base64 data", idx + 1));
@@ -4617,19 +4562,7 @@ fn save_generated_media_to_project(
             .get("mimeType")
             .and_then(|v| v.as_str())
             .unwrap_or("image/png");
-        let default_ext = match mime.split(';').next().unwrap_or("").trim() {
-            "image/png" => "png",
-            "image/jpeg" => "jpg",
-            "image/webp" => "webp",
-            "image/gif" => "gif",
-            "image/svg+xml" => "svg",
-            "audio/wav" => "wav",
-            "audio/mpeg" | "audio/mp3" => "mp3",
-            "audio/ogg" => "ogg",
-            "video/mp4" => "mp4",
-            "video/webm" => "webm",
-            _ => "bin",
-        };
+        let default_ext = crate::config::ext_for_mime(mime);
         let raw_name = item
             .get("filename")
             .and_then(|v| v.as_str())
@@ -4666,14 +4599,20 @@ fn save_generated_media_to_project(
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or(default_ext);
+            let mut found_free = false;
             for suffix in 2..=999u32 {
                 let next_nm = format!("{stem}-{suffix}.{ext}");
                 let next_path = dest_dir_canon.join(&next_nm);
                 if !next_path.exists() {
                     candidate_name = next_nm;
                     target = next_path;
+                    found_free = true;
                     break;
                 }
+            }
+            if !found_free {
+                errors.push(format!("{rel_dir}/{clean_name}: too many conflicting files (999+)"));
+                continue;
             }
         }
         let rel_path = format!("{rel_dir}/{candidate_name}");
@@ -4681,8 +4620,16 @@ fn save_generated_media_to_project(
             errors.push(format!("{rel_path}: blocked secret path"));
             continue;
         }
+        if let Err(e) = crate::security::assert_write_allowed(rules, &rel_path, &target, &rel_path) {
+            errors.push(e.to_string());
+            continue;
+        }
+        let snap = crate::history::snapshot_path(folder, &empty_ro, &target).ok();
         match crate::config::write_atomic(&target, &bytes, false) {
             Ok(()) => {
+                if let Some(step) = snap {
+                    hist_steps.push(step);
+                }
                 saved.push(json!({
                     "path": rel_path,
                     "filename": candidate_name,
@@ -4696,11 +4643,24 @@ fn save_generated_media_to_project(
     if saved.is_empty() {
         bail!("Failed to save any generated media ({})", errors.join("; "));
     }
+    let change_id = if !hist_steps.is_empty() {
+        crate::history::record_change(
+            folder,
+            "aistudio_extract_media",
+            &format!("save {} AI Studio media file(s) to {rel_dir}", saved.len()),
+            hist_steps,
+            "aistudio",
+        )
+        .ok()
+    } else {
+        None
+    };
     Ok(json!({
         "ok": true,
         "project": project_name,
         "outputDir": rel_dir,
         "count": saved.len(),
+        "changeId": change_id,
         "saved": saved,
         "errors": errors,
     }))
@@ -4711,6 +4671,16 @@ fn read_project_files_for_attachment(
     project_name: &str,
     rel_paths: &[String],
 ) -> Result<Value> {
+    let rules = crate::config::current_rules_for_project(folder);
+    read_project_files_for_attachment_with_rules(folder, project_name, rel_paths, &rules)
+}
+
+fn read_project_files_for_attachment_with_rules(
+    folder: &Path,
+    project_name: &str,
+    rel_paths: &[String],
+    rules: &crate::config::RulesConfig,
+) -> Result<Value> {
     if !folder.is_dir() {
         bail!("Project folder not found: {}", folder.display());
     }
@@ -4720,7 +4690,7 @@ fn read_project_files_for_attachment(
     for raw in rel_paths.iter().take(6) {
         let rel = raw.trim().replace('\\', "/").trim_start_matches('/').to_string();
         if rel.is_empty()
-            || rel.contains("..")
+            || has_parent_dir_component(&rel)
             || rel.starts_with('/')
             || Path::new(&rel).is_absolute()
         {
@@ -4738,6 +4708,10 @@ fn read_project_files_for_attachment(
         };
         if !canon.starts_with(&root_canon) || !canon.is_file() {
             errors.push(format!("{rel}: outside project folder or not a file"));
+            continue;
+        }
+        if let Err(e) = crate::security::assert_read_allowed(rules, &rel, &canon, &rel) {
+            errors.push(e.to_string());
             continue;
         }
         let Ok(meta) = fs::metadata(&canon) else {
@@ -4960,7 +4934,7 @@ async fn spawn_swarm_via_ctrl(
             "# Rebound Swarm Worker — {role}\n\n- Target project: **{proj_name}**\n{branch_line}{goal_block}\n## Your assigned task\n{task}\n\n## Swarm discipline\n1. Stay within your assigned scope.\n2. Verify your changes with tests before finishing.\n3. End with a short summary of changed files and verification results."
         );
         let (rtx, rrx) = tokio::sync::oneshot::channel();
-        let _ = tx.send(CdpControlCmd::OpenTab {
+        let _ = tx.send(CdpControlCmd::OpenTab(Box::new(PendingCreateTab {
             url: build_aistudio_surface_url("chat", account_prefix, model),
             seed_payload: Some(SeedTabPayload {
                 prompt,
@@ -4975,7 +4949,7 @@ async fn spawn_swarm_via_ctrl(
             task: Some(task.clone()),
             worker_session,
             reply: Some(rtx),
-        });
+        })));
         if let Ok(Ok(Ok(val))) = tokio::time::timeout(Duration::from_secs(6), rrx).await {
             spawned.push(json!({
                 "role": role,
@@ -5016,7 +4990,7 @@ async fn spawn_swarm_via_ctrl(
         review_lines.push(String::new());
         review_lines.push("Use `git_status` and `git_diff` to inspect worker changes and issue a clear merge verdict.".to_string());
         let (rtx, rrx) = tokio::sync::oneshot::channel();
-        let _ = tx.send(CdpControlCmd::OpenTab {
+        let _ = tx.send(CdpControlCmd::OpenTab(Box::new(PendingCreateTab {
             url: build_aistudio_surface_url("compare", account_prefix, model),
             seed_payload: Some(SeedTabPayload {
                 prompt: review_lines.join("\n"),
@@ -5031,7 +5005,7 @@ async fn spawn_swarm_via_ctrl(
             task: Some("Review & merge verdict".to_string()),
             worker_session: None,
             reply: Some(rtx),
-        });
+        })));
         let _ = tokio::time::timeout(Duration::from_secs(6), rrx).await;
     }
 
@@ -5083,17 +5057,19 @@ struct SeedTabPayload {
     media_task: Option<Value>,
 }
 
+struct PendingCreateTab {
+    url: String,
+    seed_payload: Option<SeedTabPayload>,
+    role: Option<String>,
+    project: Option<String>,
+    branch: Option<String>,
+    task: Option<String>,
+    worker_session: Option<(String, String, String)>,
+    reply: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
+}
+
 enum CdpControlCmd {
-    OpenTab {
-        url: String,
-        seed_payload: Option<SeedTabPayload>,
-        role: Option<String>,
-        project: Option<String>,
-        branch: Option<String>,
-        task: Option<String>,
-        worker_session: Option<(String, String, String)>,
-        reply: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
-    },
+    OpenTab(Box<PendingCreateTab>),
     CloseSwarmTabs,
 }
 
@@ -5446,7 +5422,7 @@ impl AiStudioManager {
             inject_instructions: true,
             media_task: None,
         });
-        tx.send(CdpControlCmd::OpenTab {
+        tx.send(CdpControlCmd::OpenTab(Box::new(PendingCreateTab {
             url,
             seed_payload,
             role: None,
@@ -5455,7 +5431,7 @@ impl AiStudioManager {
             task: None,
             worker_session: None,
             reply: Some(rtx),
-        })
+        })))
         .map_err(|_| anyhow!("AI Studio bridge channel closed."))?;
         match tokio::time::timeout(Duration::from_secs(6), rrx).await {
             Ok(Ok(res)) => res,
@@ -6386,16 +6362,6 @@ async fn run_cdp_bridge_loop(
         });
     }
 
-    struct PendingCreateTab {
-        url: String,
-        seed_payload: Option<SeedTabPayload>,
-        role: Option<String>,
-        project: Option<String>,
-        branch: Option<String>,
-        task: Option<String>,
-        worker_session: Option<(String, String, String)>,
-        reply: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
-    }
     let mut pending_creates: HashMap<u64, PendingCreateTab> = HashMap::new();
     let mut pending_eval_replies: HashMap<u64, (String, String, bool)> = HashMap::new(); // eval_id -> (session_id, req_id, is_fallback)
     enum PendingAttachStep {
@@ -6451,18 +6417,10 @@ async fn run_cdp_bridge_loop(
             }
             Some(ctrl_cmd) = ctrl_rx.recv() => {
                 match ctrl_cmd {
-                    CdpControlCmd::OpenTab { url, seed_payload, role, project, branch, task, worker_session, reply } => {
+                    CdpControlCmd::OpenTab(req_tab) => {
                         let cid = next_id();
-                        pending_creates.insert(cid, PendingCreateTab {
-                            url: url.clone(),
-                            seed_payload,
-                            role,
-                            project,
-                            branch,
-                            task,
-                            worker_session,
-                            reply,
-                        });
+                        let url = req_tab.url.clone();
+                        pending_creates.insert(cid, *req_tab);
                         let req = json!({
                             "id": cid,
                             "method": "Target.createTarget",
@@ -6490,7 +6448,7 @@ async fn run_cdp_bridge_loop(
                         if let Ok(mut map) = tab_session_overrides.lock() {
                             map.clear();
                         }
-                        let to_close: Vec<(String, String)> = swarm_cleanup_sessions.drain(..).collect();
+                        let to_close: Vec<(String, String)> = std::mem::take(&mut swarm_cleanup_sessions);
                         if !to_close.is_empty() {
                             tokio::spawn(async move {
                                 let c = reqwest::Client::builder()
@@ -8226,7 +8184,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         fs::write(base.join("latest.mp4"), b"mp4video").unwrap();
 
-        let out = collect_latest_media_in_dirs(&[base.clone()]).unwrap();
+        let out = collect_latest_media_in_dirs(std::slice::from_ref(&base)).unwrap();
         assert_eq!(out["ok"], true);
         assert_eq!(out["filename"], "latest.mp4");
         assert_eq!(out["mimeType"], "video/mp4");
@@ -8547,7 +8505,52 @@ mod tests {
         .unwrap();
         assert_eq!(saved["ok"].as_bool(), Some(true));
         assert_eq!(saved["count"].as_u64(), Some(1));
+        assert!(saved["changeId"].as_u64().is_some());
         assert!(tmp.join("aistudio-media").join("hero.png").is_file());
+
+        // Verify undo_change reverts saved AI Studio media cleanly.
+        let change_id = saved["changeId"].as_u64().unwrap();
+        let (undo_entry_id, _, _) =
+            crate::history::undo_change(&tmp, &HashMap::new(), false, true, Some(change_id)).unwrap();
+        assert!(undo_entry_id > change_id);
+        let changes_after = crate::history::load_changes(&tmp).unwrap();
+        assert!(changes_after.iter().any(|c| c.id == change_id && c.undone));
+        assert!(!tmp.join("aistudio-media").join("hero.png").exists());
+
+        // Verify filenames containing literal ".." (not ParentDir) are allowed while project rules block restricted paths.
+        fs::write(tmp.join("v1..v2.png"), b"png").unwrap();
+        fs::create_dir_all(tmp.join("private-vault")).unwrap();
+        fs::write(tmp.join("private-vault").join("secret.txt"), b"classified").unwrap();
+        let rules = crate::config::RulesConfig {
+            blocked_paths: vec!["private-vault/**".into()],
+            read_only_files: vec!["locked/**".into()],
+            ..Default::default()
+        };
+        let (ok_paths, rule_errs) = resolve_project_attachment_paths_with_rules(
+            &tmp,
+            &[
+                "v1..v2.png".to_string(),
+                "private-vault/secret.txt".to_string(),
+                "../escape.txt".to_string(),
+            ],
+            &rules,
+        )
+        .unwrap();
+        assert_eq!(ok_paths.len(), 1);
+        assert!(ok_paths[0].ends_with("v1..v2.png"));
+        assert_eq!(rule_errs.len(), 2);
+
+        let blocked_save = save_generated_media_to_project_with_rules(
+            &tmp,
+            "demo",
+            "locked",
+            &[json!({ "filename": "out.png", "mimeType": "image/png", "data": png_b64 })],
+            &rules,
+        );
+        assert!(blocked_save.is_err());
+        assert!(!tmp.join("locked").exists());
+
+        let _ = fs::remove_dir_all(crate::history::hist_dir(&tmp));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

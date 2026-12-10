@@ -635,7 +635,7 @@ pub fn detect_local_server_url(text: &str) -> Option<String> {
     let re = RE.get_or_init(|| {
         Regex::new(r#"https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]):(\d{2,5})(?:/[^\s"'<>)\]]*)?"#).unwrap()
     });
-    for m in re.find_iter(text) {
+    if let Some(m) = re.find_iter(text).next() {
         let raw = m.as_str().trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'));
         let normalized = raw
             .replace("http://0.0.0.0:", "http://127.0.0.1:")

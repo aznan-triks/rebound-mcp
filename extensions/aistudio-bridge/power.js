@@ -788,6 +788,50 @@
     return { x, y, screenX, screenY, width: rect.width, height: rect.height };
   }
 
+  async function withReboundHostsPassthrough(fn) {
+    const hosts = [];
+    if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+      for (const h of document.querySelectorAll('#rebound-aistudio-host, #rebound-autocontinue-host')) {
+        if (h && typeof h.setAttribute === 'function') {
+          h.setAttribute('data-rebound-passthrough', '1');
+          hosts.push(h);
+        }
+      }
+    }
+    try {
+      return await fn();
+    } finally {
+      for (const h of hosts) {
+        try { h.removeAttribute('data-rebound-passthrough'); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  function isElementExposedAtPoint(el, x, y) {
+    if (!el) return false;
+    if (typeof window !== 'undefined') {
+      const vw = Number(window.innerWidth || 0);
+      const vh = Number(window.innerHeight || 0);
+      if (vw > 0 && vh > 0 && (x < 2 || y < 2 || x > vw - 2 || y > vh - 2)) {
+        return false;
+      }
+    }
+    if (typeof document === 'undefined' || typeof document.elementFromPoint !== 'function') {
+      return true;
+    }
+    try {
+      const hit = document.elementFromPoint(x, y);
+      if (!hit) return false;
+      if (hit.id === 'rebound-aistudio-host' || hit.id === 'rebound-autocontinue-host') return false;
+      if (hit.closest && hit.closest('#rebound-aistudio-host, #rebound-autocontinue-host')) return false;
+      return hit === el ||
+        (typeof el.contains === 'function' && el.contains(hit)) ||
+        (typeof hit.contains === 'function' && hit.contains(el));
+    } catch {
+      return false;
+    }
+  }
+
   async function humanClick(el, opts) {
     if (!el) return false;
     try {
@@ -798,21 +842,30 @@
     const pt = computeElementPoint(el);
     const useCdp = Boolean(humanActor && pt && !(opts && opts.domOnly));
     if (useCdp) {
-      try {
-        const resp = await humanActor({
-          type: 'CDP_CLICK_POINT',
-          x: pt.x,
-          y: pt.y,
-          button: (opts && opts.button) || 'left',
-          clickCount: (opts && opts.clickCount) || 1,
-          showCursor: canShowVirtualCursor() && !(opts && opts.silentCursor),
-          screenX: pt.screenX,
-          screenY: pt.screenY,
-        });
-        if (resp && resp.ok) return true;
-      } catch {
-        // fallback to native DOM click
-      }
+      const cdpOk = await withReboundHostsPassthrough(async () => {
+        if (!isElementExposedAtPoint(el, pt.x, pt.y)) {
+          return false;
+        }
+        try {
+          const resp = await humanActor({
+            type: 'CDP_CLICK_POINT',
+            x: pt.x,
+            y: pt.y,
+            button: (opts && opts.button) || 'left',
+            clickCount: (opts && opts.clickCount) || 1,
+            showCursor: canShowVirtualCursor() && !(opts && opts.silentCursor),
+            screenX: pt.screenX,
+            screenY: pt.screenY,
+          });
+          return Boolean(resp && resp.ok);
+        } catch {
+          return false;
+        }
+      });
+      if (cdpOk) return true;
+    }
+    if (typeof el.focus === 'function') {
+      try { el.focus({ preventScroll: true }); } catch { /* ignore */ }
     }
     if (typeof el.click === 'function') {
       el.click();
@@ -861,7 +914,7 @@
       const vx = pt ? pt.x : (typeof window !== 'undefined' ? Math.round((window.innerWidth || 800) / 2) : 400);
       const vy = pt ? pt.y : (typeof window !== 'undefined' ? Math.round((window.innerHeight || 600) / 2) : 300);
       try {
-        const resp = await humanActor({
+        const resp = await withReboundHostsPassthrough(() => humanActor({
           type: 'CDP_SCROLL_POINT',
           x: vx,
           y: vy,
@@ -870,7 +923,7 @@
           showCursor: canShowVirtualCursor(),
           screenX: pt ? pt.screenX : null,
           screenY: pt ? pt.screenY : null,
-        });
+        }));
         if (resp && resp.ok) return true;
       } catch { /* fallback */ }
     }
@@ -1142,14 +1195,23 @@
       return { found: true, value: '' };
     }
     // Chip / toggle-button fallback (e.g. Aspect Ratio / Resolution pills on Nano Banana)
-    const btnHit = [...scope.querySelectorAll('button:not([disabled]), [role="radio"], [role="option"]')].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el)).find(el => {
-      const txt = `${el.getAttribute('aria-label') || ''} ${(el.textContent || '')}`.replace(/\s+/g, ' ').trim().toLowerCase();
-      return txt === needle || txt.includes(needle);
+    // Strictly scoped to a setting row matching labelRegex so short needles like "1k" never click unrelated controls.
+    const rowScope = [...scope.querySelectorAll('.settings-item, .setting-row, fieldset, section, div')].find(el => {
+      if (el.closest('#rebound-aistudio-host') || !isVisible(el)) return false;
+      const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      return txt.length > 0 && txt.length < 320 && labelRegex.test(txt) &&
+        el.querySelector('button:not([disabled]), [role="radio"], [role="option"]');
     });
-    if (btnHit) {
-      await humanClick(btnHit);
-      await bgSleep(120);
-      return { found: true, value: targetText };
+    if (rowScope) {
+      const btnHit = [...rowScope.querySelectorAll('button:not([disabled]), [role="radio"], [role="option"]')].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el)).find(el => {
+        const txt = `${el.getAttribute('aria-label') || ''} ${(el.textContent || '')}`.replace(/\s+/g, ' ').trim().toLowerCase();
+        return txt === needle || txt.includes(needle);
+      });
+      if (btnHit) {
+        await humanClick(btnHit);
+        await bgSleep(120);
+        return { found: true, value: targetText };
+      }
     }
     return { found: false, value: '' };
   }

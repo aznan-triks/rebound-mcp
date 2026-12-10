@@ -691,7 +691,7 @@ pub async fn build_doctor_report() -> Value {
     let easy_cfg = crate::config::load_config();
     let sb_cfg = load_sandbox_config().ok();
     let perms = crate::config::load_permanent_instances();
-    let running = crate::ui::list_running_instances();
+    let running = crate::supervisor::list_running_instances();
     let exe_path = std::env::current_exe()
         .map(|p| crate::config::display_path(&p))
         .unwrap_or_default();

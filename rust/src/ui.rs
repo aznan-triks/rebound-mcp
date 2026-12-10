@@ -310,31 +310,7 @@ impl UiState {
 const WINDOW_CHECK_SECS: u64 = 10;
 const NO_WINDOW_EXIT_SECS: u64 = 45;
 
-pub fn list_running_instances() -> Vec<AdminRecord> {
-    let mut out = Vec::new();
-    let dir = easy_mcp_home();
-    if let Ok(rd) = fs::read_dir(&dir) {
-        for ent in rd.flatten() {
-            let fname = ent.file_name().to_string_lossy().into_owned();
-            if fname.starts_with("admin-") && fname.ends_with(".json") {
-                if let Ok(txt) = fs::read_to_string(ent.path()) {
-                    if let Ok(rec) = serde_json::from_str::<AdminRecord>(&txt) {
-                        let alive = !rec.admin.is_empty()
-                            && (is_process_alive(rec.pid)
-                                || crate::platform::listening_pid(rec.port) == Some(rec.pid));
-                        if alive {
-                            out.push(rec);
-                        } else {
-                            let _ = fs::remove_file(ent.path());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out.sort_by(|a, b| (!a.sandbox).cmp(&(!b.sandbox)).then(a.port.cmp(&b.port)));
-    out
-}
+pub use crate::supervisor::list_running_instances;
 
 pub fn translate_ui_text(lang: &str, key: &str, vars: &[(&str, String)]) -> String {
     let textes: Value = serde_json::from_slice(EMBED_TEXTES_JSON).unwrap_or_else(|_| json!({}));
@@ -8703,7 +8679,7 @@ mod tests {
 
         let alt_bin = fallback_dir.join(bin_name);
         fs::write(&alt_bin, b"stub").unwrap();
-        let found = resolve_rebound_exe_from(&missing, &[fallback_dir.clone()]).unwrap();
+        let found = resolve_rebound_exe_from(&missing, std::slice::from_ref(&fallback_dir)).unwrap();
         assert_eq!(found, PathBuf::from(crate::config::display_path(&alt_bin)));
 
         let _ = fs::remove_dir_all(&base);

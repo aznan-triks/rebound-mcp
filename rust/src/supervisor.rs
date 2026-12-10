@@ -7,10 +7,38 @@ use chrono::{DateTime, Duration, Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    activity_file, expand_env_vars, load_json_object, sandbox_config_file, sandbox_state_file,
-    supervisor_log_file, supervisor_state_file,
+    activity_file, easy_mcp_home, expand_env_vars, load_json_object, sandbox_config_file,
+    sandbox_state_file, supervisor_log_file, supervisor_state_file, AdminRecord,
 };
-use crate::platform::is_process_alive;
+use crate::platform::{is_process_alive, listening_pid};
+
+/// Lists live running rebound-mcp server instances discovered from `<home>/admin-*.json`,
+/// pruning stale records whose process is no longer alive.
+pub fn list_running_instances() -> Vec<AdminRecord> {
+    let mut out = Vec::new();
+    let dir = easy_mcp_home();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if fname.starts_with("admin-") && fname.ends_with(".json") {
+                if let Ok(txt) = fs::read_to_string(ent.path()) {
+                    if let Ok(rec) = serde_json::from_str::<AdminRecord>(&txt) {
+                        let alive = !rec.admin.is_empty()
+                            && (is_process_alive(rec.pid)
+                                || listening_pid(rec.port) == Some(rec.pid));
+                        if alive {
+                            out.push(rec);
+                        } else {
+                            let _ = fs::remove_file(ent.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| (!a.sandbox).cmp(&(!b.sandbox)).then(a.port.cmp(&b.port)));
+    out
+}
 
 #[derive(Debug, Clone)]
 pub struct SupervisorSettings {

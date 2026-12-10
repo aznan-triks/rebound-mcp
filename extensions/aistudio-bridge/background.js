@@ -651,14 +651,33 @@ async function handleMessage(msg) {
               data: im.data,
             });
           }
-        } else if (res.text) {
-          const b64 = btoa(unescape(encodeURIComponent(res.text)));
+        } else if (typeof res.text === 'string' && res.text.length > 0) {
+          const bytes = new TextEncoder().encode(res.text);
+          let bin = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+          }
+          const b64 = btoa(bin);
+          const ext = (rel.split('.').pop() || '').toLowerCase();
+          const textMimeMap = {
+            md: 'text/markdown',
+            markdown: 'text/markdown',
+            json: 'application/json',
+            csv: 'text/csv',
+            html: 'text/html',
+            htm: 'text/html',
+            svg: 'image/svg+xml',
+            xml: 'text/xml',
+          };
           items.push({
             path: rel,
             filename: rel.split('/').pop() || 'file.txt',
-            mimeType: rel.endsWith('.md') ? 'text/markdown' : 'text/plain',
+            mimeType: textMimeMap[ext] || 'text/plain',
             data: b64,
           });
+        } else {
+          errors.push(`${rel}: empty file`);
         }
       }
       if (!items.length) return { ok: false, error: errors.join('; ') || 'No files could be prepared.' };

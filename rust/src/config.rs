@@ -1962,6 +1962,107 @@ pub fn expand_env_vars(input: &str) -> String {
     out
 }
 
+/// Single source of truth for image MIME types supported across MCP tools & AI Studio.
+pub fn image_mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Single source of truth for non-image multimodal MIME types (audio, video, PDF, Office/OpenDocument).
+pub fn multimodal_media_mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "ogg" => Some("audio/ogg"),
+        "m4a" => Some("audio/mp4"),
+        "flac" => Some("audio/flac"),
+        "mp4" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mov" => Some("video/quicktime"),
+        "pdf" => Some("application/pdf"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "doc" => Some("application/msword"),
+        "dotx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.template"),
+        "odt" => Some("application/vnd.oasis.opendocument.text"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "odp" => Some("application/vnd.oasis.opendocument.presentation"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "ods" => Some("application/vnd.oasis.opendocument.spreadsheet"),
+        _ => None,
+    }
+}
+
+/// Returns a MIME type for any supported image or multimodal media/document file extension.
+pub fn media_mime_for_ext(ext: &str) -> Option<&'static str> {
+    image_mime_for_ext(ext).or_else(|| multimodal_media_mime_for_ext(ext))
+}
+
+/// Returns the best MIME type for attaching any project file (media, Office doc, or text/markup).
+pub fn attachment_mime_for_ext(ext: &str) -> &'static str {
+    if let Some(m) = media_mime_for_ext(ext) {
+        return m;
+    }
+    match ext.to_ascii_lowercase().as_str() {
+        "md" | "markdown" => "text/markdown",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "svg" => "image/svg+xml",
+        "xml" => "text/xml",
+        _ => "text/plain",
+    }
+}
+
+/// Reverse lookup from MIME type (ignoring parameters like `;charset=utf-8`) to canonical extension.
+pub fn ext_for_mime(mime: &str) -> &'static str {
+    match mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        "audio/wav" => "wav",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/mp4" => "m4a",
+        "audio/flac" => "flac",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "application/pdf" => "pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template" => "dotx",
+        "application/vnd.oasis.opendocument.text" => "odt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.oasis.opendocument.presentation" => "odp",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.oasis.opendocument.spreadsheet" => "ods",
+        _ => "bin",
+    }
+}
+
+/// Returns true when `mime` represents an Office or OpenDocument binary document.
+pub fn is_office_document_mime(mime: &str) -> bool {
+    mime.contains("wordprocessingml")
+        || mime.contains("presentationml")
+        || mime.contains("spreadsheetml")
+        || mime.contains("opendocument")
+        || matches!(
+            mime,
+            "application/msword" | "application/vnd.ms-powerpoint" | "application/vnd.ms-excel"
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2195,7 +2296,7 @@ mod tests {
 
         let res = purge_project_config_in_home(&home, &proj_a).unwrap();
         assert_eq!(res["removedOverrides"].as_u64().unwrap(), 1);
-        assert_eq!(res["removedRecent"].as_bool().unwrap(), true);
+        assert!(res["removedRecent"].as_bool().unwrap());
         assert_eq!(res["removedHistory"].as_u64().unwrap(), 1);
 
         let after_cfg = load_json_object(&home.join("config.json"));
@@ -2210,5 +2311,26 @@ mod tests {
         assert!(!hist_a.exists());
         assert_eq!(fs::read_to_string(&user_file).unwrap(), "important user data");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shared_mime_table_roundtrips_media_and_office_docs() {
+        for (ext, expected_mime) in [
+            ("png", "image/png"),
+            ("MP4", "video/mp4"),
+            ("pdf", "application/pdf"),
+            ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+            ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            ("odt", "application/vnd.oasis.opendocument.text"),
+        ] {
+            let mime = media_mime_for_ext(ext).expect(ext);
+            assert_eq!(mime, expected_mime);
+            assert_eq!(ext_for_mime(mime), ext.to_ascii_lowercase());
+        }
+        assert!(is_office_document_mime(media_mime_for_ext("docx").unwrap()));
+        assert!(!is_office_document_mime("image/png"));
+        assert_eq!(attachment_mime_for_ext("svg"), "image/svg+xml");
+        assert_eq!(ext_for_mime("image/png; charset=binary"), "png");
     }
 }

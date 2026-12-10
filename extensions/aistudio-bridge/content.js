@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.34.0';
+  const BRIDGE_VERSION = '3.34.1';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -2615,7 +2615,7 @@
     }
 
     if (executing) {
-      renderUI(); // keep live elapsed timer ticking smoothly in the pill
+      renderPill(); // keep live elapsed timer ticking smoothly without rebuilding the open drawer
       return;
     }
     if (aborted) return;
@@ -2660,27 +2660,34 @@
     }
 
     // Active media generation worker: automatically extract & save generated images/SVG/audio/video to disk!
-    if (activeMediaTask && !activeMediaTask.saved && PWR && typeof PWR.extractGeneratedMediaFromTurnDom === 'function') {
+    if (activeMediaTask && !activeMediaTask.saved && !activeMediaTask.saving && PWR && typeof PWR.extractGeneratedMediaFromTurnDom === 'function') {
       const hasMediaEl = Boolean(lastTurn.querySelector('img, audio, video, svg'));
       if (hasMediaEl) {
-        const mediaItems = await PWR.extractGeneratedMediaFromTurnDom(lastTurn, {
-          filenamePrefix: activeMediaTask.filenamePrefix || `aistudio-${activeMediaTask.kind || 'asset'}`,
-        });
-        if (mediaItems.length) {
-          activeMediaTask.saved = true;
-          const saveResp = await sendBg({
-            type: 'SAVE_GENERATED_MEDIA',
-            project: activeMediaTask.project || resolveDefaultProjectName() || '',
-            outputDir: activeMediaTask.outputDir || 'aistudio-media',
-            items: mediaItems,
+        activeMediaTask.saving = true;
+        try {
+          const mediaItems = await PWR.extractGeneratedMediaFromTurnDom(lastTurn, {
+            filenamePrefix: activeMediaTask.filenamePrefix || `aistudio-${activeMediaTask.kind || 'asset'}`,
           });
-          if (saveResp && saveResp.ok) {
-            showToast(`Media worker saved ${saveResp.count} file(s) to ${saveResp.outputDir}.`, false);
-            addLog({ kind: 'info', label: `Media saved (${saveResp.count} file(s))`, ok: true });
-          } else {
-            addLog({ kind: 'error', label: 'Media save failed', ok: false, detail: (saveResp && saveResp.error) || '' });
+          if (mediaItems.length) {
+            const saveResp = await sendBg({
+              type: 'SAVE_GENERATED_MEDIA',
+              project: activeMediaTask.project || resolveDefaultProjectName() || '',
+              outputDir: activeMediaTask.outputDir || 'aistudio-media',
+              items: mediaItems,
+            });
+            if (saveResp && saveResp.ok) {
+              activeMediaTask.saved = true;
+              showToast(`Media worker saved ${saveResp.count} file(s) to ${saveResp.outputDir}.`, false);
+              addLog({ kind: 'info', label: `Media saved (${saveResp.count} file(s))`, ok: true });
+            } else {
+              activeMediaTask.failCount = (activeMediaTask.failCount || 0) + 1;
+              if (activeMediaTask.failCount >= 3) activeMediaTask.saved = true;
+              addLog({ kind: 'error', label: 'Media save failed', ok: false, detail: (saveResp && saveResp.error) || '' });
+            }
+            renderUI();
           }
-          renderUI();
+        } finally {
+          if (activeMediaTask) activeMediaTask.saving = false;
         }
       }
     }
@@ -2690,7 +2697,7 @@
       if (Date.now() >= transientRetryState.nextAt) {
         await runTransientErrorRecovery(lastTurn, lastIdx, { kind: transientRetryState.kind, reason: transientRetryState.reason }, false);
       } else {
-        renderUI();
+        renderPill();
       }
       return;
     }
@@ -2914,8 +2921,13 @@
 
   const CSS_TEXT = `
     :host { all: initial; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #e6edf3; }
+    :host([data-rebound-passthrough="1"]), :host([data-rebound-passthrough="1"]) * { pointer-events: none !important; }
     * { box-sizing: border-box; }
-    .wrap { position: fixed; right: 18px; bottom: 18px; z-index: 2147483000; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+    .wrap { position: fixed; right: 24px; bottom: 96px; z-index: 2147483000; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+    .seg-modes { display: inline-flex; flex: 1; background: #0b0f17; border: 1px solid #2a3548; border-radius: 8px; padding: 2px; gap: 2px; }
+    .seg-mode-btn { flex: 1; background: transparent; color: #94a3b8; border: 0; border-radius: 6px; padding: 5px 7px; font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background .12s, color .12s; }
+    .seg-mode-btn:hover { color: #e2e8f0; background: #172033; }
+    .seg-mode-btn.active { background: #2563eb; color: #fff; }
     .pill { display: inline-flex; align-items: center; gap: 8px; padding: 8px 13px; border-radius: 999px; background: #141923; border: 1px solid #2b3547; color: #e6edf3; font-size: 12.5px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.42); transition: transform .12s, border-color .15s; user-select: none; }
     .pill:hover { border-color: #4f8cff; transform: translateY(-1px); }
     .pill-icos { display: inline-flex; align-items: center; }
@@ -3026,10 +3038,50 @@
   const drawer = document.createElement('div');
   drawer.className = 'drawer';
   drawer.hidden = true;
+  drawer.addEventListener('click', ev => ev.stopPropagation());
+  drawer.addEventListener('pointerdown', ev => ev.stopPropagation());
   const pill = document.createElement('div');
   pill.className = 'pill';
   wrap.append(drawer, pill);
   shadow.appendChild(wrap);
+
+  let lastAnchorPosKey = '';
+  let lastAnchorBottom = 96;
+  let lastAnchorRight = 24;
+  function positionWrapAboveChatBar() {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const vw = Number(window.innerWidth || 0);
+    const vh = Number(window.innerHeight || 0);
+    if (vw <= 0 || vh <= 0) return;
+    let bottomPx = 96;
+    let rightPx = 24;
+    let maxDrawerH = Math.max(240, Math.round(vh * 0.72));
+    try {
+      const input = findPromptInput();
+      const bar = (input && input.closest && input.closest('ms-prompt-input-wrapper, ms-prompt-box, .prompt-input-wrapper, footer, form'))
+        || document.querySelector('ms-prompt-input-wrapper, ms-prompt-box');
+      if (bar && typeof bar.getBoundingClientRect === 'function') {
+        const rect = bar.getBoundingClientRect();
+        if (rect && rect.width > 120 && rect.height > 20 && rect.top > 70 && rect.bottom <= vh + 48) {
+          bottomPx = Math.max(18, Math.round(vh - rect.top + 8));
+          rightPx = Math.max(18, Math.min(Math.round(vw - rect.right), Math.max(18, vw - 260)));
+          maxDrawerH = Math.max(220, Math.min(Math.round(vh * 0.76), Math.round(rect.top - 58)));
+        }
+      }
+    } catch { /* fallback to default above-bar offset */ }
+    const posKey = `${bottomPx}:${rightPx}:${maxDrawerH}`;
+    if (posKey === lastAnchorPosKey) return;
+    lastAnchorPosKey = posKey;
+    lastAnchorBottom = bottomPx;
+    lastAnchorRight = rightPx;
+    wrap.style.bottom = `${bottomPx}px`;
+    wrap.style.right = `${rightPx}px`;
+    drawer.style.maxHeight = `${maxDrawerH}px`;
+    if (toastEl) {
+      toastEl.style.bottom = `${bottomPx + 44}px`;
+      toastEl.style.right = `${rightPx}px`;
+    }
+  }
 
   let toastEl = null;
   let toastTimer = null;
@@ -3039,6 +3091,8 @@
     toastEl = document.createElement('div');
     toastEl.className = `toast${isErr ? ' err' : ''}`;
     toastEl.textContent = msg;
+    toastEl.style.bottom = `${lastAnchorBottom + 44}px`;
+    toastEl.style.right = `${lastAnchorRight}px`;
     shadow.appendChild(toastEl);
     toastTimer = setTimeout(() => {
       if (toastEl) {
@@ -3074,9 +3128,8 @@
     return img;
   }
 
-  function renderUI() {
+  function renderPill() {
     const connectedProjects = bridgeState.projects.filter(p => p.enabled && p.connected);
-    const mode = bridgeState.settings.mode || 'full_auto';
     const targetConfig = getTargetInstructionConfig();
     const instStatus = getInstructionStatus(targetConfig);
     const shortNames = connectedProjects.map(p => p.name).slice(0, 2).join(' + ') + (connectedProjects.length > 2 ? ' (+' + (connectedProjects.length - 2) + ')' : '');
@@ -3137,9 +3190,36 @@
       });
       pill.append(stopBtn);
     }
+    if (drawerOpen) {
+      const retryTitleEl = drawer.querySelector('[data-rebound-retry-title]');
+      if (retryTitleEl) {
+        retryTitleEl.textContent = transientRetryState.inProgress
+          ? 'Retrying AI Studio turn...'
+          : `Auto-retrying in ${retryWaitSec}s (attempt ${transientRetryState.attempts + 1}/${transientRetryState.maxAttempts})`;
+      }
+    }
+    positionWrapAboveChatBar();
+    return { connectedProjects, targetConfig, instStatus, retryWaitSec };
+  }
+
+  function renderUI(forceRebuild) {
+    const mode = bridgeState.settings.mode || 'full_auto';
+    const { connectedProjects, targetConfig, instStatus, retryWaitSec } = renderPill();
 
     drawer.hidden = !drawerOpen;
     if (!drawerOpen) return;
+
+    // Never destroy the open drawer while the user is interacting with a <select>, <input>, or <textarea> inside it.
+    if (!forceRebuild) {
+      const activeInDrawer = shadow.activeElement;
+      if (
+        activeInDrawer &&
+        drawer.contains(activeInDrawer) &&
+        (activeInDrawer.tagName === 'SELECT' || activeInDrawer.tagName === 'INPUT' || activeInDrawer.tagName === 'TEXTAREA')
+      ) {
+        return;
+      }
+    }
 
     drawer.replaceChildren();
 
@@ -3179,6 +3259,7 @@
       const rCard = document.createElement('div');
       rCard.className = 'card pending';
       const rTitle = document.createElement('strong');
+      rTitle.setAttribute('data-rebound-retry-title', '1');
       rTitle.textContent = transientRetryState.inProgress
         ? 'Retrying AI Studio turn...'
         : `Auto-retrying in ${retryWaitSec}s (attempt ${transientRetryState.attempts + 1}/${transientRetryState.maxAttempts})`;
@@ -3505,21 +3586,31 @@
     ctrlCard.className = 'card';
     const modeRow = document.createElement('div');
     modeRow.className = 'row';
-    const modeSel = document.createElement('select');
-    modeSel.style.flex = '1';
-    for (const [val, label] of [
-      ['full_auto', 'Full Auto (runs & replies automatically)'],
-      ['read_auto', 'Read Auto (asks before writes)'],
-      ['manual', 'Manual (asks before every call)'],
+    const modeSeg = document.createElement('div');
+    modeSeg.className = 'seg-modes';
+    modeSeg.setAttribute('role', 'radiogroup');
+    modeSeg.setAttribute('aria-label', 'Execution mode');
+    for (const [val, label, tip] of [
+      ['full_auto', 'Full Auto', 'Runs tool calls and replies automatically'],
+      ['read_auto', 'Read Auto', 'Runs read-only tools automatically, asks before writes'],
+      ['manual', 'Manual', 'Asks before every tool call'],
     ]) {
-      modeSel.add(new Option(label, val, val === mode, val === mode));
+      const mb = document.createElement('button');
+      mb.type = 'button';
+      mb.className = 'seg-mode-btn' + (val === mode ? ' active' : '');
+      mb.textContent = label;
+      mb.title = tip;
+      mb.setAttribute('aria-pressed', String(val === mode));
+      mb.addEventListener('click', async ev => {
+        ev.stopPropagation();
+        const r = await sendBg({ type: 'SET_SETTINGS', patch: { mode: val } });
+        if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
+        renderUI(true);
+      });
+      modeSeg.append(mb);
     }
-    modeSel.addEventListener('change', async () => {
-      const r = await sendBg({ type: 'SET_SETTINGS', patch: { mode: modeSel.value } });
-      if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
-      renderUI();
-    });
     const bUndo = Object.assign(document.createElement('button'), {
+      type: 'button',
       className: 'btn sm',
       textContent: 'Undo',
       title: 'Undo last file edit in rebound-mcp',
@@ -3535,7 +3626,7 @@
         showToast((r && r.error) || 'Nothing to undo.', true);
       }
     });
-    modeRow.append(modeSel, bUndo);
+    modeRow.append(modeSeg, bUndo);
     ctrlCard.append(modeRow);
 
     // Turn limit & delay presets (replaces hardcoded 25-turn cap)
@@ -4086,9 +4177,10 @@
     }
   }
 
-  pill.addEventListener('click', () => {
+  pill.addEventListener('click', ev => {
+    ev.stopPropagation();
     drawerOpen = !drawerOpen;
-    renderUI();
+    renderUI(true);
     if (drawerOpen) {
       refreshBridgeState(false).catch(() => {});
     }
@@ -4132,20 +4224,32 @@
 
     const onWinFocus = () => {
       if (!isOwnerActive()) return;
+      positionWrapAboveChatBar();
       refreshBridgeState(false).catch(() => {});
+    };
+    const onWinResize = () => {
+      if (!isOwnerActive()) return;
+      positionWrapAboveChatBar();
     };
     const onVisChange = () => {
       if (!isOwnerActive()) return;
-      if (!document.hidden) refreshBridgeState(false).catch(() => {});
+      if (!document.hidden) {
+        positionWrapAboveChatBar();
+        refreshBridgeState(false).catch(() => {});
+      }
     };
     window.addEventListener('focus', onWinFocus);
+    window.addEventListener('resize', onWinResize);
     document.addEventListener('visibilitychange', onVisChange);
 
     const observer = new MutationObserver(muts => {
       if (!isOwnerActive()) return;
       if (muts.every(m => m.target && host.contains(m.target))) return;
       if (scanTimer) clearTimeout(scanTimer);
-      scanTimer = setTimeout(() => { scanLatestTurn().catch(() => {}); }, 120);
+      scanTimer = setTimeout(() => {
+        positionWrapAboveChatBar();
+        scanLatestTurn().catch(() => {});
+      }, 120);
     });
     const observeTarget = document.body || document.documentElement;
     if (observeTarget) {
@@ -4175,6 +4279,7 @@
         return;
       }
       mountHost();
+      positionWrapAboveChatBar();
       scanLatestTurn().catch(() => {});
     }, 1500);
 
@@ -4199,6 +4304,7 @@
       clearInterval(fallbackInterval);
       observer.disconnect();
       window.removeEventListener('focus', onWinFocus);
+      window.removeEventListener('resize', onWinResize);
       document.removeEventListener('visibilitychange', onVisChange);
       document.removeEventListener('keydown', onDocKeydown, true);
       document.removeEventListener('click', onDocClick, true);

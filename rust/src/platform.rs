@@ -1163,8 +1163,8 @@ pub fn send_os_notification(title: &str, body: &str) {
         }
         let xml_title = escape_toast_xml(&clean_title).replace('\'', "''");
         let xml_body = escape_toast_xml(&clean_body).replace('\'', "''");
-        let ps_title = clean_title.replace('\'', "''").replace('\r', " ").replace('\n', " ");
-        let ps_body = clean_body.replace('\'', "''").replace('\r', " ").replace('\n', " ");
+        let ps_title = clean_title.replace('\'', "''").replace(['\r', '\n'], " ");
+        let ps_body = clean_body.replace('\'', "''").replace(['\r', '\n'], " ");
         let script = format!(
             "$ErrorActionPreference='SilentlyContinue'; \
              try {{ \

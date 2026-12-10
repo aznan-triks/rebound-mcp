@@ -1605,40 +1605,11 @@ fn assert_write_allowed_with_overrides(
 }
 
 fn image_mime_for_path(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        _ => None,
-    }
+    crate::config::image_mime_for_ext(path.extension()?.to_str()?)
 }
 
 fn multimodal_media_mime_for_path(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "mp3" => Some("audio/mpeg"),
-        "wav" => Some("audio/wav"),
-        "ogg" => Some("audio/ogg"),
-        "m4a" => Some("audio/mp4"),
-        "flac" => Some("audio/flac"),
-        "mp4" => Some("video/mp4"),
-        "webm" => Some("video/webm"),
-        "mov" => Some("video/quicktime"),
-        "pdf" => Some("application/pdf"),
-        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
-        "doc" => Some("application/msword"),
-        "dotx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.template"),
-        "odt" => Some("application/vnd.oasis.opendocument.text"),
-        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
-        "ppt" => Some("application/vnd.ms-powerpoint"),
-        "odp" => Some("application/vnd.oasis.opendocument.presentation"),
-        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-        "xls" => Some("application/vnd.ms-excel"),
-        "ods" => Some("application/vnd.oasis.opendocument.spreadsheet"),
-        _ => None,
-    }
+    crate::config::multimodal_media_mime_for_ext(path.extension()?.to_str()?)
 }
 
 /// Pushes the image as an MCP image block and returns the text line that describes it.
@@ -1686,12 +1657,7 @@ fn attach_media(
         "Audio"
     } else if mime == "application/pdf" {
         "PDF"
-    } else if mime.contains("wordprocessingml")
-        || mime.contains("presentationml")
-        || mime.contains("spreadsheetml")
-        || mime.contains("opendocument")
-        || matches!(mime, "application/msword" | "application/vnd.ms-powerpoint" | "application/vnd.ms-excel")
-    {
+    } else if crate::config::is_office_document_mime(mime) {
         "Document"
     } else {
         "Media"
@@ -1848,7 +1814,7 @@ async fn execute_single_tool(
             .await?;
             let id = {
                 let _guard = ctx.write_lock.lock().unwrap();
-                with_write_history(ctx, "write_file", &[abs.clone()], &format!("write {p}"), session_id, || {
+                with_write_history(ctx, "write_file", std::slice::from_ref(&abs), &format!("write {p}"), session_id, || {
                     if let Some(parent) = abs.parent() {
                         fs::create_dir_all(parent)?;
                     }
@@ -1999,7 +1965,7 @@ async fn execute_single_tool(
                     };
                 }
 
-                let id = with_write_history(ctx, "edit_file", &[abs.clone()], &format!("edit {p}"), session_id, || {
+                let id = with_write_history(ctx, "edit_file", std::slice::from_ref(&abs), &format!("edit {p}"), session_id, || {
                     fs::write(&abs, &updated)?;
                     Ok(())
                 })?;

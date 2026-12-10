@@ -1287,6 +1287,75 @@ function freePort() {
         bgSrcUpd.includes('telemetry-main.js'),
       JSON.stringify({ errUnavail, errQuota, fb1, fb2, mrImg, mrDocx, mrVid })
     );
+    // v3.34.1: SuperMatt audit fixes (setSelectSettingDom row scoping, renderPill non-destructive ticks, Multi /api/scene-capture, shared badge/hunk helpers, TextEncoder MIME attach)
+    const fakeUnrelatedBtn = {
+      isConnected: true,
+      disabled: false,
+      textContent: '1K tokens preview',
+      getAttribute: () => '',
+      getClientRects: () => [{ width: 40, height: 20 }],
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 40, height: 20 }),
+      closest: () => null,
+      click() { this.clicked = true; },
+    };
+    const fakeDocNoMatchingRow = {
+      querySelectorAll: sel => (sel.includes('button') ? [fakeUnrelatedBtn] : []),
+    };
+    const selGuardRes = await PWR.setSelectSettingDom(fakeDocNoMatchingRow, /image\s*size/i, '1K');
+    const appJsSrc = fs.readFileSync(path.join(__dirname, 'interface', 'app.js'), 'utf8');
+    const acSrc = fs.readFileSync(path.join(__dirname, 'extensions', 'aistudio-bridge', 'autocontinue.js'), 'utf8');
+    // Verify humanClick never fires a blind CDP surface click when the target is occluded by the pill/overlay; falls back to direct el.click().
+    let cdpClickCount = 0;
+    let domFallbackClicked = false;
+    PWR.setHumanActor(async msg => {
+      if (msg && msg.type === 'CDP_CLICK_POINT') cdpClickCount++;
+      return { ok: true };
+    });
+    const prevDoc = global.document;
+    const prevWin = global.window;
+    const fakeHost = {
+      id: 'rebound-aistudio-host',
+      attrs: {},
+      setAttribute(k, v) { this.attrs[k] = v; },
+      removeAttribute(k) { delete this.attrs[k]; },
+      closest(s) { return s.includes('rebound-aistudio-host') ? this : null; },
+    };
+    const fakeTargetBtn = {
+      getBoundingClientRect: () => ({ left: 100, top: 100, width: 40, height: 24 }),
+      contains: () => false,
+      click() { domFallbackClicked = true; },
+    };
+    global.window = { innerWidth: 1280, innerHeight: 800, screenX: 0, screenY: 0, outerWidth: 1280, outerHeight: 800, devicePixelRatio: 1 };
+    global.document = {
+      hidden: false,
+      querySelectorAll: () => [fakeHost],
+      elementFromPoint: () => fakeHost, // occluded by pill/drawer
+    };
+    const clickRes = await PWR.humanClick(fakeTargetBtn);
+    PWR.setHumanActor(null);
+    if (prevDoc === undefined) delete global.document; else global.document = prevDoc;
+    if (prevWin === undefined) delete global.window; else global.window = prevWin;
+
+    ok(
+      'v3.34.1: SuperMatt audit fixes + humanClick passthrough/occlusion guard, segmented mode buttons & AI Studio pill above chat bar',
+      selGuardRes && selGuardRes.found === false && !fakeUnrelatedBtn.clicked &&
+        clickRes === true && cdpClickCount === 0 && domFallbackClicked === true &&
+        !('data-rebound-passthrough' in fakeHost.attrs) &&
+        contentSrc.includes('function renderPill()') &&
+        contentSrc.includes('function positionWrapAboveChatBar()') &&
+        contentSrc.includes('data-rebound-passthrough="1"') &&
+        contentSrc.includes('seg-modes') &&
+        contentSrc.includes('activeMediaTask.saving') &&
+        acSrc.includes('data-rebound-passthrough="1"') &&
+        acSrc.includes('seg-modes') &&
+        !bgSrcUpd.includes('unescape(encodeURIComponent(') &&
+        bgSrcUpd.includes('new TextEncoder().encode(res.text)') &&
+        !appJsSrc.includes('/api/capture/${') &&
+        appJsSrc.includes('/api/scene-capture?name=') &&
+        appJsSrc.includes('function appliquerBadgeModeEditeur(') &&
+        appJsSrc.includes('function collecterHunksEditeur('),
+      JSON.stringify({ selGuardRes, clicked: !!fakeUnrelatedBtn.clicked, clickRes, cdpClickCount, domFallbackClicked })
+    );
   }
 
   console.log(results.join('\n'));

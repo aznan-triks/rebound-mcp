@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.34.0';
+  const AUTOCONTINUE_VERSION = '3.34.1';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -2291,8 +2291,13 @@
 
     const CSS = `
       :host { all: initial; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #e6edf3; }
+      :host([data-rebound-passthrough="1"]), :host([data-rebound-passthrough="1"]) * { pointer-events: none !important; }
       * { box-sizing: border-box; }
       .wrap { position: fixed; right: 18px; bottom: 18px; z-index: 2147482900; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+      .seg-modes { display: inline-flex; background: #0b0f17; border: 1px solid #2a3548; border-radius: 7px; padding: 2px; gap: 2px; }
+      .seg-mode-btn { background: transparent; color: #94a3b8; border: 0; border-radius: 5px; padding: 4px 8px; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background .12s, color .12s; }
+      .seg-mode-btn:hover { color: #e2e8f0; background: #172033; }
+      .seg-mode-btn.active { background: #2563eb; color: #fff; }
       .pill { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 999px; background: #141923; border: 1px solid #2b3547; color: #e6edf3; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.42); user-select: none; }
       .pill:hover { border-color: #4f8cff; }
       .pill-icos { display: inline-flex; align-items: center; }
@@ -2358,6 +2363,8 @@
     const drawer = document.createElement('div');
     drawer.className = 'drawer';
     drawer.hidden = true;
+    drawer.addEventListener('click', ev => ev.stopPropagation());
+    drawer.addEventListener('pointerdown', ev => ev.stopPropagation());
     const pill = document.createElement('div');
     pill.className = 'pill';
     wrap.append(drawer, pill);
@@ -2463,7 +2470,7 @@
       if (
         activeInDrawer &&
         drawer.contains(activeInDrawer) &&
-        (activeInDrawer.tagName === 'TEXTAREA' || activeInDrawer.tagName === 'INPUT')
+        (activeInDrawer.tagName === 'TEXTAREA' || activeInDrawer.tagName === 'INPUT' || activeInDrawer.tagName === 'SELECT')
       ) {
         const liveStatus = drawer.querySelector('[data-rebound-status-line]');
         if (liveStatus) {
@@ -2730,31 +2737,39 @@
       const modeLbl = document.createElement('span');
       modeLbl.className = 'muted';
       modeLbl.textContent = 'Continue mode';
-      const modeSel = document.createElement('select');
-      const optUntil = document.createElement('option');
-      optUntil.value = 'until_done';
-      optUntil.textContent = 'Until "All done" (default)';
-      const optCues = document.createElement('option');
-      optCues.value = 'cues_only';
-      optCues.textContent = 'Only on continue cues';
-      modeSel.append(optUntil, optCues);
-      modeSel.value = state.continueMode || 'until_done';
-      modeSel.addEventListener('change', () => {
-        state.continueMode = modeSel.value === 'cues_only' ? 'cues_only' : 'until_done';
-        if (state.enabled && state.continueMode === 'until_done') {
-          lastProcessedEl = null;
-          lastProcessedRaw = '';
-          const turnsNow = adapter.findModelTurns(document);
-          if (turnsNow.length) {
-            const li = turnsNow.length - 1;
-            const lt = adapter.extractTurnText(turnsNow[li]);
-            if (lt) seenTurnKeys.delete(`${li}:${fnv1aHex(lt)}`);
+      const modeSeg = document.createElement('div');
+      modeSeg.className = 'seg-modes';
+      modeSeg.setAttribute('role', 'radiogroup');
+      const curContinueMode = state.continueMode || 'until_done';
+      for (const [val, label, tip] of [
+        ['until_done', 'Until done', 'Auto-continue until the assistant finishes or emits [REBOUND_DONE]'],
+        ['cues_only', 'Cues only', 'Only auto-continue when an explicit continuation cue or cutoff is detected'],
+      ]) {
+        const mb = document.createElement('button');
+        mb.type = 'button';
+        mb.className = 'seg-mode-btn' + (curContinueMode === val ? ' active' : '');
+        mb.textContent = label;
+        mb.title = tip;
+        mb.setAttribute('aria-pressed', String(curContinueMode === val));
+        mb.addEventListener('click', ev => {
+          ev.stopPropagation();
+          state.continueMode = val === 'cues_only' ? 'cues_only' : 'until_done';
+          if (state.enabled && state.continueMode === 'until_done') {
+            lastProcessedEl = null;
+            lastProcessedRaw = '';
+            const turnsNow = adapter.findModelTurns(document);
+            if (turnsNow.length) {
+              const li = turnsNow.length - 1;
+              const lt = adapter.extractTurnText(turnsNow[li]);
+              if (lt) seenTurnKeys.delete(`${li}:${fnv1aHex(lt)}`);
+            }
+            evaluatePage().catch(() => {});
           }
-          evaluatePage().catch(() => {});
-        }
-        render();
-      });
-      modeRow.append(modeLbl, modeSel);
+          render();
+        });
+        modeSeg.append(mb);
+      }
+      modeRow.append(modeLbl, modeSeg);
       ctrl.append(modeRow);
 
       const presetRow = document.createElement('div');
@@ -2762,20 +2777,27 @@
       const presetLbl = document.createElement('span');
       presetLbl.className = 'muted';
       presetLbl.textContent = 'Default prompt style';
-      const presetSel = document.createElement('select');
-      const optGen = document.createElement('option');
-      optGen.value = 'general';
-      optGen.textContent = 'General (default)';
-      const optDev = document.createElement('option');
-      optDev.value = 'dev';
-      optDev.textContent = 'Dev / Code';
-      presetSel.append(optGen, optDev);
-      presetSel.value = state.promptPreset || 'general';
-      presetSel.addEventListener('change', () => {
-        state.promptPreset = presetSel.value === 'dev' ? 'dev' : 'general';
-        render();
-      });
-      presetRow.append(presetLbl, presetSel);
+      const presetSeg = document.createElement('div');
+      presetSeg.className = 'seg-modes';
+      presetSeg.setAttribute('role', 'radiogroup');
+      const curPromptPreset = state.promptPreset || 'general';
+      for (const [val, label] of [
+        ['general', 'General'],
+        ['dev', 'Dev / Code'],
+      ]) {
+        const pb = document.createElement('button');
+        pb.type = 'button';
+        pb.className = 'seg-mode-btn' + (curPromptPreset === val ? ' active' : '');
+        pb.textContent = label;
+        pb.setAttribute('aria-pressed', String(curPromptPreset === val));
+        pb.addEventListener('click', ev => {
+          ev.stopPropagation();
+          state.promptPreset = val === 'dev' ? 'dev' : 'general';
+          render();
+        });
+        presetSeg.append(pb);
+      }
+      presetRow.append(presetLbl, presetSeg);
       ctrl.append(presetRow);
 
       const prLbl = document.createElement('span');
