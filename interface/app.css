@@ -206,8 +206,8 @@ body[data-etat=erreur] .pastille { background: var(--erreur); color: var(--erreu
   position: relative;
   display: inline-flex;
   align-items: center;
-  min-width: 118px;
-  flex: 0 1 230px;
+  flex: 0 0 auto;
+  min-width: 0;
   max-width: 230px;
 }
 .inst-menu-wrap.mode-inline {
@@ -2577,10 +2577,10 @@ body.modal-changelog-open .barre *::after {
   background: color-mix(in srgb, var(--sess-c, var(--champ-focus)) 16%, var(--btn-fond));
 }
 .sessions-menu-pop {
-  position: absolute;
-  top: calc(100% + 6px);
+  position: fixed;
+  top: 0;
   left: 0;
-  z-index: 50;
+  z-index: 90;
   min-width: 220px;
   max-width: min(320px, calc(100vw - 24px));
   max-height: min(320px, 60vh);
@@ -2887,7 +2887,7 @@ mark.ed-match.courant { background: rgba(250, 204, 21, .82); color: #0b0f19; box
 .credit-item p { font-size: 12.5px; line-height: 1.45; }
 
 @media (prefers-reduced-motion: reduce) {
-  .direct, .direct::before, .agent, .agent::before, .agent .ico, .studio-shell *, .etoile, .pastille, .tab-dot, .agent-curseur, .agent-onde, .clic-onde, .apercu-corps::after, .term-bloc, .term-bloc::before, .multi-pill::before, .perm-card::after, .chg-item, .fil-item, .live-statut::before, .studio-popover, .studio-timeline, .global-progress span, .progress-indet span { animation: none !important; transition: none !important; }
+  .direct, .direct::before, .agent, .agent::before, .agent .ico, .studio-shell *, .etoile, .pastille, .tab-dot, .agent-curseur, .agent-onde, .clic-onde, .apercu-corps::after, .term-bloc, .term-bloc::before, .multi-pill::before, .perm-card::after, .chg-item, .fil-item, .live-statut::before, .studio-popover, .studio-timeline, .global-progress span, .progress-indet span, .barre-agents-gear { animation: none !important; transition: none !important; }
 }
 @media (max-width: 1180px) {
   .studio-shell { --arbre-w: clamp(150px, 21vw, 220px); --fil-w: clamp(170px, 23vw, 240px); }
@@ -3154,27 +3154,26 @@ body.ratio-9-16 .studio-topbar, body.ratio-9-16 .studio-shell, body.ratio-9-16 .
 body.ratio-9-16 .pane-arbre, body.ratio-9-16 #poignee-arbre, body.ratio-9-16 .pane-fil, body.ratio-9-16 #poignee-fil { display: none; }
 body.ratio-9-16 .studio-shell { --ed-font: 14px; }
 
-/* Overflow-driven single-row top bar compaction in strict priority order:
- * 1) Title (logo + version only) -> 2) Ctrl+K (icon only) -> 3) Funnel (centered dot only) -> 4) Tab labels (icons only).
- * Keeps all controls on a single top bar row at every normal desktop/tablet width without wrapping tabs to a second row. */
+/* Overflow-driven single-row top bar compaction in strict monotonic priority order:
+ * 1) Ctrl+K kbd label -> 2) Palette button -> 3) Title (logo + version only) -> 4) Funnel (centered dot only) -> 5) Tab labels -> 6) Project name shrink.
+ * Prevents the active project name from shrinking then jumping back as other items collapse. */
+.barre.compact-palette-kbd .btn-palette-top { padding: 4px 7px; gap: 0; }
+.barre.compact-palette-kbd .btn-palette-top kbd { display: none; }
+.barre.compact-palette .btn-palette-top { display: none; }
 .barre.compact-titre .barre-identite h1 { display: none; }
-.barre.compact-palette .btn-palette-top { padding: 4px 7px; gap: 0; }
-.barre.compact-palette .btn-palette-top kbd { display: none; }
 .barre.compact-funnel .barre-statut-pill { padding: 0; gap: 0; width: 24px; height: 24px; justify-content: center; }
 .barre.compact-funnel .barre-statut-pill #barre-tunnel-txt { display: none; }
-.barre.compact-funnel .inst-menu-wrap { min-width: 92px; }
 .barre.compact-tabs .onglets { gap: 2px; padding: 1px; }
 .barre.compact-tabs .onglets button { padding: 4px 6px; font-size: 11.5px; }
 .barre.compact-tabs .onglets button > span[data-t] { display: none; }
+.barre.compact-proj .inst-menu-wrap { flex: 0 1 230px; min-width: 84px; }
 
 @container topbar (max-width: 780px) {
   .brand-version { font-size: 9.5px; padding: 2px 5px; }
   .brand-upd-quick { padding: 2px 6px; font-size: 10.5px; }
-  .inst-menu-wrap { max-width: 175px; }
 }
 @container topbar (max-width: 650px) {
-  .barre-agents-pill { padding: 2px 6px; font-size: 10px; gap: 4px; }
-  .inst-menu-wrap { max-width: 150px; }
+  .barre-agents-pill { padding: 2px 6px; font-size: 10.5px; gap: 4px; }
 }
 @container topbar (max-width: 560px) {
   .brand-version { font-size: 9px; padding: 2px 5px; }
@@ -3184,8 +3183,6 @@ body.ratio-9-16 .studio-shell { --ed-font: 14px; }
 }
 @container topbar (max-width: 420px) {
   .barre-agents-pill { display: none; }
-  .btn-palette-top { padding: 4px 6px; }
-  .inst-menu-wrap { max-width: 112px; }
 }
 @container studio (max-width: 940px) {
   .studio-topbar { flex-direction: column; align-items: stretch; gap: 5px; }
@@ -3873,37 +3870,51 @@ button.barre-statut-pill:disabled { cursor: default; opacity: 1; }
 button.barre-statut-pill:not(:disabled):hover { filter: brightness(1.12); }
 .barre-agents-pill {
   order: -1;
+  gap: 5px;
+  padding: 2px 8px 2px 6px;
   color: var(--champ-focus);
   border-color: color-mix(in srgb, var(--champ-focus) 50%, var(--carte-bord));
-  background: color-mix(in srgb, var(--champ-focus) 14%, var(--champ-fond));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--champ-focus) 16%, var(--champ-fond)), color-mix(in srgb, var(--ok) 9%, var(--champ-fond)));
   cursor: pointer;
   font-family: inherit;
-  transition: border-color .15s, background .15s;
+  transition: border-color .18s, background .18s, box-shadow .18s;
 }
 .barre-agents-pill:hover {
   border-color: var(--champ-focus);
   background: color-mix(in srgb, var(--champ-focus) 22%, var(--champ-fond));
 }
+.barre-agents-pill.en-cours {
+  box-shadow: 0 0 10px color-mix(in srgb, var(--champ-focus) 32%, transparent);
+}
 .barre-agents-pill.multi-sess:not(.en-cours) {
   color: var(--texte);
   border-color: color-mix(in srgb, var(--champ-focus) 38%, var(--carte-bord));
-  background: color-mix(in srgb, var(--champ-focus) 9%, var(--champ-fond));
+  background: color-mix(in srgb, var(--champ-focus) 10%, var(--champ-fond));
 }
-.barre-agents-dots {
+.barre-agents-gear {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-}
-.barre-agent-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--agent-c, var(--champ-focus));
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--champ-focus);
+  animation: spin-gear 7s linear infinite;
   flex: none;
 }
-.barre-agent-dot.live {
-  box-shadow: 0 0 7px var(--agent-c, var(--champ-focus));
-  animation: pouls 1s infinite;
+.barre-agents-pill.en-cours .barre-agents-gear {
+  color: var(--ok);
+  animation-duration: 2.2s;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--ok) 65%, transparent));
+}
+.barre-agents-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  font-size: 11.5px;
+  line-height: 1;
+}
+@keyframes spin-gear {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
 }
 
 /* Studio live queue pill & editor typing progress */
@@ -6087,6 +6098,18 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   background: color-mix(in srgb, var(--champ-focus) 16%, var(--champ-fond));
   border-color: color-mix(in srgb, var(--champ-focus) 50%, var(--champ-bord));
 }
+
+/* Studio Narrow / Portrait Stacked Sections (keeps all active panes visible like Multi, no forced tabs) */
+body.studio-layout-stack.vue-studio { overflow: hidden; }
+body.studio-layout-stack.vue-studio main { height: 100dvh; overflow: hidden; }
+body.studio-layout-stack .studio-narrow-tabs { display: none !important; }
+body.studio-layout-stack .studio-shell { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+body.studio-layout-stack .studio-haut { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+body.studio-layout-stack .pane-arbre { width: 100% !important; flex: 0 1 24%; max-height: 26%; min-height: 76px; }
+body.studio-layout-stack .cadre-editeur { flex: 1.5 1 0; min-width: 0; min-height: 110px; }
+body.studio-layout-stack .pane-fil { width: 100% !important; flex: 0.9 1 0; max-height: 32%; min-height: 96px; }
+body.studio-layout-stack .pane-terminal { width: 100% !important; height: auto !important; flex: 0.75 1 0; max-height: 28%; min-height: 80px; }
+body.studio-layout-stack .poignee { display: none !important; }
 
 /* Studio Portrait Split (tall non-landscape: Editor top + tabbed secondary dock bottom, locked 100dvh) */
 body.studio-layout-portrait-split .studio-narrow-tabs { display: flex; }

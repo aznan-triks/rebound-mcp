@@ -379,9 +379,11 @@ function libelleSessionAlerte(sid, obj = null, sessionsList = null) {
 }
 const echappeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 function badgeSessionHtml(id) {
+  if (sessionMetaMap.size < 2) return '';
   const s = infoSession(id);
   return s ? `<span class="sess-tag" style="--sess-c:${echappeHtml(s.couleur)}">${echappeHtml(s.label)}</span>` : '';
 }
+const GEAR_SVG_HTML = '<span class="barre-agents-gear" aria-hidden="true"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>';
 function animerCopie(el) {
   if (!el) return;
   el.classList.add('copie-ok');
@@ -905,25 +907,26 @@ function majStatutLive(actif, agentsActifs = [], actionType = '') {
     const allSess = [...sessionMetaMap.values()];
     const activeCount = agentsActifs.length || (actif ? 1 : 0);
     const showMultiConnected = allSess.length >= 2;
-    agentsPill.hidden = activeCount === 0 && !showMultiConnected;
+    agentsPill.hidden = !showMultiConnected;
     agentsPill.classList.toggle('en-cours', activeCount > 0);
     agentsPill.classList.toggle('multi-sess', showMultiConnected);
     if (!agentsPill.hidden) {
-      const dotsList = (showMultiConnected ? allSess.slice(0, 5) : agentsActifs.slice(0, 5).map(id => infoSession(id)).filter(Boolean));
-      const dotsHtml = dotsList.length
-        ? `<span class="barre-agents-dots" aria-hidden="true">${dotsList.map(s => `<i class="barre-agent-dot${s.active > 0 ? ' live' : ''}" style="--agent-c:${echappeHtml(s.couleur)}"></i>`).join('')}</span>`
-        : '';
-      const txt = activeCount > 0
-        ? (showMultiConnected ? `${activeCount}/${allSess.length} ${t('ui.bar.agents_active', { count: activeCount }).replace(/^\d+\s*/, '')}` : t('ui.bar.agents_active', { count: activeCount }))
-        : t('ui.bar.sessions_connected', { count: allSess.length });
-      agentsPill.innerHTML = `${dotsHtml}<span>${echappeHtml(txt)}</span>`;
-      if (allSess.length) {
-        agentsPill.title = allSess.map(s => {
-          const act = s.activeTool ? `${s.activeTool}${s.activeTarget ? ' · ' + s.activeTarget : ''}` : (s.lastTool ? `${s.lastTool}${s.lastTarget ? ' · ' + s.lastTarget : ''}` : `${s.calls} call(s)`);
-          return `${s.label} — ${act}`;
-        }).join('\n');
+      const countTxt = activeCount > 0 && activeCount < allSess.length
+        ? `${activeCount}/${allSess.length}`
+        : String(allSess.length);
+      const nextSig = `${countTxt}:${activeCount > 0 ? 1 : 0}`;
+      if (agentsPill.dataset.sig !== nextSig) {
+        agentsPill.dataset.sig = nextSig;
+        agentsPill.innerHTML = `${GEAR_SVG_HTML}<span class="barre-agents-count">${echappeHtml(countTxt)}</span>`;
       }
+      agentsPill.title = allSess.map(s => {
+        const act = s.activeTool ? `${s.activeTool}${s.activeTarget ? ' · ' + s.activeTarget : ''}` : (s.lastTool ? `${s.lastTool}${s.lastTarget ? ' · ' + s.lastTarget : ''}` : `${s.calls} call(s)`);
+        return `${s.label} — ${act}`;
+      }).join('\n');
+    } else if (agentsPill.dataset.sig) {
+      agentsPill.dataset.sig = '';
     }
+    if (typeof ajusterModeInstancesBarre === 'function') requestAnimationFrame(ajusterModeInstancesBarre);
   }
   const dots = $('#live-agents-dots');
   if (dots) {
@@ -983,7 +986,7 @@ function synchroniserTerminalActif(enCours) {
     bloc.dataset.liveCmdKey = k;
     bloc.dataset.cmdText = String(a.cible || '');
     const entete = Object.assign(document.createElement('div'), { className: 'term-entete' });
-    if (a.sessionId) {
+    if (a.sessionId && sessionMetaMap.size >= 2) {
       const s = infoSession(a.sessionId);
       const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: s.label });
       sp.style.setProperty('--sess-c', s.couleur);
@@ -1139,8 +1142,26 @@ function fermerTousMenus(sauf = '') {
     ouvrirSeanceTiroir(false);
   }
 }
-function positionnerPopover(pop) {
+function positionnerPopover(pop, anchor = null) {
   if (!pop || pop.hidden) return;
+  if (pop.classList.contains('sessions-menu-pop')) {
+    const btn = anchor || $('#sessions-pilules .sessions-menu-btn');
+    if (btn) {
+      const ar = btn.getBoundingClientRect();
+      pop.style.transform = '';
+      pop.style.top = `${Math.round(ar.bottom + 6)}px`;
+      pop.style.left = `${Math.round(ar.left)}px`;
+      const r = pop.getBoundingClientRect();
+      const pad = 8;
+      let left = ar.left;
+      if (left + r.width > window.innerWidth - pad) left = window.innerWidth - pad - r.width;
+      if (left < pad) left = pad;
+      pop.style.left = `${Math.round(left)}px`;
+      const availH = Math.max(140, window.innerHeight - ar.bottom - 14);
+      pop.style.maxHeight = `${Math.min(340, Math.round(availH))}px`;
+      return;
+    }
+  }
   pop.style.transform = '';
   const r = pop.getBoundingClientRect();
   const pad = 8;
@@ -1305,23 +1326,16 @@ function majGeometrieViewport() {
   const singleWidget = URL_WIDGET && URL_WIDGET !== 'full' && URL_WIDGET !== 'studio';
   let layout = 'ide';
   if (!singleWidget && !URL_MODULES.length) {
-    // Hysteresis around thresholds to prevent resize flicker
-    const wantSplit = isPortrait && w >= 420 && h >= 580;
-    const wantTabs = !wantSplit && (w < (lastGeoLayout === 'tabs' ? 840 : 780) || (isSquare && w < 980) || (isPortrait && h < 580));
-    if (wantSplit) layout = 'portrait-split';
-    else if (wantTabs) layout = 'tabs';
+    // Keep sections visible (stacked column layout like Multi) instead of switching to tabs
+    const wantStack = w < (lastGeoLayout === 'stack' ? 900 : 860) || (isPortrait && w < 980);
+    if (wantStack) layout = 'stack';
   }
   if (layout !== lastGeoLayout) {
     lastGeoLayout = layout;
-    document.body.classList.toggle('studio-layout-portrait-split', layout === 'portrait-split');
-    document.body.classList.toggle('studio-layout-tabs', layout === 'tabs');
+    document.body.classList.remove('studio-layout-portrait-split', 'studio-layout-tabs');
+    document.body.classList.toggle('studio-layout-stack', layout === 'stack');
     const bar = $('#studio-narrow-tabs');
-    if (bar) bar.hidden = layout === 'ide';
-    if (layout === 'portrait-split' && narrowStudioPane === 'editor') {
-      setStudioNarrowPane('terminal');
-    } else if (layout === 'tabs') {
-      setStudioNarrowPane(narrowStudioPane || 'editor');
-    }
+    if (bar) bar.hidden = true;
   }
 }
 window.addEventListener('resize', () => {
@@ -3818,7 +3832,7 @@ async function jouerCmd(e, vite) {
   const corps = Object.assign(document.createElement('div'), { className: 'term-sortie' });
   if (e && e.source === 'human') {
     entete.append(Object.assign(document.createElement('span'), { className: 'term-you-badge', textContent: t('ui.studio.ide_you_badge') }));
-  } else if (e.sessionId) { const s = infoSession(e.sessionId); const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: s.label }); sp.style.setProperty('--sess-c', s.couleur); entete.append(sp); }
+  } else if (e.sessionId && sessionMetaMap.size >= 2) { const s = infoSession(e.sessionId); const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: s.label }); sp.style.setProperty('--sess-c', s.couleur); entete.append(sp); }
   entete.append(invite, heure, badge);
   bloc.replaceChildren(entete, corps);
   if (!blocExistant) {
@@ -4982,8 +4996,19 @@ function majStatutGlobalMulti() {
   if ($('#badge-studio')) $('#badge-studio').hidden = actifs === 0;
   const agentsPill = $('#barre-agents-pill');
   if (agentsPill) {
-    agentsPill.hidden = totalAgents === 0;
-    if (totalAgents > 0) agentsPill.textContent = t('ui.bar.agents_active', { count: totalAgents });
+    agentsPill.hidden = totalAgents < 2;
+    agentsPill.classList.toggle('en-cours', totalAgents >= 2);
+    agentsPill.classList.toggle('multi-sess', totalAgents >= 2);
+    if (totalAgents >= 2) {
+      const nextSig = `multi:${totalAgents}`;
+      if (agentsPill.dataset.sig !== nextSig) {
+        agentsPill.dataset.sig = nextSig;
+        agentsPill.innerHTML = `${GEAR_SVG_HTML}<span class="barre-agents-count">${totalAgents}</span>`;
+      }
+      agentsPill.title = t('ui.bar.agents_active', { count: totalAgents });
+    } else if (agentsPill.dataset.sig) {
+      agentsPill.dataset.sig = '';
+    }
   }
   if ($('#live-texte')) {
     $('#live-texte').textContent = actifs > 0
@@ -7292,7 +7317,7 @@ function afficherMcp(m) {
         fermerTousMenus('agents');
         pop.hidden = open;
         trigger.setAttribute('aria-expanded', String(!open));
-        if (!open) positionnerPopover(pop);
+        if (!open) positionnerPopover(pop, trigger);
       });
       const bAll = Object.assign(document.createElement('button'), {
         type: 'button',
@@ -7530,7 +7555,7 @@ function afficherAppelsFiltres(liste) {
     const h = Object.assign(document.createElement('span'), { className: 'doux', textContent: a.heure });
     const nm = Object.assign(document.createElement('span'), { textContent: a.outil + (a.cible ? ' · ' + a.cible : '') });
     const ms = Object.assign(document.createElement('span'), { className: 'appel-ms', textContent: `${a.ms} ms` });
-    if (a.sessionId) { const s = infoSession(a.sessionId); const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: s.label }); sp.style.setProperty('--sess-c', s.couleur); row.append(sp); }
+    if (a.sessionId && sessionMetaMap.size >= 2) { const s = infoSession(a.sessionId); const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: s.label }); sp.style.setProperty('--sess-c', s.couleur); row.append(sp); }
     row.append(st, h, nm, ms);
     l.append(row);
     const det = Object.assign(document.createElement('pre'), { className: 'appel-detail', hidden: !estOuvert });
@@ -12740,12 +12765,15 @@ async function chargerConfig() {
       if (!droite || !barre) return;
 
       const barreDeborde = () => {
+        const margin = 4;
         if (barre.scrollWidth > barre.clientWidth + 1) return true;
         if (droite.scrollWidth > droite.clientWidth + 1) return true;
+        const bRect = barre.getBoundingClientRect();
         const dRect = droite.getBoundingClientRect();
+        if (dRect.right > bRect.right - 2) return true;
         if (onglets) {
           const oRect = onglets.getBoundingClientRect();
-          if (oRect.right > dRect.left + 1) return true;
+          if (oRect.right > dRect.left - 2) return true;
         }
         const style = getComputedStyle(droite);
         const gap = parseFloat(style.columnGap || style.gap) || 0;
@@ -12757,15 +12785,15 @@ async function chargerConfig() {
           if (cs.display === 'none') continue;
           const r = ch.getBoundingClientRect();
           if (r.width <= 0 && r.height <= 0) continue;
-          if (r.left < dRect.left - 1 || r.right > dRect.right + 1) return true;
+          if (r.left < dRect.left - 1 || r.right > bRect.right - 2) return true;
           needed += r.width;
           visibleCount++;
         }
         if (visibleCount > 1) needed += gap * (visibleCount - 1);
-        return needed > droite.clientWidth + 1;
+        return needed > droite.clientWidth - margin;
       };
 
-      barre.classList.remove('compact-titre', 'compact-palette', 'compact-funnel', 'compact-tabs');
+      barre.classList.remove('compact-palette-kbd', 'compact-palette', 'compact-titre', 'compact-funnel', 'compact-tabs', 'compact-proj');
 
       if (wrap && !wrap.hidden && inline && inline.children.length > 0) {
         wrap.classList.add('mode-inline');
@@ -12782,11 +12810,14 @@ async function chargerConfig() {
         wrap.classList.remove('mode-inline');
       }
 
-      // Priority order when top bar overflows: 1) Title (logo only) -> 2) Ctrl+K (icon only) -> 3) Funnel (dot only) -> 4) Tabs (icons only)
-      if (barreDeborde()) barre.classList.add('compact-titre');
+      // Strict monotonic compaction order so the active project name stays intact until last resort:
+      // 1) Ctrl+K kbd label -> 2) Palette button -> 3) Brand title -> 4) Funnel text -> 5) Tab labels -> 6) Project name shrink
+      if (barreDeborde()) barre.classList.add('compact-palette-kbd');
       if (barreDeborde()) barre.classList.add('compact-palette');
+      if (barreDeborde()) barre.classList.add('compact-titre');
       if (barreDeborde()) barre.classList.add('compact-funnel');
       if (barreDeborde()) barre.classList.add('compact-tabs');
+      if (barreDeborde()) barre.classList.add('compact-proj');
     }
     window.ajusterModeInstancesBarre = ajusterModeInstancesBarre;
     if (typeof ResizeObserver !== 'undefined') {

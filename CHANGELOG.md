@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.33.4] - 2026-12-10 — Studio Agents Dropdown Fix, Single-Session Cleanup, Stacked Narrow Studio & Monotonic Topbar
+
+### Added & Fixed
+
+**Plain** :
+- **Fixed broken Agents dropdown & removed agent chrome in single-session mode**: the Studio "Agents" menu now opens cleanly above all panes instead of being clipped by the toolbar scroll container, idle SSE reconnects from the same client collapse into a single session, and all multi-agent indicators (topbar pill, dropdown, and inline session tags) stay completely hidden whenever only one session is active.
+- **Compact animated sessions badge**: when multiple sessions are active, the wide multi-dot topbar pill is replaced by a compact pill showing a spinning gear icon and the session count.
+- **Narrow Studio keeps visible stacked sections**: resizing Studio Solo horizontally no longer forces an automatic switch to single-pane tabs; active panes now stack cleanly in a column like Multi view.
+- **Smooth topbar compaction without project-name bounce**: when narrowing the window, `Ctrl+K` compacts and hides first (before clipping on the right), followed by the brand title, `funnel` label, and tab labels, keeping the active project name intact until last resort.
+
+**Technical** :
+- `rust/src/mcp.rs`: updated `visible_sessions_ranked()` so only truly concurrent active sessions (`active > 0`) bypass deduplication while idle SSE reconnects from the same client collapse into one entry; added unit test coverage.
+- `interface/app.js`, `interface/app.css`: switched `.sessions-menu-pop` to `position: fixed` anchored via `positionnerPopover()`, gated `#barre-agents-pill`, `badgeSessionHtml()`, and `sess-tag` on `sessionMetaMap.size >= 2`, replaced topbar dots with animated SVG `.barre-agents-gear` + `.barre-agents-count` (respecting `prefers-reduced-motion`), replaced auto-tab switching with `body.studio-layout-stack`, and refactored `ajusterModeInstancesBarre()` to a strict monotonic priority order (`compact-palette-kbd` → `compact-palette` → `compact-titre` → `compact-funnel` → `compact-tabs` → `compact-proj`).
+
 ## [3.33.3] - 2026-12-10 — Optional Auto-Clean Root Funnel & Adversarial Tunnel/Network Hardening
 
 ### Added & Fixed

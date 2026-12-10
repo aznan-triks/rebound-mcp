@@ -342,12 +342,14 @@ impl SessionHub {
         //   - distinct client apps (e.g. Claude Code vs Gemini),
         //   - distinct explicitly-titled discussions on the same client.
         let mut kept: Vec<(&McpSession, u64, u64, u64, String)> = Vec::new();
-        for (s, active, is_live) in candidates {
+        for (s, active, _is_live) in candidates {
             let base = readable_client_name(&s.client).to_ascii_lowercase();
             let title_trim = s.title.trim();
             let title_key = title_trim.to_ascii_lowercase();
 
-            if is_live {
+            // Only truly concurrent active sessions (currently executing a tool) bypass
+            // deduplication; idle SSE streams from the same client/discussion collapse cleanly.
+            if active > 0 {
                 kept.push((s, active, s.calls, s.errors, title_trim.to_string()));
                 continue;
             }
@@ -1211,5 +1213,19 @@ mod tests {
         hub2.start_active_call("edit_file", "b.rs", "live-2");
         let list_live = hub2.list_sessions();
         assert_eq!(list_live.len(), 2, "concurrent live sessions must stay distinct: {list_live:?}");
+
+        // Multiple idle SSE reconnects from the same client must collapse into 1 session.
+        let mut hub3 = SessionHub::default();
+        for i in 1..=5 {
+            let sid = format!("sse-{i}");
+            hub3.touch_session(&sid, Some("Gemini Web"), None);
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            hub3.sse_senders.insert(sid.clone(), tx);
+            let act = hub3.start_active_call("read_file", "README.md", &sid);
+            hub3.finish_call(act, "read_file", true, 3, "README.md".to_string(), &sid);
+        }
+        let list_sse = hub3.list_sessions();
+        assert_eq!(list_sse.len(), 1, "idle SSE reconnects from same client must collapse to 1: {list_sse:?}");
+        assert_eq!(list_sse[0]["calls"], 5);
     }
 }
