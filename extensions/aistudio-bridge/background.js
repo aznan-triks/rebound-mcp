@@ -167,6 +167,10 @@ async function connectProject(project, forceReconnect) {
       st.connected = true;
       st.lastError = '';
       st.lastCheckedAt = Date.now();
+      const srvVer = st.serverInfo && st.serverInfo.version ? String(st.serverInfo.version) : '';
+      if (srvVer) {
+        checkForExtensionUpdate(srvVer).catch(() => {});
+      }
       return st;
     } catch (err) {
       st.connected = false;
@@ -365,6 +369,7 @@ async function buildFullState() {
     settings,
     systemPrompt,
     instructionConfig,
+    extUpdate: lastExtUpdateStatus,
   };
 }
 
@@ -602,10 +607,164 @@ async function handleMessage(msg) {
       return { ok: true, results, formatted, images };
     }
 
+    case 'RELOAD_EXTENSION': {
+      setTimeout(() => {
+        try { chrome.runtime.reload(); } catch { /* ignore */ }
+      }, 60);
+      return { ok: true };
+    }
+
     default:
       return { ok: false, error: `Unknown message type: ${msg && msg.type}` };
   }
 }
+
+// ---- Automatic self-update & hot tab re-injection for unpacked Chrome/Brave installs ----
+
+const AUTO_UPDATE_ALARM = 'rebound_ext_auto_update';
+const EXT_UPDATE_GUARD_KEY = 'rebound_ext_update_guard_v1';
+let lastExtUpdateStatus = {
+  runningVersion: (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '',
+  availableVersion: '',
+  needsManualUpdate: false,
+  lastCheckedAt: 0,
+};
+let updateCheckInFlight = null;
+
+async function readDiskManifestVersion() {
+  try {
+    const url = chrome.runtime.getURL('manifest.json');
+    const resp = await fetch(url, { cache: 'no-store' });
+    if (!resp.ok) return '';
+    const data = await resp.json();
+    return data && typeof data.version === 'string' ? data.version.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+async function checkForExtensionUpdate(hintServerVersion) {
+  if (updateCheckInFlight) return updateCheckInFlight;
+  const task = (async () => {
+    try {
+      const runningVersion = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '';
+      if (!runningVersion) return lastExtUpdateStatus;
+      let targetVersion = '';
+      const diskVer = await readDiskManifestVersion();
+      if (diskVer && ReboundProtocol.compareSemver(diskVer, runningVersion) > 0) {
+        targetVersion = diskVer;
+      }
+      const candidates = [];
+      if (hintServerVersion) candidates.push(String(hintServerVersion));
+      for (const st of runtime.values()) {
+        if (st && st.serverInfo && st.serverInfo.version) {
+          candidates.push(String(st.serverInfo.version));
+        }
+      }
+      for (const v of candidates) {
+        if (ReboundProtocol.compareSemver(v, runningVersion) > 0) {
+          if (!targetVersion || ReboundProtocol.compareSemver(v, targetVersion) > 0) {
+            targetVersion = v;
+          }
+        }
+      }
+      const store = await chrome.storage.local.get([EXT_UPDATE_GUARD_KEY]);
+      const guardState = store && store[EXT_UPDATE_GUARD_KEY] ? store[EXT_UPDATE_GUARD_KEY] : null;
+      const plan = ReboundProtocol.planExtensionAutoReload({
+        runningVersion,
+        targetVersion,
+        guardState,
+        nowMs: Date.now(),
+      });
+      lastExtUpdateStatus = {
+        runningVersion,
+        availableVersion: targetVersion || runningVersion,
+        needsManualUpdate: plan.reason === 'loop_guard',
+        lastCheckedAt: Date.now(),
+      };
+      if (plan.shouldReload) {
+        await chrome.storage.local.set({ [EXT_UPDATE_GUARD_KEY]: plan.nextGuard });
+        setTimeout(() => {
+          try { chrome.runtime.reload(); } catch { /* ignore */ }
+        }, 80);
+      } else if (plan.reason === 'up_to_date' && guardState) {
+        await chrome.storage.local.remove([EXT_UPDATE_GUARD_KEY]);
+      }
+      return lastExtUpdateStatus;
+    } catch {
+      return lastExtUpdateStatus;
+    } finally {
+      updateCheckInFlight = null;
+    }
+  })();
+  updateCheckInFlight = task;
+  return task;
+}
+
+async function reinjectSupportedTabs() {
+  if (!chrome.tabs || !chrome.scripting) return;
+  try {
+    const aiTabs = await chrome.tabs.query({ url: ['https://aistudio.google.com/*'] });
+    for (const tab of aiTabs) {
+      if (!tab || typeof tab.id !== 'number') continue;
+      try {
+        await chrome.scripting.insertCSS({ target: { tabId: tab.id }, files: ['overlay.css'] });
+      } catch { /* ignore */ }
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ['protocol.js', 'power.js', 'content.js'],
+        });
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+  try {
+    const gemTabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] });
+    for (const tab of gemTabs) {
+      if (!tab || typeof tab.id !== 'number') continue;
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ['autocontinue.js'],
+        });
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+}
+
+function ensureAutoUpdateAlarm() {
+  try {
+    if (chrome.alarms && typeof chrome.alarms.create === 'function') {
+      chrome.alarms.create(AUTO_UPDATE_ALARM, { delayInMinutes: 1, periodInMinutes: 2 });
+    }
+  } catch { /* ignore */ }
+}
+
+if (chrome.alarms && chrome.alarms.onAlarm) {
+  chrome.alarms.onAlarm.addListener(alarm => {
+    if (alarm && alarm.name === AUTO_UPDATE_ALARM) {
+      checkForExtensionUpdate('').catch(() => {});
+    }
+  });
+}
+
+if (chrome.runtime && chrome.runtime.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    ensureAutoUpdateAlarm();
+    reinjectSupportedTabs().catch(() => {});
+  });
+}
+
+if (chrome.runtime && chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    ensureAutoUpdateAlarm();
+    checkForExtensionUpdate('').catch(() => {});
+    reinjectSupportedTabs().catch(() => {});
+  });
+}
+
+ensureAutoUpdateAlarm();
+checkForExtensionUpdate('').catch(() => {});
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   handleMessage(msg)

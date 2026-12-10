@@ -1915,6 +1915,7 @@ async fn handle_mcp(
                 return Json(json!({
                     "status": "online",
                     "service": "rebound-mcp",
+                    "version": APP_VERSION,
                     "protocolVersion": DEFAULT_PROTOCOL_VERSION,
                     "transports": ["streamable-http", "sse"],
                     "toolsCount": tools.len(),

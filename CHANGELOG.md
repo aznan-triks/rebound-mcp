@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.32.2] - 2026-12-10 — Automatic Chrome/Brave Extension Self-Update & Hot Tab Re-Injection
+
+### Added & Fixed
+
+**Plain** :
+- **Automatic browser extension sync on disk**: `rebound-mcp` now embeds all 11 files of `extensions/aistudio-bridge/` and automatically synchronizes its managed extension directory (`<config-dir>/extension/aistudio-bridge`, plus any existing non-git `<exe-dir>/extensions/aistudio-bridge`) whenever `rebound-mcp` starts or auto-updates.
+- **Hands-free extension auto-reload**: the Chrome/Brave extension checks for newer versions on disk (`manifest.json`) and on connected `rebound-mcp` servers every 2 minutes and on connect, then reloads itself automatically (`chrome.runtime.reload()`) with a loop-protection guard (max 2 attempts per version in 10 minutes + fallback banner in the popup if loaded from an unsynced copy).
+- **Zero-refresh hot tab re-injection**: upon updating or restarting, the extension automatically re-injects updated scripts into already-open `aistudio.google.com` and `gemini.google.com` tabs and cleanly takes over from the previous instance without requiring a manual page refresh.
+
+**Technical** :
+- `rust/src/aistudio.rs`, `rust/src/ui.rs`: added `EMBED_EXTENSION_FILES`, `managed_extension_dir()`, `sync_unpacked_extension_to()`, and `sync_unpacked_extension_dir()` invoked on UI startup and wired into `/api/snippets` (`aiStudioExtDir`), plus unit test `sync_unpacked_extension_writes_all_files_and_is_idempotent`.
+- `rust/src/server.rs`, `server.js`: exposed live `version` in `GET /mcp` (and read `package.json` version in `server.js` `serverInfo`).
+- `extensions/aistudio-bridge/{manifest.json,protocol.js,background.js,content.js,autocontinue.js,popup.html,popup.js}`: added `alarms` and `scripting` permissions, `compareSemver()`, `planExtensionAutoReload()`, periodic `checkForExtensionUpdate()`, `reinjectSupportedTabs()` on `onInstalled`/`onStartup`, graceful `Extension context invalidated` shutdown in `content.js`, and popup version badge/reload fallback; covered in `test-aistudio-bridge.js`.
+
 ## [3.32.1] - 2026-12-10 — Tailscale Launch & Wake-Up Resilience, Public Gateway Probe & 1-Click Reconnect
 
 ### Added & Fixed

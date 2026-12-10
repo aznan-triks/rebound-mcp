@@ -1068,6 +1068,7 @@ async fn run_ui_server_inner(
             }
         });
     }
+    let _ = crate::aistudio::sync_unpacked_extension_dir();
     state.aistudio.start_persistent_background();
 
     // Clean up stale lock/admin files, optionally refresh Tailscale on launch, autostart permanent folders,
@@ -6834,12 +6835,14 @@ async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, String>) ->
         }))
         .unwrap_or_default()
     };
-    let ai_studio_ext_dir = state
-        .repo_root
-        .join("extensions")
-        .join("aistudio-bridge")
-        .to_string_lossy()
-        .to_string();
+    let dev_ext_dir = state.repo_root.join("extensions").join("aistudio-bridge");
+    let ai_studio_ext_dir = if dev_ext_dir.join("manifest.json").is_file() {
+        dev_ext_dir
+    } else {
+        crate::aistudio::sync_unpacked_extension_dir()
+    }
+    .to_string_lossy()
+    .to_string();
     let local_or_mcp = if !local_mcp_url.is_empty() {
         local_mcp_url.as_str()
     } else {

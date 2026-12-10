@@ -2687,7 +2687,11 @@ async function handleRpc(msg, sessionId = '') {
       const ver = typeof params?.protocolVersion === 'string' && params.protocolVersion.trim() ? params.protocolVersion.trim() : DEFAULT_PROTOCOL_VERSION;
       if (sessionId) { touchSession(sessionId, { client: String(params?.clientInfo?.name || ''), protocolVersion: ver }); registerSessionClient(sessionId, params?.clientInfo?.name || ''); }
       const icons = mcpServerIcons(projectRoot, publicUrl);
-      const serverInfo = { name: 'rebound-mcp', version: '3.9.1', ...(icons.length ? { icons } : {}) };
+      const APP_VERSION = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '3.32.2'; }
+  catch { return '3.32.2'; }
+})();
+const serverInfo = { name: 'rebound-mcp', version: APP_VERSION, ...(icons.length ? { icons } : {}) };
       return reply({
         protocolVersion: ver,
         capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false }, prompts: { listChanged: false }, logging: {} },
@@ -4456,6 +4460,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, {
           status: 'online',
           service: 'rebound-mcp',
+          version: (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '3.32.2'; } catch { return '3.32.2'; } })(),
           protocolVersion: DEFAULT_PROTOCOL_VERSION,
           transports: ['streamable-http', 'sse'],
           toolsCount: TOOLS.length,

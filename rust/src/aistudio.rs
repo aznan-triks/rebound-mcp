@@ -24,6 +24,66 @@ const EMBED_POWER_JS: &str = include_str!("../../extensions/aistudio-bridge/powe
 const EMBED_CONTENT_JS: &str = include_str!("../../extensions/aistudio-bridge/content.js");
 const EMBED_AUTOCONTINUE_JS: &str = include_str!("../../extensions/aistudio-bridge/autocontinue.js");
 
+const EMBED_EXTENSION_FILES: &[(&str, &[u8])] = &[
+    ("manifest.json", include_bytes!("../../extensions/aistudio-bridge/manifest.json")),
+    ("background.js", include_bytes!("../../extensions/aistudio-bridge/background.js")),
+    ("telemetry-main.js", include_bytes!("../../extensions/aistudio-bridge/telemetry-main.js")),
+    ("protocol.js", include_bytes!("../../extensions/aistudio-bridge/protocol.js")),
+    ("power.js", include_bytes!("../../extensions/aistudio-bridge/power.js")),
+    ("content.js", include_bytes!("../../extensions/aistudio-bridge/content.js")),
+    ("autocontinue.js", include_bytes!("../../extensions/aistudio-bridge/autocontinue.js")),
+    ("overlay.css", include_bytes!("../../extensions/aistudio-bridge/overlay.css")),
+    ("popup.html", include_bytes!("../../extensions/aistudio-bridge/popup.html")),
+    ("popup.js", include_bytes!("../../extensions/aistudio-bridge/popup.js")),
+    ("icon.png", include_bytes!("../../extensions/aistudio-bridge/icon.png")),
+];
+
+/// Returns the managed unpacked extension directory inside `<easy_mcp_home>/extension/aistudio-bridge`.
+/// Kept automatically synchronized with the embedded extension assets on every rebound-mcp startup
+/// so Chrome/Brave unpacked installations pick up new versions automatically via `chrome.runtime.reload()`.
+pub fn managed_extension_dir() -> PathBuf {
+    easy_mcp_home().join("extension").join("aistudio-bridge")
+}
+
+/// Idempotently writes all embedded extension files into `target_dir`, only rewriting files whose
+/// contents changed (preserving mtimes for unchanged files). Returns the number of files updated.
+pub fn sync_unpacked_extension_to(target_dir: &Path) -> Result<usize> {
+    fs::create_dir_all(target_dir)
+        .with_context(|| format!("failed to create extension dir {}", target_dir.display()))?;
+    let mut updated = 0usize;
+    for (name, bytes) in EMBED_EXTENSION_FILES {
+        let dest = target_dir.join(name);
+        let same = fs::read(&dest).map(|cur| cur.as_slice() == *bytes).unwrap_or(false);
+        if !same {
+            crate::config::write_atomic(&dest, bytes, false)?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+/// Synchronizes the managed unpacked extension directory (and any non-git sibling
+/// `<exe_dir>/extensions/aistudio-bridge` directory if it already exists) with the embedded assets.
+pub fn sync_unpacked_extension_dir() -> PathBuf {
+    let managed = managed_extension_dir();
+    if let Err(e) = sync_unpacked_extension_to(&managed) {
+        crate::debug_log::warn(
+            "aistudio.ext",
+            format!("failed to sync managed extension dir {}: {e}", managed.display()),
+        );
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let sibling = exe_dir.join("extensions").join("aistudio-bridge");
+            // Never touch a live git development checkout.
+            if sibling.is_dir() && !exe_dir.join(".git").exists() && sibling != managed {
+                let _ = sync_unpacked_extension_to(&sibling);
+            }
+        }
+    }
+    managed
+}
+
 const AISTUDIO_HOST: &str = "aistudio.google.com";
 const GEMINI_WEB_HOST: &str = "gemini.google.com";
 const DEFAULT_LAUNCH_CDP_PORT: u16 = 9229;
@@ -7909,6 +7969,26 @@ mod tests {
         assert_eq!(items[0]["mimeType"].as_str(), Some("text/markdown"));
         let errs = att["errors"].as_array().unwrap();
         assert_eq!(errs.len(), 2);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_unpacked_extension_writes_all_files_and_is_idempotent() {
+        let tmp = std::env::temp_dir().join(format!("rebound-ext-sync-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let first = sync_unpacked_extension_to(&tmp).unwrap();
+        assert_eq!(first, EMBED_EXTENSION_FILES.len());
+        let manifest_txt = fs::read_to_string(tmp.join("manifest.json")).unwrap();
+        assert!(manifest_txt.contains(crate::config::APP_VERSION));
+        assert!(tmp.join("background.js").is_file());
+        assert!(tmp.join("icon.png").is_file());
+        // Second sync without changes rewrites 0 files
+        let second = sync_unpacked_extension_to(&tmp).unwrap();
+        assert_eq!(second, 0);
+        // Modifying one file causes only that file to be restored
+        fs::write(tmp.join("manifest.json"), b"{}").unwrap();
+        let third = sync_unpacked_extension_to(&tmp).unwrap();
+        assert_eq!(third, 1);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

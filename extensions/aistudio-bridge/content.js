@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.32.1';
+  const BRIDGE_VERSION = '3.32.2';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -210,13 +210,21 @@
       try {
         chrome.runtime.sendMessage(msg, resp => {
           if (chrome.runtime.lastError) {
-            resolve({ ok: false, error: chrome.runtime.lastError.message });
+            const em = chrome.runtime.lastError.message || '';
+            if (/Extension context invalidated/i.test(em)) {
+              dead = true;
+            }
+            resolve({ ok: false, error: em });
             return;
           }
           resolve(resp || { ok: false, error: 'Empty response' });
         });
       } catch (err) {
-        resolve({ ok: false, error: err && err.message ? err.message : String(err) });
+        const em = err && err.message ? err.message : String(err);
+        if (/Extension context invalidated/i.test(em)) {
+          dead = true;
+        }
+        resolve({ ok: false, error: em });
       }
     });
   }

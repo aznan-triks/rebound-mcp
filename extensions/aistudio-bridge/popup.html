@@ -23,7 +23,11 @@
   </style>
 </head>
 <body>
-  <h1><span>rebound-mcp</span><span class="badge">AI Studio</span></h1>
+  <h1><span>rebound-mcp</span><span class="badge" id="ext-ver">AI Studio</span></h1>
+  <div id="upd-bar" hidden style="margin-bottom:8px;padding:6px 8px;border-radius:8px;background:#1e293b;border:1px solid #3b82f6;font-size:11.5px;display:flex;align-items:center;justify-content:space-between;gap:6px;">
+    <span id="upd-txt"></span>
+    <button id="btn-reload-ext" style="flex:0 0 auto;padding:4px 8px;font-size:11px;">Reload</button>
+  </div>
   <p>Zero-proxy bridge for aistudio.google.com (Full Auto, no API key). Paste your Rebound bundle or local MCP link below:</p>
   <textarea id="imp" placeholder="Paste bundle from rebound-mcp -> Integrate -> Google AI Studio"></textarea>
   <div class="row">

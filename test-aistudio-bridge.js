@@ -1202,6 +1202,33 @@ function freePort() {
         contentSrc.includes('autoWrapUpEnabled'),
       JSON.stringify({ qWrap89, qWrap92, acWrap90, acWrapDisabled })
     );
+
+    // Extension self-update: semver comparator, anti-loop reload guard, alarms/scripting permissions & hot tab re-injection
+    const bgSrcUpd = fs.readFileSync(path.join(EXT_DIR, 'background.js'), 'utf8');
+    const popSrcUpd = fs.readFileSync(path.join(EXT_DIR, 'popup.js'), 'utf8');
+    const pSame = P.planExtensionAutoReload({ runningVersion: '3.32.2', targetVersion: '3.32.2', nowMs: 1000 });
+    const p1 = P.planExtensionAutoReload({ runningVersion: '3.32.1', targetVersion: '3.32.2', nowMs: 1000 });
+    const p2 = P.planExtensionAutoReload({ runningVersion: '3.32.1', targetVersion: '3.32.2', guardState: p1.nextGuard, nowMs: 2000 });
+    const p3 = P.planExtensionAutoReload({ runningVersion: '3.32.1', targetVersion: '3.32.2', guardState: p2.nextGuard, nowMs: 3000 });
+    const pAfterWin = P.planExtensionAutoReload({ runningVersion: '3.32.1', targetVersion: '3.32.2', guardState: p3.nextGuard, nowMs: 700000 });
+    ok(
+      'extension self-update: compareSemver, anti-loop reload guard, alarms/scripting manifest perms & hot tab reinjection wired',
+      P.compareSemver('3.32.2', '3.32.1') === 1 &&
+        P.compareSemver('3.32.1', '3.32.1') === 0 &&
+        P.compareSemver('3.31.9', '3.32.0') === -1 &&
+        pSame.shouldReload === false && pSame.reason === 'up_to_date' &&
+        p1.shouldReload === true && p1.nextGuard.attempts === 1 &&
+        p2.shouldReload === true && p2.nextGuard.attempts === 2 &&
+        p3.shouldReload === false && p3.reason === 'loop_guard' &&
+        pAfterWin.shouldReload === true &&
+        manifest.permissions.includes('alarms') &&
+        manifest.permissions.includes('scripting') &&
+        bgSrcUpd.includes('checkForExtensionUpdate') &&
+        bgSrcUpd.includes('chrome.runtime.reload()') &&
+        bgSrcUpd.includes('reinjectSupportedTabs') &&
+        popSrcUpd.includes('RELOAD_EXTENSION'),
+      JSON.stringify({ pSame, p1, p2, p3, pAfterWin })
+    );
   }
 
   console.log(results.join('\n'));

@@ -1206,6 +1206,53 @@
     return `<rebound_notice type="session_quota_wrap_up" quota="${pct}%" threshold="${thr}%" reason="${why}">\nSESSION QUOTA WRAP-UP (${pct}% >= ${thr}% — anti-model-degradation): To preserve reasoning quality before context saturation, wrap up this session cleanly now: finish or safely checkpoint any in-progress edit, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, do NOT start new tasks, and end with a concise handoff summary plus [REBOUND_DONE].\n</rebound_notice>`;
   }
 
+  function compareSemver(a, b) {
+    const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
+    const pa = parse(a);
+    const pb = parse(b);
+    const len = Math.max(pa.length, pb.length, 3);
+    for (let i = 0; i < len; i++) {
+      const da = pa[i] || 0;
+      const db = pb[i] || 0;
+      if (da > db) return 1;
+      if (da < db) return -1;
+    }
+    return 0;
+  }
+
+  function planExtensionAutoReload(opts) {
+    const o = opts || {};
+    const runningVersion = String(o.runningVersion || '').trim();
+    const targetVersion = String(o.targetVersion || '').trim();
+    const nowMs = Number(o.nowMs || Date.now());
+    const windowMs = Number(o.windowMs || 600000);
+    const maxAttempts = Math.max(1, Number(o.maxAttempts || 2));
+    if (!runningVersion || !targetVersion || compareSemver(targetVersion, runningVersion) <= 0) {
+      return { shouldReload: false, reason: 'up_to_date', nextGuard: null };
+    }
+    const prev = o.guardState && typeof o.guardState === 'object' ? o.guardState : null;
+    const sameWindow = Boolean(
+      prev &&
+      prev.targetVersion === targetVersion &&
+      Number(prev.firstAttemptAt || 0) > 0 &&
+      (nowMs - Number(prev.firstAttemptAt)) < windowMs
+    );
+    const prevAttempts = sameWindow ? (Number(prev.attempts || 0) || 0) : 0;
+    if (prevAttempts >= maxAttempts) {
+      return { shouldReload: false, reason: 'loop_guard', nextGuard: prev };
+    }
+    return {
+      shouldReload: true,
+      reason: 'newer_version',
+      nextGuard: {
+        targetVersion,
+        attempts: prevAttempts + 1,
+        firstAttemptAt: sameWindow ? Number(prev.firstAttemptAt) : nowMs,
+        lastAttemptAt: nowMs,
+      },
+    };
+  }
+
   function formatToolResults(results, opts) {
     const list = Array.isArray(results) ? results : [];
     const explicitMaxPer = opts && opts.maxCharsPerResult ? Number(opts.maxCharsPerResult) : 0;
@@ -1370,6 +1417,8 @@
     formatStateMetaTag,
     buildTurnLimitWrapUpNotice,
     buildSessionQuotaWrapUpNotice,
+    compareSemver,
+    planExtensionAutoReload,
     fnv1aHex,
     isWriteTool,
     supportsIdempotencyKey,

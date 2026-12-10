@@ -1,17 +1,21 @@
 {
   "manifest_version": 3,
   "name": "rebound-mcp for Google AI Studio & Gemini Web",
-  "version": "3.32.1",
+  "version": "3.32.2",
   "description": "Connect Google AI Studio and Gemini Web directly to local rebound-mcp project folders (Full Auto + Auto-Continue, zero API key).",
   "permissions": [
     "storage",
-    "clipboardWrite"
+    "clipboardWrite",
+    "alarms",
+    "scripting"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*",
     "https://*.ts.net/*",
-    "https://*.trycloudflare.com/*"
+    "https://*.trycloudflare.com/*",
+    "https://aistudio.google.com/*",
+    "https://gemini.google.com/*"
   ],
   "background": {
     "service_worker": "background.js"

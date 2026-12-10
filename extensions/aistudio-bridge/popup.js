@@ -4,12 +4,37 @@
 const impEl = document.getElementById('imp');
 const msgEl = document.getElementById('msg');
 const listEl = document.getElementById('list');
+const verEl = document.getElementById('ext-ver');
+const updBar = document.getElementById('upd-bar');
+const updTxt = document.getElementById('upd-txt');
+const btnReloadExt = document.getElementById('btn-reload-ext');
+
+try {
+  const v = chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version;
+  if (verEl && v) verEl.textContent = `v${v}`;
+} catch { /* ignore */ }
+
+if (btnReloadExt) {
+  btnReloadExt.addEventListener('click', () => {
+    sendBg({ type: 'RELOAD_EXTENSION' });
+    window.close();
+  });
+}
 
 function sendBg(msg) {
   return new Promise(resolve => chrome.runtime.sendMessage(msg, resolve));
 }
 
 function render(state) {
+  if (updBar && updTxt && state && state.extUpdate) {
+    const u = state.extUpdate;
+    if (u.needsManualUpdate && u.availableVersion && u.availableVersion !== u.runningVersion) {
+      updTxt.textContent = `v${u.availableVersion} ready (re-select synced folder or reload)`;
+      updBar.hidden = false;
+    } else {
+      updBar.hidden = true;
+    }
+  }
   listEl.replaceChildren();
   const projs = (state && state.projects) || [];
   if (!projs.length) {
