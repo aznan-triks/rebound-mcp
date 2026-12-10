@@ -478,6 +478,7 @@ pub struct TailscaleSnapshot {
     pub dns_name: String,
     pub self_online: bool,
     pub health: Vec<String>,
+    #[allow(dead_code)]
     pub auth_url: String,
 }
 
@@ -571,11 +572,185 @@ pub async fn tailscale_snapshot() -> TailscaleSnapshot {
 
 /// Lightweight HTTP client with connection pooling disabled so network switches never reuse stale sockets.
 pub fn probe_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    probe_http_client_for_host("", None)
+}
+
+/// Returns true if `ip` belongs to Tailscale's CGNAT MagicDNS range (`100.64.0.0/10`)
+/// or Tailscale ULA IPv6 range (`fd7a:115c:a1e0::/48`) rather than a public Funnel ingress IP.
+pub fn is_cgnat_tailscale_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100 && (o[1] & 0xC0) == 64
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+    }
+}
+
+/// Builds a non-pooled HTTP probe client optionally pinned to the real public Funnel ingress IP
+/// (bypassing local MagicDNS loopback so probes verify true internet reachability).
+pub fn probe_http_client_for_host(host: &str, pinned_ip: Option<std::net::IpAddr>) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
         .pool_max_idle_per_host(0)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .timeout(Duration::from_secs(5));
+    let clean = host.trim().trim_end_matches('.');
+    if let Some(ip) = pinned_ip {
+        if !clean.is_empty() {
+            builder = builder.resolve(clean, std::net::SocketAddr::new(ip, 443));
+        }
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Resolves the public Funnel ingress IPv4 address for `host` via public DoH (`dns.google`,
+/// falling back to `cloudflare-dns.com`), skipping Tailscale CGNAT/MagicDNS addresses.
+pub async fn resolve_public_funnel_ip(host: &str) -> Option<std::net::IpAddr> {
+    let clean = host.trim().trim_end_matches('.');
+    if clean.is_empty()
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return None;
+    }
+    let client = probe_http_client();
+    let providers = [
+        format!("https://dns.google/resolve?name={clean}&type=A"),
+        format!("https://cloudflare-dns.com/dns-query?name={clean}&type=A"),
+    ];
+    for url in providers {
+        let Ok(Ok(resp)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            client
+                .get(&url)
+                .header("Accept", "application/dns-json")
+                .send(),
+        )
+        .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(v) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        if let Some(answers) = v.get("Answer").and_then(|a| a.as_array()) {
+            for ans in answers {
+                if ans.get("type").and_then(|t| t.as_u64()) != Some(1) {
+                    continue;
+                }
+                if let Some(ip) = ans
+                    .get("data")
+                    .and_then(|d| d.as_str())
+                    .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+                {
+                    if !is_cgnat_tailscale_ip(ip) && !ip.is_loopback() && !ip.is_unspecified() {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Pure parser for `tailscale funnel status --json` returning the root `/` proxy target if configured.
+pub fn parse_root_funnel_proxy_json(bytes: &[u8]) -> Option<String> {
+    let v = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let web = v.get("Web")?.as_object()?;
+    for (host_port, cfg) in web {
+        if host_port.ends_with(":443") {
+            if let Some(proxy) = cfg
+                .get("Handlers")
+                .and_then(|h| h.get("/"))
+                .and_then(|r| r.get("Proxy"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(proxy.to_string());
+            }
+        }
+    }
+    for cfg in web.values() {
+        if let Some(proxy) = cfg
+            .get("Handlers")
+            .and_then(|h| h.get("/"))
+            .and_then(|r| r.get("Proxy"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(proxy.to_string());
+        }
+    }
+    None
+}
+
+/// Queries `tailscale funnel status --json` and returns the root `/` proxy target if present.
+pub async fn query_root_funnel_proxy() -> Option<String> {
+    if !tailscale_installed() {
+        return None;
+    }
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(3),
+        tailscale_cmd_async().args(["funnel", "status", "--json"]).output(),
+    )
+    .await
+    else {
+        return None;
+    };
+    if !out.status.success() {
+        return None;
+    }
+    parse_root_funnel_proxy_json(&out.stdout)
+}
+
+/// Probes `GET https://<host>/.well-known/oauth-protected-resource` (RFC 9728) used by Gemini/Claude
+/// before connecting. Returns true if the gateway replies promptly (status < 500), false on timeout/5xx.
+pub async fn probe_root_well_known(client: &reqwest::Client, host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    if h.is_empty() {
+        return true;
+    }
+    let url = format!("https://{h}/.well-known/oauth-protected-resource");
+    match client
+        .get(&url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    {
+        Ok(resp) => resp.status().as_u16() < 500,
+        Err(_) => false,
+    }
+}
+
+/// Removes only the root `/` Tailscale Funnel handler (`--https=443 --set-path=/ off`)
+/// without disturbing any `/<slug>` project routes.
+pub async fn remove_funnel_root_route() -> bool {
+    if !tailscale_installed() {
+        return false;
+    }
+    let _lock = FunnelLock::acquire_async().await;
+    let ok = tokio::time::timeout(
+        Duration::from_secs(6),
+        tailscale_cmd_async()
+            .args(["funnel", "--https=443", "--set-path=/", "off"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .is_some_and(|s| s.success());
+    drop(_lock);
+    ok && query_root_funnel_proxy().await.is_none()
 }
 
 /// Waits up to `max_wait` for the Tailscale daemon to report `BackendState == "Running"` with a DNS name.
@@ -1311,5 +1486,49 @@ mod tests {
         let s_login = parse_tailscale_status_json(login);
         assert!(s_login.needs_login());
         assert_eq!(s_login.auth_url, "https://login.tailscale.com/a/123");
+    }
+
+    #[test]
+    fn parse_root_funnel_proxy_json_extracts_root_proxy_only() {
+        let with_root = br#"{
+            "Web": {
+                "box.tail123.ts.net:443": {
+                    "Handlers": {
+                        "/": { "Proxy": "http://192.168.2.23:8083" },
+                        "/projets": { "Proxy": "http://127.0.0.1:9510" }
+                    }
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_root_funnel_proxy_json(with_root).as_deref(),
+            Some("http://192.168.2.23:8083")
+        );
+
+        let without_root = br#"{
+            "Web": {
+                "box.tail123.ts.net:443": {
+                    "Handlers": {
+                        "/projets": { "Proxy": "http://127.0.0.1:9510" }
+                    }
+                }
+            }
+        }"#;
+        assert_eq!(parse_root_funnel_proxy_json(without_root), None);
+        assert_eq!(parse_root_funnel_proxy_json(b""), None);
+    }
+
+    #[test]
+    fn is_cgnat_tailscale_ip_distinguishes_magicdns_from_public_funnel() {
+        let magic: std::net::IpAddr = "100.64.204.73".parse().unwrap();
+        let magic_top: std::net::IpAddr = "100.127.255.254".parse().unwrap();
+        let pub_v4: std::net::IpAddr = "176.58.90.145".parse().unwrap();
+        let ula_v6: std::net::IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let pub_v6: std::net::IpAddr = "2a00:dd80:3e::b3a".parse().unwrap();
+        assert!(is_cgnat_tailscale_ip(magic));
+        assert!(is_cgnat_tailscale_ip(magic_top));
+        assert!(!is_cgnat_tailscale_ip(pub_v4));
+        assert!(is_cgnat_tailscale_ip(ula_v6));
+        assert!(!is_cgnat_tailscale_ip(pub_v6));
     }
 }

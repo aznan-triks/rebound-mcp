@@ -40,9 +40,10 @@ use crate::supervisor::{
 };
 use crate::tunnel::{
     bounce_tailscale_connection, cleanup_stale_funnel_lock, cycle_funnel_path, ensure_funnel_path,
-    ensure_tailscale_running, parse_funnel_routes, probe_http_client, probe_public_funnel_route,
-    remove_funnel_path, tailscale_bin, tailscale_dns_name, tailscale_snapshot,
-    wait_for_tailscale_ready,
+    ensure_tailscale_running, parse_funnel_routes, probe_http_client_for_host,
+    probe_public_funnel_route, probe_root_well_known, query_root_funnel_proxy, remove_funnel_path,
+    remove_funnel_root_route, resolve_public_funnel_ip, tailscale_bin, tailscale_dns_name,
+    tailscale_snapshot, wait_for_tailscale_ready,
 };
 use crate::updater::{
     apply_rollback_and_relaunch, check_for_update_with_prefs, enrich_update_info,
@@ -136,6 +137,7 @@ struct UiState {
     tailscale_recovering: Arc<AtomicBool>,
     network_status_note: Arc<RwLock<String>>,
     force_network_check: Arc<tokio::sync::Notify>,
+    root_route_blocked_target: Arc<RwLock<String>>,
 }
 
 impl UiState {
@@ -1042,6 +1044,7 @@ async fn run_ui_server_inner(
         tailscale_recovering: Arc::new(AtomicBool::new(false)),
         network_status_note: Arc::new(RwLock::new(String::new())),
         force_network_check: Arc::new(tokio::sync::Notify::new()),
+        root_route_blocked_target: Arc::new(RwLock::new(String::new())),
     };
 
     // Periodic ETag-aware update check & optional background pre-staging.
@@ -1160,6 +1163,7 @@ async fn run_ui_server_inner(
             } else {
                 refresh_funnel_routes(&st).await;
             }
+            check_root_funnel_conflict(&st).await;
             let mut last_wall = SystemTime::now();
             let (init_online, mut last_net_fp) = network_fingerprint();
             let mut last_net_online = init_online;
@@ -1585,12 +1589,66 @@ async fn reconnect_tailscale_and_routes(state: &UiState) -> (bool, usize, String
     }
     refresh_funnel_routes(state).await;
     state.funnel_repair_failures.write().unwrap().clear();
+    check_root_funnel_conflict(state).await;
     (bounced, repaired, host)
 }
 
+fn is_local_rebound_target(target: &str, state: &UiState) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| lower.strip_prefix("https://127.0.0.1:"))
+        .or_else(|| lower.strip_prefix("http://localhost:"))
+        .or_else(|| lower.strip_prefix("https://localhost:"))
+    else {
+        return false;
+    };
+    let port_part = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let Ok(p) = port_part.parse::<u16>() else {
+        return false;
+    };
+    state.list_instances().iter().any(|r| r.port == p)
+        || load_permanent_instances().iter().any(|inst| inst.port == p)
+}
+
+/// Checks whether an unrelated root `/` Funnel handler (such as a stale LAN proxy from a previous
+/// network) is timing out on `/.well-known/oauth-protected-resource` and blocking Gemini/Claude.
+async fn check_root_funnel_conflict(state: &UiState) {
+    if std::env::var("EASY_MCP_NO_TS_BOUNCE").is_ok()
+        || !state.network_online.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let host = state.funnel_host.read().unwrap().clone();
+    if host.is_empty() {
+        return;
+    }
+    let Some(target) = query_root_funnel_proxy().await else {
+        state.root_route_blocked_target.write().unwrap().clear();
+        return;
+    };
+    if is_local_rebound_target(&target, state) {
+        state.root_route_blocked_target.write().unwrap().clear();
+        return;
+    }
+    let pub_ip = resolve_public_funnel_ip(&host).await;
+    let client = probe_http_client_for_host(&host, pub_ip);
+    if probe_root_well_known(&client, &host).await {
+        state.root_route_blocked_target.write().unwrap().clear();
+    } else {
+        let prev = state.root_route_blocked_target.read().unwrap().clone();
+        if prev != target {
+            append_supervisor_log(&format!(
+                "Dead Tailscale root Funnel route / -> {target} is blocking /.well-known/* for Gemini/Claude MCP clients"
+            ));
+        }
+        *state.root_route_blocked_target.write().unwrap() = target;
+    }
+}
+
 /// Probes Tailscale daemon health and one active Funnel route end-to-end when localhost is healthy.
-/// Wakes Tailscale if stopped/closed, cycles routes, and uses pool-free HTTP clients so network
-/// switches never fail or pass falsely on stale sockets.
+/// Wakes Tailscale if stopped/closed, cycles routes, and uses pool-free HTTP clients pinned to the
+/// real public Funnel ingress IP (via DoH) so MagicDNS loopback never masks real internet failures.
 async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut FunnelRepairTracker) {
     if std::env::var("EASY_MCP_NO_TS_BOUNCE").is_ok()
         || !state.network_online.load(Ordering::Relaxed)
@@ -1633,7 +1691,8 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
             let (bounced, repaired, new_host) = reconnect_tailscale_and_routes(state).await;
             if (bounced || repaired > 0) && !new_host.is_empty() {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
-                let fresh_client = probe_http_client();
+                let pub_ip = resolve_public_funnel_ip(&new_host).await;
+                let fresh_client = probe_http_client_for_host(&new_host, pub_ip);
                 if let Some(sample) = active_funnel.first() {
                     if probe_public_funnel_route(&fresh_client, &new_host, &sample.slug).await {
                         tracker.reset("__gateway_probe__");
@@ -1663,6 +1722,8 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
         return;
     }
 
+    check_root_funnel_conflict(state).await;
+
     let Some(sample) = active_funnel.first() else {
         return;
     };
@@ -1675,7 +1736,8 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
         return;
     }
 
-    let probe_client = probe_http_client();
+    let pub_ip = resolve_public_funnel_ip(&host).await;
+    let probe_client = probe_http_client_for_host(&host, pub_ip);
     if probe_public_funnel_route(&probe_client, &host, &sample.slug).await {
         tracker.reset("__gateway_probe__");
         *state.network_status_note.write().unwrap() = String::new();
@@ -1695,7 +1757,7 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
     }
     refresh_funnel_routes(state).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let probe_after_cycle = probe_http_client();
+    let probe_after_cycle = probe_http_client_for_host(&host, pub_ip);
     if probe_public_funnel_route(&probe_after_cycle, &host, &sample.slug).await {
         tracker.reset("__gateway_probe__");
         *state.network_status_note.write().unwrap() = String::new();
@@ -1707,7 +1769,8 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
     let check_host = if !new_host.is_empty() { new_host } else { host };
     if bounced {
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        let probe_after_bounce = probe_http_client();
+        let check_ip = resolve_public_funnel_ip(&check_host).await;
+        let probe_after_bounce = probe_http_client_for_host(&check_host, check_ip);
         if probe_public_funnel_route(&probe_after_bounce, &check_host, &sample.slug).await {
             tracker.reset("__gateway_probe__");
             *state.network_status_note.write().unwrap() = String::new();
@@ -2548,6 +2611,7 @@ fn handle_ui_etat(state: &UiState) -> Response {
     let ts_recovering = state.tailscale_recovering.load(Ordering::Relaxed);
     let net_note = state.network_status_note.read().unwrap().clone();
     let ts_host = state.funnel_host.read().unwrap().clone();
+    let root_blocked = state.root_route_blocked_target.read().unwrap().clone();
 
     Json(json!({
         "etat": visual,
@@ -2560,6 +2624,8 @@ fn handle_ui_etat(state: &UiState) -> Response {
             "recuperation": ts_recovering,
             "note": net_note,
             "tailscaleHost": ts_host,
+            "rootRouteBlocked": !root_blocked.is_empty(),
+            "rootRouteTarget": root_blocked,
         },
         "boutons": {
             "allumer": box_state.is_none() && free,
@@ -6029,14 +6095,36 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             let recovering = state.tailscale_recovering.load(Ordering::Relaxed);
             let note = state.network_status_note.read().unwrap().clone();
             let host = state.funnel_host.read().unwrap().clone();
+            let root_blocked = state.root_route_blocked_target.read().unwrap().clone();
             Json(json!({
                 "ok": true,
                 "enLigne": online,
                 "recuperation": recovering,
                 "note": note,
-                "tailscaleHost": host
+                "tailscaleHost": host,
+                "rootRouteBlocked": !root_blocked.is_empty(),
+                "rootRouteTarget": root_blocked
             }))
             .into_response()
+        }
+        "nettoyer-route-racine" => {
+            let ok = remove_funnel_root_route().await;
+            if ok {
+                state.root_route_blocked_target.write().unwrap().clear();
+                refresh_funnel_routes(state).await;
+                append_supervisor_log("Removed dead Tailscale root Funnel route /");
+                Json(json!({
+                    "ok": true,
+                    "message": state.t("srv.act.root_route_removed", &[])
+                }))
+                .into_response()
+            } else {
+                Json(json!({
+                    "ok": false,
+                    "message": state.t("srv.err.root_route_remove_failed", &[])
+                }))
+                .into_response()
+            }
         }
         "tester-tache" => {
             let name = b.get("tache").and_then(|v| v.as_str()).unwrap_or("").trim();

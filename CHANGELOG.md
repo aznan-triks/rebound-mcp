@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.33.1] - 2026-12-10 — Real Public Funnel IP Probe, Stale Root Route Detection & OAuth Well-Known 404
+
+### Added & Fixed
+
+**Plain** :
+- **Real public internet Funnel probes (no longer fooled by local MagicDNS)**: `rebound-mcp` now resolves your Tailscale Funnel hostname via public DNS-over-HTTPS (`dns.google` / `cloudflare-dns.com`, skipping `100.64.0.0/10` MagicDNS loopback) and pins its gateway probes to the real public ingress IP.
+- **Detection and 1-click removal of dead root `/` Funnel routes**: when an unrelated root `/` Funnel handler (such as a proxy pointing to a dead LAN IP from a previous home network) times out on `/.well-known/oauth-protected-resource` and blocks Gemini Web / Claude before they can reach any `/<slug>/mcp/...` endpoint, `rebound-mcp` detects it automatically and surfaces a 1-click **Remove dead root route /** banner without touching any of your project routes.
+- **Clean RFC 9728 `404` on `/.well-known/*`**: when OAuth is off, both the Rust and Node MCP servers now return `404 Not Found` (with CORS headers) on `/.well-known/*` discovery probes instead of `401 Unauthorized` or stale OAuth metadata, while keeping `/oauth/register` locked at `401`.
+
+**Technical** :
+- `rust/src/tunnel.rs`: added `is_cgnat_tailscale_ip()`, `probe_http_client_for_host()`, `resolve_public_funnel_ip()`, `parse_root_funnel_proxy_json()`, `query_root_funnel_proxy()`, `probe_root_well_known()`, `remove_funnel_root_route()`, and unit tests `parse_root_funnel_proxy_json_extracts_root_proxy_only` & `is_cgnat_tailscale_ip_distinguishes_magicdns_from_public_funnel`.
+- `rust/src/server.rs`, `server.js`: returned `404 Not Found` with CORS on `/.well-known/*` when OAuth is disabled (preserving `401` on `/oauth/register`).
+- `rust/src/ui.rs`, `interface/{index.html,app.js,textes.json}`, `test-rust.js`, `regressions.json`: added `root_route_blocked_target` in `UiState`, `check_root_funnel_conflict()`, `nettoyer-route-racine` action, `reseau.rootRouteBlocked`/`rootRouteTarget` in `/api/etat`, `#bandeau-root-funnel` banner, and integration assertions.
+
 ## [3.33.0] - 2026-12-10 — Network Switch & Tailscale Wake-Up Resilience + Project Removal Config Choice
 
 ### Added & Fixed

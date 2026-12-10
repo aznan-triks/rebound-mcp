@@ -853,6 +853,7 @@ async function call(name, args, sessionId = '') {
     headers: { ...admHdr, 'Content-Type': 'application/json' },
     body: '{}',
   }).then(r => r.json());
+  const wkResp = await fetch(`${B}/.well-known/oauth-protected-resource`);
   ok(
     'UI project deletion choice (keep vs purge config) and network resilience endpoints work cleanly',
     purgeAdd1.ok === true &&
@@ -867,9 +868,11 @@ async function call(name, args, sessionId = '') {
       fs.readFileSync(path.join(purgeDir, 'keep.txt'), 'utf8') === 'user-file-untouched' &&
       netCheck.ok === true &&
       typeof etatWithNet.reseau?.enLigne === 'boolean' &&
+      etatWithNet.reseau?.rootRouteBlocked === false &&
+      wkResp.status === 404 &&
       refreshTunLocal.success === true &&
       refreshTunLocal.tunnelMode === 'none',
-    JSON.stringify({ delKeep, itemReaddedOv: itemReadded?.overrideCount, delPurge, itemCleanOv: itemClean?.overrideCount, netCheck, reseau: etatWithNet.reseau, refreshTunLocal })
+    JSON.stringify({ delKeep, itemReaddedOv: itemReadded?.overrideCount, delPurge, itemCleanOv: itemClean?.overrideCount, netCheck, reseau: etatWithNet.reseau, wkStatus: wkResp.status, refreshTunLocal })
   );
   const dbgOn = await fetch(`${uiBase}/api/debug`, {
     method: 'POST',

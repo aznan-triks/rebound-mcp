@@ -683,6 +683,15 @@ function afficherEtat(e, depuisTexte = false) {
   if (e.reseau) {
     dernierReseau = e.reseau;
     majPiluleTunnel(dernierMcp);
+    const rootBan = $('#bandeau-root-funnel'), rootTxt = $('#root-funnel-txt');
+    if (rootBan && rootTxt) {
+      if (e.reseau.rootRouteBlocked) {
+        rootTxt.textContent = t('ui.banner.root_funnel_blocked', { target: e.reseau.rootRouteTarget || '/' });
+        rootBan.hidden = false;
+      } else {
+        rootBan.hidden = true;
+      }
+    }
   }
   majSandboxStepper(e);
   majGlobalProgress();
@@ -14458,6 +14467,11 @@ async function chargerConfig() {
       if (mode === 'cloudflare') lancerReconnexionCloudflare(ev.currentTarget);
       else lancerReconnexionTailscale(ev.currentTarget);
     });
+    $('#btn-fix-root-funnel')?.addEventListener('click', ev => avecChargement(ev.currentTarget, async () => {
+      const r = await api('action', { nom: 'nettoyer-route-racine' }).catch(e => ({ ok: false, message: e.message }));
+      toast(r.message, !r.ok);
+      await sonder();
+    }));
     $('#palette-mode-pill')?.addEventListener('click', () => {
       const next = paletteMode === 'files' ? 'cmd' : 'files';
       paletteMode = next;

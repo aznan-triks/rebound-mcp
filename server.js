@@ -4014,6 +4014,8 @@ const server = http.createServer(async (req, res) => {
       if (url.pathname.startsWith('/api/') && !safeEqual(req.headers['x-easy-mcp-admin'] || '', ADMIN_SECRET)) {
         return sendJson(res, 401, { error: 'Unauthorized' });
       }
+    } else if (!OAUTH_ENABLED && url.pathname.startsWith('/.well-known/')) {
+      return sendJson(res, 404, { error: 'Not found' });
     } else if (!isPublicPath(url.pathname) && !authorized(req, url)) {
       if (url.pathname === '/mcp' && OAUTH_ENABLED) {
         const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + PORT}`;

@@ -968,7 +968,7 @@ async fn dispatch_request(
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    let is_cors_path = is_mcp_transport_path || icon_route.is_some();
+    let is_cors_path = is_mcp_transport_path || icon_route.is_some() || pathname.starts_with("/.well-known/");
     if method == Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
         if is_cors_path {
@@ -1054,7 +1054,14 @@ async fn dispatch_request(
         return handle_admin(state, method, &pathname, &query, body).await;
     }
 
-    // 4. MCP routes (token-gated)
+    // 4. Clean RFC 9728 404 for OAuth well-known discovery probes (no OAuth server here; URL token auth)
+    if pathname.starts_with("/.well-known/") {
+        let mut resp = (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response();
+        add_cors(resp.headers_mut());
+        return resp;
+    }
+
+    // 5. MCP routes (token-gated)
     if !check_mcp_auth(&state, &headers, &query, path_token.as_deref()) {
         let mut resp = (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Unauthorized" }))).into_response();
         if is_cors_path {
