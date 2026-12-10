@@ -141,6 +141,7 @@ pub struct TunnelState {
     pub child: Option<Child>,
     pub funnel_port: Option<u16>,
     pub funnel_path: Option<String>,
+    pub generation: u64,
 }
 
 /// Tailscale CLI: checks `EASY_MCP_TAILSCALE`, then standard OS install paths (GUI launchers often have a minimal PATH), else PATH.
@@ -319,6 +320,7 @@ pub async fn ensure_cloudflared() -> Result<PathBuf> {
 pub fn stop_tunnel(state: &Arc<Mutex<TunnelState>>) {
     let (funnel_port, funnel_path) = {
         let mut g = state.lock().unwrap();
+        g.generation = g.generation.wrapping_add(1);
         if let Some(mut child) = g.child.take() {
             let _ = child.start_kill();
         }
@@ -591,10 +593,11 @@ pub fn is_cgnat_tailscale_ip(ip: std::net::IpAddr) -> bool {
 }
 
 /// Builds a non-pooled HTTP probe client optionally pinned to the real public Funnel ingress IP
-/// (bypassing local MagicDNS loopback so probes verify true internet reachability).
+/// (bypassing local MagicDNS loopback so probes verify true internet reachability) without following redirects.
 pub fn probe_http_client_for_host(host: &str, pinned_ip: Option<std::net::IpAddr>) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5));
     let clean = host.trim().trim_end_matches('.');
     if let Some(ip) = pinned_ip {
@@ -605,8 +608,8 @@ pub fn probe_http_client_for_host(host: &str, pinned_ip: Option<std::net::IpAddr
     builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
-/// Resolves the public Funnel ingress IPv4 address for `host` via public DoH (`dns.google`,
-/// falling back to `cloudflare-dns.com`), skipping Tailscale CGNAT/MagicDNS addresses.
+/// Resolves the public Funnel ingress IPv4 (falling back to IPv6) address for `host` via public DoH
+/// (`dns.google`, falling back to `cloudflare-dns.com`), skipping Tailscale CGNAT/MagicDNS addresses.
 pub async fn resolve_public_funnel_ip(host: &str) -> Option<std::net::IpAddr> {
     let clean = host.trim().trim_end_matches('.');
     if clean.is_empty()
@@ -617,40 +620,42 @@ pub async fn resolve_public_funnel_ip(host: &str) -> Option<std::net::IpAddr> {
         return None;
     }
     let client = probe_http_client();
-    let providers = [
-        format!("https://dns.google/resolve?name={clean}&type=A"),
-        format!("https://cloudflare-dns.com/dns-query?name={clean}&type=A"),
-    ];
-    for url in providers {
-        let Ok(Ok(resp)) = tokio::time::timeout(
-            Duration::from_secs(3),
-            client
-                .get(&url)
-                .header("Accept", "application/dns-json")
-                .send(),
-        )
-        .await
-        else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(v) = resp.json::<serde_json::Value>().await else {
-            continue;
-        };
-        if let Some(answers) = v.get("Answer").and_then(|a| a.as_array()) {
-            for ans in answers {
-                if ans.get("type").and_then(|t| t.as_u64()) != Some(1) {
-                    continue;
-                }
-                if let Some(ip) = ans
-                    .get("data")
-                    .and_then(|d| d.as_str())
-                    .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
-                {
-                    if !is_cgnat_tailscale_ip(ip) && !ip.is_loopback() && !ip.is_unspecified() {
-                        return Some(ip);
+    for (rr_type, rr_name) in [(1u64, "A"), (28u64, "AAAA")] {
+        let providers = [
+            format!("https://dns.google/resolve?name={clean}&type={rr_name}"),
+            format!("https://cloudflare-dns.com/dns-query?name={clean}&type={rr_name}"),
+        ];
+        for url in providers {
+            let Ok(Ok(resp)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                client
+                    .get(&url)
+                    .header("Accept", "application/dns-json")
+                    .send(),
+            )
+            .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(v) = resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+            if let Some(answers) = v.get("Answer").and_then(|a| a.as_array()) {
+                for ans in answers {
+                    if ans.get("type").and_then(|t| t.as_u64()) != Some(rr_type) {
+                        continue;
+                    }
+                    if let Some(ip) = ans
+                        .get("data")
+                        .and_then(|d| d.as_str())
+                        .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+                    {
+                        if !is_cgnat_tailscale_ip(ip) && !ip.is_loopback() && !ip.is_unspecified() {
+                            return Some(ip);
+                        }
                     }
                 }
             }
@@ -659,25 +664,21 @@ pub async fn resolve_public_funnel_ip(host: &str) -> Option<std::net::IpAddr> {
     None
 }
 
-/// Pure parser for `tailscale funnel status --json` returning the root `/` proxy target if configured.
+/// Pure parser for `tailscale funnel status --json` returning the root `/` proxy target on `:443`
+/// when publicly exposed via Funnel (`AllowFunnel[host:443] == true` if present).
 pub fn parse_root_funnel_proxy_json(bytes: &[u8]) -> Option<String> {
     let v = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
     let web = v.get("Web")?.as_object()?;
+    let allow_funnel = v.get("AllowFunnel").and_then(|a| a.as_object());
     for (host_port, cfg) in web {
-        if host_port.ends_with(":443") {
-            if let Some(proxy) = cfg
-                .get("Handlers")
-                .and_then(|h| h.get("/"))
-                .and_then(|r| r.get("Proxy"))
-                .and_then(|x| x.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(proxy.to_string());
+        if !host_port.ends_with(":443") {
+            continue;
+        }
+        if let Some(af) = allow_funnel {
+            if af.get(host_port).and_then(|b| b.as_bool()) != Some(true) {
+                continue;
             }
         }
-    }
-    for cfg in web.values() {
         if let Some(proxy) = cfg
             .get("Handlers")
             .and_then(|h| h.get("/"))
@@ -727,12 +728,22 @@ pub async fn query_root_funnel_proxy() -> Option<String> {
     parse_root_funnel_proxy_json(&out.stdout)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootWellKnownProbe {
+    /// Gateway replied promptly with HTTP < 500 (e.g. 404/200): not blocking clients.
+    Ok,
+    /// Gateway explicitly returned HTTP 5xx (e.g. 502/504 bad upstream on /).
+    ServerError(u16),
+    /// Request timed out or failed at transport level (dead / upstream or general outage).
+    TransportFailed,
+}
+
 /// Probes `GET https://<host>/.well-known/oauth-protected-resource` (RFC 9728) used by Gemini/Claude
-/// before connecting. Returns true if the gateway replies promptly (status < 500), false on timeout/5xx.
-pub async fn probe_root_well_known(client: &reqwest::Client, host: &str) -> bool {
+/// before connecting, distinguishing explicit 5xx gateway errors from transport timeouts.
+pub async fn probe_root_well_known_status(client: &reqwest::Client, host: &str) -> RootWellKnownProbe {
     let h = host.trim().trim_end_matches('.');
     if h.is_empty() {
-        return true;
+        return RootWellKnownProbe::Ok;
     }
     let url = format!("https://{h}/.well-known/oauth-protected-resource");
     match client
@@ -741,9 +752,16 @@ pub async fn probe_root_well_known(client: &reqwest::Client, host: &str) -> bool
         .send()
         .await
     {
-        Ok(resp) => resp.status().as_u16() < 500,
-        Err(_) => false,
+        Ok(resp) if resp.status().as_u16() < 500 => RootWellKnownProbe::Ok,
+        Ok(resp) => RootWellKnownProbe::ServerError(resp.status().as_u16()),
+        Err(_) => RootWellKnownProbe::TransportFailed,
     }
+}
+
+/// Convenience boolean wrapper around [`probe_root_well_known_status`].
+#[allow(dead_code)]
+pub async fn probe_root_well_known(client: &reqwest::Client, host: &str) -> bool {
+    matches!(probe_root_well_known_status(client, host).await, RootWellKnownProbe::Ok)
 }
 
 /// Removes only the root `/` Tailscale Funnel handler (`--https=443 --set-path=/ off`)
@@ -959,8 +977,18 @@ pub async fn cycle_funnel_path(local_port: u16, slug: &str) -> bool {
     false
 }
 
+/// Validates that a `HEAD /<slug>/favicon.ico` probe genuinely reached a Rebound server
+/// (HTTP 2xx with an `image/*` content-type, rejecting Tailscale 404s and captive-portal redirects/HTML).
+pub fn is_valid_favicon_probe_response(status: u16, content_type: Option<&str>) -> bool {
+    if !(200..300).contains(&status) {
+        return false;
+    }
+    content_type
+        .map(|ct| ct.trim().to_ascii_lowercase().starts_with("image/"))
+        .unwrap_or(false)
+}
+
 /// Lightweight token-free end-to-end probe of a public Funnel route (`HEAD https://<host>/<slug>/favicon.ico`).
-/// Returns `true` when the gateway reaches the local server (HTTP < 500), `false` on 5xx / timeout / connect failure.
 pub async fn probe_public_funnel_route(client: &reqwest::Client, host: &str, slug: &str) -> bool {
     let h = host.trim().trim_end_matches('.');
     let clean = slug.trim().trim_matches('/');
@@ -974,7 +1002,13 @@ pub async fn probe_public_funnel_route(client: &reqwest::Client, host: &str, slu
         .send()
         .await
     {
-        Ok(resp) => resp.status().as_u16() < 500,
+        Ok(resp) => {
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok());
+            is_valid_favicon_probe_response(resp.status().as_u16(), ct)
+        }
         Err(_) => false,
     }
 }
@@ -1343,12 +1377,23 @@ pub async fn start_tunnel(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .context("failed to spawn cloudflared")?;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    state.lock().unwrap().child = Some(child);
+    let tunnel_gen = {
+        let mut g = state.lock().unwrap();
+        g.generation = g.generation.wrapping_add(1);
+        if let Some(mut old) = g.child.take() {
+            let _ = old.start_kill();
+        }
+        g.public_url.clear();
+        g.error.clear();
+        g.child = Some(child);
+        g.generation
+    };
 
     let url_re = Regex::new(r"https://([a-z0-9-]+)\.trycloudflare\.com").unwrap();
     let spawn_reader = |stream: Option<tokio::process::ChildStdout>,
@@ -1356,14 +1401,15 @@ pub async fn start_tunnel(
                         st: Arc<Mutex<TunnelState>>,
                         re: Regex,
                         tok: String,
-                        slug: Option<String>| {
+                        slug: Option<String>,
+                        expected_gen: u64| {
         tokio::spawn(async move {
             let handle_line = |line: &str| {
                 if let Some(m) = re.find(line) {
                     let found = m.as_str();
                     if !found.starts_with("https://api.") {
                         let mut g = st.lock().unwrap();
-                        if g.public_url.is_empty() {
+                        if g.generation == expected_gen && g.public_url.is_empty() {
                             g.public_url = match slug {
                                 Some(ref s) => format!("{found}/{s}"),
                                 None => found.to_string(),
@@ -1388,8 +1434,8 @@ pub async fn start_tunnel(
         });
     };
 
-    spawn_reader(stdout, None, state.clone(), url_re.clone(), token.clone(), clean_slug.clone());
-    spawn_reader(None, stderr, state, url_re, token, clean_slug);
+    spawn_reader(stdout, None, state.clone(), url_re.clone(), token.clone(), clean_slug.clone(), tunnel_gen);
+    spawn_reader(None, stderr, state, url_re, token, clean_slug, tunnel_gen);
     Ok(())
 }
 
@@ -1532,6 +1578,29 @@ mod tests {
         }"#;
         assert_eq!(parse_root_funnel_proxy_json(without_root), None);
         assert_eq!(parse_root_funnel_proxy_json(b""), None);
+
+        let private_serve_only = br#"{
+            "AllowFunnel": { "box.tail123.ts.net:443": false, "box.tail123.ts.net:8443": true },
+            "Web": {
+                "box.tail123.ts.net:443": {
+                    "Handlers": { "/": { "Proxy": "http://192.168.1.50:8080" } }
+                },
+                "box.tail123.ts.net:8443": {
+                    "Handlers": { "/": { "Proxy": "http://192.168.1.50:8080" } }
+                }
+            }
+        }"#;
+        assert_eq!(parse_root_funnel_proxy_json(private_serve_only), None);
+    }
+
+    #[test]
+    fn is_valid_favicon_probe_response_requires_2xx_and_image_content_type() {
+        assert!(is_valid_favicon_probe_response(200, Some("image/x-icon")));
+        assert!(is_valid_favicon_probe_response(200, Some("Image/PNG; charset=utf-8")));
+        assert!(!is_valid_favicon_probe_response(404, Some("text/plain")));
+        assert!(!is_valid_favicon_probe_response(302, None));
+        assert!(!is_valid_favicon_probe_response(200, Some("text/html")));
+        assert!(!is_valid_favicon_probe_response(502, Some("image/png")));
     }
 
     #[test]

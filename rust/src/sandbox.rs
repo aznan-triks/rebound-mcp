@@ -745,24 +745,14 @@ pub async fn build_doctor_report() -> Value {
         let host = env.tailscale_host.trim().trim_end_matches('.').to_string();
         let pub_ip = crate::tunnel::resolve_public_funnel_ip(&host).await;
         let client = crate::tunnel::probe_http_client_for_host(&host, pub_ip);
-        let (root_target, well_known_ok) = tokio::join!(
+        let (root_target, wk_status) = tokio::join!(
             crate::tunnel::query_root_funnel_proxy(),
-            crate::tunnel::probe_root_well_known(&client, &host)
+            crate::tunnel::probe_root_well_known_status(&client, &host)
         );
         let mut known_ports: std::collections::HashSet<u16> =
             running.iter().map(|r| r.port).collect();
         for p in &perms {
             known_ports.insert(p.port);
-        }
-        let root_blocked = root_target
-            .as_deref()
-            .is_some_and(|t| !crate::tunnel::is_local_target_in_ports(t, &known_ports))
-            && !well_known_ok;
-        if root_blocked {
-            next_steps.push(format!(
-                "Dead Tailscale root Funnel route / -> {} is blocking /.well-known/* for Gemini/Claude. Remove it with `tailscale funnel --https=443 --set-path=/ off` or the 1-click button in the dashboard.",
-                root_target.as_deref().unwrap_or("/")
-            ));
         }
 
         let active_funnel_perms: Vec<&crate::config::PermanentInstance> = perms
@@ -786,6 +776,24 @@ pub async fn build_doctor_report() -> Value {
             }
         });
         let routes_json: Vec<Value> = futures_util::future::join_all(route_futs).await;
+        let has_active_routes = !routes_json.is_empty();
+        let any_route_ok = routes_json
+            .iter()
+            .any(|r| r["reachable"].as_bool() == Some(true));
+        let well_known_ok = matches!(wk_status, crate::tunnel::RootWellKnownProbe::Ok);
+        let root_blocked = root_target
+            .as_deref()
+            .is_some_and(|t| !crate::tunnel::is_local_target_in_ports(t, &known_ports))
+            && (matches!(wk_status, crate::tunnel::RootWellKnownProbe::ServerError(_))
+                || (matches!(wk_status, crate::tunnel::RootWellKnownProbe::TransportFailed)
+                    && (!has_active_routes || any_route_ok)));
+        if root_blocked {
+            next_steps.push(format!(
+                "Dead Tailscale root Funnel route / -> {} is blocking /.well-known/* for Gemini/Claude. Remove it with `tailscale funnel --https=443 --set-path=/ off` or the 1-click button in the dashboard.",
+                root_target.as_deref().unwrap_or("/")
+            ));
+        }
+
         let dead_slugs: Vec<String> = routes_json
             .iter()
             .filter(|r| r["reachable"].as_bool() == Some(false))
@@ -835,6 +843,7 @@ pub async fn build_doctor_report() -> Value {
             "trayIcon": easy_cfg.get("ui").and_then(|u| u.get("trayIcon")).and_then(|v| v.as_bool()).unwrap_or(true),
             "readOnly": easy_cfg.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false),
             "disableShell": easy_cfg.get("disableShell").and_then(|v| v.as_bool()).unwrap_or(true),
+            "autoCleanDeadRootFunnel": easy_cfg.get("autoCleanDeadRootFunnel").and_then(|v| v.as_bool()).unwrap_or(false),
         },
         "environment": env,
         "publicFunnelCheck": public_funnel_check,

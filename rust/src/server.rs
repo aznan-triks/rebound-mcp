@@ -82,6 +82,7 @@ struct AppState {
     tool_ctx: ToolContext,
     hub: Arc<Mutex<SessionHub>>,
     tunnel: Arc<Mutex<TunnelState>>,
+    tunnel_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     preview_port: Arc<RwLock<u16>>,
     preview_secret: String,
     recent_projects: Arc<RwLock<Vec<String>>>,
@@ -638,7 +639,9 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
             child: None,
             funnel_port: None,
             funnel_path: None,
+            generation: 0,
         })),
+        tunnel_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         preview_port: Arc::new(RwLock::new(preview_port)),
         preview_secret,
         recent_projects: Arc::new(RwLock::new(recents)),
@@ -671,7 +674,7 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         tokio::spawn(async move {
             let mut ticks = 0u64;
             let mut last_net = crate::platform::network_fingerprint();
-            let mut last_heal = Instant::now() - Duration::from_secs(60);
+            let mut last_heal: Option<Instant> = None;
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 if st.shutting_down.load(Ordering::SeqCst) {
@@ -704,11 +707,19 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
                     (g.mode.clone(), g.public_url.is_empty(), dead)
                 };
 
-                if tun_mode == "cloudflare" && (cf_dead || net_changed) && last_heal.elapsed() >= Duration::from_secs(15) {
-                    last_heal = Instant::now();
+                // When the UI supervisor is active, it drives network-switch Cloudflare refreshes via /api/refresh-tunnel;
+                // only self-restart from the serve heartbeat if cloudflared actually died or when running standalone.
+                let ui_active = crate::config::ui_server_file().is_file();
+                let cf_needs_heal = cf_dead || (net_changed && !ui_active);
+                if tun_mode == "cloudflare"
+                    && cf_needs_heal
+                    && last_heal.is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+                {
+                    last_heal = Some(Instant::now());
                     if net_changed {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     }
+                    let _guard = st.tunnel_refresh_lock.lock().await;
                     stop_tunnel(&st.tunnel);
                     let proj = st.tool_ctx.project_root.read().unwrap().clone();
                     if let Err(e) = start_tunnel(
@@ -725,14 +736,15 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
                     }
                 } else if tun_mode == "funnel"
                     && std::env::var("EASY_MCP_NO_TS_BOUNCE").is_err()
-                    && !crate::config::ui_server_file().is_file()
+                    && !ui_active
                     && (net_changed || tun_url_empty)
-                    && last_heal.elapsed() >= Duration::from_secs(30)
+                    && last_heal.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
                 {
-                    last_heal = Instant::now();
+                    last_heal = Some(Instant::now());
                     if net_changed {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     }
+                    let _guard = st.tunnel_refresh_lock.lock().await;
                     let proj = st.tool_ctx.project_root.read().unwrap().clone();
                     if let Err(e) = start_tunnel(
                         st.tunnel.clone(),
@@ -1707,6 +1719,7 @@ async fn handle_admin(
                 }))
                 .into_response();
             }
+            let _guard = state.tunnel_refresh_lock.lock().await;
             if mode == "cloudflare" {
                 stop_tunnel(&state.tunnel);
             }

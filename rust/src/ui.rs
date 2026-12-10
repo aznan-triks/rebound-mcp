@@ -41,9 +41,9 @@ use crate::supervisor::{
 use crate::tunnel::{
     bounce_tailscale_connection, cleanup_stale_funnel_lock, cycle_funnel_path, ensure_funnel_path,
     ensure_tailscale_running, parse_funnel_routes, probe_http_client_for_host,
-    probe_public_funnel_route, probe_root_well_known, query_root_funnel_proxy, remove_funnel_path,
-    remove_funnel_root_route, resolve_public_funnel_ip, tailscale_bin, tailscale_dns_name,
-    tailscale_snapshot, wait_for_tailscale_ready,
+    probe_public_funnel_route, probe_root_well_known_status, query_root_funnel_proxy,
+    remove_funnel_path, remove_funnel_root_route, resolve_public_funnel_ip, tailscale_bin,
+    tailscale_dns_name, tailscale_snapshot, wait_for_tailscale_ready, RootWellKnownProbe,
 };
 use crate::updater::{
     apply_rollback_and_relaunch, check_for_update_with_prefs, enrich_update_info,
@@ -138,6 +138,7 @@ struct UiState {
     network_status_note: Arc<RwLock<String>>,
     force_network_check: Arc<tokio::sync::Notify>,
     root_route_blocked_target: Arc<RwLock<String>>,
+    root_route_fail_streak: Arc<Mutex<(String, u8)>>,
 }
 
 impl UiState {
@@ -1045,6 +1046,7 @@ async fn run_ui_server_inner(
         network_status_note: Arc::new(RwLock::new(String::new())),
         force_network_check: Arc::new(tokio::sync::Notify::new()),
         root_route_blocked_target: Arc::new(RwLock::new(String::new())),
+        root_route_fail_streak: Arc::new(Mutex::new((String::new(), 0))),
     };
 
     // Periodic ETag-aware update check & optional background pre-staging.
@@ -1163,7 +1165,7 @@ async fn run_ui_server_inner(
             } else {
                 refresh_funnel_routes(&st).await;
             }
-            check_root_funnel_conflict(&st).await;
+            check_root_funnel_conflict(&st, None).await;
             let mut last_wall = SystemTime::now();
             let (init_online, mut last_net_fp) = network_fingerprint();
             let mut last_net_online = init_online;
@@ -1171,13 +1173,13 @@ async fn run_ui_server_inner(
             if !init_online {
                 *st.network_status_note.write().unwrap() = "offline".to_string();
             }
-            let mut last_auto_repair = Instant::now() - Duration::from_secs(10);
-            let mut last_public_probe = Instant::now();
+            let mut last_auto_repair: Option<Instant> = None;
+            let mut last_public_probe: Option<Instant> = Some(Instant::now());
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     _ = st.force_network_check.notified() => {
-                        last_public_probe = Instant::now() - Duration::from_secs(60);
+                        last_public_probe = None;
                     }
                 }
                 let now_wall = SystemTime::now();
@@ -1240,7 +1242,7 @@ async fn run_ui_server_inner(
                             let _ = refresh_cloudflare_instances(&st).await;
                         }
                     }
-                    last_public_probe = Instant::now() - Duration::from_secs(30);
+                    last_public_probe = None;
                 } else {
                     st.network_online.store(true, Ordering::Relaxed);
                     let cur_note = st.network_status_note.read().unwrap().clone();
@@ -1249,13 +1251,13 @@ async fn run_ui_server_inner(
                     }
                 }
 
-                if last_auto_repair.elapsed() >= Duration::from_secs(10) {
-                    last_auto_repair = Instant::now();
+                if last_auto_repair.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                    last_auto_repair = Some(Instant::now());
                     auto_repair_permanent_funnel_routes(&st, &mut repair_tracker).await;
                 }
 
-                if last_public_probe.elapsed() >= Duration::from_secs(45) {
-                    last_public_probe = Instant::now();
+                if last_public_probe.is_none_or(|t| t.elapsed() >= Duration::from_secs(45)) {
+                    last_public_probe = Some(Instant::now());
                     verify_and_heal_public_funnel_gateway(&st, &mut repair_tracker).await;
                 }
             }
@@ -1433,6 +1435,13 @@ fn tailscale_refresh_on_launch_enabled() -> bool {
         .unwrap_or(true)
 }
 
+fn auto_clean_dead_root_funnel_enabled() -> bool {
+    load_config()
+        .get("autoCleanDeadRootFunnel")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 fn has_any_active_funnel(state: &UiState) -> bool {
     let instances = state.list_instances();
     let running_ports: std::collections::HashSet<u16> =
@@ -1589,7 +1598,7 @@ async fn reconnect_tailscale_and_routes(state: &UiState) -> (bool, usize, String
     }
     refresh_funnel_routes(state).await;
     state.funnel_repair_failures.write().unwrap().clear();
-    check_root_funnel_conflict(state).await;
+    check_root_funnel_conflict(state, None).await;
     (bounced, repaired, host)
 }
 
@@ -1603,8 +1612,9 @@ fn is_local_rebound_target(target: &str, state: &UiState) -> bool {
 }
 
 /// Checks whether an unrelated root `/` Funnel handler (such as a stale LAN proxy from a previous
-/// network) is timing out on `/.well-known/oauth-protected-resource` and blocking Gemini/Claude.
-async fn check_root_funnel_conflict(state: &UiState) {
+/// network) is blocking `/.well-known/oauth-protected-resource` for Gemini/Claude.
+/// When `any_project_route_ok == Some(false)`, transport timeouts are treated as a general outage rather than blaming `/`.
+async fn check_root_funnel_conflict(state: &UiState, any_project_route_ok: Option<bool>) {
     if std::env::var("EASY_MCP_NO_TS_BOUNCE").is_ok()
         || !state.network_online.load(Ordering::Relaxed)
     {
@@ -1616,24 +1626,50 @@ async fn check_root_funnel_conflict(state: &UiState) {
     }
     let Some(target) = query_root_funnel_proxy().await else {
         state.root_route_blocked_target.write().unwrap().clear();
+        *state.root_route_fail_streak.lock().unwrap() = (String::new(), 0);
         return;
     };
     if is_local_rebound_target(&target, state) {
         state.root_route_blocked_target.write().unwrap().clear();
+        *state.root_route_fail_streak.lock().unwrap() = (String::new(), 0);
         return;
     }
     let pub_ip = resolve_public_funnel_ip(&host).await;
     let client = probe_http_client_for_host(&host, pub_ip);
-    if probe_root_well_known(&client, &host).await {
-        state.root_route_blocked_target.write().unwrap().clear();
-    } else {
-        let prev = state.root_route_blocked_target.read().unwrap().clone();
-        if prev != target {
-            append_supervisor_log(&format!(
-                "Dead Tailscale root Funnel route / -> {target} is blocking /.well-known/* for Gemini/Claude MCP clients"
-            ));
+    match probe_root_well_known_status(&client, &host).await {
+        RootWellKnownProbe::Ok => {
+            state.root_route_blocked_target.write().unwrap().clear();
+            *state.root_route_fail_streak.lock().unwrap() = (String::new(), 0);
         }
-        *state.root_route_blocked_target.write().unwrap() = target;
+        RootWellKnownProbe::TransportFailed if any_project_route_ok == Some(false) => {
+            // Do not blame `/` during a general gateway/internet outage.
+        }
+        RootWellKnownProbe::ServerError(_) | RootWellKnownProbe::TransportFailed => {
+            let count = {
+                let mut streak = state.root_route_fail_streak.lock().unwrap();
+                if streak.0 == target {
+                    streak.1 = streak.1.saturating_add(1);
+                } else {
+                    *streak = (target.clone(), 1);
+                }
+                streak.1
+            };
+            if auto_clean_dead_root_funnel_enabled() && count >= 2 && remove_funnel_root_route().await {
+                state.root_route_blocked_target.write().unwrap().clear();
+                *state.root_route_fail_streak.lock().unwrap() = (String::new(), 0);
+                append_supervisor_log(&format!(
+                    "Auto-removed dead Tailscale root Funnel route / -> {target} (autoCleanDeadRootFunnel enabled)"
+                ));
+                return;
+            }
+            let prev = state.root_route_blocked_target.read().unwrap().clone();
+            if prev != target {
+                append_supervisor_log(&format!(
+                    "Dead Tailscale root Funnel route / -> {target} is blocking /.well-known/* for Gemini/Claude MCP clients"
+                ));
+            }
+            *state.root_route_blocked_target.write().unwrap() = target;
+        }
     }
 }
 
@@ -1713,8 +1749,6 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
         return;
     }
 
-    check_root_funnel_conflict(state).await;
-
     let local_healthy: Vec<&PermanentInstance> = active_funnel
         .iter()
         .filter(|inst| {
@@ -1726,12 +1760,14 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
         })
         .collect();
     if local_healthy.is_empty() {
+        check_root_funnel_conflict(state, None).await;
         return;
     }
 
     let pub_ip = resolve_public_funnel_ip(&host).await;
     let probe_client = probe_http_client_for_host(&host, pub_ip);
     let (ok_routes, failed_routes) = probe_routes_partition(&probe_client, &host, &local_healthy).await;
+    check_root_funnel_conflict(state, Some(!ok_routes.is_empty())).await;
     for inst in &ok_routes {
         tracker.reset(&inst.slug);
     }
@@ -2917,6 +2953,20 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
                 with_default(get_val(&global_easy, "tailscaleRefreshOnLaunch"), "True"),
                 None,
                 "essentiel",
+                json!({}),
+            ),
+        );
+        champs.insert(
+            3,
+            field(
+                "easy:autoCleanDeadRootFunnel",
+                "cfg.group.connection",
+                "cfg.auto_clean_root_funnel.label",
+                &state.t("cfg.auto_clean_root_funnel.help", &[]),
+                "oui-non",
+                with_default(get_val(&global_easy, "autoCleanDeadRootFunnel"), "False"),
+                None,
+                "avance",
                 json!({}),
             ),
         );

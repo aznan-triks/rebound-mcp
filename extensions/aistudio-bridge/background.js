@@ -294,8 +294,8 @@ async function callProjectTool(project, toolName, args, retryOnExpired) {
     return { ok: !isErr, ms, text, error: isErr ? text : '', images };
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
-    if (retryOnExpired && /HTTP 404|HTTP 502|HTTP 503|HTTP 504|Failed to fetch|NetworkError|session/i.test(msg)) {
-      if (/HTTP 502|HTTP 503|HTTP 504|Failed to fetch|NetworkError/i.test(msg)) {
+    if (retryOnExpired && /HTTP 404|HTTP 502|HTTP 503|Failed to fetch|NetworkError|session/i.test(msg)) {
+      if (/HTTP 502|HTTP 503|Failed to fetch|NetworkError/i.test(msg)) {
         await new Promise(resolve => setTimeout(resolve, 1500));
       }
       const re = await connectProject(project, true);

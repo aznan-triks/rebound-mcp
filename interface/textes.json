@@ -1817,6 +1817,8 @@
     "ui.studio.ide_too_large": "Fichier binaire ou trop volumineux pour l'édition dans Studio.",
     "cfg.ts_refresh_launch.label": "Reconnecter Tailscale au démarrage & sortie de veille",
     "cfg.ts_refresh_launch.help": "Activé par défaut : relance proprement Tailscale (down/up) et ré-enregistre les routes Funnel au lancement de rebound-mcp ou au réveil du PC afin d'éviter l'erreur de passerelle côté Gemini / Claude. Ne touche jamais aux routes hors rebound-mcp.",
+    "cfg.auto_clean_root_funnel.label": "Nettoyer automatiquement une route racine / bloquante",
+    "cfg.auto_clean_root_funnel.help": "Désactivé par défaut (bannière rouge 1 clic). Si activé, supprime automatiquement une route Tailscale Funnel / étrangère qui bloque Gemini/Claude sur /.well-known/* après 2 détections consécutives.",
     "ui.proj.reconnect_ts": "↻ Tailscale",
     "ui.proj.reconnect_ts_title": "Reconnecter Tailscale et rafraîchir toutes les routes Funnel actives",
     "srv.act.ts_reconnected": "Tailscale reconnecté ({count} route(s) Funnel rafraîchie(s))."
@@ -3639,6 +3641,8 @@
     "ui.studio.ide_too_large": "File is binary or too large to edit in Studio.",
     "cfg.ts_refresh_launch.label": "Refresh Tailscale on launch & wake-up",
     "cfg.ts_refresh_launch.help": "Enabled by default: cleanly cycles Tailscale (down/up) and re-binds active Funnel routes when rebound-mcp starts or the PC wakes from sleep to prevent gateway errors on Gemini / Claude. Never touches non-rebound-mcp routes.",
+    "cfg.auto_clean_root_funnel.label": "Auto-clean blocking root / Funnel route",
+    "cfg.auto_clean_root_funnel.help": "Off by default (1-click red banner). When enabled, automatically removes an unrelated Tailscale Funnel / route that blocks Gemini/Claude on /.well-known/* after 2 consecutive detections.",
     "ui.proj.reconnect_ts": "↻ Tailscale",
     "ui.proj.reconnect_ts_title": "Reconnect Tailscale and refresh all active Funnel routes",
     "srv.act.ts_reconnected": "Tailscale reconnected ({count} Funnel route(s) refreshed)."

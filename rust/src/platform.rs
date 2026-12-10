@@ -239,6 +239,7 @@ pub fn desktop_shortcut_exists() -> bool {
 }
 
 /// Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` (Unicode/accent-safe on PS 5.1).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn encode_ps_utf16le_base64(script: &str) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut bytes = Vec::with_capacity(script.len() * 2);
@@ -1128,6 +1129,7 @@ pub fn confirm_yes_no(title: &str, message: &str) -> bool {
 }
 
 /// Escapes XML special characters for Windows Toast notification templates.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn escape_toast_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
@@ -1295,13 +1297,28 @@ pub fn kill_process_tree(pid: u32) {
 /// Returns `(has_route, fingerprint)` for the host's active network state without spawning a subprocess.
 /// Detects interface switches (Wi-Fi -> phone hotspot, VPN reconnect, DHCP IP renewal, offline <-> online).
 pub fn network_fingerprint() -> (bool, String) {
-    let mut route_ip: Option<std::net::Ipv4Addr> = None;
+    let mut route_v4: Option<std::net::Ipv4Addr> = None;
     if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("1.1.1.1:53").is_ok() {
             if let Ok(std::net::SocketAddr::V4(addr)) = sock.local_addr() {
                 let ip = *addr.ip();
                 if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
-                    route_ip = Some(ip);
+                    route_v4 = Some(ip);
+                }
+            }
+        }
+    }
+
+    let mut route_v6: Option<std::net::Ipv6Addr> = None;
+    if let Ok(sock) = std::net::UdpSocket::bind("[::]:0") {
+        if sock.connect("[2606:4700:4700::1111]:53").is_ok() {
+            if let Ok(std::net::SocketAddr::V6(addr)) = sock.local_addr() {
+                let ip = *addr.ip();
+                let seg0 = ip.segments()[0];
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                if !ip.is_loopback() && !ip.is_unspecified() && !is_link_local && !is_ula {
+                    route_v6 = Some(ip);
                 }
             }
         }
@@ -1316,16 +1333,23 @@ pub fn network_fingerprint() -> (bool, String) {
         unsafe {
             let mut size = 0u32;
             let _ = GetIpAddrTable(None, &mut size, true);
-            if size > 0 {
-                let mut buf = vec![0u8; size as usize];
-                if GetIpAddrTable(Some(buf.as_mut_ptr() as *mut MIB_IPADDRTABLE), &mut size, true)
-                    == NO_ERROR.0
+            if size as usize >= std::mem::size_of::<MIB_IPADDRTABLE>() {
+                let words = (size as usize).div_ceil(std::mem::size_of::<u32>());
+                let mut buf = vec![0u32; words];
+                let mut out_size = (buf.len() * std::mem::size_of::<u32>()) as u32;
+                if GetIpAddrTable(
+                    Some(buf.as_mut_ptr() as *mut MIB_IPADDRTABLE),
+                    &mut out_size,
+                    true,
+                ) == NO_ERROR.0
+                    && (out_size as usize) >= std::mem::offset_of!(MIB_IPADDRTABLE, table)
                 {
                     let tbl = &*(buf.as_ptr() as *const MIB_IPADDRTABLE);
-                    let rows = std::slice::from_raw_parts(
-                        tbl.table.as_ptr(),
-                        tbl.dwNumEntries as usize,
-                    );
+                    let header_bytes = std::mem::offset_of!(MIB_IPADDRTABLE, table);
+                    let row_bytes = std::mem::size_of_val(&tbl.table[0]);
+                    let max_rows = (out_size as usize).saturating_sub(header_bytes) / row_bytes.max(1);
+                    let count = (tbl.dwNumEntries as usize).min(max_rows);
+                    let rows = std::slice::from_raw_parts(tbl.table.as_ptr(), count);
                     for row in rows {
                         let ip = std::net::Ipv4Addr::from(u32::from_be(row.dwAddr));
                         if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
@@ -1336,7 +1360,7 @@ pub fn network_fingerprint() -> (bool, String) {
             }
         }
     }
-    if let Some(rip) = route_ip {
+    if let Some(rip) = route_v4 {
         if !addrs.contains(&rip) {
             addrs.push(rip);
         }
@@ -1344,11 +1368,16 @@ pub fn network_fingerprint() -> (bool, String) {
     addrs.sort();
     addrs.dedup();
 
-    let has_route = route_ip.is_some() || !addrs.is_empty();
+    // Require an active default-route UDP egress (IPv4 or IPv6) rather than local adapter IPs
+    // so dormant virtual adapters (Tailscale/Docker/WSL) never trigger reconnects while offline.
+    let has_route = route_v4.is_some() || route_v6.is_some();
     let fp = if !has_route {
         "offline".to_string()
     } else {
-        let route_str = route_ip
+        let route4_str = route_v4
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let route6_str = route_v6
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| "none".to_string());
         let list_str = addrs
@@ -1356,12 +1385,13 @@ pub fn network_fingerprint() -> (bool, String) {
             .map(|ip| ip.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        format!("route={route_str}|addrs={list_str}")
+        format!("route4={route4_str}|route6={route6_str}|addrs={list_str}")
     };
     (has_route, fp)
 }
 
 /// Returns true if any running process matches `target_stem` (case-insensitive, `.exe` stripped).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn is_process_named_running(target_stem: &str) -> bool {
     let want = target_stem.trim().to_ascii_lowercase();
     let want_stem = want.strip_suffix(".exe").unwrap_or(&want);
@@ -1487,7 +1517,8 @@ mod tests {
         let (has_route, fp) = network_fingerprint();
         assert!(!fp.is_empty());
         if has_route {
-            assert!(fp.starts_with("route="));
+            assert!(fp.starts_with("route4="));
+            assert!(fp.contains("|route6="));
             assert!(fp.contains("|addrs="));
         } else {
             assert_eq!(fp, "offline");

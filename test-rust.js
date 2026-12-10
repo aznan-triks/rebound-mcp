@@ -362,6 +362,25 @@ async function call(name, args, sessionId = '') {
     tsDefVal === 'True' && tsOff.ok === true && tsOffVal === 'False' && tsOn.ok === true,
     JSON.stringify({ tsDefVal, tsOff, tsOffVal, tsOn })
   );
+  // autoCleanDeadRootFunnel setting: OFF by default, toggleable True -> False in global settings
+  const rootCleanDefVal = (cfgTsDef.champs || []).find(c => c.k === 'easy:autoCleanDeadRootFunnel')?.valeur;
+  const rootCleanOn = await fetch(`${uiBase}/api/reglages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ 'easy:autoCleanDeadRootFunnel': 'True' }),
+  }).then(r => r.json());
+  const cfgRootCleanOn = await fetch(`${uiBase}/api/config`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const rootCleanOnVal = (cfgRootCleanOn.champs || []).find(c => c.k === 'easy:autoCleanDeadRootFunnel')?.valeur;
+  const rootCleanOff = await fetch(`${uiBase}/api/reglages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ 'easy:autoCleanDeadRootFunnel': 'False' }),
+  }).then(r => r.json());
+  ok(
+    'UI /api/reglages exposes easy:autoCleanDeadRootFunnel (default False) and toggles True -> False',
+    rootCleanDefVal === 'False' && rootCleanOn.ok === true && rootCleanOnVal === 'True' && rootCleanOff.ok === true,
+    JSON.stringify({ rootCleanDefVal, rootCleanOn, rootCleanOnVal, rootCleanOff })
+  );
 
   // Studio IDE Mode E2E (Admin-only: create, write with optimistic hash guard, conflict detection, human exec while MCP shell is off, rename, delete)
   const ideCreate = await fetch(`${uiBase}/api/studio-file-op`, {

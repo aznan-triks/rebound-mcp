@@ -3,6 +3,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.33.3] - 2026-12-10 — Optional Auto-Clean Root Funnel & Adversarial Tunnel/Network Hardening
+
+### Added & Fixed
+
+**Plain** :
+- **Optional auto-clean for blocking root `/` Tailscale Funnel routes**: by default, `rebound-mcp` keeps showing the 1-click red banner and Doctor cleanup button without silently deleting another app's Tailscale rule. Users who want zero-touch cleanup can now enable **Auto-clean blocking root / Funnel route** in Settings > Connection & Tunnel, which automatically removes an unrelated blocking `/` route after 2 consecutive detections.
+- **Safer network, boot, and tunnel recovery**: fixed an uptime crash when launching within 60 s of PC boot, tightened Funnel route probes so missing routes (`404`) or captive portals (`302`) trigger real repair, ignored dormant virtual adapters (Tailscale/Docker/WSL) when truly offline while adding IPv6 + DoH `AAAA` fallback, serialized Cloudflare restarts so old tunnel processes never leak, prevented false-positive root `/` alerts during general outages or non-443 Tailscale Serve entries, avoided duplicate slow-tool replays on `HTTP 504` in the browser extension, and kept Linux/macOS CI warning-free under `-D warnings`.
+
+**Technical** :
+- `rust/src/platform.rs`: added `#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]` on Windows-only helpers for Linux/macOS `-D warnings` CI, replaced `vec![0u8]` cast in `network_fingerprint()` with `u32`-aligned bounded `MIB_IPADDRTABLE` parsing, added IPv6 UDP egress probe + ULA/link-local filtering, and dropped local virtual-adapter fallback from `has_route`.
+- `rust/src/tunnel.rs`: added `.redirect(Policy::none())` on `probe_http_client_for_host()`, DoH `AAAA` fallback in `resolve_public_funnel_ip()`, strict `:443` + `AllowFunnel` check in `parse_root_funnel_proxy_json()`, `RootWellKnownProbe` + `probe_root_well_known_status()`, strict `2xx` + `image/*` validation in `is_valid_favicon_probe_response()` / `probe_public_funnel_route()`, and Cloudflare `kill_on_drop(true)` + generation counter in `TunnelState` / `stop_tunnel()` / `start_tunnel()`.
+- `rust/src/server.rs`, `rust/src/ui.rs`, `rust/src/sandbox.rs`, `interface/textes.json`, `extensions/aistudio-bridge/background.js`, `test-rust.js`: replaced `Instant::now() - Duration` subtractions with `Option<Instant>`, serialized Cloudflare restarts via `tunnel_refresh_lock` (and avoided redundant UI/server dual restarts), added `autoCleanDeadRootFunnel` global setting + 2-strike streak + general-outage guard, removed `HTTP 504` auto-replay in `callProjectTool()`, and added E2E settings test coverage.
+
 ## [3.33.2] - 2026-12-10 — All-Route Public Funnel Watchdog, Live Public Doctor & RFC 9728 / Zero-Warning CI
 
 ### Added & Fixed
