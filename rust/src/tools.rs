@@ -1627,6 +1627,16 @@ fn multimodal_media_mime_for_path(path: &Path) -> Option<&'static str> {
         "webm" => Some("video/webm"),
         "mov" => Some("video/quicktime"),
         "pdf" => Some("application/pdf"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "doc" => Some("application/msword"),
+        "dotx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.template"),
+        "odt" => Some("application/vnd.oasis.opendocument.text"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "odp" => Some("application/vnd.oasis.opendocument.presentation"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "ods" => Some("application/vnd.oasis.opendocument.spreadsheet"),
         _ => None,
     }
 }
@@ -1676,6 +1686,13 @@ fn attach_media(
         "Audio"
     } else if mime == "application/pdf" {
         "PDF"
+    } else if mime.contains("wordprocessingml")
+        || mime.contains("presentationml")
+        || mime.contains("spreadsheetml")
+        || mime.contains("opendocument")
+        || matches!(mime, "application/msword" | "application/vnd.ms-powerpoint" | "application/vnd.ms-excel")
+    {
+        "Document"
     } else {
         "Media"
     };

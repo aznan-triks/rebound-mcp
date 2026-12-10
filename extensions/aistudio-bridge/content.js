@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.33.4';
+  const BRIDGE_VERSION = '3.34.0';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -64,10 +64,14 @@
       resultBudgetChars: 220000,
       contextWarnPct: 60,
       contextCriticalPct: 80,
+      autoWrapUpEnabled: true,
+      autoWrapUpPct: 90,
+      autoMaxOutput: true,
+      autoRetryErrors: true,
       virtualCursor: true,
       autoSubmitSeed: true,
       autoPilot: true,
-      dynamicThinking: true,
+      dynamicThinking: false,
       defaultProfile: '',
       customProfiles: [],
     },
@@ -106,16 +110,30 @@
     return `${HARNESS_COMMAND}${scope} — Call use_skill(name="rebound-harness") first, then trace Claude's real conversation startup hierarchy (global ~/.claude, ancestor workspace, project CLAUDE.md/.claude/rules, per-project MEMORY.md, SessionStart/UserPromptSubmit/PreToolUse/PostToolUse hooks, plugins, .mcp.json) to audit and synchronize the Rebound harness without duplicating inherited layers or overwriting user rules.`;
   }
   let executing = false;
+  let executingStartedAt = 0;
   let aborted = false;
   let consecutiveAutoTurns = 0;
   let sessionWrapUpSent = false;
   let consecutiveSmoothTurns = 0;
   let activeProfileId = '';
-  let currentThinkingLevel = 'medium';
+  let currentThinkingLevel = 'high';
   let autoPilotEnabled = true;
-  let dynamicThinkingEnabled = true;
+  let dynamicThinkingEnabled = false;
   let lastAutoThinkingTurn = -99;
   let lastOutputLength = 0;
+  let autoMaxOutputAppliedForUrl = '';
+  let activeMediaTask = null;
+  let maxTokensRecoveredTurns = new Set();
+  let transientRetryState = {
+    turnKey: '',
+    attempts: 0,
+    maxAttempts: 4,
+    nextAt: 0,
+    kind: '',
+    reason: '',
+    triedModels: [],
+    inProgress: false,
+  };
   let liveTelemetry = { promptTokens: 0, outputTokens: 0, thoughtsTokens: 0, totalTokens: 0, contextWindow: 1048576, finishReason: '', model: '' };
   let lastReportedTelemetryAt = 0;
   let swarmTasksText = '';
@@ -1106,6 +1124,21 @@
       }
     }
 
+    if (verified && bridgeState.settings && bridgeState.settings.autoMaxOutput !== false && autoMaxOutputAppliedForUrl !== location.href) {
+      autoMaxOutputAppliedForUrl = location.href;
+      const liveSt = getLiveAiStudioStateMeta();
+      const isMediaOnly = PWR && typeof PWR.isMediaOnlyModelName === 'function' && PWR.isMediaOnlyModelName(liveSt && liveSt.model);
+      if (!isMediaOnly && PWR && typeof PWR.setOutputLengthDom === 'function') {
+        PWR.setOutputLengthDom(document, 'max').then(oRes => {
+          if (oRes && oRes.ok) {
+            lastOutputLength = oRes.value;
+            addLog({ kind: 'info', label: `Auto Max Output -> ${oRes.value}`, ok: true });
+            renderUI();
+          }
+        }).catch(() => {});
+      }
+    }
+
     const labelVerb = action === 'created' ? 'Created' : action === 'updated' ? 'Updated' : 'Injected';
     const suffix = chosenName ? ' "' + chosenName + '"' : '';
     const scopeInfo = ` (${bundle.projects.length} proj, ${bundle.toolCount} tools)`;
@@ -1515,7 +1548,7 @@
       lastModelText: lastText,
       telemetry: liveTelemetry,
     });
-    const resp = await sendBg({ type: 'OPEN_HANDOFF_TAB', prompt });
+    const resp = await sendBg({ type: 'OPEN_HANDOFF_TAB', prompt, sourceUrl: location.href });
     if (resp && resp.ok) {
       showToast('Opened clean handoff tab in AI Studio with context summary.', false);
       addLog({ kind: 'info', label: 'Branched clean handoff tab', ok: true });
@@ -1675,33 +1708,101 @@
     return '';
   }
 
+  async function extractAndSaveLatestMedia(opts) {
+    if (!PWR || typeof PWR.extractGeneratedMediaFromTurnDom !== 'function') {
+      return { ok: false, error: 'Media extractor unavailable.' };
+    }
+    const o = opts || {};
+    const turns = findModelTurns();
+    if (!turns.length) {
+      return { ok: false, error: 'No model turn found in AI Studio.' };
+    }
+    const idx = typeof o.turnIndex === 'number' && o.turnIndex >= 0 && o.turnIndex < turns.length
+      ? o.turnIndex
+      : turns.length - 1;
+    const targetTurn = turns[idx];
+    const items = await PWR.extractGeneratedMediaFromTurnDom(targetTurn, {
+      filenamePrefix: o.filenamePrefix || 'aistudio-asset',
+    });
+    if (!items.length) {
+      return { ok: false, error: 'No generated image, SVG, audio, or video found in the model turn.' };
+    }
+    const targetProj = String(o.project || resolveDefaultProjectName() || (getSelectedPresetProjects()[0]?.name) || '').trim();
+    const outputDir = String(o.outputDir || 'aistudio-media').trim() || 'aistudio-media';
+    const resp = await sendBg({
+      type: 'SAVE_GENERATED_MEDIA',
+      project: targetProj,
+      outputDir,
+      items,
+    });
+    if (resp && resp.ok) {
+      showToast(`Saved ${resp.count} generated media file(s) to ${resp.project}/${resp.outputDir}.`, false);
+      addLog({ kind: 'info', label: `Saved ${resp.count} media -> ${resp.outputDir}`, ok: true });
+      return resp;
+    }
+    const errMsg = (resp && resp.error) || 'Failed to save generated media (Direct CDP required for binary saves).';
+    showToast(errMsg, true);
+    return { ok: false, error: errMsg };
+  }
+
   async function deliverPendingSeedPrompt() {
     const payload = window.__reboundPendingSeedPayload && typeof window.__reboundPendingSeedPayload === 'object'
       ? window.__reboundPendingSeedPayload
       : null;
     const seed = (payload && typeof payload.prompt === 'string' && payload.prompt) || window.__reboundPendingSeedPrompt;
     if (!seed || typeof seed !== 'string' || !seed.trim()) return;
-    delete window.__reboundPendingSeedPrompt;
-    delete window.__reboundPendingSeedPayload;
     const seedKey = 'rebound_seed_delivered_' + P.fnv1aHex(seed);
     try {
-      if (sessionStorage.getItem(seedKey)) return;
-      sessionStorage.setItem(seedKey, '1');
+      if (sessionStorage.getItem(seedKey)) {
+        delete window.__reboundPendingSeedPrompt;
+        delete window.__reboundPendingSeedPayload;
+        return;
+      }
     } catch {
       // ignore storage errors
     }
     const ready = await waitForCondition(() => Boolean(findPromptInput()), 14000);
-    if (!ready) return;
-
-    if (payload && payload.injectInstructions !== false && getConnectedProjects().length) {
-      try {
-        await injectSystemInstructions({ silent: true, forceNew: false });
-      } catch { /* best-effort */ }
+    if (!ready) {
+      // Do NOT lock sessionStorage if the page redirected before the composer mounted.
+      return;
     }
-    if (payload && payload.profile) {
-      try {
-        await applyAgentProfile(payload.profile);
-      } catch { /* best-effort */ }
+    // Lock only once composer is confirmed mounted on the final page.
+    delete window.__reboundPendingSeedPrompt;
+    delete window.__reboundPendingSeedPayload;
+    try {
+      sessionStorage.setItem(seedKey, '1');
+    } catch { /* ignore */ }
+
+    if (payload && payload.mediaTask && typeof payload.mediaTask === 'object') {
+      activeMediaTask = Object.assign({ deliveredAt: Date.now(), saved: false }, payload.mediaTask);
+      const patch = {};
+      if (activeMediaTask.aspectRatio) patch.aspectRatio = activeMediaTask.aspectRatio;
+      if (activeMediaTask.imageSize) patch.imageSize = activeMediaTask.imageSize;
+      if (Object.keys(patch).length && PWR && typeof PWR.configureAiStudioDom === 'function') {
+        try { await PWR.configureAiStudioDom(document, patch); } catch { /* best-effort */ }
+      }
+      const refPaths = Array.isArray(activeMediaTask.referencePaths) ? activeMediaTask.referencePaths.filter(Boolean) : [];
+      if (refPaths.length && typeof window.__reboundCdpSend === 'function') {
+        try {
+          await sendBg({
+            type: 'CDP_ATTACH_FILES',
+            project: activeMediaTask.project || resolveDefaultProjectName() || '',
+            paths: refPaths,
+          });
+          await waitForCondition(() => Boolean(findRunButton(findPromptInput())), 15000);
+        } catch { /* best-effort */ }
+      }
+    } else {
+      if (payload && payload.injectInstructions !== false && getConnectedProjects().length) {
+        try {
+          await injectSystemInstructions({ silent: true, forceNew: false });
+        } catch { /* best-effort */ }
+      }
+      if (payload && payload.profile) {
+        try {
+          await applyAgentProfile(payload.profile);
+        } catch { /* best-effort */ }
+      }
     }
 
     const shouldAutoSubmit = payload
@@ -1711,8 +1812,8 @@
     if (shouldAutoSubmit) {
       const sent = await submitPromptToAiStudio(seed, []);
       if (sent) {
-        showToast('Auto-started handoff / swarm prompt in new tab.', false);
-        addLog({ kind: 'info', label: 'Auto-started seeded tab', ok: true });
+        showToast(activeMediaTask ? 'Auto-started AI Studio media generation worker.' : 'Auto-started handoff / swarm prompt in new tab.', false);
+        addLog({ kind: 'info', label: activeMediaTask ? `Media worker: ${activeMediaTask.kind}` : 'Auto-started seeded tab', ok: true });
         return;
       }
     }
@@ -1804,6 +1905,11 @@
           resultBudgetChars: Number(s.resultBudgetChars || 220000),
           contextWarnPct: Number(s.contextWarnPct || 60),
           contextCriticalPct: Number(s.contextCriticalPct || 80),
+          autoWrapUpEnabled: s.autoWrapUpEnabled !== false,
+          autoWrapUpPct: Number(s.autoWrapUpPct || 90),
+          autoMaxOutput: s.autoMaxOutput !== false,
+          autoRetryErrors: s.autoRetryErrors !== false,
+          dynamicThinking: Boolean(dynamicThinkingEnabled),
           virtualCursor: s.virtualCursor !== false,
           autoSubmitSeed: s.autoSubmitSeed !== false,
           customProfiles,
@@ -1826,10 +1932,36 @@
       if (!paths.length && !includeStudio) {
         return makeRes(false, '', 'Provide paths[] and/or includeLatestStudioMedia=true.');
       }
+      const projName = String(args.project || resolveDefaultProjectName() || '').trim();
+      const desiredRes = String(args.mediaResolution || '').trim().toLowerCase() ||
+        (PWR && typeof PWR.recommendedMediaResolutionForFiles === 'function'
+          ? PWR.recommendedMediaResolutionForFiles(paths.map(p => ({ path: p })))
+          : '');
+      if (desiredRes && PWR && typeof PWR.setMediaResolutionDom === 'function') {
+        try { await PWR.setMediaResolutionDom(document, desiredRes); } catch { /* best-effort */ }
+      }
+      // Prefer native CDP DOM.setFileInputFiles in Direct CDP mode (zero base64 overhead, handles large videos/PDFs/Office docs).
+      if (typeof window.__reboundCdpSend === 'function') {
+        const cdpResp = await sendBg({
+          type: 'CDP_ATTACH_FILES',
+          project: projName,
+          paths,
+          includeLatestStudioMedia: includeStudio,
+        });
+        if (cdpResp && cdpResp.ok && cdpResp.attached > 0) {
+          await waitForCondition(() => Boolean(findRunButton(findPromptInput())), 30000);
+          addLog({ kind: 'info', label: `Attached ${cdpResp.attached} file(s) (CDP native)`, ok: true });
+          return makeRes(true, JSON.stringify({
+            attached: cdpResp.attached,
+            via: 'cdp-native',
+            mediaResolution: desiredRes || 'default',
+            warnings: cdpResp.warnings || [],
+          }, null, 2));
+        }
+      }
       const mediaToAttach = [];
       const warnings = [];
       if (paths.length) {
-        const projName = String(args.project || resolveDefaultProjectName() || '').trim();
         const resp = await sendBg({ type: 'READ_PROJECT_FILES_FOR_ATTACH', project: projName, paths });
         if (resp && resp.ok && Array.isArray(resp.items)) {
           mediaToAttach.push(...resp.items);
@@ -1858,11 +1990,50 @@
         true,
         JSON.stringify({
           queuedAttachments: mediaToAttach.map(m => ({ filename: m.filename, mimeType: m.mimeType })),
+          mediaResolution: desiredRes || 'default',
           warnings,
         }, null, 2),
         '',
         { images: mediaToAttach }
       );
+    }
+
+    if (tool === 'aistudio_extract_media') {
+      const res = await extractAndSaveLatestMedia({
+        project: args.project,
+        outputDir: args.outputDir,
+        filenamePrefix: args.filenamePrefix,
+        turnIndex: typeof args.turnIndex === 'number' ? args.turnIndex : undefined,
+      });
+      return makeRes(Boolean(res && res.ok), JSON.stringify(res, null, 2), (res && res.error) || 'Media extraction failed');
+    }
+
+    if (tool === 'aistudio_generate_media') {
+      if (budgetState.tabActions >= 1) {
+        return makeRes(false, '', 'Only 1 tab/worker action is allowed per turn.');
+      }
+      const kind = String(args.kind || 'image').trim().toLowerCase();
+      const prompt = String(args.prompt || '').trim();
+      if (!prompt) return makeRes(false, '', 'Missing required "prompt" argument.');
+      budgetState.tabActions += 1;
+      const resp = await sendBg({
+        type: 'SPAWN_MEDIA_WORKER',
+        sourceUrl: location.href,
+        kind,
+        prompt,
+        model: typeof args.model === 'string' ? args.model.trim() : '',
+        aspectRatio: typeof args.aspectRatio === 'string' ? args.aspectRatio.trim() : '',
+        imageSize: typeof args.imageSize === 'string' ? args.imageSize.trim() : '',
+        referencePaths: Array.isArray(args.referencePaths) ? args.referencePaths : [],
+        outputDir: typeof args.outputDir === 'string' && args.outputDir.trim() ? args.outputDir.trim() : 'aistudio-media',
+        filenamePrefix: typeof args.filenamePrefix === 'string' && args.filenamePrefix.trim() ? args.filenamePrefix.trim() : `aistudio-${kind}`,
+        project: String(args.project || resolveDefaultProjectName() || '').trim(),
+      });
+      if (resp && resp.ok) {
+        addLog({ kind: 'info', label: `Spawned ${kind} worker (${resp.model || ''})`, ok: true });
+        return makeRes(true, JSON.stringify(resp, null, 2));
+      }
+      return makeRes(false, '', (resp && resp.error) || 'SPAWN_MEDIA_WORKER requires Direct CDP mode.');
     }
 
     if (tool === 'aistudio_sync_native_fc') {
@@ -1881,6 +2052,14 @@
       if (typeof args.resultBudgetChars === 'number' && Number.isFinite(args.resultBudgetChars)) patch.resultBudgetChars = Math.max(32000, Math.min(800000, Math.round(args.resultBudgetChars)));
       if (typeof args.virtualCursor === 'boolean') patch.virtualCursor = args.virtualCursor;
       if (typeof args.autoSubmitSeed === 'boolean') patch.autoSubmitSeed = args.autoSubmitSeed;
+      if (typeof args.autoMaxOutput === 'boolean') patch.autoMaxOutput = args.autoMaxOutput;
+      if (typeof args.autoRetryErrors === 'boolean') patch.autoRetryErrors = args.autoRetryErrors;
+      if (typeof args.autoWrapUpEnabled === 'boolean') patch.autoWrapUpEnabled = args.autoWrapUpEnabled;
+      if (typeof args.autoWrapUpPct === 'number' && Number.isFinite(args.autoWrapUpPct)) patch.autoWrapUpPct = Math.max(50, Math.min(99, Math.round(args.autoWrapUpPct)));
+      if (typeof args.dynamicThinking === 'boolean') {
+        patch.dynamicThinking = args.dynamicThinking;
+        dynamicThinkingEnabled = args.dynamicThinking;
+      }
       if (!Object.keys(patch).length) {
         return makeRes(false, '', 'No valid bridge settings supplied.');
       }
@@ -1905,7 +2084,9 @@
         const surface = act === 'new_chat' ? 'chat' : String(args.surface || 'chat');
         const resp = await sendBg({
           type: 'OPEN_SURFACE_TAB',
+          sourceUrl: location.href,
           surface,
+          model: typeof args.model === 'string' ? args.model.trim() : '',
           prompt: String(args.prompt || ''),
           autoSubmit: Boolean(args.autoSubmit),
         });
@@ -1916,6 +2097,11 @@
         return makeRes(false, '', (resp && resp.error) || 'OPEN_SURFACE_TAB requires Direct CDP mode.');
       }
       if (act === 'compact_context') {
+        if (args.applyToDom === true && PWR && typeof PWR.compactOldTurnsInDom === 'function') {
+          const domRes = await PWR.compactOldTurnsInDom(document, { minChars: 12000, keepTail: 4 });
+          addLog({ kind: 'info', label: `Compacted ${domRes.compactedCount} DOM turn(s) (-${Math.round((domRes.charsSaved || 0) / 1000)}k chars)`, ok: Boolean(domRes.ok) });
+          return makeRes(Boolean(domRes.ok), JSON.stringify(domRes, null, 2));
+        }
         const turns = findModelTurns();
         const compacted = turns.slice(0, Math.max(0, turns.length - 2)).map(t => {
           const raw = extractCleanTurnText(t);
@@ -1927,8 +2113,28 @@
           ok: true,
           compactedTurns: compacted.length,
           digest: compacted.slice(-8).join('\n---\n'),
-          tip: 'Call aistudio_branch_handoff with a concise summary to continue in a clean 0%-context tab.',
+          tip: 'Pass applyToDom=true to compact oversized old <rebound_results> in-place, or call aistudio_branch_handoff for a clean 0%-context tab.',
         }, null, 2));
+      }
+      if (act === 'branch_from_turn') {
+        const turns = findModelTurns();
+        if (!turns.length) return makeRes(false, '', 'No model turn available to branch from.');
+        const idx = typeof args.turnIndex === 'number' && args.turnIndex >= 0 && args.turnIndex < turns.length ? args.turnIndex : turns.length - 1;
+        const bRes = PWR && typeof PWR.branchFromTurnDom === 'function'
+          ? await PWR.branchFromTurnDom(document, turns[idx])
+          : { ok: false, error: 'Branch helper unavailable.' };
+        return makeRes(Boolean(bRes.ok), JSON.stringify(bRes, null, 2), bRes.error || 'Branch failed');
+      }
+      if (act === 'rerun_turn') {
+        const turns = findModelTurns();
+        if (!turns.length) return makeRes(false, '', 'No model turn available to rerun.');
+        const idx = typeof args.turnIndex === 'number' && args.turnIndex >= 0 && args.turnIndex < turns.length ? args.turnIndex : turns.length - 1;
+        const btn = PWR && typeof PWR.findTurnRerunButton === 'function' ? PWR.findTurnRerunButton(turns[idx], document) : null;
+        if (!btn) return makeRes(false, '', 'Rerun button not found on target turn.');
+        if (PWR && typeof PWR.humanClick === 'function') await PWR.humanClick(btn);
+        else btn.click();
+        addLog({ kind: 'info', label: `Reran turn #${idx + 1}`, ok: true });
+        return makeRes(true, JSON.stringify({ ok: true, action: 'rerun_turn', turnIndex: idx }));
       }
       if (act === 'open_panel' && String(args.panel || '').toLowerCase() === 'system_instructions') {
         const ta = findSystemInstructionsTextarea();
@@ -1937,7 +2143,7 @@
         if (btn && isVisible(btn)) {
           if (PWR && typeof PWR.humanClick === 'function') await PWR.humanClick(btn);
           else btn.click();
-          await new Promise(r => setTimeout(r, 260));
+          await bgSleep(260);
           return makeRes(Boolean(findSystemInstructionsTextarea()), JSON.stringify({ ok: true, panel: 'system_instructions' }));
         }
         return makeRes(false, '', 'System instructions button not found.');
@@ -2017,9 +2223,11 @@
         : Boolean(bridgeState.settings && bridgeState.settings.autoSubmitSeed !== false);
       const resp = await sendBg({
         type: 'OPEN_HANDOFF_TAB',
+        sourceUrl: location.href,
         prompt,
         autoSubmit,
         profile: typeof args.profile === 'string' ? args.profile.trim() : '',
+        model: typeof args.model === 'string' ? args.model.trim() : '',
       });
       if (resp && resp.ok) {
         addLog({ kind: 'info', label: `Agent branched handoff tab${autoSubmit ? ' (auto-start)' : ''}`, ok: true });
@@ -2043,6 +2251,7 @@
         : Boolean(bridgeState.settings && bridgeState.settings.autoSubmitSeed !== false);
       const resp = await sendBg({
         type: 'SPAWN_SWARM',
+        sourceUrl: location.href,
         project: defaultProj || '',
         goal: String(args.goal || '').trim(),
         tasks: rawTasks.slice(0, 10),
@@ -2050,6 +2259,7 @@
         openCompare: args.openCompare !== false,
         autoSubmit,
         profile: typeof args.profile === 'string' ? args.profile.trim() : '',
+        model: typeof args.model === 'string' ? args.model.trim() : '',
       });
       if (resp && resp.ok) {
         addLog({ kind: 'info', label: `Agent launched Swarm (${rawTasks.slice(0, 10).length} workers)`, ok: true });
@@ -2064,9 +2274,11 @@
   async function executeAndReply(calls, turnId, turnSig) {
     if (!isOwnerActive() || executing) return;
     executing = true;
+    executingStartedAt = Date.now();
     aborted = false;
     pendingManual = null;
-    seenTurnSignatures.add(turnSig);
+    transientRetryState.nextAt = 0;
+    transientRetryState.inProgress = false;
     renderUI();
 
     try {
@@ -2119,6 +2331,8 @@
         addLog({ kind: 'error', label: (resp && resp.error) || 'Execution error', ok: false });
         return;
       }
+      // Mark turn seen only after MCP dispatch succeeds (transient network/MCP errors stay retryable).
+      seenTurnSignatures.add(turnSig);
 
       const mcpResList = resp.results || [];
       for (let k = 0; k < mcpPositions.length; k++) {
@@ -2151,7 +2365,17 @@
         consecutiveSmoothTurns += 1;
       }
       const selfAdjustedThinking = hasMetaCalls && routedCalls.some(c => c && (c.tool === 'aistudio_configure' || c.tool === 'aistudio_apply_profile'));
-      if ((dynamicThinkingEnabled || autoPilotEnabled) && !selfAdjustedThinking && PWR && typeof PWR.suggestThinkingLevel === 'function') {
+      if (liveTelemetry.finishReason === 'MAX_TOKENS' && bridgeState.settings && bridgeState.settings.autoMaxOutput !== false && PWR && typeof PWR.setOutputLengthDom === 'function') {
+        try {
+          const outRes = await PWR.setOutputLengthDom(document, 'max');
+          if (outRes && outRes.ok) {
+            lastOutputLength = outRes.value;
+            addLog({ kind: 'info', label: `Max output -> ${outRes.value} (MAX_TOKENS)`, ok: true });
+          }
+        } catch { /* ignore */ }
+      }
+      // Dynamic Thinking is opt-in (OFF by default) because changing thinking_level mid-session invalidates 100% of Gemini 4's implicit 95% prefix cache.
+      if (dynamicThinkingEnabled && !selfAdjustedThinking && PWR && typeof PWR.suggestThinkingLevel === 'function') {
         try {
           const suggestion = PWR.suggestThinkingLevel({
             currentLevel: currentThinkingLevel,
@@ -2161,13 +2385,6 @@
             finishReason: liveTelemetry.finishReason,
             consecutiveSmoothTurns,
           });
-          if (suggestion.boostMaxOutput && typeof PWR.setOutputLengthDom === 'function') {
-            const outRes = await PWR.setOutputLengthDom(document, 'max');
-            if (outRes && outRes.ok) {
-              lastOutputLength = outRes.value;
-              addLog({ kind: 'info', label: `Max output -> ${outRes.value} (MAX_TOKENS)`, ok: true });
-            }
-          }
           const canShift = (consecutiveAutoTurns - lastAutoThinkingTurn) >= 2 || suggestion.level === 'high';
           if (suggestion.changed && canShift && typeof PWR.applyThinkingDom === 'function') {
             await PWR.applyThinkingDom(document, suggestion.level, suggestion.budget);
@@ -2178,7 +2395,7 @@
         } catch (err) {
           addLog({
             kind: 'info',
-            label: 'Auto-pilot adjust skipped',
+            label: 'Dynamic thinking skipped',
             ok: false,
             detail: (err && err.message ? err.message : String(err)).slice(0, 90),
           });
@@ -2280,6 +2497,61 @@
       addLog({ kind: 'error', label: 'Bridge reply error', ok: false, detail: errMsg });
     } finally {
       executing = false;
+      executingStartedAt = 0;
+      renderUI();
+    }
+  }
+
+  async function runTransientErrorRecovery(turnEl, turnIdx, errInfo, immediate) {
+    if (!isOwnerActive() || executing || transientRetryState.inProgress) return;
+    if (!turnEl || !turnEl.isConnected) return;
+    const now = Date.now();
+    if (!immediate && transientRetryState.nextAt > now) return;
+
+    transientRetryState.inProgress = true;
+    transientRetryState.nextAt = 0;
+    transientRetryState.attempts += 1;
+    const attemptNum = transientRetryState.attempts;
+    renderUI();
+
+    try {
+      const shouldSwitchModel =
+        (errInfo.kind === 'quota' || attemptNum >= 2) &&
+        PWR &&
+        typeof PWR.pickNextFallbackModel === 'function' &&
+        typeof PWR.selectModelDom === 'function';
+      if (shouldSwitchModel) {
+        const curState = getLiveAiStudioStateMeta();
+        const curModel = curState && curState.model ? curState.model : '';
+        const nextModel = PWR.pickNextFallbackModel(curModel, transientRetryState.triedModels);
+        if (nextModel) {
+          transientRetryState.triedModels.push(nextModel);
+          const mRes = await PWR.selectModelDom(document, [nextModel]);
+          if (mRes && mRes.found && mRes.changed) {
+            showToast(`Switched model to ${mRes.model} after ${errInfo.kind} error.`, false);
+            addLog({ kind: 'info', label: `Fallback model -> ${mRes.model}`, ok: true });
+            await bgSleep(300);
+          }
+        }
+      }
+
+      const rerunBtn = PWR && typeof PWR.findTurnRerunButton === 'function'
+        ? PWR.findTurnRerunButton(turnEl, document)
+        : null;
+      if (rerunBtn) {
+        if (PWR && typeof PWR.humanClick === 'function') await PWR.humanClick(rerunBtn);
+        else rerunBtn.click();
+        addLog({ kind: 'info', label: `Auto-retried turn #${turnIdx + 1} (${attemptNum}/${transientRetryState.maxAttempts})`, ok: true });
+        showToast(`Auto-retrying failed turn (${attemptNum}/${transientRetryState.maxAttempts})...`, false);
+        lastProcessedTurnEl = null;
+        lastProcessedRaw = '';
+      } else {
+        addLog({ kind: 'error', label: 'Auto-retry: Rerun button not found', ok: false });
+      }
+    } catch (err) {
+      addLog({ kind: 'error', label: 'Auto-retry failed', ok: false, detail: String(err && err.message || err).slice(0, 80) });
+    } finally {
+      transientRetryState.inProgress = false;
       renderUI();
     }
   }
@@ -2289,17 +2561,27 @@
     if (location.href !== lastUrl) {
       const prevUrl = lastUrl;
       lastUrl = location.href;
-      sessionWrapUpSent = false;
       const isFirstSave = typeof P.isNewAiStudioChatSaveTransition === 'function'
         && P.isNewAiStudioChatSaveTransition(prevUrl, lastUrl);
       if (isFirstSave) {
         // AI Studio just assigned a Drive prompt ID to this active new_chat:
-        // keep the live turn eligible for execution and preserve lastInjection.
+        // keep the live turn eligible for execution and preserve lastInjection & sessionWrapUpSent.
         if (lastInjection.url === prevUrl) {
           lastInjection.url = lastUrl;
         }
+        if (autoMaxOutputAppliedForUrl === prevUrl) {
+          autoMaxOutputAppliedForUrl = lastUrl;
+        }
+        if (transientRetryState.turnKey && transientRetryState.turnKey.startsWith(prevUrl + '#')) {
+          transientRetryState.turnKey = lastUrl + transientRetryState.turnKey.slice(prevUrl.length);
+        }
         renderUI();
       } else {
+        sessionWrapUpSent = false;
+        autoMaxOutputAppliedForUrl = '';
+        activeMediaTask = null;
+        maxTokensRecoveredTurns.clear();
+        transientRetryState = { turnKey: '', attempts: 0, maxAttempts: 4, nextAt: 0, kind: '', reason: '', triedModels: [], inProgress: false };
         lastInjection = { url: '', configKey: '', profileName: '', projects: [], action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
         injectAttemptsForUrl = 0;
         lastTitleCheckAt = 0;
@@ -2327,13 +2609,18 @@
       const chatTitle = detectChatTitle();
       if (chatTitle && chatTitle !== lastSyncedChatTitle) {
         lastSyncedChatTitle = chatTitle;
-        sendBg({ type: 'SET_CHAT_TITLE', title: chatTitle }).catch(() => {});
+        const scopedProj = resolveDefaultProjectName();
+        sendBg({ type: 'SET_CHAT_TITLE', title: chatTitle, project: scopedProj || undefined }).catch(() => {});
       }
     }
 
-    if (executing || aborted) return;
+    if (executing) {
+      renderUI(); // keep live elapsed timer ticking smoothly in the pill
+      return;
+    }
+    if (aborted) return;
     const hasConnected = bridgeState.projects.some(p => p.enabled && p.connected);
-    if (!hasConnected) return;
+    if (!hasConnected && !activeMediaTask) return;
 
     const turns = findModelTurns();
     if (!turns.length) return;
@@ -2344,6 +2631,10 @@
     const stopBtn = findStopButton();
     const rawText = lastTurn.textContent || '';
     if (stopBtn) {
+      if (transientRetryState.nextAt > 0) {
+        transientRetryState.nextAt = 0;
+        renderUI();
+      }
       if (stabilityTimer) {
         clearTimeout(stabilityTimer);
         stabilityTimer = null;
@@ -2368,6 +2659,42 @@
       return;
     }
 
+    // Active media generation worker: automatically extract & save generated images/SVG/audio/video to disk!
+    if (activeMediaTask && !activeMediaTask.saved && PWR && typeof PWR.extractGeneratedMediaFromTurnDom === 'function') {
+      const hasMediaEl = Boolean(lastTurn.querySelector('img, audio, video, svg'));
+      if (hasMediaEl) {
+        const mediaItems = await PWR.extractGeneratedMediaFromTurnDom(lastTurn, {
+          filenamePrefix: activeMediaTask.filenamePrefix || `aistudio-${activeMediaTask.kind || 'asset'}`,
+        });
+        if (mediaItems.length) {
+          activeMediaTask.saved = true;
+          const saveResp = await sendBg({
+            type: 'SAVE_GENERATED_MEDIA',
+            project: activeMediaTask.project || resolveDefaultProjectName() || '',
+            outputDir: activeMediaTask.outputDir || 'aistudio-media',
+            items: mediaItems,
+          });
+          if (saveResp && saveResp.ok) {
+            showToast(`Media worker saved ${saveResp.count} file(s) to ${saveResp.outputDir}.`, false);
+            addLog({ kind: 'info', label: `Media saved (${saveResp.count} file(s))`, ok: true });
+          } else {
+            addLog({ kind: 'error', label: 'Media save failed', ok: false, detail: (saveResp && saveResp.error) || '' });
+          }
+          renderUI();
+        }
+      }
+    }
+
+    // Check scheduled transient error retry countdown even when turn DOM hasn't changed!
+    if (transientRetryState.nextAt > 0 && !transientRetryState.inProgress) {
+      if (Date.now() >= transientRetryState.nextAt) {
+        await runTransientErrorRecovery(lastTurn, lastIdx, { kind: transientRetryState.kind, reason: transientRetryState.reason }, false);
+      } else {
+        renderUI();
+      }
+      return;
+    }
+
     // Fast O(1) idle skip: avoids cloning and hashing unchanged turns on every tick.
     if (lastTurn === lastProcessedTurnEl && rawText === lastProcessedRaw) return;
     if (PWR && typeof PWR.readDomTokenCount === 'function') {
@@ -2388,6 +2715,65 @@
       : null;
     const hasTagCall = Boolean(rawText && rawText.includes('<rebound_call'));
     if (!hasTagCall && !nativeCalls.length && !liveVoiceTrigger) {
+      // Detect transient AI Studio errors ("Model isn't available right now. Please wait a minute and try again.", 429/quota, internal error)
+      const autoRetryOn = !(bridgeState.settings && bridgeState.settings.autoRetryErrors === false);
+      if (autoRetryOn && PWR && typeof PWR.detectTransientTurnError === 'function') {
+        const notices = typeof PWR.readAiStudioNoticesDom === 'function' ? PWR.readAiStudioNoticesDom(document) : [];
+        const errHit = PWR.detectTransientTurnError(lastTurn, notices);
+        if (errHit && errHit.matched) {
+          const turnKey = `${location.href}#${lastIdx}`;
+          if (transientRetryState.turnKey !== turnKey) {
+            transientRetryState = {
+              turnKey,
+              attempts: 0,
+              maxAttempts: 4,
+              nextAt: 0,
+              kind: errHit.kind,
+              reason: errHit.reason,
+              triedModels: [],
+              inProgress: false,
+            };
+          }
+          if (transientRetryState.attempts < transientRetryState.maxAttempts) {
+            const backoffSec = errHit.kind === 'quota'
+              ? Math.max(8, errHit.waitSec)
+              : Math.min(90, Math.round(errHit.waitSec * (1 + transientRetryState.attempts * 0.4)));
+            transientRetryState.kind = errHit.kind;
+            transientRetryState.reason = errHit.reason;
+            transientRetryState.nextAt = Date.now() + backoffSec * 1000;
+            addLog({
+              kind: 'info',
+              label: `AI Studio ${errHit.kind} error -> retry in ${backoffSec}s (${transientRetryState.attempts + 1}/${transientRetryState.maxAttempts})`,
+              ok: false,
+              detail: errHit.reason.slice(0, 80),
+            });
+            showToast(`AI Studio model unavailable — retrying automatically in ${backoffSec}s...`, true);
+            renderUI();
+            return;
+          }
+        }
+      }
+      // Auto-recover truncated response on MAX_TOKENS (when full_auto + autoMaxOutput enabled)
+      const maxTokKey = `${location.href}#${lastIdx}:${P.fnv1aHex(rawText.slice(-200))}`;
+      if (
+        liveTelemetry.finishReason === 'MAX_TOKENS' &&
+        bridgeState.settings &&
+        bridgeState.settings.mode === 'full_auto' &&
+        bridgeState.settings.autoMaxOutput !== false &&
+        !maxTokensRecoveredTurns.has(maxTokKey) &&
+        rawText.trim().length > 200
+      ) {
+        maxTokensRecoveredTurns.add(maxTokKey);
+        liveTelemetry.finishReason = '';
+        if (PWR && typeof PWR.setOutputLengthDom === 'function') {
+          try {
+            const oRes = await PWR.setOutputLengthDom(document, 'max');
+            if (oRes && oRes.ok) lastOutputLength = oRes.value;
+          } catch { /* best-effort */ }
+        }
+        addLog({ kind: 'info', label: 'MAX_TOKENS hit -> maximized output & resuming', ok: true });
+        await submitPromptToAiStudio('Your previous output was truncated at MAX_TOKENS. Output length has been set to maximum — continue cleanly from exactly where you stopped without repeating previous text.', []);
+      }
       lastProcessedTurnEl = lastTurn;
       lastProcessedRaw = rawText;
       return;
@@ -2696,22 +3082,32 @@
     const shortNames = connectedProjects.map(p => p.name).slice(0, 2).join(' + ') + (connectedProjects.length > 2 ? ' (+' + (connectedProjects.length - 2) + ')' : '');
 
     // Pill
-    const dotCls = executing
+    const retryWaitSec = transientRetryState.nextAt > Date.now()
+      ? Math.max(1, Math.ceil((transientRetryState.nextAt - Date.now()) / 1000))
+      : 0;
+    const execElapsed = executing && executingStartedAt > 0
+      ? ((Date.now() - executingStartedAt) / 1000).toFixed(1) + 's'
+      : '';
+    const dotCls = executing || transientRetryState.inProgress
       ? 'busy'
-      : pendingManual || instStatus === 'outdated'
+      : retryWaitSec > 0 || pendingManual || instStatus === 'outdated'
         ? 'warn'
         : connectedProjects.length
           ? 'ok'
           : '';
     const statusText = executing
-      ? 'Rebound · Running tools...'
-      : pendingManual
-        ? 'Rebound · Approve (' + pendingManual.calls.length + ')'
-        : !connectedProjects.length
-          ? 'Rebound · No active project'
-          : instStatus === 'outdated'
-            ? 'Rebound · Update instructions'
-            : 'Rebound · ' + shortNames;
+      ? `Rebound · Running tools${execElapsed ? ' (' + execElapsed + ')' : '...'}`
+      : transientRetryState.inProgress
+        ? 'Rebound · Retrying turn...'
+        : retryWaitSec > 0
+          ? `Rebound · Retry in ${retryWaitSec}s (${transientRetryState.attempts + 1}/${transientRetryState.maxAttempts})`
+          : pendingManual
+            ? 'Rebound · Approve (' + pendingManual.calls.length + ')'
+            : !connectedProjects.length
+              ? 'Rebound · No active project'
+              : instStatus === 'outdated'
+                ? 'Rebound · Update instructions'
+                : 'Rebound · ' + shortNames;
 
     pill.replaceChildren();
     const dot = document.createElement('span');
@@ -2777,6 +3173,37 @@
     headBtns.append(bRefresh, bClose);
     head.append(title, headBtns);
     drawer.append(head);
+
+    // Transient error auto-retry countdown card ("Model isn't available right now...")
+    if (retryWaitSec > 0 || transientRetryState.inProgress) {
+      const rCard = document.createElement('div');
+      rCard.className = 'card pending';
+      const rTitle = document.createElement('strong');
+      rTitle.textContent = transientRetryState.inProgress
+        ? 'Retrying AI Studio turn...'
+        : `Auto-retrying in ${retryWaitSec}s (attempt ${transientRetryState.attempts + 1}/${transientRetryState.maxAttempts})`;
+      const rDesc = document.createElement('div');
+      rDesc.className = 'muted';
+      rDesc.textContent = transientRetryState.reason || 'AI Studio model temporarily unavailable.';
+      const rRow = document.createElement('div');
+      rRow.className = 'row';
+      const bNow = Object.assign(document.createElement('button'), { className: 'btn primary sm', textContent: 'Retry now', disabled: transientRetryState.inProgress });
+      bNow.addEventListener('click', () => {
+        const turnsNow = findModelTurns();
+        if (turnsNow.length) {
+          runTransientErrorRecovery(turnsNow[turnsNow.length - 1], turnsNow.length - 1, { kind: transientRetryState.kind, reason: transientRetryState.reason }, true);
+        }
+      });
+      const bCancel = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: 'Cancel' });
+      bCancel.addEventListener('click', () => {
+        transientRetryState.nextAt = 0;
+        transientRetryState.attempts = transientRetryState.maxAttempts;
+        renderUI();
+      });
+      rRow.append(bNow, bCancel);
+      rCard.append(rTitle, rDesc, rRow);
+      drawer.append(rCard);
+    }
 
     // Pending approval banner (only shown in Read Auto / Manual or after turn limit)
     if (pendingManual) {
@@ -3256,7 +3683,38 @@
       }
     );
 
-    tuneBody.append(delaySel, budSel, ctxSel, wrapToggle, vcToggle, seedToggle);
+    const maxOutToggle = mkToggle(
+      'Auto Max Output (65k) & resume on MAX_TOKENS',
+      !(bridgeState.settings && bridgeState.settings.autoMaxOutput === false),
+      async val => {
+        const r = await sendBg({ type: 'SET_SETTINGS', patch: { autoMaxOutput: val } });
+        if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
+        renderUI();
+      }
+    );
+
+    const retryToggle = mkToggle(
+      'Auto-retry transient errors ("Model unavailable" / 429) + safe fallback',
+      !(bridgeState.settings && bridgeState.settings.autoRetryErrors === false),
+      async val => {
+        const r = await sendBg({ type: 'SET_SETTINGS', patch: { autoRetryErrors: val } });
+        if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
+        renderUI();
+      }
+    );
+
+    const dynThinkToggle = mkToggle(
+      'Dynamic Thinking mid-session (OFF recommended: preserves Gemini 4 95% cache)',
+      Boolean(dynamicThinkingEnabled),
+      async val => {
+        dynamicThinkingEnabled = val;
+        const r = await sendBg({ type: 'SET_SETTINGS', patch: { dynamicThinking: val } });
+        if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
+        renderUI();
+      }
+    );
+
+    tuneBody.append(delaySel, budSel, ctxSel, maxOutToggle, retryToggle, wrapToggle, dynThinkToggle, vcToggle, seedToggle);
     tuneDet.append(tuneSum, tuneBody);
     ctrlCard.append(tuneDet);
     drawer.append(ctrlCard);
@@ -3348,11 +3806,10 @@
       const apCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: autoPilotEnabled });
       apCb.addEventListener('change', async () => {
         autoPilotEnabled = apCb.checked;
-        dynamicThinkingEnabled = autoPilotEnabled;
         try { sessionStorage.setItem(AUTOPILOT_TAB_KEY, autoPilotEnabled ? '1' : '0'); } catch { /* ignore */ }
-        await sendBg({ type: 'SET_SETTINGS', patch: { autoPilot: autoPilotEnabled, dynamicThinking: dynamicThinkingEnabled } });
+        await sendBg({ type: 'SET_SETTINGS', patch: { autoPilot: autoPilotEnabled } });
         showToast(autoPilotEnabled
-          ? 'Agent Auto-Pilot ON (self-config + human UI tools + Dynamic Thinking + Max Output).'
+          ? 'Agent Auto-Pilot ON (self-config + human UI tools + Max Output).'
           : 'Agent Auto-Pilot OFF (manual Run Settings control).', false);
         renderUI();
       });
@@ -3377,8 +3834,9 @@
           () => maximizeOutputLength()
         ),
         mkAct('Sync Native FC', 'Push Gemini Function Calling JSON declarations into AI Studio', !selectedProjects.length, () => syncNativeFunctionDeclarations()),
-        mkAct('Context Pack', 'Generate secret-free repo digest (.md) & attach to composer', !selectedProjects.length, () => attachRepoContextPack()),
-        mkAct('Studio Media', 'Attach latest Rebound Studio H.264 video or capture', false, () => attachLatestStudioMedia()),
+        mkAct('Context Pack', isDirect ? 'Generate secret-free repo digest (.md) & attach to composer' : 'Requires Direct CDP mode', !isDirect || !selectedProjects.length, () => attachRepoContextPack()),
+        mkAct('Studio Media', isDirect ? 'Attach latest Rebound Studio H.264 video or capture' : 'Requires Direct CDP mode', !isDirect, () => attachLatestStudioMedia()),
+        mkAct('Save Media', isDirect ? 'Extract generated images/SVG/audio/video from latest AI Studio turn into project' : 'Requires Direct CDP mode', !isDirect || !selectedProjects.length, () => extractAndSaveLatestMedia({})),
         mkAct('Branch Tab', 'Open a fresh AI Studio tab pre-seeded with a clean handoff summary', !isDirect, () => branchToCleanHandoffTab()),
         mkAct(
           'Setup Harness',
@@ -3475,9 +3933,11 @@
         const surfRow = document.createElement('div');
         surfRow.className = 'row';
         surfRow.append(
-          mkAct('Compare', 'Open AI Studio Compare mode tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'compare' }).then(() => showToast('Opened Compare tab.', false))),
-          mkAct('Build / Apps', 'Open AI Studio Build / Apps tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'build' }).then(() => showToast('Opened Build / Apps tab.', false))),
-          mkAct('Live', 'Open AI Studio Stream Realtime (Live) tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'live' }).then(() => showToast('Opened Live Realtime tab.', false)))
+          mkAct('Compare', 'Open AI Studio Compare mode tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'compare', sourceUrl: location.href }).then(() => showToast('Opened Compare tab.', false))),
+          mkAct('Build / Apps', 'Open AI Studio Build / Apps tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'build', sourceUrl: location.href }).then(() => showToast('Opened Build / Apps tab.', false))),
+          mkAct('Live', 'Open AI Studio Stream Realtime (Live) tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'live', sourceUrl: location.href }).then(() => showToast('Opened Live Realtime tab.', false))),
+          mkAct('Speech TTS', 'Open AI Studio Generate Speech (Gemini 3.8 Flash TTS) tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'speech', sourceUrl: location.href }).then(() => showToast('Opened Speech TTS tab.', false))),
+          mkAct('Agents', 'Open AI Studio Managed Agents Dashboard tab', false, () => sendBg({ type: 'OPEN_SURFACE_TAB', surface: 'agents', sourceUrl: location.href }).then(() => showToast('Opened Managed Agents tab.', false)))
         );
         swBody.append(surfRow);
 
@@ -3518,6 +3978,7 @@
           const targetProj = selectedProjects[0] ? selectedProjects[0].name : '';
           const resp = await sendBg({
             type: 'SPAWN_SWARM',
+            sourceUrl: location.href,
             project: targetProj,
             goal: detectChatTitle() || `Swarm on ${targetProj}`,
             tasks: lines,

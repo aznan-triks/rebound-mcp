@@ -93,74 +93,114 @@
     },
     {
       name: 'aistudio_list_models',
-      description: 'Open the AI Studio model selector and list all models currently available in this session so you can pick an exact model name.',
+      description: 'Open the AI Studio model selector and list all models currently available in this session (including paid-tier flags) so you can pick an exact model name.',
       inputSchema: { type: 'object', properties: {} },
     },
     {
       name: 'aistudio_configure',
-      description: 'Dynamically change your own AI Studio Run Settings for subsequent turns (model, thinking, thinkingBudget, temperature, topP, outputLength or "max", mediaResolution, structuredOutput, stopSequences, googleSearch, urlContext, codeExecution, functionCalling).',
+      description: 'Dynamically change AI Studio Run Settings (model, thinking, thinkingBudget, temperature, topP, outputLength or "max", mediaResolution, structuredOutput, structuredOutputSchema, stopSequences, googleSearch, googleMaps, urlContext, codeExecution, functionCalling, aspectRatio, imageSize). Note: keep thinking stable during a coding session to preserve Gemini 4 implicit 95% prefix cache.',
       inputSchema: {
         type: 'object',
         properties: {
-          model: { type: 'string', description: 'Exact or partial model name from aistudio_list_models (e.g. "gemini 3 pro", "gemini 2.5 pro", "flash")' },
-          thinking: { type: 'string', enum: ['off', 'low', 'medium', 'high'], description: 'Thinking level' },
+          model: { type: 'string', description: 'Exact or partial model name from aistudio_list_models (e.g. "gemini 4 neon", "gemini 4 hydrogen", "gemini 3.8 flash", "nano banana 3", "lyria 3.5")' },
+          thinking: { type: 'string', enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'], description: 'Thinking level (xhigh supported on Gemini 4 Neon & Hydrogen)' },
           thinkingBudget: { type: 'integer', description: 'Optional thinking token budget (0..32768)' },
           temperature: { type: 'number', description: 'Sampling temperature (0.0..2.0)' },
           topP: { type: 'number', description: 'Nucleus sampling Top-P (0.0..1.0)' },
-          outputLength: { type: 'string', description: 'Max output tokens number or "max"' },
-          mediaResolution: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Multimodal media resolution' },
+          outputLength: { type: 'string', description: 'Max output tokens number or "max" (omit on Nano Banana image models)' },
+          mediaResolution: { type: 'string', enum: ['low', 'medium', 'high', 'ultra_high'], description: 'Multimodal media resolution (high=images, medium=PDF/Office, low=long video)' },
           structuredOutput: { type: 'boolean', description: 'Enable/disable Structured output' },
+          structuredOutputSchema: { type: 'string', description: 'Optional JSON Schema string to inject into Structured output -> Edit' },
           stopSequences: { type: 'array', items: { type: 'string' }, description: 'Optional stop sequences to add' },
           googleSearch: { type: 'boolean', description: 'Enable/disable Grounding with Google Search' },
+          googleMaps: { type: 'boolean', description: 'Enable/disable Grounding with Google Maps' },
           urlContext: { type: 'boolean', description: 'Enable/disable URL Context' },
           codeExecution: { type: 'boolean', description: 'Enable/disable Code Execution' },
           functionCalling: { type: 'boolean', description: 'Enable/disable Native Function Calling' },
+          aspectRatio: { type: 'string', description: 'Image/video aspect ratio for Nano Banana / Omni (e.g. "1:1", "16:9", "9:16", "21:9")' },
+          imageSize: { type: 'string', enum: ['1K', '2K', '4K', '8K'], description: 'Output resolution for Nano Banana models' },
         },
       },
     },
     {
       name: 'aistudio_apply_profile',
-      description: 'Apply a built-in or user-saved AI Studio Run Settings preset profile in one call (architect, deep_code, fast_exec, debug_audit, multimodal, or custom profile id).',
+      description: 'Apply a built-in or user-saved AI Studio Run Settings preset profile in one call (architect, deep_code, fast_exec, debug_audit, multimodal, image_gen, or custom profile id).',
       inputSchema: {
         type: 'object',
         properties: {
-          profile: { type: 'string', description: 'Target profile id (architect, deep_code, fast_exec, debug_audit, multimodal, or custom id)' },
+          profile: { type: 'string', description: 'Target profile id (architect, deep_code, fast_exec, debug_audit, multimodal, image_gen, or custom id)' },
         },
         required: ['profile'],
       },
     },
     {
       name: 'aistudio_ui_action',
-      description: 'Operate the Google AI Studio interface like a human via background CDP input + independent virtual cursor (never touches physical mouse or focus): inspect visible controls, click by label/selector, open/close panels, scroll, press keys, read notices/errors, switch surfaces, or start a new chat.',
+      description: 'Operate the Google AI Studio interface like a human via background CDP input + independent virtual cursor (never touches physical mouse or focus): inspect visible controls, click by label/selector, open/close panels, scroll, press keys, read notices/errors, rerun a failed turn, branch from a turn, compact old turns, switch surfaces, or start a new chat.',
       inputSchema: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['inspect_controls', 'click', 'open_panel', 'close_panel', 'scroll', 'press_key', 'read_notices', 'open_surface', 'new_chat', 'compact_context'],
+            enum: ['inspect_controls', 'click', 'open_panel', 'close_panel', 'scroll', 'press_key', 'read_notices', 'open_surface', 'new_chat', 'compact_context', 'branch_from_turn', 'rerun_turn'],
             description: 'UI action to perform',
           },
           target: { type: 'string', description: 'Visible text, aria-label, or CSS selector (for click / inspect_controls filter)' },
           panel: { type: 'string', enum: ['run_settings', 'advanced', 'tools', 'system_instructions'], description: 'Target AI Studio panel (for open_panel/close_panel)' },
-          surface: { type: 'string', enum: ['chat', 'compare', 'build', 'live'], description: 'Target surface (for open_surface)' },
+          surface: { type: 'string', enum: ['chat', 'compare', 'build', 'live', 'speech', 'agents'], description: 'Target surface (for open_surface)' },
+          model: { type: 'string', description: 'Optional model ID query param when opening a new chat/surface (e.g. "gemini-4-neon", "gemini-nano-banana-3")' },
           key: { type: 'string', description: 'Key name for press_key (e.g. Escape, Enter, Tab, ArrowDown)' },
           deltaY: { type: 'integer', description: 'Vertical scroll delta in pixels (positive = down, negative = up)' },
           prompt: { type: 'string', description: 'Optional seed prompt (for open_surface / new_chat)' },
           autoSubmit: { type: 'boolean', description: 'Auto-submit seed prompt when opening a new tab' },
+          applyToDom: { type: 'boolean', description: 'For compact_context: edit old oversized <rebound_results> turns in the AI Studio DOM (default false = read-only digest)' },
+          turnIndex: { type: 'integer', description: 'Optional 0-based model turn index (for branch_from_turn / rerun_turn; defaults to latest)' },
         },
         required: ['action'],
       },
     },
     {
       name: 'aistudio_attach_files',
-      description: 'Attach local project files (images, video, audio, PDFs, markdown, or code) directly into the AI Studio composer for multimodal inspection.',
+      description: 'Attach local project files (images, video, audio, PDFs, Office/OpenDocument .docx/.pptx/.xlsx, markdown, or code) via native CDP file upload into the AI Studio composer for multimodal inspection.',
       inputSchema: {
         type: 'object',
         properties: {
           project: { type: 'string', description: 'Connected project name (optional if single project active)' },
           paths: { type: 'array', items: { type: 'string' }, description: '1 to 6 relative file paths inside the project folder' },
           includeLatestStudioMedia: { type: 'boolean', description: 'Attach the latest rebound-mcp Studio capture or H.264 recording' },
+          mediaResolution: { type: 'string', enum: ['low', 'medium', 'high', 'ultra_high'], description: 'Optional media resolution to set before attaching (defaults smartly: high for images, medium for docs, low for video)' },
         },
+      },
+    },
+    {
+      name: 'aistudio_extract_media',
+      description: 'Extract generated images (PNG/JPEG/SVG/layers), audio (WAV/MP3), video (MP4), or Code Execution charts from the latest AI Studio model turn and save them directly into the connected local project folder (undoable).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Target connected project name (optional if single project active)' },
+          outputDir: { type: 'string', description: 'Relative destination folder inside the project (default "aistudio-media")' },
+          filenamePrefix: { type: 'string', description: 'Optional filename prefix (e.g. "hero-icon")' },
+          turnIndex: { type: 'integer', description: 'Optional 0-based model turn index (defaults to latest model turn)' },
+        },
+      },
+    },
+    {
+      name: 'aistudio_generate_media',
+      description: 'Spawn a clean AI Studio media-generation worker tab (preserving /u/N/ account, using Nano Banana 3 for images/transparent PNG/layers/SVG, Gemini 3.8 Flash TTS for speech, Lyria 3.5 for music, or Omni 1.2 Flash for video), attach optional local reference images, run the prompt, and auto-save generated media to the project.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          kind: { type: 'string', enum: ['image', 'audio', 'music', 'video'], description: 'Media type to generate' },
+          prompt: { type: 'string', description: 'Detailed generation or editing prompt' },
+          model: { type: 'string', description: 'Optional model ID (defaults: gemini-nano-banana-3, gemini-3.8-flash-tts, lyria-3.5, gemini-omni-1.2-flash)' },
+          aspectRatio: { type: 'string', description: 'Optional aspect ratio (e.g. "1:1", "16:9", "9:16", "21:9")' },
+          imageSize: { type: 'string', enum: ['1K', '2K', '4K', '8K'], description: 'Optional image resolution for Nano Banana' },
+          referencePaths: { type: 'array', items: { type: 'string' }, description: 'Optional relative project file paths to attach as reference images/media' },
+          outputDir: { type: 'string', description: 'Relative project folder where generated media will be saved automatically (default "aistudio-media")' },
+          filenamePrefix: { type: 'string', description: 'Optional output filename prefix' },
+          project: { type: 'string', description: 'Target connected project name (optional if single project active)' },
+        },
+        required: ['kind', 'prompt'],
       },
     },
     {
@@ -170,7 +210,7 @@
     },
     {
       name: 'aistudio_set_settings',
-      description: 'Adjust bridge presets (turn cap including 0=unlimited, turn delay, result budget, mode, virtual cursor, autoSubmitSeed).',
+      description: 'Adjust bridge presets (turn cap including 0=unlimited, turn delay, result budget, mode, virtual cursor, autoSubmitSeed, autoMaxOutput, autoRetryErrors, autoWrapUpEnabled, dynamicThinking).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -180,12 +220,17 @@
           resultBudgetChars: { type: 'integer', description: 'Max XML result characters per turn (32000..800000)' },
           virtualCursor: { type: 'boolean', description: 'Show independent overlay virtual cursor during AI Studio UI actions' },
           autoSubmitSeed: { type: 'boolean', description: 'Auto-submit handoff and swarm prompts in newly spawned tabs' },
+          autoMaxOutput: { type: 'boolean', description: 'Automatically set Output length to max on text models' },
+          autoRetryErrors: { type: 'boolean', description: 'Automatically retry transient AI Studio model errors with backoff & safe fallback' },
+          autoWrapUpEnabled: { type: 'boolean', description: 'Enable automatic session wrap-up prompt at >=90% quota' },
+          autoWrapUpPct: { type: 'integer', description: 'Quota threshold percentage for auto wrap-up (50..99)' },
+          dynamicThinking: { type: 'boolean', description: 'Auto-adjust thinking mid-session (OFF by default to preserve Gemini 4 95% prefix cache)' },
         },
       },
     },
     {
       name: 'aistudio_branch_handoff',
-      description: 'Open a fresh AI Studio tab pre-seeded with a clean context handoff summary (recommended when context exceeds warn threshold or changing phase).',
+      description: 'Open a fresh AI Studio tab (preserving /u/N/ account) pre-seeded with a clean context handoff summary (recommended when context exceeds warn threshold or changing phase).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -193,12 +238,13 @@
           nextSteps: { type: 'string', description: 'Optional next steps for the fresh tab' },
           autoSubmit: { type: 'boolean', description: 'Automatically inject instructions and submit the handoff prompt (default from bridge preset)' },
           profile: { type: 'string', description: 'Optional Run Settings profile to apply in the new tab' },
+          model: { type: 'string', description: 'Optional model ID query param for the fresh tab (e.g. "gemini-4-neon", "gemini-4-hydrogen")' },
         },
       },
     },
     {
       name: 'aistudio_spawn_swarm',
-      description: 'Launch parallel AI Studio worker tabs (with optional isolated Git worktrees, auto-start, and Compare review tab) to divide independent subtasks.',
+      description: 'Launch parallel AI Studio worker tabs (preserving /u/N/ account, with optional isolated Git worktrees, ?model= selection, auto-start, and Compare review tab) to divide independent subtasks.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -208,6 +254,7 @@
           openCompare: { type: 'boolean', description: 'Open a Compare review tab (default true)' },
           autoSubmit: { type: 'boolean', description: 'Automatically start each worker tab (default from bridge preset)' },
           profile: { type: 'string', description: 'Optional Run Settings profile for each worker tab' },
+          model: { type: 'string', description: 'Optional model ID query param for worker tabs (e.g. "gemini-4-neon", "gemini-4-hydrogen")' },
         },
         required: ['tasks'],
       },
@@ -735,8 +782,8 @@
       }
     }
 
-    lines.push('', '## AI Studio self-control tools (dynamic runtime & human-like UI)');
-    lines.push('You can operate Google AI Studio itself like a human (list & pick models, adjust thinking, temperature, topP, outputLength, mediaResolution, structuredOutput, stopSequences, Google Search, URL Context, Code Execution, Function Calling, attach local project files/media, inspect/click UI controls via background CDP + independent virtual cursor, change bridge presets/turn cap, branch clean handoff tabs, or launch auto-starting Swarm workers) using the same <rebound_call> JSON syntax:');
+    lines.push('', '## AI Studio self-control tools (dynamic runtime, bidirectional media & human-like UI)');
+    lines.push('You can operate Google AI Studio itself like a human (list & pick 2026 models, adjust thinking up to xhigh, temperature, topP, outputLength, mediaResolution, structuredOutput + schema, stopSequences, Google Search, Google Maps, URL Context, Code Execution, Function Calling, attach local project files/images/video/audio/PDF/Office docs via native CDP upload, extract generated images/SVG/audio/video directly to disk, spawn Nano Banana 3 / TTS / Lyria / Omni media workers, inspect/click/rerun/branch UI controls via background CDP + independent virtual cursor, change bridge presets, branch clean handoff tabs, or launch Swarm workers) using the same <rebound_call> JSON syntax:');
     for (const mt of AISTUDIO_META_TOOLS) {
       lines.push(compactToolLine(mt));
     }
@@ -1335,9 +1382,22 @@
   function toGeminiFunctionDeclarations(tools, opts) {
     const projectNames = opts && Array.isArray(opts.projectNames) ? opts.projectNames.filter(Boolean) : [];
     const multiProject = projectNames.length > 1;
-    return (tools || []).map(t => {
+    const includeMeta = Boolean(opts && opts.includeMetaTools);
+    const baseList = Array.isArray(tools) ? [...tools] : [];
+    if (includeMeta) {
+      const seen = new Set(baseList.map(t => String((t && t.name) || '').trim()));
+      for (const mt of AISTUDIO_META_TOOLS) {
+        if (!seen.has(mt.name)) {
+          baseList.push(mt);
+          seen.add(mt.name);
+        }
+      }
+    }
+    return baseList.map(t => {
+      const name = String(t.name || '').trim();
+      const isMeta = isAiStudioMetaTool(name);
       const decl = {
-        name: String(t.name || '').trim(),
+        name,
         description: String(t.description || '').replace(/\s+/g, ' ').trim().slice(0, 300),
       };
       const schema = (t && t.inputSchema) || {};
@@ -1348,13 +1408,18 @@
         filteredProps[k] = v;
       }
       const reqList = Array.isArray(schema.required) ? schema.required.filter(k => k !== 'idempotency_key') : [];
-      if (multiProject && !filteredProps.project) {
-        filteredProps.project = {
-          type: 'string',
-          enum: projectNames,
-          description: 'Target connected rebound-mcp project name',
-        };
-        if (!reqList.includes('project')) reqList.unshift('project');
+      if (multiProject) {
+        if (!isMeta && !filteredProps.project) {
+          filteredProps.project = {
+            type: 'string',
+            enum: projectNames,
+            description: 'Target connected rebound-mcp project name',
+          };
+          if (!reqList.includes('project')) reqList.unshift('project');
+        } else if (isMeta && filteredProps.project && !filteredProps.project.enum) {
+          // Meta-tools that optionally target a project get the enum hint without forcing required on non-project meta-tools.
+          filteredProps.project = Object.assign({}, filteredProps.project, { enum: projectNames });
+        }
       }
       if (Object.keys(filteredProps).length > 0) {
         decl.parameters = sanitizeGeminiSchema({

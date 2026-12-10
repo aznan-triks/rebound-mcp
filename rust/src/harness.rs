@@ -229,6 +229,7 @@ impl PlanStore {
         let mut blocked_steps = 0usize;
         let mut next_step_title = String::new();
         let mut goals = Vec::new();
+        let mut steps_out = Vec::new();
         let mut scopes: Vec<&String> = self.plans.keys().collect();
         scopes.sort();
         for k in scopes {
@@ -238,6 +239,14 @@ impl PlanStore {
                 }
                 for st in &plan.steps {
                     total_steps += 1;
+                    if steps_out.len() < 20 {
+                        steps_out.push(serde_json::json!({
+                            "id": st.id,
+                            "title": st.title,
+                            "status": st.status,
+                            "note": st.note,
+                        }));
+                    }
                     match st.status.as_str() {
                         "done" => done_steps += 1,
                         "in_progress" => {
@@ -272,6 +281,7 @@ impl PlanStore {
             "blockedSteps": blocked_steps,
             "nextStepTitle": next_step_title,
             "goals": goals,
+            "steps": steps_out,
         })
     }
 

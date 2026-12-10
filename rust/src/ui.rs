@@ -4270,6 +4270,7 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>, read_on
         "derniers": derniers,
         "enCours": en_cours,
         "changements": changements,
+        "plan": d["plan"],
     }))
     .into_response()
 }

@@ -598,11 +598,11 @@ function freePort() {
   const swarmPrompt = PWR.buildSwarmWorkerPrompt({ role: 'Worker-1', project: 'alpha', branch: 'rebound-swarm-w1', task: 'Add tests' }, 'Ship v3.20');
   const comparePrompt = PWR.buildCompareReviewPrompt([{ role: 'Worker-1', project: 'alpha', branch: 'rebound-swarm-w1', task: 'Add tests' }], 'Ship v3.20');
   ok(
-    'ReboundAiStudioPower covers 5 profiles (incl. output/temp/model + analyst alias), isolated dynamic thinking + MAX_TOKENS boost, telemetry, compaction/handoff, native FC, Build/Live & Swarm',
-    allProfs.length === 5 &&
+    'ReboundAiStudioPower covers 6 profiles (incl. image_gen, output/temp/model + analyst alias), isolated dynamic thinking + MAX_TOKENS boost, telemetry, compaction/handoff, native FC, Build/Live & Swarm',
+    allProfs.length === 6 &&
       profArch && profArch.googleSearch === true && profArch.maxOutputTokens === 65536 && profArch.temperature === 0.4 &&
       profDeep && profDeep.thinking === 'high' && profDeep.maxOutputTokens === 65536 && profDeep.googleSearch === false && profDeep.temperature === 0.15 &&
-      profFast && profFast.thinking === 'low' && profFast.maxOutputTokens === 16384 &&
+      profFast && profFast.thinking === 'low' && profFast.maxOutputTokens === 65536 &&
       profDebug && profDebug.codeExecution === true && profAnalystAlias && profAnalystAlias.id === 'debug_audit' &&
       thinkErr.level === 'high' && thinkSubErr.level === 'high' && thinkSubErr.reason === 'batch_sub_error_recovery' &&
       thinkMaxTok.level === 'medium' && thinkMaxTok.boostMaxOutput === true &&
@@ -1228,6 +1228,64 @@ function freePort() {
         bgSrcUpd.includes('reinjectSupportedTabs') &&
         popSrcUpd.includes('RELOAD_EXTENSION'),
       JSON.stringify({ pSame, p1, p2, p3, pAfterWin })
+    );
+
+    // v3.34.0: 2026 models/profiles, xhigh thinking, transient error auto-retry + fallback, bidirectional media meta-tools & multi-project schema guard
+    const allProfs34 = PWR.listAgentProfiles();
+    const imgProf = PWR.getAgentProfile('image_gen');
+    const imgAlias = PWR.getAgentProfile('nano_banana');
+    const dbgProf34 = PWR.getAgentProfile('debug_audit');
+    const errUnavail = PWR.detectTransientTurnError("Model isn't available right now. Please wait a minute and try again.");
+    const errQuota = PWR.detectTransientTurnError('Resource exhausted: 429 quota exceeded');
+    const errCodeBlock = PWR.detectTransientTurnError('```js\nconst msg = "Model isn\'t available right now";\n```');
+    const errCallTag = PWR.detectTransientTurnError('<rebound_call>{"tool":"read_file"}</rebound_call>');
+    const fb1 = PWR.pickNextFallbackModel('Gemini 4 Neon', []);
+    const fb2 = PWR.pickNextFallbackModel('Gemini 4 Neon', ['gemini 4 hydrogen']);
+    const fakeRerunBtn = {
+      isConnected: true,
+      disabled: false,
+      textContent: '',
+      getAttribute: k => (k === 'aria-label' ? 'Rerun this turn' : ''),
+      getClientRects: () => [{ width: 20, height: 20 }],
+      getBoundingClientRect: () => ({ left: 5, top: 5, width: 20, height: 20 }),
+      closest: () => null,
+      querySelector: () => null,
+    };
+    const fakeFailedTurn = { querySelectorAll: () => [fakeRerunBtn], previousElementSibling: null };
+    const foundRerun = PWR.findTurnRerunButton(fakeFailedTurn, {});
+    const metaDeclsMulti = P.toGeminiFunctionDeclarations([], {
+      projectNames: ['alpha', 'beta'],
+      includeMetaTools: true,
+    });
+    const getStateDecl = metaDeclsMulti.find(d => d.name === 'aistudio_get_state');
+    const attachDecl = metaDeclsMulti.find(d => d.name === 'aistudio_attach_files');
+    const extractDecl = metaDeclsMulti.find(d => d.name === 'aistudio_extract_media');
+    const genMediaDecl = metaDeclsMulti.find(d => d.name === 'aistudio_generate_media');
+    const mrImg = PWR.recommendedMediaResolutionForFiles([{ filename: 'shot.png', mimeType: 'image/png' }]);
+    const mrDocx = PWR.recommendedMediaResolutionForFiles([{ filename: 'spec.docx' }]);
+    const mrVid = PWR.recommendedMediaResolutionForFiles([{ filename: 'demo.mp4' }]);
+    ok(
+      'v3.34.0: 2026 profiles (image_gen + xhigh), transient error auto-retry & fallback, media meta-tools, and non-required project on meta-tools work',
+      allProfs34.length === 6 &&
+        imgProf && imgProf.maxOutputTokens === null &&
+        imgAlias && imgAlias.id === 'image_gen' &&
+        dbgProf34 && dbgProf34.thinking === 'xhigh' &&
+        errUnavail.matched === true && errUnavail.kind === 'unavailable' && errUnavail.waitSec === 45 &&
+        errQuota.matched === true && errQuota.kind === 'quota' &&
+        errCodeBlock.matched === false &&
+        errCallTag.matched === false &&
+        fb1 === 'gemini 4 hydrogen' &&
+        fb2 === 'gemini 3.8 flash' &&
+        foundRerun === fakeRerunBtn &&
+        getStateDecl && !getStateDecl.parameters &&
+        attachDecl && (!attachDecl.parameters.required || !attachDecl.parameters.required.includes('project')) &&
+        Boolean(extractDecl) && Boolean(genMediaDecl) &&
+        mrImg === 'high' && mrDocx === 'medium' && mrVid === 'low' &&
+        contentSrc.includes('runTransientErrorRecovery') &&
+        contentSrc.includes('extractAndSaveLatestMedia') &&
+        contentSrc.includes('CDP_ATTACH_FILES') &&
+        bgSrcUpd.includes('telemetry-main.js'),
+      JSON.stringify({ errUnavail, errQuota, fb1, fb2, mrImg, mrDocx, mrVid })
     );
   }
 

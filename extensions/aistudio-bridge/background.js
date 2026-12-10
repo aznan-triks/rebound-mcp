@@ -13,10 +13,12 @@ const DEFAULT_SETTINGS = {
   contextCriticalPct: 80,
   autoWrapUpEnabled: true,
   autoWrapUpPct: 90,
+  autoMaxOutput: true,
+  autoRetryErrors: true,
   virtualCursor: true,
   autoSubmitSeed: true,
   autoPilot: true,
-  dynamicThinking: true,
+  dynamicThinking: false,
   defaultProfile: '',
   customProfiles: [],
 };
@@ -492,6 +494,8 @@ async function handleMessage(msg) {
       if (typeof patch.autoWrapUpPct === 'number' && Number.isFinite(patch.autoWrapUpPct)) {
         next.autoWrapUpPct = Math.max(50, Math.min(99, Math.round(patch.autoWrapUpPct)));
       }
+      if (typeof patch.autoMaxOutput === 'boolean') next.autoMaxOutput = patch.autoMaxOutput;
+      if (typeof patch.autoRetryErrors === 'boolean') next.autoRetryErrors = patch.autoRetryErrors;
       if (typeof patch.virtualCursor === 'boolean') next.virtualCursor = patch.virtualCursor;
       if (typeof patch.autoSubmitSeed === 'boolean') next.autoSubmitSeed = patch.autoSubmitSeed;
       if (typeof patch.autoPilot === 'boolean') next.autoPilot = patch.autoPilot;
@@ -610,6 +614,57 @@ async function handleMessage(msg) {
       return { ok: true, results, formatted, images };
     }
 
+    case 'REPORT_TELEMETRY': {
+      return { ok: true };
+    }
+
+    case 'SYNC_BUILD_FILES': {
+      const { projects } = await loadStore();
+      const resolved = resolveTargetProject(projects, msg.project);
+      if (resolved.error) return { ok: false, error: resolved.error };
+      const files = Array.isArray(msg.files) ? msg.files : [];
+      if (!files.length) return { ok: false, error: 'No files detected to sync.' };
+      const res = await callProjectTool(resolved.project, 'write_files', { files }, true);
+      return Object.assign({ project: resolved.project.name, count: files.length }, res);
+    }
+
+    case 'READ_PROJECT_FILES_FOR_ATTACH': {
+      const { projects } = await loadStore();
+      const resolved = resolveTargetProject(projects, msg.project);
+      if (resolved.error) return { ok: false, error: resolved.error };
+      const paths = Array.isArray(msg.paths) ? msg.paths.map(s => String(s || '').trim()).filter(Boolean).slice(0, 6) : [];
+      if (!paths.length) return { ok: false, error: 'Provide at least one relative file path to attach.' };
+      const items = [];
+      const errors = [];
+      for (const rel of paths) {
+        const res = await callProjectTool(resolved.project, 'read_file', { path: rel }, true);
+        if (!res.ok) {
+          errors.push(`${rel}: ${res.error || 'read failed'}`);
+          continue;
+        }
+        if (Array.isArray(res.images) && res.images.length) {
+          for (const im of res.images) {
+            items.push({
+              path: rel,
+              filename: im.filename || rel.split('/').pop() || 'attachment',
+              mimeType: im.mimeType || 'image/png',
+              data: im.data,
+            });
+          }
+        } else if (res.text) {
+          const b64 = btoa(unescape(encodeURIComponent(res.text)));
+          items.push({
+            path: rel,
+            filename: rel.split('/').pop() || 'file.txt',
+            mimeType: rel.endsWith('.md') ? 'text/markdown' : 'text/plain',
+            data: b64,
+          });
+        }
+      }
+      if (!items.length) return { ok: false, error: errors.join('; ') || 'No files could be prepared.' };
+      return { ok: true, project: resolved.project.name, items, errors };
+    }
+
     case 'RELOAD_EXTENSION': {
       setTimeout(() => {
         try { chrome.runtime.reload(); } catch { /* ignore */ }
@@ -712,6 +767,13 @@ async function reinjectSupportedTabs() {
       if (!tab || typeof tab.id !== 'number') continue;
       try {
         await chrome.scripting.insertCSS({ target: { tabId: tab.id }, files: ['overlay.css'] });
+      } catch { /* ignore */ }
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ['telemetry-main.js'],
+          world: 'MAIN',
+        });
       } catch { /* ignore */ }
       try {
         await chrome.scripting.executeScript({

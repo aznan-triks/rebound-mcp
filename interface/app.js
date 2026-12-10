@@ -520,6 +520,7 @@ function resetVueStudio() {
   dernierFilSig = ''; dernierFilTs = 0; dernierFilEl = null; dernierFilCount = 1;
   $('#terminal').replaceChildren(); nbCmds = 0; $('#term-compte').textContent = '';
   $('#mcp-direct').replaceChildren(); $('#mcp-direct').dataset.vide = t('ui.studio.waiting');
+  if (typeof majPlanStudio === 'function') majPlanStudio(null);
 }
 
 function appliquerTextes() {
@@ -830,7 +831,16 @@ function formaterChronoActif(t0) {
   return `${sec.toFixed(1)}s`;
 }
 function majChronosDirect() {
-  if (document.hidden || !activeStartTimes.size) return;
+  if (document.hidden) return;
+  const chronoEl = $('#live-chrono');
+  if (chronoEl && !chronoEl.hidden) {
+    const startTs = vueMultiActive ? multiLiveStartedAt : soloLiveStartedAt;
+    if (startTs > 0) {
+      const txt = formaterChronoActif(startTs);
+      if (chronoEl.textContent !== txt) chronoEl.textContent = txt;
+    }
+  }
+  if (!activeStartTimes.size) return;
   for (const el of document.querySelectorAll('#mcp-direct .agent.actif[data-call-key]')) {
     const t0 = activeStartTimes.get(el.dataset.callKey);
     const sp = el.querySelector('.agent-chrono');
@@ -845,6 +855,20 @@ function majChronosDirect() {
     if (t0 && sp) {
       const txt = formaterChronoActif(t0);
       if (sp.textContent !== txt) sp.textContent = txt;
+    }
+  }
+  for (const el of document.querySelectorAll('.multi-tile-status.actif[data-call-key]')) {
+    const t0 = activeStartTimes.get(el.dataset.callKey);
+    const baseTxt = el.dataset.baseTxt || '';
+    if (t0 && baseTxt) {
+      const txt = `${baseTxt} · ${formaterChronoActif(t0)}`;
+      if (el.textContent !== txt) el.textContent = txt;
+      const tile = el.closest('.multi-tile');
+      const fill = tile && tile.querySelector('.multi-ed-progress:not([hidden]) span');
+      if (fill && !tile.dataset.animProgress) {
+        const pct = Math.min(0.94, 0.22 + ((Date.now() - t0) / 8000) * 0.72);
+        fill.style.transform = `scaleX(${pct.toFixed(2)})`;
+      }
     }
   }
   for (const el of document.querySelectorAll('.term-bloc.en-cours[data-live-cmd-key]:not([data-finishing])')) {
@@ -895,13 +919,104 @@ function carte(a, cls, multiSess = false, callKey = '') {
   }
   return d;
 }
+let soloLiveStartedAt = 0;
+let multiLiveStartedAt = 0;
+let lastPlanSig = '';
+
+function majPlanStudio(plan) {
+  const wrap = $('#live-plan-wrap');
+  const pill = $('#live-plan-pill');
+  const txtEl = $('#live-plan-txt');
+  const fillEl = $('#live-plan-fill');
+  const pop = $('#live-plan-pop');
+  if (!wrap || !pill) return;
+  const hasPlan = Boolean(plan && plan.hasPlan && Number(plan.totalSteps || 0) > 0);
+  if (!hasPlan) {
+    wrap.hidden = true;
+    if (pop) pop.hidden = true;
+    pill.setAttribute('aria-expanded', 'false');
+    lastPlanSig = '';
+    return;
+  }
+  wrap.hidden = false;
+  const done = Number(plan.doneSteps || 0);
+  const total = Number(plan.totalSteps || 0);
+  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  const inProg = Number(plan.inProgressSteps || 0) > 0;
+  const complete = total > 0 && done >= total;
+  const nextTitle = String(plan.nextStepTitle || '').trim();
+  const baseLbl = t('ui.studio.plan_progress', { done, total });
+  const label = nextTitle && !complete ? `${baseLbl} · ${nextTitle.slice(0, 34)}` : baseLbl;
+  if (txtEl && txtEl.textContent !== label) txtEl.textContent = label;
+  if (fillEl) fillEl.style.width = `${pct}%`;
+  pill.classList.toggle('en-cours', inProg && !complete);
+  pill.classList.toggle('complet', complete);
+  const goals = Array.isArray(plan.goals) ? plan.goals.filter(Boolean) : [];
+  pill.title = goals.length ? `${goals[0]} (${done}/${total})` : `${baseLbl} (${pct}%)`;
+
+  if (pop) {
+    const steps = Array.isArray(plan.steps) ? plan.steps : [];
+    const sig = `${done}/${total}|${goals.join(';')}|${steps.map(s => `${s.id}:${s.status}:${s.title}`).join('|')}`;
+    if (sig !== lastPlanSig) {
+      lastPlanSig = sig;
+      const frag = document.createDocumentFragment();
+      if (goals.length) {
+        frag.append(Object.assign(document.createElement('div'), { className: 'plan-pop-goal', textContent: goals[0] }));
+      }
+      const icoMap = { done: '✓', in_progress: '▶', blocked: '!', pending: '○' };
+      for (const s of steps) {
+        const stName = String(s.status || 'pending');
+        const row = Object.assign(document.createElement('div'), { className: `plan-step-row ${stName}` });
+        row.append(
+          Object.assign(document.createElement('span'), { className: 'plan-step-ico', textContent: icoMap[stName] || '○' }),
+          Object.assign(document.createElement('span'), { textContent: s.title || s.id || '' })
+        );
+        frag.append(row);
+      }
+      pop.replaceChildren(frag);
+    }
+  }
+}
+
+$('#live-plan-pill')?.addEventListener('click', ev => {
+  ev.stopPropagation();
+  const pop = $('#live-plan-pop');
+  const btn = $('#live-plan-pill');
+  if (!pop || !btn) return;
+  const open = pop.hidden;
+  pop.hidden = !open;
+  btn.setAttribute('aria-expanded', String(open));
+});
+document.addEventListener('click', ev => {
+  const pop = $('#live-plan-pop');
+  const wrap = $('#live-plan-wrap');
+  if (pop && !pop.hidden && wrap && !wrap.contains(ev.target)) {
+    pop.hidden = true;
+    $('#live-plan-pill')?.setAttribute('aria-expanded', 'false');
+  }
+});
 function majStatutLive(actif, agentsActifs = [], actionType = '') {
   if (vueMultiActive) return;
+  if (actif) {
+    if (!soloLiveStartedAt) soloLiveStartedAt = Date.now();
+  } else {
+    soloLiveStartedAt = 0;
+  }
   const multi = agentsActifs.length >= 2;
   $('#zone-studio').classList.toggle('travaille', actif);
   $('#zone-studio').classList.toggle('multi-actif', multi);
   if (actif) arreterReflexion(false);
   $('#badge-studio').hidden = !(actif || enReflexion);
+  const chronoEl = $('#live-chrono');
+  if (chronoEl) {
+    if (actif && soloLiveStartedAt > 0) {
+      chronoEl.hidden = false;
+      chronoEl.textContent = formaterChronoActif(soloLiveStartedAt);
+    } else {
+      chronoEl.hidden = true;
+      chronoEl.textContent = '';
+    }
+  }
   const agentsPill = $('#barre-agents-pill');
   if (agentsPill) {
     const allSess = [...sessionMetaMap.values()];
@@ -4759,6 +4874,7 @@ function obtenirEtatMulti(inst) {
       apercuPage: '',
       apercuLoadedUrl: '',
       apercuDirty: false,
+      apercuCapture: null,
       editorMode: modeEditeur,
       inspTab: ongletInspecteur,
       panes: { tree: null, term: null, insp: null },
@@ -4982,11 +5098,22 @@ function brancherResizeMulti() {
 function majStatutGlobalMulti() {
   if (!vueMultiActive) return;
   const total = instancesConnues.length;
-  let actifs = 0, totalAgents = 0;
+  let actifs = 0, totalAgents = 0, earliestStart = 0;
   for (const inst of instancesConnues) {
     const st = multiStates.get(inst.port);
-    const n = (st && st.mcp && Array.isArray(st.mcp.enCours)) ? st.mcp.enCours.length : 0;
-    if (n > 0) { actifs++; totalAgents += n; }
+    const list = (st && st.mcp && Array.isArray(st.mcp.enCours)) ? st.mcp.enCours : [];
+    const n = list.length;
+    if (n > 0) {
+      actifs++;
+      totalAgents += n;
+      const t0 = debutAppelMs(list[0], `p:${inst.port}:${cleAppelActif(list[0])}`);
+      if (!earliestStart || t0 < earliestStart) earliestStart = t0;
+    }
+  }
+  if (actifs > 0) {
+    multiLiveStartedAt = earliestStart || multiLiveStartedAt || Date.now();
+  } else {
+    multiLiveStartedAt = 0;
   }
   const zone = $('#zone-studio');
   if (zone) {
@@ -4994,6 +5121,16 @@ function majStatutGlobalMulti() {
     zone.classList.toggle('multi-actif', actifs >= 2);
   }
   if ($('#badge-studio')) $('#badge-studio').hidden = actifs === 0;
+  const chronoEl = $('#live-chrono');
+  if (chronoEl) {
+    if (actifs > 0 && multiLiveStartedAt > 0) {
+      chronoEl.hidden = false;
+      chronoEl.textContent = formaterChronoActif(multiLiveStartedAt);
+    } else {
+      chronoEl.hidden = true;
+      chronoEl.textContent = '';
+    }
+  }
   const agentsPill = $('#barre-agents-pill');
   if (agentsPill) {
     agentsPill.hidden = totalAgents < 2;
@@ -5282,6 +5419,10 @@ function ingererSceneMulti(st, s) {
       st.feed.unshift({ ico, txt, meta: e.ok === false ? 'ERR' : (e.zone || e.type), chemin: '' });
       if (st.feed.length > MULTI_FEED_MAX) st.feed.pop();
       st.dirtyFeed = true;
+      if (e.capture) {
+        st.apercuCapture = { name: e.capture, dims: e.dims || '', url: e.url || '', label: txt };
+        st.apercuDirty = true;
+      }
       touched = true;
     }
   }
@@ -5565,8 +5706,16 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
   let lastTrack = 0;
   code.classList.add('en-frappe');
   if (refs.cursor) refs.cursor.classList.add('tape');
+  if (refs.edProgress && refs.edProgressFill) {
+    refs.root.dataset.animProgress = '1';
+    refs.edProgress.hidden = false;
+    refs.edProgressFill.style.transform = 'scaleX(0.05)';
+  }
   try {
     for (let idx = 0; idx < ajouts.length; idx++) {
+      if (refs.edProgressFill) {
+        refs.edProgressFill.style.transform = `scaleX(${Math.min(1, (idx + 1) / ajouts.length).toFixed(2)})`;
+      }
       const { o, text, el } = ajouts[idx];
       if (st.codeRenderToken !== token || !vueMultiActive) { caret.remove(); el.classList.remove('ligne-active'); return; }
       const baseHtml = o.h !== undefined ? o.h : surligner(text, ext);
@@ -5622,6 +5771,8 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
     code.classList.remove('en-frappe');
     caret.remove();
     if (refs.cursor) refs.cursor.classList.remove('tape');
+    if (refs.root) delete refs.root.dataset.animProgress;
+    if (refs.edProgress) refs.edProgress.hidden = true;
   }
 }
 
@@ -5733,15 +5884,25 @@ async function jouerSceneTuileMulti(st) {
               if (st.animQueue.length < 6 && vueMultiActive && first.isConnected) {
                 const qFactor = st.animQueue.length >= 2 ? 0.5 : 1;
                 const speedMult = vitesseStudio === 2 ? 0.52 : 1;
+                if (refs.edProgress && refs.edProgressFill) {
+                  refs.root.dataset.animProgress = '1';
+                  refs.edProgress.hidden = false;
+                  refs.edProgressFill.style.transform = 'scaleX(0.05)';
+                }
                 await animerDefilementLecture(refs.code, refs.code, lignes, {
                   speedMult,
                   qFactor,
                   revealRead: aLire.length > 0,
                   isCancelled: () => !vueMultiActive || ongletActuel !== 'studio' || st.animQueue.length >= 6,
-                  onLine: lineEl => {
+                  onLine: (lineEl, idx, totalL) => {
+                    if (refs.edProgressFill && totalL > 0) {
+                      refs.edProgressFill.style.transform = `scaleX(${Math.min(1, (idx + 1) / totalL).toFixed(2)})`;
+                    }
                     deplacerCurseurTuile(refs, st, lineEl, lbl, { mode: modeLu, vite: true, ratioX: 0.22 });
                   }
                 });
+                if (refs.root) delete refs.root.dataset.animProgress;
+                if (refs.edProgress) refs.edProgress.hidden = true;
               } else {
                 revelerLignesALire(refs.code);
               }
@@ -5834,7 +5995,27 @@ function appliquerPanneauxTuileMulti(refs, st) {
 }
 
 function chargerApercuTuileMulti(refs, st, flash = false) {
-  if (!refs || !st || !st.apercuBase || !st.apercuPage) return;
+  if (!refs || !st) return;
+  if (st.apercuCapture && st.apercuCapture.name) {
+    const capUrl = `/api/capture/${encodeURIComponent(st.apercuCapture.name)}?port=${encodeURIComponent(st.port)}&_t=${Date.now()}`;
+    refs.apercuNom.textContent = st.apercuCapture.label || st.apercuCapture.name;
+    refs.apercuOpen.href = capUrl;
+    refs.apercuOpen.hidden = false;
+    refs.inspDotApercu.hidden = false;
+    refs.apercuEmpty.hidden = true;
+    refs.apercuFrame.hidden = true;
+    if (refs.apercuCapWrap && refs.apercuCapImg) {
+      refs.apercuCapWrap.hidden = false;
+      refs.apercuCapImg.src = capUrl;
+      if (flash) {
+        pulseElement(refs.apercuCapImg, 'maj', 1400);
+        if (refs.inspTabs && refs.inspTabs[0]) pulseElement(refs.inspTabs[0], 'apercu-pulse', 980);
+      }
+    }
+    return;
+  }
+  if (refs.apercuCapWrap) refs.apercuCapWrap.hidden = true;
+  if (!st.apercuBase || !st.apercuPage) return;
   const url = st.apercuBase + st.apercuPage.split('/').map(encodeURIComponent).join('/');
   refs.apercuNom.textContent = st.apercuPage;
   refs.apercuOpen.href = url;
@@ -5842,6 +6023,10 @@ function chargerApercuTuileMulti(refs, st, flash = false) {
   refs.inspDotApercu.hidden = false;
   refs.apercuEmpty.hidden = true;
   refs.apercuFrame.hidden = false;
+  if (refs.apercuStatut) {
+    refs.apercuStatut.hidden = false;
+    refs.apercuStatut.textContent = new Date().toLocaleTimeString().slice(0, 8);
+  }
   const bustUrl = url + (url.includes('?') ? '&' : '?') + '_t=' + Date.now();
   st.apercuLoadedUrl = url;
   refs.apercuFrame.src = bustUrl;
@@ -5948,6 +6133,10 @@ function synchroniserTerminalTuileMulti(refs, st) {
   const last = st.cmds.at(-1);
   const nextDotCls = 'term-dot' + (liveCmds.length ? ' run' : last ? (last.ok ? ' ok' : ' ko') : '');
   if (refs.termDot.className !== nextDotCls) refs.termDot.className = nextDotCls;
+  if (refs.termRunPill) {
+    refs.termRunPill.hidden = liveCmds.length === 0;
+    if (liveCmds.length > 0) refs.termRunPill.textContent = t('ui.studio.term_running', { count: liveCmds.length });
+  }
 
   const activeKeys = new Map();
   for (const a of liveCmds) {
@@ -5986,6 +6175,7 @@ function rendreTerminalTuileMulti(refs, st) {
   const liveNodes = [...refs.termBody.querySelectorAll('.term-bloc.en-cours[data-live-cmd-key]')];
   const frag = document.createDocumentFragment();
   for (const c of st.cmds) {
+    if (st.termErrorsOnly && c.ok) continue;
     const bloc = Object.assign(document.createElement('div'), { className: 'term-bloc' });
     const ent = Object.assign(document.createElement('div'), { className: 'term-entete' });
     const inv = Object.assign(document.createElement('span'), { className: 'invite' + (c.ok ? '' : ' rate'), textContent: '$ ' + c.commande });
@@ -6064,6 +6254,12 @@ function creerTuileMulti(st) {
 
   const status = document.createElement('span');
   status.className = 'multi-tile-status';
+  const tilePlan = Object.assign(document.createElement('span'), { className: 'multi-tile-plan', hidden: true });
+  const tilePlanTxt = document.createElement('span');
+  const tilePlanTrack = Object.assign(document.createElement('span'), { className: 'mini-progress-track' });
+  const tilePlanFill = Object.assign(document.createElement('span'), { className: 'mini-progress-fill' });
+  tilePlanTrack.append(tilePlanFill);
+  tilePlan.append(tilePlanTxt, tilePlanTrack);
 
   const paneBtns = document.createElement('div');
   paneBtns.className = 'multi-tile-panes';
@@ -6139,7 +6335,7 @@ function creerTuileMulti(st) {
     focusProjetDepuisMulti(st.port);
   });
   acts.append(paneBtns, bSpanCol, bSpanRow, bCopy, bFocus);
-  head.append(ident, status, acts);
+  head.append(ident, tilePlan, status, acts);
 
   const accessBox = document.createElement('div');
   accessBox.className = 'multi-tile-access';
@@ -6193,8 +6389,14 @@ function creerTuileMulti(st) {
     cur.treeModifiedOnly = true;
     rendreArbreTuileMulti(r, cur);
   });
+  const treeExpActs = Object.assign(document.createElement('div'), { className: 'mini-actions' });
+  const bTreeExp = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '+', title: t('ui.studio.expand_all') });
+  const bTreeCol = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '-', title: t('ui.studio.collapse_all') });
+  bTreeExp.addEventListener('click', () => { for (const d of treeList.querySelectorAll('details')) d.open = true; });
+  bTreeCol.addEventListener('click', () => { for (const d of treeList.querySelectorAll('details')) d.open = false; });
+  treeExpActs.append(bTreeExp, bTreeCol);
   treeSeg.append(treeAllBtn, treeModBtn);
-  treeMeta.append(treeCount, treeSeg);
+  treeMeta.append(treeCount, treeSeg, treeExpActs);
   treeHead.append(treeFilter, treeMeta);
   const treeList = document.createElement('div');
   treeList.className = 'multi-tree-list arbre';
@@ -6209,17 +6411,44 @@ function creerTuileMulti(st) {
 
   const edBar = document.createElement('div');
   edBar.className = 'multi-ed-bar';
+  const edProgress = Object.assign(document.createElement('div'), { className: 'multi-ed-progress', hidden: true });
+  const edProgressFill = document.createElement('span');
+  edProgress.append(edProgressFill);
   const edTitleWrap = document.createElement('div');
   edTitleWrap.className = 'multi-ed-title-wrap';
+  const edBadge = Object.assign(document.createElement('span'), { className: 'ed-mode-badge', hidden: true });
   const edTitle = Object.assign(document.createElement('span'), {
     className: 'multi-ed-title',
     textContent: t('ui.studio.editor_idle')
   });
   const edStats = Object.assign(document.createElement('span'), { className: 'diff-stats', hidden: true });
-  edTitleWrap.append(edTitle, edStats);
+  edTitleWrap.append(edBadge, edTitle, edStats);
 
   const edTools = document.createElement('div');
   edTools.className = 'mini-actions multi-ed-tools';
+  const bPrevHunk = Object.assign(document.createElement('button'), {
+    type: 'button', className: 'mini-btn mini-ico', disabled: true, hidden: true, textContent: '↑', title: t('ui.studio.prev_change')
+  });
+  const bNextHunk = Object.assign(document.createElement('button'), {
+    type: 'button', className: 'mini-btn mini-ico', disabled: true, hidden: true, textContent: '↓', title: t('ui.studio.next_change')
+  });
+  const allerHunkTuileMulti = delta => {
+    const hunks = [];
+    let inHunk = false;
+    for (const el of [...code.children]) {
+      const mod = el.classList.contains('plus') || el.classList.contains('moins');
+      if (mod && !inHunk) { hunks.push(el); inHunk = true; }
+      else if (!mod) inHunk = false;
+    }
+    if (!hunks.length) return;
+    const curIdx = Number(code.dataset.hunkIdx || 0) || 0;
+    const nextIdx = (curIdx + delta + hunks.length) % hunks.length;
+    code.dataset.hunkIdx = String(nextIdx);
+    centrer(code, hunks[nextIdx]);
+  };
+  bPrevHunk.addEventListener('click', () => allerHunkTuileMulti(-1));
+  bNextHunk.addEventListener('click', () => allerHunkTuileMulti(1));
+
   const modeSeg = Object.assign(document.createElement('div'), { className: 'seg-group' });
   const bDiff = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn seg-btn', textContent: t('ui.studio.view_diff') });
   const bCode = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn seg-btn', textContent: t('ui.studio.view_code') });
@@ -6248,6 +6477,28 @@ function creerTuileMulti(st) {
       const r = await api('mcp-annuler', { id: info.changeId, port: st.port }).catch(err => ({ ok: false, message: err.message }));
       toast(r.message, !r.ok);
       sonderMultiMaintenant();
+    });
+  });
+  const bCopyPath = Object.assign(document.createElement('button'), {
+    type: 'button', className: 'mini-btn mini-ico', disabled: true, textContent: '📋', title: t('ui.studio.copy_path_title')
+  });
+  bCopyPath.addEventListener('click', async () => {
+    const cur = multiStates.get(st.port);
+    if (!cur || !cur.selectedFile) return;
+    try {
+      await navigator.clipboard.writeText(cur.selectedFile);
+      toast(t('ui.studio.path_copied', { path: cur.selectedFile }));
+    } catch { toast(t('ui.studio.copy_failed'), true); }
+  });
+  const bOpenOs = Object.assign(document.createElement('button'), {
+    type: 'button', className: 'mini-btn mini-ico', disabled: true, textContent: '↗', title: t('ui.studio.open_in_editor_title')
+  });
+  bOpenOs.addEventListener('click', () => {
+    const cur = multiStates.get(st.port);
+    if (!cur || !cur.selectedFile) return;
+    avecChargement(bOpenOs, async () => {
+      const r = await api('action', { nom: 'ouvrir-fichier', chemin: cur.selectedFile, port: st.port }).catch(e => ({ ok: false, message: e.message }));
+      toast(r.message, !r.ok);
     });
   });
   const bCopyCode = Object.assign(document.createElement('button'), {
@@ -6281,15 +6532,65 @@ function creerTuileMulti(st) {
       bFollow.textContent = cur.followLive ? t('ui.studio.follow_live') : t('ui.studio.paused_live');
     }
   });
-  edTools.append(modeSeg, bUndo, bCopyCode, bFollow);
-  edBar.append(edTitleWrap, edTools);
+  const bFind = Object.assign(document.createElement('button'), {
+    type: 'button', className: 'mini-btn mini-ico', textContent: '🔎', title: t('ui.studio.find_title')
+  });
+  const edFindBar = Object.assign(document.createElement('div'), { className: 'multi-ed-find', hidden: true });
+  const edFindInput = Object.assign(document.createElement('input'), {
+    type: 'search', placeholder: t('ui.studio.find_placeholder'), autocomplete: 'off'
+  });
+  const edFindCount = Object.assign(document.createElement('span'), { className: 'doux ed-recherche-compte', textContent: '0/0' });
+  const bFindPrev = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '↑', title: 'Previous' });
+  const bFindNext = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '↓', title: 'Next' });
+  const bFindClose = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '✕', title: 'Close (Esc)' });
+  edFindBar.append(edFindInput, edFindCount, bFindPrev, bFindNext, bFindClose);
+  let tileFindHits = [], tileFindIdx = -1;
+  const runTileFind = (jumpDelta = 0) => {
+    for (const el of code.querySelectorAll('.find-match, .find-match-cur')) el.classList.remove('find-match', 'find-match-cur');
+    const q = (edFindInput.value || '').trim().toLowerCase();
+    tileFindHits = [];
+    if (q) {
+      for (const el of code.querySelectorAll('.l')) {
+        if ((el.textContent || '').toLowerCase().includes(q)) {
+          el.classList.add('find-match');
+          tileFindHits.push(el);
+        }
+      }
+    }
+    if (!tileFindHits.length) {
+      tileFindIdx = -1;
+      edFindCount.textContent = '0/0';
+      return;
+    }
+    tileFindIdx = jumpDelta ? (tileFindIdx + jumpDelta + tileFindHits.length) % tileFindHits.length : 0;
+    const hit = tileFindHits[tileFindIdx];
+    hit.classList.add('find-match-cur');
+    edFindCount.textContent = `${tileFindIdx + 1}/${tileFindHits.length}`;
+    centrer(code, hit);
+  };
+  bFind.addEventListener('click', () => {
+    edFindBar.hidden = !edFindBar.hidden;
+    if (!edFindBar.hidden) { edFindInput.focus(); edFindInput.select(); runTileFind(0); }
+    else { edFindInput.value = ''; runTileFind(0); }
+  });
+  edFindInput.addEventListener('input', () => runTileFind(0));
+  edFindInput.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') { ev.preventDefault(); runTileFind(ev.shiftKey ? -1 : 1); }
+    else if (ev.key === 'Escape') { edFindBar.hidden = true; edFindInput.value = ''; runTileFind(0); }
+  });
+  bFindPrev.addEventListener('click', () => runTileFind(-1));
+  bFindNext.addEventListener('click', () => runTileFind(1));
+  bFindClose.addEventListener('click', () => { edFindBar.hidden = true; edFindInput.value = ''; runTileFind(0); });
+
+  edTools.append(bPrevHunk, bNextHunk, modeSeg, bFind, bUndo, bCopyPath, bOpenOs, bCopyCode, bFollow);
+  edBar.append(edProgress, edTitleWrap, edTools);
 
   const code = document.createElement('div');
   code.className = 'multi-tile-code';
   const codePin = document.createElement('div');
   codePin.className = 'multi-code-pin';
   codePin.hidden = true;
-  mainPane.append(tabs, edBar, code);
+  mainPane.append(tabs, edBar, edFindBar, code);
 
   // 3. Per-project 3-Tab Inspector (Preview / Activity / Changes)
   const sidePane = document.createElement('aside');
@@ -6331,21 +6632,43 @@ function creerTuileMulti(st) {
   const apercuBar = document.createElement('div');
   apercuBar.className = 'apercu-barre';
   const apercuNom = Object.assign(document.createElement('span'), { className: 'apercu-nom doux', textContent: t('ui.studio.preview') });
+  const apercuStatut = Object.assign(document.createElement('span'), { className: 'apercu-statut', hidden: true });
   const apercuActs = Object.assign(document.createElement('div'), { className: 'mini-actions' });
+  const vpGroup = Object.assign(document.createElement('div'), { className: 'seg-group multi-vp-group' });
+  const vpBtns = [
+    ['desktop', '🖥', 'ui.studio.viewport_desktop'],
+    ['tablet', '▭', 'ui.studio.viewport_tablet'],
+    ['mobile', '▯', 'ui.studio.viewport_mobile'],
+  ].map(([vp, icoTxt, tk]) => {
+    const b = Object.assign(document.createElement('button'), {
+      type: 'button', className: 'mini-btn seg-btn mini-ico', textContent: icoTxt, title: t(tk)
+    });
+    b.setAttribute('aria-pressed', String(vp === 'desktop'));
+    b.addEventListener('click', () => {
+      for (const x of vpBtns) x.setAttribute('aria-pressed', String(x === b));
+      apercuFrame.classList.toggle('multi-vp-frame-tablet', vp === 'tablet');
+      apercuFrame.classList.toggle('multi-vp-frame-mobile', vp === 'mobile');
+    });
+    return b;
+  });
+  vpGroup.append(...vpBtns);
   const apercuReload = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '↻', title: t('ui.studio.reload_preview') });
   apercuReload.addEventListener('click', () => {
     const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
-    if (cur && r && cur.apercuBase && cur.apercuPage) chargerApercuTuileMulti(r, cur, true);
+    if (cur && r && (cur.apercuCapture || (cur.apercuBase && cur.apercuPage))) chargerApercuTuileMulti(r, cur, true);
   });
   const apercuOpen = Object.assign(document.createElement('a'), { className: 'mini-btn mini-ico', target: '_blank', rel: 'noopener', hidden: true, textContent: '↗', title: t('ui.studio.open_preview') });
-  apercuActs.append(apercuReload, apercuOpen);
-  apercuBar.append(apercuNom, apercuActs);
+  apercuActs.append(vpGroup, apercuReload, apercuOpen);
+  apercuBar.append(apercuNom, apercuStatut, apercuActs);
   const apercuCorps = document.createElement('div');
   apercuCorps.className = 'apercu-corps';
   const apercuEmpty = Object.assign(document.createElement('p'), { className: 'doux apercu-vide', textContent: t('ui.studio.preview_empty') });
+  const apercuCapWrap = Object.assign(document.createElement('div'), { className: 'multi-capture-wrap', hidden: true });
+  const apercuCapImg = Object.assign(document.createElement('img'), { className: 'multi-capture-img', alt: '' });
+  apercuCapWrap.append(apercuCapImg);
   const apercuFrame = Object.assign(document.createElement('iframe'), { className: 'apercu-frame', hidden: true, title: t('ui.studio.preview_title') });
   apercuFrame.setAttribute('sandbox', 'allow-scripts allow-forms allow-same-origin');
-  apercuCorps.append(apercuEmpty, apercuFrame);
+  apercuCorps.append(apercuEmpty, apercuCapWrap, apercuFrame);
   paneApercu.append(apercuBar, apercuCorps);
 
   // Inspector pane: Activity
@@ -6376,8 +6699,20 @@ function creerTuileMulti(st) {
   const termDot = Object.assign(document.createElement('span'), { className: 'term-dot' });
   const termTitle = Object.assign(document.createElement('span'), { textContent: t('ui.studio.terminal_title') });
   const termCount = Object.assign(document.createElement('span'), { className: 'compte-pill' });
-  termTitleWrap.append(termDot, termTitle, termCount);
+  const termRunPill = Object.assign(document.createElement('span'), { className: 'compte-pill term-running-pill', hidden: true });
+  termTitleWrap.append(termDot, termTitle, termCount, termRunPill);
   const termActs = Object.assign(document.createElement('div'), { className: 'mini-actions' });
+  const bTermErrOnly = Object.assign(document.createElement('button'), {
+    type: 'button', className: 'mini-btn btn-toggle', textContent: t('ui.studio.term_only_err'), title: t('ui.studio.term_only_err_title')
+  });
+  bTermErrOnly.setAttribute('aria-pressed', 'false');
+  bTermErrOnly.addEventListener('click', () => {
+    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    if (!cur || !r) return;
+    cur.termErrorsOnly = !cur.termErrorsOnly;
+    bTermErrOnly.setAttribute('aria-pressed', String(cur.termErrorsOnly));
+    rendreTerminalTuileMulti(r, cur);
+  });
   const bCopyTerm = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.studio.copy_terminal') });
   bCopyTerm.addEventListener('click', () => {
     const txt = termBody.innerText.trim();
@@ -6392,7 +6727,7 @@ function creerTuileMulti(st) {
     cur.dirtyTerm = true;
     rendreTerminalTuileMulti(r, cur);
   });
-  termActs.append(bCopyTerm, bClearTerm);
+  termActs.append(bTermErrOnly, bCopyTerm, bClearTerm);
   termHead.append(termTitleWrap, termActs);
   const termBody = document.createElement('div');
   termBody.className = 'terminal multi-term-body';
@@ -6419,15 +6754,16 @@ function creerTuileMulti(st) {
 
   root.append(head, accessBox, direct, body, termPane, foot, ondes, cursor);
   const refs = {
-    root, dot, ico, sbBadge, nom, status, bTree, bTerm, bInsp, bCopy, bFocus,
+    root, dot, ico, sbBadge, nom, status, tilePlan, tilePlanTxt, tilePlanFill, bTree, bTerm, bInsp, bCopy, bFocus,
     accessBox, direct,
     treePane, treeFilter, treeCount, treeAllBtn, treeModBtn, treeList,
-    tabs, edTitle, edStats, bDiff, bCode, bUndo, bCopyCode, bFollow, code, codePin,
+    tabs, edBar, edProgress, edProgressFill, edBadge, edTitle, edStats,
+    bPrevHunk, bNextHunk, bDiff, bCode, bFind, edFindBar, runTileFind, bUndo, bCopyPath, bOpenOs, bCopyCode, bFollow, code, codePin,
     sidePane, inspTabs: [tabApercu, tabActivite, tabChg], inspPanes: [paneApercu, paneActivite, paneChg],
     inspDotApercu, inspActCount, inspChgCount,
-    apercuNom, apercuOpen, apercuEmpty, apercuFrame,
+    apercuNom, apercuStatut, apercuOpen, apercuEmpty, apercuCapWrap, apercuCapImg, apercuFrame,
     sideFeed, chgList,
-    termPane, termDot, termCount, termBody,
+    termPane, termDot, termCount, termRunPill, termBody,
     foot, cmdWrap, stats, cursor, ondes,
     directSig: '', footSig: ''
   };
@@ -6484,9 +6820,14 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
     refs.bFollow.textContent = st.followLive ? t('ui.studio.follow_live') : t('ui.studio.paused_live');
   }
   if (!info) {
+    if (refs.edBadge) refs.edBadge.hidden = true;
     if (refs.edTitle) { refs.edTitle.textContent = t('ui.studio.editor_idle'); refs.edTitle.title = ''; }
     if (refs.edStats) refs.edStats.hidden = true;
     if (refs.bUndo) refs.bUndo.hidden = true;
+    if (refs.bPrevHunk) { refs.bPrevHunk.disabled = true; refs.bPrevHunk.hidden = true; }
+    if (refs.bNextHunk) { refs.bNextHunk.disabled = true; refs.bNextHunk.hidden = true; }
+    if (refs.bCopyPath) refs.bCopyPath.disabled = true;
+    if (refs.bOpenOs) refs.bOpenOs.disabled = true;
     if (refs.bCopyCode) refs.bCopyCode.disabled = true;
     code.replaceChildren(refs.codePin, Object.assign(document.createElement('div'), {
       className: 'multi-code-vide',
@@ -6495,7 +6836,15 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
     majPinTuileMulti(refs, st);
     return;
   }
+  if (refs.edBadge) {
+    const isRead = info.etat === 'r';
+    refs.edBadge.hidden = false;
+    refs.edBadge.className = 'ed-mode-badge ' + (isRead ? 'read' : 'write');
+    refs.edBadge.textContent = isRead ? 'READ' : 'EDIT';
+  }
   if (refs.edTitle) { refs.edTitle.textContent = info.chemin; refs.edTitle.title = info.chemin; }
+  if (refs.bCopyPath) refs.bCopyPath.disabled = !info.chemin;
+  if (refs.bOpenOs) refs.bOpenOs.disabled = !info.chemin || !info.existe;
   if (refs.edStats) {
     if (info.plus || info.moins) {
       refs.edStats.hidden = false;
@@ -6638,7 +6987,13 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
   }
   if (scrollTarget && !differeLecture) scrollTarget.classList.add('multi-line-active');
   code.replaceChildren(refs.codePin, frag);
+  const hasHunks = Boolean(code.querySelector('.plus, .moins'));
+  if (refs.bPrevHunk) { refs.bPrevHunk.disabled = !hasHunks; refs.bPrevHunk.hidden = !hasHunks; }
+  if (refs.bNextHunk) { refs.bNextHunk.disabled = !hasHunks; refs.bNextHunk.hidden = !hasHunks; }
   majPinTuileMulti(refs, st);
+  if (refs.edFindBar && !refs.edFindBar.hidden && typeof refs.runTileFind === 'function') {
+    refs.runTileFind(0);
+  }
   if (scrollTarget) {
     code.scrollTop = Math.max(0, scrollTarget.offsetTop - code.clientHeight * 0.25);
   }
@@ -6680,14 +7035,40 @@ function majTuileMulti(st, forceAll = false) {
       : cat === 'write' ? 'ui.studio.status_editing'
       : cat === 'cmd' ? 'ui.studio.status_running'
       : 'ui.studio.status_working';
-    statusTxt = enCours.length >= 2 ? t('ui.studio.status_multi', { count: enCours.length }) : t(key);
+    const baseTxt = enCours.length >= 2 ? t('ui.studio.status_multi', { count: enCours.length }) : t(key);
+    const callKey = `p:${st.port}:${cleAppelActif(enCours[0])}`;
+    const t0 = debutAppelMs(enCours[0], callKey);
+    refs.status.dataset.callKey = callKey;
+    refs.status.dataset.baseTxt = baseTxt;
+    statusTxt = `${baseTxt} · ${formaterChronoActif(t0)}`;
     statusCls += ' actif';
-  } else if (isErr) {
-    statusTxt = t('ui.bar.tunnel_error');
-    statusCls += ' err';
+    if (refs.edProgress && refs.edProgressFill && !refs.root.dataset.animProgress) {
+      refs.edProgress.hidden = false;
+      const pct = Math.min(0.94, 0.22 + ((Date.now() - t0) / 8000) * 0.72);
+      refs.edProgressFill.style.transform = `scaleX(${pct.toFixed(2)})`;
+    }
+  } else {
+    delete refs.status.dataset.callKey;
+    delete refs.status.dataset.baseTxt;
+    if (refs.edProgress && !refs.root.dataset.animProgress) refs.edProgress.hidden = true;
+    if (isErr) {
+      statusTxt = t('ui.bar.tunnel_error');
+      statusCls += ' err';
+    }
   }
   if (refs.status.className !== statusCls) refs.status.className = statusCls;
   if (refs.status.textContent !== statusTxt) refs.status.textContent = statusTxt;
+  if (refs.tilePlan) {
+    const pl = m && m.plan;
+    const hasPl = Boolean(pl && pl.hasPlan && Number(pl.totalSteps || 0) > 0);
+    refs.tilePlan.hidden = !hasPl;
+    if (hasPl) {
+      const done = Number(pl.doneSteps || 0), tot = Number(pl.totalSteps || 0);
+      refs.tilePlanTxt.textContent = `🗺 ${done}/${tot}`;
+      refs.tilePlanFill.style.width = `${Math.round((done / tot) * 100)}%`;
+      refs.tilePlan.title = (pl.nextStepTitle ? `${pl.nextStepTitle} — ` : '') + `${done}/${tot}`;
+    }
+  }
 
   // Pending access requests inline
   if (st.dirtyAccess || forceAll) {
@@ -6814,9 +7195,9 @@ function majTuileMulti(st, forceAll = false) {
   }
 
   // 3-tab Inspector (Preview / Activity / Changes)
-  if (st.apercuDirty || (forceAll && st.apercuBase && st.apercuPage && !st.apercuLoadedUrl)) {
+  if (st.apercuDirty || (forceAll && ((st.apercuCapture && st.apercuCapture.name) || (st.apercuBase && st.apercuPage && !st.apercuLoadedUrl)))) {
     st.apercuDirty = false;
-    chargerApercuTuileMulti(refs, st, !!st.apercuLoadedUrl);
+    chargerApercuTuileMulti(refs, st, !!(st.apercuLoadedUrl || (st.apercuCapture && st.apercuCapture.name)));
   }
   if (st.dirtyFeed || forceAll) {
     st.dirtyFeed = false;
@@ -7143,6 +7524,7 @@ function afficherMcp(m) {
     if ($('#barre-agents-pill')) $('#barre-agents-pill').hidden = true;
     if (instBarre) instBarre.hidden = true;
     sessPilules.hidden = true;
+    majPlanStudio(null);
     majConfortBadges(null);
     return;
   }
@@ -7489,6 +7871,7 @@ function afficherMcp(m) {
     $('#insp-chg-bar').hidden = activeChangesCount < 2;
   }
   majTitreFenetre();
+  majPlanStudio(m.plan);
   evaluerAlertesBlocage(m);
 
   const ulTaches = $('#mcp-taches');
@@ -10597,7 +10980,10 @@ async function rendrePanneauIntegrer() {
       const vcOpt = mkPrCb('ui.integrate.aistudio_vcursor_label', true);
       const asOpt = mkPrCb('ui.integrate.aistudio_autosubmit_label', true);
       const apOpt = mkPrCb('ui.integrate.aistudio_autopilot_label', true);
-      prRow2.append(vcOpt.lbl, asOpt.lbl, apOpt.lbl);
+      const autoMaxOpt = mkPrCb('ui.integrate.aistudio_automax_label', true);
+      const autoRetryOpt = mkPrCb('ui.integrate.aistudio_autoretry_label', true);
+      const autoWrapOpt = mkPrCb('ui.integrate.aistudio_autowrap_label', true);
+      prRow2.append(vcOpt.lbl, asOpt.lbl, apOpt.lbl, autoMaxOpt.lbl, autoRetryOpt.lbl, autoWrapOpt.lbl);
       presetBox.append(prTop, prRow1, prRow2);
 
       const saveBridgePresets = async () => {
@@ -10612,7 +10998,9 @@ async function rendrePanneauIntegrer() {
               virtualCursor: !!vcOpt.cb.checked,
               autoSubmitSeed: !!asOpt.cb.checked,
               autoPilot: !!apOpt.cb.checked,
-              dynamicThinking: !!apOpt.cb.checked,
+              autoMaxOutput: !!autoMaxOpt.cb.checked,
+              autoRetryErrors: !!autoRetryOpt.cb.checked,
+              autoWrapUpEnabled: !!autoWrapOpt.cb.checked,
             },
           });
           if (r && r.status) paintStatus(r.status);
@@ -10626,6 +11014,9 @@ async function rendrePanneauIntegrer() {
       vcOpt.cb.addEventListener('change', saveBridgePresets);
       asOpt.cb.addEventListener('change', saveBridgePresets);
       apOpt.cb.addEventListener('change', saveBridgePresets);
+      autoMaxOpt.cb.addEventListener('change', saveBridgePresets);
+      autoRetryOpt.cb.addEventListener('change', saveBridgePresets);
+      autoWrapOpt.cb.addEventListener('change', saveBridgePresets);
 
       // Power Suite live telemetry + Surfaces (Compare / Build / Live) + Multi-Tab Swarm controls
       const pwrBox = Object.assign(document.createElement('div'), { className: 'aistudio-power-box', hidden: true });
@@ -10633,6 +11024,9 @@ async function rendrePanneauIntegrer() {
       const pwrTitle = Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.aistudio_power_title') });
       const pwrTel = Object.assign(document.createElement('span'), { className: 'doux', textContent: '' });
       pwrTop.append(pwrTitle, pwrTel);
+      const pwrCtxTrack = Object.assign(document.createElement('div'), { className: 'aistudio-ctx-track', hidden: true });
+      const pwrCtxFill = Object.assign(document.createElement('span'), { className: 'aistudio-ctx-fill' });
+      pwrCtxTrack.append(pwrCtxFill);
       const pwrSurfs = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
       const mkSurfBtn = (surf, key) => {
         const b = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t(key) });
@@ -10650,7 +11044,9 @@ async function rendrePanneauIntegrer() {
         mkSurfBtn('gemini', 'ui.integrate.aistudio_open_gemini'),
         mkSurfBtn('compare', 'ui.integrate.aistudio_open_compare'),
         mkSurfBtn('build', 'ui.integrate.aistudio_open_build'),
-        mkSurfBtn('live', 'ui.integrate.aistudio_open_live')
+        mkSurfBtn('live', 'ui.integrate.aistudio_open_live'),
+        mkSurfBtn('speech', 'ui.integrate.aistudio_open_speech'),
+        mkSurfBtn('agents', 'ui.integrate.aistudio_open_agents')
       );
       const swRow = Object.assign(document.createElement('div'), { className: 'aistudio-swarm-box' });
       const swTa = Object.assign(document.createElement('textarea'), {
@@ -10670,7 +11066,7 @@ async function rendrePanneauIntegrer() {
       swCtrl.append(swWtLbl, swCmpLbl, bSwarmGo, bSwarmStop);
       const swList = Object.assign(document.createElement('div'), { className: 'doux aistudio-win-note', hidden: true });
       swRow.append(swTa, swCtrl, swList);
-      pwrBox.append(pwrTop, pwrSurfs, swRow);
+      pwrBox.append(pwrTop, pwrCtxTrack, pwrSurfs, swRow);
 
       bSwarmGo.addEventListener('click', async () => {
         const tasks = swTa.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
@@ -10985,6 +11381,9 @@ async function rendrePanneauIntegrer() {
           if (typeof bs.virtualCursor === 'boolean' && document.activeElement !== vcOpt.cb) vcOpt.cb.checked = bs.virtualCursor;
           if (typeof bs.autoSubmitSeed === 'boolean' && document.activeElement !== asOpt.cb) asOpt.cb.checked = bs.autoSubmitSeed;
           if (typeof bs.autoPilot === 'boolean' && document.activeElement !== apOpt.cb) apOpt.cb.checked = bs.autoPilot;
+          if (typeof bs.autoMaxOutput === 'boolean' && document.activeElement !== autoMaxOpt.cb) autoMaxOpt.cb.checked = bs.autoMaxOutput;
+          if (typeof bs.autoRetryErrors === 'boolean' && document.activeElement !== autoRetryOpt.cb) autoRetryOpt.cb.checked = bs.autoRetryErrors;
+          if (typeof bs.autoWrapUpEnabled === 'boolean' && document.activeElement !== autoWrapOpt.cb) autoWrapOpt.cb.checked = bs.autoWrapUpEnabled;
         }
       };
 
@@ -11002,6 +11401,11 @@ async function rendrePanneauIntegrer() {
           pwrTel.textContent = used > 0
             ? `${used.toLocaleString()} / ${Math.round(win / 1000)}k (${pct}%)${tel.finishReason ? ' · ' + tel.finishReason : ''}`
             : t('ui.integrate.aistudio_tel_idle');
+          pwrCtxTrack.hidden = used <= 0;
+          if (used > 0) {
+            pwrCtxFill.style.width = `${Math.min(100, pct)}%`;
+            pwrCtxFill.className = 'aistudio-ctx-fill' + (pct >= 80 ? ' crit' : pct >= 60 ? ' warn' : '');
+          }
           const workers = Array.isArray(st.swarmWorkers) ? st.swarmWorkers : [];
           bSwarmStop.hidden = workers.length === 0;
           swList.hidden = workers.length === 0;

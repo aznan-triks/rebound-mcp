@@ -12,13 +12,62 @@
 
   // ---- 1. Agent Run-Settings Profiles & Dynamic Thinking ----
 
+  const SAFE_MODEL_FALLBACK_CHAIN = [
+    'gemini 4 neon',
+    'gemini 4 hydrogen',
+    'gemini 3.8 flash',
+  ];
+
+  function isMediaOnlyModelName(name) {
+    const low = String(name || '').trim().toLowerCase();
+    if (!low) return false;
+    return /(nano[\s-]?banana|flash[\s-]?image|pro[\s-]?image|imagen|lyria|veo|omni|tts|transcribe|genie)/i.test(low);
+  }
+
+  function isPaidModelLabel(text) {
+    const low = String(text || '').trim().toLowerCase();
+    if (!low) return false;
+    return /\b(paid|billing|upgrade|ultra)\b/i.test(low) ||
+      /gemini\s*4\s*carbon|genie\s*4|antigravity\s*agent/i.test(low);
+  }
+
+  function recommendedMediaResolutionForFiles(items) {
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) return '';
+    let hasImage = false;
+    let hasDoc = false;
+    let hasVideo = false;
+    for (const it of list) {
+      const mime = String((it && it.mimeType) || '').toLowerCase();
+      const fname = String((it && (it.filename || it.path)) || '').toLowerCase();
+      if (mime.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(fname)) {
+        hasImage = true;
+      } else if (mime.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi)$/i.test(fname)) {
+        hasVideo = true;
+      } else if (
+        mime === 'application/pdf' ||
+        mime.includes('wordprocessingml') ||
+        mime.includes('spreadsheetml') ||
+        mime.includes('presentationml') ||
+        mime.includes('opendocument') ||
+        /\.(pdf|docx?|pptx?|xlsx?|od[tps])$/i.test(fname)
+      ) {
+        hasDoc = true;
+      }
+    }
+    if (hasImage) return 'high';
+    if (hasDoc) return 'medium';
+    if (hasVideo) return 'low';
+    return '';
+  }
+
   const AGENT_PROFILES = {
     architect: {
       id: 'architect',
       label: 'Architect / Research',
       short: 'Architect',
-      description: 'Pro model, High thinking (24k), Max output (65k), temp 0.4, Google Search & URL Context ON for deep planning and docs.',
-      modelHints: ['gemini 3 pro', 'gemini 2.5 pro', '3 pro', '2.5 pro', 'pro', 'thinking'],
+      description: 'Gemini 4 Neon / Hydrogen, High thinking, Max output (65k), temp 0.4, Google Search & URL Context ON for deep planning and docs.',
+      modelHints: ['gemini 4 neon', 'gemini 4 hydrogen', 'gemini 3.8 flash', 'neon', 'hydrogen', '3 pro', 'pro'],
       thinking: 'high',
       thinkingBudget: 24576,
       maxOutputTokens: 65536,
@@ -32,8 +81,8 @@
       id: 'deep_code',
       label: 'Deep Code / Refactor',
       short: 'Deep Code',
-      description: 'Pro model, High thinking (20k), Max output (65k), low temp 0.15, web tools OFF for large reliable multi-file batches.',
-      modelHints: ['gemini 3 pro', 'gemini 2.5 pro', '3 pro', '2.5 pro', 'pro'],
+      description: 'Gemini 4 Neon / Hydrogen, High thinking, Max output (65k), low temp 0.15, web tools OFF for reliable multi-file batches.',
+      modelHints: ['gemini 4 neon', 'gemini 4 hydrogen', 'neon', 'hydrogen', '3 pro', 'pro'],
       thinking: 'high',
       thinkingBudget: 20480,
       maxOutputTokens: 65536,
@@ -47,11 +96,11 @@
       id: 'fast_exec',
       label: 'Fast Execution',
       short: 'Fast Exec',
-      description: 'Flash model, Low thinking (2k), 16k output, temp 0.1, web tools OFF for rapid targeted edits.',
-      modelHints: ['gemini 2.5 flash', 'gemini 3 flash', '2.5 flash', 'flash', 'lite'],
+      description: 'Gemini 4 Hydrogen / 3.8 Flash, Low thinking (fast & cache-friendly), full 65k output cap (never truncates thinking), temp 0.1.',
+      modelHints: ['gemini 4 hydrogen', 'gemini 3.8 flash', 'hydrogen', '3.8 flash', 'flash', 'lite'],
       thinking: 'low',
       thinkingBudget: 2048,
-      maxOutputTokens: 16384,
+      maxOutputTokens: 65536,
       temperature: 0.1,
       googleSearch: false,
       urlContext: false,
@@ -60,12 +109,12 @@
     },
     debug_audit: {
       id: 'debug_audit',
-      label: 'Debug / Audit',
+      label: 'Debug / Audit (XHigh)',
       short: 'Debug / Audit',
-      description: 'Pro model, High thinking (16k), Max output (65k), temp 0.1, Search & Code Execution ON for root-cause debugging.',
-      modelHints: ['gemini 3 pro', 'gemini 2.5 pro', '3 pro', '2.5 pro', 'pro', 'flash'],
-      thinking: 'high',
-      thinkingBudget: 16384,
+      description: 'Gemini 4 Neon / Hydrogen, Extra High thinking (xhigh), Max output (65k), temp 0.1, Search & Code Execution ON for root-cause debugging.',
+      modelHints: ['gemini 4 neon', 'gemini 4 hydrogen', 'neon', 'hydrogen', 'pro', 'flash'],
+      thinking: 'xhigh',
+      thinkingBudget: 32768,
       maxOutputTokens: 65536,
       temperature: 0.1,
       googleSearch: true,
@@ -75,18 +124,34 @@
     },
     multimodal: {
       id: 'multimodal',
-      label: 'Multimodal Debug (Video/Audio/UI)',
+      label: 'Multimodal Debug (Video/Audio/UI/Docs)',
       short: 'Multimodal',
-      description: 'Pro model, Medium thinking (12k), 32k output, temp 0.3 for screenshots, H.264 Studio videos, audio, and PDFs.',
-      modelHints: ['gemini 3 pro', 'gemini 2.5 pro', '3 pro', '2.5 pro', 'pro', 'flash'],
-      thinking: 'medium',
-      thinkingBudget: 12288,
-      maxOutputTokens: 32768,
+      description: 'Gemini 4 Neon / Hydrogen, High thinking, Max output (65k), High media resolution, temp 0.3 for screenshots, H.264 Studio videos, audio, PDF & Office docs.',
+      modelHints: ['gemini 4 neon', 'gemini 4 hydrogen', 'neon', 'hydrogen', 'pro', 'flash'],
+      thinking: 'high',
+      thinkingBudget: 16384,
+      maxOutputTokens: 65536,
+      mediaResolution: 'high',
       temperature: 0.3,
       googleSearch: false,
       urlContext: false,
       codeExecution: false,
       functionCalling: true,
+    },
+    image_gen: {
+      id: 'image_gen',
+      label: 'Image Studio (Nano Banana 3)',
+      short: 'Image Gen',
+      description: 'Nano Banana 3 / 2.1 for RGBA PNG generation, editing, layer decomposition, 2K/4K/8K upscaling, and editable SVG layering (omits maxOutputTokens per Gemini spec).',
+      modelHints: ['nano banana 3', 'nano banana 2.1', 'nano banana pro', 'nano banana 2', 'nano banana'],
+      thinking: 'medium',
+      thinkingBudget: 8192,
+      maxOutputTokens: null,
+      temperature: null,
+      googleSearch: false,
+      urlContext: false,
+      codeExecution: false,
+      functionCalling: false,
     },
   };
 
@@ -94,6 +159,8 @@
     analyst: 'debug_audit',
     code: 'deep_code',
     debug: 'debug_audit',
+    image: 'image_gen',
+    nano_banana: 'image_gen',
   };
 
   function normalizeCustomProfiles(customProfiles) {
@@ -116,17 +183,20 @@
         modelHints: Array.isArray(raw.modelHints)
           ? raw.modelHints.map(String).filter(Boolean)
           : (typeof raw.model === 'string' && raw.model.trim() ? [raw.model.trim()] : []),
-        thinking: ['off', 'low', 'medium', 'high'].includes(String(raw.thinking || '').toLowerCase())
+        thinking: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(String(raw.thinking || '').toLowerCase())
           ? String(raw.thinking).toLowerCase()
           : 'medium',
         thinkingBudget: typeof raw.thinkingBudget === 'number' ? raw.thinkingBudget : 10240,
-        maxOutputTokens: raw.maxOutputTokens === 'max'
-          ? 'max'
-          : (typeof raw.maxOutputTokens === 'number' ? raw.maxOutputTokens : 65536),
+        maxOutputTokens: raw.maxOutputTokens === null
+          ? null
+          : (raw.maxOutputTokens === 'max'
+            ? 'max'
+            : (typeof raw.maxOutputTokens === 'number' ? raw.maxOutputTokens : 65536)),
         temperature: typeof raw.temperature === 'number' ? raw.temperature : null,
         topP: typeof raw.topP === 'number' ? raw.topP : null,
         mediaResolution: typeof raw.mediaResolution === 'string' ? raw.mediaResolution : '',
         googleSearch: typeof raw.googleSearch === 'boolean' ? raw.googleSearch : null,
+        googleMaps: typeof raw.googleMaps === 'boolean' ? raw.googleMaps : null,
         urlContext: typeof raw.urlContext === 'boolean' ? raw.urlContext : null,
         codeExecution: typeof raw.codeExecution === 'boolean' ? raw.codeExecution : null,
         functionCalling: typeof raw.functionCalling === 'boolean' ? raw.functionCalling : null,
@@ -587,6 +657,8 @@
   function detectAiStudioSurface(urlStr) {
     const u = String(urlStr || '').toLowerCase();
     if (u.includes('/live')) return 'live';
+    if (u.includes('/generate-speech')) return 'speech';
+    if (u.includes('/agent-dashboard')) return 'agents';
     if (u.includes('/apps') || u.includes('/build')) return 'build';
     if (u.includes('compare=true') || u.includes('/compare')) return 'compare';
     return 'chat';
@@ -651,7 +723,7 @@
     return lines.join('\n');
   }
 
-  // ---- 7. Browser DOM Automation Helpers (Human-like CDP + Virtual Cursor, Run Settings, Native FC, Telemetry) ----
+  // ---- 7. Browser DOM Automation Helpers (Human-like CDP + Virtual Cursor, Run Settings, Native FC, Telemetry, Transient Retry, Media Extraction) ----
 
   let humanActor = null; // optional async ({ type, ... }) => resp (injected by content.js over CDP)
   let showVirtualCursorPref = true;
@@ -667,6 +739,37 @@
     showVirtualCursorPref = Boolean(enabled);
   }
 
+  function bgSleep(ms) {
+    const wait = Math.max(0, Number(ms) || 0);
+    if (
+      wait > 0 &&
+      typeof document !== 'undefined' &&
+      document.hidden &&
+      typeof humanActor === 'function'
+    ) {
+      return new Promise(resolve => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(fallback);
+          resolve();
+        };
+        const fallback = setTimeout(finish, wait + 1500);
+        Promise.resolve(humanActor({ type: 'SLEEP_MS', ms: wait }))
+          .then(finish, finish);
+      });
+    }
+    return new Promise(resolve => setTimeout(resolve, wait));
+  }
+
+  function canShowVirtualCursor() {
+    if (!showVirtualCursorPref) return false;
+    // Never draw the overlay cursor on top of another active window when this AI Studio tab is in the background.
+    if (typeof document !== 'undefined' && document.hidden) return false;
+    return true;
+  }
+
   function computeElementPoint(el) {
     if (!el || typeof el.getBoundingClientRect !== 'function') return null;
     const rect = el.getBoundingClientRect();
@@ -676,10 +779,11 @@
     let screenX = null;
     let screenY = null;
     if (typeof window !== 'undefined' && typeof window.screenX === 'number' && typeof window.screenY === 'number') {
+      const dpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0) ? window.devicePixelRatio : 1;
       const chromeX = Math.max(0, Math.round(((window.outerWidth || window.innerWidth || 0) - (window.innerWidth || 0)) / 2));
       const chromeY = Math.max(0, Math.round((window.outerHeight || window.innerHeight || 0) - (window.innerHeight || 0)));
-      screenX = Math.round(window.screenX + chromeX + x);
-      screenY = Math.round(window.screenY + chromeY + y);
+      screenX = Math.round((window.screenX + chromeX + x) * dpr);
+      screenY = Math.round((window.screenY + chromeY + y) * dpr);
     }
     return { x, y, screenX, screenY, width: rect.width, height: rect.height };
   }
@@ -701,7 +805,7 @@
           y: pt.y,
           button: (opts && opts.button) || 'left',
           clickCount: (opts && opts.clickCount) || 1,
-          showCursor: showVirtualCursorPref && !(opts && opts.silentCursor),
+          showCursor: canShowVirtualCursor() && !(opts && opts.silentCursor),
           screenX: pt.screenX,
           screenY: pt.screenY,
         });
@@ -763,7 +867,7 @@
           y: vy,
           deltaX: dx,
           deltaY: dy,
-          showCursor: showVirtualCursorPref,
+          showCursor: canShowVirtualCursor(),
           screenX: pt ? pt.screenX : null,
           screenY: pt ? pt.screenY : null,
         });
@@ -826,7 +930,7 @@
     if (!found) return { found: false, changed: false };
     if (found.checked !== Boolean(desired)) {
       await humanClick(found.el);
-      await new Promise(r => setTimeout(r, 90));
+      await bgSleep(90);
       const after = findRunSettingsToggle(doc, regex);
       if (after && after.checked !== Boolean(desired)) {
         after.el.click();
@@ -851,7 +955,7 @@
       });
     if (trigger) {
       await humanClick(trigger);
-      await new Promise(r => setTimeout(r, 220));
+      await bgSleep(220);
     }
     return Boolean(findRunSettingsToggle(root, /grounding with google search|google search|function calling|code execution/i));
   }
@@ -902,7 +1006,7 @@
     });
     if (btn) {
       await humanClick(btn);
-      await new Promise(r => setTimeout(r, 260));
+      await bgSleep(260);
     }
     return hasControls();
   }
@@ -939,7 +1043,7 @@
       });
     if (trigger) {
       await humanClick(trigger);
-      await new Promise(r => setTimeout(r, 240));
+      await bgSleep(240);
     }
     return Boolean(findOutputLengthInput(root));
   }
@@ -973,8 +1077,10 @@
 
   async function setMediaResolutionDom(doc, desiredRes) {
     const root = doc || document;
-    const target = String(desiredRes || '').trim().toLowerCase();
-    if (!['low', 'medium', 'high'].includes(target)) return { found: false, value: '' };
+    const rawTarget = String(desiredRes || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+    const target = rawTarget === 'ultrahigh' ? 'ultra_high' : rawTarget;
+    if (!['low', 'medium', 'high', 'ultra_high'].includes(target)) return { found: false, value: '' };
+    const matchNeedle = target === 'ultra_high' ? /ultra[\s_-]*high/i : new RegExp(`\\b${target}\\b`, 'i');
     await ensureRunSettingsPanelOpen(root);
     await ensureAdvancedSettingsOpen(root);
     const scope = findRunSettingsPanel(root) || root;
@@ -985,23 +1091,109 @@
     });
     if (!sel) return { found: false, value: '' };
     if (sel.tagName === 'SELECT') {
-      const opt = [...sel.options].find(o => o.value.toLowerCase().includes(target) || (o.textContent || '').toLowerCase().includes(target));
+      const opt = [...sel.options].find(o => matchNeedle.test(o.value) || matchNeedle.test(o.textContent || ''));
       if (!opt) return { found: true, value: '' };
       sel.value = opt.value;
       sel.dispatchEvent(new Event('change', { bubbles: true }));
       return { found: true, value: target };
     }
     await humanClick(sel);
-    await new Promise(r => setTimeout(r, 180));
+    await bgSleep(180);
     const opts = [...root.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"]')].filter(isVisible);
-    const hit = opts.find(o => (o.textContent || '').trim().toLowerCase().includes(target));
+    const hit = opts.find(o => matchNeedle.test((o.textContent || '').trim()));
     if (hit) {
       await humanClick(hit);
-      await new Promise(r => setTimeout(r, 120));
+      await bgSleep(120);
       return { found: true, value: target };
     }
     await humanPressKey('Escape');
     return { found: true, value: '' };
+  }
+
+  async function setSelectSettingDom(doc, labelRegex, targetText) {
+    const root = doc || document;
+    const needle = String(targetText || '').trim().toLowerCase();
+    if (!needle) return { found: false, value: '' };
+    await ensureRunSettingsPanelOpen(root);
+    const scope = findRunSettingsPanel(root) || root;
+    const sel = [...scope.querySelectorAll('mat-select, select')].find(el => {
+      if (el.closest('#rebound-aistudio-host') || !isVisible(el)) return false;
+      const ctx = `${el.getAttribute('aria-label') || ''} ${(el.closest('.settings-item, .setting-row, div')?.textContent || '')}`;
+      return labelRegex.test(ctx);
+    });
+    if (sel) {
+      if (sel.tagName === 'SELECT') {
+        const opt = [...sel.options].find(o => o.value.toLowerCase().includes(needle) || (o.textContent || '').toLowerCase().includes(needle));
+        if (!opt) return { found: true, value: '' };
+        sel.value = opt.value;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return { found: true, value: targetText };
+      }
+      await humanClick(sel);
+      await bgSleep(180);
+      const opts = [...root.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"]')].filter(isVisible);
+      const hit = opts.find(o => (o.textContent || '').trim().toLowerCase().includes(needle));
+      if (hit) {
+        await humanClick(hit);
+        await bgSleep(120);
+        return { found: true, value: targetText };
+      }
+      await humanPressKey('Escape');
+      return { found: true, value: '' };
+    }
+    // Chip / toggle-button fallback (e.g. Aspect Ratio / Resolution pills on Nano Banana)
+    const btnHit = [...scope.querySelectorAll('button:not([disabled]), [role="radio"], [role="option"]')].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el)).find(el => {
+      const txt = `${el.getAttribute('aria-label') || ''} ${(el.textContent || '')}`.replace(/\s+/g, ' ').trim().toLowerCase();
+      return txt === needle || txt.includes(needle);
+    });
+    if (btnHit) {
+      await humanClick(btnHit);
+      await bgSleep(120);
+      return { found: true, value: targetText };
+    }
+    return { found: false, value: '' };
+  }
+
+  async function setStructuredOutputSchemaDom(doc, schemaInput) {
+    const root = doc || document;
+    const schemaStr = typeof schemaInput === 'string'
+      ? schemaInput.trim()
+      : (schemaInput && typeof schemaInput === 'object' ? JSON.stringify(schemaInput, null, 2) : '');
+    if (!schemaStr) return { ok: false, error: 'Empty structured output schema' };
+    await ensureRunSettingsPanelOpen(root);
+    await ensureToolsSectionOpen(root);
+    await setToggleStateHuman(root, /structured\s*output|sortie\s*structur/i, true);
+    await bgSleep(200);
+    const scope = findRunSettingsPanel(root) || root;
+    const editBtn = [...scope.querySelectorAll('button:not([disabled])')].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el)).find(b => {
+      const txt = `${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`;
+      const rowTxt = (b.closest('.settings-item, .tool-row, div')?.textContent || '');
+      return /\b(edit|schema|modifier)\b/i.test(txt) && /structured|structur/i.test(txt + ' ' + rowTxt);
+    });
+    if (editBtn) {
+      await humanClick(editBtn);
+      await bgSleep(320);
+    }
+    const editor = root.querySelector('mat-dialog-container textarea, [class*="structured-output"] textarea, .monaco-editor textarea');
+    if (!editor || !isVisible(editor)) {
+      return { ok: false, error: 'Structured output schema editor not found' };
+    }
+    const proto = typeof window !== 'undefined' && window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype;
+    const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+    if (desc && desc.set) desc.set.call(editor, schemaStr);
+    else editor.value = schemaStr;
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+    editor.dispatchEvent(new Event('change', { bubbles: true }));
+    await bgSleep(160);
+    const saveBtn = [...root.querySelectorAll('mat-dialog-container button:not([disabled])')].filter(isVisible).find(b => {
+      const txt = `${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`;
+      return /\b(save|apply|done|enregistrer)\b/i.test(txt);
+    });
+    if (saveBtn) {
+      await humanClick(saveBtn);
+      await bgSleep(200);
+    }
+    return { ok: true, saved: Boolean(saveBtn) };
   }
 
   async function addStopSequencesDom(doc, sequences) {
@@ -1020,10 +1212,8 @@
     const added = [];
     for (const seq of list) {
       setNativeInputElValue(inp, seq);
-      if (typeof KeyboardEvent === 'function') {
-        inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
-      }
-      await new Promise(r => setTimeout(r, 80));
+      await humanPressKey('Enter');
+      await bgSleep(80);
       added.push(seq);
     }
     return { found: true, added };
@@ -1076,35 +1266,44 @@
     const root = doc || document;
     await ensureRunSettingsPanelOpen(root);
     const trigger = findModelSelectorTrigger(root);
-    if (!trigger) return { ok: false, activeModel: '', models: [] };
+    if (!trigger) return { ok: false, activeModel: '', models: [], detailed: [] };
     const activeModel = `${trigger.textContent || trigger.getAttribute('aria-label') || ''}`.replace(/\s+/g, ' ').trim().slice(0, 80);
     await humanClick(trigger);
-    await new Promise(r => setTimeout(r, 260));
+    await bgSleep(260);
     const opts = [...root.querySelectorAll(
       '.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane button, mat-dialog-container [role="option"], mat-dialog-container button'
     )].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el));
     const seen = new Set();
     const models = [];
+    const detailed = [];
     for (const o of opts) {
       const txt = (o.textContent || '').replace(/\s+/g, ' ').trim();
-      if (!txt || txt.length < 3 || txt.length > 140) continue;
+      if (!txt || txt.length < 3 || txt.length > 160) continue;
       if (/^(close|cancel|learn more|pricing|compare|all|featured|new|experimental|free|paid)$/i.test(txt)) continue;
-      if (!/(gemini|gemma|learnlm|flash|pro|nano|ultra)/i.test(txt)) continue;
+      if (!/(gemini|gemma|learnlm|flash|pro|nano|ultra|neon|hydrogen|argon|carbon|decision|lyria|veo|omni|tts|transcribe|live|deep\s*research|genie)/i.test(txt)) continue;
       const key = txt.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      models.push(txt.slice(0, 90));
+      const label = txt.slice(0, 96);
+      models.push(label);
+      detailed.push({
+        name: label,
+        paid: isPaidModelLabel(txt),
+        mediaOnly: isMediaOnlyModelName(txt),
+      });
     }
     await humanPressKey('Escape');
-    await new Promise(r => setTimeout(r, 120));
-    return { ok: true, activeModel, models };
+    await bgSleep(120);
+    return { ok: true, activeModel, models, detailed };
   }
 
-  async function selectModelDom(doc, modelHints) {
+  async function selectModelDom(doc, modelHints, opts) {
     const root = doc || document;
+    const allowPaid = Boolean(opts && opts.allowPaid);
     const hints = Array.isArray(modelHints) ? modelHints.map(h => String(h || '').trim().toLowerCase()).filter(Boolean) : [];
     if (!hints.length) return { found: false, changed: false, model: '' };
 
+    await ensureRunSettingsPanelOpen(root);
     const trigger = findModelSelectorTrigger(root);
     if (!trigger) return { found: false, changed: false, model: '' };
 
@@ -1116,17 +1315,21 @@
     }
 
     await humanClick(trigger);
-    await new Promise(r => setTimeout(r, 260));
-    const opts = [...root.querySelectorAll(
+    await bgSleep(260);
+    const menuOpts = [...root.querySelectorAll(
       '.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane button, mat-dialog-container [role="option"], mat-dialog-container button'
     )].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el));
 
     let chosen = null;
     for (const hint of hints) {
-      chosen = opts.find(o => {
+      const explicitPaid = /carbon|genie|antigravity/.test(hint);
+      const explicitMedia = /nano|banana|imagen|veo|lyria|tts|omni|live|embedding|transcribe/.test(hint);
+      chosen = menuOpts.find(o => {
         const txt = (o.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-        if (!txt || txt.length > 160) return false;
-        if (/paid|billing|deprecated|imagen|veo|lyria|tts|embedding|live/i.test(txt) && !hint.includes('imagen') && !hint.includes('veo') && !hint.includes('live')) return false;
+        if (!txt || txt.length > 180) return false;
+        if (!allowPaid && !explicitPaid && isPaidModelLabel(txt)) return false;
+        if (/deprecated|embedding/i.test(txt) && !hint.includes('embedding')) return false;
+        if (!explicitMedia && /(imagen|veo|lyria|tts|live|omni|nano\s*banana)/i.test(txt)) return false;
         return txt.includes(hint);
       });
       if (chosen) break;
@@ -1135,23 +1338,59 @@
     if (chosen) {
       const label = (chosen.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
       await humanClick(chosen);
-      await new Promise(r => setTimeout(r, 180));
+      await bgSleep(180);
       return { found: true, changed: true, model: label };
     }
     await humanPressKey('Escape');
-    return { found: true, changed: false, model: curText.slice(0, 80) };
+    await bgSleep(100);
+    // Crucial fix: return found: false when NO requested model matched any available option!
+    return { found: false, changed: false, model: curText.slice(0, 80) };
+  }
+
+  function normalizeThinkingLevelName(raw) {
+    const s = String(raw || '').trim().toLowerCase().replace(/[\s_-]+/g, '');
+    if (!s) return 'medium';
+    if (s === 'off' || s === 'none' || s === 'disabled') return 'off';
+    if (s === 'minimal' || s === 'min') return 'minimal';
+    if (s === 'low') return 'low';
+    if (s === 'medium' || s === 'med') return 'medium';
+    if (s === 'xhigh' || s === 'extrahigh' || s === 'max' || s === 'highest') return 'xhigh';
+    if (s === 'high') return 'high';
+    return 'medium';
+  }
+
+  function thinkingOptionMatches(optionText, targetLvl) {
+    const low = String(optionText || '').trim().toLowerCase();
+    if (!low) return false;
+    if (targetLvl === 'xhigh') {
+      return /\b(x[\s-]*high|extra[\s-]*high)\b/i.test(low);
+    }
+    if (targetLvl === 'high') {
+      return /\bhigh\b|\b[e\u00e9]lev[e\u00e9]/i.test(low) && !/\b(x[\s-]*high|extra[\s-]*high)\b/i.test(low);
+    }
+    if (targetLvl === 'minimal') {
+      return /\bminimal\b|\bmin\b/i.test(low);
+    }
+    if (targetLvl === 'low') {
+      return /\blow\b|\bfaible\b|\bbas\b/i.test(low);
+    }
+    if (targetLvl === 'medium') {
+      return /\bmedium\b|\bmoyen/i.test(low);
+    }
+    return low.includes(targetLvl);
   }
 
   /**
-   * Isolated Thinking-only DOM updater used by Dynamic Thinking so tool toggles (Search/URL/Code Exec)
-   * are NEVER overwritten mid-session.
+   * Isolated Thinking-only DOM updater (opens Run Settings if needed, uses humanClick/humanPressKey,
+   * and supports off | minimal | low | medium | high | xhigh).
    */
   async function applyThinkingDom(doc, level, budget) {
     const root = doc || document;
+    await ensureRunSettingsPanelOpen(root);
     const applied = [];
-    const targetLvl = String(level || 'medium').toLowerCase();
+    const targetLvl = normalizeThinkingLevelName(level);
 
-    const toggleRes = setToggleState(root, /\bthinking\b/i, targetLvl !== 'off');
+    const toggleRes = await setToggleStateHuman(root, /\bthinking\b/i, targetLvl !== 'off');
     if (toggleRes.found) {
       applied.push(`Thinking: ${targetLvl !== 'off' ? 'ON' : 'OFF'}`);
     }
@@ -1159,7 +1398,7 @@
     const slider = [...root.querySelectorAll('input[type="range"], input[type="number"], mat-slider input')].find(el => {
       if (el.closest('#rebound-aistudio-host') || !isVisible(el)) return false;
       const ctx = `${el.getAttribute('aria-label') || ''} ${(el.closest('.settings-item, .setting-row, div')?.textContent || '')}`;
-      return /thinking.*budget|budget.*thinking|\bthinking\b/i.test(ctx) && !/output\s*length|temperature/i.test(ctx);
+      return /thinking.*budget|budget.*thinking|\bthinking\b/i.test(ctx) && !/output\s*length|temperature|top[\s-]?p/i.test(ctx);
     });
     if (slider && typeof budget === 'number' && targetLvl !== 'off') {
       const clamped = clampSettingValue(budget, Number(slider.min || 0), Number(slider.max || 32768), 32768);
@@ -1170,32 +1409,56 @@
     const thinkSel = [...root.querySelectorAll('mat-select, select')].find(el => {
       if (el.closest('#rebound-aistudio-host') || !isVisible(el)) return false;
       const ctx = `${el.getAttribute('aria-label') || ''} ${(el.closest('.settings-item, .setting-row, div')?.textContent || '')}`;
-      return /thinking\s*level/i.test(ctx);
+      return /thinking\s*level|niveau\s*de\s*r[e\u00e9]flexion/i.test(ctx);
     });
     if (thinkSel && targetLvl !== 'off') {
       if (thinkSel.tagName === 'SELECT') {
-        const opt = [...thinkSel.options].find(o => o.value.toLowerCase().includes(targetLvl) || o.textContent.toLowerCase().includes(targetLvl));
+        const opt = [...thinkSel.options].find(o => thinkingOptionMatches(o.value, targetLvl) || thinkingOptionMatches(o.textContent, targetLvl));
         if (opt) {
           thinkSel.value = opt.value;
           thinkSel.dispatchEvent(new Event('change', { bubbles: true }));
           applied.push(`Thinking level: ${targetLvl}`);
         }
       } else {
-        thinkSel.click();
-        await new Promise(r => setTimeout(r, 180));
+        await humanClick(thinkSel);
+        await bgSleep(180);
         const matOpts = [...root.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"]')].filter(isVisible);
-        const hit = matOpts.find(o => (o.textContent || '').trim().toLowerCase().includes(targetLvl));
+        const hit = matOpts.find(o => thinkingOptionMatches(o.textContent, targetLvl));
         if (hit) {
-          hit.click();
-          await new Promise(r => setTimeout(r, 120));
+          await humanClick(hit);
+          await bgSleep(120);
           applied.push(`Thinking level: ${targetLvl}`);
-        } else if (typeof KeyboardEvent === 'function') {
-          root.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        } else {
+          await humanPressKey('Escape');
+          await bgSleep(80);
         }
       }
     }
 
     return { ok: applied.length > 0, level: targetLvl, applied };
+  }
+
+  function readThinkingLevelDom(doc) {
+    const root = doc || document;
+    const scope = findRunSettingsPanel(root) || root;
+    const thinkSel = [...scope.querySelectorAll('mat-select, select')].find(el => {
+      if (el.closest('#rebound-aistudio-host') || !isVisible(el)) return false;
+      const ctx = `${el.getAttribute('aria-label') || ''} ${(el.closest('.settings-item, .setting-row, div')?.textContent || '')}`;
+      return /thinking\s*level|niveau\s*de\s*r[e\u00e9]flexion/i.test(ctx);
+    });
+    if (!thinkSel) return '';
+    const raw = thinkSel.tagName === 'SELECT'
+      ? (thinkSel.value || (thinkSel.options && thinkSel.selectedIndex >= 0 ? thinkSel.options[thinkSel.selectedIndex].textContent : ''))
+      : (thinkSel.textContent || '');
+    const txt = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!txt) return '';
+    if (/\b(x[\s-]*high|extra[\s-]*high)\b/i.test(txt)) return 'xhigh';
+    if (/\bhigh\b|\b[e\u00e9]lev[e\u00e9]/i.test(txt)) return 'high';
+    if (/\bmedium\b|\bmoyen/i.test(txt)) return 'medium';
+    if (/\blow\b|\bfaible\b|\bbas\b/i.test(txt)) return 'low';
+    if (/\bminimal\b|\bmin\b/i.test(txt)) return 'minimal';
+    if (/\boff\b|\bnone\b/i.test(txt)) return 'off';
+    return '';
   }
 
   function readToggleState(doc, regex) {
@@ -1245,12 +1508,14 @@
 
     const tools = {
       googleSearch: readToggleState(root, /grounding with google search|google search/i),
+      googleMaps: readToggleState(root, /grounding with google maps|google maps/i),
       urlContext: readToggleState(root, /url context|browse the url/i),
       codeExecution: readToggleState(root, /code execution/i),
       functionCalling: readToggleState(root, /function calling/i),
       structuredOutput: readToggleState(root, /structured\s*output|sortie\s*structur/i),
       thinking: readToggleState(root, /\bthinking\b/i),
     };
+    const domThinking = readThinkingLevelDom(root);
 
     const domTok = readDomTokenCount(root);
     const totalTokens = Number(ext.totalTokens || 0) || (domTok ? domTok.totalTokens : 0);
@@ -1261,7 +1526,7 @@
       surface: detectAiStudioSurface(typeof location !== 'undefined' ? location.href : ''),
       model: model || 'unknown',
       profile: ext.activeProfileId || '',
-      thinkingLevel: ext.currentThinkingLevel || 'medium',
+      thinkingLevel: domThinking || ext.currentThinkingLevel || 'high',
       temperature,
       topP,
       mediaResolution,
@@ -1302,14 +1567,15 @@
       }
     }
 
-    const wantsAnyTool = ['googleSearch', 'urlContext', 'codeExecution', 'functionCalling', 'structuredOutput']
-      .some(k => typeof p[k] === 'boolean');
+    const wantsAnyTool = ['googleSearch', 'googleMaps', 'urlContext', 'codeExecution', 'functionCalling', 'structuredOutput']
+      .some(k => typeof p[k] === 'boolean') || Boolean(p.structuredOutputSchema);
     if (wantsAnyTool) {
       await ensureToolsSectionOpen(root);
     }
 
     const toolSpecs = [
       ['googleSearch', 'Google Search', /grounding with google search|google search/i],
+      ['googleMaps', 'Google Maps', /grounding with google maps|google maps/i],
       ['urlContext', 'URL Context', /url context|browse the url/i],
       ['codeExecution', 'Code Execution', /code execution/i],
       ['functionCalling', 'Function Calling', /function calling/i],
@@ -1323,10 +1589,16 @@
       }
     }
 
+    if (p.structuredOutputSchema) {
+      const sRes = await setStructuredOutputSchemaDom(root, p.structuredOutputSchema);
+      if (sRes.ok) applied.push('Structured Output schema');
+      else skipped.push('Structured Output schema');
+    }
+
     let nextThinking = '';
     if (p.thinking != null || typeof p.thinkingBudget === 'number') {
-      const lvl = p.thinking != null ? String(p.thinking).trim().toLowerCase() : 'medium';
-      const defaultBudget = lvl === 'off' ? 0 : lvl === 'low' ? 2048 : lvl === 'high' ? 24576 : 10240;
+      const lvl = p.thinking != null ? normalizeThinkingLevelName(p.thinking) : 'high';
+      const defaultBudget = lvl === 'off' ? 0 : lvl === 'minimal' ? 512 : lvl === 'low' ? 2048 : lvl === 'xhigh' ? 32768 : lvl === 'high' ? 24576 : 10240;
       const budget = typeof p.thinkingBudget === 'number' ? p.thinkingBudget : defaultBudget;
       const tRes = await applyThinkingDom(root, lvl, budget);
       if (tRes.applied.length) {
@@ -1361,6 +1633,18 @@
       else skipped.push('Media resolution');
     }
 
+    if (typeof p.aspectRatio === 'string' && p.aspectRatio.trim()) {
+      const arRes = await setSelectSettingDom(root, /aspect\s*ratio|format|rapport/i, p.aspectRatio.trim());
+      if (arRes.found && arRes.value) applied.push(`Aspect ratio: ${arRes.value}`);
+      else skipped.push('Aspect ratio');
+    }
+
+    if (typeof p.imageSize === 'string' && p.imageSize.trim()) {
+      const szRes = await setSelectSettingDom(root, /image\s*size|output\s*resolution|resolution|taille/i, p.imageSize.trim());
+      if (szRes.found && szRes.value) applied.push(`Image size: ${szRes.value}`);
+      else skipped.push('Image size');
+    }
+
     if (Array.isArray(p.stopSequences) && p.stopSequences.length) {
       const ssRes = await addStopSequencesDom(root, p.stopSequences);
       if (ssRes.found && ssRes.added.length) applied.push(`Stop sequences: ${ssRes.added.join(', ')}`);
@@ -1369,15 +1653,20 @@
 
     let appliedOutput = 0;
     if (p.outputLength != null) {
-      const desiredOut = String(p.outputLength).trim().toLowerCase() === 'max'
-        ? 'max'
-        : Number(p.outputLength);
-      const oRes = await setOutputLengthDom(root, desiredOut);
-      if (oRes.found) {
-        appliedOutput = oRes.value;
-        applied.push(`Output: ${oRes.value}${oRes.clamped ? ' (max)' : ''}`);
+      const curState = readRunSettingsStateDom(root, {});
+      if (isMediaOnlyModelName(p.model || curState.model)) {
+        skipped.push('Output length (unsupported on media/Nano Banana models)');
       } else {
-        skipped.push('Output length');
+        const desiredOut = String(p.outputLength).trim().toLowerCase() === 'max'
+          ? 'max'
+          : Number(p.outputLength);
+        const oRes = await setOutputLengthDom(root, desiredOut);
+        if (oRes.found) {
+          appliedOutput = oRes.value;
+          applied.push(`Output: ${oRes.value}${oRes.clamped ? ' (max)' : ''}`);
+        } else {
+          skipped.push('Output length');
+        }
       }
     }
 
@@ -1408,12 +1697,15 @@
       const mRes = await selectModelDom(root, profile.modelHints);
       if (mRes.found && mRes.changed && mRes.model) {
         applied.push(`Model: ${mRes.model}`);
+      } else if (mRes.found && mRes.model) {
+        applied.push(`Model: ${mRes.model} (active)`);
       }
     }
 
     // 2. Toggle native tools in Run Settings panel
     const toggles = [
       ['Google Search', /grounding with google search|google search/i, profile.googleSearch],
+      ['Google Maps', /grounding with google maps|google maps/i, profile.googleMaps],
       ['URL Context', /url context|browse the url/i, profile.urlContext],
       ['Code Execution', /code execution/i, profile.codeExecution],
       ['Function Calling', /function calling/i, profile.functionCalling],
@@ -1460,9 +1752,9 @@
       if (mrRes.found && mrRes.value) applied.push(`Media resolution: ${mrRes.value}`);
     }
 
-    // 5. Output length (auto-expands Advanced settings if collapsed and clamps to model max)
+    // 5. Output length (omitted for Nano Banana / media-only profiles)
     let appliedOutput = 0;
-    if (typeof profile.maxOutputTokens === 'number' || profile.maxOutputTokens === 'max') {
+    if (profile.maxOutputTokens !== null && (typeof profile.maxOutputTokens === 'number' || profile.maxOutputTokens === 'max')) {
       const oRes = await setOutputLengthDom(root, profile.maxOutputTokens);
       if (oRes.found) {
         appliedOutput = oRes.value;
@@ -1473,7 +1765,7 @@
     }
 
     return {
-      ok: true,
+      ok: applied.length > 0 || skipped.length === 0,
       profile: profile.id,
       label: profile.label,
       applied,
@@ -1762,13 +2054,345 @@
     return calls;
   }
 
+  // ---- 8. Transient Error Auto-Recovery, Rerun, Branching, DOM Compaction & Generated Media Extraction ----
+
+  /**
+   * Detects AI Studio transient/availability/quota turn errors such as:
+   * "Model isn't available right now. Please wait a minute and try again."
+   * Strictly guards against false positives on normal long model replies or tool calls.
+   */
+  function detectTransientTurnError(turnTextOrEl, notices) {
+    let rawText = '';
+    let hasErrorMarker = false;
+    if (typeof turnTextOrEl === 'string') {
+      rawText = turnTextOrEl;
+    } else if (turnTextOrEl && typeof turnTextOrEl === 'object') {
+      rawText = String(turnTextOrEl.textContent || '');
+      if (typeof turnTextOrEl.querySelector === 'function') {
+        hasErrorMarker = Boolean(turnTextOrEl.querySelector(
+          '.error, [class*="error"], [role="alert"], mat-icon[data-mat-icon-name*="error" i], .model-error, ms-error-message'
+        ));
+      }
+    }
+    const clean = String(rawText || '').replace(/\s+/g, ' ').trim();
+    const noticeList = Array.isArray(notices) ? notices.map(s => String(s || '').trim()).filter(Boolean) : [];
+    const combinedNotices = noticeList.join(' | ');
+
+    // Never classify a real tool call or long multi-paragraph answer as a transient error turn.
+    if (clean.includes('<rebound_call') || clean.includes('```')) {
+      return { matched: false, kind: '', reason: '', waitSec: 0 };
+    }
+
+    const inspectText = (txt, fromNotice) => {
+      if (!txt) return null;
+      // Short error-shaped turn (or explicit error DOM marker / snackbar notice)
+      if (!fromNotice && !hasErrorMarker && txt.length > 420) return null;
+      if (/(?:quota\s*exceeded|daily\s*(?:limit|quota)|resource\s*exhausted|rate\s*limit\s*(?:exceeded|reached)|too\s*many\s*requests|\b429\b|exceeded\s+your\s+current\s+quota)/i.test(txt)) {
+        return { matched: true, kind: 'quota', reason: txt.slice(0, 140), waitSec: 12 };
+      }
+      if (/(?:model\s+isn['\u2019]t\s+available\s+right\s+now|model\s+is\s+(?:currently\s+)?(?:unavailable|overloaded)|please\s+wait\s+a\s+minute\s+and\s+try\s+again|temporarily\s+unavailable|service\s+unavailable|\b503\b|currently\s+overloaded|high\s+demand)/i.test(txt)) {
+        const waitSec = /wait\s+a\s+minute/i.test(txt) ? 45 : 25;
+        return { matched: true, kind: 'unavailable', reason: txt.slice(0, 140), waitSec };
+      }
+      if (/(?:an\s+internal\s+error\s+has\s+occurred|something\s+went\s+wrong|failed\s+to\s+generate\s+content|failed\s+to\s+run\s+prompt|unable\s+to\s+process\s+your\s+request|network\s+error.*try\s+again|une\s+erreur\s+interne\s+est\s+survenue)/i.test(txt)) {
+        return { matched: true, kind: 'transient', reason: txt.slice(0, 140), waitSec: 15 };
+      }
+      return null;
+    };
+
+    const hitTurn = inspectText(clean, false);
+    if (hitTurn) return hitTurn;
+    // Only fall back to toast/snackbar notices when the latest model turn is empty or tiny (failed before streaming)
+    if (clean.length < 180 && combinedNotices) {
+      const hitNotice = inspectText(combinedNotices, true);
+      if (hitNotice) return hitNotice;
+    }
+    return { matched: false, kind: '', reason: '', waitSec: 0 };
+  }
+
+  function pickNextFallbackModel(activeModel, triedModels) {
+    const curLow = String(activeModel || '').trim().toLowerCase();
+    const tried = new Set((Array.isArray(triedModels) ? triedModels : []).map(s => String(s || '').trim().toLowerCase()));
+    for (const candidate of SAFE_MODEL_FALLBACK_CHAIN) {
+      const cLow = candidate.toLowerCase();
+      if (tried.has(cLow)) continue;
+      if (curLow && (curLow.includes(cLow) || (cLow.includes('neon') && curLow.includes('neon')) || (cLow.includes('hydrogen') && curLow.includes('hydrogen')) || (cLow.includes('3.8 flash') && curLow.includes('3.8 flash')))) {
+        continue;
+      }
+      return candidate;
+    }
+    return '';
+  }
+
+  /**
+   * Finds the "Rerun this turn" / "Retry" button inside a failed model turn (e.g. sparkle/refresh icon button).
+   */
+  function findTurnRerunButton(turnEl, doc) {
+    if (!turnEl || typeof turnEl.querySelectorAll !== 'function') return null;
+    const isEnabledBtn = b => b && isVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+    const btns = [...turnEl.querySelectorAll('button, [role="button"]')].filter(isEnabledBtn);
+    // 1. Explicit aria-label / mattooltip / title match ("Rerun this turn", "Retry", "Regenerate")
+    for (const b of btns) {
+      const meta = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.getAttribute('title') || ''} ${b.textContent || ''}`;
+      if (/\b(edit|modifier|delete|supprimer|copy|copier|more|options|thumbs|feedback)\b/i.test(meta)) continue;
+      if (/\b(rerun|re-run|retry|regenerate|r[e\u00e9]ex[e\u00e9]cuter|r[e\u00e9]essayer|relancer)\b/i.test(meta)) {
+        return b;
+      }
+    }
+    // 2. Sparkle / refresh icon button in the turn footer/action bar (next to edit pencil & 3-dots menu)
+    for (const b of btns) {
+      const iconEl = b.querySelector('mat-icon, .material-symbols-outlined, .material-icons, .google-symbols');
+      const iconTxt = (iconEl && iconEl.textContent || '').trim().toLowerCase();
+      if (/^(spark|auto_awesome|refresh|replay|restart_alt|autorenew|cached)$/.test(iconTxt)) {
+        return b;
+      }
+    }
+    // 3. Fallback: previous sibling turn (user turn) sometimes owns the Rerun button in older AI Studio layouts
+    const prev = turnEl.previousElementSibling;
+    if (prev && typeof prev.querySelectorAll === 'function' && prev !== doc) {
+      const prevBtns = [...prev.querySelectorAll('button, [role="button"]')].filter(isEnabledBtn);
+      for (const b of prevBtns) {
+        const meta = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.getAttribute('title') || ''}`;
+        if (/\b(rerun|re-run|retry|regenerate)\b/i.test(meta)) return b;
+      }
+    }
+    return null;
+  }
+
+  async function branchFromTurnDom(doc, turnEl) {
+    const root = doc || document;
+    if (!turnEl || typeof turnEl.querySelectorAll !== 'function') {
+      return { ok: false, error: 'Target turn not found for branching.' };
+    }
+    const moreBtn = [...turnEl.querySelectorAll('button:not([disabled]), [role="button"]')].filter(isVisible).find(b => {
+      const meta = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.textContent || ''}`;
+      return /\b(more|options|menu|plus)\b/i.test(meta) || /more_vert|more_horiz/i.test(meta);
+    });
+    if (!moreBtn) {
+      return { ok: false, error: 'Turn options menu button not found.' };
+    }
+    await humanClick(moreBtn);
+    await bgSleep(220);
+    const menuItems = [...root.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')].filter(isVisible);
+    const branchBtn = menuItems.find(it => /branch\s*from\s*here|dupliquer|cr[e\u00e9]er\s*une\s*branche/i.test(`${it.getAttribute('aria-label') || ''} ${it.textContent || ''}`));
+    if (!branchBtn) {
+      await humanPressKey('Escape');
+      return { ok: false, error: '"Branch from here" menu item not found.' };
+    }
+    await humanClick(branchBtn);
+    await bgSleep(240);
+    return { ok: true, action: 'branch_from_turn' };
+  }
+
+  /**
+   * Real DOM context compaction: edits older oversized <rebound_results> user turns (never touching the last 2 turns)
+   * to replace raw multi-kilobyte dumps with compact summaries. Only runs when explicitly requested (applyToDom=true)
+   * because editing past turns invalidates Gemini 4's implicit prefix cache from that turn onward.
+   */
+  async function compactOldTurnsInDom(doc, opts) {
+    const root = doc || document;
+    const minChars = Math.max(2000, Number(opts && opts.minChars) || 12000);
+    const keepTail = Math.max(2, Number(opts && opts.keepTail) || 4);
+    const allTurns = [...root.querySelectorAll('ms-chat-turn, .chat-turn-container')].filter(el => el && el.isConnected && !el.closest('#rebound-aistudio-host'));
+    if (allTurns.length <= keepTail) {
+      return { ok: true, compactedCount: 0, charsSaved: 0, note: 'Too few turns to compact.' };
+    }
+    const candidates = allTurns.slice(0, allTurns.length - keepTail);
+    let compactedCount = 0;
+    let charsSaved = 0;
+    for (const turn of candidates) {
+      const txt = String(turn.textContent || '');
+      if (!txt.includes('<rebound_results') || txt.includes('compacted="true"') || txt.length < minChars) continue;
+      const editBtn = [...turn.querySelectorAll('button:not([disabled]), [role="button"]')].filter(isVisible).find(b => {
+        const meta = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.textContent || ''}`;
+        return /\b(edit|modifier)\b/i.test(meta) || /^edit$/i.test((b.querySelector('mat-icon, .material-symbols-outlined')?.textContent || '').trim());
+      });
+      if (!editBtn) continue;
+      await humanClick(editBtn);
+      await bgSleep(220);
+      const ta = turn.querySelector('textarea, [contenteditable="true"]');
+      if (!ta || !isVisible(ta)) continue;
+      const origVal = ta.tagName === 'TEXTAREA' ? String(ta.value || '') : String(ta.textContent || '');
+      if (!origVal.includes('<rebound_results') || origVal.length < minChars) {
+        await humanPressKey('Escape');
+        await bgSleep(120);
+        continue;
+      }
+      const compacted = compactOldToolResultsText(origVal);
+      if (compacted.length >= origVal.length) {
+        await humanPressKey('Escape');
+        await bgSleep(120);
+        continue;
+      }
+      if (ta.tagName === 'TEXTAREA') {
+        const proto = typeof window !== 'undefined' && window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype;
+        const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+        if (desc && desc.set) desc.set.call(ta, compacted);
+        else ta.value = compacted;
+      } else {
+        ta.textContent = compacted;
+      }
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.dispatchEvent(new Event('change', { bubbles: true }));
+      await bgSleep(140);
+      const stopEditBtn = [...turn.querySelectorAll('button:not([disabled])')].filter(isVisible).find(b => {
+        const meta = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.textContent || ''}`;
+        return /\b(stop\s*editing|done|save|terminer|enregistrer|check)\b/i.test(meta);
+      });
+      if (stopEditBtn) {
+        await humanClick(stopEditBtn);
+      } else {
+        await humanPressKey('Escape');
+      }
+      await bgSleep(180);
+      compactedCount += 1;
+      charsSaved += (origVal.length - compacted.length);
+      if (compactedCount >= 6) break;
+    }
+    return { ok: true, compactedCount, charsSaved };
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      if (typeof FileReader !== 'function') return reject(new Error('FileReader unavailable'));
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || '');
+        const idx = res.indexOf(',');
+        resolve(idx !== -1 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(new Error('Failed to read media blob'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function extForMediaMime(mime) {
+    const m = String(mime || '').toLowerCase().split(';')[0].trim();
+    const map = {
+      'image/png': 'png',
+      'image/jpeg': 'jpg',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'image/svg+xml': 'svg',
+      'audio/wav': 'wav',
+      'audio/mpeg': 'mp3',
+      'audio/mp3': 'mp3',
+      'audio/ogg': 'ogg',
+      'audio/webm': 'webm',
+      'video/mp4': 'mp4',
+      'video/webm': 'webm',
+    };
+    return map[m] || 'bin';
+  }
+
+  /**
+   * Extracts generated images (PNG/JPEG/WebP), inline SVGs (Nano Banana 3 SVG layering),
+   * audio (WAV/MP3 from TTS / Lyria), and video (MP4 from Omni) from a model turn DOM node.
+   */
+  async function extractGeneratedMediaFromTurnDom(turnEl, opts) {
+    if (!turnEl || typeof turnEl.querySelectorAll !== 'function') return [];
+    const prefix = String((opts && opts.filenamePrefix) || 'aistudio-asset').replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'aistudio-asset';
+    const items = [];
+    const seenUrls = new Set();
+    let seq = 1;
+
+    const pushFromSrc = async (src, fallbackMime, kind) => {
+      const s = String(src || '').trim();
+      if (!s || seenUrls.has(s)) return;
+      seenUrls.add(s);
+      if (s.startsWith('data:')) {
+        const m = s.match(/^data:([^;,]+)(?:;charset=[^;,]+)?;base64,([\s\S]+)$/i);
+        if (!m) return;
+        const mimeType = m[1].toLowerCase();
+        const ext = extForMediaMime(mimeType);
+        items.push({
+          kind,
+          mimeType,
+          filename: `${prefix}-${seq++}.${ext}`,
+          data: m[2].replace(/\s+/g, ''),
+        });
+        return;
+      }
+      if (typeof fetch !== 'function') return;
+      try {
+        const resp = await fetch(s);
+        if (!resp.ok) return;
+        const blob = await resp.blob();
+        if (!blob || !blob.size || blob.size > 48 * 1024 * 1024) return;
+        const mimeType = (blob.type || fallbackMime || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+        const data = await blobToBase64(blob);
+        if (!data) return;
+        const ext = extForMediaMime(mimeType);
+        items.push({
+          kind,
+          mimeType,
+          filename: `${prefix}-${seq++}.${ext}`,
+          data,
+        });
+      } catch {
+        // skip unreachable cross-origin media
+      }
+    };
+
+    const imgs = [...turnEl.querySelectorAll('img')].filter(img => {
+      if (img.closest('#rebound-aistudio-host, ms-thought-chunk, .thought-container')) return false;
+      const w = Number(img.naturalWidth || img.width || 0);
+      const h = Number(img.naturalHeight || img.height || 0);
+      // Skip tiny UI icons / avatars (< 64px)
+      if ((w > 0 && w < 64) && (h > 0 && h < 64)) return false;
+      return Boolean(img.src);
+    });
+    for (const img of imgs) {
+      await pushFromSrc(img.src, 'image/png', 'image');
+    }
+
+    // Nano Banana 3 layered SVG or inline code-execution SVG charts
+    const svgs = [...turnEl.querySelectorAll('svg')].filter(svg => {
+      if (svg.closest('#rebound-aistudio-host, button, mat-icon, ms-thought-chunk, .thought-container')) return false;
+      const rect = typeof svg.getBoundingClientRect === 'function' ? svg.getBoundingClientRect() : { width: 0, height: 0 };
+      return rect.width >= 96 || rect.height >= 96;
+    });
+    for (const svg of svgs) {
+      try {
+        const markup = svg.outerHTML || '';
+        if (markup.length < 120) continue;
+        const b64 = typeof btoa === 'function'
+          ? btoa(unescape(encodeURIComponent(markup)))
+          : Buffer.from(markup, 'utf8').toString('base64');
+        items.push({
+          kind: 'svg',
+          mimeType: 'image/svg+xml',
+          filename: `${prefix}-${seq++}.svg`,
+          data: b64,
+        });
+      } catch { /* ignore */ }
+    }
+
+    const audios = [...turnEl.querySelectorAll('audio, audio source')];
+    for (const a of audios) {
+      const src = a.currentSrc || a.src || a.getAttribute('src') || '';
+      if (src) await pushFromSrc(src, 'audio/wav', 'audio');
+    }
+
+    const videos = [...turnEl.querySelectorAll('video, video source')];
+    for (const v of videos) {
+      const src = v.currentSrc || v.src || v.getAttribute('src') || '';
+      if (src) await pushFromSrc(src, 'video/mp4', 'video');
+    }
+
+    return items;
+  }
+
   async function syncNativeFunctionDeclarationsDom(doc, schemaJson) {
     const root = doc || document;
     if (!schemaJson) return { ok: false, method: 'none', error: 'Empty schema' };
 
+    await ensureRunSettingsPanelOpen(root);
+    await ensureToolsSectionOpen(root);
+
     // 1. Ensure Function Calling toggle is ON
-    setToggleState(root, /function calling/i, true);
-    await new Promise(r => setTimeout(r, 220));
+    await setToggleStateHuman(root, /function calling/i, true);
+    await bgSleep(220);
 
     // 2. Click "Edit" button near Function Calling if editor modal is not yet open
     let editor = root.querySelector(
@@ -1782,8 +2406,8 @@
         return /edit|declare|declaration/i.test(txt) && /function/i.test(txt + ' ' + rowTxt);
       });
       if (editBtn) {
-        editBtn.click();
-        await new Promise(r => setTimeout(r, 380));
+        await humanClick(editBtn);
+        await bgSleep(380);
         editor = root.querySelector(
           'mat-dialog-container textarea, [class*="function-declaration"] textarea, .monaco-editor textarea'
         );
@@ -1797,14 +2421,14 @@
       else editor.value = schemaJson;
       editor.dispatchEvent(new Event('input', { bubbles: true }));
       editor.dispatchEvent(new Event('change', { bubbles: true }));
-      await new Promise(r => setTimeout(r, 180));
+      await bgSleep(180);
       const saveBtn = [...root.querySelectorAll('mat-dialog-container button:not([disabled])')].filter(isVisible).find(b => {
         const txt = `${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`;
         return /\b(save|apply|done)\b/i.test(txt);
       });
       if (saveBtn) {
-        saveBtn.click();
-        await new Promise(r => setTimeout(r, 220));
+        await humanClick(saveBtn);
+        await bgSleep(220);
       }
       return { ok: true, method: 'dom', saved: Boolean(saveBtn) };
     }
@@ -1815,7 +2439,11 @@
   return {
     AGENT_PROFILES,
     PROFILE_ALIASES,
+    SAFE_MODEL_FALLBACK_CHAIN,
     DEFAULT_CONTEXT_WINDOW,
+    isMediaOnlyModelName,
+    isPaidModelLabel,
+    recommendedMediaResolutionForFiles,
     normalizeCustomProfiles,
     getAgentProfile,
     listAgentProfiles,
@@ -1836,6 +2464,7 @@
     buildCompareReviewPrompt,
     setHumanActor,
     setVirtualCursorEnabled,
+    bgSleep,
     humanClick,
     humanPressKey,
     humanScroll,
@@ -1846,10 +2475,13 @@
     setTemperatureDom,
     setTopPDom,
     setMediaResolutionDom,
+    setSelectSettingDom,
+    setStructuredOutputSchemaDom,
     addStopSequencesDom,
     listAvailableModelsDom,
     selectModelDom,
     applyThinkingDom,
+    readThinkingLevelDom,
     readToggleState,
     readRunSettingsStateDom,
     configureAiStudioDom,
@@ -1857,6 +2489,12 @@
     inspectUiControlsDom,
     readAiStudioNoticesDom,
     performUiActionDom,
+    detectTransientTurnError,
+    pickNextFallbackModel,
+    findTurnRerunButton,
+    branchFromTurnDom,
+    compactOldTurnsInDom,
+    extractGeneratedMediaFromTurnDom,
     installPassiveNetworkTelemetry,
     readDomTokenCount,
     findNativeFunctionCallWidgets,

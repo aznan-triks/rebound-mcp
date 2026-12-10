@@ -264,11 +264,20 @@
             <span class="etoile" aria-hidden="true">✦</span>
             <span class="live-agents-dots" id="live-agents-dots" aria-hidden="true"></span>
             <span class="live-texte" id="live-texte" data-t="ui.studio.status_idle">Idle</span>
+            <span class="live-chrono" id="live-chrono" hidden></span>
             <span class="live-dots" aria-hidden="true"><i></i><i></i><i></i></span>
           </div>
           <div class="live-queue-pill" id="live-queue-pill" hidden>
             <span id="live-queue-txt"></span>
             <span class="mini-progress-track"><span class="mini-progress-fill" id="live-queue-fill"></span></span>
+          </div>
+          <div class="live-plan-wrap" id="live-plan-wrap" hidden>
+            <button type="button" class="live-plan-pill" id="live-plan-pill" aria-expanded="false" aria-controls="live-plan-pop">
+              <span class="live-plan-ico" aria-hidden="true">🗺</span>
+              <span id="live-plan-txt"></span>
+              <span class="mini-progress-track"><span class="mini-progress-fill" id="live-plan-fill"></span></span>
+            </button>
+            <div class="studio-popover live-plan-pop" id="live-plan-pop" hidden></div>
           </div>
           <div class="seg-group studio-vue-switch" id="studio-vue-switch" hidden role="group" data-t-aria-label="ui.studio.multi_switch_label" aria-label="Studio view mode">
             <button type="button" class="mini-btn seg-btn" id="studio-vue-solo" aria-pressed="true" data-t="ui.studio.view_solo">Solo</button>
@@ -284,9 +293,15 @@
         <div class="studio-controles">
           <div class="studio-multi-controls" id="studio-multi-controls" hidden>
             <div class="seg-group" role="group" data-t-aria-label="ui.studio.multi_layout_label" aria-label="Grid layout">
-              <button type="button" class="mini-btn seg-btn" data-multi-layout="grid" aria-pressed="true" data-t="ui.studio.multi_layout_grid" data-t-title="ui.studio.multi_layout_grid_title" title="Smart adaptive grid">Auto</button>
-              <button type="button" class="mini-btn seg-btn" data-multi-layout="cols" aria-pressed="false" data-t="ui.studio.multi_layout_cols" data-t-title="ui.studio.multi_layout_cols_title" title="Side-by-side columns">Columns</button>
-              <button type="button" class="mini-btn seg-btn" data-multi-layout="rows" aria-pressed="false" data-t="ui.studio.multi_layout_rows" data-t-title="ui.studio.multi_layout_rows_title" title="Stacked rows">Rows</button>
+              <button type="button" class="mini-btn seg-btn mini-ico" data-multi-layout="grid" aria-pressed="true" data-t-title="ui.studio.multi_layout_grid_title" data-t-aria-label="ui.studio.multi_layout_grid" title="Smart adaptive grid" aria-label="Auto">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>
+              </button>
+              <button type="button" class="mini-btn seg-btn mini-ico" data-multi-layout="cols" aria-pressed="false" data-t-title="ui.studio.multi_layout_cols_title" data-t-aria-label="ui.studio.multi_layout_cols" title="Side-by-side columns" aria-label="Columns">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2" width="3.2" height="12" rx="0.8"/><rect x="6.4" y="2" width="3.2" height="12" rx="0.8"/><rect x="10.8" y="2" width="3.2" height="12" rx="0.8"/></svg>
+              </button>
+              <button type="button" class="mini-btn seg-btn mini-ico" data-multi-layout="rows" aria-pressed="false" data-t-title="ui.studio.multi_layout_rows_title" data-t-aria-label="ui.studio.multi_layout_rows" title="Stacked rows" aria-label="Rows">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2" width="12" height="3.2" rx="0.8"/><rect x="2" y="6.4" width="12" height="3.2" rx="0.8"/><rect x="2" y="10.8" width="12" height="3.2" rx="0.8"/></svg>
+              </button>
             </div>
             <div class="seg-group multi-cols-picker" id="multi-cols-picker" role="group">
               <button type="button" class="mini-btn seg-btn" data-multi-cols="auto" aria-pressed="true" data-t="ui.studio.multi_cols_auto">Auto</button>

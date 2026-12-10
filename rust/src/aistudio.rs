@@ -170,7 +170,10 @@ fn build_cdp_rpc_shim() -> &'static str {
           }
         }
         if (msg && msg.type === 'GET_GEMINI_SCHEMA' && resp && resp.ok && !resp.schemaJson && Array.isArray(resp.tools) && window.ReboundProtocol) {
-          const decls = window.ReboundProtocol.toGeminiFunctionDeclarations(resp.tools, { projectNames: resp.projectNames || [] });
+          const decls = window.ReboundProtocol.toGeminiFunctionDeclarations(resp.tools, {
+            projectNames: resp.projectNames || [],
+            includeMetaTools: true,
+          });
           resp.schemaJson = JSON.stringify(decls, null, 2);
           resp.count = decls.length;
         }
@@ -449,6 +452,67 @@ fn loopback_url(port: u16, path: &str) -> String {
 
 fn aistudio_new_chat_url() -> String {
     format!("https://{AISTUDIO_HOST}/prompts/new_chat")
+}
+
+/// Extracts an optional `/u/<N>` Google multi-account prefix from an AI Studio or Gemini URL
+/// so newly opened Handoff, Swarm, Surface, and Media tabs stay on the caller's Google account.
+fn extract_google_account_prefix(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let path = if let Ok(parsed) = url::Url::parse(trimmed) {
+        parsed.path().to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if let Some(rest) = path.strip_prefix("/u/") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && digits.len() <= 2 {
+            return format!("/u/{digits}");
+        }
+    }
+    String::new()
+}
+
+fn sanitize_model_query_id(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.'))
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn build_aistudio_surface_url(surface: &str, account_prefix: &str, model: Option<&str>) -> String {
+    let acct = if account_prefix.starts_with("/u/") {
+        account_prefix
+    } else {
+        ""
+    };
+    let model_q = model
+        .and_then(sanitize_model_query_id)
+        .map(|m| format!("model={m}"));
+    match surface {
+        "build" | "apps" => format!("https://{AISTUDIO_HOST}{acct}/apps"),
+        "live" => format!("https://{AISTUDIO_HOST}{acct}/live"),
+        "speech" | "tts" => format!("https://{AISTUDIO_HOST}{acct}/generate-speech"),
+        "agents" => format!("https://{AISTUDIO_HOST}{acct}/agent-dashboard"),
+        "gemini" => format!("https://{GEMINI_WEB_HOST}{acct}/app"),
+        "compare" => match model_q {
+            Some(mq) => format!("https://{AISTUDIO_HOST}{acct}/prompts/new_chat?compare=true&{mq}"),
+            None => format!("https://{AISTUDIO_HOST}{acct}/prompts/new_chat?compare=true"),
+        },
+        _ => match model_q {
+            Some(mq) => format!("https://{AISTUDIO_HOST}{acct}/prompts/new_chat?{mq}"),
+            None => format!("https://{AISTUDIO_HOST}{acct}/prompts/new_chat"),
+        },
+    }
 }
 
 // ---- Minimal Loopback RFC 6455 WebSocket Client (zero extra crates) ----
@@ -1031,12 +1095,20 @@ pub struct AiStudioPrefs {
     #[serde(default = "default_context_critical_pct")]
     pub context_critical_pct: u8,
     #[serde(default = "default_true_bool")]
+    pub auto_wrap_up_enabled: bool,
+    #[serde(default = "default_auto_wrap_up_pct")]
+    pub auto_wrap_up_pct: u8,
+    #[serde(default = "default_true_bool")]
+    pub auto_max_output: bool,
+    #[serde(default = "default_true_bool")]
+    pub auto_retry_errors: bool,
+    #[serde(default = "default_true_bool")]
     pub virtual_cursor: bool,
     #[serde(default = "default_true_bool")]
     pub auto_submit_seed: bool,
     #[serde(default = "default_true_bool")]
     pub auto_pilot: bool,
-    #[serde(default = "default_true_bool")]
+    #[serde(default)]
     pub dynamic_thinking: bool,
     #[serde(default)]
     pub default_profile: String,
@@ -1062,6 +1134,9 @@ fn default_context_warn_pct() -> u8 {
 fn default_context_critical_pct() -> u8 {
     80
 }
+fn default_auto_wrap_up_pct() -> u8 {
+    90
+}
 fn default_true_bool() -> bool {
     true
 }
@@ -1080,10 +1155,14 @@ impl Default for AiStudioPrefs {
             result_budget_chars: default_result_budget_chars(),
             context_warn_pct: default_context_warn_pct(),
             context_critical_pct: default_context_critical_pct(),
+            auto_wrap_up_enabled: true,
+            auto_wrap_up_pct: default_auto_wrap_up_pct(),
+            auto_max_output: true,
+            auto_retry_errors: true,
             virtual_cursor: true,
             auto_submit_seed: true,
             auto_pilot: true,
-            dynamic_thinking: true,
+            dynamic_thinking: false,
             default_profile: String::new(),
             custom_profiles: Vec::new(),
         }
@@ -1170,6 +1249,23 @@ pub fn load_aistudio_prefs() -> AiStudioPrefs {
         .and_then(|v| v.as_u64())
         .map(|n| n.clamp((context_warn_pct as u64).saturating_add(5), 99) as u8)
         .unwrap_or(80u8.max(context_warn_pct.saturating_add(5).min(99)));
+    let auto_wrap_up_enabled = obj
+        .get("autoWrapUpEnabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let auto_wrap_up_pct = obj
+        .get("autoWrapUpPct")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(50, 99) as u8)
+        .unwrap_or(90);
+    let auto_max_output = obj
+        .get("autoMaxOutput")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let auto_retry_errors = obj
+        .get("autoRetryErrors")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let virtual_cursor = obj
         .get("virtualCursor")
         .and_then(|v| v.as_bool())
@@ -1185,7 +1281,7 @@ pub fn load_aistudio_prefs() -> AiStudioPrefs {
     let dynamic_thinking = obj
         .get("dynamicThinking")
         .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+        .unwrap_or(false);
     let default_profile = obj
         .get("defaultProfile")
         .and_then(|v| v.as_str())
@@ -1209,6 +1305,10 @@ pub fn load_aistudio_prefs() -> AiStudioPrefs {
         result_budget_chars,
         context_warn_pct,
         context_critical_pct,
+        auto_wrap_up_enabled,
+        auto_wrap_up_pct,
+        auto_max_output,
+        auto_retry_errors,
         virtual_cursor,
         auto_submit_seed,
         auto_pilot,
@@ -1269,6 +1369,34 @@ pub fn save_aistudio_bridge_patch(patch_obj: &serde_json::Map<String, Value>) ->
         cfg_patch.insert(
             "aistudio.contextCriticalPct".to_string(),
             json!(cur.context_critical_pct),
+        );
+    }
+    if let Some(aw) = patch_obj.get("autoWrapUpEnabled").and_then(|v| v.as_bool()) {
+        cur.auto_wrap_up_enabled = aw;
+        cfg_patch.insert(
+            "aistudio.autoWrapUpEnabled".to_string(),
+            json!(cur.auto_wrap_up_enabled),
+        );
+    }
+    if let Some(awp) = patch_obj.get("autoWrapUpPct").and_then(|v| v.as_u64()) {
+        cur.auto_wrap_up_pct = awp.clamp(50, 99) as u8;
+        cfg_patch.insert(
+            "aistudio.autoWrapUpPct".to_string(),
+            json!(cur.auto_wrap_up_pct),
+        );
+    }
+    if let Some(amo) = patch_obj.get("autoMaxOutput").and_then(|v| v.as_bool()) {
+        cur.auto_max_output = amo;
+        cfg_patch.insert(
+            "aistudio.autoMaxOutput".to_string(),
+            json!(cur.auto_max_output),
+        );
+    }
+    if let Some(are) = patch_obj.get("autoRetryErrors").and_then(|v| v.as_bool()) {
+        cur.auto_retry_errors = are;
+        cfg_patch.insert(
+            "aistudio.autoRetryErrors".to_string(),
+            json!(cur.auto_retry_errors),
         );
     }
     if let Some(vc) = patch_obj.get("virtualCursor").and_then(|v| v.as_bool()) {
@@ -1957,6 +2085,10 @@ struct BridgeSettings {
     result_budget_chars: usize,
     context_warn_pct: u8,
     context_critical_pct: u8,
+    auto_wrap_up_enabled: bool,
+    auto_wrap_up_pct: u8,
+    auto_max_output: bool,
+    auto_retry_errors: bool,
     virtual_cursor: bool,
     auto_submit_seed: bool,
     auto_pilot: bool,
@@ -1981,6 +2113,10 @@ impl BridgeSettings {
             result_budget_chars: p.result_budget_chars,
             context_warn_pct: p.context_warn_pct,
             context_critical_pct: p.context_critical_pct,
+            auto_wrap_up_enabled: p.auto_wrap_up_enabled,
+            auto_wrap_up_pct: p.auto_wrap_up_pct,
+            auto_max_output: p.auto_max_output,
+            auto_retry_errors: p.auto_retry_errors,
             virtual_cursor: p.virtual_cursor,
             auto_submit_seed: p.auto_submit_seed,
             auto_pilot: p.auto_pilot,
@@ -2019,6 +2155,18 @@ impl BridgeSettings {
             self.context_critical_pct =
                 cc.clamp((self.context_warn_pct as u64).saturating_add(5), 99) as u8;
         }
+        if let Some(aw) = patch.get("autoWrapUpEnabled").and_then(|v| v.as_bool()) {
+            self.auto_wrap_up_enabled = aw;
+        }
+        if let Some(awp) = patch.get("autoWrapUpPct").and_then(|v| v.as_u64()) {
+            self.auto_wrap_up_pct = awp.clamp(50, 99) as u8;
+        }
+        if let Some(amo) = patch.get("autoMaxOutput").and_then(|v| v.as_bool()) {
+            self.auto_max_output = amo;
+        }
+        if let Some(are) = patch.get("autoRetryErrors").and_then(|v| v.as_bool()) {
+            self.auto_retry_errors = are;
+        }
         if let Some(vc) = patch.get("virtualCursor").and_then(|v| v.as_bool()) {
             self.virtual_cursor = vc;
         }
@@ -2051,6 +2199,10 @@ impl BridgeSettings {
             "resultBudgetChars": self.result_budget_chars,
             "contextWarnPct": self.context_warn_pct,
             "contextCriticalPct": self.context_critical_pct,
+            "autoWrapUpEnabled": self.auto_wrap_up_enabled,
+            "autoWrapUpPct": self.auto_wrap_up_pct,
+            "autoMaxOutput": self.auto_max_output,
+            "autoRetryErrors": self.auto_retry_errors,
             "virtualCursor": self.virtual_cursor,
             "autoSubmitSeed": self.auto_submit_seed,
             "autoPilot": self.auto_pilot,
@@ -2278,7 +2430,7 @@ impl LocalMcpBridge {
         let mut list: Vec<&ConnectedProject> = self.projects.values().collect();
         list.sort_by_key(|p| p.port);
         let mut sig = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.settings.mode,
             self.settings.auto_inject,
             self.settings.max_consecutive_turns,
@@ -2286,6 +2438,10 @@ impl LocalMcpBridge {
             self.settings.result_budget_chars,
             self.settings.context_warn_pct,
             self.settings.context_critical_pct,
+            self.settings.auto_wrap_up_enabled,
+            self.settings.auto_wrap_up_pct,
+            self.settings.auto_max_output,
+            self.settings.auto_retry_errors,
             self.settings.virtual_cursor,
             self.settings.auto_submit_seed,
             self.settings.auto_pilot,
@@ -2673,38 +2829,6 @@ impl LocalMcpBridge {
     async fn handle_ui_msg_for_tab(&mut self, cdp_sid: &str, msg: &Value) -> Value {
         let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
-            "GET_AUTOCONTINUE_GROUND_TRUTH" => {
-                let records = Self::list_live_admin_records();
-                let projects_meta: Vec<Value> = records
-                    .iter()
-                    .map(|rec| {
-                        let name = Path::new(&rec.project)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("project")
-                            .to_string();
-                        let icon_url = crate::icon::project_icon_data_url_or_default(Path::new(&rec.project));
-                        json!({
-                            "name": name,
-                            "folder": rec.project,
-                            "port": rec.port,
-                            "iconDataUrl": icon_url,
-                        })
-                    })
-                    .collect();
-                let endpoints: Vec<(String, String)> = records
-                    .into_iter()
-                    .map(|rec| (loopback_url(rec.port, "/api/dashboard"), rec.admin))
-                    .collect();
-                let mut gt = fetch_autocontinue_ground_truth(&self.client, endpoints).await;
-                enrich_ground_truth_servers(&mut gt, &projects_meta);
-                if let Some(obj) = gt.as_object_mut() {
-                    obj.insert("projects".to_string(), Value::Array(projects_meta));
-                    obj.insert("defaultIconDataUrl".to_string(), Value::String(crate::icon::default_icon_data_url()));
-                }
-                json!({ "ok": true, "groundTruth": gt })
-            }
             "GET_STATE" => {
                 self.refresh_projects_if_stale(Duration::from_secs(2)).await;
                 let rev = AISTUDIO_PREFS_REV.load(Ordering::Relaxed);
@@ -2967,12 +3091,18 @@ impl LocalMcpBridge {
                     .get("injectInstructions")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                let account_prefix = msg
+                    .get("sourceUrl")
+                    .and_then(|v| v.as_str())
+                    .map(extract_google_account_prefix)
+                    .unwrap_or_default();
+                let model_opt = msg.get("model").and_then(|v| v.as_str());
                 let url = msg
                     .get("url")
                     .and_then(|v| v.as_str())
                     .filter(|s| s.contains(AISTUDIO_HOST))
                     .map(str::to_string)
-                    .unwrap_or_else(aistudio_new_chat_url);
+                    .unwrap_or_else(|| build_aistudio_surface_url("chat", &account_prefix, model_opt));
                 let Some(ref tx) = self.ctrl_tx else {
                     return json!({ "ok": false, "error": "CDP tab orchestration is only available in Direct CDP mode." });
                 };
@@ -2985,6 +3115,7 @@ impl LocalMcpBridge {
                         auto_submit,
                         profile,
                         inject_instructions,
+                        media_task: None,
                     })
                 };
                 let _ = tx.send(CdpControlCmd::OpenTab {
@@ -3009,7 +3140,13 @@ impl LocalMcpBridge {
                     .get("autoSubmit")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(self.settings.auto_submit_seed);
-                let url = format!("https://{AISTUDIO_HOST}/prompts/new_chat?compare=true");
+                let account_prefix = msg
+                    .get("sourceUrl")
+                    .and_then(|v| v.as_str())
+                    .map(extract_google_account_prefix)
+                    .unwrap_or_default();
+                let model_opt = msg.get("model").and_then(|v| v.as_str());
+                let url = build_aistudio_surface_url("compare", &account_prefix, model_opt);
                 let Some(ref tx) = self.ctrl_tx else {
                     return json!({ "ok": false, "error": "CDP tab orchestration is only available in Direct CDP mode." });
                 };
@@ -3022,6 +3159,7 @@ impl LocalMcpBridge {
                         auto_submit,
                         profile: None,
                         inject_instructions: true,
+                        media_task: None,
                     })
                 };
                 let _ = tx.send(CdpControlCmd::OpenTab {
@@ -3052,13 +3190,13 @@ impl LocalMcpBridge {
                     .get("autoSubmit")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let url = match surface {
-                    "build" | "apps" => format!("https://{AISTUDIO_HOST}/apps"),
-                    "live" => format!("https://{AISTUDIO_HOST}/live"),
-                    "compare" => format!("https://{AISTUDIO_HOST}/prompts/new_chat?compare=true"),
-                    "gemini" => format!("https://{GEMINI_WEB_HOST}/app"),
-                    _ => aistudio_new_chat_url(),
-                };
+                let account_prefix = msg
+                    .get("sourceUrl")
+                    .and_then(|v| v.as_str())
+                    .map(extract_google_account_prefix)
+                    .unwrap_or_default();
+                let model_opt = msg.get("model").and_then(|v| v.as_str());
+                let url = build_aistudio_surface_url(surface, &account_prefix, model_opt);
                 let Some(ref tx) = self.ctrl_tx else {
                     return json!({ "ok": false, "error": "Direct CDP mode required to open surface tabs." });
                 };
@@ -3068,6 +3206,7 @@ impl LocalMcpBridge {
                     auto_submit,
                     profile: None,
                     inject_instructions: false,
+                    media_task: None,
                 });
                 let _ = tx.send(CdpControlCmd::OpenTab {
                     url,
@@ -3083,6 +3222,114 @@ impl LocalMcpBridge {
                     Ok(Ok(Ok(v))) => v,
                     Ok(Ok(Err(e))) => json!({ "ok": false, "error": e.to_string() }),
                     _ => json!({ "ok": false, "error": "Timed out opening AI Studio surface tab." }),
+                }
+            }
+            "SPAWN_MEDIA_WORKER" => {
+                let Some(ref tx) = self.ctrl_tx else {
+                    return json!({ "ok": false, "error": "Media worker tabs require Direct CDP mode." });
+                };
+                let kind = msg["kind"].as_str().unwrap_or("image").trim().to_ascii_lowercase();
+                let prompt = msg["prompt"].as_str().unwrap_or("").trim().to_string();
+                if prompt.is_empty() {
+                    return json!({ "ok": false, "error": "Missing required media generation prompt." });
+                }
+                let default_model = match kind.as_str() {
+                    "audio" | "tts" | "speech" => "gemini-3.8-flash-tts",
+                    "music" => "lyria-3.5",
+                    "video" => "gemini-omni-1.2-flash",
+                    _ => "gemini-nano-banana-3",
+                };
+                let model = msg
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_model);
+                let surface = if matches!(kind.as_str(), "audio" | "tts" | "speech") && model.contains("tts") {
+                    "speech"
+                } else {
+                    "chat"
+                };
+                let account_prefix = msg
+                    .get("sourceUrl")
+                    .and_then(|v| v.as_str())
+                    .map(extract_google_account_prefix)
+                    .unwrap_or_default();
+                let url = build_aistudio_surface_url(surface, &account_prefix, Some(model));
+                let media_task = json!({
+                    "kind": kind,
+                    "model": model,
+                    "project": msg["project"].as_str().unwrap_or(""),
+                    "outputDir": msg["outputDir"].as_str().unwrap_or("aistudio-media"),
+                    "filenamePrefix": msg["filenamePrefix"].as_str().unwrap_or("aistudio-gen"),
+                    "aspectRatio": msg["aspectRatio"].as_str().unwrap_or(""),
+                    "imageSize": msg["imageSize"].as_str().unwrap_or(""),
+                    "referencePaths": msg.get("referencePaths").cloned().unwrap_or_else(|| json!([])),
+                });
+                let (rtx, rrx) = tokio::sync::oneshot::channel();
+                let _ = tx.send(CdpControlCmd::OpenTab {
+                    url: url.clone(),
+                    seed_payload: Some(SeedTabPayload {
+                        prompt,
+                        auto_submit: true,
+                        profile: None,
+                        inject_instructions: false,
+                        media_task: Some(media_task),
+                    }),
+                    role: Some(format!("Media ({kind})")),
+                    project: msg["project"].as_str().map(str::to_string),
+                    branch: None,
+                    task: Some(format!("Generate {kind} via {model}")),
+                    worker_session: None,
+                    reply: Some(rtx),
+                });
+                match tokio::time::timeout(Duration::from_secs(6), rrx).await {
+                    Ok(Ok(Ok(mut v))) => {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("model".to_string(), json!(model));
+                            obj.insert("kind".to_string(), json!(kind));
+                            obj.insert("url".to_string(), json!(url));
+                        }
+                        v
+                    }
+                    Ok(Ok(Err(e))) => json!({ "ok": false, "error": e.to_string() }),
+                    _ => json!({ "ok": false, "error": "Timed out opening media generation worker tab." }),
+                }
+            }
+            "SAVE_GENERATED_MEDIA" => {
+                self.refresh_projects_if_stale(Duration::from_secs(5)).await;
+                let req_proj = msg["project"].as_str().unwrap_or("").trim();
+                let (pid, pname) = match self.resolve_project_id(req_proj) {
+                    Ok(v) => v,
+                    Err(e) => return json!({ "ok": false, "error": e }),
+                };
+                let folder = self
+                    .projects
+                    .get(&pid)
+                    .map(|p| PathBuf::from(&p.folder))
+                    .unwrap_or_default();
+                let output_dir = msg["outputDir"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("aistudio-media")
+                    .to_string();
+                let items = msg
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    return json!({ "ok": false, "error": "No media items provided to save." });
+                }
+                let res = tokio::task::spawn_blocking(move || {
+                    save_generated_media_to_project(&folder, &pname, &output_dir, &items)
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow!("Media save task failed: {e}")));
+                match res {
+                    Ok(v) => v,
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 }
             }
             "READ_PROJECT_FILES_FOR_ATTACH" => {
@@ -3175,6 +3422,17 @@ impl LocalMcpBridge {
                         }
                     }
                 }
+                let account_prefix = msg
+                    .get("sourceUrl")
+                    .and_then(|v| v.as_str())
+                    .map(extract_google_account_prefix)
+                    .unwrap_or_default();
+                let model_opt = msg
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 if tasks.is_empty() {
                     return json!({ "ok": false, "error": "Provide at least one worker task for Swarm." });
                 }
@@ -3188,6 +3446,8 @@ impl LocalMcpBridge {
                     open_compare,
                     auto_submit,
                     profile,
+                    &account_prefix,
+                    model_opt.as_deref(),
                 )
                 .await
             }
@@ -3214,195 +3474,6 @@ impl LocalMcpBridge {
                 let args = json!({ "files": files });
                 let (ok, ms, text, error) = self.call_tool_for_tab(cdp_sid, &pid, "write_files", args).await;
                 json!({ "ok": ok, "project": pname, "ms": ms, "count": files.len(), "text": text, "error": error })
-            }
-            "EXECUTE_CALLS" => {
-                self.refresh_projects_if_stale(Duration::from_secs(10)).await;
-                let calls = msg.get("calls").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                let turn_id = msg.get("turnId").and_then(|v| v.as_str()).unwrap_or("0");
-
-                // If any call references a project not found in cache, do one fresh discovery pass.
-                let needs_fresh = calls.iter().any(|c| {
-                    c["valid"].as_bool().unwrap_or(false)
-                        && self.resolve_project_id(c["project"].as_str().unwrap_or("")).is_err()
-                });
-                if needs_fresh {
-                    self.refresh_projects(false).await;
-                }
-
-                let all_read_only = calls.len() > 1
-                    && calls.iter().all(|c| {
-                        let valid = c["valid"].as_bool().unwrap_or(false);
-                        let tool = c["tool"].as_str().unwrap_or("").trim();
-                        valid && !tool.is_empty() && !WRITE_TOOLS.contains(&tool)
-                    });
-
-                let mut results = Vec::with_capacity(calls.len());
-                let mut images: Vec<Value> = Vec::new();
-
-                if all_read_only {
-                    // Ensure target projects are connected before spawning parallel read calls.
-                    let mut prepared: Vec<(usize, String, String, String, Value)> = Vec::with_capacity(calls.len());
-                    let mut slots: Vec<Option<(Value, Vec<Value>)>> = vec![None; calls.len()];
-                    for (idx, call) in calls.iter().enumerate() {
-                        let tool = call["tool"].as_str().unwrap_or("").trim().to_string();
-                        let req_proj = call["project"].as_str().unwrap_or("").trim().to_string();
-                        match self.resolve_project_id(&req_proj) {
-                            Ok((pid, pname)) => {
-                                let connected = self.projects.get(&pid).map(|p| p.connected).unwrap_or(false);
-                                if !connected {
-                                    self.connect_project(&pid).await;
-                                }
-                                let args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                                prepared.push((idx, pid, pname, tool, args));
-                            }
-                            Err(e) => {
-                                slots[idx] = Some((
-                                    json!({
-                                        "ok": false,
-                                        "tool": tool,
-                                        "project": req_proj,
-                                        "ms": 0,
-                                        "text": "",
-                                        "error": e,
-                                    }),
-                                    Vec::new(),
-                                ));
-                            }
-                        }
-                    }
-
-                    let mut join_set: tokio::task::JoinSet<(usize, String, TabSessionMode, Option<String>, Value, Vec<Value>)> =
-                        tokio::task::JoinSet::new();
-                    for (idx, pid, pname, tool, args) in prepared {
-                        let Some((url, connected, last_err)) = self
-                            .projects
-                            .get(&pid)
-                            .map(|p| (p.url.clone(), p.connected, p.last_error.clone()))
-                        else {
-                            slots[idx] = Some((
-                                json!({
-                                    "ok": false,
-                                    "tool": tool,
-                                    "project": pname,
-                                    "ms": 0,
-                                    "text": "",
-                                    "error": "Project not found",
-                                }),
-                                Vec::new(),
-                            ));
-                            continue;
-                        };
-                        let (sid, sess_mode) = self.effective_session_id(cdp_sid, &pid);
-                        if !connected {
-                            slots[idx] = Some((
-                                json!({
-                                    "ok": false,
-                                    "tool": tool,
-                                    "project": pname,
-                                    "ms": 0,
-                                    "text": "",
-                                    "error": format!("Disconnected: {last_err}"),
-                                }),
-                                Vec::new(),
-                            ));
-                            continue;
-                        }
-                        let client = self.client.clone();
-                        let seq = self.rpc_seq.clone();
-                        let total_calls = self.total_calls.clone();
-                        join_set.spawn(async move {
-                            let (new_sid, val, imgs) = run_single_mcp_call_unlocked(
-                                client,
-                                seq,
-                                total_calls,
-                                url,
-                                sid,
-                                sess_mode,
-                                pname,
-                                tool,
-                                args,
-                            )
-                            .await;
-                            (idx, pid, sess_mode, new_sid, val, imgs)
-                        });
-                    }
-
-                    while let Some(joined) = join_set.join_next().await {
-                        if let Ok((idx, pid, sess_mode, new_sid, val, imgs)) = joined {
-                            if let Some(ns) = new_sid {
-                                self.update_session_id(cdp_sid, &pid, sess_mode, ns);
-                            }
-                            slots[idx] = Some((val, imgs));
-                        }
-                    }
-                    for slot in slots.into_iter().flatten() {
-                        results.push(slot.0);
-                        images.extend(slot.1);
-                    }
-                } else {
-                    for (idx, call) in calls.iter().enumerate() {
-                        let valid = call["valid"].as_bool().unwrap_or(false);
-                        let tool = call["tool"].as_str().unwrap_or("").trim().to_string();
-                        let req_proj = call["project"].as_str().unwrap_or("").trim().to_string();
-                        if !valid || tool.is_empty() {
-                            results.push(json!({
-                                "ok": false,
-                                "tool": if tool.is_empty() { "parse_error" } else { tool.as_str() },
-                                "project": req_proj,
-                                "ms": 0,
-                                "text": "",
-                                "error": call["error"].as_str().unwrap_or("Invalid call"),
-                            }));
-                            continue;
-                        }
-                        let (pid, pname) = match self.resolve_project_id(&req_proj) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                results.push(json!({
-                                    "ok": false,
-                                    "tool": tool,
-                                    "project": req_proj,
-                                    "ms": 0,
-                                    "text": "",
-                                    "error": e,
-                                }));
-                                continue;
-                            }
-                        };
-                        let mut args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                        if let Some(obj) = args.as_object_mut() {
-                            if IDEMPOTENT_TOOLS.contains(&tool.as_str()) && !obj.contains_key("idempotency_key") {
-                                let key = format!("aistudio-{turn_id}-{idx}");
-                                obj.insert("idempotency_key".to_string(), Value::String(key));
-                            }
-                        }
-                        let (ok, ms, text, error, imgs) = self.call_tool_rich_for_tab(cdp_sid, &pid, &tool, args).await;
-                        let (sub_errors, sub_total) = if ok && (tool == "batch" || tool == "batch_read") {
-                            detect_batch_sub_errors(&text)
-                        } else {
-                            (0, 0)
-                        };
-                        images.extend(imgs);
-                        results.push(json!({
-                            "ok": ok,
-                            "tool": tool,
-                            "project": pname,
-                            "ms": ms,
-                            "text": text,
-                            "error": error,
-                            "subErrors": sub_errors,
-                            "subTotal": sub_total,
-                        }));
-                    }
-                }
-
-                let formatted = format_tool_results_xml_with_budget(&results, self.settings.result_budget_chars);
-                let compact_results = msg
-                    .get("compactResults")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                compact_or_cap_results_text(&mut results, compact_results);
-                json!({ "ok": true, "results": results, "formatted": formatted, "images": images })
             }
             _ => json!({ "ok": false, "error": format!("Unknown message type: {kind}") }),
         }
@@ -4408,6 +4479,16 @@ fn media_mime_from_ext(ext: &str) -> Option<&'static str> {
         "m4a" => Some("audio/mp4"),
         "flac" => Some("audio/flac"),
         "pdf" => Some("application/pdf"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "doc" => Some("application/msword"),
+        "dotx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.template"),
+        "odt" => Some("application/vnd.oasis.opendocument.text"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "odp" => Some("application/vnd.oasis.opendocument.presentation"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "ods" => Some("application/vnd.oasis.opendocument.spreadsheet"),
         _ => None,
     }
 }
@@ -4421,9 +4502,208 @@ fn attachment_mime_from_ext(ext: &str) -> &'static str {
         "json" => "application/json",
         "csv" => "text/csv",
         "html" | "htm" => "text/html",
-        "xml" | "svg" => "text/xml",
+        "svg" => "image/svg+xml",
+        "xml" => "text/xml",
         _ => "text/plain",
     }
+}
+
+/// Validates and resolves 1..=6 relative paths inside `folder` for native CDP `DOM.setFileInputFiles`
+/// (zero base64 overhead, supports large videos/PDFs/Office docs up to 64 MB while blocking traversal & secrets).
+fn resolve_project_attachment_paths(
+    folder: &Path,
+    rel_paths: &[String],
+) -> Result<(Vec<String>, Vec<String>)> {
+    if !folder.is_dir() {
+        bail!("Project folder not found: {}", folder.display());
+    }
+    let root_canon = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let mut abs_paths: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for raw in rel_paths.iter().take(6) {
+        let rel = raw.trim().replace('\\', "/").trim_start_matches('/').to_string();
+        if rel.is_empty()
+            || rel.contains("..")
+            || rel.starts_with('/')
+            || Path::new(&rel).is_absolute()
+        {
+            errors.push(format!("{raw}: invalid relative path"));
+            continue;
+        }
+        if crate::security::is_secret_rel_path(&rel) {
+            errors.push(format!("{rel}: blocked secret file"));
+            continue;
+        }
+        let abs = folder.join(&rel);
+        let Ok(canon) = fs::canonicalize(&abs) else {
+            errors.push(format!("{rel}: file not found"));
+            continue;
+        };
+        if !canon.starts_with(&root_canon) || !canon.is_file() {
+            errors.push(format!("{rel}: outside project folder or not a file"));
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&canon) else {
+            errors.push(format!("{rel}: cannot read metadata"));
+            continue;
+        };
+        if meta.len() == 0 {
+            errors.push(format!("{rel}: empty file"));
+            continue;
+        }
+        if meta.len() > 64 * 1024 * 1024 {
+            errors.push(format!("{rel}: exceeds 64 MB attachment limit"));
+            continue;
+        }
+        // Strip Windows verbatim prefix `\\?\` so Chromium's DOM.setFileInputFiles accepts the path cleanly.
+        let path_str = canon.to_string_lossy().to_string();
+        let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str).to_string();
+        abs_paths.push(clean_path);
+    }
+    if abs_paths.is_empty() {
+        bail!("No valid project files resolved ({})", errors.join("; "));
+    }
+    Ok((abs_paths, errors))
+}
+
+/// Decodes and writes generated AI Studio media (PNG, JPEG, WebP, SVG, WAV, MP3, MP4) safely inside
+/// `<project>/<output_dir>/` with project boundary checks, secret-path guards, and unique filenames.
+fn save_generated_media_to_project(
+    folder: &Path,
+    project_name: &str,
+    output_dir: &str,
+    items: &[Value],
+) -> Result<Value> {
+    if !folder.is_dir() {
+        bail!("Project folder not found: {}", folder.display());
+    }
+    let rel_dir = output_dir
+        .trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string();
+    if rel_dir.is_empty()
+        || rel_dir.contains("..")
+        || Path::new(&rel_dir).is_absolute()
+        || crate::security::is_secret_rel_path(&rel_dir)
+    {
+        bail!("Invalid or blocked output directory: {output_dir}");
+    }
+    let root_canon = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let dest_dir = folder.join(&rel_dir);
+    fs::create_dir_all(&dest_dir)
+        .with_context(|| format!("failed to create output directory {}", dest_dir.display()))?;
+    let dest_dir_canon = fs::canonicalize(&dest_dir).unwrap_or_else(|_| dest_dir.clone());
+    if !dest_dir_canon.starts_with(&root_canon) {
+        bail!("Output directory escapes project folder");
+    }
+
+    let mut saved: Vec<Value> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for (idx, item) in items.iter().take(12).enumerate() {
+        let Some(b64) = item.get("data").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            errors.push(format!("item #{}: missing base64 data", idx + 1));
+            continue;
+        };
+        let Some(bytes) = crate::mcp_hub::decode_base64(b64) else {
+            errors.push(format!("item #{}: invalid base64 payload", idx + 1));
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > 48 * 1024 * 1024 {
+            errors.push(format!("item #{}: invalid size ({} bytes)", idx + 1, bytes.len()));
+            continue;
+        }
+        let mime = item
+            .get("mimeType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("image/png");
+        let default_ext = match mime.split(';').next().unwrap_or("").trim() {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            "image/svg+xml" => "svg",
+            "audio/wav" => "wav",
+            "audio/mpeg" | "audio/mp3" => "mp3",
+            "audio/ogg" => "ogg",
+            "video/mp4" => "mp4",
+            "video/webm" => "webm",
+            _ => "bin",
+        };
+        let raw_name = item
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("aistudio-asset-{}.{default_ext}", idx + 1));
+        let base_only = Path::new(&raw_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asset");
+        let clean_name: String = base_only
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' })
+            .take(96)
+            .collect();
+        let clean_name = clean_name.trim_matches('.').to_string();
+        let clean_name = if clean_name.is_empty() {
+            format!("aistudio-asset-{}.{default_ext}", idx + 1)
+        } else if !clean_name.contains('.') {
+            format!("{clean_name}.{default_ext}")
+        } else {
+            clean_name
+        };
+
+        let mut candidate_name = clean_name.clone();
+        let mut target = dest_dir_canon.join(&candidate_name);
+        if target.exists() {
+            let stem = Path::new(&clean_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("asset");
+            let ext = Path::new(&clean_name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or(default_ext);
+            for suffix in 2..=999u32 {
+                let next_nm = format!("{stem}-{suffix}.{ext}");
+                let next_path = dest_dir_canon.join(&next_nm);
+                if !next_path.exists() {
+                    candidate_name = next_nm;
+                    target = next_path;
+                    break;
+                }
+            }
+        }
+        let rel_path = format!("{rel_dir}/{candidate_name}");
+        if crate::security::is_secret_rel_path(&rel_path) {
+            errors.push(format!("{rel_path}: blocked secret path"));
+            continue;
+        }
+        match crate::config::write_atomic(&target, &bytes, false) {
+            Ok(()) => {
+                saved.push(json!({
+                    "path": rel_path,
+                    "filename": candidate_name,
+                    "mimeType": mime,
+                    "size": bytes.len(),
+                }));
+            }
+            Err(e) => errors.push(format!("{rel_path}: {e}")),
+        }
+    }
+    if saved.is_empty() {
+        bail!("Failed to save any generated media ({})", errors.join("; "));
+    }
+    Ok(json!({
+        "ok": true,
+        "project": project_name,
+        "outputDir": rel_dir,
+        "count": saved.len(),
+        "saved": saved,
+        "errors": errors,
+    }))
 }
 
 fn read_project_files_for_attachment(
@@ -4638,6 +4918,8 @@ async fn spawn_swarm_via_ctrl(
     open_compare: bool,
     auto_submit: bool,
     profile: Option<String>,
+    account_prefix: &str,
+    model: Option<&str>,
 ) -> Value {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -4679,12 +4961,13 @@ async fn spawn_swarm_via_ctrl(
         );
         let (rtx, rrx) = tokio::sync::oneshot::channel();
         let _ = tx.send(CdpControlCmd::OpenTab {
-            url: aistudio_new_chat_url(),
+            url: build_aistudio_surface_url("chat", account_prefix, model),
             seed_payload: Some(SeedTabPayload {
                 prompt,
                 auto_submit,
                 profile: profile.clone(),
                 inject_instructions: true,
+                media_task: None,
             }),
             role: Some(role.clone()),
             project: Some(proj_name.to_string()),
@@ -4734,12 +5017,13 @@ async fn spawn_swarm_via_ctrl(
         review_lines.push("Use `git_status` and `git_diff` to inspect worker changes and issue a clear merge verdict.".to_string());
         let (rtx, rrx) = tokio::sync::oneshot::channel();
         let _ = tx.send(CdpControlCmd::OpenTab {
-            url: format!("https://{AISTUDIO_HOST}/prompts/new_chat?compare=true"),
+            url: build_aistudio_surface_url("compare", account_prefix, model),
             seed_payload: Some(SeedTabPayload {
                 prompt: review_lines.join("\n"),
                 auto_submit: false,
                 profile: None,
                 inject_instructions: true,
+                media_task: None,
             }),
             role: Some("Reviewer (Compare)".to_string()),
             project: Some(proj_name.to_string()),
@@ -4795,6 +5079,8 @@ struct SeedTabPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
     inject_instructions: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_task: Option<Value>,
 }
 
 enum CdpControlCmd {
@@ -5102,6 +5388,10 @@ impl AiStudioManager {
                 "resultBudgetChars": prefs.result_budget_chars,
                 "contextWarnPct": prefs.context_warn_pct,
                 "contextCriticalPct": prefs.context_critical_pct,
+                "autoWrapUpEnabled": prefs.auto_wrap_up_enabled,
+                "autoWrapUpPct": prefs.auto_wrap_up_pct,
+                "autoMaxOutput": prefs.auto_max_output,
+                "autoRetryErrors": prefs.auto_retry_errors,
                 "virtualCursor": prefs.virtual_cursor,
                 "autoSubmitSeed": prefs.auto_submit_seed,
                 "autoPilot": prefs.auto_pilot,
@@ -5126,17 +5416,23 @@ impl AiStudioManager {
     }
 
     pub async fn open_surface_tab(&self, surface: &str, seed_prompt: Option<String>) -> Result<Value> {
-        let selected = self.status.lock().unwrap().selected_browser.clone();
+        let (selected, acct_prefix) = {
+            let st = self.status.lock().unwrap();
+            let mut acct = extract_google_account_prefix(&st.tab_url);
+            if acct.is_empty() {
+                for tab in &st.attached_tab_list {
+                    acct = extract_google_account_prefix(&tab.url);
+                    if !acct.is_empty() {
+                        break;
+                    }
+                }
+            }
+            (st.selected_browser.clone(), acct)
+        };
         let tx = self
             .pick_active_ctrl_tx(Some(&selected))
             .ok_or_else(|| anyhow!("Connect the Direct CDP bridge first before opening AI Studio tabs."))?;
-        let url = match surface {
-            "compare" => format!("https://{AISTUDIO_HOST}/prompts/new_chat?compare=true"),
-            "build" | "apps" => format!("https://{AISTUDIO_HOST}/apps"),
-            "live" => format!("https://{AISTUDIO_HOST}/live"),
-            "gemini" => format!("https://{GEMINI_WEB_HOST}/app"),
-            _ => aistudio_new_chat_url(),
-        };
+        let url = build_aistudio_surface_url(surface, &acct_prefix, None);
         let (rtx, rrx) = tokio::sync::oneshot::channel();
         let prefs = load_aistudio_prefs();
         let seed_payload = seed_prompt.map(|prompt| SeedTabPayload {
@@ -5148,6 +5444,7 @@ impl AiStudioManager {
                 Some(prefs.default_profile)
             },
             inject_instructions: true,
+            media_task: None,
         });
         tx.send(CdpControlCmd::OpenTab {
             url,
@@ -5175,7 +5472,19 @@ impl AiStudioManager {
         use_worktrees: bool,
         open_compare: bool,
     ) -> Result<Value> {
-        let selected = self.status.lock().unwrap().selected_browser.clone();
+        let (selected, acct_prefix) = {
+            let st = self.status.lock().unwrap();
+            let mut acct = extract_google_account_prefix(&st.tab_url);
+            if acct.is_empty() {
+                for tab in &st.attached_tab_list {
+                    acct = extract_google_account_prefix(&tab.url);
+                    if !acct.is_empty() {
+                        break;
+                    }
+                }
+            }
+            (st.selected_browser.clone(), acct)
+        };
         let tx = self
             .pick_active_ctrl_tx(Some(&selected))
             .ok_or_else(|| anyhow!("Connect the Direct CDP bridge first before launching a Swarm."))?;
@@ -5198,6 +5507,8 @@ impl AiStudioManager {
             open_compare,
             prefs.auto_submit_seed,
             prof,
+            &acct_prefix,
+            None,
         )
         .await)
     }
@@ -6087,6 +6398,14 @@ async fn run_cdp_bridge_loop(
     }
     let mut pending_creates: HashMap<u64, PendingCreateTab> = HashMap::new();
     let mut pending_eval_replies: HashMap<u64, (String, String, bool)> = HashMap::new(); // eval_id -> (session_id, req_id, is_fallback)
+    enum PendingAttachStep {
+        GetDoc { sid: String, req_id: String, files: Vec<String>, warnings: Vec<String> },
+        QueryInputs { sid: String, req_id: String, files: Vec<String>, warnings: Vec<String> },
+        SetFiles { sid: String, req_id: String, count: usize, warnings: Vec<String> },
+    }
+    let mut pending_attach_steps: HashMap<u64, PendingAttachStep> = HashMap::new();
+    let (attach_ready_tx, mut attach_ready_rx) =
+        mpsc::unbounded_channel::<(String, String, Vec<String>, Vec<String>)>();
     let mut pending_seed_payloads: HashMap<String, SeedTabPayload> = HashMap::new(); // targetId -> seed payload
     let mut pending_worker_sessions: HashMap<String, (String, String, String)> = HashMap::new(); // targetId -> (proj_id, mcp_sid, mcp_url)
     let mut swarm_target_ids: HashSet<String> = HashSet::new();
@@ -6185,6 +6504,49 @@ async fn run_cdp_bridge_loop(
                             });
                         }
                         status.lock().unwrap().swarm_workers.clear();
+                    }
+                }
+            }
+            Some((ev_sid, req_id, resolved_files, warnings)) = attach_ready_rx.recv() => {
+                if !attached_sessions.contains_key(&ev_sid) {
+                    continue;
+                }
+                if resolved_files.is_empty() {
+                    let id_js = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
+                    let resp_js = serde_json::to_string(&json!({
+                        "ok": false,
+                        "error": if warnings.is_empty() { "No files resolved for CDP attach.".to_string() } else { warnings.join("; ") }
+                    }))
+                    .unwrap_or_else(|_| "{}".to_string());
+                    let expr = format!("window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {resp_js});");
+                    let cmd = json!({
+                        "id": next_id(),
+                        "sessionId": ev_sid,
+                        "method": "Runtime.evaluate",
+                        "params": { "expression": expr, "silent": true }
+                    });
+                    if ws_tx.send_text(&cmd.to_string()).await.is_err() {
+                        break;
+                    }
+                } else {
+                    let dom_id = next_id();
+                    pending_attach_steps.insert(
+                        dom_id,
+                        PendingAttachStep::GetDoc {
+                            sid: ev_sid.clone(),
+                            req_id,
+                            files: resolved_files,
+                            warnings,
+                        },
+                    );
+                    let cmd = json!({
+                        "id": dom_id,
+                        "sessionId": ev_sid,
+                        "method": "DOM.getDocument",
+                        "params": { "depth": 1, "pierce": true }
+                    });
+                    if ws_tx.send_text(&cmd.to_string()).await.is_err() {
+                        break;
                     }
                 }
             }
@@ -6304,6 +6666,71 @@ async fn run_cdp_bridge_loop(
                                 } else {
                                     attached_targets.remove(&tid);
                                 }
+                            } else if let Some(step) = pending_attach_steps.remove(&resp_id) {
+                                let mut reply_attach = |sid: &str, req_id: &str, payload: Value| -> String {
+                                    let id_js = serde_json::to_string(req_id).unwrap_or_else(|_| "\"\"".to_string());
+                                    let resp_js = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+                                    let expr = format!(
+                                        "window.__reboundCdpReply && window.__reboundCdpReply({id_js}, {resp_js});"
+                                    );
+                                    json!({
+                                        "id": next_id(),
+                                        "sessionId": sid,
+                                        "method": "Runtime.evaluate",
+                                        "params": { "expression": expr, "silent": true }
+                                    })
+                                    .to_string()
+                                };
+                                match step {
+                                    PendingAttachStep::GetDoc { sid, req_id, files, warnings } => {
+                                        let root_id = v.pointer("/result/root/nodeId").and_then(|x| x.as_u64()).unwrap_or(0);
+                                        if root_id == 0 {
+                                            let msg_s = reply_attach(&sid, &req_id, json!({ "ok": false, "error": "CDP DOM.getDocument returned no root node." }));
+                                            let _ = ws_tx.send_text(&msg_s).await;
+                                        } else {
+                                            let qid = next_id();
+                                            pending_attach_steps.insert(qid, PendingAttachStep::QueryInputs { sid: sid.clone(), req_id, files, warnings });
+                                            let qcmd = json!({
+                                                "id": qid,
+                                                "sessionId": sid,
+                                                "method": "DOM.querySelectorAll",
+                                                "params": { "nodeId": root_id, "selector": "input[type=\"file\"]" }
+                                            });
+                                            let _ = ws_tx.send_text(&qcmd.to_string()).await;
+                                        }
+                                    }
+                                    PendingAttachStep::QueryInputs { sid, req_id, files, warnings } => {
+                                        let node_id = v
+                                            .pointer("/result/nodeIds")
+                                            .and_then(|x| x.as_array())
+                                            .and_then(|arr| arr.iter().filter_map(|n| n.as_u64()).find(|&n| n > 0))
+                                            .unwrap_or(0);
+                                        if node_id == 0 {
+                                            let msg_s = reply_attach(&sid, &req_id, json!({ "ok": false, "error": "No <input type=file> found in AI Studio page for native CDP attach." }));
+                                            let _ = ws_tx.send_text(&msg_s).await;
+                                        } else {
+                                            let sid_cmd = next_id();
+                                            let count = files.len();
+                                            pending_attach_steps.insert(sid_cmd, PendingAttachStep::SetFiles { sid: sid.clone(), req_id, count, warnings });
+                                            let scmd = json!({
+                                                "id": sid_cmd,
+                                                "sessionId": sid,
+                                                "method": "DOM.setFileInputFiles",
+                                                "params": { "nodeId": node_id, "files": files }
+                                            });
+                                            let _ = ws_tx.send_text(&scmd.to_string()).await;
+                                        }
+                                    }
+                                    PendingAttachStep::SetFiles { sid, req_id, count, warnings } => {
+                                        let payload = if let Some(err) = v.get("error") {
+                                            json!({ "ok": false, "error": format!("CDP DOM.setFileInputFiles failed: {err}") })
+                                        } else {
+                                            json!({ "ok": true, "attached": count, "via": "cdp-native", "warnings": warnings })
+                                        };
+                                        let msg_s = reply_attach(&sid, &req_id, payload);
+                                        let _ = ws_tx.send_text(&msg_s).await;
+                                    }
+                                }
                             } else if let Some((eval_sid, eval_req_id, is_fallback)) = pending_eval_replies.remove(&resp_id) {
                                 let err_detail = if let Some(err) = v.get("error") {
                                     eprintln!("[rebound-mcp][aistudio] CDP reply eval #{resp_id} error: {err}");
@@ -6392,6 +6819,14 @@ async fn run_cdp_bridge_loop(
                         if method == "Target.detachedFromTarget" {
                             if let Some(sid) = v["params"]["sessionId"].as_str() {
                                 pending_eval_replies.retain(|_, (s, _, _)| s != sid);
+                                pending_attach_steps.retain(|_, step| {
+                                    let s = match step {
+                                        PendingAttachStep::GetDoc { sid, .. }
+                                        | PendingAttachStep::QueryInputs { sid, .. }
+                                        | PendingAttachStep::SetFiles { sid, .. } => sid.as_str(),
+                                    };
+                                    s != sid
+                                });
                                 if let Ok(mut map) = tab_session_overrides.lock() {
                                     map.remove(sid);
                                 }
@@ -6403,9 +6838,11 @@ async fn run_cdp_bridge_loop(
                                 if let Some(tid) = attached_sessions.remove(sid) {
                                     attached_tab_meta.remove(sid);
                                     attached_targets.remove(&tid);
+                                    swarm_target_ids.remove(&tid);
                                     let mut st = status.lock().unwrap();
                                     st.attached_tabs = attached_sessions.len();
                                     st.attached_tab_list = attached_tab_meta.values().cloned().collect();
+                                    st.swarm_workers.retain(|w| w.target_id != tid);
                                 }
                                 if !persistent && attached_sessions.is_empty() {
                                     break;
@@ -6763,6 +7200,69 @@ async fn run_cdp_bridge_loop(
                                                 "params": { "expression": expr, "silent": true }
                                             });
                                             let _ = tx.send(cmd.to_string());
+                                        });
+                                        continue;
+                                    }
+                                    if msg_type == "CDP_ATTACH_FILES" {
+                                        let req_proj = msg["project"].as_str().unwrap_or("").trim().to_string();
+                                        let include_studio = msg.get("includeLatestStudioMedia").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let rel_paths: Vec<String> = msg
+                                            .get("paths")
+                                            .and_then(|v| v.as_array())
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                                                    .filter(|s| !s.is_empty())
+                                                    .take(6)
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        let b_clone = bridge.clone();
+                                        let atx = attach_ready_tx.clone();
+                                        let sid_owned = ev_sid.clone();
+                                        tokio::spawn(async move {
+                                            let mut warnings: Vec<String> = Vec::new();
+                                            let folder_opt = if !rel_paths.is_empty() {
+                                                let mut b = b_clone.lock().await;
+                                                b.refresh_projects_if_stale(Duration::from_secs(5)).await;
+                                                match b.resolve_project_id(&req_proj) {
+                                                    Ok((pid, _)) => b.projects.get(&pid).map(|p| PathBuf::from(&p.folder)),
+                                                    Err(e) => {
+                                                        warnings.push(e);
+                                                        None
+                                                    }
+                                                }
+                                            } else {
+                                                None
+                                            };
+                                            let (resolved_files, io_warnings) = tokio::task::spawn_blocking(move || {
+                                                let mut files: Vec<String> = Vec::new();
+                                                let mut warns: Vec<String> = Vec::new();
+                                                if let Some(folder) = folder_opt {
+                                                    match resolve_project_attachment_paths(&folder, &rel_paths) {
+                                                        Ok((abs, errs)) => {
+                                                            files.extend(abs);
+                                                            warns.extend(errs);
+                                                        }
+                                                        Err(e) => warns.push(e.to_string()),
+                                                    }
+                                                }
+                                                if include_studio {
+                                                    if let Ok(sm) = collect_latest_studio_media() {
+                                                        if let Some(p) = sm["path"].as_str().filter(|s| !s.is_empty()) {
+                                                            let clean = p.strip_prefix(r"\\?\").unwrap_or(p).to_string();
+                                                            files.push(clean);
+                                                        }
+                                                    } else {
+                                                        warns.push("No recent Studio media found.".to_string());
+                                                    }
+                                                }
+                                                (files, warns)
+                                            })
+                                            .await
+                                            .unwrap_or_else(|e| (Vec::new(), vec![format!("Attachment resolve task failed: {e}")]));
+                                            warnings.extend(io_warnings);
+                                            let _ = atx.send((sid_owned, req_id, resolved_files, warnings));
                                         });
                                         continue;
                                     }
@@ -7990,6 +8490,64 @@ mod tests {
         fs::write(tmp.join("manifest.json"), b"{}").unwrap();
         let third = sync_unpacked_extension_to(&tmp).unwrap();
         assert_eq!(third, 1);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v334_account_prefix_model_urls_cdp_paths_and_media_save_work() {
+        assert_eq!(
+            extract_google_account_prefix("https://aistudio.google.com/u/2/prompts/new_chat"),
+            "/u/2"
+        );
+        assert_eq!(
+            extract_google_account_prefix("https://aistudio.google.com/prompts/new_chat"),
+            ""
+        );
+        assert_eq!(
+            build_aistudio_surface_url("chat", "/u/1", Some("gemini-4-neon")),
+            "https://aistudio.google.com/u/1/prompts/new_chat?model=gemini-4-neon"
+        );
+        assert_eq!(
+            build_aistudio_surface_url("speech", "/u/1", Some("gemini-3.8-flash-tts")),
+            "https://aistudio.google.com/u/1/generate-speech"
+        );
+
+        let prefs = AiStudioPrefs::default();
+        assert!(!prefs.dynamic_thinking);
+        assert!(prefs.auto_max_output);
+        assert!(prefs.auto_retry_errors);
+        assert!(prefs.auto_wrap_up_enabled);
+
+        let tmp = std::env::temp_dir().join(format!("rebound-v334-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("report.docx"), b"PK\x03\x04fake-docx").unwrap();
+        fs::write(tmp.join(".env"), b"SECRET=1").unwrap();
+
+        let (abs, errs) = resolve_project_attachment_paths(
+            &tmp,
+            &["report.docx".to_string(), ".env".to_string(), "../bad.txt".to_string()],
+        )
+        .unwrap();
+        assert_eq!(abs.len(), 1);
+        assert!(abs[0].ends_with("report.docx"));
+        assert_eq!(errs.len(), 2);
+
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let saved = save_generated_media_to_project(
+            &tmp,
+            "demo",
+            "aistudio-media",
+            &[json!({
+                "filename": "hero.png",
+                "mimeType": "image/png",
+                "data": png_b64
+            })],
+        )
+        .unwrap();
+        assert_eq!(saved["ok"].as_bool(), Some(true));
+        assert_eq!(saved["count"].as_u64(), Some(1));
+        assert!(tmp.join("aistudio-media").join("hero.png").is_file());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

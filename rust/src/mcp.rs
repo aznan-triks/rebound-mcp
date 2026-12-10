@@ -1098,6 +1098,16 @@ pub async fn handle_rpc(
                                 "video/webm" => "webm",
                                 "video/quicktime" => "mov",
                                 "application/pdf" => "pdf",
+                                "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+                                "application/msword" => "doc",
+                                "application/vnd.openxmlformats-officedocument.wordprocessingml.template" => "dotx",
+                                "application/vnd.oasis.opendocument.text" => "odt",
+                                "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+                                "application/vnd.ms-powerpoint" => "ppt",
+                                "application/vnd.oasis.opendocument.presentation" => "odp",
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+                                "application/vnd.ms-excel" => "xls",
+                                "application/vnd.oasis.opendocument.spreadsheet" => "ods",
                                 _ => "bin",
                             };
                             content.push(json!({
