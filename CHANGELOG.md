@@ -3,6 +3,24 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.33.0] - 2026-12-10 — Network Switch & Tailscale Wake-Up Resilience + Project Removal Config Choice
+
+### Added & Fixed
+
+**Plain** :
+- **Automatic recovery on network switches (e.g. Wi-Fi to mobile hotspot) & offline/online transitions**: `rebound-mcp` now monitors active host network interfaces without spawning subprocesses, detects IP/gateway changes and browser `online`/`offline` events, debounces route stabilization, clears stale retry backoffs, refreshes Cloudflare & Tailscale Funnel tunnels automatically, and shows `Offline` / `Reconnecting...` status in the top bar pill (now clickable for both Tailscale Funnel and Cloudflare).
+- **Silent Tailscale wake-up when closed or stopped**: when Tailscale is closed or `Stopped`, `rebound-mcp` now silently starts `tailscale-ipn` in the background (without stealing window focus) and runs `tailscale up` instead of failing on `tailscale down`, and probes the public Funnel gateway with fresh non-pooled HTTP sockets so network changes never pass or fail on stale connections.
+- **Browser extension network resilience**: the AI Studio / Gemini Web bridge extension now reconnects enabled MCP projects automatically on `online` events and waits 1.5 s before retrying transient `502`/`503`/`504`/network errors.
+- **Project removal choice (keep settings vs wipe config)**: removing a permanent project now opens a clear dialog letting you choose between **Remove (keep settings)** or **Remove + wipe config** (clearing per-project overrides, recent entry, favorites pin, and undo history without ever touching files in your project folder on disk).
+
+**Technical** :
+- `rust/src/platform.rs`: added `network_fingerprint()` (UDP route probe + Win32 `GetIpAddrTable`), `is_process_named_running()`, and `launch_tailscale_background()` (`CREATE_NO_WINDOW` on Windows, `open -g -a Tailscale` on macOS, guarded by `EASY_MCP_NO_TS_BOUNCE`).
+- `rust/src/tunnel.rs`: added `TailscaleSnapshot` + `parse_tailscale_status_json()`, `tailscale_snapshot()`, `probe_http_client()` (`pool_max_idle_per_host(0)`), `ensure_tailscale_running()`, upgraded `bounce_tailscale_connection()` to wake stopped/closed daemons, and wired `ensure_tailscale_running()` into `start_tunnel()`.
+- `rust/src/server.rs`: cleared `tun.error` in `/api/set-public-url`, added `/api/refresh-tunnel`, and added network-change / exited-`cloudflared` auto-heal to the `serve` heartbeat loop.
+- `rust/src/config.rs`: added `remove_recent_project_in_home()`, `remove_recent_project()`, `purge_project_config_in_home()`, and `purge_project_config()`.
+- `rust/src/ui.rs`: added `UiState` network state (`network_online`, `tailscale_recovering`, `network_status_note`, `force_network_check`), 5 s `tokio::select!` network/wake-up watchdog, `sync_served_public_url()`, `refresh_cloudflare_instances()`, `verifier-reseau` action, `reseau` payload in `/api/etat`, `supprimerConfig` support in `supprimer-permanente`, and Tailscale host drift reconstruction in `handle_ui_mcp()` / `resolve_verified_mcp_link()`.
+- `interface/{index.html,app.js,app.css,textes.json}`, `extensions/aistudio-bridge/background.js`, `test-rust.js`, `regressions.json`: added `#modal-supprimer-projet`, `majPiluleTunnel()`, `online`/`offline`/`visibilitychange` handlers, 10 balanced FR/EN i18n keys, extension reconnect/retry, and end-to-end tests.
+
 ## [3.32.2] - 2026-12-10 — Automatic Chrome/Brave Extension Self-Update & Hot Tab Re-Injection
 
 ### Added & Fixed

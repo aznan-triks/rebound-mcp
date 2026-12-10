@@ -1054,6 +1054,117 @@ pub fn add_recent_project(dir: &str) -> Vec<String> {
     list
 }
 
+pub fn remove_recent_project_in_home(home_dir: &Path, dir: &str) -> bool {
+    let target = normalize_project_key(Path::new(dir));
+    if target.is_empty() {
+        return false;
+    }
+    let rec_path = home_dir.join("recent-projects.json");
+    let list: Vec<String> = fs::read_to_string(&rec_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default();
+    let orig_len = list.len();
+    let filtered: Vec<String> = list
+        .into_iter()
+        .filter(|item| normalize_project_key(Path::new(item)) != target)
+        .collect();
+    if filtered.len() == orig_len {
+        return false;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&filtered) {
+        let _ = write_atomic(&rec_path, json.as_bytes(), false);
+    }
+    true
+}
+
+#[allow(dead_code)]
+pub fn remove_recent_project(dir: &str) -> bool {
+    remove_recent_project_in_home(&easy_mcp_home(), dir)
+}
+
+/// Removes all stored rebound-mcp configuration for `project_root` inside `home_dir`
+/// (`config.json -> projects[*]`, `recent-projects.json`, and `historique/<hash>`).
+/// Never touches any file inside `project_root` itself.
+pub fn purge_project_config_in_home(home_dir: &Path, project_root: &Path) -> Result<Value> {
+    let target = normalize_project_key(project_root);
+    let mut removed_overrides = 0usize;
+    let cfg_path = home_dir.join("config.json");
+    if cfg_path.is_file() {
+        let mut cfg = load_json_object(&cfg_path);
+        let mut matching_keys: Vec<String> = Vec::new();
+        if let Some(pmap) = cfg.get("projects").and_then(|v| v.as_object()) {
+            for k in pmap.keys() {
+                if !target.is_empty() && normalize_project_key(Path::new(k)) == target {
+                    matching_keys.push(k.clone());
+                }
+            }
+        }
+        if !matching_keys.is_empty() {
+            let _ = fs::copy(&cfg_path, cfg_path.with_extension("json.bak"));
+            if let Some(pmap) = cfg.get_mut("projects").and_then(|v| v.as_object_mut()) {
+                for k in matching_keys {
+                    if pmap.remove(&k).is_some() {
+                        removed_overrides += 1;
+                    }
+                }
+            }
+            if cfg
+                .get("projects")
+                .and_then(|v| v.as_object())
+                .is_some_and(|m| m.is_empty())
+            {
+                cfg.remove("projects");
+            }
+            let json = serde_json::to_string_pretty(&Value::Object(cfg))? + "\n";
+            write_atomic(&cfg_path, json.as_bytes(), false)?;
+            invalidate_config_caches();
+        }
+    }
+
+    let removed_recent = remove_recent_project_in_home(home_dir, &project_root.to_string_lossy());
+
+    let mut removed_history = 0usize;
+    let hist_base = home_dir.join("historique");
+    if hist_base.is_dir() {
+        let disp = canonical_project_display(project_root);
+        let raw_str = project_root.to_string_lossy().into_owned();
+        let mut candidates = vec![
+            raw_str.clone(),
+            raw_str.replace('\\', "/"),
+            raw_str.replace('/', "\\"),
+            disp.clone(),
+            disp.replace('\\', "/"),
+            disp.replace('/', "\\"),
+        ];
+        if !target.is_empty() {
+            candidates.push(target.clone());
+            candidates.push(target.replace('/', "\\"));
+        }
+        let mut seen_hashes = std::collections::HashSet::new();
+        for c in candidates {
+            let key = c.to_ascii_lowercase();
+            let hash = crate::security::sha256_hex(&key)[..16].to_string();
+            if seen_hashes.insert(hash.clone()) {
+                let d = hist_base.join(&hash);
+                if d.is_dir() && fs::remove_dir_all(&d).is_ok() {
+                    removed_history += 1;
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "removedOverrides": removed_overrides,
+        "removedRecent": removed_recent,
+        "removedHistory": removed_history,
+    }))
+}
+
+pub fn purge_project_config(project_root: &Path) -> Result<Value> {
+    purge_project_config_in_home(&easy_mcp_home(), project_root)
+}
+
 /// Locates the repository root (the directory containing `interface/` and `bac-a-sable/`),
 /// checking the executable directory, its ancestors, and the current working directory.
 pub fn find_repo_root() -> PathBuf {
@@ -2032,6 +2143,58 @@ mod tests {
         assert!(!sb_cfg.exists());
         assert!(!ptr1.exists());
         assert!(!ptr2.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn purge_project_config_clears_overrides_recent_and_history_without_touching_folder() {
+        let base = std::env::temp_dir().join(format!("rebound-purge-proj-{}", random_hex(6)));
+        let home = base.join("home");
+        let proj_a = base.join("proj-a");
+        let proj_b = base.join("proj-b");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        let user_file = proj_a.join("keep-me.txt");
+        fs::write(&user_file, b"important user data").unwrap();
+
+        let disp_a = canonical_project_display(&proj_a);
+        let disp_b = canonical_project_display(&proj_b);
+        let cfg = json!({
+            "readOnly": false,
+            "projects": {
+                disp_a.clone(): { "readOnly": true, "tunnel": "none" },
+                disp_b.clone(): { "disableShell": false }
+            }
+        });
+        fs::write(home.join("config.json"), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        fs::write(
+            home.join("recent-projects.json"),
+            serde_json::to_string_pretty(&vec![&disp_a, &disp_b]).unwrap(),
+        )
+        .unwrap();
+
+        let hash_a = crate::security::sha256_hex(&disp_a.to_ascii_lowercase())[..16].to_string();
+        let hist_a = home.join("historique").join(&hash_a);
+        fs::create_dir_all(&hist_a).unwrap();
+        fs::write(hist_a.join("journal.jsonl"), b"{}\n").unwrap();
+
+        let res = purge_project_config_in_home(&home, &proj_a).unwrap();
+        assert_eq!(res["removedOverrides"].as_u64().unwrap(), 1);
+        assert_eq!(res["removedRecent"].as_bool().unwrap(), true);
+        assert_eq!(res["removedHistory"].as_u64().unwrap(), 1);
+
+        let after_cfg = load_json_object(&home.join("config.json"));
+        let projs = after_cfg["projects"].as_object().unwrap();
+        assert!(!projs.contains_key(&disp_a));
+        assert!(projs.contains_key(&disp_b));
+
+        let recents: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(home.join("recent-projects.json")).unwrap())
+                .unwrap();
+        assert_eq!(recents, vec![disp_b]);
+        assert!(!hist_a.exists());
+        assert_eq!(fs::read_to_string(&user_file).unwrap(), "important user data");
         let _ = fs::remove_dir_all(&base);
     }
 }

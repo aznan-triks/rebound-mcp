@@ -664,11 +664,14 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
     state.write_activity();
     state.write_admin_file();
 
-    // Background heartbeat: self-heal missing admin-<port>.json while alive, and refresh activity when jobs run.
+    // Background heartbeat: self-heal missing admin-<port>.json while alive, refresh activity when jobs run,
+    // and recover dead/stale tunnels after network changes.
     {
         let st = state.clone();
         tokio::spawn(async move {
             let mut ticks = 0u64;
+            let mut last_net = crate::platform::network_fingerprint();
+            let mut last_heal = Instant::now() - Duration::from_secs(60);
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 if st.shutting_down.load(Ordering::SeqCst) {
@@ -680,6 +683,69 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
                 ticks = ticks.wrapping_add(1);
                 if ticks % 6 == 0 && st.tool_ctx.jobs.lock().unwrap().running_count() > 0 {
                     st.write_activity();
+                }
+
+                let cur_net = crate::platform::network_fingerprint();
+                let net_changed = cur_net != last_net;
+                if net_changed {
+                    last_net = cur_net.clone();
+                }
+                if !cur_net.0 {
+                    continue;
+                }
+
+                let (tun_mode, tun_url_empty, cf_dead) = {
+                    let mut g = st.tunnel.lock().unwrap();
+                    let dead = g
+                        .child
+                        .as_mut()
+                        .and_then(|c| c.try_wait().ok())
+                        .is_some_and(|opt| opt.is_some());
+                    (g.mode.clone(), g.public_url.is_empty(), dead)
+                };
+
+                if tun_mode == "cloudflare" && (cf_dead || net_changed) && last_heal.elapsed() >= Duration::from_secs(15) {
+                    last_heal = Instant::now();
+                    if net_changed {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    stop_tunnel(&st.tunnel);
+                    let proj = st.tool_ctx.project_root.read().unwrap().clone();
+                    if let Err(e) = start_tunnel(
+                        st.tunnel.clone(),
+                        "cloudflare",
+                        st.port,
+                        st.token.clone(),
+                        st.url_slug.clone(),
+                        Some(&proj),
+                    )
+                    .await
+                    {
+                        st.tunnel.lock().unwrap().error = e.to_string();
+                    }
+                } else if tun_mode == "funnel"
+                    && std::env::var("EASY_MCP_NO_TS_BOUNCE").is_err()
+                    && !crate::config::ui_server_file().is_file()
+                    && (net_changed || tun_url_empty)
+                    && last_heal.elapsed() >= Duration::from_secs(30)
+                {
+                    last_heal = Instant::now();
+                    if net_changed {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    let proj = st.tool_ctx.project_root.read().unwrap().clone();
+                    if let Err(e) = start_tunnel(
+                        st.tunnel.clone(),
+                        "funnel",
+                        st.port,
+                        st.token.clone(),
+                        st.url_slug.clone(),
+                        Some(&proj),
+                    )
+                    .await
+                    {
+                        st.tunnel.lock().unwrap().error = e.to_string();
+                    }
                 }
             }
         });
@@ -1616,8 +1682,49 @@ async fn handle_admin(
                 )
                     .into_response();
             }
-            state.tunnel.lock().unwrap().public_url = clean.clone();
+            {
+                let mut tun = state.tunnel.lock().unwrap();
+                tun.public_url = clean.clone();
+                tun.error.clear();
+            }
             Json(json!({ "success": true, "publicUrl": clean })).into_response()
+        }
+        (Method::POST, "/api/refresh-tunnel") => {
+            let mode = state.tunnel.lock().unwrap().mode.clone();
+            if mode == "none" {
+                return Json(json!({
+                    "success": true,
+                    "tunnelMode": "none",
+                    "publicUrl": Value::Null,
+                    "error": Value::Null,
+                }))
+                .into_response();
+            }
+            if mode == "cloudflare" {
+                stop_tunnel(&state.tunnel);
+            }
+            let proj_root = state.tool_ctx.project_root.read().unwrap().clone();
+            let res = start_tunnel(
+                state.tunnel.clone(),
+                &mode,
+                state.port,
+                state.token.clone(),
+                state.url_slug.clone(),
+                Some(&proj_root),
+            )
+            .await;
+            let tun = state.tunnel.lock().unwrap();
+            let err = res
+                .err()
+                .map(|e| e.to_string())
+                .or_else(|| if tun.error.is_empty() { None } else { Some(tun.error.clone()) });
+            Json(json!({
+                "success": err.is_none(),
+                "tunnelMode": tun.mode,
+                "publicUrl": if tun.public_url.is_empty() { Value::Null } else { json!(tun.public_url) },
+                "error": err,
+            }))
+            .into_response()
         }
         (Method::POST, "/api/undo") => {
             let b = parse_body();

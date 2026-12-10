@@ -470,51 +470,217 @@ pub fn tailscale_installed() -> bool {
     Path::new(&bin).is_file() || crate::platform::command_exists(&bin)
 }
 
+/// Parsed snapshot of `tailscale status --json` output.
+#[derive(Debug, Clone, Default)]
+pub struct TailscaleSnapshot {
+    pub daemon_reachable: bool,
+    pub backend_state: String,
+    pub dns_name: String,
+    pub self_online: bool,
+    pub health: Vec<String>,
+    pub auth_url: String,
+}
+
+impl TailscaleSnapshot {
+    pub fn needs_login(&self) -> bool {
+        matches!(self.backend_state.as_str(), "NeedsLogin" | "NeedsMachineAuth")
+    }
+
+    pub fn is_running_with_dns(&self) -> bool {
+        self.backend_state == "Running" && !self.dns_name.is_empty()
+    }
+
+    pub fn has_connectivity_warning(&self) -> bool {
+        if !self.daemon_reachable || !self.self_online {
+            return true;
+        }
+        self.health.iter().any(|h| {
+            let l = h.to_ascii_lowercase();
+            l.contains("derp")
+                || l.contains("offline")
+                || l.contains("network")
+                || l.contains("stopped")
+                || l.contains("not connected")
+                || l.contains("timed out")
+        })
+    }
+
+    pub fn is_healthy_running(&self) -> bool {
+        self.is_running_with_dns() && !self.has_connectivity_warning()
+    }
+}
+
+/// Pure parser for `tailscale status --json`.
+pub fn parse_tailscale_status_json(bytes: &[u8]) -> TailscaleSnapshot {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return TailscaleSnapshot::default();
+    };
+    let Some(backend_state) = v.get("BackendState").and_then(|x| x.as_str()) else {
+        return TailscaleSnapshot::default();
+    };
+    let dns_name = v
+        .pointer("/Self/DNSName")
+        .and_then(|d| d.as_str())
+        .map(|s| s.trim_end_matches('.').to_string())
+        .unwrap_or_default();
+    let self_online = v
+        .pointer("/Self/Online")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let health = v
+        .get("Health")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let auth_url = v
+        .get("AuthURL")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    TailscaleSnapshot {
+        daemon_reachable: true,
+        backend_state: backend_state.to_string(),
+        dns_name,
+        self_online,
+        health,
+        auth_url,
+    }
+}
+
+/// Queries `tailscale status --json` once with a short timeout.
+pub async fn tailscale_snapshot() -> TailscaleSnapshot {
+    if !tailscale_installed() {
+        return TailscaleSnapshot::default();
+    }
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(4),
+        tailscale_cmd_async().args(["status", "--json"]).output(),
+    )
+    .await
+    else {
+        return TailscaleSnapshot::default();
+    };
+    parse_tailscale_status_json(&out.stdout)
+}
+
+/// Lightweight HTTP client with connection pooling disabled so network switches never reuse stale sockets.
+pub fn probe_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// Waits up to `max_wait` for the Tailscale daemon to report `BackendState == "Running"` with a DNS name.
-/// Returns `None` immediately when Tailscale is not installed.
+/// Prefers `Self.Online == true` during the first half of the budget, then accepts any `Running` state with DNS.
+/// Returns `None` immediately when Tailscale is not installed or needs login.
 pub async fn wait_for_tailscale_ready(max_wait: Duration) -> Option<String> {
     if !tailscale_installed() {
         return None;
     }
-    let deadline = Instant::now() + max_wait;
+    let start = Instant::now();
+    let deadline = start + max_wait;
+    let half_budget = max_wait / 2;
     loop {
-        if let Ok(Ok(out)) = tokio::time::timeout(
-            Duration::from_secs(3),
-            tailscale_cmd_async().args(["status", "--json"]).output(),
-        )
-        .await
+        let snap = tailscale_snapshot().await;
+        if snap.needs_login() {
+            return None;
+        }
+        if snap.is_healthy_running()
+            || (snap.is_running_with_dns() && start.elapsed() >= half_budget)
         {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                let backend = v.get("BackendState").and_then(|x| x.as_str()).unwrap_or("");
-                let dns = v
-                    .pointer("/Self/DNSName")
-                    .and_then(|d| d.as_str())
-                    .map(|s| s.trim_end_matches('.').to_string())
-                    .unwrap_or_default();
-                if backend == "Running" && !dns.is_empty() {
-                    return Some(dns);
-                }
-                // If user is explicitly logged out / needs login, don't keep polling.
-                if matches!(backend, "NeedsLogin" | "NeedsMachineAuth") {
-                    return None;
-                }
-            }
+            return Some(snap.dns_name);
         }
         if Instant::now() >= deadline {
-            return None;
+            return if snap.is_running_with_dns() {
+                Some(snap.dns_name)
+            } else {
+                None
+            };
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
-/// Cleanly cycles Tailscale (`tailscale down` -> `tailscale up`) without UAC or wiping Serve/Funnel
-/// configs, refreshing stale DERP/Funnel gateway sessions after PC wake-up or app relaunch.
-/// Returns `Ok(Some(dns))` on success, `Ok(None)` if Tailscale is not installed, or `Err` if the CLI
-/// refused the cycle (e.g. missing operator permission — caller should fall back to cycling Funnel paths).
+/// Ensures Tailscale is launched (silently in background if closed) and brought up (`tailscale up`)
+/// when stopped or disconnected, without UAC or touching user routes.
+pub async fn ensure_tailscale_running(max_wait: Duration) -> Result<Option<String>> {
+    if !tailscale_installed() {
+        return Ok(None);
+    }
+    let mut snap = tailscale_snapshot().await;
+    if snap.needs_login() {
+        return Ok(None);
+    }
+    if snap.is_healthy_running() {
+        return Ok(Some(snap.dns_name));
+    }
+
+    if !snap.daemon_reachable {
+        let bin = tailscale_bin();
+        if crate::platform::launch_tailscale_background(&bin) {
+            let launch_deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < launch_deadline {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                snap = tailscale_snapshot().await;
+                if snap.daemon_reachable {
+                    break;
+                }
+            }
+        }
+    }
+
+    if snap.needs_login() {
+        return Ok(None);
+    }
+    if snap.is_healthy_running() {
+        return Ok(Some(snap.dns_name));
+    }
+
+    if snap.daemon_reachable && matches!(snap.backend_state.as_str(), "Stopped" | "NoState" | "") {
+        let _lock = FunnelLock::acquire_async().await;
+        let up = tokio::time::timeout(
+            Duration::from_secs(12),
+            tailscale_cmd_async().arg("up").output(),
+        )
+        .await
+        .context("tailscale up timed out")?
+        .context("failed to run tailscale up")?;
+        if !up.status.success() {
+            let err = format!(
+                "{}{}",
+                String::from_utf8_lossy(&up.stdout).trim(),
+                String::from_utf8_lossy(&up.stderr).trim()
+            );
+            bail!("tailscale up failed: {err}");
+        }
+    }
+
+    Ok(wait_for_tailscale_ready(max_wait).await)
+}
+
+/// Cleanly cycles Tailscale (`tailscale down` -> `tailscale up`, or wakes Tailscale when stopped/closed)
+/// without UAC or wiping Serve/Funnel configs, refreshing stale DERP/Funnel gateway sessions after
+/// PC wake-up, network switches (e.g. Wi-Fi to hotspot), or app relaunch.
 pub async fn bounce_tailscale_connection() -> Result<Option<String>> {
     if !tailscale_installed() {
         return Ok(None);
     }
+    let snap = tailscale_snapshot().await;
+    if snap.needs_login() {
+        bail!("Tailscale requires login");
+    }
+    if !snap.daemon_reachable || snap.backend_state != "Running" {
+        return ensure_tailscale_running(Duration::from_secs(15)).await;
+    }
+
     let _lock = FunnelLock::acquire_async().await;
     let down = tokio::time::timeout(
         Duration::from_secs(8),
@@ -529,9 +695,12 @@ pub async fn bounce_tailscale_connection() -> Result<Option<String>> {
             String::from_utf8_lossy(&down.stdout).trim(),
             String::from_utf8_lossy(&down.stderr).trim()
         );
-        bail!("tailscale down failed: {err}");
+        let lower = err.to_ascii_lowercase();
+        if !lower.contains("already") && !lower.contains("not running") && !lower.contains("stopped") {
+            bail!("tailscale down failed: {err}");
+        }
     }
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let up = tokio::time::timeout(
         Duration::from_secs(12),
         tailscale_cmd_async().arg("up").output(),
@@ -548,7 +717,7 @@ pub async fn bounce_tailscale_connection() -> Result<Option<String>> {
         bail!("tailscale up failed: {err}");
     }
     drop(_lock);
-    Ok(wait_for_tailscale_ready(Duration::from_secs(12)).await)
+    Ok(wait_for_tailscale_ready(Duration::from_secs(15)).await)
 }
 
 /// Forces Tailscale Funnel to re-bind a path handler (`off` -> `--bg`) for `(local_port, slug)`
@@ -877,6 +1046,9 @@ pub async fn start_tunnel(
     }
 
     if mode == "funnel" {
+        if std::env::var("EASY_MCP_NO_TS_BOUNCE").is_err() && tailscale_dns_name().await.is_none() {
+            let _ = ensure_tailscale_running(Duration::from_secs(10)).await;
+        }
         let _lock = FunnelLock::acquire_async().await;
         let preferred_port = std::env::var("EASY_MCP_FUNNEL_PORT")
             .ok()
@@ -1098,5 +1270,46 @@ mod tests {
             .is_some_and(|p| p != std::process::id() && !crate::platform::is_process_alive(p));
         assert!(pid_dead);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_tailscale_status_json_handles_all_states() {
+        let empty = parse_tailscale_status_json(b"");
+        assert!(!empty.daemon_reachable);
+        assert!(empty.has_connectivity_warning());
+        assert!(!empty.is_healthy_running());
+
+        let healthy = br#"{
+            "BackendState": "Running",
+            "Self": { "DNSName": "box.tail123.ts.net.", "Online": true, "Relay": "par" },
+            "Health": []
+        }"#;
+        let s_ok = parse_tailscale_status_json(healthy);
+        assert!(s_ok.daemon_reachable);
+        assert_eq!(s_ok.dns_name, "box.tail123.ts.net");
+        assert!(s_ok.is_running_with_dns());
+        assert!(!s_ok.has_connectivity_warning());
+        assert!(s_ok.is_healthy_running());
+
+        let offline = br#"{
+            "BackendState": "Running",
+            "Self": { "DNSName": "box.tail123.ts.net.", "Online": false },
+            "Health": ["not connected to any DERP server"]
+        }"#;
+        let s_off = parse_tailscale_status_json(offline);
+        assert!(s_off.is_running_with_dns());
+        assert!(s_off.has_connectivity_warning());
+        assert!(!s_off.is_healthy_running());
+
+        let stopped = br#"{ "BackendState": "Stopped", "Self": { "DNSName": "box.tail123.ts.net.", "Online": false } }"#;
+        let s_stop = parse_tailscale_status_json(stopped);
+        assert!(s_stop.daemon_reachable);
+        assert!(!s_stop.needs_login());
+        assert!(!s_stop.is_running_with_dns());
+
+        let login = br#"{ "BackendState": "NeedsLogin", "AuthURL": "https://login.tailscale.com/a/123" }"#;
+        let s_login = parse_tailscale_status_json(login);
+        assert!(s_login.needs_login());
+        assert_eq!(s_login.auth_url, "https://login.tailscale.com/a/123");
     }
 }

@@ -1292,6 +1292,160 @@ pub fn kill_process_tree(pid: u32) {
     }
 }
 
+/// Returns `(has_route, fingerprint)` for the host's active network state without spawning a subprocess.
+/// Detects interface switches (Wi-Fi -> phone hotspot, VPN reconnect, DHCP IP renewal, offline <-> online).
+pub fn network_fingerprint() -> (bool, String) {
+    let mut route_ip: Option<std::net::Ipv4Addr> = None;
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("1.1.1.1:53").is_ok() {
+            if let Ok(std::net::SocketAddr::V4(addr)) = sock.local_addr() {
+                let ip = *addr.ip();
+                if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                    route_ip = Some(ip);
+                }
+            }
+        }
+    }
+
+    let mut addrs: Vec<std::net::Ipv4Addr> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::NO_ERROR;
+        use windows::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRTABLE};
+
+        unsafe {
+            let mut size = 0u32;
+            let _ = GetIpAddrTable(None, &mut size, true);
+            if size > 0 {
+                let mut buf = vec![0u8; size as usize];
+                if GetIpAddrTable(Some(buf.as_mut_ptr() as *mut MIB_IPADDRTABLE), &mut size, true)
+                    == NO_ERROR.0
+                {
+                    let tbl = &*(buf.as_ptr() as *const MIB_IPADDRTABLE);
+                    let rows = std::slice::from_raw_parts(
+                        tbl.table.as_ptr(),
+                        tbl.dwNumEntries as usize,
+                    );
+                    for row in rows {
+                        let ip = std::net::Ipv4Addr::from(u32::from_be(row.dwAddr));
+                        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                            addrs.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rip) = route_ip {
+        if !addrs.contains(&rip) {
+            addrs.push(rip);
+        }
+    }
+    addrs.sort();
+    addrs.dedup();
+
+    let has_route = route_ip.is_some() || !addrs.is_empty();
+    let fp = if !has_route {
+        "offline".to_string()
+    } else {
+        let route_str = route_ip
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let list_str = addrs
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("route={route_str}|addrs={list_str}")
+    };
+    (has_route, fp)
+}
+
+/// Returns true if any running process matches `target_stem` (case-insensitive, `.exe` stripped).
+pub fn is_process_named_running(target_stem: &str) -> bool {
+    let want = target_stem.trim().to_ascii_lowercase();
+    let want_stem = want.strip_suffix(".exe").unwrap_or(&want);
+    if want_stem.is_empty() {
+        return false;
+    }
+    let mut cache = sys_cache().lock().unwrap();
+    cache.sys.refresh_processes(ProcessesToUpdate::All, true);
+    for proc_info in cache.sys.processes().values() {
+        let pname = proc_info.name().to_string_lossy().to_ascii_lowercase();
+        let pstem = pname.strip_suffix(".exe").unwrap_or(&pname);
+        if pstem == want_stem {
+            return true;
+        }
+        if let Some(exe) = proc_info.exe() {
+            if let Some(estem) = exe.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()) {
+                if estem == want_stem {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Launches the Tailscale tray/background app silently (never steals window focus) when installed
+/// and not yet running. Returns true if a launch was initiated.
+pub fn launch_tailscale_background(tailscale_cli_path: &str) -> bool {
+    if std::env::var("EASY_MCP_NO_TS_BOUNCE").is_ok() {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        if is_process_named_running("tailscale-ipn") {
+            return false;
+        }
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(parent) = Path::new(tailscale_cli_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                candidates.push(parent.join("tailscale-ipn.exe"));
+            }
+        }
+        candidates.push(std::path::PathBuf::from(
+            r"C:\Program Files\Tailscale\tailscale-ipn.exe",
+        ));
+        for bin in candidates {
+            if bin.is_file() {
+                if Command::new(&bin)
+                    .creation_flags(0x0800_0000)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tailscale_cli_path;
+        let app = Path::new("/Applications/Tailscale.app");
+        if app.exists() {
+            return Command::new("open")
+                .args(["-g", "-a", "Tailscale"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok();
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = tailscale_cli_path;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1326,5 +1480,19 @@ mod tests {
         // U+00C9 (Latin capital E with acute) in UTF-16LE is [0xC9, 0x00] -> base64 "yQA="
         assert_eq!(encode_ps_utf16le_base64("\u{00C9}"), "yQA=");
         assert_eq!(encode_ps_utf16le_base64("hi"), "aABpAA==");
+    }
+
+    #[test]
+    fn network_fingerprint_returns_valid_non_empty_state() {
+        let (has_route, fp) = network_fingerprint();
+        assert!(!fp.is_empty());
+        if has_route {
+            assert!(fp.starts_with("route="));
+            assert!(fp.contains("|addrs="));
+        } else {
+            assert_eq!(fp, "offline");
+        }
+        assert!(!is_process_named_running(""));
+        assert!(!is_process_named_running("definitely_not_a_real_rebound_proc_xyz"));
     }
 }

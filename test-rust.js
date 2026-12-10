@@ -788,6 +788,89 @@ async function call(name, args, sessionId = '') {
     permQuotedAdd.ok === true && permQuotedDup.ok === false && permQuotedDup.alreadyExists === true,
     JSON.stringify({ permQuotedAdd, permQuotedDup })
   );
+
+  // Project removal choice (keep config vs wipe config) + network check endpoints
+  const purgeDir = path.join(home, 'purge-cfg-test');
+  fs.mkdirSync(purgeDir, { recursive: true });
+  fs.writeFileSync(path.join(purgeDir, 'keep.txt'), 'user-file-untouched');
+  const purgeAdd1 = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'ajouter-permanente', dossier: purgeDir, slug: 'purge-test', demarrer: false, autostart: false }),
+  }).then(r => r.json());
+  await fetch(`${uiBase}/api/reglages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ _project: purgeDir, 'easy:readOnly': true }),
+  });
+  await fetch(`${uiBase}/api/favoris`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ dossier: purgeDir, action: 'add' }),
+  });
+  const mcpBeforeKeep = await fetch(`${uiBase}/api/mcp`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const itemKeep = (mcpBeforeKeep.permanentes || []).find(p => p.slug === 'purge-test');
+  const delKeep = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'supprimer-permanente', id: itemKeep?.id || '', supprimerConfig: false }),
+  }).then(r => r.json());
+  await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'ajouter-permanente', dossier: purgeDir, slug: 'purge-test', demarrer: false, autostart: false }),
+  });
+  const mcpAfterKeepReadd = await fetch(`${uiBase}/api/mcp`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const itemReadded = (mcpAfterKeepReadd.permanentes || []).find(p => p.slug === 'purge-test');
+  const delPurge = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'supprimer-permanente', id: itemReadded?.id || '', supprimerConfig: true }),
+  }).then(r => r.json());
+  await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'ajouter-permanente', dossier: purgeDir, slug: 'purge-test-clean', demarrer: false, autostart: false }),
+  });
+  const mcpAfterPurgeReadd = await fetch(`${uiBase}/api/mcp`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const itemClean = (mcpAfterPurgeReadd.permanentes || []).find(p => p.slug === 'purge-test-clean');
+  const favAfterPurge = await fetch(`${uiBase}/api/favoris`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  if (itemClean) {
+    await fetch(`${uiBase}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+      body: JSON.stringify({ nom: 'supprimer-permanente', id: itemClean.id, supprimerConfig: true }),
+    });
+  }
+  const netCheck = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'verifier-reseau' }),
+  }).then(r => r.json());
+  const etatWithNet = await fetch(`${uiBase}/api/etat`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const refreshTunLocal = await fetch(`${B}/api/refresh-tunnel`, {
+    method: 'POST',
+    headers: { ...admHdr, 'Content-Type': 'application/json' },
+    body: '{}',
+  }).then(r => r.json());
+  ok(
+    'UI project deletion choice (keep vs purge config) and network resilience endpoints work cleanly',
+    purgeAdd1.ok === true &&
+      (itemKeep?.overrideCount || 0) > 0 &&
+      delKeep.ok === true &&
+      delKeep.purgedConfig === false &&
+      (itemReadded?.overrideCount || 0) > 0 &&
+      delPurge.ok === true &&
+      delPurge.purgedConfig === true &&
+      (itemClean?.overrideCount || 0) === 0 &&
+      !(favAfterPurge.favoris || []).some(f => f.toLowerCase().includes('purge-cfg-test')) &&
+      fs.readFileSync(path.join(purgeDir, 'keep.txt'), 'utf8') === 'user-file-untouched' &&
+      netCheck.ok === true &&
+      typeof etatWithNet.reseau?.enLigne === 'boolean' &&
+      refreshTunLocal.success === true &&
+      refreshTunLocal.tunnelMode === 'none',
+    JSON.stringify({ delKeep, itemReaddedOv: itemReadded?.overrideCount, delPurge, itemCleanOv: itemClean?.overrideCount, netCheck, reseau: etatWithNet.reseau, refreshTunLocal })
+  );
   const dbgOn = await fetch(`${uiBase}/api/debug`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },

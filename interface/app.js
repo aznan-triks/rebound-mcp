@@ -156,7 +156,7 @@ const RAISON_CLES = {
   icone: () => t('ui.reason.icone'),
 };
 
-let dernierEtat = null, dernierMcp = null, arbreCoupeActuel = false, arbreLongueur = 0;
+let dernierEtat = null, dernierMcp = null, dernierReseau = null, arbreCoupeActuel = false, arbreLongueur = 0;
 let mcpEtaitEnMarche = null;
 let instancePort = URL_INSTANCE || Number(localStorage.getItem('instance_port') || '0');
 let sessionFiltre = '';
@@ -680,6 +680,10 @@ function afficherEtat(e, depuisTexte = false) {
   if (!depuisTexte && e.msg.n !== dernierMsg) { if (dernierMsg !== -1 && e.msg.texte) toast(e.msg.texte, e.msg.erreur); dernierMsg = e.msg.n; }
   if (e.update) majAffichageUpdate(e.update);
   if (e.updateProgress) majProgressionUpdate(e.updateProgress);
+  if (e.reseau) {
+    dernierReseau = e.reseau;
+    majPiluleTunnel(dernierMcp);
+  }
   majSandboxStepper(e);
   majGlobalProgress();
   $('#connexion').hidden = true;
@@ -1187,6 +1191,7 @@ addEventListener('keydown', e => {
     if ($('#modal-factory-reset') && !$('#modal-factory-reset').hidden) { if (typeof fermerModalFactoryReset === 'function') fermerModalFactoryReset(); else $('#modal-factory-reset').hidden = true; return; }
     if ($('#modal-palette') && !$('#modal-palette').hidden) { window.fermerPalette?.(); return; }
     if ($('#modal-renommer') && !$('#modal-renommer').hidden) { window.fermerRenommer?.(); return; }
+    if ($('#modal-supprimer-projet') && !$('#modal-supprimer-projet').hidden) { window.fermerSupprimerProjet?.(); return; }
     if ($('#modal-doctor') && !$('#modal-doctor').hidden) { $('#modal-doctor').hidden = true; return; }
     if ($('#modal-changelog') && !$('#modal-changelog').hidden) { if (typeof fermerModalChangelog === 'function') fermerModalChangelog(); else $('#modal-changelog').hidden = true; return; }
     if ($('#modal-guide') && !$('#modal-guide').hidden) { fermerGuide(true); return; }
@@ -6983,6 +6988,57 @@ async function sonderMultiMaintenant() {
 
 // ---- Running rebound-mcp ----
 const li = (txt, cls) => Object.assign(document.createElement('li'), { textContent: txt, className: cls || '' });
+function majPiluleTunnel(m) {
+  const tpPill = $('#barre-tunnel-pill'), tpTxt = $('#barre-tunnel-txt');
+  if (!tpPill || !tpTxt) return;
+  if (dernierReseau && dernierReseau.enLigne === false) {
+    tpPill.hidden = false;
+    tpPill.disabled = true;
+    tpPill.className = 'barre-statut-pill si-mcp err';
+    tpTxt.textContent = t('ui.bar.network_offline');
+    tpPill.title = t('ui.bar.network_offline');
+    if (typeof ajusterModeInstancesBarre === 'function') ajusterModeInstancesBarre();
+    return;
+  }
+  if (dernierReseau && dernierReseau.recuperation) {
+    tpPill.hidden = false;
+    tpPill.disabled = true;
+    tpPill.className = 'barre-statut-pill si-mcp warn';
+    tpTxt.textContent = t('ui.bar.tunnel_reconnecting');
+    tpPill.title = t('ui.bar.tunnel_reconnecting');
+    if (typeof ajusterModeInstancesBarre === 'function') ajusterModeInstancesBarre();
+    return;
+  }
+  if (!m || !m.enMarche) {
+    tpPill.hidden = true;
+    return;
+  }
+  tpPill.hidden = false;
+  const mode = String(m.tunnel || '').toLowerCase();
+  const clickable = mode === 'funnel' || mode === 'cloudflare';
+  const clickHint = mode === 'funnel'
+    ? ` · ${t('ui.proj.reconnect_ts_title')}`
+    : (mode === 'cloudflare' ? ` · ${t('ui.proj.reconnect_cf_title')}` : '');
+  tpPill.disabled = !clickable;
+  if (m.tunnelErreur) {
+    tpPill.className = 'barre-statut-pill si-mcp err';
+    tpTxt.textContent = t('ui.bar.tunnel_error');
+    tpPill.title = m.tunnelErreur + clickHint;
+  } else if (mode === 'none' || mode === 'local') {
+    tpPill.className = 'barre-statut-pill si-mcp local';
+    tpTxt.textContent = t('ui.bar.tunnel_local');
+    tpPill.title = '';
+  } else if (m.lien) {
+    tpPill.className = 'barre-statut-pill si-mcp ok';
+    tpTxt.textContent = m.tunnel ? `${m.tunnel}` : t('ui.bar.tunnel_ready');
+    tpPill.title = (m.tunnel ? `${m.tunnel} — ${t('ui.bar.tunnel_ready')}` : t('ui.bar.tunnel_ready')) + clickHint;
+  } else {
+    tpPill.className = 'barre-statut-pill si-mcp warn';
+    tpTxt.textContent = t('ui.bar.tunnel_pending');
+    tpPill.title = t('ui.bar.tunnel_pending') + clickHint;
+  }
+  if (typeof ajusterModeInstancesBarre === 'function') ajusterModeInstancesBarre();
+}
 function afficherMcp(m) {
   dernierMcp = m;
   if (m && m.readOnlyAuth) {
@@ -7049,7 +7105,7 @@ function afficherMcp(m) {
     }
     if (badgeSeanceDot) badgeSeanceDot.hidden = true;
     $('#badge-studio').hidden = true;
-    if ($('#barre-tunnel-pill')) $('#barre-tunnel-pill').hidden = true;
+    majPiluleTunnel(m);
     if ($('#barre-agents-pill')) $('#barre-agents-pill').hidden = true;
     if (instBarre) instBarre.hidden = true;
     sessPilules.hidden = true;
@@ -7348,31 +7404,7 @@ function afficherMcp(m) {
     kpiTunnelCarte.classList.toggle('kpi-ok', !m.tunnelErreur && lienOk);
     kpiTunnelCarte.classList.toggle('kpi-warn', !m.tunnelErreur && !lienOk);
   }
-  const tpPill = $('#barre-tunnel-pill'), tpTxt = $('#barre-tunnel-txt');
-  if (tpPill && tpTxt) {
-    tpPill.hidden = false;
-    const mode = String(m.tunnel || '').toLowerCase();
-    const clickHint = mode === 'funnel' ? ` · ${t('ui.proj.reconnect_ts_title')}` : '';
-    tpPill.disabled = mode !== 'funnel';
-    if (m.tunnelErreur) {
-      tpPill.className = 'barre-statut-pill si-mcp err';
-      tpTxt.textContent = t('ui.bar.tunnel_error');
-      tpPill.title = m.tunnelErreur + clickHint;
-    } else if (mode === 'none' || mode === 'local') {
-      tpPill.className = 'barre-statut-pill si-mcp local';
-      tpTxt.textContent = t('ui.bar.tunnel_local');
-      tpPill.title = '';
-    } else if (m.lien) {
-      tpPill.className = 'barre-statut-pill si-mcp ok';
-      tpTxt.textContent = m.tunnel ? `${m.tunnel}` : t('ui.bar.tunnel_ready');
-      tpPill.title = (m.tunnel ? `${m.tunnel} — ${t('ui.bar.tunnel_ready')}` : t('ui.bar.tunnel_ready')) + clickHint;
-    } else {
-      tpPill.className = 'barre-statut-pill si-mcp warn';
-      tpTxt.textContent = t('ui.bar.tunnel_pending');
-      tpPill.title = t('ui.bar.tunnel_pending') + clickHint;
-    }
-    if (typeof ajusterModeInstancesBarre === 'function') ajusterModeInstancesBarre();
-  }
+  majPiluleTunnel(m);
   $('#kpi-duree').textContent = `${m.minutes} min`;
   $('#kpi-appels').textContent = String(m.appels);
   $('#kpi-erreurs').textContent = t('ui.session.kpi_errors', { count: m.erreurs });
@@ -7640,8 +7672,10 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
   if (btnMulti) btnMulti.hidden = insts.length < 2;
   const btnReconTs = $('#btn-reconnect-tailscale');
   if (btnReconTs) {
-    const hasFunnel = runningPermCount > 0 && (configuredTunnel === 'funnel' || (dernierMcp && String(dernierMcp.tunnel || '').toLowerCase() === 'funnel'));
-    btnReconTs.hidden = !hasFunnel;
+    const hasFunnel = configuredTunnel === 'funnel'
+      || perms.some(p => String(p.tunnelMode || '').toLowerCase() === 'funnel')
+      || (dernierMcp && String(dernierMcp.tunnel || '').toLowerCase() === 'funnel');
+    btnReconTs.hidden = !hasFunnel || entries.length === 0;
   }
   if (btnAll) btnAll.hidden = !perms.some(p => !p.actif);
   if (btnStopAll) btnStopAll.hidden = runningPermCount < 2;
@@ -7959,10 +7993,7 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
     if (p.isPerm) {
       menuItems.push(Object.assign(document.createElement('div'), { className: 'perm-more-sep', role: 'separator' }));
       addMenuBtn('✕', t('ui.perm.remove'), 'danger', () => {
-        confirmerAction(t('ui.perm.remove_confirm', { slug: p.slug }), async () => {
-          const r = await api('action', { nom: 'supprimer-permanente', id: p.id }).catch(e => ({ ok: false, message: e.message }));
-          toast(r.message, !r.ok); await sonder();
-        });
+        window.ouvrirSupprimerProjet?.(p);
       });
     }
 
@@ -13944,6 +13975,64 @@ async function chargerConfig() {
     $('#renommer-fermer')?.addEventListener('click', fermerRenommer);
     $('#modal-renommer')?.addEventListener('click', ev => { if (ev.target === ev.currentTarget) fermerRenommer(); });
 
+    // Remove permanent project modal (keep settings vs wipe all saved config)
+    let supprProjCible = null;
+    function fermerSupprimerProjet() {
+      if ($('#modal-supprimer-projet')) $('#modal-supprimer-projet').hidden = true;
+      supprProjCible = null;
+    }
+    window.fermerSupprimerProjet = fermerSupprimerProjet;
+    window.ouvrirSupprimerProjet = p => {
+      supprProjCible = p;
+      majIconeProjetEl($('#suppr-proj-ico'), p.dossier || '');
+      if ($('#suppr-proj-slug')) $('#suppr-proj-slug').textContent = `/${p.slug}`;
+      if ($('#suppr-proj-dossier')) $('#suppr-proj-dossier').textContent = p.dossier || '';
+      const ovCount = Number(p.overrideCount || 0);
+      if ($('#suppr-proj-cfg-info')) {
+        $('#suppr-proj-cfg-info').textContent = ovCount > 0
+          ? t('ui.perm.delete_cfg_count', { count: ovCount })
+          : t('ui.perm.delete_cfg_none');
+      }
+      if ($('#modal-supprimer-projet')) $('#modal-supprimer-projet').hidden = false;
+      setTimeout(() => { $('#suppr-proj-garder')?.focus(); }, 20);
+    };
+    async function executerSuppressionProjet(supprimerConfig) {
+      if (!supprProjCible) return;
+      const cible = supprProjCible;
+      const btn = supprimerConfig ? $('#suppr-proj-purger') : $('#suppr-proj-garder');
+      await avecChargement(btn, async () => {
+        const r = await api('action', {
+          nom: 'supprimer-permanente',
+          id: cible.id,
+          supprimerConfig: !!supprimerConfig,
+        }).catch(e => ({ ok: false, message: e.message }));
+        toast(r.message, !r.ok);
+        if (r.ok) {
+          fermerSupprimerProjet();
+          if (supprimerConfig) {
+            const normTarget = normPath(cible.dossier);
+            favorisDossiers = favorisDossiers.filter(f => normPath(f) !== normTarget);
+            localStorage.setItem('dossiers_favoris', JSON.stringify(favorisDossiers));
+            if (typeof majPucesFavoris === 'function') majPucesFavoris();
+            if (reglagesProjet && normPath(reglagesProjet) === normTarget) {
+              reglagesProjet = '';
+            }
+            if (instancePort === cible.port) {
+              instancePort = 0;
+              localStorage.removeItem('instance_port');
+            }
+            await chargerConfig();
+          }
+          await sonder();
+        }
+      });
+    }
+    $('#suppr-proj-garder')?.addEventListener('click', () => executerSuppressionProjet(false));
+    $('#suppr-proj-purger')?.addEventListener('click', () => executerSuppressionProjet(true));
+    $('#suppr-proj-annuler')?.addEventListener('click', fermerSupprimerProjet);
+    $('#suppr-proj-fermer')?.addEventListener('click', fermerSupprimerProjet);
+    $('#modal-supprimer-projet')?.addEventListener('click', ev => { if (ev.target === ev.currentTarget) fermerSupprimerProjet(); });
+
     // Doctor (Health Check) modal
     let dernierDoctorJson = null;
     async function ouvrirDoctor() {
@@ -14357,10 +14446,17 @@ async function chargerConfig() {
       toast(r.message, !r.ok);
       await sonder();
     });
+    const lancerReconnexionCloudflare = btn => avecChargement(btn, async () => {
+      const r = await api('action', { nom: 'reparer-tunnel' }).catch(e => ({ ok: false, message: e.message }));
+      toast(r.message, !r.ok);
+      await sonder();
+    });
     $('#btn-reconnect-tailscale')?.addEventListener('click', ev => lancerReconnexionTailscale(ev.currentTarget));
     $('#barre-tunnel-pill')?.addEventListener('click', ev => {
       if (ev.currentTarget.disabled) return;
-      lancerReconnexionTailscale(ev.currentTarget);
+      const mode = String((dernierMcp && dernierMcp.tunnel) || '').toLowerCase();
+      if (mode === 'cloudflare') lancerReconnexionCloudflare(ev.currentTarget);
+      else lancerReconnexionTailscale(ev.currentTarget);
     });
     $('#palette-mode-pill')?.addEventListener('click', () => {
       const next = paletteMode === 'files' ? 'cmd' : 'files';
@@ -14473,11 +14569,25 @@ async function chargerConfig() {
     };
     boucleDirect();
 
+    let netDebounceTimer = null;
+    window.addEventListener('online', () => {
+      clearTimeout(netDebounceTimer);
+      netDebounceTimer = setTimeout(() => {
+        api('action', { nom: 'verifier-reseau' }).catch(() => null).finally(() => sonder());
+      }, 600);
+    });
+    window.addEventListener('offline', () => {
+      if (dernierReseau) dernierReseau.enLigne = false;
+      else dernierReseau = { enLigne: false, recuperation: false, note: 'offline' };
+      majPiluleTunnel(dernierMcp);
+    });
+
     document.addEventListener('visibilitychange', () => {
       const cache = document.hidden;
       document.body.classList.toggle('en-veille', cache);
       if (!cache) {
         dernierActifTs = Date.now();
+        api('action', { nom: 'verifier-reseau' }).catch(() => null);
         sonder();
         if (!sceneTimer) boucleScene();
         if (!directTimer) boucleDirect();

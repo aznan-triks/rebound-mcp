@@ -1546,6 +1546,31 @@
   </div>
 </div>
 
+<div class="film-modal-fond" id="modal-supprimer-projet" hidden role="dialog" aria-modal="true" aria-labelledby="suppr-proj-titre">
+  <div class="film-modal carte modal-compact">
+    <div class="film-modal-entete">
+      <h2 id="suppr-proj-titre" data-t="ui.perm.delete_modal_title">Remove project</h2>
+      <button type="button" class="mini-btn" id="suppr-proj-fermer" aria-label="Close">✕</button>
+    </div>
+    <div class="renommer-proj-row">
+      <img class="proj-ico" id="suppr-proj-ico" alt="" width="20" height="20" hidden>
+      <div>
+        <strong id="suppr-proj-slug"></strong>
+        <p class="doux" id="suppr-proj-dossier"></p>
+      </div>
+    </div>
+    <p class="suppr-proj-note" id="suppr-proj-cfg-info"></p>
+    <small class="doux" data-t="ui.perm.delete_disk_safe">No files inside your project folder on disk will be deleted.</small>
+    <div class="film-modal-pied suppr-proj-actions">
+      <button type="button" id="suppr-proj-annuler" data-t="ui.confirm.cancel">Cancel</button>
+      <div class="film-modal-actions">
+        <button type="button" id="suppr-proj-garder" data-t="ui.perm.delete_keep_cfg">Remove (keep settings)</button>
+        <button type="button" class="danger" id="suppr-proj-purger" data-t="ui.perm.delete_wipe_cfg">Remove + wipe config</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="film-modal-fond" id="modal-doctor" hidden role="dialog" aria-modal="true" aria-labelledby="doctor-titre">
   <div class="film-modal carte modal-integrer">
     <div class="film-modal-entete">

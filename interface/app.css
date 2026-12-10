@@ -3714,6 +3714,9 @@ button.brand-version.has-update {
 
 /* Shortcuts & Integrate modals + Drag & Drop overlay */
 .modal-compact { max-width: 500px; }
+.suppr-proj-note { margin: 8px 0 4px; font-size: 13px; line-height: 1.45; }
+.suppr-proj-actions { gap: 8px; margin-top: 10px; }
+.suppr-proj-actions .film-modal-actions { flex-wrap: wrap; justify-content: flex-end; }
 .modal-integrer { max-width: 680px; max-height: 85vh; overflow: auto; }
 .liste-raccourcis {
   list-style: none;

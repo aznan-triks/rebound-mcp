@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,7 +29,8 @@ use crate::config::{
 };
 use crate::platform::{
     command_exists, copy_to_clipboard, detect_system_language, free_memory_gb, is_process_alive,
-    open_app_window, open_file_in_editor, open_folder_in_explorer, pick_path_native,
+    network_fingerprint, open_app_window, open_file_in_editor, open_folder_in_explorer,
+    pick_path_native,
 };
 use crate::sandbox::{start_sandbox, stop_sandbox};
 use crate::security::safe_equal;
@@ -38,8 +40,9 @@ use crate::supervisor::{
 };
 use crate::tunnel::{
     bounce_tailscale_connection, cleanup_stale_funnel_lock, cycle_funnel_path, ensure_funnel_path,
-    parse_funnel_routes, probe_public_funnel_route, remove_funnel_path, tailscale_bin,
-    tailscale_dns_name, wait_for_tailscale_ready,
+    ensure_tailscale_running, parse_funnel_routes, probe_http_client, probe_public_funnel_route,
+    remove_funnel_path, tailscale_bin, tailscale_dns_name, tailscale_snapshot,
+    wait_for_tailscale_ready,
 };
 use crate::updater::{
     apply_rollback_and_relaunch, check_for_update_with_prefs, enrich_update_info,
@@ -129,6 +132,10 @@ struct UiState {
     aistudio: crate::aistudio::AiStudioManager,
     shutdown_notify: Arc<tokio::sync::Notify>,
     http_client: reqwest::Client,
+    network_online: Arc<AtomicBool>,
+    tailscale_recovering: Arc<AtomicBool>,
+    network_status_note: Arc<RwLock<String>>,
+    force_network_check: Arc<tokio::sync::Notify>,
 }
 
 impl UiState {
@@ -1031,6 +1038,10 @@ async fn run_ui_server_inner(
         aistudio: crate::aistudio::AiStudioManager::default(),
         shutdown_notify: stop.clone(),
         http_client,
+        network_online: Arc::new(AtomicBool::new(network_fingerprint().0)),
+        tailscale_recovering: Arc::new(AtomicBool::new(false)),
+        network_status_note: Arc::new(RwLock::new(String::new())),
+        force_network_check: Arc::new(tokio::sync::Notify::new()),
     };
 
     // Periodic ETag-aware update check & optional background pre-staging.
@@ -1150,9 +1161,21 @@ async fn run_ui_server_inner(
                 refresh_funnel_routes(&st).await;
             }
             let mut last_wall = SystemTime::now();
+            let (init_online, mut last_net_fp) = network_fingerprint();
+            let mut last_net_online = init_online;
+            st.network_online.store(init_online, Ordering::Relaxed);
+            if !init_online {
+                *st.network_status_note.write().unwrap() = "offline".to_string();
+            }
+            let mut last_auto_repair = Instant::now() - Duration::from_secs(10);
             let mut last_public_probe = Instant::now();
             loop {
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = st.force_network_check.notified() => {
+                        last_public_probe = Instant::now() - Duration::from_secs(60);
+                    }
+                }
                 let now_wall = SystemTime::now();
                 let woke_from_sleep = now_wall
                     .duration_since(last_wall)
@@ -1160,22 +1183,74 @@ async fn run_ui_server_inner(
                     .unwrap_or(false);
                 last_wall = now_wall;
 
-                if woke_from_sleep {
-                    append_supervisor_log("System wake-up detected: resetting Funnel backoff and refreshing active routes");
-                    repair_tracker.entries.clear();
-                    st.funnel_repair_failures.write().unwrap().clear();
-                    if tailscale_refresh_on_launch_enabled()
-                        && std::env::var("EASY_MCP_NO_TS_BOUNCE").is_err()
-                        && has_active_funnel_permanent(&st)
-                    {
-                        let _ = reconnect_tailscale_and_routes(&st).await;
+                let (net_online, net_fp) = network_fingerprint();
+                if !net_online {
+                    if last_net_online {
+                        append_supervisor_log("Network connectivity lost (offline)");
                     }
-                    last_public_probe = Instant::now() - Duration::from_secs(60);
+                    last_net_online = false;
+                    last_net_fp = net_fp;
+                    st.network_online.store(false, Ordering::Relaxed);
+                    *st.network_status_note.write().unwrap() = "offline".to_string();
+                    continue;
                 }
 
-                auto_repair_permanent_funnel_routes(&st, &mut repair_tracker).await;
+                let net_changed = !last_net_online || net_fp != last_net_fp;
+                if net_changed || woke_from_sleep {
+                    let reason = if woke_from_sleep && net_changed {
+                        "System wake-up and network switch"
+                    } else if woke_from_sleep {
+                        "System wake-up"
+                    } else if !last_net_online {
+                        "Network connectivity restored"
+                    } else {
+                        "Network interface/IP change"
+                    };
+                    // Allow DHCP / mobile hotspot / VPN routes to stabilize before bouncing tunnels.
+                    if net_changed {
+                        tokio::time::sleep(Duration::from_millis(2500)).await;
+                    }
+                    let (stable_online, stable_fp) = network_fingerprint();
+                    last_net_online = stable_online;
+                    last_net_fp = stable_fp;
+                    st.network_online.store(stable_online, Ordering::Relaxed);
+                    if !stable_online {
+                        *st.network_status_note.write().unwrap() = "offline".to_string();
+                        continue;
+                    }
+                    *st.network_status_note.write().unwrap() = String::new();
+                    append_supervisor_log(&format!(
+                        "{reason} detected ({}): resetting backoff and refreshing active tunnels",
+                        last_net_fp
+                    ));
+                    repair_tracker.entries.clear();
+                    st.funnel_repair_failures.write().unwrap().clear();
 
-                if last_public_probe.elapsed() >= Duration::from_secs(60) {
+                    if std::env::var("EASY_MCP_NO_TS_BOUNCE").is_err() {
+                        let should_refresh_ts = !woke_from_sleep
+                            || tailscale_refresh_on_launch_enabled();
+                        if should_refresh_ts && has_any_active_funnel(&st) {
+                            let _ = reconnect_tailscale_and_routes(&st).await;
+                        }
+                        if has_any_active_cloudflare(&st) {
+                            let _ = refresh_cloudflare_instances(&st).await;
+                        }
+                    }
+                    last_public_probe = Instant::now() - Duration::from_secs(30);
+                } else {
+                    st.network_online.store(true, Ordering::Relaxed);
+                    let cur_note = st.network_status_note.read().unwrap().clone();
+                    if cur_note == "offline" {
+                        *st.network_status_note.write().unwrap() = String::new();
+                    }
+                }
+
+                if last_auto_repair.elapsed() >= Duration::from_secs(10) {
+                    last_auto_repair = Instant::now();
+                    auto_repair_permanent_funnel_routes(&st, &mut repair_tracker).await;
+                }
+
+                if last_public_probe.elapsed() >= Duration::from_secs(45) {
                     last_public_probe = Instant::now();
                     verify_and_heal_public_funnel_gateway(&st, &mut repair_tracker).await;
                 }
@@ -1354,63 +1429,175 @@ fn tailscale_refresh_on_launch_enabled() -> bool {
         .unwrap_or(true)
 }
 
-fn has_active_funnel_permanent(state: &UiState) -> bool {
+fn has_any_active_funnel(state: &UiState) -> bool {
+    let instances = state.list_instances();
     let running_ports: std::collections::HashSet<u16> =
-        state.list_instances().into_iter().map(|r| r.port).collect();
-    load_permanent_instances().into_iter().any(|inst| {
+        instances.iter().map(|r| r.port).collect();
+    if load_permanent_instances().into_iter().any(|inst| {
         running_ports.contains(&inst.port)
             && effective_tunnel_mode_for_folder(&inst.folder) == "funnel"
-    })
+    }) {
+        return true;
+    }
+    instances
+        .iter()
+        .any(|r| effective_tunnel_mode_for_folder(&r.project) == "funnel")
 }
 
-/// Reconnects Tailscale (`down` -> `up`, with safe fallback if operator perms are restricted)
-/// and cycles every running permanent project's Funnel route (`off` -> `--bg`) without touching non-Rebound routes.
+fn has_any_active_cloudflare(state: &UiState) -> bool {
+    let instances = state.list_instances();
+    let running_ports: std::collections::HashSet<u16> =
+        instances.iter().map(|r| r.port).collect();
+    if load_permanent_instances().into_iter().any(|inst| {
+        running_ports.contains(&inst.port)
+            && effective_tunnel_mode_for_folder(&inst.folder) == "cloudflare"
+    }) {
+        return true;
+    }
+    instances
+        .iter()
+        .any(|r| effective_tunnel_mode_for_folder(&r.project) == "cloudflare")
+}
+
+async fn sync_served_public_url(state: &UiState, port: u16, url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    let _ = state
+        .call_mcp_admin("set-public-url", Some(json!({ "url": url })), port)
+        .await;
+}
+
+async fn refresh_cloudflare_instances(state: &UiState) -> usize {
+    let instances = state.list_instances();
+    let perms = load_permanent_instances();
+    let mut refreshed = 0usize;
+    for rec in instances {
+        let folder = perms
+            .iter()
+            .find(|p| p.port == rec.port)
+            .map(|p| p.folder.as_str())
+            .unwrap_or(rec.project.as_str());
+        if effective_tunnel_mode_for_folder(folder) == "cloudflare" {
+            if let Ok(Some(v)) = state
+                .call_mcp_admin("refresh-tunnel", Some(json!({})), rec.port)
+                .await
+            {
+                if v.get("success").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    refreshed += 1;
+                }
+            }
+        }
+    }
+    refreshed
+}
+
+struct RecoveringFlagGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for RecoveringFlagGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Reconnects Tailscale (waking it silently if stopped/closed, else cycling `down` -> `up`),
+/// refreshes every running Funnel route (`off` -> `--bg`) without touching non-Rebound routes,
+/// and syncs live URLs back to running `serve` instances.
 async fn reconnect_tailscale_and_routes(state: &UiState) -> (bool, usize, String) {
+    if state.tailscale_recovering.swap(true, Ordering::SeqCst) {
+        let host = state.funnel_host.read().unwrap().clone();
+        return (false, 0, host);
+    }
+    let _guard = RecoveringFlagGuard {
+        flag: state.tailscale_recovering.clone(),
+    };
+    *state.network_status_note.write().unwrap() = "recovering".to_string();
+
     let mut bounced = false;
     match bounce_tailscale_connection().await {
         Ok(Some(dns)) => {
             *state.funnel_host.write().unwrap() = dns;
             bounced = true;
+            *state.network_status_note.write().unwrap() = String::new();
         }
-        Ok(None) => {}
+        Ok(None) => {
+            let snap = tailscale_snapshot().await;
+            if snap.needs_login() {
+                *state.network_status_note.write().unwrap() = "tailscale_needs_login".to_string();
+            } else {
+                *state.network_status_note.write().unwrap() = String::new();
+            }
+        }
         Err(e) => {
+            let msg = e.to_string();
             append_supervisor_log(&format!(
-                "Tailscale down/up cycle unavailable ({e}); refreshing Funnel handlers directly"
+                "Tailscale wake/cycle unavailable ({msg}); refreshing Funnel handlers directly"
             ));
+            if msg.to_ascii_lowercase().contains("login") {
+                *state.network_status_note.write().unwrap() = "tailscale_needs_login".to_string();
+            } else {
+                *state.network_status_note.write().unwrap() = String::new();
+            }
         }
     }
+
     if state.funnel_host.read().unwrap().is_empty() {
         if let Some(dns) = tailscale_dns_name().await {
             *state.funnel_host.write().unwrap() = dns;
         }
     }
+
+    let host = state.funnel_host.read().unwrap().clone();
+    let instances = state.list_instances();
     let running_ports: std::collections::HashSet<u16> =
-        state.list_instances().into_iter().map(|r| r.port).collect();
+        instances.iter().map(|r| r.port).collect();
+    let perms = load_permanent_instances();
+    let mut perm_ports = std::collections::HashSet::new();
     let mut repaired = 0usize;
-    for inst in load_permanent_instances() {
+    for inst in &perms {
+        perm_ports.insert(inst.port);
         if running_ports.contains(&inst.port)
             && effective_tunnel_mode_for_folder(&inst.folder) == "funnel"
             && cycle_funnel_path(inst.port, &inst.slug).await
         {
             repaired += 1;
+            if !host.is_empty() {
+                let pub_url = format!("https://{host}/{}", inst.slug);
+                sync_served_public_url(state, inst.port, &pub_url).await;
+            }
+        }
+    }
+    for rec in &instances {
+        if !perm_ports.contains(&rec.port)
+            && effective_tunnel_mode_for_folder(&rec.project) == "funnel"
+        {
+            if let Ok(Some(v)) = state
+                .call_mcp_admin("refresh-tunnel", Some(json!({})), rec.port)
+                .await
+            {
+                if v.get("success").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    repaired += 1;
+                }
+            }
         }
     }
     refresh_funnel_routes(state).await;
     state.funnel_repair_failures.write().unwrap().clear();
-    let host = state.funnel_host.read().unwrap().clone();
     (bounced, repaired, host)
 }
 
-/// Probes one active Funnel route end-to-end when its local server is healthy.
-/// If the public Tailscale gateway returns 5xx/timeout while localhost is up, cycles routes and (if needed) bounces Tailscale.
+/// Probes Tailscale daemon health and one active Funnel route end-to-end when localhost is healthy.
+/// Wakes Tailscale if stopped/closed, cycles routes, and uses pool-free HTTP clients so network
+/// switches never fail or pass falsely on stale sockets.
 async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut FunnelRepairTracker) {
-    if std::env::var("EASY_MCP_NO_TS_BOUNCE").is_ok() {
+    if std::env::var("EASY_MCP_NO_TS_BOUNCE").is_ok()
+        || !state.network_online.load(Ordering::Relaxed)
+    {
         return;
     }
-    let host = state.funnel_host.read().unwrap().clone();
-    if host.is_empty() {
-        return;
-    }
+
     let running_ports: std::collections::HashSet<u16> =
         state.list_instances().into_iter().map(|r| r.port).collect();
     let active_funnel: Vec<PermanentInstance> = load_permanent_instances()
@@ -1420,10 +1607,65 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
                 && effective_tunnel_mode_for_folder(&inst.folder) == "funnel"
         })
         .collect();
+    if active_funnel.is_empty() {
+        return;
+    }
+
+    let snap = tailscale_snapshot().await;
+    if snap.needs_login() {
+        *state.network_status_note.write().unwrap() = "tailscale_needs_login".to_string();
+        return;
+    }
+    if !snap.dns_name.is_empty() {
+        let mut w = state.funnel_host.write().unwrap();
+        if *w != snap.dns_name {
+            *w = snap.dns_name.clone();
+        }
+    }
+
+    let now = Instant::now();
+    if !snap.daemon_reachable || snap.backend_state != "Running" || snap.has_connectivity_warning() {
+        if tracker.should_attempt("__gateway_probe__", now) {
+            append_supervisor_log(&format!(
+                "Tailscale unhealthy (reachable={}, state={}, online={}) — waking/reconnecting",
+                snap.daemon_reachable, snap.backend_state, snap.self_online
+            ));
+            let (bounced, repaired, new_host) = reconnect_tailscale_and_routes(state).await;
+            if (bounced || repaired > 0) && !new_host.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let fresh_client = probe_http_client();
+                if let Some(sample) = active_funnel.first() {
+                    if probe_public_funnel_route(&fresh_client, &new_host, &sample.slug).await {
+                        tracker.reset("__gateway_probe__");
+                        *state.network_status_note.write().unwrap() = String::new();
+                        append_supervisor_log("Tailscale and public Funnel gateway recovered");
+                        return;
+                    }
+                }
+            }
+            let wait = tracker.record_failure("__gateway_probe__", Instant::now());
+            append_supervisor_log(&format!(
+                "Tailscale recovery pending (next retry in {}s)",
+                wait.as_secs()
+            ));
+        }
+        return;
+    }
+
+    let mut host = state.funnel_host.read().unwrap().clone();
+    if host.is_empty() {
+        if let Ok(Some(dns)) = ensure_tailscale_running(Duration::from_secs(10)).await {
+            *state.funnel_host.write().unwrap() = dns.clone();
+            host = dns;
+        }
+    }
+    if host.is_empty() {
+        return;
+    }
+
     let Some(sample) = active_funnel.first() else {
         return;
     };
-    // Confirm localhost is genuinely listening before blaming Tailscale Funnel gateway
     let local_ok = std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], sample.port)),
         Duration::from_millis(500),
@@ -1432,11 +1674,13 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
     if !local_ok {
         return;
     }
-    if probe_public_funnel_route(&state.http_client, &host, &sample.slug).await {
+
+    let probe_client = probe_http_client();
+    if probe_public_funnel_route(&probe_client, &host, &sample.slug).await {
         tracker.reset("__gateway_probe__");
+        *state.network_status_note.write().unwrap() = String::new();
         return;
     }
-    let now = Instant::now();
     if !tracker.should_attempt("__gateway_probe__", now) {
         return;
     }
@@ -1445,18 +1689,28 @@ async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut Fu
         sample.slug, sample.port
     ));
     for inst in &active_funnel {
-        let _ = cycle_funnel_path(inst.port, &inst.slug).await;
+        if cycle_funnel_path(inst.port, &inst.slug).await {
+            sync_served_public_url(state, inst.port, &format!("https://{host}/{}", inst.slug)).await;
+        }
     }
     refresh_funnel_routes(state).await;
-    if probe_public_funnel_route(&state.http_client, &host, &sample.slug).await {
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let probe_after_cycle = probe_http_client();
+    if probe_public_funnel_route(&probe_after_cycle, &host, &sample.slug).await {
         tracker.reset("__gateway_probe__");
+        *state.network_status_note.write().unwrap() = String::new();
         append_supervisor_log("Public Tailscale Funnel gateway recovered after route cycle");
         return;
     }
-    if tailscale_refresh_on_launch_enabled() {
-        let (bounced, _, _) = reconnect_tailscale_and_routes(state).await;
-        if bounced && probe_public_funnel_route(&state.http_client, &host, &sample.slug).await {
+
+    let (bounced, _, new_host) = reconnect_tailscale_and_routes(state).await;
+    let check_host = if !new_host.is_empty() { new_host } else { host };
+    if bounced {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let probe_after_bounce = probe_http_client();
+        if probe_public_funnel_route(&probe_after_bounce, &check_host, &sample.slug).await {
             tracker.reset("__gateway_probe__");
+            *state.network_status_note.write().unwrap() = String::new();
             append_supervisor_log("Public Tailscale Funnel gateway recovered after Tailscale reconnect");
             return;
         }
@@ -2155,11 +2409,15 @@ async fn resolve_verified_mcp_link(
             }
             return Err(state.t("srv.err.link_funnel_down", &[]));
         }
-        if !mcp_url.is_empty() {
+        let current_host = state.funnel_host.read().unwrap().clone();
+        let host_matches = current_host.is_empty()
+            || mcp_url.starts_with(&format!("https://{current_host}/"))
+            || mcp_url.starts_with(&format!("https://{current_host}:"));
+        if !mcp_url.is_empty() && host_matches {
             return Ok((mcp_url.to_string(), sse_url.to_string()));
         }
-        // Route was repaired live after startup: reconstruct ONLY from the verified live route.
-        let mut host = state.funnel_host.read().unwrap().clone();
+        // Route was repaired live after startup or Tailscale DNS host changed: reconstruct ONLY from verified live route.
+        let mut host = current_host;
         if host.is_empty() {
             if let Some(dns) = tailscale_dns_name().await {
                 *state.funnel_host.write().unwrap() = dns.clone();
@@ -2201,6 +2459,9 @@ async fn resolve_verified_mcp_link(
                 let base = format!("https://{host}{port_part}{mount_part}");
                 return Ok((format!("{base}/mcp/{token}"), format!("{base}/sse/{token}")));
             }
+        }
+        if !mcp_url.is_empty() {
+            return Ok((mcp_url.to_string(), sse_url.to_string()));
         }
         return Err(state.t("srv.err.link_funnel_down", &[]));
     }
@@ -2283,6 +2544,10 @@ fn handle_ui_etat(state: &UiState) -> Response {
 
     let upd = state.update_info.read().unwrap().clone();
     let upd_progress = state.update_progress.read().unwrap().clone();
+    let net_online = state.network_online.load(Ordering::Relaxed);
+    let ts_recovering = state.tailscale_recovering.load(Ordering::Relaxed);
+    let net_note = state.network_status_note.read().unwrap().clone();
+    let ts_host = state.funnel_host.read().unwrap().clone();
 
     Json(json!({
         "etat": visual,
@@ -2290,6 +2555,12 @@ fn handle_ui_etat(state: &UiState) -> Response {
         "msg": { "n": op_g.msg_n, "texte": op_g.msg_text, "erreur": op_g.msg_err },
         "update": upd,
         "updateProgress": upd_progress,
+        "reseau": {
+            "enLigne": net_online,
+            "recuperation": ts_recovering,
+            "note": net_note,
+            "tailscaleHost": ts_host,
+        },
         "boutons": {
             "allumer": box_state.is_none() && free,
             "eteindre": box_state.is_some() && free,
@@ -3743,10 +4014,13 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>, read_on
             let routes = state.funnel_routes.read().unwrap();
             has_funnel_route_for(&routes, target.port, expected_slug)
         };
-        if route_live && !raw_mcp_url.is_empty() {
+        let host = state.funnel_host.read().unwrap().clone();
+        let host_matches = host.is_empty()
+            || raw_mcp_url.starts_with(&format!("https://{host}/"))
+            || raw_mcp_url.starts_with(&format!("https://{host}:"));
+        if route_live && !raw_mcp_url.is_empty() && host_matches {
             (json!(raw_mcp_url), json!(raw_sse_url), Value::Null, true)
-        } else if route_live && raw_mcp_url.is_empty() {
-            let host = state.funnel_host.read().unwrap().clone();
+        } else if route_live && (raw_mcp_url.is_empty() || !host_matches) {
             let repaired_url = if !host.is_empty() {
                 let tok = matching_perm
                     .as_ref()
@@ -3768,6 +4042,8 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>, read_on
             };
             if let Some((u, s)) = repaired_url {
                 (json!(u), json!(s), Value::Null, true)
+            } else if !raw_mcp_url.is_empty() {
+                (json!(raw_mcp_url), json!(raw_sse_url), Value::Null, true)
             } else {
                 (
                     Value::Null,
@@ -5350,16 +5626,61 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
         }
         "supprimer-permanente" => {
             let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let purge_cfg = b
+                .get("supprimerConfig")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let mut list = load_permanent_instances();
             let Some(pos) = list.iter().position(|i| i.id == id) else {
                 return Json(json!({ "ok": false, "message": state.t("srv.err.perm_not_found", &[]) })).into_response();
             };
             let inst = list.remove(pos);
             let _ = stop_permanent_by_port(state, inst.port, &inst.slug).await;
+            let _ = fs::remove_file(crate::config::activity_file(inst.port));
+            let _ = fs::remove_file(crate::config::admin_file(inst.port));
             if let Err(e) = save_permanent_instances(&list) {
                 return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
             }
-            Json(json!({ "ok": true, "message": state.t("srv.act.perm_removed", &[("slug", inst.slug)]) })).into_response()
+            if purge_cfg {
+                if let Err(e) = crate::config::purge_project_config(Path::new(&inst.folder)) {
+                    return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
+                }
+                let target_norm = crate::config::normalize_project_key(Path::new(&inst.folder));
+                let mut patch = Map::new();
+                let prefs = state.get_ui_prefs();
+                if let Some(arr) = prefs.get("favoris").and_then(|v| v.as_array()) {
+                    let filtered: Vec<Value> = arr
+                        .iter()
+                        .filter(|v| {
+                            v.as_str()
+                                .map(|s| crate::config::normalize_project_key(Path::new(s)) != target_norm)
+                                .unwrap_or(true)
+                        })
+                        .cloned()
+                        .collect();
+                    if filtered.len() != arr.len() {
+                        patch.insert("favoris".into(), Value::Array(filtered));
+                    }
+                }
+                if prefs.get("selectedPort").and_then(|v| v.as_u64()) == Some(inst.port as u64) {
+                    patch.insert("selectedPort".into(), Value::Null);
+                }
+                if !patch.is_empty() {
+                    state.set_ui_prefs_batch(patch);
+                }
+                return Json(json!({
+                    "ok": true,
+                    "purgedConfig": true,
+                    "message": state.t("srv.act.perm_removed_purged", &[("slug", inst.slug)])
+                }))
+                .into_response();
+            }
+            Json(json!({
+                "ok": true,
+                "purgedConfig": false,
+                "message": state.t("srv.act.perm_removed", &[("slug", inst.slug)])
+            }))
+            .into_response()
         }
         "basculer-autostart" => {
             let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -5646,13 +5967,28 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             let running_ports: std::collections::HashSet<u16> =
                 state.list_instances().into_iter().map(|r| r.port).collect();
             let mut repaired = 0usize;
+            if std::env::var("EASY_MCP_NO_TS_BOUNCE").is_err() && has_any_active_funnel(state) {
+                if let Ok(Some(dns)) = ensure_tailscale_running(Duration::from_secs(10)).await {
+                    *state.funnel_host.write().unwrap() = dns;
+                }
+            }
+            let host = state.funnel_host.read().unwrap().clone();
             for inst in load_permanent_instances() {
                 if !target_id.is_empty() && inst.id != target_id {
                     continue;
                 }
-                if running_ports.contains(&inst.port) && cycle_funnel_path(inst.port, &inst.slug).await {
+                if running_ports.contains(&inst.port)
+                    && effective_tunnel_mode_for_folder(&inst.folder) == "funnel"
+                    && cycle_funnel_path(inst.port, &inst.slug).await
+                {
                     repaired += 1;
+                    if !host.is_empty() {
+                        sync_served_public_url(state, inst.port, &format!("https://{host}/{}", inst.slug)).await;
+                    }
                 }
+            }
+            if target_id.is_empty() {
+                repaired += refresh_cloudflare_instances(state).await;
             }
             refresh_funnel_routes(state).await;
             Json(json!({
@@ -5667,7 +6003,8 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             .into_response()
         }
         "reparer-tailscale" => {
-            let (bounced, repaired, host) = reconnect_tailscale_and_routes(state).await;
+            let (bounced, mut repaired, host) = reconnect_tailscale_and_routes(state).await;
+            repaired += refresh_cloudflare_instances(state).await;
             let ok = bounced || repaired > 0;
             let message = if bounced {
                 state.t("srv.act.ts_reconnected", &[("count", repaired.to_string())])
@@ -5682,6 +6019,22 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                 "repaired": repaired,
                 "host": host,
                 "message": message
+            }))
+            .into_response()
+        }
+        "verifier-reseau" => {
+            let (online, _fp) = network_fingerprint();
+            state.network_online.store(online, Ordering::Relaxed);
+            state.force_network_check.notify_one();
+            let recovering = state.tailscale_recovering.load(Ordering::Relaxed);
+            let note = state.network_status_note.read().unwrap().clone();
+            let host = state.funnel_host.read().unwrap().clone();
+            Json(json!({
+                "ok": true,
+                "enLigne": online,
+                "recuperation": recovering,
+                "note": note,
+                "tailscaleHost": host
             }))
             .into_response()
         }

@@ -294,7 +294,10 @@ async function callProjectTool(project, toolName, args, retryOnExpired) {
     return { ok: !isErr, ms, text, error: isErr ? text : '', images };
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
-    if (retryOnExpired && /HTTP 404|Failed to fetch|NetworkError|session/i.test(msg)) {
+    if (retryOnExpired && /HTTP 404|HTTP 502|HTTP 503|HTTP 504|Failed to fetch|NetworkError|session/i.test(msg)) {
+      if (/HTTP 502|HTTP 503|HTTP 504|Failed to fetch|NetworkError/i.test(msg)) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
       const re = await connectProject(project, true);
       if (re.connected) {
         return callProjectTool(project, toolName, args, false);
@@ -765,6 +768,21 @@ if (chrome.runtime && chrome.runtime.onStartup) {
 
 ensureAutoUpdateAlarm();
 checkForExtensionUpdate('').catch(() => {});
+
+if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
+  self.addEventListener('online', () => {
+    loadStore()
+      .then(({ projects }) => {
+        const enabled = projects.filter(p => p && p.enabled && p.url);
+        for (const p of enabled) {
+          const st = getRuntime(p.id);
+          st.sessionId = '';
+          connectProject(p, true).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  });
+}
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   handleMessage(msg)
