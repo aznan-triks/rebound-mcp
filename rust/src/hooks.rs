@@ -47,6 +47,7 @@ fn client_key_for_session(session_id: &str) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HookEvent {
+    SessionStart,
     PreToolUse,
     PostToolUse,
     UserPromptSubmit,
@@ -248,6 +249,7 @@ pub fn matcher_matches_tool(matcher: &str, tool_name: &str) -> bool {
 
 fn map_event_key(key: &str) -> Option<HookEvent> {
     match key.trim().to_ascii_lowercase().as_str() {
+        "sessionstart" | "session_start" | "startup" => Some(HookEvent::SessionStart),
         "pretooluse" | "pre_tool_use" | "beforetool" | "before_tool" => Some(HookEvent::PreToolUse),
         "posttooluse" | "post_tool_use" | "aftertool" | "after_tool" => Some(HookEvent::PostToolUse),
         "userpromptsubmit" | "user_prompt_submit" | "beforeagent" | "before_agent" => {
@@ -259,6 +261,7 @@ fn map_event_key(key: &str) -> Option<HookEvent> {
 
 fn default_timeout_for(event: HookEvent) -> u64 {
     match event {
+        HookEvent::SessionStart => 4,
         HookEvent::PreToolUse => 5,
         HookEvent::PostToolUse => 4,
         HookEvent::UserPromptSubmit => 4,
@@ -412,6 +415,45 @@ fn parse_hooks_file(
     }
 }
 
+/// Returns true when `dir` should stop parent-directory traversal (active home, OS temp dir,
+/// or a user-home root whose global `.claude/` is handled explicitly rather than as an ancestor).
+fn is_ancestor_stop_dir(dir: &Path, home_dir: Option<&Path>) -> bool {
+    let norm = |p: &Path| {
+        display_path(p)
+            .trim_end_matches(['\\', '/'])
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    };
+    let d = norm(dir);
+    if let Some(h) = home_dir {
+        if d == norm(h) {
+            return true;
+        }
+        if let Ok(ch) = fs::canonicalize(h) {
+            if d == norm(&ch) {
+                return true;
+            }
+        }
+    }
+    let sys_tmp = std::env::temp_dir();
+    if d == norm(&sys_tmp) {
+        return true;
+    }
+    if let Ok(ct) = fs::canonicalize(&sys_tmp) {
+        if d == norm(&ct) {
+            return true;
+        }
+    }
+    // Never treat a user-profile root (home root under Users or /home) as a project ancestor.
+    if let Some(parent) = dir.parent() {
+        let pn = norm(parent);
+        if pn == "/users" || pn == "/home" || pn.ends_with(":/users") {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn discover_hooks_with_home(
     project_root: &Path,
     home_dir: Option<&Path>,
@@ -434,6 +476,26 @@ pub fn discover_hooks_with_home(
             if p.is_file() && !is_path_blocked_by_rules(rules, rel, &p) {
                 parse_hooks_file(&p, src, &mut out, &mut seen);
             }
+        }
+
+        // Ancestor workspace .claude/settings*.json (mirrors Claude Code parent directory traversal).
+        let mut cur_anc = project_root.parent();
+        for depth in 0..4 {
+            let Some(anc) = cur_anc else { break };
+            if is_ancestor_stop_dir(anc, home_dir) {
+                break;
+            }
+            for rel in [".claude/settings.json", ".claude/settings.local.json"] {
+                let p = anc.join(rel);
+                if p.is_file() {
+                    let fstr = display_path(&p);
+                    if !is_path_blocked_by_rules(rules, &fstr, &p) {
+                        let src = format!("ancestor{}:{rel}", depth + 1);
+                        parse_hooks_file(&p, &src, &mut out, &mut seen);
+                    }
+                }
+            }
+            cur_anc = anc.parent();
         }
 
         if let Some(home) = home_dir {
@@ -785,6 +847,92 @@ pub async fn run_post_tool_hooks(
     notes.join("\n")
 }
 
+pub async fn run_session_start_hooks_with_home(
+    rules: &RulesConfig,
+    project_root: &Path,
+    home_dir: Option<&Path>,
+    session_id: &str,
+    deadline: Instant,
+) -> Vec<String> {
+    if !rules.auto_discover_hooks {
+        return Vec::new();
+    }
+    let hooks: Vec<DiscoveredHook> = discover_hooks_with_home(project_root, home_dir, rules)
+        .into_iter()
+        .filter(|h| h.event == HookEvent::SessionStart)
+        .collect();
+    if hooks.is_empty() {
+        return Vec::new();
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining < Duration::from_millis(600) {
+        return Vec::new();
+    }
+    let budget = remaining.min(Duration::from_millis(3000));
+    let transcript = ensure_session_transcript(session_id);
+
+    let mut set: tokio::task::JoinSet<(usize, Option<String>)> = tokio::task::JoinSet::new();
+    for (idx, h) in hooks.into_iter().enumerate() {
+        let root = project_root.to_path_buf();
+        let sid = session_id.to_string();
+        let tp = transcript.clone();
+        set.spawn(async move {
+            let Ok(mut child) = spawn_shell_hook(&h.command, &root) else {
+                return (idx, None);
+            };
+            let mut payload = json!({
+                "hook_event_name": "SessionStart",
+                "source": "startup",
+                "cwd": path_for_hook(&root),
+                "session_id": if sid.is_empty() { "rebound-mcp".to_string() } else { format!("rebound-{sid}") },
+            });
+            if let Some(ref p) = tp {
+                payload["transcript_path"] = Value::String(path_for_hook(p));
+            }
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.to_string().as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+            let per_timeout = budget.min(Duration::from_secs(h.timeout_secs.clamp(1, 3)));
+            let Ok(Ok(out)) = tokio::time::timeout(per_timeout, child.wait_with_output()).await else {
+                return (idx, None);
+            };
+            if !out.status.success() {
+                return (idx, None);
+            }
+            let stdout_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if stdout_str.is_empty() {
+                return (idx, None);
+            }
+            if let Some(v) = parse_json_stdout(&stdout_str) {
+                if let Some(ctx) = v
+                    .pointer("/hookSpecificOutput/additionalContext")
+                    .or_else(|| v.get("additionalContext"))
+                    .or_else(|| v.get("systemMessage"))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return (idx, Some(ctx.chars().take(1200).collect()));
+                }
+                return (idx, None);
+            }
+            Some(stdout_str.chars().take(1200).collect())
+                .map(|s| (idx, Some(s)))
+                .unwrap_or((idx, None))
+        });
+    }
+
+    let mut ordered: Vec<(usize, String)> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((idx, Some(txt))) = joined {
+            ordered.push((idx, txt));
+        }
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    ordered.into_iter().map(|(_, s)| s).collect()
+}
+
 pub async fn run_user_prompt_submit_hooks_with_home(
     rules: &RulesConfig,
     project_root: &Path,
@@ -932,10 +1080,14 @@ pub fn summarize_discovered_hooks(project_root: &Path, rules: &RulesConfig) -> S
     if hooks.is_empty() {
         return String::new();
     }
+    let ss = hooks.iter().filter(|h| h.event == HookEvent::SessionStart).count();
     let pre = hooks.iter().filter(|h| h.event == HookEvent::PreToolUse).count();
     let post = hooks.iter().filter(|h| h.event == HookEvent::PostToolUse).count();
     let ups = hooks.iter().filter(|h| h.event == HookEvent::UserPromptSubmit).count();
     let mut parts = Vec::new();
+    if ss > 0 {
+        parts.push(format!("SessionStart ({ss})"));
+    }
     if pre > 0 {
         parts.push(format!("PreToolUse ({pre})"));
     }
@@ -946,6 +1098,69 @@ pub fn summarize_discovered_hooks(project_root: &Path, rules: &RulesConfig) -> S
         parts.push(format!("UserPromptSubmit ({ups})"));
     }
     parts.join(", ")
+}
+
+/// Encodes a project path the same way Claude Code maps `~/.claude/projects/<encoded>/memory/MEMORY.md`
+/// (replaces `:`, `\`, `/`, `.` and other non-alphanumeric separators with `-`).
+pub fn encode_claude_project_key(path: &Path) -> String {
+    let s = display_path(path);
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    trimmed
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect()
+}
+
+fn load_claude_md_excludes(home_dir: Option<&Path>) -> Vec<String> {
+    let Some(home) = home_dir else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for rel in [".claude/settings.json", ".claude/settings.local.json"] {
+        let Ok(raw) = fs::read_to_string(home.join(rel)) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+        if let Some(arr) = v.get("claudeMdExcludes").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push(s.replace('\\', "/").to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_excluded_claude_md(path: &Path, excludes: &[String]) -> bool {
+    if excludes.is_empty() {
+        return false;
+    }
+    let norm = display_path(path).replace('\\', "/").to_ascii_lowercase();
+    excludes.iter().any(|ex| norm.contains(ex))
+}
+
+fn collect_rules_dir_files(dir: &Path, max_files: usize) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if !dir.is_dir() {
+        return files;
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else { continue };
+        let mut sub: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        sub.sort();
+        for p in sub {
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+                files.push(p);
+                if files.len() >= max_files {
+                    return files;
+                }
+            }
+        }
+    }
+    files.sort();
+    files
 }
 
 /// Builds a compact, bounded `[rebound-mcp session context]` block injected once on the first
@@ -1026,10 +1241,14 @@ pub async fn build_session_context_with_home(
         ));
     }
     if !hooks.is_empty() {
+        let ss = hooks.iter().filter(|h| h.event == HookEvent::SessionStart).count();
         let pre = hooks.iter().filter(|h| h.event == HookEvent::PreToolUse).count();
         let post = hooks.iter().filter(|h| h.event == HookEvent::PostToolUse).count();
         let ups = hooks.iter().filter(|h| h.event == HookEvent::UserPromptSubmit).count();
         let mut hparts = Vec::new();
+        if ss > 0 {
+            hparts.push(format!("SessionStart={ss}"));
+        }
         if pre > 0 {
             hparts.push(format!("PreToolUse={pre}"));
         }
@@ -1045,8 +1264,14 @@ pub async fn build_session_context_with_home(
         push_section("rebound-mcp auto-detected harness", &meta_lines.join("\n"), 1200);
     }
 
-    // 2. UserPromptSubmit hook outputs (live reminders)
+    // 2. Claude conversation startup hooks (SessionStart + UserPromptSubmit)
     if rules.auto_discover_hooks {
+        let ss_outputs =
+            run_session_start_hooks_with_home(rules, project_root, home_dir, session_id, deadline)
+                .await;
+        if !ss_outputs.is_empty() {
+            push_section("SessionStart hooks", &ss_outputs.join("\n---\n"), 1800);
+        }
         let ups_outputs =
             run_user_prompt_submit_hooks_with_home(rules, project_root, home_dir, session_id, deadline)
                 .await;
@@ -1055,18 +1280,26 @@ pub async fn build_session_context_with_home(
         }
     }
 
-    // 3. Project instruction files (deduplicated, with 1-level @import expansion)
+    // 3. Project instruction files (Claude-native hierarchy: root, .claude/, CLAUDE.local.md, AGENTS.md, + 1-level @import)
+    let claude_excludes = load_claude_md_excludes(home_dir);
     let mut included_files: HashSet<String> = HashSet::new();
     let mut pending_imports: Vec<String> = Vec::new();
     let doc_candidates = [
         (".claude/rappel.md", 800usize),
         ("AGENTS.md", 4200usize),
         ("CLAUDE.md", 3200usize),
+        (".claude/CLAUDE.md", 2400usize),
+        ("CLAUDE.local.md", 1600usize),
+        (".claude/CLAUDE.local.md", 1600usize),
         ("GEMINI.md", 3200usize),
         (".cursorrules", 2000usize),
         (".github/copilot-instructions.md", 2000usize),
     ];
     for (rel, cap) in doc_candidates {
+        let full_p = project_root.join(rel);
+        if is_excluded_claude_md(&full_p, &claude_excludes) {
+            continue;
+        }
         let Some(txt) = read_safe_project_doc(project_root, rel, rules) else {
             continue;
         };
@@ -1089,6 +1322,52 @@ pub async fn build_session_context_with_home(
         push_section(rel, &txt, cap);
     }
 
+    // 3b. Modular Claude rules (.claude/rules/*.md)
+    for rule_file in collect_rules_dir_files(&project_root.join(".claude/rules"), 8) {
+        if is_excluded_claude_md(&rule_file, &claude_excludes) {
+            continue;
+        }
+        let rel = rule_file
+            .strip_prefix(project_root)
+            .unwrap_or(&rule_file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if let Some(txt) = read_safe_project_doc(project_root, &rel, rules) {
+            push_section(&rel, &txt, 1000);
+        }
+    }
+
+    // 3c. Ancestor workspace instructions (mirrors Claude Code walking up parent directories)
+    {
+        let mut ancestors = Vec::new();
+        let mut cur_anc = project_root.parent();
+        for _ in 0..4 {
+            let Some(anc) = cur_anc else { break };
+            if is_ancestor_stop_dir(anc, home_dir) {
+                break;
+            }
+            ancestors.push(anc.to_path_buf());
+            cur_anc = anc.parent();
+        }
+        for anc in ancestors {
+            for rel in ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"] {
+                let p = anc.join(rel);
+                if !p.is_file() || is_excluded_claude_md(&p, &claude_excludes) {
+                    continue;
+                }
+                let fstr = display_path(&p);
+                if is_path_blocked_by_rules(rules, &fstr, &p) {
+                    continue;
+                }
+                if let Ok(txt) = fs::read_to_string(&p) {
+                    if !txt.trim().is_empty() {
+                        push_section(&format!("ancestor:{fstr}"), &txt, 1200);
+                    }
+                }
+            }
+        }
+    }
+
     // 4. Local @imports referenced by AGENTS.md / CLAUDE.md (e.g. @NEXT_SESSION.md)
     for imp in pending_imports {
         let key = imp.to_ascii_lowercase();
@@ -1100,7 +1379,23 @@ pub async fn build_session_context_with_home(
         }
     }
 
-    // 5. Configured instructionsFile & extraInstructions
+    // 4b. Claude native per-project Auto-Memory (~/.claude/projects/<encoded>/memory/MEMORY.md)
+    if let Some(home) = home_dir {
+        let proj_key = encode_claude_project_key(project_root);
+        let mem_path = home.join(".claude").join("projects").join(&proj_key).join("memory").join("MEMORY.md");
+        if mem_path.is_file() && !is_excluded_claude_md(&mem_path, &claude_excludes) {
+            let fstr = display_path(&mem_path);
+            if !is_path_blocked_by_rules(rules, &fstr, &mem_path) {
+                if let Ok(txt) = fs::read_to_string(&mem_path) {
+                    if !txt.trim().is_empty() {
+                        push_section(&format!("~/.claude/projects/{proj_key}/memory/MEMORY.md"), &txt, 1400);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Configured instructionsFile & extraInstructions (deduplicated against already-loaded project docs)
     if !rules.instructions_file.is_empty() {
         let expanded = expand_env_vars(&rules.instructions_file);
         let p = Path::new(&expanded);
@@ -1114,8 +1409,16 @@ pub async fn build_session_context_with_home(
                 p.to_path_buf()
             }
         };
-        if let Ok(txt) = fs::read_to_string(&resolved) {
-            push_section("rules.instructionsFile", &txt, 1800);
+        let norm_rel = resolved
+            .strip_prefix(project_root)
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
+            .unwrap_or_else(|| expanded.replace('\\', "/").to_ascii_lowercase());
+        if !included_files.contains(&norm_rel) {
+            if let Ok(txt) = fs::read_to_string(&resolved) {
+                included_files.insert(norm_rel);
+                push_section("rules.instructionsFile", &txt, 1800);
+            }
         }
     }
     if !rules.extra_instructions.is_empty() {
@@ -1294,5 +1597,65 @@ mod tests {
             skill_name_from_skill_md_path(Path::new("D:/proj/README.md")),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn claude_native_hierarchy_discovers_session_start_rules_ancestors_and_memory() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rebound-claude-hier-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let workspace = tmp.join("workspace");
+        let proj = workspace.join("my-app");
+        let home = tmp.join("home");
+        fs::create_dir_all(workspace.join(".claude")).unwrap();
+        fs::create_dir_all(proj.join(".claude/rules")).unwrap();
+        let proj_key = encode_claude_project_key(&proj);
+        fs::create_dir_all(home.join(".claude/projects").join(&proj_key).join("memory")).unwrap();
+
+        fs::write(workspace.join("CLAUDE.md"), "Workspace ancestor invariant.").unwrap();
+        fs::write(
+            workspace.join(".claude/settings.json"),
+            json!({
+                "hooks": {
+                    "SessionStart": [{
+                        "hooks": [{ "type": "command", "command": "echo session-boot-ok" }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(proj.join("CLAUDE.local.md"), "Local personal override.").unwrap();
+        fs::write(proj.join(".claude/rules/style.md"), "Always keep diffs minimal.").unwrap();
+        fs::write(
+            home.join(".claude/projects").join(&proj_key).join("memory/MEMORY.md"),
+            "Remembered user preference: prefer Rust.",
+        )
+        .unwrap();
+
+        let rules = RulesConfig::default();
+        let hooks = discover_hooks_with_home(&proj, Some(&home), &rules);
+        assert!(
+            hooks.iter().any(|h| h.event == HookEvent::SessionStart && h.command == "echo session-boot-ok"),
+            "must discover SessionStart hook from ancestor workspace"
+        );
+
+        let ro = HashMap::new();
+        let dl = Instant::now() + Duration::from_secs(5);
+        let ctx = build_session_context_with_home(&proj, Some(&home), &ro, &rules, "s-hier", dl)
+            .await
+            .expect("hierarchical context should be built");
+        assert!(ctx.contains("SessionStart=1"), "meta must report SessionStart hook: {ctx}");
+        assert!(ctx.contains("session-boot-ok"), "SessionStart stdout must be injected: {ctx}");
+        assert!(ctx.contains("Workspace ancestor invariant."), "ancestor CLAUDE.md must load: {ctx}");
+        assert!(ctx.contains("Local personal override."), "CLAUDE.local.md must load: {ctx}");
+        assert!(ctx.contains("Always keep diffs minimal."), ".claude/rules/*.md must load: {ctx}");
+        assert!(ctx.contains("Remembered user preference: prefer Rust."), "Claude auto-memory MEMORY.md must load: {ctx}");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

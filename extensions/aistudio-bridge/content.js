@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.31.3';
+  const BRIDGE_VERSION = '3.32.1';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -103,11 +103,12 @@
   function buildHarnessCommandPrompt(projectName) {
     const cleanProj = String(projectName || '').trim();
     const scope = cleanProj ? ` for project "${cleanProj}"` : '';
-    return `${HARNESS_COMMAND}${scope} — Call use_skill(name="rebound-harness") first, inspect existing AGENTS.md, CLAUDE.md, NEXT_SESSION.md, skills, and hooks (.claude/settings.json), then intelligently audit, initialize, or synchronize the full Rebound harness without overwriting existing user rules.`;
+    return `${HARNESS_COMMAND}${scope} — Call use_skill(name="rebound-harness") first, then trace Claude's real conversation startup hierarchy (global ~/.claude, ancestor workspace, project CLAUDE.md/.claude/rules, per-project MEMORY.md, SessionStart/UserPromptSubmit/PreToolUse/PostToolUse hooks, plugins, .mcp.json) to audit and synchronize the Rebound harness without duplicating inherited layers or overwriting user rules.`;
   }
   let executing = false;
   let aborted = false;
   let consecutiveAutoTurns = 0;
+  let sessionWrapUpSent = false;
   let consecutiveSmoothTurns = 0;
   let activeProfileId = '';
   let currentThinkingLevel = 'medium';
@@ -2197,13 +2198,31 @@
 
       const maxTurnsNow = getTurnCap();
       const nextTurnNum = consecutiveAutoTurns + 1;
+      const wrapEnabled = !(bridgeState.settings && bridgeState.settings.autoWrapUpEnabled === false);
+      const wrapThreshold = Math.max(50, Math.min(99, Number(bridgeState.settings && bridgeState.settings.autoWrapUpPct) || 90));
+      const ctxLimitNow = Number(liveTelemetry.contextWindow || 1048576) || 1048576;
+      const ctxPctNow = liveTelemetry.totalTokens ? Math.round((liveTelemetry.totalTokens / ctxLimitNow) * 100) : 0;
+      const turnPctNow = maxTurnsNow > 0 ? Math.round((nextTurnNum / maxTurnsNow) * 100) : 0;
+      const quotaPctNow = Math.max(ctxPctNow, turnPctNow);
+      const quotaReason = ctxPctNow >= turnPctNow ? `context_${ctxPctNow}pct` : `turns_${nextTurnNum}_of_${maxTurnsNow}`;
+
       if (maxTurnsNow > 0 && nextTurnNum >= maxTurnsNow && typeof P.buildTurnLimitWrapUpNotice === 'function') {
         const wrapNotice = P.buildTurnLimitWrapUpNotice(nextTurnNum, maxTurnsNow);
         if (wrapNotice) {
           formattedPayload = formattedPayload.endsWith('</rebound_results>')
             ? `${formattedPayload.slice(0, -'</rebound_results>'.length)}${wrapNotice}\n</rebound_results>`
             : `${formattedPayload}\n${wrapNotice}`;
+          sessionWrapUpSent = true;
           addLog({ kind: 'info', label: `Final turn (${nextTurnNum}/${maxTurnsNow}): sent wrap-up notice`, ok: true });
+        }
+      } else if (wrapEnabled && !sessionWrapUpSent && quotaPctNow >= wrapThreshold && typeof P.buildSessionQuotaWrapUpNotice === 'function') {
+        const qNotice = P.buildSessionQuotaWrapUpNotice(quotaPctNow, wrapThreshold, quotaReason);
+        if (qNotice) {
+          formattedPayload = formattedPayload.endsWith('</rebound_results>')
+            ? `${formattedPayload.slice(0, -'</rebound_results>'.length)}${qNotice}\n</rebound_results>`
+            : `${formattedPayload}\n${qNotice}`;
+          sessionWrapUpSent = true;
+          addLog({ kind: 'info', label: `Auto wrap-up (${quotaPctNow}% >= ${wrapThreshold}% session quota — anti-degradation)`, ok: true });
         }
       }
 
@@ -2262,6 +2281,7 @@
     if (location.href !== lastUrl) {
       const prevUrl = lastUrl;
       lastUrl = location.href;
+      sessionWrapUpSent = false;
       const isFirstSave = typeof P.isNewAiStudioChatSaveTransition === 'function'
         && P.isNewAiStudioChatSaveTransition(prevUrl, lastUrl);
       if (isFirstSave) {
@@ -3218,7 +3238,17 @@
       }
     );
 
-    tuneBody.append(delaySel, budSel, ctxSel, vcToggle, seedToggle);
+    const wrapToggle = mkToggle(
+      'Auto wrap-up at >=90% session quota (anti-degradation)',
+      !(bridgeState.settings && bridgeState.settings.autoWrapUpEnabled === false),
+      async val => {
+        const r = await sendBg({ type: 'SET_SETTINGS', patch: { autoWrapUpEnabled: val } });
+        if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
+        renderUI();
+      }
+    );
+
+    tuneBody.append(delaySel, budSel, ctxSel, wrapToggle, vcToggle, seedToggle);
     tuneDet.append(tuneSum, tuneBody);
     ctrlCard.append(tuneDet);
     drawer.append(ctrlCard);

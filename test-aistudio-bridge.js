@@ -1180,6 +1180,28 @@ function freePort() {
         contentSrc.includes('submitPromptToAiStudio(promptText, [])'),
       JSON.stringify({ harnessPromptProj, harnessPromptGen })
     );
+
+    // Auto session wrap-up at >=90% quota (ON by default, anti-model-degradation)
+    const qWrap89 = P.buildSessionQuotaWrapUpNotice(89, 90, 'context_89pct');
+    const qWrap92 = P.buildSessionQuotaWrapUpNotice(92, 90, 'context_92pct');
+    const acWrapOff = AC.buildContinuationPrompt({ lastTurnText: 'Step 2 complete.' }, { maxConsecutive: 10 }, 5);
+    const acWrap90 = AC.buildContinuationPrompt({ lastTurnText: 'Step 8 complete.' }, { maxConsecutive: 10 }, 9);
+    const acWrapDisabled = AC.buildContinuationPrompt({ lastTurnText: 'Step 8 complete.' }, { maxConsecutive: 10, autoWrapUpEnabled: false }, 9);
+    ok(
+      'auto session wrap-up at >=90% quota is ON by default in protocol.js, content.js, background.js, and autocontinue.js',
+      AC.DEFAULT_CONFIG.autoWrapUpEnabled === true &&
+        AC.DEFAULT_CONFIG.autoWrapUpPct === 90 &&
+        qWrap89 === '' &&
+        qWrap92.includes('type="session_quota_wrap_up"') &&
+        qWrap92.includes('[REBOUND_DONE]') &&
+        !acWrapOff.includes('Auto session wrap-up') &&
+        acWrap90.includes('Auto session wrap-up (90% >= 90%') &&
+        acWrap90.includes('[REBOUND_DONE]') &&
+        !acWrapDisabled.includes('Auto session wrap-up') &&
+        contentSrc.includes('buildSessionQuotaWrapUpNotice') &&
+        contentSrc.includes('autoWrapUpEnabled'),
+      JSON.stringify({ qWrap89, qWrap92, acWrap90, acWrapDisabled })
+    );
   }
 
   console.log(results.join('\n'));

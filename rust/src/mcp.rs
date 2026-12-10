@@ -306,7 +306,7 @@ impl SessionHub {
         }
     }
 
-    fn visible_sessions_ranked(&self) -> Vec<(&McpSession, u64)> {
+    fn visible_sessions_ranked(&self) -> Vec<(&McpSession, u64, u64, u64, String)> {
         let now = Utc::now();
         let mut active_by_session: HashMap<&str, u64> = HashMap::new();
         for c in self.active_calls.values() {
@@ -314,7 +314,7 @@ impl SessionHub {
                 *active_by_session.entry(c.session_id.as_str()).or_insert(0) += 1;
             }
         }
-        let mut kept: Vec<(&McpSession, u64)> = Vec::new();
+        let mut candidates: Vec<(&McpSession, u64, bool)> = Vec::new();
         for s in self.sessions.values() {
             let active = active_by_session.get(s.id.as_str()).copied().unwrap_or(0);
             if s.calls == 0 && active == 0 && s.title.is_empty() {
@@ -324,15 +324,77 @@ impl SessionHub {
             if !is_live && (now - s.last_seen).num_seconds() > 1800 {
                 continue;
             }
-            kept.push((s, active));
+            candidates.push((s, active, is_live));
         }
-        // Keep the top 12 most relevant sessions (active first, then most recently seen)
-        // so numbering stays compact (#1..#12 instead of drifting to #31 across reconnects).
-        kept.sort_by(|(a, act_a), (b, act_b)| {
+        // Sort live/active sessions first, then persistent SSE, then most recently seen.
+        candidates.sort_by(|(a, act_a, live_a), (b, act_b, live_b)| {
             (*act_b > 0)
                 .cmp(&(*act_a > 0))
+                .then(live_b.cmp(live_a))
                 .then(b.last_seen.cmp(&a.last_seen))
+                .then(b.calls.cmp(&a.calls))
         });
+
+        // Collapse stateless per-request sessions from the same client/discussion so
+        // clients that re-initialize on every request (e.g. Gemini Web) don't spawn
+        // duplicate agent cards in Studio, while preserving:
+        //   - truly concurrent live sessions (active > 0 or open SSE stream),
+        //   - distinct client apps (e.g. Claude Code vs Gemini),
+        //   - distinct explicitly-titled discussions on the same client.
+        let mut kept: Vec<(&McpSession, u64, u64, u64, String)> = Vec::new();
+        for (s, active, is_live) in candidates {
+            let base = readable_client_name(&s.client).to_ascii_lowercase();
+            let title_trim = s.title.trim();
+            let title_key = title_trim.to_ascii_lowercase();
+
+            if is_live {
+                kept.push((s, active, s.calls, s.errors, title_trim.to_string()));
+                continue;
+            }
+
+            // 1. Exact match on (client, title): merge idle repeat into the fresher kept entry.
+            if let Some(existing) = kept.iter_mut().find(|(ks, _, _, _, kt)| {
+                readable_client_name(&ks.client).to_ascii_lowercase() == base
+                    && kt.trim().to_ascii_lowercase() == title_key
+            }) {
+                existing.2 = existing.2.saturating_add(s.calls);
+                existing.3 = existing.3.saturating_add(s.errors);
+                continue;
+            }
+
+            // 2. Idle untitled follow-up for a client that already has a kept session: merge into it.
+            if title_key.is_empty() {
+                if let Some(existing) = kept
+                    .iter_mut()
+                    .find(|(ks, _, _, _, _)| readable_client_name(&ks.client).to_ascii_lowercase() == base)
+                {
+                    existing.2 = existing.2.saturating_add(s.calls);
+                    existing.3 = existing.3.saturating_add(s.errors);
+                    continue;
+                }
+            } else {
+                // 3. Idle titled session while a newer untitled stateless request from the same
+                //    client is already kept: inherit the title instead of creating a duplicate card.
+                let already_has_titled = kept.iter().any(|(ks, _, _, _, kt)| {
+                    readable_client_name(&ks.client).to_ascii_lowercase() == base && !kt.is_empty()
+                });
+                if !already_has_titled {
+                    if let Some(existing) = kept.iter_mut().find(|(ks, _, _, _, kt)| {
+                        readable_client_name(&ks.client).to_ascii_lowercase() == base && kt.is_empty()
+                    }) {
+                        existing.2 = existing.2.saturating_add(s.calls);
+                        existing.3 = existing.3.saturating_add(s.errors);
+                        existing.4 = title_trim.to_string();
+                        continue;
+                    }
+                }
+            }
+
+            kept.push((s, active, s.calls, s.errors, title_trim.to_string()));
+            if kept.len() >= 12 {
+                break;
+            }
+        }
         kept.truncate(12);
         kept
     }
@@ -341,7 +403,7 @@ impl SessionHub {
         let mut kept: Vec<&McpSession> = self
             .visible_sessions_ranked()
             .into_iter()
-            .map(|(s, _)| s)
+            .map(|(s, _, _, _, _)| s)
             .collect();
         kept.sort_by(|a, b| a.slot.cmp(&b.slot).then(a.created_at.cmp(&b.created_at)));
 
@@ -411,18 +473,18 @@ impl SessionHub {
         }
         self.visible_sessions_ranked()
             .into_iter()
-            .map(|(s, active)| {
+            .map(|(s, active, total_calls, total_errors, effective_title)| {
                 let label = labels
                     .get(&s.id)
                     .cloned()
                     .unwrap_or_else(|| readable_client_name(&s.client));
-                let auto_focus = if s.title.is_empty() {
+                let auto_focus = if effective_title.is_empty() {
                     infer_session_focus(s)
                 } else {
                     String::new()
                 };
-                let display_name = if !s.title.is_empty() {
-                    format!("{label} · {}", s.title)
+                let display_name = if !effective_title.is_empty() {
+                    format!("{label} · {effective_title}")
                 } else if !auto_focus.is_empty() {
                     format!("{label} · {auto_focus}")
                 } else {
@@ -447,12 +509,12 @@ impl SessionHub {
                     "id": s.id,
                     "slot": s.slot,
                     "label": label,
-                    "title": s.title,
+                    "title": effective_title,
                     "autoFocus": auto_focus,
                     "displayName": display_name,
                     "client": s.client,
-                    "calls": s.calls,
-                    "errors": s.errors,
+                    "calls": total_calls,
+                    "errors": total_errors,
                     "active": active,
                     "activeTool": active_tool,
                     "activeTarget": shorten_session_target(active_target),
@@ -1117,26 +1179,37 @@ mod tests {
     }
 
     #[test]
-    fn session_auto_focus_and_compact_numbering_avoid_agent_31() {
+    fn stateless_sequential_requests_collapse_into_one_agent_while_concurrent_stay_distinct() {
         let mut hub = SessionHub::default();
-        // Simulate 25 historical anonymous sessions so numbering must stay compact (<= 12)
+        // Simulate 25 sequential stateless requests from the same discussion (e.g. Gemini Web
+        // re-initializing a new Mcp-Session-Id per tool call). They must collapse into ONE agent!
         for i in 1..=25 {
             let sid = format!("anon-{i}");
-            hub.touch_session(&sid, None, None);
+            hub.touch_session(&sid, Some("Gemini Web"), None);
             let act = hub.start_active_call("read_file", &format!("src/file_{i}.rs"), &sid);
             hub.finish_call(act, "read_file", true, 5, format!("src/file_{i}.rs"), &sid);
         }
         let list = hub.list_sessions();
-        assert_eq!(list.len(), 12);
-        for v in &list {
-            let lbl = v["label"].as_str().unwrap_or("");
-            assert!(lbl.starts_with("Agent #"), "unexpected label: {lbl}");
-            let num: usize = lbl.trim_start_matches("Agent #").parse().unwrap_or(999);
-            assert!(num <= 12, "session number should stay compact <= 12, got {lbl}");
-            let focus = v["autoFocus"].as_str().unwrap_or("");
-            assert!(focus.starts_with("src/file_"), "expected inferred focus, got {focus}");
-            let disp = v["displayName"].as_str().unwrap_or("");
-            assert!(disp.contains(" · src/file_"), "displayName should include inferred focus: {disp}");
-        }
+        assert_eq!(list.len(), 1, "sequential stateless requests must collapse to 1 agent: {list:?}");
+        assert_eq!(list[0]["label"], "Gemini");
+        assert_eq!(list[0]["calls"], 25);
+        assert!(list[0]["autoFocus"].as_str().unwrap_or("").starts_with("src/file_"));
+
+        // If an earlier request set a title and a newer stateless request arrives untitled,
+        // keep 1 card and preserve the conversation title.
+        hub.set_session_title("anon-1", "Studio IDE", None);
+        let list_titled = hub.list_sessions();
+        assert_eq!(list_titled.len(), 1, "titled + untitled follow-up must still be 1 agent: {list_titled:?}");
+        assert_eq!(list_titled[0]["title"], "Studio IDE");
+        assert_eq!(list_titled[0]["displayName"], "Gemini · Studio IDE");
+
+        // Truly concurrent active sessions from the same client must remain distinct.
+        let mut hub2 = SessionHub::default();
+        hub2.touch_session("live-1", Some("Gemini Web"), None);
+        hub2.touch_session("live-2", Some("Gemini Web"), None);
+        hub2.start_active_call("read_file", "a.rs", "live-1");
+        hub2.start_active_call("edit_file", "b.rs", "live-2");
+        let list_live = hub2.list_sessions();
+        assert_eq!(list_live.len(), 2, "concurrent live sessions must stay distinct: {list_live:?}");
     }
 }

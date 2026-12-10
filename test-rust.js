@@ -264,7 +264,7 @@ async function call(name, args, sessionId = '') {
   // 6. UI server test (`easy-mcp ui --no-browser`)
   const uiProc = spawn(BIN, ['ui', '--no-browser'], {
     // LOCALAPPDATA too: otherwise the single-instance check finds the user's live UI and the test drives it.
-    env: { ...process.env, HOME: home, USERPROFILE: home, XDG_DATA_HOME: home, LOCALAPPDATA: home },
+    env: { ...process.env, HOME: home, USERPROFILE: home, XDG_DATA_HOME: home, LOCALAPPDATA: home, EASY_MCP_NO_TS_BOUNCE: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let uiOut = '';
@@ -303,6 +303,88 @@ async function call(name, args, sessionId = '') {
     'UI /api/reglages toggles easy:ui.trayIcon False -> True cleanly',
     trayOff.ok === true && trayOffVal === 'False' && trayOn.ok === true && trayOnVal === 'True',
     JSON.stringify({ trayOff, trayOffVal, trayOn, trayOnVal })
+  );
+  // Relative instructionsFile (e.g. "AGENTS.md") must save cleanly in global settings without requiring an absolute path
+  const relInstrSave = await fetch(`${uiBase}/api/reglages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ 'easy:rules.instructionsFile': 'AGENTS.md' }),
+  }).then(r => r.json());
+  const relInstrClear = await fetch(`${uiBase}/api/reglages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ 'easy:rules.instructionsFile': '' }),
+  }).then(r => r.json());
+  ok(
+    'UI /api/reglages allows relative rules.instructionsFile (AGENTS.md) without forcing an absolute path',
+    relInstrSave.ok === true && relInstrClear.ok === true,
+    JSON.stringify({ relInstrSave, relInstrClear })
+  );
+  // Tailscale refresh on launch setting: ON by default, toggleable False -> True in global settings
+  const cfgTsDef = await fetch(`${uiBase}/api/config`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const tsDefVal = (cfgTsDef.champs || []).find(c => c.k === 'easy:tailscaleRefreshOnLaunch')?.valeur;
+  const tsOff = await fetch(`${uiBase}/api/reglages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ 'easy:tailscaleRefreshOnLaunch': 'False' }),
+  }).then(r => r.json());
+  const cfgTsOff = await fetch(`${uiBase}/api/config`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const tsOffVal = (cfgTsOff.champs || []).find(c => c.k === 'easy:tailscaleRefreshOnLaunch')?.valeur;
+  const tsOn = await fetch(`${uiBase}/api/reglages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ 'easy:tailscaleRefreshOnLaunch': 'True' }),
+  }).then(r => r.json());
+  ok(
+    'UI /api/reglages exposes easy:tailscaleRefreshOnLaunch (default True) and toggles False -> True',
+    tsDefVal === 'True' && tsOff.ok === true && tsOffVal === 'False' && tsOn.ok === true,
+    JSON.stringify({ tsDefVal, tsOff, tsOffVal, tsOn })
+  );
+
+  // Studio IDE Mode E2E (Admin-only: create, write with optimistic hash guard, conflict detection, human exec while MCP shell is off, rename, delete)
+  const ideCreate = await fetch(`${uiBase}/api/studio-file-op`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ port: PORT, op: 'create', path: 'ide-demo.txt' }),
+  }).then(r => r.json());
+  const ideRead0 = await fetch(`${uiBase}/api/scene-file?port=${PORT}&path=ide-demo.txt&raw=1`, {
+    headers: { 'X-Token': uiTok },
+  }).then(r => r.json());
+  const ideWrite1 = await fetch(`${uiBase}/api/studio-write`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ port: PORT, path: 'ide-demo.txt', content: 'hello studio ide\n', expectedHash: ideRead0.hash }),
+  }).then(r => r.json());
+  const ideConflict = await fetch(`${uiBase}/api/studio-write`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ port: PORT, path: 'ide-demo.txt', content: 'stale overwrite', expectedHash: ideRead0.hash }),
+  }).then(r => r.json());
+  const ideExec = await fetch(`${uiBase}/api/studio-exec`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ port: PORT, command: 'echo studio-ide-cmd-ok', waitMs: 4000 }),
+  }).then(r => r.json());
+  const ideRename = await fetch(`${uiBase}/api/studio-file-op`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ port: PORT, op: 'rename', path: 'ide-demo.txt', newPath: 'ide-renamed.txt' }),
+  }).then(r => r.json());
+  const ideDel = await fetch(`${uiBase}/api/studio-file-op`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ port: PORT, op: 'delete', path: 'ide-renamed.txt' }),
+  }).then(r => r.json());
+  ok(
+    'Studio IDE Mode: create, hash-guarded write, conflict detection, human exec (with MCP shell off), rename & delete work end-to-end',
+    ideCreate.ok === true &&
+      typeof ideRead0.hash === 'string' && ideRead0.hash.length === 64 &&
+      ideWrite1.ok === true && ideWrite1.changeId > 0 &&
+      ideConflict.ok === false && ideConflict.conflict === true &&
+      ideExec.ok === true && ideExec.done === true && String(ideExec.output || '').includes('studio-ide-cmd-ok') &&
+      ideRename.ok === true && ideRename.path === 'ide-renamed.txt' &&
+      ideDel.ok === true && !fs.existsSync(path.join(proj, 'ide-renamed.txt')),
+    JSON.stringify({ ideCreate, ideWrite1, ideConflict, ideExec, ideRename, ideDel })
   );
   // Single-instance check: a second `ui --no-browser` with the same LOCALAPPDATA reuses the existing UI server
   const uiSecond = spawnSync(BIN, ['ui', '--no-browser'], {
@@ -1087,7 +1169,7 @@ async function call(name, args, sessionId = '') {
   const fixedUiProc = spawn(
     BIN,
     ['ui', '--no-browser', '--port', String(fixedUiPort), '--cors-origins', 'https://fixed.example'],
-    { env: { ...process.env, HOME: fixedUiHome, USERPROFILE: fixedUiHome, XDG_DATA_HOME: fixedUiHome, LOCALAPPDATA: fixedUiHome }, stdio: ['ignore', 'pipe', 'pipe'] }
+    { env: { ...process.env, HOME: fixedUiHome, USERPROFILE: fixedUiHome, XDG_DATA_HOME: fixedUiHome, LOCALAPPDATA: fixedUiHome, EASY_MCP_NO_TS_BOUNCE: '1' }, stdio: ['ignore', 'pipe', 'pipe'] }
   );
   let fixedUiOut = '';
   fixedUiProc.stdout.on('data', d => (fixedUiOut += d));

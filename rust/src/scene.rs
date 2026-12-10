@@ -1000,6 +1000,7 @@ pub fn read_scene_file_window(
     out.insert("taille".into(), json!(size));
     out.insert("existe".into(), json!(true));
     if let Some(t) = texte {
+        out.insert("hash".into(), json!(crate::security::sha256_hex(&t)));
         out.insert("texte".into(), json!(t));
     }
     Value::Object(out)

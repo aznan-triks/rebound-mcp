@@ -37,7 +37,9 @@ use crate::supervisor::{
     parse_local_datetime, read_activity, read_box_state, read_keep_until,
 };
 use crate::tunnel::{
-    ensure_funnel_path, parse_funnel_routes, remove_funnel_path, tailscale_bin, tailscale_dns_name,
+    bounce_tailscale_connection, cleanup_stale_funnel_lock, cycle_funnel_path, ensure_funnel_path,
+    parse_funnel_routes, probe_public_funnel_route, remove_funnel_path, tailscale_bin,
+    tailscale_dns_name, wait_for_tailscale_ready,
 };
 use crate::updater::{
     apply_rollback_and_relaunch, check_for_update_with_prefs, enrich_update_info,
@@ -1068,14 +1070,50 @@ async fn run_ui_server_inner(
     }
     state.aistudio.start_persistent_background();
 
-    // Resolve Tailscale DNS name once in background, autostart permanent folders,
-    // and repair missing Funnel path routes for already-running permanents.
+    // Clean up stale lock/admin files, optionally refresh Tailscale on launch, autostart permanent folders,
+    // and repair missing or stale Funnel path routes (including after OS sleep/hibernation).
     {
         let st = state.clone();
         tokio::spawn(async move {
-            if let Some(dns) = tailscale_dns_name().await {
+            cleanup_stale_funnel_lock();
+            let perms_at_boot = load_permanent_instances();
+            let has_funnel_perm = perms_at_boot
+                .iter()
+                .any(|inst| effective_tunnel_mode_for_folder(&inst.folder) == "funnel");
+            let mut bounced_on_launch = false;
+
+            if has_funnel_perm {
+                let allow_bounce = tailscale_refresh_on_launch_enabled()
+                    && std::env::var("EASY_MCP_NO_TS_BOUNCE").is_err();
+                if allow_bounce {
+                    append_supervisor_log("Refreshing Tailscale connection on launch (tailscaleRefreshOnLaunch=true)");
+                    match bounce_tailscale_connection().await {
+                        Ok(Some(dns)) => {
+                            *st.funnel_host.write().unwrap() = dns;
+                            bounced_on_launch = true;
+                            append_supervisor_log("Tailscale connection refreshed cleanly on launch");
+                        }
+                        Ok(None) => {
+                            if let Some(dns) = tailscale_dns_name().await {
+                                *st.funnel_host.write().unwrap() = dns;
+                            }
+                        }
+                        Err(e) => {
+                            append_supervisor_log(&format!(
+                                "Tailscale launch refresh skipped ({e}); falling back to Funnel route refresh"
+                            ));
+                            if let Some(dns) = wait_for_tailscale_ready(Duration::from_secs(15)).await {
+                                *st.funnel_host.write().unwrap() = dns;
+                            }
+                        }
+                    }
+                } else if let Some(dns) = wait_for_tailscale_ready(Duration::from_secs(15)).await {
+                    *st.funnel_host.write().unwrap() = dns;
+                }
+            } else if let Some(dns) = tailscale_dns_name().await {
                 *st.funnel_host.write().unwrap() = dns;
             }
+
             refresh_funnel_routes(&st).await;
             let running_ports: std::collections::HashSet<u16> =
                 st.list_instances().into_iter().map(|r| r.port).collect();
@@ -1083,7 +1121,7 @@ async fn run_ui_server_inner(
             let relaunch_ids: std::collections::HashSet<String> = relaunch_state
                 .map(|rs| rs.restarted_perm_ids.into_iter().collect())
                 .unwrap_or_default();
-            for inst in load_permanent_instances() {
+            for inst in perms_at_boot {
                 let uses_funnel = effective_tunnel_mode_for_folder(&inst.folder) == "funnel";
                 if running_ports.contains(&inst.port) {
                     if uses_funnel {
@@ -1093,8 +1131,8 @@ async fn run_ui_server_inner(
                                 *lp == inst.port && mount == &format!("/{}", inst.slug)
                             })
                         };
-                        if !has_route {
-                            let _ = ensure_funnel_path(inst.port, &inst.slug).await;
+                        if !has_route || bounced_on_launch || tailscale_refresh_on_launch_enabled() {
+                            let _ = cycle_funnel_path(inst.port, &inst.slug).await;
                         }
                     }
                 } else if (inst.autostart || relaunch_ids.contains(&inst.id)) && Path::new(&inst.folder).is_dir() {
@@ -1110,9 +1148,36 @@ async fn run_ui_server_inner(
             } else {
                 refresh_funnel_routes(&st).await;
             }
+            let mut last_wall = SystemTime::now();
+            let mut last_public_probe = Instant::now();
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
+                let now_wall = SystemTime::now();
+                let woke_from_sleep = now_wall
+                    .duration_since(last_wall)
+                    .map(|d| d > Duration::from_secs(45))
+                    .unwrap_or(false);
+                last_wall = now_wall;
+
+                if woke_from_sleep {
+                    append_supervisor_log("System wake-up detected: resetting Funnel backoff and refreshing active routes");
+                    repair_tracker.entries.clear();
+                    st.funnel_repair_failures.write().unwrap().clear();
+                    if tailscale_refresh_on_launch_enabled()
+                        && std::env::var("EASY_MCP_NO_TS_BOUNCE").is_err()
+                        && has_active_funnel_permanent(&st)
+                    {
+                        let _ = reconnect_tailscale_and_routes(&st).await;
+                    }
+                    last_public_probe = Instant::now() - Duration::from_secs(60);
+                }
+
                 auto_repair_permanent_funnel_routes(&st, &mut repair_tracker).await;
+
+                if last_public_probe.elapsed() >= Duration::from_secs(60) {
+                    last_public_probe = Instant::now();
+                    verify_and_heal_public_funnel_gateway(&st, &mut repair_tracker).await;
+                }
             }
         });
     }
@@ -1279,6 +1344,127 @@ fn has_funnel_route_for(routes: &[(u16, String, u16)], port: u16, expected_slug:
         Some(slug) => has_funnel_route(routes, port, slug),
         None => routes.iter().any(|(_, _, lp)| *lp == port),
     }
+}
+
+fn tailscale_refresh_on_launch_enabled() -> bool {
+    load_config()
+        .get("tailscaleRefreshOnLaunch")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+fn has_active_funnel_permanent(state: &UiState) -> bool {
+    let running_ports: std::collections::HashSet<u16> =
+        state.list_instances().into_iter().map(|r| r.port).collect();
+    load_permanent_instances().into_iter().any(|inst| {
+        running_ports.contains(&inst.port)
+            && effective_tunnel_mode_for_folder(&inst.folder) == "funnel"
+    })
+}
+
+/// Reconnects Tailscale (`down` -> `up`, with safe fallback if operator perms are restricted)
+/// and cycles every running permanent project's Funnel route (`off` -> `--bg`) without touching non-Rebound routes.
+async fn reconnect_tailscale_and_routes(state: &UiState) -> (bool, usize, String) {
+    let mut bounced = false;
+    match bounce_tailscale_connection().await {
+        Ok(Some(dns)) => {
+            *state.funnel_host.write().unwrap() = dns;
+            bounced = true;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            append_supervisor_log(&format!(
+                "Tailscale down/up cycle unavailable ({e}); refreshing Funnel handlers directly"
+            ));
+        }
+    }
+    if state.funnel_host.read().unwrap().is_empty() {
+        if let Some(dns) = tailscale_dns_name().await {
+            *state.funnel_host.write().unwrap() = dns;
+        }
+    }
+    let running_ports: std::collections::HashSet<u16> =
+        state.list_instances().into_iter().map(|r| r.port).collect();
+    let mut repaired = 0usize;
+    for inst in load_permanent_instances() {
+        if running_ports.contains(&inst.port)
+            && effective_tunnel_mode_for_folder(&inst.folder) == "funnel"
+            && cycle_funnel_path(inst.port, &inst.slug).await
+        {
+            repaired += 1;
+        }
+    }
+    refresh_funnel_routes(state).await;
+    state.funnel_repair_failures.write().unwrap().clear();
+    let host = state.funnel_host.read().unwrap().clone();
+    (bounced, repaired, host)
+}
+
+/// Probes one active Funnel route end-to-end when its local server is healthy.
+/// If the public Tailscale gateway returns 5xx/timeout while localhost is up, cycles routes and (if needed) bounces Tailscale.
+async fn verify_and_heal_public_funnel_gateway(state: &UiState, tracker: &mut FunnelRepairTracker) {
+    if std::env::var("EASY_MCP_NO_TS_BOUNCE").is_ok() {
+        return;
+    }
+    let host = state.funnel_host.read().unwrap().clone();
+    if host.is_empty() {
+        return;
+    }
+    let running_ports: std::collections::HashSet<u16> =
+        state.list_instances().into_iter().map(|r| r.port).collect();
+    let active_funnel: Vec<PermanentInstance> = load_permanent_instances()
+        .into_iter()
+        .filter(|inst| {
+            running_ports.contains(&inst.port)
+                && effective_tunnel_mode_for_folder(&inst.folder) == "funnel"
+        })
+        .collect();
+    let Some(sample) = active_funnel.first() else {
+        return;
+    };
+    // Confirm localhost is genuinely listening before blaming Tailscale Funnel gateway
+    let local_ok = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], sample.port)),
+        Duration::from_millis(500),
+    )
+    .is_ok();
+    if !local_ok {
+        return;
+    }
+    if probe_public_funnel_route(&state.http_client, &host, &sample.slug).await {
+        tracker.reset("__gateway_probe__");
+        return;
+    }
+    let now = Instant::now();
+    if !tracker.should_attempt("__gateway_probe__", now) {
+        return;
+    }
+    append_supervisor_log(&format!(
+        "Public Tailscale Funnel gateway probe failed for /{} while 127.0.0.1:{} is healthy — cycling routes",
+        sample.slug, sample.port
+    ));
+    for inst in &active_funnel {
+        let _ = cycle_funnel_path(inst.port, &inst.slug).await;
+    }
+    refresh_funnel_routes(state).await;
+    if probe_public_funnel_route(&state.http_client, &host, &sample.slug).await {
+        tracker.reset("__gateway_probe__");
+        append_supervisor_log("Public Tailscale Funnel gateway recovered after route cycle");
+        return;
+    }
+    if tailscale_refresh_on_launch_enabled() {
+        let (bounced, _, _) = reconnect_tailscale_and_routes(state).await;
+        if bounced && probe_public_funnel_route(&state.http_client, &host, &sample.slug).await {
+            tracker.reset("__gateway_probe__");
+            append_supervisor_log("Public Tailscale Funnel gateway recovered after Tailscale reconnect");
+            return;
+        }
+    }
+    let wait = tracker.record_failure("__gateway_probe__", Instant::now());
+    append_supervisor_log(&format!(
+        "Public Tailscale Funnel gateway probe still failing (next retry in {}s)",
+        wait.as_secs()
+    ));
 }
 
 fn effective_tunnel_mode_for_folder(folder: &str) -> String {
@@ -1824,6 +2010,11 @@ async fn handle_ui_request(
         "/api/mcp-arreter" => handle_ui_mcp_stop_job(&state, &body).await,
         "/api/mcp-annuler" => handle_ui_mcp_undo(&state, &body).await,
         "/api/mcp-annuler-tout" => handle_ui_mcp_undo_all(&state, &body).await,
+        "/api/studio-write" => handle_ui_studio_post(&state, "studio-write", &body).await,
+        "/api/studio-file-op" => handle_ui_studio_post(&state, "studio-file-op", &body).await,
+        "/api/studio-exec" => handle_ui_studio_post(&state, "studio-exec", &body).await,
+        "/api/studio-exec-stdin" => handle_ui_studio_post(&state, "studio-exec-stdin", &body).await,
+        "/api/studio-job" => handle_ui_studio_job(&state, &query).await,
         "/api/access-decide" => handle_ui_access_decide(&state, &body).await,
         "/api/session-title" => handle_ui_session_title(&state, &body).await,
         "/api/film-etat" => handle_ui_film_status(&state, &body),
@@ -2323,6 +2514,22 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
         field("easy:rules.allowUnsafeHostGit", "cfg.group.security", "cfg.allow_unsafe_host_git.label", &state.t("cfg.allow_unsafe_host_git.help", &[]), "oui-non", with_default(get_val(&easy, "rules.allowUnsafeHostGit"), "False"), Some(with_default(get_val(&global_easy, "rules.allowUnsafeHostGit"), "False")), "avance", json!({})),
         field("easy:historyMaxChanges", "cfg.group.security", "cfg.history_max.label", &state.t("cfg.history_max.help", &[]), "nombre", with_default(get_val(&easy, "historyMaxChanges"), "1000"), Some(with_default(get_val(&global_easy, "historyMaxChanges"), "1000")), "avance", json!({ "min": 10, "max": 10000 })),
     ];
+    if !is_project_scope {
+        champs.insert(
+            2,
+            field(
+                "easy:tailscaleRefreshOnLaunch",
+                "cfg.group.connection",
+                "cfg.ts_refresh_launch.label",
+                &state.t("cfg.ts_refresh_launch.help", &[]),
+                "oui-non",
+                with_default(get_val(&global_easy, "tailscaleRefreshOnLaunch"), "True"),
+                None,
+                "essentiel",
+                json!({}),
+            ),
+        );
+    }
 
     // 3. Sandbox & Isolation Engines
     let mut engine_opts = vec![
@@ -3088,13 +3295,16 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                 if rest == "rules.instructionsFile" {
                     let raw = s.trim();
                     if !raw.is_empty() {
+                        if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+                            let lbl = state.t("cfg.instructions_file.label", &[]);
+                            errors.push(state.t("err.field_file_not_found", &[("label", lbl), ("path", raw.to_string())]));
+                            continue;
+                        }
                         let expanded = crate::config::expand_env_vars(raw);
                         let p = std::path::Path::new(&expanded);
-                        let exists_direct = p.is_file();
-                        let exists_in_proj = project_path
-                            .as_ref()
-                            .is_some_and(|proj| !p.is_absolute() && proj.join(&expanded).is_file());
-                        if !exists_direct && !exists_in_proj {
+                        // Relative paths (e.g. "AGENTS.md", ".claude/rappel.md") resolve per opened project at runtime,
+                        // so always allow saving them in global or project settings without requiring an absolute path.
+                        if p.is_absolute() && !p.is_file() {
                             let lbl = state.t("cfg.instructions_file.label", &[]);
                             errors.push(state.t("err.field_file_not_found", &[("label", lbl), ("path", expanded)]));
                             continue;
@@ -4491,6 +4701,67 @@ async fn handle_ui_access_decide(state: &UiState, body: &Bytes) -> Response {
     }
 }
 
+async fn handle_ui_studio_post(state: &UiState, route: &str, body: &Bytes) -> Response {
+    let b: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+    let port = b.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    let Some(inst) = state.pick_instance(port) else {
+        return Json(json!({ "ok": false, "error": state.t("srv.err.mcp_not_running", &[]) })).into_response();
+    };
+    let url = format!("http://127.0.0.1:{}/api/{route}", inst.port);
+    match state
+        .http_client
+        .post(&url)
+        .header("X-Easy-Mcp-Admin", &inst.admin)
+        .json(&b)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+    {
+        Ok(resp) => match resp.bytes().await {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+                bytes,
+            )
+                .into_response(),
+            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
+        },
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
+    }
+}
+
+async fn handle_ui_studio_job(state: &UiState, query: &HashMap<String, String>) -> Response {
+    let target_port = query.get("port").and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let Some(inst) = state.pick_instance(target_port) else {
+        return Json(json!({ "ok": false, "error": state.t("srv.err.mcp_not_running", &[]) })).into_response();
+    };
+    let id = query.get("id").map(|s| s.as_str()).unwrap_or("");
+    if id.is_empty() {
+        return Json(json!({ "ok": false, "error": "Missing job id" })).into_response();
+    }
+    let encoded = percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC).to_string();
+    let url = format!("http://127.0.0.1:{}/api/studio-job?id={encoded}", inst.port);
+    match state
+        .http_client
+        .get(&url)
+        .header("X-Easy-Mcp-Admin", &inst.admin)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        Ok(resp) => match resp.bytes().await {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+                bytes,
+            )
+                .into_response(),
+            Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
+        },
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
+    }
+}
+
 async fn handle_ui_session_title(state: &UiState, body: &Bytes) -> Response {
     let b: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
     let port = b.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
@@ -5378,7 +5649,7 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                 if !target_id.is_empty() && inst.id != target_id {
                     continue;
                 }
-                if running_ports.contains(&inst.port) && ensure_funnel_path(inst.port, &inst.slug).await {
+                if running_ports.contains(&inst.port) && cycle_funnel_path(inst.port, &inst.slug).await {
                     repaired += 1;
                 }
             }
@@ -5391,6 +5662,25 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                 } else {
                     state.t("srv.err.tunnel_repair_none", &[])
                 }
+            }))
+            .into_response()
+        }
+        "reparer-tailscale" => {
+            let (bounced, repaired, host) = reconnect_tailscale_and_routes(state).await;
+            let ok = bounced || repaired > 0;
+            let message = if bounced {
+                state.t("srv.act.ts_reconnected", &[("count", repaired.to_string())])
+            } else if repaired > 0 {
+                state.t("srv.act.tunnel_repaired", &[("count", repaired.to_string())])
+            } else {
+                state.t("srv.err.tunnel_repair_none", &[])
+            };
+            Json(json!({
+                "ok": ok,
+                "bounced": bounced,
+                "repaired": repaired,
+                "host": host,
+                "message": message
             }))
             .into_response()
         }
@@ -6403,6 +6693,7 @@ const ALLOWED_UI_PREFS: &[&str] = &[
     "studioMulti",
     "studioMultiLayout",
     "studioMultiActiveOnly",
+    "studioIdeMode",
     "showTree",
     "showTerminal",
     "showInspector",
@@ -7419,7 +7710,7 @@ async fn stop_permanent_by_port(state: &UiState, port: u16, slug: &str) -> bool 
     }
     state.invalidate_instances_cache();
     let slug_owned = slug.to_string();
-    tokio::task::spawn_blocking(move || remove_funnel_path(&slug_owned));
+    let _ = tokio::task::spawn_blocking(move || remove_funnel_path(&slug_owned)).await;
     stopped
 }
 

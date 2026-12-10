@@ -71,10 +71,10 @@
     <div class="barre-droite">
       <span class="sr-only" id="mcp-resume" data-t="ui.bar.mcp_stopped">rebound-mcp is not running.</span>
 
-      <span class="barre-statut-pill si-mcp" id="barre-tunnel-pill" hidden>
+      <button type="button" class="barre-statut-pill si-mcp" id="barre-tunnel-pill" hidden>
         <span class="pill-dot" aria-hidden="true"></span>
         <span id="barre-tunnel-txt"></span>
-      </span>
+      </button>
       <button type="button" class="barre-agents-pill si-mcp" id="barre-agents-pill" hidden data-t-title="ui.studio.session_title" title="AI sessions on this project"></button>
 
       <div class="inst-menu-wrap si-mcp" id="instances-barre" hidden>
@@ -156,6 +156,7 @@
             <span class="proj-actifs-pill" id="projets-actifs-pill" hidden></span>
           </div>
           <div class="proj-header-primary">
+            <button type="button" class="mini-btn" id="btn-reconnect-tailscale" hidden data-t="ui.proj.reconnect_ts" data-t-title="ui.proj.reconnect_ts_title" title="Reconnect Tailscale and refresh all active Funnel routes">↻ Tailscale</button>
             <button type="button" class="mini-btn" id="btn-proj-multi" hidden data-t="ui.proj.open_multi" data-t-title="ui.proj.open_multi_title" title="Open all running projects side by side in Studio (Ctrl+M)">✦ Multi Studio</button>
             <button type="button" class="mini-btn" id="btn-perm-all" data-action="demarrer-toutes-permanentes" data-t="ui.perm.start_all" hidden>Start all</button>
             <button type="button" class="mini-btn danger" id="btn-perm-stop-all" data-action="arreter-toutes-permanentes" data-t="ui.perm.stop_all" hidden>Stop all</button>
@@ -319,6 +320,10 @@
                   <button type="button" class="mini-btn btn-toggle" id="toggle-fil" aria-pressed="true" data-t="ui.studio.toggle_inspector">Inspector</button>
                 </div>
               </div>
+              <label class="pop-row pop-check" id="pop-row-ide-mode">
+                <span data-t="ui.studio.ide_mode_label">IDE mode (Solo)</span>
+                <input type="checkbox" class="interrupteur" id="toggle-ide-mode" data-t-title="ui.studio.ide_mode_title" title="Edit files and run commands directly in Studio (Solo view only)">
+              </label>
               <label class="pop-row pop-check">
                 <span data-t="ui.studio.minimap_label">Zone minimap</span>
                 <input type="checkbox" class="interrupteur" id="toggle-minimap" data-t-title="ui.studio.map_toggle_title" title="Show or hide the spatial zone minimap">
@@ -436,6 +441,9 @@
             <div class="arbre-meta">
               <span class="compte-pill" id="arbre-compte"></span>
               <div class="mini-actions">
+                <button type="button" class="mini-btn mini-ico ide-only" id="ide-new-file" hidden data-t-title="ui.studio.ide_new_file_title" title="New file in project">+📄</button>
+                <button type="button" class="mini-btn mini-ico ide-only" id="ide-rename-file" hidden disabled data-t-title="ui.studio.ide_rename_title" title="Rename active file">✎</button>
+                <button type="button" class="mini-btn mini-ico ide-only danger" id="ide-delete-file" hidden disabled data-t-title="ui.studio.ide_delete_title" title="Delete active file">🗑</button>
                 <button type="button" class="mini-btn mini-ico" id="arbre-deplier" data-t-title="ui.studio.expand_all" title="Expand all">+</button>
                 <button type="button" class="mini-btn mini-ico" id="arbre-replier" data-t-title="ui.studio.collapse_all" title="Collapse all">-</button>
               </div>
@@ -462,6 +470,9 @@
                   <button type="button" class="mini-btn seg-btn" id="mode-diff" aria-pressed="true" data-t="ui.studio.view_diff">Diff</button>
                   <button type="button" class="mini-btn seg-btn" id="mode-code" aria-pressed="false" data-t="ui.studio.view_code">Code</button>
                 </div>
+                <button type="button" class="mini-btn ide-only" id="ide-switch-edit" hidden data-t="ui.studio.ide_edit_btn" data-t-title="ui.studio.ide_edit_title" title="Switch to Code view to edit this file">✎ Edit</button>
+                <button type="button" class="mini-btn principal ide-only" id="ide-save-btn" hidden disabled data-t="ui.studio.ide_save" data-t-title="ui.studio.ide_save_title" title="Save file (Ctrl+S)">Save</button>
+                <button type="button" class="mini-btn mini-ico ide-only" id="ide-revert-btn" hidden data-t-title="ui.studio.ide_revert_title" title="Discard unsaved local edits">↺</button>
                 <button type="button" class="mini-btn mini-ico" id="ed-chercher" data-t-title="ui.studio.find_title" title="Find in file (Ctrl+F)">🔎</button>
                 <button type="button" class="mini-btn" id="ed-annuler" hidden data-t="ui.studio.undo_file" data-t-title="ui.studio.undo_file_title" title="Undo this file change">↩ Undo</button>
                 <button type="button" class="mini-btn mini-ico" id="ed-copier-chemin" disabled data-t-title="ui.studio.copy_path_title" title="Copy file path">📋</button>
@@ -477,6 +488,14 @@
               <button type="button" class="mini-btn mini-ico" id="ed-recherche-next" title="Next">↓</button>
               <button type="button" class="mini-btn mini-ico" id="ed-recherche-fermer" title="Close (Esc)">✕</button>
             </div>
+            <div class="ide-conflict-bar" id="ide-conflict-bar" hidden role="alert">
+              <span class="ide-conflict-txt" id="ide-conflict-txt" data-t="ui.studio.ide_conflict_msg">This file changed on disk since you opened it (by an agent or external tool).</span>
+              <div class="mini-actions">
+                <button type="button" class="mini-btn" id="ide-conflict-reload" data-t="ui.studio.ide_conflict_reload">Reload from disk</button>
+                <button type="button" class="mini-btn danger" id="ide-conflict-overwrite" data-t="ui.studio.ide_conflict_overwrite">Overwrite anyway</button>
+                <button type="button" class="mini-btn mini-ico" id="ide-conflict-close" title="Close">✕</button>
+              </div>
+            </div>
             <div class="editeur-corps">
               <div class="editeur" id="editeur">
                 <div class="ed-vide" id="ed-vide">
@@ -490,6 +509,21 @@
                   <small class="doux" data-t="ui.studio.shortcuts_hint">Shortcuts: Ctrl+K (Palette) · Ctrl+P (Files) · Ctrl+B (Tree) · Ctrl+J (Terminal) · Alt+1..3</small>
                 </div>
                 <div id="ed-code"></div>
+              </div>
+              <div class="ide-editor-wrap" id="ide-editor-wrap" hidden>
+                <div class="ide-editor-stage">
+                  <div class="ide-gutter" id="ide-gutter" aria-hidden="true"></div>
+                  <div class="ide-surface" id="ide-surface">
+                    <pre class="ide-highlight" id="ide-highlight" aria-hidden="true"></pre>
+                    <textarea class="ide-textarea" id="ide-textarea" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-label="IDE code editor"></textarea>
+                  </div>
+                </div>
+                <div class="ide-statusbar" id="ide-statusbar">
+                  <span class="ide-status-pill" data-t="ui.studio.ide_badge">IDE</span>
+                  <span id="ide-status-state" data-t="ui.studio.ide_status_saved">Saved</span>
+                  <span id="ide-status-pos">Ln 1, Col 1</span>
+                  <span id="ide-status-lang"></span>
+                </div>
               </div>
               <div class="reperes" id="reperes" aria-hidden="true"></div>
             </div>
@@ -605,6 +639,12 @@
             </div>
           </div>
           <div class="terminal" id="terminal" data-t-aria-label="ui.studio.terminal_label" aria-label="Agent commands"></div>
+          <form class="ide-term-bar" id="ide-term-bar" hidden>
+            <span class="ide-term-prompt" id="ide-term-prompt">$</span>
+            <input type="text" class="ide-term-input" id="ide-term-input" autocomplete="off" spellcheck="false" data-t-placeholder="ui.studio.ide_term_ph" placeholder="Run a command in this project... (Enter = run, Up/Down = history)">
+            <button type="submit" class="mini-btn principal" id="ide-term-run" data-t="ui.studio.ide_term_run">Run</button>
+            <button type="button" class="mini-btn danger" id="ide-term-stop" hidden data-t="ui.studio.ide_term_stop">Stop</button>
+          </form>
         </div>
         <!-- Session Timeline / Replay Scrubber -->
         <div class="studio-timeline" id="studio-timeline" hidden>

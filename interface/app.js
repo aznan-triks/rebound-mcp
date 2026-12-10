@@ -166,6 +166,23 @@ let vueMultiLayout = ['grid', 'cols', 'rows'].includes(localStorage.getItem('stu
   : 'grid';
 let vueMultiActifsSeulement = localStorage.getItem('studio_multi_actifs') === '1';
 let vueMultiActive = false;
+let studioIdePref = localStorage.getItem('studio_ide_mode') === '1';
+const ideDrafts = new Map();
+const ideRenderedJobIds = new Set();
+let ideSaving = false;
+let ideActiveJob = null;
+let ideCmdHistory = [];
+try {
+  const rawHist = JSON.parse(sessionStorage.getItem('studio_ide_cmd_hist') || '[]');
+  if (Array.isArray(rawHist)) ideCmdHistory = rawHist.slice(0, 60);
+} catch {}
+let ideCmdHistIdx = -1;
+function estModeIdeActif() {
+  return Boolean(studioIdePref && !vueMultiActive && !readOnlyAuthMode && !EMBED_MODE);
+}
+let majModeIdeUI = () => {};
+let syncIdePourFichier = async () => false;
+let arreterSuiviJobIde = () => {};
 let instancesConnues = [];
 let filtreAppelsMode = ['all', 'errors', 'read', 'write'].includes(localStorage.getItem('seance_filtre_appels'))
   ? localStorage.getItem('seance_filtre_appels')
@@ -471,6 +488,11 @@ function resetVueStudio() {
   racine = null; sceneDepuis = 0; sceneVue = false; rafraichirArbre = true;
   attente.length = 0; vus.clear();
   fichiersTouches.clear(); ordreOngletsEd.length = 0; fichierAffiche = null;
+  ideDrafts.clear(); ideRenderedJobIds.clear();
+  if (typeof arreterSuiviJobIde === 'function') arreterSuiviJobIde();
+  if ($('#ide-editor-wrap')) $('#ide-editor-wrap').hidden = true;
+  if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
+  if ($('#editeur')) $('#editeur').hidden = false;
   $('#ed-onglets').replaceChildren(); $('#ed-code').replaceChildren(); $('#ed-vide').hidden = false;
   $('#ed-titre').textContent = t('ui.studio.editor_idle'); $('#ed-titre').className = '';
   if ($('#ed-sess-badge')) { $('#ed-sess-badge').hidden = true; $('#ed-sess-badge').innerHTML = ''; }
@@ -1366,6 +1388,7 @@ function majDispositionStudio() {
   const aw = localStorage.getItem('studio_arbre_w'); if (aw) sh.style.setProperty('--arbre-w', aw);
   const fw = localStorage.getItem('studio_fil_w'); if (fw) sh.style.setProperty('--fil-w', fw);
   const th = localStorage.getItem('studio_term_h'); if (th) sh.style.setProperty('--term-h', th);
+  if (typeof majModeIdeUI === 'function') majModeIdeUI();
 }
 $('#toggle-arbre').addEventListener('click', () => {
   voirArbre = !voirArbre;
@@ -2120,6 +2143,7 @@ function ouvrirFichierParChemin(chemin) {
 }
 
 function fermerOngletEditeur(chemin) {
+  ideDrafts.delete(chemin);
   const idx = ordreOngletsEd.indexOf(chemin);
   if (idx !== -1) ordreOngletsEd.splice(idx, 1);
   if (fichierAffiche && fichierAffiche.chemin === chemin) {
@@ -2140,7 +2164,11 @@ function fermerOngletEditeur(chemin) {
       if ($('#ed-copier-chemin')) $('#ed-copier-chemin').disabled = true;
       if ($('#ed-ouvrir-os')) $('#ed-ouvrir-os').disabled = true;
       $('#reperes').replaceChildren();
+      if ($('#ide-editor-wrap')) $('#ide-editor-wrap').hidden = true;
+      if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
+      if ($('#editeur')) $('#editeur').hidden = false;
       majOngletsEditeur();
+      if (typeof majModeIdeUI === 'function') majModeIdeUI();
     }
   } else {
     majOngletsEditeur();
@@ -3028,7 +3056,8 @@ function majOngletsEditeur() {
   const actifChemin = fichierAffiche ? fichierAffiche.chemin : '';
   const sig = ordreOngletsEd.map(ch => {
     const info = fichiersTouches.get(ch);
-    return info ? `${ch}:${info.etat}:${info.existe ? 1 : 0}:${info.plus}:${info.moins}:${info.sessionId || ''}` : ch;
+    const dirty = ideDrafts.get(ch)?.dirty ? 1 : 0;
+    return info ? `${ch}:${info.etat}:${info.existe ? 1 : 0}:${info.plus}:${info.moins}:${info.sessionId || ''}:${dirty}` : ch;
   }).join('|') + '|' + (sessionMetaMap.size >= 2 ? 1 : 0);
   if (barre.dataset.sig === sig) {
     for (const b of barre.children) {
@@ -3057,6 +3086,9 @@ function majOngletsEditeur() {
         }
       }
       b.append(nom);
+      if (ideDrafts.get(chemin)?.dirty) {
+        b.append(Object.assign(document.createElement('span'), { className: 'ed-tab-dirty', textContent: '●' }));
+      }
       if (info.plus || info.moins) {
         b.append(Object.assign(document.createElement('span'), { className: 'ed-tab-diff', textContent: `+${info.plus}/-${info.moins}` }));
       }
@@ -3303,6 +3335,10 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
     }
   }
   majStatsDiff(e.plus, e.moins);
+  if (typeof syncIdePourFichier === 'function') {
+    const ideHandled = await syncIdePourFichier(e, animer);
+    if (ideHandled) return null;
+  }
 
   // Clean full code mode (explicit Code view, Read-only file preview, or active read animation)
   if ((modeEditeur === 'code' || e.etat === 'r' || pourLecture) && !animer) {
@@ -3663,6 +3699,17 @@ async function jouerEcrit(e, vite) {
   fichiersTouches.delete(e.chemin);
   fichiersTouches.set(e.chemin, entree);
   elaguerMemoireFichiers();
+  const existingDraft = ideDrafts.get(e.chemin);
+  if (existingDraft && e.outil !== 'studio_edit') {
+    if (existingDraft.dirty) {
+      existingDraft.conflict = true;
+      if (fichierAffiche && fichierAffiche.chemin === e.chemin && $('#ide-conflict-bar')) {
+        $('#ide-conflict-bar').hidden = false;
+      }
+    } else {
+      ideDrafts.delete(e.chemin);
+    }
+  }
   $('#stat-modifies').textContent = String([...fichiersTouches.values()].filter(f => f.etat !== 'r').length);
   majListeChangements();
   pousserTimeline({ type: 'ecrit', label: e.chemin.split('/').pop(), chemin: e.chemin, entree });
@@ -3730,12 +3777,14 @@ function poserReperes(types, els) {
 }
 
 async function jouerCmd(e, vite) {
+  if (e && e.jobId && ideRenderedJobIds.has(e.jobId)) return;
   const term = $('#terminal');
   nbCmds++;
   $('#term-compte').textContent = t('ui.studio.cmd_count', { count: nbCmds });
   $('#stat-cmds').textContent = String(nbCmds);
   $('#term-dot').className = 'term-dot ' + (e.ok ? 'ok' : 'ko');
-  ajouterFil('⌨️', e.commande, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span class="term-badge ${e.ok ? 'ok' : 'ko'}">${e.ok ? 'OK' : 'ERR'}</span>`, () => {
+  const youBadge = e && e.source === 'human' ? `<span class="term-you-badge">${echappeHtml(t('ui.studio.ide_you_badge'))}</span>` : '';
+  ajouterFil('⌨️', e.commande, `${youBadge}${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span class="term-badge ${e.ok ? 'ok' : 'ko'}">${e.ok ? 'OK' : 'ERR'}</span>`, () => {
     if (!voirTerminal) $('#toggle-terminal').click();
     $('#terminal').scrollTop = $('#terminal').scrollHeight;
   });
@@ -3753,7 +3802,9 @@ async function jouerCmd(e, vite) {
   const heure = Object.assign(document.createElement('span'), { className: 'term-heure', textContent: new Date().toLocaleTimeString().slice(0, 8) });
   const badge = Object.assign(document.createElement('span'), { className: 'term-badge ' + (e.ok ? 'ok' : 'ko'), textContent: e.ok ? 'OK' : 'ERR' });
   const corps = Object.assign(document.createElement('div'), { className: 'term-sortie' });
-  if (e.sessionId) { const s = infoSession(e.sessionId); const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: s.label }); sp.style.setProperty('--sess-c', s.couleur); entete.append(sp); }
+  if (e && e.source === 'human') {
+    entete.append(Object.assign(document.createElement('span'), { className: 'term-you-badge', textContent: t('ui.studio.ide_you_badge') }));
+  } else if (e.sessionId) { const s = infoSession(e.sessionId); const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: s.label }); sp.style.setProperty('--sess-c', s.couleur); entete.append(sp); }
   entete.append(invite, heure, badge);
   bloc.replaceChildren(entete, corps);
   if (!blocExistant) {
@@ -4968,6 +5019,7 @@ function majVueMultiUI(forceRender = false) {
     for (const [p, refs] of multiTileEls.entries()) cacherCurseurTuile(refs, multiStates.get(p));
     majStatutLive(false, [], '');
   }
+  if (typeof majModeIdeUI === 'function') majModeIdeUI();
 }
 
 function basculerVueMulti(oui) {
@@ -7300,10 +7352,12 @@ function afficherMcp(m) {
   if (tpPill && tpTxt) {
     tpPill.hidden = false;
     const mode = String(m.tunnel || '').toLowerCase();
+    const clickHint = mode === 'funnel' ? ` · ${t('ui.proj.reconnect_ts_title')}` : '';
+    tpPill.disabled = mode !== 'funnel';
     if (m.tunnelErreur) {
       tpPill.className = 'barre-statut-pill si-mcp err';
       tpTxt.textContent = t('ui.bar.tunnel_error');
-      tpPill.title = m.tunnelErreur;
+      tpPill.title = m.tunnelErreur + clickHint;
     } else if (mode === 'none' || mode === 'local') {
       tpPill.className = 'barre-statut-pill si-mcp local';
       tpTxt.textContent = t('ui.bar.tunnel_local');
@@ -7311,11 +7365,11 @@ function afficherMcp(m) {
     } else if (m.lien) {
       tpPill.className = 'barre-statut-pill si-mcp ok';
       tpTxt.textContent = m.tunnel ? `${m.tunnel}` : t('ui.bar.tunnel_ready');
-      tpPill.title = m.tunnel ? `${m.tunnel} — ${t('ui.bar.tunnel_ready')}` : t('ui.bar.tunnel_ready');
+      tpPill.title = (m.tunnel ? `${m.tunnel} — ${t('ui.bar.tunnel_ready')}` : t('ui.bar.tunnel_ready')) + clickHint;
     } else {
       tpPill.className = 'barre-statut-pill si-mcp warn';
       tpTxt.textContent = t('ui.bar.tunnel_pending');
-      tpPill.title = t('ui.bar.tunnel_pending');
+      tpPill.title = t('ui.bar.tunnel_pending') + clickHint;
     }
     if (typeof ajusterModeInstancesBarre === 'function') ajusterModeInstancesBarre();
   }
@@ -7584,6 +7638,11 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
     actifsPill.textContent = t('ui.proj.active_count', { active: runningCount });
   }
   if (btnMulti) btnMulti.hidden = insts.length < 2;
+  const btnReconTs = $('#btn-reconnect-tailscale');
+  if (btnReconTs) {
+    const hasFunnel = runningPermCount > 0 && (configuredTunnel === 'funnel' || (dernierMcp && String(dernierMcp.tunnel || '').toLowerCase() === 'funnel'));
+    btnReconTs.hidden = !hasFunnel;
+  }
   if (btnAll) btnAll.hidden = !perms.some(p => !p.actif);
   if (btnStopAll) btnStopAll.hidden = runningPermCount < 2;
   if (filtreEtatEl) {
@@ -12490,6 +12549,10 @@ async function chargerConfig() {
       vueMultiActifsSeulement = p.studioMultiActiveOnly;
       localStorage.setItem('studio_multi_actifs', vueMultiActifsSeulement ? '1' : '0');
     }
+    if (typeof p.studioIdeMode === 'boolean') {
+      studioIdePref = p.studioIdeMode;
+      localStorage.setItem('studio_ide_mode', studioIdePref ? '1' : '0');
+    }
     if (typeof p.showTree === 'boolean') {
       voirArbre = p.showTree;
       localStorage.setItem('studio_arbre', voirArbre ? '1' : '0');
@@ -13037,6 +13100,520 @@ async function chargerConfig() {
     });
     document.addEventListener('keydown', ev => {
       if (ev.key === 'Escape') fermerMenuUpdateTopbar();
+      if ((ev.ctrlKey || ev.metaKey) && (ev.key === 's' || ev.key === 'S')) {
+        if (ongletActuel === 'studio' && estModeIdeActif() && fichierAffiche && !$('#ide-editor-wrap')?.hidden) {
+          ev.preventDefault();
+          sauverFichierIde(false);
+        }
+      }
+    });
+
+    // ---- Studio IDE Mode (Solo only, OFF by default in Display menu) ----
+    const IDE_HIGHLIGHT_MAX_LINES = 3000;
+
+    function majBarreStatutIde() {
+      const ta = $('#ide-textarea');
+      const stEl = $('#ide-status-state');
+      const posEl = $('#ide-status-pos');
+      const langEl = $('#ide-status-lang');
+      const saveBtn = $('#ide-save-btn');
+      const revBtn = $('#ide-revert-btn');
+      const path = fichierAffiche ? fichierAffiche.chemin : '';
+      const draft = path ? ideDrafts.get(path) : null;
+      const dirty = !!(draft && draft.dirty);
+      if (stEl) {
+        stEl.classList.toggle('dirty', dirty);
+        stEl.textContent = ideSaving
+          ? t('ui.studio.ide_status_saving')
+          : (dirty ? t('ui.studio.ide_status_dirty') : t('ui.studio.ide_status_saved'));
+      }
+      if (saveBtn) {
+        saveBtn.classList.toggle('dirty', dirty);
+        saveBtn.disabled = !dirty || ideSaving;
+      }
+      if (revBtn) revBtn.hidden = !estModeIdeActif() || !dirty;
+      if (ta && posEl) {
+        const before = ta.value.slice(0, ta.selectionStart || 0);
+        const lines = before.split('\n');
+        const line = lines.length;
+        const col = lines[lines.length - 1].length + 1;
+        posEl.textContent = t('ui.studio.ide_status_pos', { line, col });
+      }
+      if (langEl) {
+        const ext = path.includes('.') ? path.split('.').pop().toLowerCase() : 'text';
+        langEl.textContent = ext;
+      }
+    }
+
+    function rendreSurfaceIde(text, chemin) {
+      const wrap = $('#ide-editor-wrap');
+      const pre = $('#ide-highlight');
+      const gut = $('#ide-gutter');
+      if (!wrap || !pre || !gut) return;
+      const lines = text.split('\n');
+      const count = Math.max(1, lines.length);
+      let nums = '';
+      for (let i = 1; i <= count; i++) nums += i + '\n';
+      gut.textContent = nums;
+      const usePlain = count > IDE_HIGHLIGHT_MAX_LINES;
+      wrap.classList.toggle('plain', usePlain);
+      if (!usePlain) {
+        const ext = (chemin || '').includes('.') ? chemin.split('.').pop().toLowerCase() : '';
+        const htmlLines = lines.map(l => surligner(l, ext));
+        pre.innerHTML = htmlLines.join('\n') + '\n';
+      } else {
+        pre.textContent = '';
+      }
+    }
+
+    function syncScrollIde() {
+      const ta = $('#ide-textarea');
+      const pre = $('#ide-highlight');
+      const gut = $('#ide-gutter');
+      if (!ta) return;
+      if (pre) { pre.scrollTop = ta.scrollTop; pre.scrollLeft = ta.scrollLeft; }
+      if (gut) { gut.scrollTop = ta.scrollTop; }
+    }
+
+    majModeIdeUI = function _majModeIdeUI() {
+      const actif = estModeIdeActif();
+      const cb = $('#toggle-ide-mode');
+      const row = $('#pop-row-ide-mode');
+      if (cb) {
+        cb.checked = !!studioIdePref;
+        cb.disabled = vueMultiActive || readOnlyAuthMode || EMBED_MODE;
+      }
+      if (row) {
+        row.classList.toggle('desactive', vueMultiActive || readOnlyAuthMode || EMBED_MODE);
+        row.title = vueMultiActive ? t('ui.studio.ide_solo_only') : t('ui.studio.ide_mode_title');
+      }
+      $('#zone-studio')?.classList.toggle('ide-actif', actif);
+      const wrap = $('#ide-editor-wrap');
+      if (wrap) {
+        wrap.classList.toggle('wrap', wrapEditeur);
+        wrap.style.setProperty('--ed-font', taillePoliceEd + 'px');
+      }
+      const canFileOp = actif && Boolean(fichierAffiche && fichierAffiche.chemin && fichierAffiche.existe && !fichierAffiche.chemin.startsWith('@'));
+      if ($('#ide-new-file')) $('#ide-new-file').hidden = !actif;
+      if ($('#ide-rename-file')) { $('#ide-rename-file').hidden = !actif; $('#ide-rename-file').disabled = !canFileOp; }
+      if ($('#ide-delete-file')) { $('#ide-delete-file').hidden = !actif; $('#ide-delete-file').disabled = !canFileOp; }
+      const inDiffReadonly = actif && fichierAffiche && fichierAffiche.existe && modeEditeur === 'diff' && fichierAffiche.etat !== 'r';
+      if ($('#ide-switch-edit')) $('#ide-switch-edit').hidden = !inDiffReadonly;
+      if ($('#ide-save-btn')) $('#ide-save-btn').hidden = !actif || !fichierAffiche || !fichierAffiche.existe || inDiffReadonly;
+      if ($('#ide-term-bar')) $('#ide-term-bar').hidden = !actif;
+      if (!actif) {
+        if (wrap) wrap.hidden = true;
+        if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
+        if ($('#editeur')) $('#editeur').hidden = false;
+      }
+      majBarreStatutIde();
+    }
+
+    syncIdePourFichier = async function _syncIdePourFichier(e, animer) {
+      const wrap = $('#ide-editor-wrap');
+      const ed = $('#editeur');
+      const ta = $('#ide-textarea');
+      const conflictBar = $('#ide-conflict-bar');
+      if (!wrap || !ed || !ta) return false;
+      const editableView = estModeIdeActif()
+        && !animer
+        && e
+        && e.existe
+        && !String(e.chemin || '').startsWith('@')
+        && (modeEditeur === 'code' || e.etat === 'r');
+      if (!editableView) {
+        wrap.hidden = true;
+        ed.hidden = false;
+        if (conflictBar) conflictBar.hidden = true;
+        majModeIdeUI();
+        return false;
+      }
+      let draft = ideDrafts.get(e.chemin);
+      if (!draft) {
+        const r = await api('scene-file' + mcpQuery(`path=${encodeURIComponent(e.chemin)}&raw=1`)).catch(() => null);
+        if (fichierAffiche !== e) return true;
+        if (!r || !r.ok || typeof r.texte !== 'string') {
+          wrap.hidden = true;
+          ed.hidden = false;
+          toast(t('ui.studio.ide_too_large'), true);
+          majModeIdeUI();
+          return false;
+        }
+        draft = {
+          baseText: r.texte,
+          baseHash: r.hash || '',
+          text: r.texte,
+          dirty: false,
+          conflict: false,
+        };
+        ideDrafts.set(e.chemin, draft);
+      }
+      ed.hidden = true;
+      wrap.hidden = false;
+      $('#reperes').replaceChildren();
+      $('#ed-copier').disabled = false;
+      if (ta.value !== draft.text) ta.value = draft.text;
+      rendreSurfaceIde(draft.text, e.chemin);
+      syncScrollIde();
+      if (conflictBar) conflictBar.hidden = !draft.conflict;
+      majModeIdeUI();
+      return true;
+    }
+
+    async function sauverFichierIde(force = false) {
+      if (!estModeIdeActif() || !fichierAffiche || !fichierAffiche.chemin || ideSaving) return;
+      const chemin = fichierAffiche.chemin;
+      const draft = ideDrafts.get(chemin);
+      const ta = $('#ide-textarea');
+      if (!draft || !ta) return;
+      const content = ta.value;
+      ideSaving = true;
+      majBarreStatutIde();
+      try {
+        const r = await api('studio-write', {
+          port: instancePort,
+          path: chemin,
+          content,
+          expectedHash: force ? '' : (draft.baseHash || ''),
+          force: !!force,
+        });
+        if (r && r.conflict) {
+          draft.conflict = true;
+          draft.diskText = r.currentText;
+          draft.diskHash = r.currentHash || '';
+          if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = false;
+          return;
+        }
+        if (!r || !r.ok) {
+          toast((r && (r.error || r.message)) || 'Save failed', true);
+          return;
+        }
+        draft.baseText = content;
+        draft.baseHash = r.hash || '';
+        draft.text = content;
+        draft.dirty = false;
+        draft.conflict = false;
+        if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
+        if (fichierAffiche && fichierAffiche.chemin === chemin) {
+          fichierAffiche.apres = content;
+          fichierAffiche.lignesHtml = null;
+          if (r.changeId) {
+            fichierAffiche.changeId = r.changeId;
+            const btnUndo = $('#ed-annuler');
+            if (btnUndo) { btnUndo.hidden = false; btnUndo.dataset.changeId = String(r.changeId); }
+          }
+        }
+        majOngletsEditeur();
+        toast(t('ui.studio.ide_saved', { path: chemin }));
+        declencherSondeScene();
+      } catch (err) {
+        toast(err.message || 'Save failed', true);
+      } finally {
+        ideSaving = false;
+        majBarreStatutIde();
+      }
+    }
+
+    arreterSuiviJobIde = function _arreterSuiviJobIde() {
+      if (ideActiveJob && ideActiveJob.timer) clearInterval(ideActiveJob.timer);
+      ideActiveJob = null;
+      const promptEl = $('#ide-term-prompt');
+      const inputEl = $('#ide-term-input');
+      const runBtn = $('#ide-term-run');
+      const stopBtn = $('#ide-term-stop');
+      if (promptEl) { promptEl.textContent = '$'; promptEl.classList.remove('stdin'); }
+      if (inputEl) inputEl.placeholder = t('ui.studio.ide_term_ph');
+      if (runBtn) runBtn.textContent = t('ui.studio.ide_term_run');
+      if (stopBtn) stopBtn.hidden = true;
+    }
+
+    function finaliserBlocJobIde(jobState, data) {
+      if (!jobState) return;
+      const ok = data && (data.exitCode === 0 || data.status === 'exited' && data.exitCode === 0);
+      const code = data && data.exitCode != null ? data.exitCode : null;
+      jobState.bloc.classList.remove('en-cours');
+      jobState.bloc.dataset.ok = ok ? '1' : '0';
+      jobState.invite.classList.toggle('rate', !ok);
+      jobState.badge.className = 'term-badge ' + (ok ? 'ok' : 'ko');
+      jobState.badge.textContent = ok ? 'OK' : (code != null ? `ERR ${code}` : 'ERR');
+      const txt = String((data && data.output) || '').replace(/\s+$/, '');
+      jobState.corps.textContent = txt;
+      $('#term-dot').className = 'term-dot ' + (ok ? 'ok' : 'ko');
+      const term = $('#terminal');
+      if (term) term.scrollTop = term.scrollHeight;
+      filtrerTerminal();
+      arreterSuiviJobIde();
+    }
+
+    async function lancerCommandeIde(rawCmd) {
+      const cmd = String(rawCmd || '').trim();
+      if (!cmd || !estModeIdeActif()) return;
+      const inputEl = $('#ide-term-input');
+
+      // If a human job is still running, send input to its stdin instead of spawning another
+      if (ideActiveJob) {
+        if (inputEl) inputEl.value = '';
+        try {
+          const r = await api('studio-exec-stdin', {
+            port: instancePort,
+            id: ideActiveJob.id,
+            input: cmd + '\n',
+          });
+          if (r && r.ok) {
+            ideActiveJob.corps.textContent = String(r.output || '').replace(/\s+$/, '');
+            $('#terminal').scrollTop = $('#terminal').scrollHeight;
+            if (r.done) finaliserBlocJobIde(ideActiveJob, r);
+          } else {
+            toast((r && r.error) || 'stdin failed', true);
+          }
+        } catch (err) {
+          toast(err.message, true);
+        }
+        return;
+      }
+
+      if (inputEl) inputEl.value = '';
+      if (ideCmdHistory[0] !== cmd) {
+        ideCmdHistory.unshift(cmd);
+        if (ideCmdHistory.length > 60) ideCmdHistory.pop();
+        try { sessionStorage.setItem('studio_ide_cmd_hist', JSON.stringify(ideCmdHistory)); } catch {}
+      }
+      ideCmdHistIdx = -1;
+
+      const term = $('#terminal');
+      if (!term) return;
+      if (!voirTerminal) $('#toggle-terminal')?.click();
+      nbCmds++;
+      $('#term-compte').textContent = t('ui.studio.cmd_count', { count: nbCmds });
+      $('#stat-cmds').textContent = String(nbCmds);
+      $('#term-dot').className = 'term-dot';
+
+      const bloc = Object.assign(document.createElement('div'), { className: 'term-bloc en-cours' });
+      const entete = Object.assign(document.createElement('div'), { className: 'term-entete' });
+      const youSp = Object.assign(document.createElement('span'), { className: 'term-you-badge', textContent: t('ui.studio.ide_you_badge') });
+      const invite = Object.assign(document.createElement('span'), { className: 'invite', textContent: '$ ' + cmd });
+      const heure = Object.assign(document.createElement('span'), { className: 'term-heure', textContent: new Date().toLocaleTimeString().slice(0, 8) });
+      const badge = Object.assign(document.createElement('span'), { className: 'term-badge', textContent: t('ui.studio.term_badge_running') });
+      const corps = Object.assign(document.createElement('div'), { className: 'term-sortie' });
+      entete.append(youSp, invite, heure, badge);
+      bloc.append(entete, corps);
+      term.append(bloc);
+      while (term.childElementCount > TERMINAL_MAX) term.firstChild.remove();
+      term.scrollTop = term.scrollHeight;
+
+      try {
+        const r = await api('studio-exec', { port: instancePort, command: cmd, waitMs: 3500 });
+        if (!r || !r.ok) {
+          finaliserBlocJobIde({ bloc, corps, badge, invite }, { exitCode: 1, output: (r && r.error) || 'Command failed' });
+          return;
+        }
+        if (r.jobId) ideRenderedJobIds.add(r.jobId);
+        if (r.done) {
+          finaliserBlocJobIde({ bloc, corps, badge, invite }, r);
+          return;
+        }
+        // Still running: switch input bar to stdin mode + poll output live
+        corps.textContent = String(r.output || '').replace(/\s+$/, '');
+        term.scrollTop = term.scrollHeight;
+        const jobState = { id: r.jobId, command: cmd, bloc, corps, badge, invite, timer: null };
+        ideActiveJob = jobState;
+        const promptEl = $('#ide-term-prompt');
+        const runBtn = $('#ide-term-run');
+        const stopBtn = $('#ide-term-stop');
+        if (promptEl) { promptEl.textContent = 'stdin>'; promptEl.classList.add('stdin'); }
+        if (inputEl) inputEl.placeholder = t('ui.studio.ide_term_stdin_ph');
+        if (runBtn) runBtn.textContent = t('ui.studio.ide_term_send');
+        if (stopBtn) stopBtn.hidden = false;
+        jobState.timer = setInterval(async () => {
+          if (ideActiveJob !== jobState) return;
+          try {
+            const st = await api('studio-job' + mcpQuery(`id=${encodeURIComponent(jobState.id)}`));
+            if (ideActiveJob !== jobState) return;
+            if (!st || !st.ok) { arreterSuiviJobIde(); return; }
+            jobState.corps.textContent = String(st.output || '').replace(/\s+$/, '');
+            term.scrollTop = term.scrollHeight;
+            if (st.done) finaliserBlocJobIde(jobState, st);
+          } catch {}
+        }, 500);
+      } catch (err) {
+        finaliserBlocJobIde({ bloc, corps, badge, invite }, { exitCode: 1, output: err.message });
+      }
+    }
+
+    // Bind IDE Mode controls
+    $('#toggle-ide-mode')?.addEventListener('change', ev => {
+      if (vueMultiActive) { ev.currentTarget.checked = false; return; }
+      studioIdePref = !!ev.currentTarget.checked;
+      localStorage.setItem('studio_ide_mode', studioIdePref ? '1' : '0');
+      sauverPrefs({ studioIdeMode: studioIdePref });
+      if (studioIdePref && modeEditeur === 'diff' && fichierAffiche && fichierAffiche.existe) {
+        modeEditeur = 'code';
+        localStorage.setItem('studio_mode', 'code');
+        sauverPrefs({ editorMode: 'code' });
+      }
+      majDispositionStudio();
+      if (fichierAffiche) afficherFichierEditeur(fichierAffiche, false);
+    });
+
+    $('#ide-switch-edit')?.addEventListener('click', () => {
+      modeEditeur = 'code';
+      localStorage.setItem('studio_mode', 'code');
+      sauverPrefs({ editorMode: 'code' });
+      majDispositionStudio();
+      if (fichierAffiche) afficherFichierEditeur(fichierAffiche, false).then(() => $('#ide-textarea')?.focus());
+    });
+
+    $('#ide-save-btn')?.addEventListener('click', () => sauverFichierIde(false));
+    $('#ide-revert-btn')?.addEventListener('click', () => {
+      if (!fichierAffiche) return;
+      const d = ideDrafts.get(fichierAffiche.chemin);
+      if (!d) return;
+      d.text = d.baseText;
+      d.dirty = false;
+      d.conflict = false;
+      if ($('#ide-textarea')) $('#ide-textarea').value = d.baseText;
+      if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
+      rendreSurfaceIde(d.baseText, fichierAffiche.chemin);
+      majOngletsEditeur();
+      majBarreStatutIde();
+    });
+
+    $('#ide-conflict-reload')?.addEventListener('click', async () => {
+      if (!fichierAffiche) return;
+      ideDrafts.delete(fichierAffiche.chemin);
+      if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
+      await syncIdePourFichier(fichierAffiche, false);
+      majOngletsEditeur();
+    });
+    $('#ide-conflict-overwrite')?.addEventListener('click', () => sauverFichierIde(true));
+    $('#ide-conflict-close')?.addEventListener('click', () => {
+      if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
+    });
+
+    const ideTa = $('#ide-textarea');
+    if (ideTa) {
+      ideTa.addEventListener('focus', () => {
+        if (suivreDirect) { suivreDirect = false; majBoutonSuivre(); }
+      });
+      ideTa.addEventListener('scroll', syncScrollIde);
+      ideTa.addEventListener('click', majBarreStatutIde);
+      ideTa.addEventListener('keyup', majBarreStatutIde);
+      ideTa.addEventListener('input', () => {
+        if (!fichierAffiche) return;
+        const chemin = fichierAffiche.chemin;
+        let d = ideDrafts.get(chemin);
+        if (!d) {
+          d = { baseText: '', baseHash: '', text: ideTa.value, dirty: true, conflict: false };
+          ideDrafts.set(chemin, d);
+        }
+        d.text = ideTa.value;
+        d.dirty = d.text !== d.baseText;
+        if (suivreDirect) { suivreDirect = false; majBoutonSuivre(); }
+        rendreSurfaceIde(d.text, chemin);
+        syncScrollIde();
+        majOngletsEditeur();
+        majBarreStatutIde();
+      });
+      ideTa.addEventListener('keydown', ev => {
+        if (ev.key === 'Tab') {
+          ev.preventDefault();
+          const start = ideTa.selectionStart;
+          const end = ideTa.selectionEnd;
+          const val = ideTa.value;
+          if (!ev.shiftKey) {
+            ideTa.value = val.slice(0, start) + '  ' + val.slice(end);
+            ideTa.selectionStart = ideTa.selectionEnd = start + 2;
+          } else {
+            const lineStart = val.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+            const linePrefix = val.slice(lineStart, lineStart + 2);
+            const remove = linePrefix === '  ' ? 2 : (linePrefix.startsWith(' ') || linePrefix.startsWith('\t') ? 1 : 0);
+            if (remove) {
+              ideTa.value = val.slice(0, lineStart) + val.slice(lineStart + remove);
+              ideTa.selectionStart = Math.max(lineStart, start - remove);
+              ideTa.selectionEnd = Math.max(lineStart, end - remove);
+            }
+          }
+          ideTa.dispatchEvent(new Event('input'));
+        }
+      });
+    }
+
+    $('#ide-new-file')?.addEventListener('click', async () => {
+      if (!estModeIdeActif()) return;
+      const raw = window.prompt(t('ui.studio.ide_new_file_prompt'), '');
+      const rel = String(raw || '').trim();
+      if (!rel) return;
+      try {
+        const r = await api('studio-file-op', { port: instancePort, op: 'create', path: rel });
+        if (!r || !r.ok) { toast((r && r.error) || 'Create failed', true); return; }
+        ajouterFichier(r.path, true);
+        rafraichirArbre = true;
+        modeEditeur = 'code';
+        localStorage.setItem('studio_mode', 'code');
+        majDispositionStudio();
+        ouvrirFichierParChemin(r.path);
+        declencherSondeScene();
+      } catch (err) { toast(err.message, true); }
+    });
+
+    $('#ide-rename-file')?.addEventListener('click', async () => {
+      if (!estModeIdeActif() || !fichierAffiche || !fichierAffiche.chemin) return;
+      const oldPath = fichierAffiche.chemin;
+      const raw = window.prompt(t('ui.studio.ide_rename_prompt', { path: oldPath }), oldPath);
+      const nextPath = String(raw || '').trim();
+      if (!nextPath || nextPath === oldPath) return;
+      try {
+        const r = await api('studio-file-op', { port: instancePort, op: 'rename', path: oldPath, newPath: nextPath });
+        if (!r || !r.ok) { toast((r && r.error) || 'Rename failed', true); return; }
+        ideDrafts.delete(oldPath);
+        fermerOngletEditeur(oldPath);
+        rafraichirArbre = true;
+        ajouterFichier(r.path, true);
+        ouvrirFichierParChemin(r.path);
+        declencherSondeScene();
+      } catch (err) { toast(err.message, true); }
+    });
+
+    $('#ide-delete-file')?.addEventListener('click', () => {
+      if (!estModeIdeActif() || !fichierAffiche || !fichierAffiche.chemin) return;
+      const target = fichierAffiche.chemin;
+      confirmerAction(t('ui.studio.ide_delete_confirm', { path: target }), async () => {
+        try {
+          const r = await api('studio-file-op', { port: instancePort, op: 'delete', path: target });
+          if (!r || !r.ok) { toast((r && r.error) || 'Delete failed', true); return; }
+          ideDrafts.delete(target);
+          fermerOngletEditeur(target);
+          rafraichirArbre = true;
+          declencherSondeScene();
+        } catch (err) { toast(err.message, true); }
+      });
+    });
+
+    $('#ide-term-bar')?.addEventListener('submit', ev => {
+      ev.preventDefault();
+      lancerCommandeIde($('#ide-term-input')?.value || '');
+    });
+    $('#ide-term-stop')?.addEventListener('click', async () => {
+      if (!ideActiveJob) return;
+      const id = ideActiveJob.id;
+      await api('mcp-arreter', { id, port: instancePort }).catch(() => {});
+    });
+    $('#ide-term-input')?.addEventListener('keydown', ev => {
+      if (ev.ctrlKey && (ev.key === 'c' || ev.key === 'C') && ideActiveJob) {
+        ev.preventDefault();
+        api('mcp-arreter', { id: ideActiveJob.id, port: instancePort }).catch(() => {});
+        return;
+      }
+      if (ideActiveJob) return;
+      if (ev.key === 'ArrowUp' && ideCmdHistory.length) {
+        ev.preventDefault();
+        ideCmdHistIdx = Math.min(ideCmdHistory.length - 1, ideCmdHistIdx + 1);
+        ev.currentTarget.value = ideCmdHistory[ideCmdHistIdx] || '';
+      } else if (ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        ideCmdHistIdx = Math.max(-1, ideCmdHistIdx - 1);
+        ev.currentTarget.value = ideCmdHistIdx >= 0 ? (ideCmdHistory[ideCmdHistIdx] || '') : '';
+      }
     });
     $('#btn-update-details')?.addEventListener('click', ouvrirSectionMisesAJour);
     $('#btn-updated-ok-close')?.addEventListener('click', () => {
@@ -13775,6 +14352,16 @@ async function chargerConfig() {
     }
 
     $('#btn-palette')?.addEventListener('click', () => ouvrirPalette('cmd'));
+    const lancerReconnexionTailscale = btn => avecChargement(btn, async () => {
+      const r = await api('action', { nom: 'reparer-tailscale' }).catch(e => ({ ok: false, message: e.message }));
+      toast(r.message, !r.ok);
+      await sonder();
+    });
+    $('#btn-reconnect-tailscale')?.addEventListener('click', ev => lancerReconnexionTailscale(ev.currentTarget));
+    $('#barre-tunnel-pill')?.addEventListener('click', ev => {
+      if (ev.currentTarget.disabled) return;
+      lancerReconnexionTailscale(ev.currentTarget);
+    });
     $('#palette-mode-pill')?.addEventListener('click', () => {
       const next = paletteMode === 'files' ? 'cmd' : 'files';
       paletteMode = next;

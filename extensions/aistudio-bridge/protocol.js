@@ -1198,6 +1198,14 @@
     return `<rebound_notice type="turn_limit_reached" turns="${used}/${cap}">\nTURN LIMIT REACHED (${used}/${cap}): Automated execution is ending now. Wrap up cleanly for the next session: summarize what is completed, state exact current status and remaining next steps (update NEXT_SESSION.md / session plan if applicable), and end with a clear handoff response without starting new work or emitting further <rebound_call> blocks.\n</rebound_notice>`;
   }
 
+  function buildSessionQuotaWrapUpNotice(quotaPct, thresholdPct, reason) {
+    const pct = Math.round(Number(quotaPct || 0));
+    const thr = Math.max(50, Math.min(99, Math.round(Number(thresholdPct || 90) || 90)));
+    if (!Number.isFinite(pct) || pct < thr) return '';
+    const why = String(reason || 'session_quota').replace(/"/g, "'");
+    return `<rebound_notice type="session_quota_wrap_up" quota="${pct}%" threshold="${thr}%" reason="${why}">\nSESSION QUOTA WRAP-UP (${pct}% >= ${thr}% — anti-model-degradation): To preserve reasoning quality before context saturation, wrap up this session cleanly now: finish or safely checkpoint any in-progress edit, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, do NOT start new tasks, and end with a concise handoff summary plus [REBOUND_DONE].\n</rebound_notice>`;
+  }
+
   function formatToolResults(results, opts) {
     const list = Array.isArray(results) ? results : [];
     const explicitMaxPer = opts && opts.maxCharsPerResult ? Number(opts.maxCharsPerResult) : 0;
@@ -1361,6 +1369,7 @@
     isAiStudioMetaTool,
     formatStateMetaTag,
     buildTurnLimitWrapUpNotice,
+    buildSessionQuotaWrapUpNotice,
     fnv1aHex,
     isWriteTool,
     supportsIdempotencyKey,

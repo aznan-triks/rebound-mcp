@@ -3,6 +3,43 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.32.1] - 2026-12-10 — Tailscale Launch & Wake-Up Resilience, Public Gateway Probe & 1-Click Reconnect
+
+### Added & Fixed
+
+**Plain** :
+- **Automatic Tailscale refresh on launch & wake-up (ON by default, toggleable in *Settings -> Connection & Tunnel*)**: when `rebound-mcp` starts (or when the PC wakes from sleep/hibernation), it cleanly cycles Tailscale (`down` -> `up`, with safe fallback to route re-binding if operator permissions are restricted) and re-registers active Rebound Funnel routes (`off` -> `--bg`) without ever touching non-Rebound Funnel routes — fixing the "Tailscale gateway unreachable" error on Gemini Web / Claude when relaunching `rebound-mcp`.
+- **End-to-end public Funnel gateway health probe**: every 60 s, if a local project server is healthy on `127.0.0.1`, `rebound-mcp` sends a token-free `HEAD` check to its public Funnel route (`/<slug>/favicon.ico`) and automatically self-heals stale gateways (route cycle -> Tailscale reconnect, bounded by exponential backoff).
+- **1-click `↻ Tailscale` reconnect button & clickable topbar Tunnel pill**: force a full Tailscale + Funnel route refresh in one click without restarting your projects.
+- **Startup hardening & restart race fix**:
+  - Awaited `remove_funnel_path()` inside `stop_permanent_by_port()` so rapid project restarts can no longer delete the freshly created Funnel route.
+  - Added automatic stale `funnel.lock` cleanup at startup (by age or dead PID) and up to 15 s wait for the Tailscale daemon during OS boot.
+
+**Technical** :
+- `rust/src/tunnel.rs`: added `cleanup_stale_funnel_lock()`, `tailscale_installed()`, `wait_for_tailscale_ready()`, `bounce_tailscale_connection()`, `cycle_funnel_path()`, and `probe_public_funnel_route()` + unit test `cleanup_stale_funnel_lock_removes_dead_pid_lock`.
+- `rust/src/ui.rs`, `reglages/donnees.ps1`: added global setting `easy:tailscaleRefreshOnLaunch` (default `True`), wall-clock wake-up detection (`> 45 s` jump), 60 s public gateway probe (`verify_and_heal_public_funnel_gateway()`), `reparer-tailscale` action, switched `reparer-tunnel` to `cycle_funnel_path()`, and awaited `remove_funnel_path()` in `stop_permanent_by_port()`.
+- `interface/index.html`, `interface/app.js`, `interface/app.css`, `interface/textes.json`: added `#btn-reconnect-tailscale`, made `#barre-tunnel-pill` clickable in Funnel mode, and added balanced FR/EN keys (`cfg.ts_refresh_launch.*`, `ui.proj.reconnect_ts*`, `srv.act.ts_reconnected`).
+
+## [3.32.0] - 2026-12-09 — Studio IDE Mode (Solo), Claude-Native Harness Hierarchy, Session Deduplication & Windows PE Hardening
+
+### Added & Fixed
+
+**Plain** :
+- **Studio IDE Mode (Solo view only, OFF by default in Display menu)**: toggle **IDE mode (Solo)** inside **Display** to edit files directly in Studio (`Ctrl+S`, `Tab`/`Shift+Tab`, syntax highlighting, line numbers, live status bar, create/rename/delete files from the tree) and run shell commands interactively from the Studio Terminal bar (`Enter`, `Up/Down` history, `Stop`/`Ctrl+C`, live `stdin>` input for running processes). Auto-pauses *Follow live* while editing, protects against agent/disk overwrites with a non-destructive conflict bar (*Reload from disk* / *Overwrite anyway*), records every human edit in unified Undo history, and stays strictly disabled in Multi view and read-only tokens.
+- **No more duplicate agent cards per request in Studio**: sequential stateless requests from the same client/discussion (such as Gemini Web re-initializing per tool call) now collapse into a single agent card with aggregated call counts and preserved conversation title, while genuinely concurrent live sessions and differently titled chats stay distinct.
+- **Claude-native conversation startup hierarchy & `/rebound-harness`**: `rebound-mcp` now mirrors Claude Code's real startup chain — discovering and running `SessionStart` hooks, traversing ancestor workspace `CLAUDE.md` / `.claude/settings.json`, loading `.claude/rules/*.md` and `CLAUDE.local.md` (honoring `claudeMdExcludes`), and reading per-project Claude Auto-Memory (`~/.claude/projects/<encoded>/memory/MEMORY.md`). `/rebound-harness` and the `Setup Harness` button now audit this full hierarchy without duplicating inherited layers.
+- **Relative `instructionsFile` support (no forced absolute path)**: saving a relative path like `AGENTS.md` in *Settings -> AI, MCP & Tools* now succeeds cleanly in both global and per-project settings, resolves against each opened project folder at runtime (Rust & Node), and deduplicates against already-injected project docs.
+- **Windows Defender false-positive hardening**: embedded complete PE `VS_VERSION_INFO` metadata and a standard Windows `RT_MANIFEST` (`asInvoker`, Win10/11 compatibility, `longPathAware`) via `rc.exe`, and switched release builds to `strip = "debuginfo"` (standard unwind tables) so unsigned Windows binaries do not trigger ML stub heuristics.
+- **Automatic session wrap-up at >=90% quota (ON by default, anti-model-degradation)**: both the Google AI Studio bridge (`content.js` / `protocol.js` / `background.js`) and the Gemini Web / Claude / ChatGPT Auto-Continue controller (`autocontinue.js`) now automatically inject a clean session wrap-up prompt once context or turn quota reaches 90%+ (asking the agent to checkpoint work, update `NEXT_SESSION.md` / `plan_manage`, and conclude with `[REBOUND_DONE]` before model reasoning degrades). Configurable toggle in settings.
+
+**Technical** :
+- `rust/src/tools.rs`, `rust/src/server.rs`, `rust/src/ui.rs`, `rust/src/scene.rs`, `server.js`: added Admin-only `/api/studio-write` (SHA-256 optimistic concurrency guard + unified `with_write_history`), `/api/studio-file-op` (`create`/`mkdir`/`rename`/`delete`), `/api/studio-exec` (decoupled from MCP `disableShell`, respects `readOnly` and active sandbox), `/api/studio-exec-stdin`, and `GET /api/studio-job`; added `hash` to `read_scene_file_window()` and `studioIdeMode` to `ALLOWED_UI_PREFS`.
+- `interface/index.html`, `interface/app.js`, `interface/app.css`, `interface/textes.json`: added `#toggle-ide-mode`, zero-dependency overlay code editor (`#ide-editor-wrap`, automatic plain fallback >3000 lines), `#ide-conflict-bar`, tree file actions, interactive `#ide-term-bar`, and 29 FR/EN i18n keys.
+- `rust/src/mcp.rs`: updated `SessionHub::visible_sessions_ranked()` to merge idle/stateless repeat sessions per client/title and updated unit test `stateless_sequential_requests_collapse_into_one_agent_while_concurrent_stay_distinct`.
+- `rust/src/hooks.rs`, `rust/src/skills.rs`, `server.js`, `extensions/aistudio-bridge/{autocontinue,content}.js`: added `HookEvent::SessionStart`, ancestor workspace traversal, `.claude/rules/*.md`, `CLAUDE.local.md`, `claudeMdExcludes`, `encode_claude_project_key()` + `MEMORY.md` auto-memory, and unit test `claude_native_hierarchy_discovers_session_start_rules_ancestors_and_memory`.
+- `rust/src/ui.rs`, `reglages/donnees.ps1`, `server.js`: allowed relative `rules.instructionsFile` without requiring an absolute path on save and resolved it per project root.
+- `rust/build.rs`, `rust/Cargo.toml`: generated `VS_VERSION_INFO` + `RT_MANIFEST` resources and set `strip = "debuginfo"` with standard unwind.
+
 ## [3.31.3] - 2026-12-09 — Native Claude Plugin Cache & MSIX Auto-Discovery + Full Rebound Config Audit in `/rebound-harness`
 
 ### Added

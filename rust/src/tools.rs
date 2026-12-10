@@ -3778,6 +3778,363 @@ pub fn undo_change_with_scene(ctx: &ToolContext, id: Option<u64>, session_id: &s
     Ok(msg)
 }
 
+/// Studio IDE Mode (Admin-only): direct human file save with optimistic-concurrency hash check,
+/// project jail, secret-file protection, and unified undo history.
+pub fn studio_write_file(
+    ctx: &ToolContext,
+    rel_path: &str,
+    content: &str,
+    expected_hash: Option<&str>,
+    force: bool,
+) -> Result<Value> {
+    if *ctx.read_only.read().unwrap() {
+        bail!("Project is in read-only mode");
+    }
+    let clean = rel_path.trim();
+    if clean.is_empty() {
+        bail!("Missing file path");
+    }
+    let root = ctx.project_root.read().unwrap().clone();
+    let skip_jail = *ctx.skip_jail.read().unwrap();
+    let disable_shell = *ctx.disable_shell.read().unwrap();
+    let rules = current_rules_for_project(&root);
+    let ro_folders = ctx.current_read_only_folders();
+
+    let abs = resolve_in_project(&root, clean, skip_jail)?;
+    let shown = rel_of(&root, &ro_folders, &abs);
+    if !rules.allow_secret_files && is_secret_rel_path(&shown) {
+        bail!("Secret file cannot be edited from Studio: {shown}");
+    }
+    assert_not_git_internal(&root, &abs, disable_shell)?;
+
+    let _guard = ctx.write_lock.lock().unwrap();
+
+    if !force {
+        if let Some(exp) = expected_hash.map(str::trim).filter(|s| !s.is_empty()) {
+            if abs.is_file() {
+                if let Ok(bytes) = fs::read(&abs) {
+                    if !bytes.contains(&0) {
+                        let cur_text = String::from_utf8_lossy(&bytes).into_owned();
+                        let cur_hash = crate::security::sha256_hex(&cur_text);
+                        if cur_hash != exp {
+                            return Ok(json!({
+                                "ok": false,
+                                "conflict": true,
+                                "path": shown,
+                                "currentHash": cur_hash,
+                                "currentText": cur_text,
+                                "error": "File changed on disk since you opened it"
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let id = with_write_history(
+        ctx,
+        "studio_edit",
+        std::slice::from_ref(&abs),
+        &format!("studio edit {shown}"),
+        "",
+        || {
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&abs, content)?;
+            Ok(())
+        },
+    )?;
+    let new_hash = crate::security::sha256_hex(content);
+    Ok(json!({
+        "ok": true,
+        "path": shown,
+        "changeId": id,
+        "hash": new_hash,
+        "size": content.len()
+    }))
+}
+
+/// Studio IDE Mode (Admin-only): create, mkdir, rename, or delete a file/folder inside the project
+/// with strict jail, secret protection, and unified undo history.
+pub fn studio_file_op(
+    ctx: &ToolContext,
+    op: &str,
+    rel_path: &str,
+    new_path: Option<&str>,
+) -> Result<Value> {
+    if *ctx.read_only.read().unwrap() {
+        bail!("Project is in read-only mode");
+    }
+    let clean = rel_path.trim();
+    if clean.is_empty() {
+        bail!("Missing path");
+    }
+    let root = ctx.project_root.read().unwrap().clone();
+    let skip_jail = *ctx.skip_jail.read().unwrap();
+    let disable_shell = *ctx.disable_shell.read().unwrap();
+    let rules = current_rules_for_project(&root);
+    let ro_folders = ctx.current_read_only_folders();
+
+    let abs = resolve_in_project(&root, clean, skip_jail)?;
+    let shown = rel_of(&root, &ro_folders, &abs);
+    if !rules.allow_secret_files && is_secret_rel_path(&shown) {
+        bail!("Secret file cannot be modified from Studio: {shown}");
+    }
+    assert_not_git_internal(&root, &abs, disable_shell)?;
+
+    let _guard = ctx.write_lock.lock().unwrap();
+    match op {
+        "create" => {
+            if abs.exists() {
+                bail!("File already exists: {shown}");
+            }
+            let id = with_write_history(
+                ctx,
+                "studio_create",
+                std::slice::from_ref(&abs),
+                &format!("studio create {shown}"),
+                "",
+                || {
+                    if let Some(parent) = abs.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&abs, "")?;
+                    Ok(())
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "op": "create",
+                "path": shown,
+                "changeId": id,
+                "hash": crate::security::sha256_hex("")
+            }))
+        }
+        "mkdir" => {
+            if abs.exists() {
+                bail!("Path already exists: {shown}");
+            }
+            fs::create_dir_all(&abs)?;
+            Ok(json!({ "ok": true, "op": "mkdir", "path": shown }))
+        }
+        "rename" => {
+            let to_raw = new_path.map(str::trim).unwrap_or("");
+            if to_raw.is_empty() {
+                bail!("Missing destination path");
+            }
+            if !abs.exists() {
+                bail!("Source path does not exist: {shown}");
+            }
+            if abs == root {
+                bail!("Cannot rename the project folder itself");
+            }
+            let to_abs = resolve_in_project(&root, to_raw, skip_jail)?;
+            let to_shown = rel_of(&root, &ro_folders, &to_abs);
+            if !rules.allow_secret_files && is_secret_rel_path(&to_shown) {
+                bail!("Secret file cannot be modified from Studio: {to_shown}");
+            }
+            assert_not_git_internal(&root, &to_abs, disable_shell)?;
+            if to_abs.exists() {
+                bail!("Destination already exists: {to_shown}");
+            }
+            let id = with_write_history(
+                ctx,
+                "studio_rename",
+                &[abs.clone(), to_abs.clone()],
+                &format!("studio rename {shown} -> {to_shown}"),
+                "",
+                || {
+                    if let Some(parent) = to_abs.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::rename(&abs, &to_abs)?;
+                    Ok(())
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "op": "rename",
+                "from": shown,
+                "path": to_shown,
+                "changeId": id
+            }))
+        }
+        "delete" => {
+            let sym_meta = abs.symlink_metadata();
+            if !abs.exists() && sym_meta.is_err() {
+                bail!("Path does not exist: {shown}");
+            }
+            if abs == root {
+                bail!("Cannot delete the project folder itself");
+            }
+            let is_symlink = sym_meta.is_ok_and(|m| m.file_type().is_symlink());
+            let id = with_write_history(
+                ctx,
+                "studio_delete",
+                std::slice::from_ref(&abs),
+                &format!("studio delete {shown}"),
+                "",
+                || {
+                    if is_symlink {
+                        fs::remove_file(&abs).or_else(|_| fs::remove_dir(&abs))?;
+                    } else if abs.is_dir() {
+                        fs::remove_dir_all(&abs)?;
+                    } else {
+                        fs::remove_file(&abs)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(json!({ "ok": true, "op": "delete", "path": shown, "changeId": id }))
+        }
+        _ => bail!("Unknown studio_file_op: {op}"),
+    }
+}
+
+/// Studio IDE Mode (Admin-only): execute a human command in the project folder (or active sandbox).
+/// Intentionally decoupled from MCP `disableShell` (which restricts AI agents), while still honoring
+/// `readOnly` and the active sandbox container/bwrap when enabled.
+pub async fn studio_exec_command(
+    ctx: &ToolContext,
+    command: &str,
+    wait_ms: Option<u64>,
+) -> Result<Value> {
+    if *ctx.read_only.read().unwrap() {
+        bail!("Project is in read-only mode");
+    }
+    let cmd = command.trim();
+    if cmd.is_empty() {
+        bail!("Empty command");
+    }
+    let root = ctx.project_root.read().unwrap().clone();
+    let entry = spawn_background_job(
+        &ctx.jobs,
+        cmd,
+        &root,
+        &root,
+        ctx.sandbox.as_ref(),
+        &ctx.sandbox_dir,
+    )?;
+    let job_id = entry.lock().unwrap().id.clone();
+
+    let wait_dur = Duration::from_millis(wait_ms.unwrap_or(4000).clamp(100, 15_000));
+    let deadline = tokio::time::Instant::now() + wait_dur;
+    loop {
+        {
+            let g = entry.lock().unwrap();
+            if g.status != "running" {
+                let exit_code = g.exit_code;
+                let log = g.log.clone();
+                let ok = exit_code.map(|c| c == 0).unwrap_or(false);
+                drop(g);
+                push_studio_cmd_scene(ctx, cmd, &log, ok, exit_code, &job_id);
+                return Ok(json!({
+                    "ok": true,
+                    "done": true,
+                    "jobId": job_id,
+                    "status": "exited",
+                    "exitCode": exit_code,
+                    "output": log,
+                    "sandbox": ctx.sandbox.is_some()
+                }));
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let g = entry.lock().unwrap();
+            let log = g.log.clone();
+            let status = g.status.clone();
+            let pid = g.pid;
+            return Ok(json!({
+                "ok": true,
+                "done": false,
+                "jobId": job_id,
+                "pid": pid,
+                "status": status,
+                "output": log,
+                "sandbox": ctx.sandbox.is_some()
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+fn push_studio_cmd_scene(
+    ctx: &ToolContext,
+    cmd: &str,
+    log: &str,
+    ok: bool,
+    exit_code: Option<i32>,
+    job_id: &str,
+) {
+    let tail: String = log
+        .chars()
+        .rev()
+        .take(4000)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let mut ev = Map::new();
+    ev.insert("type".into(), json!("cmd"));
+    ev.insert("zone".into(), json!("project"));
+    ev.insert("source".into(), json!("human"));
+    ev.insert("outil".into(), json!("studio_exec"));
+    ev.insert("jobId".into(), json!(job_id));
+    ev.insert("commande".into(), json!(cmd));
+    ev.insert("sortie".into(), json!(tail));
+    ev.insert("ok".into(), json!(ok));
+    if let Some(code) = exit_code {
+        ev.insert("exitCode".into(), json!(code));
+    }
+    if let Some(dev_url) = detect_local_server_url(log) {
+        ev.insert("devUrl".into(), json!(dev_url));
+    }
+    ctx.scene.lock().unwrap().push(ev);
+}
+
+pub async fn studio_exec_stdin(
+    ctx: &ToolContext,
+    id: &str,
+    input: Option<&str>,
+    close_stdin: bool,
+) -> Result<Value> {
+    if *ctx.read_only.read().unwrap() {
+        bail!("Project is in read-only mode");
+    }
+    let _ = interact_with_job(
+        &ctx.jobs,
+        id,
+        input,
+        close_stdin,
+        Duration::from_millis(450),
+    )
+    .await?;
+    studio_job_status(ctx, id)
+}
+
+pub fn studio_job_status(ctx: &ToolContext, id: &str) -> Result<Value> {
+    let entry = {
+        let m = ctx.jobs.lock().unwrap();
+        m.jobs
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Unknown job: {id}"))?
+    };
+    let g = entry.lock().unwrap();
+    Ok(json!({
+        "ok": true,
+        "jobId": g.id,
+        "command": g.command,
+        "status": g.status,
+        "done": g.status != "running",
+        "exitCode": g.exit_code,
+        "output": g.log,
+        "pid": g.pid
+    }))
+}
+
 async fn fetch_public_url(raw_url: &str, args: &Value, allow_private: bool) -> Result<String> {
     const MAX_FETCH_BYTES: usize = 512 * 1024;
     let parsed = Url::parse(raw_url).context("Invalid URL")?;

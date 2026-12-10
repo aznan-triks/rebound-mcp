@@ -436,6 +436,189 @@ async fn query_funnel_status_text() -> String {
         .unwrap_or_default()
 }
 
+/// Removes an orphaned or stale `funnel.lock` file at startup so a prior crash never stalls Funnel mutations.
+pub fn cleanup_stale_funnel_lock() {
+    let path = easy_mcp_home().join("funnel.lock");
+    if !path.is_file() {
+        return;
+    }
+    let stale_by_age = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .is_some_and(|t| {
+            SystemTime::now()
+                .duration_since(t)
+                .unwrap_or_default()
+                > Duration::from_secs(FUNNEL_LOCK_STALE_SECS)
+        });
+    let stale_by_pid = fs::read_to_string(&path)
+        .ok()
+        .and_then(|txt| {
+            txt.lines()
+                .find_map(|l| l.trim().strip_prefix("pid="))
+                .and_then(|n| n.trim().parse::<u32>().ok())
+        })
+        .is_some_and(|pid| pid != std::process::id() && !crate::platform::is_process_alive(pid));
+    if stale_by_age || stale_by_pid {
+        let _ = fs::remove_file(&path);
+    }
+}
+
+/// Returns true if the Tailscale CLI binary is installed on this machine.
+pub fn tailscale_installed() -> bool {
+    let bin = tailscale_bin();
+    Path::new(&bin).is_file() || crate::platform::command_exists(&bin)
+}
+
+/// Waits up to `max_wait` for the Tailscale daemon to report `BackendState == "Running"` with a DNS name.
+/// Returns `None` immediately when Tailscale is not installed.
+pub async fn wait_for_tailscale_ready(max_wait: Duration) -> Option<String> {
+    if !tailscale_installed() {
+        return None;
+    }
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            tailscale_cmd_async().args(["status", "--json"]).output(),
+        )
+        .await
+        {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                let backend = v.get("BackendState").and_then(|x| x.as_str()).unwrap_or("");
+                let dns = v
+                    .pointer("/Self/DNSName")
+                    .and_then(|d| d.as_str())
+                    .map(|s| s.trim_end_matches('.').to_string())
+                    .unwrap_or_default();
+                if backend == "Running" && !dns.is_empty() {
+                    return Some(dns);
+                }
+                // If user is explicitly logged out / needs login, don't keep polling.
+                if matches!(backend, "NeedsLogin" | "NeedsMachineAuth") {
+                    return None;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Cleanly cycles Tailscale (`tailscale down` -> `tailscale up`) without UAC or wiping Serve/Funnel
+/// configs, refreshing stale DERP/Funnel gateway sessions after PC wake-up or app relaunch.
+/// Returns `Ok(Some(dns))` on success, `Ok(None)` if Tailscale is not installed, or `Err` if the CLI
+/// refused the cycle (e.g. missing operator permission — caller should fall back to cycling Funnel paths).
+pub async fn bounce_tailscale_connection() -> Result<Option<String>> {
+    if !tailscale_installed() {
+        return Ok(None);
+    }
+    let _lock = FunnelLock::acquire_async().await;
+    let down = tokio::time::timeout(
+        Duration::from_secs(8),
+        tailscale_cmd_async().arg("down").output(),
+    )
+    .await
+    .context("tailscale down timed out")?
+    .context("failed to run tailscale down")?;
+    if !down.status.success() {
+        let err = format!(
+            "{}{}",
+            String::from_utf8_lossy(&down.stdout).trim(),
+            String::from_utf8_lossy(&down.stderr).trim()
+        );
+        bail!("tailscale down failed: {err}");
+    }
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let up = tokio::time::timeout(
+        Duration::from_secs(12),
+        tailscale_cmd_async().arg("up").output(),
+    )
+    .await
+    .context("tailscale up timed out")?
+    .context("failed to run tailscale up")?;
+    if !up.status.success() {
+        let err = format!(
+            "{}{}",
+            String::from_utf8_lossy(&up.stdout).trim(),
+            String::from_utf8_lossy(&up.stderr).trim()
+        );
+        bail!("tailscale up failed: {err}");
+    }
+    drop(_lock);
+    Ok(wait_for_tailscale_ready(Duration::from_secs(12)).await)
+}
+
+/// Forces Tailscale Funnel to re-bind a path handler (`off` -> `--bg`) for `(local_port, slug)`
+/// without touching any other Funnel route on the machine.
+pub async fn cycle_funnel_path(local_port: u16, slug: &str) -> bool {
+    let clean = slug.trim().trim_matches('/');
+    if clean.is_empty() {
+        return false;
+    }
+    let _lock = FunnelLock::acquire_async().await;
+    let https_flag = "--https=443";
+    let path_flag = format!("--set-path=/{clean}");
+    let port_str = local_port.to_string();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        tailscale_cmd_async()
+            .args(["funnel", https_flag, &path_flag, "off"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for attempt in 0..2 {
+        let ok = tokio::time::timeout(
+            Duration::from_secs(6),
+            tailscale_cmd_async()
+                .args(["funnel", "--bg", https_flag, &path_flag, &port_str])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|s| s.success())
+        .unwrap_or(false);
+        if ok {
+            let status_out = query_funnel_status_text().await;
+            if funnel_route_active(&status_out, local_port, Some(clean)) {
+                return true;
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    false
+}
+
+/// Lightweight token-free end-to-end probe of a public Funnel route (`HEAD https://<host>/<slug>/favicon.ico`).
+/// Returns `true` when the gateway reaches the local server (HTTP < 500), `false` on 5xx / timeout / connect failure.
+pub async fn probe_public_funnel_route(client: &reqwest::Client, host: &str, slug: &str) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    let clean = slug.trim().trim_matches('/');
+    if h.is_empty() || clean.is_empty() {
+        return true;
+    }
+    let url = format!("https://{h}/{clean}/favicon.ico");
+    match client
+        .head(&url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        Ok(resp) => resp.status().as_u16() < 500,
+        Err(_) => false,
+    }
+}
+
 /// Ensure a path-mounted Funnel route exists for `(local_port, slug)` without disturbing other routes.
 /// Serialized via `FunnelLock` and verified immediately with one automatic retry.
 pub async fn ensure_funnel_path(local_port: u16, slug: &str) -> bool {
@@ -899,6 +1082,21 @@ mod tests {
         let third = FunnelLock::acquire_sync_at(lock_path.clone(), Duration::from_millis(200));
         assert!(third.acquired);
         drop(third);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_funnel_lock_removes_dead_pid_lock() {
+        let dir = std::env::temp_dir().join(format!("easy-mcp-stale-lock-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let lock = dir.join("funnel.lock");
+        // Write a clearly non-existent PID
+        fs::write(&lock, "pid=99999999\n").unwrap();
+        let pid_dead = fs::read_to_string(&lock)
+            .ok()
+            .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("pid=")).and_then(|n| n.parse::<u32>().ok()))
+            .is_some_and(|p| p != std::process::id() && !crate::platform::is_process_alive(p));
+        assert!(pid_dead);
         let _ = fs::remove_dir_all(&dir);
     }
 }

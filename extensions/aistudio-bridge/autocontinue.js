@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.31.3';
+  const AUTOCONTINUE_VERSION = '3.32.1';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -31,6 +31,8 @@
     asyncWaitDefaultSec: 20, // Smart wait (seconds) when the model mentions an in-progress / check-later task
     maxAsyncWaitSec: 300, // Upper bound for smart wait & progressive backoff
     backoffEnabled: true, // Progressive backoff on consecutive pending/in-progress wait turns
+    autoWrapUpEnabled: true, // Auto wrap-up at >=90% session quota to prevent model degradation (ON by default)
+    autoWrapUpPct: 90,
     customPrompt: '',
   };
 
@@ -758,7 +760,7 @@
   function buildHarnessCommandPrompt(projectName) {
     const cleanProj = String(projectName || '').trim();
     const scope = cleanProj ? ` for project "${cleanProj}"` : '';
-    return `${HARNESS_COMMAND}${scope} — Call use_skill(name="rebound-harness") first, inspect existing AGENTS.md, CLAUDE.md, NEXT_SESSION.md, skills, and hooks (.claude/settings.json), then intelligently audit, initialize, or synchronize the full Rebound harness without overwriting existing user rules.`;
+    return `${HARNESS_COMMAND}${scope} — Call use_skill(name="rebound-harness") first, then trace Claude's real conversation startup hierarchy (global ~/.claude, ancestor workspace, project CLAUDE.md/.claude/rules, per-project MEMORY.md, SessionStart/UserPromptSubmit/PreToolUse/PostToolUse hooks, plugins, .mcp.json) to audit and synchronize the Rebound harness without duplicating inherited layers or overwriting user rules.`;
   }
 
   function buildContinuationPrompt(snapshot, config, nextIndex) {
@@ -787,6 +789,17 @@
     }
 
     const stepNum = Number(nextIndex || 1);
+    const maxCons = Number((config && config.maxConsecutive) || DEFAULT_CONFIG.maxConsecutive) || 0;
+    const wrapEnabled = !(config && config.autoWrapUpEnabled === false);
+    const wrapThreshold = Math.max(50, Math.min(99, Number((config && config.autoWrapUpPct) || DEFAULT_CONFIG.autoWrapUpPct) || 90));
+    const turnQuotaPct = maxCons > 0 ? Math.round((stepNum / maxCons) * 100) : 0;
+    const ctxQuotaPct = Number((snapshot && snapshot.contextPct) || 0) || 0;
+    const quotaPct = Math.max(turnQuotaPct, ctxQuotaPct);
+    if (wrapEnabled && quotaPct >= wrapThreshold) {
+      return isFrench
+        ? `Cl\u00f4ture auto de session (quota ${quotaPct}% >= ${wrapThreshold}% \u2014 anti-d\u00e9gradation du mod\u00e8le) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
+        : `Auto session wrap-up (${quotaPct}% >= ${wrapThreshold}% session quota — anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`;
+    }
     const stepHintFr = nextStep ? ` Prochaine \u00e9tape du plan : \u00ab ${nextStep} \u00bb.` : '';
     const stepHintEn = nextStep ? ` Next plan step: "${nextStep}".` : '';
     if (preset === 'dev') {
@@ -1516,6 +1529,8 @@
       asyncWaitDefaultSec: DEFAULT_CONFIG.asyncWaitDefaultSec,
       maxAsyncWaitSec: DEFAULT_CONFIG.maxAsyncWaitSec,
       backoffEnabled: DEFAULT_CONFIG.backoffEnabled,
+      autoWrapUpEnabled: DEFAULT_CONFIG.autoWrapUpEnabled,
+      autoWrapUpPct: DEFAULT_CONFIG.autoWrapUpPct,
       customPrompt: '',
       consecutiveCount: 0,
       consecutiveRetries: 0,
@@ -2690,6 +2705,25 @@
       backoffLbl.append(backoffCb, backoffTxt);
       backoffRow.append(backoffLbl);
       ctrl.append(backoffRow);
+
+      const wrapRow = document.createElement('div');
+      wrapRow.className = 'row';
+      const wrapLbl = document.createElement('label');
+      wrapLbl.style.display = 'inline-flex';
+      wrapLbl.style.alignItems = 'center';
+      wrapLbl.style.gap = '7px';
+      wrapLbl.style.cursor = 'pointer';
+      const wrapCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: state.autoWrapUpEnabled !== false });
+      wrapCb.addEventListener('change', () => {
+        state.autoWrapUpEnabled = wrapCb.checked;
+        render();
+      });
+      const wrapTxt = document.createElement('span');
+      wrapTxt.className = 'muted';
+      wrapTxt.textContent = `Auto wrap-up at ${state.autoWrapUpPct || 90}%+ quota (anti-degradation)`;
+      wrapLbl.append(wrapCb, wrapTxt);
+      wrapRow.append(wrapLbl);
+      ctrl.append(wrapRow);
 
       const modeRow = document.createElement('div');
       modeRow.className = 'row';

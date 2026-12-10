@@ -11,6 +11,8 @@ const DEFAULT_SETTINGS = {
   resultBudgetChars: 220000,
   contextWarnPct: 60,
   contextCriticalPct: 80,
+  autoWrapUpEnabled: true,
+  autoWrapUpPct: 90,
   virtualCursor: true,
   autoSubmitSeed: true,
   autoPilot: true,
@@ -477,6 +479,10 @@ async function handleMessage(msg) {
       }
       if (typeof patch.contextCriticalPct === 'number' && Number.isFinite(patch.contextCriticalPct)) {
         next.contextCriticalPct = Math.max((next.contextWarnPct || 60) + 5, Math.min(99, Math.round(patch.contextCriticalPct)));
+      }
+      if (typeof patch.autoWrapUpEnabled === 'boolean') next.autoWrapUpEnabled = patch.autoWrapUpEnabled;
+      if (typeof patch.autoWrapUpPct === 'number' && Number.isFinite(patch.autoWrapUpPct)) {
+        next.autoWrapUpPct = Math.max(50, Math.min(99, Math.round(patch.autoWrapUpPct)));
       }
       if (typeof patch.virtualCursor === 'boolean') next.virtualCursor = patch.virtualCursor;
       if (typeof patch.autoSubmitSeed === 'boolean') next.autoSubmitSeed = patch.autoSubmitSeed;

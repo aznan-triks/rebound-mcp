@@ -77,6 +77,8 @@ $Champs = @(
      Aide = 'cfg.auto_approve.help' }
   @{ Fichier = 'easy'; Cle = 'allowOauth'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.allow_oauth.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
      Aide = 'cfg.allow_oauth.help' }
+  @{ Fichier = 'easy'; Cle = 'tailscaleRefreshOnLaunch'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.ts_refresh_launch.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
+     Aide = 'cfg.ts_refresh_launch.help' }
   @{ Fichier = 'easy'; Cle = 'allowPrivateNetwork'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.allow_private_net.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
      Aide = 'cfg.allow_private_net.help' }
   @{ Fichier = 'easy'; Cle = 'skipJail'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.skip_jail.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
@@ -225,7 +227,7 @@ function Test-Champ($Champ, [string]$Texte) {
   switch ($Champ.Type) {
     'liste'   { $v = @($t -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
     'dossier' { $p = [Environment]::ExpandEnvironmentVariables($t); if (-not (Test-Path -LiteralPath $p -PathType Container)) { return @{ Erreur = (Get-Texte 'err.field_dir_not_found' @{ label = $lib; path = $p }) } }; $v = (Resolve-Path -LiteralPath $p).Path }
-    'fichier' { $p = [Environment]::ExpandEnvironmentVariables($t); if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Erreur = (Get-Texte 'err.field_file_not_found' @{ label = $lib; path = $p }) } }; $v = (Resolve-Path -LiteralPath $p).Path.Replace('\', '/') }
+    'fichier' { $p = [Environment]::ExpandEnvironmentVariables($t); if ($Champ.Cle -eq 'rules.instructionsFile' -and -not [System.IO.Path]::IsPathRooted($p)) { $v = $t.Replace('\', '/') } else { if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Erreur = (Get-Texte 'err.field_file_not_found' @{ label = $lib; path = $p }) } }; $v = (Resolve-Path -LiteralPath $p).Path.Replace('\', '/') } }
     'nombre'  { $n = 0; if (-not [int]::TryParse($t, [ref]$n) -or $n -lt $Champ.Min -or $n -gt $Champ.Max) { return @{ Erreur = (Get-Texte 'err.field_int_range' @{ label = $lib; min = $Champ.Min; max = $Champ.Max }) } }; $v = $n }
     'choix'   { if (-not $Champ.Choix.Contains($t)) { return @{ Erreur = (Get-Texte 'err.field_unknown_choice' @{ label = $lib; val = $t }) } }; $v = $t }
     'oui-non' { if ($t -notin 'True', 'False') { return @{ Erreur = (Get-Texte 'err.field_bool' @{ label = $lib }) } }; $v = $t -eq 'True' }

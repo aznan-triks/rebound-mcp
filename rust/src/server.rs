@@ -37,7 +37,10 @@ use crate::scene::{
 use crate::security::{
     host_allowed, is_loopback_host, is_secret_rel_path, rel_of, resolve_read, safe_equal,
 };
-use crate::tools::{execute_tool, tool_definitions, undo_change_with_scene, ToolContext};
+use crate::tools::{
+    execute_tool, studio_exec_command, studio_exec_stdin, studio_file_op, studio_job_status,
+    studio_write_file, tool_definitions, undo_change_with_scene, ToolContext,
+};
 use crate::tunnel::{start_tunnel, stop_tunnel, TunnelState};
 
 pub struct ServerOptions {
@@ -1631,6 +1634,62 @@ async fn handle_admin(
                 Json(json!({ "success": true })).into_response()
             } else {
                 (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "Unknown job" }))).into_response()
+            }
+        }
+        (Method::POST, "/api/studio-write") => {
+            let b = parse_body();
+            let path_s = b.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let content = b.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let expected_hash = b.get("expectedHash").and_then(|v| v.as_str());
+            let force = b.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            match studio_write_file(&state.tool_ctx, path_s, content, expected_hash, force) {
+                Ok(v) => {
+                    state.write_activity();
+                    Json(v).into_response()
+                }
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+            }
+        }
+        (Method::POST, "/api/studio-file-op") => {
+            let b = parse_body();
+            let op = b.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            let path_s = b.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let new_path = b.get("newPath").and_then(|v| v.as_str());
+            match studio_file_op(&state.tool_ctx, op, path_s, new_path) {
+                Ok(v) => {
+                    state.write_activity();
+                    Json(v).into_response()
+                }
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+            }
+        }
+        (Method::POST, "/api/studio-exec") => {
+            let b = parse_body();
+            let cmd = b.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let wait_ms = b.get("waitMs").and_then(|v| v.as_u64());
+            match studio_exec_command(&state.tool_ctx, cmd, wait_ms).await {
+                Ok(v) => {
+                    state.write_activity();
+                    Json(v).into_response()
+                }
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+            }
+        }
+        (Method::POST, "/api/studio-exec-stdin") => {
+            let b = parse_body();
+            let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let input = b.get("input").and_then(|v| v.as_str());
+            let close_stdin = b.get("closeStdin").and_then(|v| v.as_bool()).unwrap_or(false);
+            match studio_exec_stdin(&state.tool_ctx, id, input, close_stdin).await {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+            }
+        }
+        (Method::GET, "/api/studio-job") => {
+            let id = query.get("id").map(|s| s.as_str()).unwrap_or("");
+            match studio_job_status(&state.tool_ctx, id) {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
             }
         }
         (Method::GET, "/api/worktrees") => {
