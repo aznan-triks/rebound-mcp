@@ -1556,6 +1556,9 @@ pub fn save_aistudio_prefs(
 /// ONLY on Chromium/Brave's remote-debugging confirmation modal ("Allow remote debugging?"),
 /// identified by its unique "Turn off in settings" / "Desactiver dans les parametres" button
 /// or dialog title inside a Chromium/Brave browser window.
+/// Skips `ControlType.Document` (web DOM) and Chrome's `ConfirmInfoBarWithNormalLabel` /
+/// `InfoBarContainerView` (which also displays a "Turn off in settings" button) so the scan
+/// finishes in ~200ms and never gets trapped on the automation infobar.
 pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
     let fam = normalize_browser_family(browser_hint);
     let proc_filter = match fam.as_str() {
@@ -1574,36 +1577,74 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
             "$reOff=\"Turn off in settings|Open settings|D${{e}}sactiver dans les param${{eg}}tres|D${{e}}sactiver dans les r${{e}}glages|In den Einstellungen deaktivieren|Desactivar en la configuraci${{o}}n|Disattiva nelle impostazioni\";",
             "$reTitle=\"Allow remote debugging|remote debugging|Autoriser le d${{e}}bogage|D${{e}}bogage ${{a}} distance|D${{e}}bogage distant|Remote-Debugging|Permitir depuraci${{o}}n remota|Consentire il debug remoto\";",
             "$reAllow='^(Allow|Allow once|Autoriser|Autoriser une fois|Zulassen|Permitir|Consenti)$';",
+            "$reSkipCls='^(ConfirmInfoBarWithNormalLabel|InfoBarContainerView)$';",
             "$root=[System.Windows.Automation.AutomationElement]::RootElement;",
-            "$btnCond=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button);",
+            "$docType=[System.Windows.Automation.ControlType]::Document;",
+            "$btnType=[System.Windows.Automation.ControlType]::Button;",
             "$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker;",
-            "$deadline=[DateTime]::UtcNow.AddSeconds(16);",
+            "$procCache=@{{}};",
+            "$deadline=[DateTime]::UtcNow.AddSeconds(24);",
+            "$lastWins=0;",
+            "function Find-ButtonsFast($node){{",
+            "  $res=New-Object System.Collections.ArrayList;",
+            "  $st=New-Object System.Collections.Stack;",
+            "  $st.Push(@($node,0));",
+            "  while($st.Count -gt 0){{",
+            "    $it=$st.Pop();$el=$it[0];$d=$it[1];",
+            "    if($d -gt 12){{continue}};",
+            "    $ct=$el.Current.ControlType;",
+            "    if($ct -eq $docType){{continue}};",
+            "    $cls=$el.Current.ClassName;",
+            "    if($cls -match $reSkipCls){{continue}};",
+            "    if($ct -eq $btnType){{[void]$res.Add($el)}};",
+            "    $ch=$walker.GetFirstChild($el);",
+            "    while($ch -ne $null){{$st.Push(@($ch,$d+1));$ch=$walker.GetNextSibling($ch)}};",
+            "  }}",
+            "  return $res;",
+            "}}",
             "while([DateTime]::UtcNow -lt $deadline){{",
             "  $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition);",
+            "  $lastWins=0;",
             "  foreach($w in $wins){{",
-            "    $pn=''; try{{$pn=(Get-Process -Id $w.Current.ProcessId).ProcessName}}catch{{}};",
-            "    if($pn -notmatch $reProc){{continue}};",
-            "    $btns=$w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$btnCond);",
-            "    $anchor=$null;",
-            "    foreach($b in $btns){{if($b.Current.Name -match $reOff){{$anchor=$b;break}}}};",
-            "    if($anchor -eq $null){{",
-            "      $all=$w.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition);",
-            "      foreach($el in $all){{if($el.Current.Name -match $reTitle){{$anchor=$el;break}}}};",
+            "    $pid0=$w.Current.ProcessId;",
+            "    if(-not $procCache.ContainsKey($pid0)){{",
+            "      try{{$procCache[$pid0]=(Get-Process -Id $pid0 -ErrorAction Stop).ProcessName}}catch{{$procCache[$pid0]=''}};",
             "    }}",
-            "    if($anchor -ne $null){{",
+            "    $pn=$procCache[$pid0];",
+            "    if($pn -notmatch $reProc){{continue}};",
+            "    $lastWins++;",
+            "    $anchors=New-Object System.Collections.ArrayList;",
+            "    $st=New-Object System.Collections.Stack;",
+            "    $st.Push(@($w,0));",
+            "    while($st.Count -gt 0){{",
+            "      $it=$st.Pop();$el=$it[0];$d=$it[1];",
+            "      if($d -gt 14){{continue}};",
+            "      $ct=$el.Current.ControlType;",
+            "      if($ct -eq $docType){{continue}};",
+            "      $cls=$el.Current.ClassName;",
+            "      if($cls -match $reSkipCls){{continue}};",
+            "      $nm=$el.Current.Name;",
+            "      if(($nm -match $reTitle) -or (($ct -eq $btnType) -and ($nm -match $reOff))){{[void]$anchors.Add($el)}};",
+            "      $ch=$walker.GetFirstChild($el);",
+            "      while($ch -ne $null){{$st.Push(@($ch,$d+1));$ch=$walker.GetNextSibling($ch)}};",
+            "    }}",
+            "    foreach($anchor in $anchors){{",
             "      $scope=$anchor;",
-            "      for($lvl=0; $lvl -lt 6; $lvl++){{",
-            "        $p=$walker.GetParent($scope);",
-            "        if($p -eq $null -or $p -eq $root){{break}};",
-            "        $scope=$p;",
-            "        $cands=$scope.FindAll([System.Windows.Automation.TreeScope]::Descendants,$btnCond);",
+            "      for($lvl=0; $lvl -lt 7; $lvl++){{",
+            "        if($lvl -gt 0){{",
+            "          $p=$walker.GetParent($scope);",
+            "          if($p -eq $null -or $p -eq $root){{break}};",
+            "          $scope=$p;",
+            "        }}",
+            "        $cands=Find-ButtonsFast $scope;",
             "        foreach($cb in $cands){{",
-            "          if($cb.Current.Name -match $reAllow){{",
+            "          $bn=$cb.Current.Name;",
+            "          if($bn -match $reAllow){{",
             "            $inv=$null;",
             "            if($cb.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$inv)){{",
-            "              $inv.Invoke(); Write-Output ('APPROVED:'+$pn+':'+$cb.Current.Name); exit 0;",
+            "              $inv.Invoke(); Write-Output ('APPROVED:'+$pn+':'+$bn); exit 0;",
             "            }}",
-            "            try{{$cb.SetFocus(); Start-Sleep -Milliseconds 60; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait(' '); Write-Output ('APPROVED_KEY:'+$pn+':'+$cb.Current.Name); exit 0;}}catch{{}}",
+            "            try{{$cb.SetFocus(); Start-Sleep -Milliseconds 60; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait(' '); Write-Output ('APPROVED_KEY:'+$pn+':'+$bn); exit 0;}}catch{{}}",
             "          }}",
             "        }}",
             "        if($scope -eq $w){{break}};",
@@ -1611,14 +1652,40 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
             "    }}",
             "  }}",
             "  Start-Sleep -Milliseconds 150;",
-            "}}"
+            "}}",
+            "Write-Output ('TIMEOUT:'+$lastWins);"
         ),
         proc_filter = proc_filter
     )
 }
 
 #[cfg(target_os = "windows")]
-fn spawn_cdp_prompt_auto_approver(browser_hint: &str) -> Option<tokio::task::JoinHandle<()>> {
+struct CdpApproverGuard {
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for CdpApproverGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.child.lock() {
+            if let Some(mut ch) = slot.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct CdpApproverGuard;
+
+#[cfg(target_os = "windows")]
+fn spawn_cdp_prompt_auto_approver(browser_hint: &str) -> Option<CdpApproverGuard> {
+    use std::io::Read;
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let hint_owned = browser_hint.to_string();
@@ -1628,38 +1695,58 @@ fn spawn_cdp_prompt_auto_approver(browser_hint: &str) -> Option<tokio::task::Joi
         utf16.extend_from_slice(&u.to_le_bytes());
     }
     let encoded = base64_encode(&utf16);
-    Some(tokio::task::spawn_blocking(move || {
-        match StdCommand::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Sta",
-                "-EncodedCommand",
-                &encoded,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-        {
-            Ok(out) => {
-                let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !txt.is_empty() {
-                    crate::debug_log::info("aistudio.approver", format!("[{hint_owned}] {txt}"));
-                }
-            }
-            Err(e) => {
-                crate::debug_log::warn("aistudio.approver", format!("[{hint_owned}] failed: {e}"));
+    let mut spawned = match StdCommand::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Sta",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            crate::debug_log::warn("aistudio.approver", format!("[{hint_owned}] spawn failed: {e}"));
+            return None;
+        }
+    };
+    let stdout = spawned.stdout.take();
+    let child_arc = Arc::new(Mutex::new(Some(spawned)));
+    let child_for_wait = child_arc.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        let mut out_str = String::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_string(&mut out_str);
+        }
+        if let Ok(mut slot) = child_for_wait.lock() {
+            if let Some(mut ch) = slot.take() {
+                let _ = ch.wait();
             }
         }
-    }))
+        let txt = out_str.trim();
+        if !txt.is_empty() {
+            if txt.starts_with("TIMEOUT:") {
+                crate::debug_log::warn("aistudio.approver", format!("[{hint_owned}] {txt}"));
+            } else {
+                crate::debug_log::info("aistudio.approver", format!("[{hint_owned}] {txt}"));
+            }
+        }
+    });
+    Some(CdpApproverGuard {
+        child: child_arc,
+        handle: Some(handle),
+    })
 }
 
 #[cfg(not(target_os = "windows"))]
-fn spawn_cdp_prompt_auto_approver(_browser_hint: &str) -> Option<tokio::task::JoinHandle<()>> {
+fn spawn_cdp_prompt_auto_approver(_browser_hint: &str) -> Option<CdpApproverGuard> {
     None
 }
 
@@ -6328,9 +6415,7 @@ async fn run_cdp_bridge_loop(
         None
     };
     let ws_res = connect_loopback_ws(ep.port, &ep.ws_path).await;
-    if let Some(h) = approver {
-        h.abort();
-    }
+    drop(approver);
     let (mut ws_rx, mut ws_tx) = ws_res?;
     let mut cdp_id: u64 = 1;
     let mut next_id = || {
@@ -7197,23 +7282,28 @@ async fn run_cdp_bridge_loop(
                                                     );
                                                 }
                                             }
+                                            let buttons_mask: u8 = match button.as_str() {
+                                                "right" => 2,
+                                                "middle" => 4,
+                                                _ => 1,
+                                            };
                                             let mv = json!({
                                                 "id": move_id,
                                                 "sessionId": ev_sid,
                                                 "method": "Input.dispatchMouseEvent",
-                                                "params": { "type": "mouseMoved", "x": x, "y": y, "button": "none", "clickCount": 0 }
+                                                "params": { "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0, "clickCount": 0, "pointerType": "mouse" }
                                             });
                                             let down = json!({
                                                 "id": down_id,
                                                 "sessionId": ev_sid,
                                                 "method": "Input.dispatchMouseEvent",
-                                                "params": { "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": 1 }
+                                                "params": { "type": "mousePressed", "x": x, "y": y, "button": button, "buttons": buttons_mask, "clickCount": 1, "pointerType": "mouse" }
                                             });
                                             let up = json!({
                                                 "id": up_id,
                                                 "sessionId": ev_sid,
                                                 "method": "Input.dispatchMouseEvent",
-                                                "params": { "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": 1 }
+                                                "params": { "type": "mouseReleased", "x": x, "y": y, "button": button, "buttons": 0, "clickCount": 1, "pointerType": "mouse" }
                                             });
                                             let _ = tx.send(mv.to_string());
                                             tokio::time::sleep(Duration::from_millis(18)).await;
@@ -7226,13 +7316,13 @@ async fn run_cdp_bridge_loop(
                                                     "id": down2_id,
                                                     "sessionId": ev_sid,
                                                     "method": "Input.dispatchMouseEvent",
-                                                    "params": { "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": 2 }
+                                                    "params": { "type": "mousePressed", "x": x, "y": y, "button": button, "buttons": buttons_mask, "clickCount": 2, "pointerType": "mouse" }
                                                 });
                                                 let up2 = json!({
                                                     "id": up2_id,
                                                     "sessionId": ev_sid,
                                                     "method": "Input.dispatchMouseEvent",
-                                                    "params": { "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": 2 }
+                                                    "params": { "type": "mouseReleased", "x": x, "y": y, "button": button, "buttons": 0, "clickCount": 2, "pointerType": "mouse" }
                                                 });
                                                 let _ = tx.send(down2.to_string());
                                                 tokio::time::sleep(Duration::from_millis(14)).await;
@@ -7994,6 +8084,11 @@ mod tests {
         assert!(s_chrome.contains("Turn off in settings"));
         assert!(s_chrome.contains("InvokePattern"));
         assert!(s_chrome.contains("Autoriser"));
+        assert!(s_chrome.contains("ControlType]::Document"));
+        assert!(s_chrome.contains("ConfirmInfoBarWithNormalLabel"));
+        assert!(s_chrome.contains("InfoBarContainerView"));
+        assert!(s_chrome.contains("TIMEOUT:"));
+        assert!(!s_chrome.contains("TreeScope]::Descendants"));
         let s_auto = build_windows_cdp_approver_script("auto");
         assert!(s_auto.contains("^(chrome|brave|msedge|vivaldi|chromium)$"));
     }

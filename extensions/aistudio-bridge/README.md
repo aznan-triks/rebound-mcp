@@ -1,4 +1,4 @@
-# rebound-mcp for Google AI Studio & Gemini Web (v3.35.0)
+# rebound-mcp for Google AI Studio & Gemini Web (v3.35.1)
 
 Connect **Google AI Studio** (`aistudio.google.com`) and **Gemini Web** (`gemini.google.com`) directly to local **rebound-mcp** project folders in **Full Auto** mode — zero API key, zero proxy, zero tunnel required.
 

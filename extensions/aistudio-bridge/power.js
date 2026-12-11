@@ -770,22 +770,64 @@
     return true;
   }
 
-  function computeElementPoint(el) {
-    if (!el || typeof el.getBoundingClientRect !== 'function') return null;
-    const rect = el.getBoundingClientRect();
-    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
-    const x = Math.round((rect.left + rect.width / 2) * 10) / 10;
-    const y = Math.round((rect.top + rect.height / 2) * 10) / 10;
+  function waitAnimationFrame() {
+    if (typeof document !== 'undefined' && document.hidden) {
+      return bgSleep(16);
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      return new Promise(resolve => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(fallback);
+          resolve();
+        };
+        const fallback = setTimeout(finish, 40);
+        requestAnimationFrame(() => finish());
+      });
+    }
+    return Promise.resolve();
+  }
+
+  function isRectInViewport(rect) {
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    if (typeof window === 'undefined') return true;
+    const vw = Number(window.innerWidth || 0);
+    const vh = Number(window.innerHeight || 0);
+    if (vw <= 0 || vh <= 0) return true;
+    return rect.left >= 0 && rect.top >= 0 && rect.right <= vw && rect.bottom <= vh;
+  }
+
+  function computePointCoords(x, y, rect) {
+    const rx = Math.round(x * 10) / 10;
+    const ry = Math.round(y * 10) / 10;
     let screenX = null;
     let screenY = null;
     if (typeof window !== 'undefined' && typeof window.screenX === 'number' && typeof window.screenY === 'number') {
       const dpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0) ? window.devicePixelRatio : 1;
       const chromeX = Math.max(0, Math.round(((window.outerWidth || window.innerWidth || 0) - (window.innerWidth || 0)) / 2));
       const chromeY = Math.max(0, Math.round((window.outerHeight || window.innerHeight || 0) - (window.innerHeight || 0)));
-      screenX = Math.round((window.screenX + chromeX + x) * dpr);
-      screenY = Math.round((window.screenY + chromeY + y) * dpr);
+      screenX = Math.round((window.screenX + chromeX + rx) * dpr);
+      screenY = Math.round((window.screenY + chromeY + ry) * dpr);
     }
-    return { x, y, screenX, screenY, width: rect.width, height: rect.height };
+    return { x: rx, y: ry, screenX, screenY, width: rect.width, height: rect.height };
+  }
+
+  function computeElementPoint(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+    const rect = el.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    const vw = typeof window !== 'undefined' ? Number(window.innerWidth || 0) : 0;
+    const vh = typeof window !== 'undefined' ? Number(window.innerHeight || 0) : 0;
+    const left = vw > 0 ? Math.max(2, rect.left) : rect.left;
+    const right = vw > 0 ? Math.min(vw - 2, rect.right) : rect.right;
+    const top = vh > 0 ? Math.max(2, rect.top) : rect.top;
+    const bottom = vh > 0 ? Math.min(vh - 2, rect.bottom) : rect.bottom;
+    if (right <= left || bottom <= top) {
+      return computePointCoords(rect.left + rect.width / 2, rect.top + rect.height / 2, rect);
+    }
+    return computePointCoords((left + right) / 2, (top + bottom) / 2, rect);
   }
 
   async function withReboundHostsPassthrough(fn) {
@@ -807,6 +849,17 @@
     }
   }
 
+  function isInteractiveWrapperFor(hit, el) {
+    if (!hit || !el || typeof hit.contains !== 'function' || !hit.contains(el)) return false;
+    const tag = String(hit.tagName || '').toUpperCase();
+    if (tag === 'BODY' || tag === 'HTML' || tag === 'MAIN' || tag === 'SECTION' || tag === 'MAT-DIALOG-CONTAINER') {
+      return false;
+    }
+    if (/^(BUTTON|A|LABEL|MAT-OPTION|MAT-SELECT|MAT-SLIDE-TOGGLE|SUMMARY)$/i.test(tag)) return true;
+    const role = String((typeof hit.getAttribute === 'function' && hit.getAttribute('role')) || '').toLowerCase();
+    return /^(button|option|menuitem|switch|tab|radio|checkbox|combobox|link)$/.test(role);
+  }
+
   function isElementExposedAtPoint(el, x, y) {
     if (!el) return false;
     if (typeof window !== 'undefined') {
@@ -826,24 +879,85 @@
       if (hit.closest && hit.closest('#rebound-aistudio-host, #rebound-autocontinue-host')) return false;
       return hit === el ||
         (typeof el.contains === 'function' && el.contains(hit)) ||
-        (typeof hit.contains === 'function' && hit.contains(el));
+        isInteractiveWrapperFor(hit, el);
     } catch {
       return false;
     }
   }
 
+  function findExposedElementPoint(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+    const rect = el.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    const vw = typeof window !== 'undefined' ? Number(window.innerWidth || 0) : 0;
+    const vh = typeof window !== 'undefined' ? Number(window.innerHeight || 0) : 0;
+    const left = vw > 0 ? Math.max(2, rect.left) : rect.left;
+    const right = vw > 0 ? Math.min(vw - 2, rect.right) : rect.right;
+    const top = vh > 0 ? Math.max(2, rect.top) : rect.top;
+    const bottom = vh > 0 ? Math.min(vh - 2, rect.bottom) : rect.bottom;
+    if (right <= left || bottom <= top) return null;
+    const w = right - left;
+    const h = bottom - top;
+    const probes = [
+      [left + w * 0.5, top + h * 0.5],
+      [left + w * 0.25, top + h * 0.5],
+      [left + w * 0.75, top + h * 0.5],
+      [left + w * 0.5, top + h * 0.25],
+      [left + w * 0.5, top + h * 0.75],
+    ];
+    for (const [px, py] of probes) {
+      if (isElementExposedAtPoint(el, px, py)) {
+        return computePointCoords(px, py, rect);
+      }
+    }
+    return null;
+  }
+
+  function dispatchSyntheticPointerClick(el, pt) {
+    if (!el) return false;
+    if (typeof el.focus === 'function') {
+      try { el.focus({ preventScroll: true }); } catch { /* ignore */ }
+    }
+    const cx = pt ? pt.x : 0;
+    const cy = pt ? pt.y : 0;
+    const common = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    if (typeof el.dispatchEvent === 'function') {
+      try {
+        if (typeof PointerEvent === 'function') {
+          el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerType: 'mouse', isPrimary: true }, common)));
+        }
+        if (typeof MouseEvent === 'function') {
+          el.dispatchEvent(new MouseEvent('mousedown', common));
+        }
+        if (typeof PointerEvent === 'function') {
+          el.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerType: 'mouse', isPrimary: true, buttons: 0 }, common)));
+        }
+        if (typeof MouseEvent === 'function') {
+          el.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, common, { buttons: 0 })));
+        }
+      } catch { /* ignore */ }
+    }
+    if (typeof el.click === 'function') {
+      el.click();
+      return true;
+    }
+    return false;
+  }
+
   async function humanClick(el, opts) {
     if (!el) return false;
     try {
-      if (typeof el.scrollIntoView === 'function') {
-        el.scrollIntoView({ block: 'center', inline: 'nearest' });
+      const preRect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+      if (preRect && !isRectInViewport(preRect) && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+        await waitAnimationFrame();
       }
     } catch { /* ignore */ }
-    const pt = computeElementPoint(el);
-    const useCdp = Boolean(humanActor && pt && !(opts && opts.domOnly));
+    const useCdp = Boolean(humanActor && !(opts && opts.domOnly));
     if (useCdp) {
       const cdpOk = await withReboundHostsPassthrough(async () => {
-        if (!isElementExposedAtPoint(el, pt.x, pt.y)) {
+        const pt = findExposedElementPoint(el);
+        if (!pt) {
           return false;
         }
         try {
@@ -864,14 +978,7 @@
       });
       if (cdpOk) return true;
     }
-    if (typeof el.focus === 'function') {
-      try { el.focus({ preventScroll: true }); } catch { /* ignore */ }
-    }
-    if (typeof el.click === 'function') {
-      el.click();
-      return true;
-    }
-    return false;
+    return dispatchSyntheticPointerClick(el, computeElementPoint(el));
   }
 
   async function humanPressKey(key, mods) {

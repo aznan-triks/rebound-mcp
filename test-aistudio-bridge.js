@@ -1457,6 +1457,76 @@ function freePort() {
     );
   }
 
+  // Preset selection isolation & AI Studio "+ Create new instruction" dropdown robustness
+  {
+    const contentSrc = fs.readFileSync(path.join(__dirname, 'extensions', 'aistudio-bridge', 'content.js'), 'utf8');
+    const pCube = { id: 'local_9002', name: 'alpha-app', folder: 'D:/work/alpha-app', enabled: true, connected: true };
+    const pMap = { id: 'local_9001', name: 'beta-map', folder: 'D:/work/beta-map', enabled: true, connected: true };
+    const promptOrder1 = P.buildSystemInstructions({ projects: [pMap, pCube] });
+    const promptOrder2 = P.buildSystemInstructions({ projects: [pCube, pMap] });
+    const onlyCube = P.filterSelectedProjects([pMap], new Set([pCube.id]));
+    const powerSrc = fs.readFileSync(path.join(__dirname, 'extensions', 'aistudio-bridge', 'power.js'), 'utf8');
+    const cdpCalls = [];
+    let scrolledVisible = false;
+    let fallbackClicked = false;
+    const prevWin = global.window;
+    const prevDoc = global.document;
+    try {
+      global.window = { innerWidth: 1280, innerHeight: 800, outerWidth: 1280, outerHeight: 880, screenX: 0, screenY: 0, devicePixelRatio: 1 };
+      const bodyEl = { tagName: 'BODY', contains: () => true };
+      const visibleBtn = {
+        tagName: 'BUTTON',
+        getBoundingClientRect: () => ({ left: 100, top: 100, right: 200, bottom: 140, width: 100, height: 40 }),
+        scrollIntoView: () => { scrolledVisible = true; },
+        contains: () => false,
+        click: () => { fallbackClicked = true; },
+      };
+      const occludedBtn = {
+        tagName: 'BUTTON',
+        getBoundingClientRect: () => ({ left: 300, top: 300, right: 400, bottom: 340, width: 100, height: 40 }),
+        scrollIntoView: () => {},
+        contains: () => false,
+        click: () => { fallbackClicked = true; },
+      };
+      global.document = {
+        hidden: false,
+        querySelectorAll: () => [],
+        elementFromPoint: (x, y) => (x >= 100 && x <= 200 && y >= 100 && y <= 140 ? visibleBtn : bodyEl),
+      };
+      PWR.setHumanActor(async msg => { cdpCalls.push(msg); return { ok: true }; });
+      await PWR.humanClick(visibleBtn);
+      const cdpCountAfterVisible = cdpCalls.length;
+      await PWR.humanClick(occludedBtn);
+      PWR.setHumanActor(null);
+      ok(
+        'humanClick avoids scrolling visible targets, rejects BODY occlusion, and routes AI Studio clicks through clickAiElement',
+        scrolledVisible === false &&
+          cdpCountAfterVisible === 1 &&
+          cdpCalls.length === 1 &&
+          fallbackClicked === true &&
+          contentSrc.includes('async function clickAiElement') &&
+          powerSrc.includes('findExposedElementPoint') &&
+          powerSrc.includes('isInteractiveWrapperFor'),
+        JSON.stringify({ scrolledVisible, cdpCountAfterVisible, totalCdp: cdpCalls.length, fallbackClicked })
+      );
+    } finally {
+      global.window = prevWin;
+      global.document = prevDoc;
+    }
+
+    ok(
+      'AI Studio preset selection never falls back to another project and dropdown Create new instruction avoids toggle-close',
+      onlyCube.length === 0 &&
+        promptOrder1 === promptOrder2 &&
+        promptOrder1.includes('"project":"alpha-app"') &&
+        !contentSrc.includes('gracefully fall back to all connected') &&
+        contentSrc.includes('findCreateNewInstructionEl') &&
+        contentSrc.includes('isProfileDropdownOpen') &&
+        contentSrc.includes('keepOpenIfMissing'),
+      JSON.stringify({ onlyCubeCount: onlyCube.length, equalOrder: promptOrder1 === promptOrder2 })
+    );
+  }
+
   console.log(results.join('\n'));
   process.exit(results.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(err => {

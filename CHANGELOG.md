@@ -3,6 +3,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.35.1] - 2026-12-11 — Windows CDP Auto-Approver Infobar Fix & AI Studio Click/Preset Hardening
+
+### Fixed
+
+**Plain** :
+- **Automatic approval of Chrome/Brave "Allow remote debugging?" dialog**: fixed the Windows UI Automation auto-approver getting stuck on Chrome's *"Chrome is being controlled by automated test software"* top infobar (which shares the exact *"Turn off in settings"* button label with the remote-debugging modal) and timing out while traversing web page DOM trees. The approver now skips web documents and infobars, evaluates all candidate dialogs in ~230 ms, and terminates its helper process cleanly as soon as the WebSocket handshake completes.
+- **Strict preset project selection & reliable AI Studio clicks**: prevented silent fallback to other active projects when a checked project is temporarily offline (showing an explicit toast instead), sorted injected project sections deterministically, kept the saved-instructions dropdown open when chaining directly to **+ Create new instruction**, and hardened `humanClick()` / CDP pointer clicks against false occlusion checks and redundant scrolling.
+
+**Technical** :
+- `rust/src/aistudio.rs`: rewrote `build_windows_cdp_approver_script()` to use `TreeWalker::ControlViewWalker` skipping `ControlType::Document`, `ConfirmInfoBarWithNormalLabel`, and `InfoBarContainerView`, inspecting all candidate anchors, logging `TIMEOUT:<wins>`, and wrapping the PowerShell process in a `CdpApproverGuard` (`Drop` kills and reaps the child). Added `buttons` and `pointerType: "mouse"` to `CDP_CLICK_POINT`.
+- `extensions/aistudio-bridge/{content.js,protocol.js,power.js}`, `test-aistudio-bridge.js`: removed silent `selectedProjectIds = null` fallback in `syncSelectedProjects()`, sorted projects canonically in `buildSystemInstructions()`, added `keepOpenIfMissing` in `selectSavedInstructionByName()` for `clickCreateNewInstruction()`, hardened `humanClick()` (`isInteractiveWrapperFor()`, `findExposedElementPoint()`, pointer fallback), routed panel/Run clicks through `clickAiElement()`, and added unit tests.
+
 ## [3.35.0] - 2026-12-10 — Gemini Web Auto-Attach (MCP Media Queue + [REBOUND_ATTACH]) & Media Extraction ([REBOUND_EXTRACT])
 
 ### Added & Fixed

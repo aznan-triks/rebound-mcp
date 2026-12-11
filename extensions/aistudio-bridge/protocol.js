@@ -718,7 +718,14 @@
   }
 
   function buildSystemInstructions(opts) {
-    const projects = (opts && Array.isArray(opts.projects) ? opts.projects : []).filter(p => p && p.enabled !== false);
+    const projects = (opts && Array.isArray(opts.projects) ? opts.projects : [])
+      .filter(p => p && p.enabled !== false)
+      .slice()
+      .sort((a, b) => {
+        const cmpName = String(a.name || '').toLowerCase().localeCompare(String(b.name || '').toLowerCase());
+        if (cmpName !== 0) return cmpName;
+        return normalizeFolderForConfig(a.folder).localeCompare(normalizeFolderForConfig(b.folder));
+      });
     const toolsByProject = (opts && opts.toolsByProject) || {};
     const instructionsByProject = (opts && opts.instructionsByProject) || {};
     const cfg = buildInstructionConfig({ projects, toolsByProject, instructionsByProject });

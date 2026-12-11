@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.35.0';
+  const BRIDGE_VERSION = '3.35.1';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -536,14 +536,7 @@
     if (!connected.length) return [];
     if (selectedProjectIds == null) return connected;
     if (typeof P.filterSelectedProjects === 'function') {
-      const filtered = P.filterSelectedProjects(connected, selectedProjectIds);
-      if (!filtered.length && !userClearedSelection && selectedProjectIds.size > 0) {
-        // Previously selected projects are no longer running; gracefully fall back to all connected.
-        selectedProjectIds = null;
-        savePresetSelection();
-        return connected;
-      }
-      return filtered;
+      return P.filterSelectedProjects(connected, selectedProjectIds);
     }
     return connected.filter(p => selectedProjectIds.has(p.id));
   }
@@ -764,76 +757,169 @@
     return '';
   }
 
-  async function selectSavedInstructionByName(panelRoot, candidateNames) {
-    const cleanCandidates = (candidateNames || []).filter(Boolean);
-    if (!panelRoot || !cleanCandidates.length) return { found: false, matchedName: '', hadUi: false };
+  function isCreateInstructionText(raw) {
+    const ascii = String(raw || '').normalize ? String(raw || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '') : String(raw || '');
+    return /(create new|new instruction|new preset|new profile|nouvelle instruction|nouveau profil|creer un profil|creer une nouvelle|add instruction|save as|enregistrer sous)/i.test(ascii);
+  }
 
-    const inlineItems = findVisibleSavedInstructionItems(panelRoot);
-    if (inlineItems.length) {
-      for (const item of inlineItems) {
-        const hit = itemMatchesCandidateName(item, cleanCandidates);
-        if (hit) {
-          item.click();
-          await new Promise(r => setTimeout(r, 300));
-          return { found: true, matchedName: hit, hadUi: true };
-        }
+  function findInstructionMenuItems(panelRoot, selectorEl) {
+    const seen = new Set();
+    const out = [];
+    const addEl = el => {
+      if (!el || seen.has(el) || !isVisible(el)) return;
+      if (selectorEl && (el === selectorEl || el.contains(selectorEl))) return;
+      if (el.closest('textarea')) return;
+      seen.add(el);
+      out.push(el);
+    };
+    const overlaySel = '.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="listitem"], .cdk-overlay-pane mat-list-item, .cdk-overlay-pane button, .cdk-overlay-pane li';
+    for (const el of document.querySelectorAll(overlaySel)) addEl(el);
+    if (panelRoot) {
+      const panelSel = 'mat-option, [role="option"], [role="menuitem"], [role="listitem"], mat-list-item, [class*="instruction-item"], [class*="saved-instruction"], [class*="dropdown"] button, [class*="dropdown"] [role="button"], [class*="dropdown"] li, [class*="menu"] button, [class*="menu"] [role="button"], [class*="menu"] li';
+      for (const el of panelRoot.querySelectorAll(panelSel)) addEl(el);
+    }
+    return out;
+  }
+
+  function findCreateNewInstructionEl(panelRoot, selectorEl) {
+    const items = findInstructionMenuItems(panelRoot, selectorEl);
+    const fromMenu = items.find(it => {
+      const raw = (it.getAttribute('aria-label') || '') + ' ' + (it.innerText || it.textContent || '');
+      return isCreateInstructionText(raw);
+    });
+    if (fromMenu) return fromMenu;
+
+    const scopes = [
+      ...document.querySelectorAll('.cdk-overlay-pane'),
+      panelRoot,
+    ].filter(Boolean);
+    for (const scope of scopes) {
+      const btns = [...scope.querySelectorAll('button:not([disabled]), [role="button"], [role="option"], [role="menuitem"], li, a, div, span')].filter(el => {
+        if (!isVisible(el)) return false;
+        if (selectorEl && (el === selectorEl || el.contains(selectorEl))) return false;
+        if (el.closest('textarea')) return false;
+        const txt = String(el.innerText || el.textContent || '').trim();
+        if (!txt || txt.length > 80) return false;
+        // Prefer leaf/direct menu items, never whole panels containing multiple lines
+        if (txt.includes('\n')) return false;
+        return isCreateInstructionText((el.getAttribute('aria-label') || '') + ' ' + txt);
+      });
+      if (btns.length) {
+        // Pick the innermost clickable match so Angular click handlers fire reliably
+        const preferred = btns.find(b => /^(BUTTON|A|LI|MAT-OPTION)$/i.test(b.tagName) || /^(button|option|menuitem)$/i.test(b.getAttribute('role') || ''));
+        return preferred || btns[btns.length - 1];
       }
     }
+    return null;
+  }
+
+  function isProfileDropdownOpen(panelRoot, selectorEl) {
+    if (selectorEl && selectorEl.getAttribute('aria-expanded') === 'true') return true;
+    const overlayOpts = [...document.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"]')].filter(isVisible);
+    if (overlayOpts.length > 0) return true;
+    const items = findInstructionMenuItems(panelRoot, selectorEl);
+    return items.some(it => isCreateInstructionText(it.innerText || it.textContent || ''));
+  }
+
+  async function clickAiElement(el, opts) {
+    if (!el) return false;
+    if (PWR && typeof PWR.humanClick === 'function') {
+      return PWR.humanClick(el, opts);
+    }
+    try { el.focus && el.focus({ preventScroll: true }); } catch { /* ignore */ }
+    if (typeof el.click === 'function') {
+      el.click();
+      return true;
+    }
+    return false;
+  }
+
+  async function ensureProfileDropdownOpen(panelRoot, selectorEl) {
+    if (!selectorEl) return false;
+    if (isProfileDropdownOpen(panelRoot, selectorEl)) return true;
+    await clickAiElement(selectorEl);
+    await new Promise(r => setTimeout(r, 280));
+    return isProfileDropdownOpen(panelRoot, selectorEl);
+  }
+
+  async function closeProfileDropdown(panelRoot, selectorEl) {
+    if (PWR && typeof PWR.humanPressKey === 'function') {
+      await PWR.humanPressKey('Escape');
+    } else {
+      const target = document.activeElement && document.activeElement !== document.body ? document.activeElement : document;
+      const evOpts = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
+      try { target.dispatchEvent(new KeyboardEvent('keydown', evOpts)); } catch {}
+      try { document.dispatchEvent(new KeyboardEvent('keydown', evOpts)); } catch {}
+    }
+    await new Promise(r => setTimeout(r, 140));
+    if (!isProfileDropdownOpen(panelRoot, selectorEl)) return;
+    const backdrop = [...document.querySelectorAll('.cdk-overlay-backdrop')].find(isVisible);
+    if (backdrop) {
+      await clickAiElement(backdrop, { silentCursor: true });
+      await new Promise(r => setTimeout(r, 140));
+      if (!isProfileDropdownOpen(panelRoot, selectorEl)) return;
+    }
+    if (selectorEl && isVisible(selectorEl)) {
+      await clickAiElement(selectorEl);
+      await new Promise(r => setTimeout(r, 140));
+    }
+  }
+
+  async function selectSavedInstructionByName(panelRoot, candidateNames, opts) {
+    const cleanCandidates = (candidateNames || []).filter(Boolean);
+    const keepOpenIfMissing = Boolean(opts && opts.keepOpenIfMissing);
+    if (!panelRoot || !cleanCandidates.length) return { found: false, matchedName: '', hadUi: false };
 
     const selectorEl = findProfileSelector(panelRoot);
-    if (!selectorEl) {
-      return { found: false, matchedName: '', hadUi: inlineItems.length > 0 };
-    }
-    selectorEl.click();
-    await new Promise(r => setTimeout(r, 280));
-    const overlayItems = [...document.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')].filter(isVisible);
-    for (const item of overlayItems) {
+    const initialItems = findInstructionMenuItems(panelRoot, selectorEl);
+    for (const item of initialItems) {
       const hit = itemMatchesCandidateName(item, cleanCandidates);
       if (hit) {
-        item.click();
+        await clickAiElement(item);
         await new Promise(r => setTimeout(r, 300));
         return { found: true, matchedName: hit, hadUi: true };
       }
     }
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-    await new Promise(r => setTimeout(r, 150));
+
+    if (!selectorEl) {
+      return { found: false, matchedName: '', hadUi: initialItems.length > 0 };
+    }
+    await ensureProfileDropdownOpen(panelRoot, selectorEl);
+    const menuItems = findInstructionMenuItems(panelRoot, selectorEl);
+    for (const item of menuItems) {
+      const hit = itemMatchesCandidateName(item, cleanCandidates);
+      if (hit) {
+        await clickAiElement(item);
+        await new Promise(r => setTimeout(r, 300));
+        return { found: true, matchedName: hit, hadUi: true };
+      }
+    }
+    if (!keepOpenIfMissing) {
+      await closeProfileDropdown(panelRoot, selectorEl);
+    }
     return { found: false, matchedName: '', hadUi: true };
   }
 
   async function clickCreateNewInstruction(panelRoot) {
     if (!panelRoot) return false;
-    const isCreateText = raw => {
-      const ascii = String(raw || '').normalize ? String(raw || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '') : String(raw || '');
-      return /(create new|new instruction|new preset|new profile|nouvelle instruction|nouveau profil|creer un profil|creer|add instruction|save as|enregistrer sous)/i.test(ascii);
-    };
-
-    const directBtn = [...panelRoot.querySelectorAll('button:not([disabled]), [role="button"]')].filter(isVisible).find(b => {
-      const raw = (b.getAttribute('aria-label') || '') + ' ' + (b.innerText || b.textContent || '');
-      return isCreateText(raw);
-    });
-    if (directBtn) {
-      directBtn.click();
-      await new Promise(r => setTimeout(r, 320));
-      return true;
-    }
-
     const selectorEl = findProfileSelector(panelRoot);
-    if (!selectorEl) return false;
-    selectorEl.click();
-    await new Promise(r => setTimeout(r, 280));
-    const overlayItems = [...document.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')].filter(isVisible);
-    const createOpt = overlayItems.find(it => {
-      const raw = (it.getAttribute('aria-label') || '') + ' ' + (it.innerText || it.textContent || '');
-      const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
-      return /\b(create|creer|new|nouveau|nouvelle|add|ajouter)\b/i.test(ascii);
-    });
-    if (createOpt) {
-      createOpt.click();
+
+    const alreadyVisible = findCreateNewInstructionEl(panelRoot, selectorEl);
+    if (alreadyVisible) {
+      await clickAiElement(alreadyVisible);
       await new Promise(r => setTimeout(r, 320));
       return true;
     }
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-    await new Promise(r => setTimeout(r, 150));
+
+    if (!selectorEl) return false;
+    await ensureProfileDropdownOpen(panelRoot, selectorEl);
+    const createOpt = findCreateNewInstructionEl(panelRoot, selectorEl);
+    if (createOpt) {
+      await clickAiElement(createOpt);
+      await new Promise(r => setTimeout(r, 320));
+      return true;
+    }
+    await closeProfileDropdown(panelRoot, selectorEl);
     return false;
   }
 
@@ -882,7 +968,9 @@
     if (!targetPrompt || !bundle.projects.length) {
       if (!silent) {
         const msg = getConnectedProjects().length
-          ? 'Select at least one project in the Rebound menu before injecting.'
+          ? (selectedProjectIds && selectedProjectIds.size > 0
+            ? 'Selected project is offline or disconnected. Re-select a connected project before injecting.'
+            : 'Select at least one project in the Rebound menu before injecting.')
           : 'Start at least one active project in rebound-mcp first.';
         showToast(msg, true);
       }
@@ -903,7 +991,7 @@
       for (const sel of toggleSelectors) {
         const btn = document.querySelector(sel);
         if (btn && isVisible(btn)) {
-          btn.click();
+          await clickAiElement(btn);
           openedPanel = true;
           break;
         }
@@ -912,7 +1000,7 @@
         const allBtns = [...document.querySelectorAll('button, [role="button"]')].filter(isVisible);
         const hit = allBtns.find(b => /system instructions|instructions syst/i.test((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')));
         if (hit) {
-          hit.click();
+          await clickAiElement(hit);
           openedPanel = true;
         }
       }
@@ -974,7 +1062,7 @@
       chosenName = desiredProfile || currentName;
     } else if (hasProfileUi) {
       const primaryNames = [targetConfig.profileName, targetConfig.exactName, targetConfig.legacyName].filter(Boolean);
-      const selRes = await selectSavedInstructionByName(panelRoot, primaryNames);
+      const selRes = await selectSavedInstructionByName(panelRoot, primaryNames, { keepOpenIfMissing: currentMatch.reason !== 'empty' });
       ta = findSystemInstructionsTextarea() || ta;
       panelRoot = findSystemInstructionsPanel(ta) || panelRoot;
 
@@ -1071,7 +1159,7 @@
       await new Promise(r => setTimeout(r, 150));
       const saveBtn = findSaveProfileButton(panelRoot);
       if (saveBtn) {
-        saveBtn.click();
+        await clickAiElement(saveBtn);
         clickedSave = true;
         await new Promise(r => setTimeout(r, 240));
       }
@@ -1118,7 +1206,7 @@
         'mat-dialog-container button[aria-label*="Close" i], mat-dialog-container button[aria-label*="Fermer" i], ms-system-instructions button[aria-label*="Close" i], ms-system-instructions button[aria-label*="Collapse" i]'
       );
       if (closeBtn && isVisible(closeBtn)) {
-        closeBtn.click();
+        await clickAiElement(closeBtn);
       } else if (ta.closest('mat-dialog-container')) {
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
       }
@@ -1396,7 +1484,7 @@
     }
 
     if (runBtn) {
-      runBtn.click();
+      await clickAiElement(runBtn);
       // Verify composer cleared or generation started; if Angular ignored the click, fall back to Ctrl/Cmd+Enter.
       if (await waitForCondition(didSubmit, 450, 60)) return true;
     }
