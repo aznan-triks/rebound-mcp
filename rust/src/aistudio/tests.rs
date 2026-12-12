@@ -1,0 +1,1437 @@
+use super::*;
+use tokio::net::TcpListener;
+
+#[test]
+fn parses_devtools_active_port_file() {
+    let (p, path) = parse_devtools_active_port("9222\n/devtools/browser/abc-123\n").unwrap();
+    assert_eq!(p, 9222);
+    assert_eq!(path, "/devtools/browser/abc-123");
+    assert!(parse_devtools_active_port("notaport\n/foo").is_none());
+    assert!(parse_devtools_active_port("9222\nrelative").is_none());
+}
+
+#[test]
+fn encodes_ws_frames_for_small_and_medium_payloads() {
+    let small = encode_ws_client_frame(0x1, b"hello");
+    assert_eq!(small[0], 0x81);
+    assert_eq!(small[1], 0x80 | 5);
+    assert_eq!(small.len(), 2 + 4 + 5);
+
+    let med_payload = vec![b'x'; 300];
+    let med = encode_ws_client_frame(0x1, &med_payload);
+    assert_eq!(med[0], 0x81);
+    assert_eq!(med[1], 0x80 | 126);
+    assert_eq!(u16::from_be_bytes([med[2], med[3]]), 300);
+    assert_eq!(med.len(), 4 + 4 + 300);
+}
+
+#[test]
+fn tool_images_are_extracted_for_the_page() {
+    let result = json!({ "content": [
+        { "type": "text", "text": "Image: a.png" },
+        { "type": "image", "mimeType": "image/png", "data": "iVBOR" },
+        { "type": "image", "mimeType": "image/png", "data": "" }
+    ]});
+    let imgs = extract_mcp_images(&result);
+    assert_eq!(imgs, vec![json!({ "mimeType": "image/png", "data": "iVBOR" })]);
+    let text = extract_mcp_text(&result);
+    assert!(text.contains("[image: image/png, attached to this message]"));
+    assert!(!text.contains("iVBOR"), "base64 must not leak into the text reply");
+    assert!(extract_mcp_images(&json!({ "content": "x" })).is_empty());
+}
+
+#[test]
+fn write_tools_list_and_xml_formatter_work() {
+    assert!(WRITE_TOOLS.contains(&"edit_file"));
+    assert!(!WRITE_TOOLS.contains(&"read_file"));
+    let xml = format_tool_results_xml(&[json!({
+        "ok": true,
+        "tool": "read_file",
+        "project": "demo",
+        "ms": 14,
+        "text": "hello world"
+    })]);
+    assert!(xml.contains("<rebound_results>"));
+    assert!(xml.contains("<result tool=\"read_file\" project=\"demo\" status=\"ok\" ms=\"14\">"));
+    assert!(xml.contains("hello world"));
+}
+
+async fn read_ws_client_text(stream: &mut TcpStream) -> String {
+    let mut h = [0u8; 2];
+    stream.read_exact(&mut h).await.unwrap();
+    let masked = (h[1] & 0x80) != 0;
+    let mut len = (h[1] & 0x7f) as usize;
+    if len == 126 {
+        let mut b = [0u8; 2];
+        stream.read_exact(&mut b).await.unwrap();
+        len = u16::from_be_bytes(b) as usize;
+    } else if len == 127 {
+        let mut b = [0u8; 8];
+        stream.read_exact(&mut b).await.unwrap();
+        len = u64::from_be_bytes(b) as usize;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask).await.unwrap();
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await.unwrap();
+    if masked {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+    }
+    String::from_utf8(payload).unwrap()
+}
+
+async fn write_ws_server_text(stream: &mut TcpStream, text: &str) {
+    let bytes = text.as_bytes();
+    let mut frame = Vec::with_capacity(10 + bytes.len());
+    frame.push(0x81);
+    if bytes.len() < 126 {
+        frame.push(bytes.len() as u8);
+    } else {
+        frame.push(126);
+        frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    }
+    frame.extend_from_slice(bytes);
+    stream.write_all(&frame).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn cdp_bridge_attaches_injects_and_replies_to_binding_call() {
+    let listener = TcpListener::bind(format!("{LOOPBACK_HOST}:0")).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<String>();
+
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = sock.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.contains("GET /devtools/browser/mock HTTP/1.1"));
+        let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\n\r\n";
+        sock.write_all(resp.as_bytes()).await.unwrap();
+
+        // Expect Target.getTargets
+        let m1: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+        assert_eq!(m1["method"], "Target.getTargets");
+        let mock_tab_url = format!("https://{AISTUDIO_HOST}/prompts/123");
+        write_ws_server_text(
+            &mut sock,
+            &json!({
+                "id": m1["id"],
+                "result": {
+                    "targetInfos": [{
+                        "targetId": "T1",
+                        "type": "page",
+                        "title": "My AI Studio Chat",
+                        "url": mock_tab_url
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .await;
+
+        // Expect Target.attachToTarget
+        let m2: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+        assert_eq!(m2["method"], "Target.attachToTarget");
+        write_ws_server_text(
+            &mut sock,
+            &json!({ "id": m2["id"], "result": { "sessionId": "S-MOCK" } }).to_string(),
+        )
+        .await;
+
+        // Read 7 setup commands (Page.enable, Runtime.enable, Emulation.setFocusEmulationEnabled, Runtime.addBinding, addScript, evaluate, Target.setDiscoverTargets)
+        let mut saw_binding = false;
+        let mut saw_inject = false;
+        let mut saw_focus = false;
+        let mut saw_discover = false;
+        for _ in 0..7 {
+            let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            if m["method"] == "Emulation.setFocusEmulationEnabled" && m["params"]["enabled"] == true {
+                saw_focus = true;
+            }
+            if m["method"] == "Runtime.addBinding" && m["params"]["name"] == "__reboundCdpCall" {
+                saw_binding = true;
+            }
+            if m["method"] == "Target.setDiscoverTargets" && m["params"]["discover"] == true {
+                saw_discover = true;
+            }
+            if m["method"] == "Runtime.evaluate"
+                && m["params"]["expression"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("ReboundProtocol")
+            {
+                saw_inject = true;
+            }
+        }
+        assert!(saw_focus && saw_binding && saw_inject && saw_discover);
+
+        // Simulate page invoking __reboundCdpCall with GET_STATE
+        write_ws_server_text(
+            &mut sock,
+            &json!({
+                "method": "Runtime.bindingCalled",
+                "sessionId": "S-MOCK",
+                "params": {
+                    "name": "__reboundCdpCall",
+                    "payload": json!({ "id": "cdp_1", "msg": { "type": "GET_STATE" } }).to_string()
+                }
+            })
+            .to_string(),
+        )
+        .await;
+
+        // Expect Runtime.evaluate calling window.__reboundCdpReply("cdp_1", ...)
+        // Skip any background heartbeat (__reboundCdpTick) frames that may arrive first under load.
+        let expr = loop {
+            let reply_cmd: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            let candidate = reply_cmd["params"]["expression"].as_str().unwrap_or("").to_string();
+            if candidate.contains("__reboundCdpTick") {
+                continue;
+            }
+            break candidate;
+        };
+        let _ = reply_tx.send(expr);
+    });
+
+    let mgr = AiStudioManager::default();
+    let st = mgr
+        .start_with_endpoint(
+            CdpEndpoint {
+                browser: "MockChrome".to_string(),
+                port,
+                ws_path: "/devtools/browser/mock".to_string(),
+                source: "test".to_string(),
+                pid: None,
+                profiles: Vec::new(),
+                window_titles: Vec::new(),
+            },
+            false,
+            false,
+            false,
+            "auto".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st["connected"], true);
+    assert_eq!(st["tabTitle"], "My AI Studio Chat");
+    assert_eq!(st["attachedTabs"], 1);
+
+    let reply_expr = tokio::time::timeout(Duration::from_secs(3), reply_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reply_expr.contains("__reboundCdpReply(\"cdp_1\""));
+    assert!(reply_expr.contains("\"transport\":\"cdp\""));
+    mgr.disconnect();
+}
+
+#[test]
+fn browser_endpoint_matching_supports_names_and_ports() {
+    let ep_chrome = CdpEndpoint {
+        browser: "Chrome".to_string(),
+        port: 9224,
+        ws_path: "/devtools/browser/1".to_string(),
+        source: "DevToolsActivePort".to_string(),
+        pid: Some(18628),
+        profiles: Vec::new(),
+        window_titles: Vec::new(),
+    };
+    let ep_brave = CdpEndpoint {
+        browser: "Brave".to_string(),
+        port: 9225,
+        ws_path: "/devtools/browser/2".to_string(),
+        source: "DevToolsActivePort".to_string(),
+        pid: Some(22000),
+        profiles: Vec::new(),
+        window_titles: Vec::new(),
+    };
+    assert!(endpoint_matches_browser(&ep_chrome, "auto"));
+    assert!(endpoint_matches_browser(&ep_chrome, "chrome"));
+    assert!(!endpoint_matches_browser(&ep_chrome, "brave"));
+    assert!(endpoint_matches_browser(&ep_brave, "brave"));
+    assert!(endpoint_matches_browser(&ep_chrome, "port:9224"));
+    assert!(!endpoint_matches_browser(&ep_brave, "port:9224"));
+}
+
+#[test]
+fn non_browser_embedded_targets_are_filtered_out() {
+    let ts_targets = vec![json!({
+        "type": "page",
+        "title": "TeamSpeak Client UI",
+        "url": "tsui://default/index.html#/connection8/channel1"
+    })];
+    assert!(!is_likely_web_browser_targets(&ts_targets));
+
+    let chrome_targets = vec![json!({
+        "type": "page",
+        "title": "Google AI Studio",
+        "url": "https://aistudio.google.com/prompts/new_chat"
+    })];
+    assert!(is_likely_web_browser_targets(&chrome_targets));
+
+    let empty_targets: Vec<Value> = vec![];
+    assert!(is_likely_web_browser_targets(&empty_targets));
+}
+
+#[tokio::test]
+async fn cdp_bridge_persistent_attaches_second_tab_dynamically() {
+    let listener = TcpListener::bind(format!("{LOOPBACK_HOST}:0")).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tab2_reply_tx, tab2_reply_rx) = tokio::sync::oneshot::channel::<(String, String)>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await.unwrap();
+        let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\n\r\n";
+        sock.write_all(resp.as_bytes()).await.unwrap();
+
+        // 1. Target.getTargets -> 1 initial tab
+        let m1: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+        assert_eq!(m1["method"], "Target.getTargets");
+        let tab1_url = format!("https://{AISTUDIO_HOST}/prompts/chat1");
+        write_ws_server_text(
+            &mut sock,
+            &json!({
+                "id": m1["id"],
+                "result": {
+                    "targetInfos": [{
+                        "targetId": "T1",
+                        "type": "page",
+                        "title": "Chat 1",
+                        "url": tab1_url
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .await;
+
+        // 2. Attach to T1
+        let m2: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+        assert_eq!(m2["method"], "Target.attachToTarget");
+        write_ws_server_text(
+            &mut sock,
+            &json!({ "id": m2["id"], "result": { "sessionId": "S-TAB-1" } }).to_string(),
+        )
+        .await;
+
+        // 3. Read 6 setup commands + Target.setDiscoverTargets
+        let mut saw_discover = false;
+        for _ in 0..7 {
+            let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            if m["method"] == "Target.setDiscoverTargets" && m["params"]["discover"] == true {
+                saw_discover = true;
+            }
+        }
+        assert!(saw_discover);
+
+        // 4. Emit Target.targetInfoChanged for a newly navigated 2nd AI Studio tab
+        let tab2_url = format!("https://{AISTUDIO_HOST}/prompts/chat2");
+        write_ws_server_text(
+            &mut sock,
+            &json!({
+                "method": "Target.targetInfoChanged",
+                "params": {
+                    "targetInfo": {
+                        "targetId": "T2",
+                        "type": "page",
+                        "title": "Chat 2",
+                        "url": tab2_url
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .await;
+
+        // 5. Expect Target.attachToTarget for T2
+        let m_att2: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+        assert_eq!(m_att2["method"], "Target.attachToTarget");
+        assert_eq!(m_att2["params"]["targetId"], "T2");
+        write_ws_server_text(
+            &mut sock,
+            &json!({ "id": m_att2["id"], "result": { "sessionId": "S-TAB-2" } }).to_string(),
+        )
+        .await;
+
+        // 6. Expect 6 setup commands targeting S-TAB-2
+        let mut saw_tab2_inject = false;
+        for _ in 0..6 {
+            let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            assert_eq!(m["sessionId"], "S-TAB-2");
+            if m["method"] == "Page.addScriptToEvaluateOnNewDocument" {
+                saw_tab2_inject = true;
+            }
+        }
+        assert!(saw_tab2_inject);
+
+        // 7. Invoke __reboundCdpCall on S-TAB-2 and verify reply routes to S-TAB-2
+        write_ws_server_text(
+            &mut sock,
+            &json!({
+                "method": "Runtime.bindingCalled",
+                "sessionId": "S-TAB-2",
+                "params": {
+                    "name": "__reboundCdpCall",
+                    "payload": json!({ "id": "cdp_tab2", "msg": { "type": "GET_STATE" } }).to_string()
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        let (sid, expr) = loop {
+            let reply_cmd: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            let candidate = reply_cmd["params"]["expression"].as_str().unwrap_or("").to_string();
+            if candidate.contains("__reboundCdpTick") {
+                continue;
+            }
+            let s = reply_cmd["sessionId"].as_str().unwrap_or("").to_string();
+            break (s, candidate);
+        };
+        let _ = tab2_reply_tx.send((sid, expr));
+        let _ = done_rx.await;
+    });
+
+    let mgr = AiStudioManager::default();
+    let st = mgr
+        .start_with_endpoint(
+            CdpEndpoint {
+                browser: "MockChrome".to_string(),
+                port,
+                ws_path: "/devtools/browser/mock".to_string(),
+                source: "test".to_string(),
+                pid: None,
+                profiles: Vec::new(),
+                window_titles: Vec::new(),
+            },
+            false,
+            true,
+            false,
+            "auto".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st["connected"], true);
+
+    let (sid, expr) = tokio::time::timeout(Duration::from_secs(3), tab2_reply_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sid, "S-TAB-2");
+    assert!(expr.contains("__reboundCdpReply(\"cdp_tab2\""));
+
+    let st2 = mgr.status_json().await;
+    assert_eq!(st2["attachedTabs"], 2);
+    assert_eq!(st2["tabTitle"], "Chat 2");
+    let _ = done_tx.send(());
+    mgr.disconnect();
+}
+
+#[test]
+fn windows_cdp_approver_script_targets_specific_browser_and_unique_dialog() {
+    let s_chrome = build_windows_cdp_approver_script("chrome");
+    assert!(s_chrome.contains("^chrome$"));
+    assert!(s_chrome.contains("Turn off in settings"));
+    assert!(s_chrome.contains("InvokePattern"));
+    assert!(s_chrome.contains("Autoriser"));
+    assert!(s_chrome.contains("ControlType]::Document"));
+    assert!(s_chrome.contains("ConfirmInfoBarWithNormalLabel"));
+    assert!(s_chrome.contains("InfoBarContainerView"));
+    assert!(s_chrome.contains("TIMEOUT:"));
+    assert!(!s_chrome.contains("TreeScope]::Descendants"));
+    let s_auto = build_windows_cdp_approver_script("auto");
+    assert!(s_auto.contains("^(chrome|brave|msedge|vivaldi|chromium)$"));
+}
+
+#[test]
+fn windows_cdp_approver_script_fixes_depth_focus_retry_and_foreground_restore() {
+    let s = build_windows_cdp_approver_script("chrome");
+    // PowerShell comma operator binds tighter than '+': @($ch,$d+1) pushes a 3-element array with $d=0 forever
+    assert!(
+        !s.contains("$ch,$d+1"),
+        "approver script must wrap ($d+1) in parentheses to avoid PowerShell comma precedence bug"
+    );
+    assert!(s.contains("($d+1)"));
+    // Chromium ignores UIA InvokePattern on unfocused RemoteDebuggingDialog unless focused
+    assert!(s.contains("HasKeyboardFocus"));
+    assert!(s.contains("SetFocus()"));
+    // Must save and restore previous foreground window when SetFocus is needed
+    assert!(s.contains("GetForegroundWindow"));
+    assert!(s.contains("SetForegroundWindow"));
+    // Must NOT exit immediately on first Invoke() without verifying the modal closed
+    assert!(
+        !s.contains("$inv.Invoke(); Write-Output ('APPROVED:'+$pn+':'+$bn); exit 0;"),
+        "approver script must verify the modal closed and retry across Chromium input-protection delay"
+    );
+    assert!(s.contains("APPROVED:"));
+}
+
+#[test]
+fn auto_link_watcher_skips_discovery_when_all_wanted_browsers_connected() {
+    let mgr = AiStudioManager::default();
+    let mut prefs = AiStudioPrefs::default();
+    prefs.persistent = true;
+    prefs.browser = "chrome".to_string();
+    prefs.auto_link_browsers = vec!["chrome".to_string()];
+
+    assert!(!mgr.all_wanted_browsers_have_active_slots(&prefs));
+
+    // Insert an active Chrome slot
+    {
+        let mut map = mgr.connections.lock().unwrap();
+        map.insert(
+            "pid:1234".to_string(),
+            BrowserConnSlot {
+                key: "pid:1234".to_string(),
+                family: "chrome".to_string(),
+                cdp_port: 9224,
+                pid: Some(1234),
+                stop: Arc::new(StopSignal::default()),
+                done: Arc::new(Notify::new()),
+                status: Arc::new(Mutex::new(AiStudioStatus {
+                    running: true,
+                    connected: true,
+                    phase: "connected".to_string(),
+                    ..Default::default()
+                })),
+                ctrl_tx: Arc::new(Mutex::new(None)),
+            },
+        );
+    }
+
+    assert!(mgr.all_wanted_browsers_have_active_slots(&prefs));
+
+    // Adding brave to auto_link_browsers means not all wanted browsers are connected
+    prefs.auto_link_browsers.push("brave".to_string());
+    assert!(!mgr.all_wanted_browsers_have_active_slots(&prefs));
+
+    // With empty auto_link_browsers and browser == "auto", never skip discovery
+    prefs.auto_link_browsers.clear();
+    prefs.browser = "auto".to_string();
+    assert!(!mgr.all_wanted_browsers_have_active_slots(&prefs));
+}
+
+#[tokio::test]
+async fn attach_endpoint_slot_prevents_concurrent_duplicate_connections_and_cancels_hanging_handshake() {
+    use std::sync::atomic::AtomicUsize;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = accepts.clone();
+    // Mock server that holds TCP connections open without completing WebSocket handshake
+    let srv = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            held.push(stream);
+        }
+    });
+
+    let mgr = AiStudioManager::default();
+    let ep = CdpEndpoint {
+        browser: "Chrome".to_string(),
+        port,
+        ws_path: "/devtools/browser/hanging".to_string(),
+        source: "test".to_string(),
+        pid: Some(99999),
+        profiles: Vec::new(),
+        window_titles: Vec::new(),
+    };
+
+    let mgr1 = mgr.clone();
+    let ep1 = ep.clone();
+    let h1 = tokio::spawn(async move {
+        mgr1.attach_endpoint_slot(ep1, false, true, false, "chrome".to_string(), None).await
+    });
+
+    // Wait briefly so h1 reserves the slot and starts its handshake
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Second concurrent attach for the exact same endpoint must short-circuit immediately
+    // without opening a second TCP connection (no stacked Chrome approval modal).
+    let r2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        mgr.attach_endpoint_slot(ep.clone(), false, true, false, "chrome".to_string(), None),
+    )
+    .await
+    .expect("second concurrent attach should return immediately");
+    assert!(r2.is_ok());
+    assert_eq!(accepts.load(Ordering::SeqCst), 1, "only one CDP handshake must be attempted");
+
+    // Disconnecting must immediately cancel the hanging handshake via StopSignal
+    mgr.disconnect();
+    let r1 = tokio::time::timeout(Duration::from_secs(3), h1)
+        .await
+        .expect("hanging handshake should abort immediately on disconnect")
+        .unwrap();
+    assert!(r1.is_err());
+    srv.abort();
+}
+
+#[test]
+fn parses_open_browser_windows_and_enriches_cdp_endpoints() {
+    let mut eps = vec![CdpEndpoint {
+        browser: "Chrome".to_string(),
+        port: 9224,
+        ws_path: "/devtools/browser/1".to_string(),
+        source: "DevToolsActivePort".to_string(),
+        pid: Some(18628),
+        profiles: Vec::new(),
+        window_titles: Vec::new(),
+    }];
+    let sample = concat!(
+        "18549292\t18628\tchrome\tWork (Main)\tTarget Chrome - Google Chrome\n",
+        "31723580\t18628\tchrome\tAgent Profile\tGoogle AI Studio - Google Chrome\n",
+        "199160\t18628\tchrome\tGuest\tPipeline Sheets - Google Chrome\n"
+    );
+    let wins = parse_windows_browser_probe_output(sample, &eps);
+    assert_eq!(wins.len(), 3);
+    assert_eq!(wins[0].profile, "Work (Main)");
+    assert_eq!(wins[0].title, "Target Chrome");
+    assert_eq!(wins[0].cdp_port, Some(9224));
+    assert_eq!(wins[1].profile, "Agent Profile");
+    assert_eq!(wins[2].profile, "Guest");
+
+    enrich_endpoints_with_windows(&mut eps, &wins);
+    assert_eq!(eps[0].profiles, vec!["Work (Main)", "Agent Profile", "Guest"]);
+    assert_eq!(eps[0].window_titles.len(), 3);
+
+    let focus_script = build_windows_focus_browser_script(Some(18549292), None, "chrome");
+    assert!(focus_script.contains("18549292"));
+    assert!(focus_script.contains("SetForegroundWindow"));
+}
+
+#[test]
+fn bridge_settings_default_disables_auto_inject() {
+    let def = BridgeSettings::default();
+    assert!(!def.auto_inject);
+    assert_eq!(def.mode, "full_auto");
+    assert_eq!(def.turn_delay_ms, 120);
+}
+
+#[test]
+fn truncate_batch_sections_preserves_small_subresults() {
+    let batch = format!(
+        "===== [1] read_file =====\nSMALL_ONE\n\n===== [2] read_file =====\n{}\n\n===== [3] read_file =====\nSMALL_MID\n\n===== [4] read_file =====\nSMALL_END",
+        "X".repeat(5000)
+    );
+    let out = truncate_batch_sections(&batch, 1600);
+    assert!(out.contains("SMALL_ONE"));
+    assert!(out.contains("SMALL_MID"));
+    assert!(out.contains("SMALL_END"));
+    assert!(out.contains("truncated"));
+    assert!(out.chars().count() < 2000);
+}
+
+#[test]
+fn format_tool_results_xml_scales_single_result_cap_above_36k() {
+    let big = "Y".repeat(50_000);
+    let xml = format_tool_results_xml(&[json!({
+        "ok": true,
+        "tool": "batch_read",
+        "project": "demo",
+        "ms": 42,
+        "text": big
+    })]);
+    assert!(!xml.contains("truncated"), "single 50k result should fit inside 200k dynamic cap");
+    assert!(xml.len() > 50_000);
+}
+
+#[test]
+fn ansi_stripping_line_aware_truncation_and_batch_partial_errors() {
+    let dirty = "\x1b[2J\x1b[38;2;34;139;34mPASSED\x1b[0m 47/47";
+    assert_eq!(strip_ansi_codes(dirty), "PASSED 47/47");
+
+    let mut numbered = String::from("File: big.gd (300 lines)\n\n");
+    for i in 1..=300 {
+        numbered.push_str(&format!("{i:4} | var line_{i} = \"{}\"\n", "x".repeat(40)));
+    }
+    let trunc = truncate_smart(&numbered, 1800);
+    assert!(trunc.contains("~lines "), "expected line range hint, got: {trunc}");
+    assert!(trunc.contains("read_file(offset="));
+
+    let batch_err = "===== [1] edit_file =====\nERROR: old_text not found\n\n===== [2] execute_command =====\nExit code: 105\nFailed\n\n===== [3] git_status =====\n## main";
+    let (se, st) = detect_batch_sub_errors(batch_err);
+    assert_eq!((se, st), (2, 3));
+
+    let xml = format_tool_results_xml(&[json!({
+        "ok": true,
+        "tool": "batch",
+        "project": "demo",
+        "ms": 95,
+        "text": format!("\x1b[31m{batch_err}\x1b[0m"),
+    })]);
+    assert!(xml.contains("status=\"partial_error\""));
+    assert!(xml.contains("errors=\"2/3\""));
+    assert!(!xml.contains('\x1b'));
+}
+
+#[test]
+fn per_tab_mcp_sessions_are_isolated_and_cleaned_up() {
+    let total = Arc::new(AtomicU64::new(0));
+    let mut bridge = LocalMcpBridge::new(total);
+    bridge.update_session_id("tab-A", "local_9001", TabSessionMode::TabDedicated, "sid-A".into());
+    bridge.update_session_id("tab-B", "local_9001", TabSessionMode::TabDedicated, "sid-B".into());
+    assert_eq!(bridge.effective_session_id("tab-A", "local_9001").0, "sid-A");
+    assert_eq!(bridge.effective_session_id("tab-B", "local_9001").0, "sid-B");
+    bridge.cleanup_tab("tab-A");
+    assert_eq!(bridge.effective_session_id("tab-A", "local_9001").0, "");
+    assert_eq!(bridge.effective_session_id("tab-B", "local_9001").0, "sid-B");
+}
+
+#[tokio::test]
+async fn get_state_returns_unchanged_when_known_version_matches() {
+    let total = Arc::new(AtomicU64::new(0));
+    let mut bridge = LocalMcpBridge::new(total);
+    bridge.last_refresh_at = Some(Instant::now());
+    bridge.projects.insert(
+        "local_9999".to_string(),
+        ConnectedProject {
+            id: "local_9999".to_string(),
+            name: "demo".to_string(),
+            folder: "C:/demo".to_string(),
+            port: 9999,
+            url: "http://127.0.0.1:9999/mcp/tok".to_string(),
+            icon_data_url: String::new(),
+            enabled: true,
+            connected: true,
+            session_id: "sid".to_string(),
+            tools: vec![json!({"name": "read_file"})],
+            instructions: String::new(),
+            last_error: String::new(),
+        },
+    );
+    let r1 = bridge.handle_ui_msg(&json!({ "type": "GET_STATE" })).await;
+    let ver = r1["state"]["stateVersion"].as_str().unwrap_or("").to_string();
+    assert!(!ver.is_empty());
+
+    let r2 = bridge
+        .handle_ui_msg(&json!({ "type": "GET_STATE", "knownVersion": ver }))
+        .await;
+    assert_eq!(r2["ok"], true);
+    assert_eq!(r2["unchanged"], true);
+    assert!(r2.get("state").is_none());
+
+    bridge.settings.mode = "manual".to_string();
+    let r3 = bridge
+        .handle_ui_msg(&json!({ "type": "GET_STATE", "knownVersion": ver }))
+        .await;
+    assert_eq!(r3["ok"], true);
+    assert!(r3.get("unchanged").is_none());
+    assert_eq!(r3["state"]["settings"]["mode"], "manual");
+}
+
+#[test]
+fn sanitize_mcp_error_redacts_secret_tokens() {
+    let raw = "error sending request for url (http://127.0.0.1:9502/mcp/99740925071f5c7f6c4b2caa1871091f6081b8ccb58ea462)";
+    let clean = sanitize_mcp_error(raw);
+    assert!(clean.contains("/mcp/[REDACTED]"));
+    assert!(!clean.contains("99740925071f5c7f"));
+}
+
+#[test]
+fn classify_cdp_target_url_recognizes_aistudio_and_gemini_web() {
+    assert_eq!(
+        classify_cdp_target_url("https://aistudio.google.com/prompts/new_chat"),
+        Some(CdpTargetKind::AiStudio)
+    );
+    assert_eq!(
+        classify_cdp_target_url("https://gemini.google.com/app/abc123"),
+        Some(CdpTargetKind::GeminiWeb)
+    );
+    assert_eq!(classify_cdp_target_url("https://example.com"), None);
+}
+
+#[tokio::test]
+async fn cdp_bridge_injects_autocontinue_into_gemini_web_tab() {
+    let listener = TcpListener::bind(format!("{LOOPBACK_HOST}:0")).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
+
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await.unwrap();
+        let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\n\r\n";
+        sock.write_all(resp.as_bytes()).await.unwrap();
+
+        let m1: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+        assert_eq!(m1["method"], "Target.getTargets");
+        let mock_url = format!("https://{GEMINI_WEB_HOST}/app/session-1");
+        write_ws_server_text(
+            &mut sock,
+            &json!({
+                "id": m1["id"],
+                "result": {
+                    "targetInfos": [{
+                        "targetId": "G1",
+                        "type": "page",
+                        "title": "Gemini",
+                        "url": mock_url
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .await;
+
+        let m2: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+        assert_eq!(m2["method"], "Target.attachToTarget");
+        write_ws_server_text(
+            &mut sock,
+            &json!({ "id": m2["id"], "result": { "sessionId": "S-GEM" } }).to_string(),
+        )
+        .await;
+
+        // Expect 7 commands (Page.enable, Runtime.enable, Emulation.setFocusEmulationEnabled, Runtime.addBinding, Page.addScriptToEvaluateOnNewDocument, Runtime.evaluate, Target.setDiscoverTargets)
+        let mut saw_autocontinue = false;
+        let mut saw_binding = false;
+        let mut saw_focus = false;
+        let mut saw_discover = false;
+        for _ in 0..7 {
+            let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            if m["method"] == "Emulation.setFocusEmulationEnabled" && m["params"]["enabled"] == true {
+                saw_focus = true;
+            }
+            if m["method"] == "Runtime.addBinding" && m["params"]["name"] == "__reboundCdpCall" {
+                saw_binding = true;
+            }
+            if m["method"] == "Target.setDiscoverTargets" && m["params"]["discover"] == true {
+                saw_discover = true;
+            }
+            if m["method"] == "Runtime.evaluate" {
+                let expr = m["params"]["expression"].as_str().unwrap_or("");
+                if expr.contains("ReboundAutoContinue") && expr.contains("__reboundCdpSend") && expr.contains("__reboundOnCdpTick") {
+                    saw_autocontinue = true;
+                }
+            }
+        }
+        // Verify unthrottled SLEEP_MS helper works via __reboundCdpCall without blocking
+        write_ws_server_text(
+            &mut sock,
+            &json!({
+                "method": "Runtime.bindingCalled",
+                "sessionId": "S-GEM",
+                "params": {
+                    "name": "__reboundCdpCall",
+                    "payload": json!({ "id": "cdp_sleep", "msg": { "type": "SLEEP_MS", "ms": 10 } }).to_string()
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        let sleep_reply: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+        let sleep_ok = sleep_reply["params"]["expression"]
+            .as_str()
+            .unwrap_or("")
+            .contains("__reboundCdpReply(\"cdp_sleep\"");
+        let _ = done_tx.send(saw_focus && saw_autocontinue && saw_binding && saw_discover && sleep_ok);
+    });
+
+    let mgr = AiStudioManager::default();
+    let st = mgr
+        .start_with_endpoint(
+            CdpEndpoint {
+                browser: "MockChrome".to_string(),
+                port,
+                ws_path: "/devtools/browser/mock".to_string(),
+                source: "test".to_string(),
+                pid: None,
+                profiles: Vec::new(),
+                window_titles: Vec::new(),
+            },
+            false,
+            false,
+            false,
+            "auto".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st["connected"], true);
+    assert_eq!(st["attachedTabs"], 1);
+    assert!(st["tabUrl"].as_str().unwrap_or("").contains(GEMINI_WEB_HOST));
+    let ok = tokio::time::timeout(Duration::from_secs(3), done_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ok, "Gemini Web tab should receive ReboundAutoContinue + __reboundCdpCall ground-truth bridge");
+    mgr.disconnect();
+}
+
+#[tokio::test]
+async fn autocontinue_ground_truth_aggregates_live_dashboard_state() {
+    let l1 = TcpListener::bind(format!("{LOOPBACK_HOST}:0")).await.unwrap();
+    let p1 = l1.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = l1.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = json!({
+                "port": p1,
+                "project": "D:/dev/rebound-mcp",
+                "sessions": [{ "title": "Debug AI Studio Bridge", "client": "Gemini Web" }],
+                "jobs": [{ "id": "job-1", "status": "running" }],
+                "activeCalls": [],
+                "pendingAccessRequests": [],
+                "plan": {
+                    "hasPlan": true,
+                    "totalSteps": 4,
+                    "doneSteps": 2,
+                    "remainingSteps": 2,
+                    "blockedSteps": 0,
+                    "nextStepTitle": "Upload remaining 4 files"
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let l2 = TcpListener::bind(format!("{LOOPBACK_HOST}:0")).await.unwrap();
+    let p2 = l2.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = l2.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = json!({
+                "port": p2,
+                "project": "D:/dev/other-kit",
+                "sessions": [{ "title": "Menage et kit", "client": "Gemini Web" }],
+                "jobs": [],
+                "activeCalls": [{ "id": 9 }],
+                "pendingAccessRequests": [{ "id": "req-1", "kind": "folder", "target": "D:/extra" }],
+                "plan": { "hasPlan": false }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let gt = fetch_autocontinue_ground_truth(
+        &client,
+        vec![
+            (loopback_url(p1, "/api/dashboard"), "tok1".to_string()),
+            (loopback_url(p2, "/api/dashboard"), "tok2".to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(gt["connectedServers"], 2);
+    assert_eq!(gt["runningJobs"], 1);
+    assert_eq!(gt["activeCalls"], 1);
+    assert_eq!(gt["pendingAccessCount"], 1);
+    assert_eq!(gt["pendingAccessSummary"], "folder: D:/extra");
+    assert_eq!(gt["hasPlan"], true);
+    assert_eq!(gt["totalSteps"], 4);
+    assert_eq!(gt["doneSteps"], 2);
+    assert_eq!(gt["remainingSteps"], 2);
+    assert_eq!(gt["nextStepTitle"], "Upload remaining 4 files");
+    let srvs = gt["servers"].as_array().expect("servers array");
+    assert_eq!(srvs.len(), 2);
+    let s1 = srvs.iter().find(|s| s["name"] == "rebound-mcp").expect("rebound-mcp server");
+    let s2 = srvs.iter().find(|s| s["name"] == "other-kit").expect("other-kit server");
+    assert_eq!(s1["nextStepTitle"], "Upload remaining 4 files");
+    assert_eq!(s1["sessionTitles"][0], "Debug AI Studio Bridge");
+    assert_eq!(s2["hasPlan"], false);
+    assert_eq!(s2["nextStepTitle"], "");
+    assert_eq!(s2["sessionTitles"][0], "Menage et kit");
+}
+
+#[test]
+fn repo_context_pack_excludes_secrets_and_prioritizes_key_files() {
+    let base = std::env::temp_dir().join(format!("rebound-ctx-pack-{}", rand::random::<u32>()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("src")).unwrap();
+    fs::write(base.join("AGENTS.md"), "# Agent Rules\nFollow tests.").unwrap();
+    fs::write(base.join("README.md"), "# Demo Project").unwrap();
+    fs::write(base.join("src").join("main.rs"), "fn main() { println!(\"hi\"); }").unwrap();
+    fs::write(base.join(".env"), "API_KEY=SUPER_SECRET_NEVER_LEAK").unwrap();
+
+    let pack = build_repo_context_pack(&base, 32_000).unwrap();
+    assert_eq!(pack["ok"], true);
+    let content = pack["content"].as_str().unwrap();
+    assert!(content.contains("AGENTS.md"));
+    assert!(content.contains("src/main.rs"));
+    assert!(!content.contains("SUPER_SECRET_NEVER_LEAK"));
+    assert!(!content.contains(".env"));
+    assert!(!pack["data"].as_str().unwrap().is_empty());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn multimodal_mcp_extractor_handles_image_audio_video_and_pdf() {
+    let res = json!({
+        "content": [
+            { "type": "text", "text": "Attached media" },
+            { "type": "image", "mimeType": "image/png", "data": "iVBOR" },
+            { "type": "audio", "mimeType": "audio/mpeg", "data": "SUQz" },
+            { "type": "resource", "resource": { "uri": "rebound-media://clip.mp4", "mimeType": "video/mp4", "blob": "AAAA" } },
+            { "type": "resource", "resource": { "uri": "rebound-media://spec.pdf", "mimeType": "application/pdf", "blob": "JVBER" } }
+        ]
+    });
+    let media = extract_mcp_images(&res);
+    assert_eq!(media.len(), 4);
+    assert_eq!(media[0]["mimeType"], "image/png");
+    assert_eq!(media[1]["mimeType"], "audio/mpeg");
+    assert_eq!(media[2]["mimeType"], "video/mp4");
+    assert_eq!(media[2]["kind"], "video");
+    assert_eq!(media[3]["mimeType"], "application/pdf");
+    assert_eq!(media[3]["kind"], "pdf");
+
+    let txt = extract_mcp_text(&res);
+    assert!(txt.contains("[image: image/png"));
+    assert!(txt.contains("[audio: audio/mpeg"));
+    assert!(txt.contains("[media: video/mp4"));
+    assert!(txt.contains("[media: application/pdf"));
+}
+
+#[test]
+fn latest_studio_media_picks_newest_supported_file() {
+    let base = std::env::temp_dir().join(format!("rebound-studio-media-{}", rand::random::<u32>()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    fs::write(base.join("old.png"), b"pngdata").unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    fs::write(base.join("latest.mp4"), b"mp4video").unwrap();
+
+    let out = collect_latest_media_in_dirs(std::slice::from_ref(&base)).unwrap();
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["filename"], "latest.mp4");
+    assert_eq!(out["mimeType"], "video/mp4");
+    assert!(!out["data"].as_str().unwrap().is_empty());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn report_telemetry_updates_status_snapshot() {
+    let total = Arc::new(AtomicU64::new(0));
+    let status = Arc::new(Mutex::new(AiStudioStatus::default()));
+    let mut bridge = LocalMcpBridge::with_controls(
+        total,
+        Some(status.clone()),
+        None,
+        Arc::new(Mutex::new(HashMap::new())),
+    );
+    let r = bridge
+        .handle_ui_msg(&json!({
+            "type": "REPORT_TELEMETRY",
+            "telemetry": {
+                "promptTokens": 12000,
+                "outputTokens": 1500,
+                "thoughtsTokens": 3000,
+                "totalTokens": 16500,
+                "contextWindow": 1048576,
+                "finishReason": "STOP",
+                "model": "gemini-2.5-pro"
+            }
+        }))
+        .await;
+    assert_eq!(r["ok"], true);
+    let st = status.lock().unwrap();
+    assert_eq!(st.telemetry.total_tokens, 16500);
+    assert_eq!(st.telemetry.finish_reason, "STOP");
+    assert_eq!(st.telemetry.model, "gemini-2.5-pro");
+}
+
+#[test]
+fn resolve_project_id_enforces_strict_multi_project_routing_and_tab_session_overrides() {
+    let mut bridge = LocalMcpBridge::new(Arc::new(AtomicU64::new(0)));
+    bridge.projects.insert(
+        "local_9101".to_string(),
+        ConnectedProject {
+            id: "local_9101".to_string(),
+            name: "app".to_string(),
+            folder: "D:/dev/app".to_string(),
+            port: 9101,
+            url: "http://127.0.0.1:9101/mcp/tok".to_string(),
+            icon_data_url: String::new(),
+            enabled: true,
+            connected: true,
+            session_id: "shared-sid-1".to_string(),
+            tools: Vec::new(),
+            instructions: String::new(),
+            last_error: String::new(),
+        },
+    );
+    // Single active project: empty project falls back cleanly
+    assert_eq!(bridge.resolve_project_id("").unwrap().1, "app");
+    // Inverted substring ("my-app" contains "app") must NOT match "app"
+    let inv_err = bridge.resolve_project_id("my-app").unwrap_err();
+    assert!(inv_err.contains("my-app"), "expected unknown project error, got: {inv_err}");
+
+    // Add a second active project: empty project must fail explicitly instead of silently hitting enabled[0]
+    bridge.projects.insert(
+        "local_9102".to_string(),
+        ConnectedProject {
+            id: "local_9102".to_string(),
+            name: "app-admin".to_string(),
+            folder: "D:/dev/app-admin".to_string(),
+            port: 9102,
+            url: "http://127.0.0.1:9102/mcp/tok2".to_string(),
+            icon_data_url: String::new(),
+            enabled: true,
+            connected: true,
+            session_id: "shared-sid-2".to_string(),
+            tools: Vec::new(),
+            instructions: String::new(),
+            last_error: String::new(),
+        },
+    );
+    let multi_err = bridge.resolve_project_id("").unwrap_err();
+    assert!(multi_err.contains("Multiple active projects"), "got: {multi_err}");
+    // Ambiguous partial match ("ap" matches both "app" and "app-admin") must fail
+    let amb_err = bridge.resolve_project_id("ap").unwrap_err();
+    assert!(amb_err.contains("Ambiguous"), "got: {amb_err}");
+    // Exact match ("app") still resolves cleanly even though "app-admin" also contains "app"
+    assert_eq!(bridge.resolve_project_id("app").unwrap().0, "local_9101");
+
+    // Tab-specific Swarm MCP session override isolates worker sessions from shared session
+    bridge
+        .tab_session_overrides
+        .lock()
+        .unwrap()
+        .insert("cdp-worker-1".to_string(), ("local_9101".to_string(), "worker-mcp-sid-1".to_string()));
+    assert_eq!(
+        bridge.effective_session_id("cdp-worker-1", "local_9101"),
+        ("worker-mcp-sid-1".to_string(), TabSessionMode::Override)
+    );
+    assert_eq!(
+        bridge.effective_session_id("cdp-other-tab", "local_9101"),
+        (String::new(), TabSessionMode::TabDedicated)
+    );
+    assert_eq!(
+        bridge.effective_session_id("", "local_9101"),
+        ("shared-sid-1".to_string(), TabSessionMode::Shared)
+    );
+}
+
+#[test]
+fn deduplicate_cdp_endpoints_removes_duplicate_ports_and_pids() {
+    let eps = vec![
+        CdpEndpoint {
+            browser: "Chrome".to_string(),
+            port: 9222,
+            ws_path: "/devtools/browser/1".to_string(),
+            source: "DevToolsActivePort".to_string(),
+            pid: Some(4200),
+            profiles: Vec::new(),
+            window_titles: Vec::new(),
+        },
+        CdpEndpoint {
+            browser: "Chrome".to_string(),
+            port: 9223,
+            ws_path: "/devtools/browser/1-dup-pid".to_string(),
+            source: "http".to_string(),
+            pid: Some(4200),
+            profiles: Vec::new(),
+            window_titles: Vec::new(),
+        },
+        CdpEndpoint {
+            browser: "Brave".to_string(),
+            port: 9224,
+            ws_path: "/devtools/browser/2".to_string(),
+            source: "DevToolsActivePort".to_string(),
+            pid: Some(5300),
+            profiles: Vec::new(),
+            window_titles: Vec::new(),
+        },
+        CdpEndpoint {
+            browser: "Brave".to_string(),
+            port: 9224,
+            ws_path: "/devtools/browser/2-dup-port".to_string(),
+            source: "http".to_string(),
+            pid: Some(5301),
+            profiles: Vec::new(),
+            window_titles: Vec::new(),
+        },
+    ];
+    let deduped = deduplicate_cdp_endpoints(eps);
+    assert_eq!(deduped.len(), 2);
+    assert_eq!(deduped[0].browser, "Chrome");
+    assert_eq!(deduped[1].browser, "Brave");
+    assert_eq!(normalize_browser_family("Brave (AI Studio)"), "brave");
+    let s_brave = build_windows_cdp_approver_script("Brave (AI Studio)");
+    assert!(s_brave.contains("^brave$"));
+    assert!(s_brave.contains("SendKeys"));
+    assert!(s_brave.contains("Allow once"));
+}
+
+#[test]
+fn compact_or_cap_results_text_and_cdp_shim_reliability_guards() {
+    let huge = "line\n".repeat(60_000); // 300k chars
+    let mut results_compact = vec![json!({
+        "ok": true,
+        "tool": "batch_read",
+        "project": "demo",
+        "ms": 42,
+        "text": huge,
+        "error": ""
+    })];
+    let xml = format_tool_results_xml(&results_compact);
+    assert!(xml.contains("<rebound_results>"));
+    compact_or_cap_results_text(&mut results_compact, true);
+    assert_eq!(results_compact[0]["text"].as_str(), Some(""));
+    assert_eq!(results_compact[0]["tool"].as_str(), Some("batch_read"));
+
+    let mut results_full = vec![json!({
+        "ok": true,
+        "tool": "batch_read",
+        "project": "demo",
+        "ms": 42,
+        "text": "line\n".repeat(60_000),
+        "error": ""
+    })];
+    compact_or_cap_results_text(&mut results_full, false);
+    assert!(results_full[0]["text"].as_str().unwrap().chars().count() <= 200_500);
+
+    let shim = build_cdp_rpc_shim();
+    assert!(shim.contains("__reboundCdpFlushPending"));
+    assert!(shim.contains("CDP bridge reply timed out"));
+}
+
+#[test]
+fn bridge_settings_unlimited_turns_presets_and_safe_attachments_work() {
+    let mut bs = BridgeSettings::from_prefs(&AiStudioPrefs::default());
+    assert_eq!(bs.max_consecutive_turns, 25);
+    assert!(bs.virtual_cursor);
+    assert!(bs.auto_submit_seed);
+
+    let patch_val = json!({
+        "maxConsecutiveTurns": 0,
+        "turnDelayMs": 400,
+        "resultBudgetChars": 400000,
+        "contextWarnPct": 50,
+        "contextCriticalPct": 70,
+        "virtualCursor": false,
+        "autoSubmitSeed": true,
+        "customProfiles": [{ "id": "p1", "label": "Fast" }]
+    });
+    bs.apply_patch(patch_val.as_object().unwrap(), false);
+    assert_eq!(bs.max_consecutive_turns, 0);
+    assert_eq!(bs.turn_delay_ms, 400);
+    assert_eq!(bs.result_budget_chars, 400_000);
+    assert_eq!(bs.context_warn_pct, 50);
+    assert_eq!(bs.context_critical_pct, 70);
+    assert!(!bs.virtual_cursor);
+    assert_eq!(bs.custom_profiles.len(), 1);
+
+    let tmp = std::env::temp_dir().join(format!("rebound-att-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(tmp.join("notes.md"), b"# Hello attachment\n").unwrap();
+    fs::write(tmp.join(".env"), b"SECRET=123\n").unwrap();
+
+    let att = read_project_files_for_attachment(
+        &tmp,
+        "demo",
+        &[
+            "notes.md".to_string(),
+            ".env".to_string(),
+            "../escape.txt".to_string(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(att["ok"].as_bool(), Some(true));
+    let items = att["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["filename"].as_str(), Some("notes.md"));
+    assert_eq!(items[0]["mimeType"].as_str(), Some("text/markdown"));
+    let errs = att["errors"].as_array().unwrap();
+    assert_eq!(errs.len(), 2);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn sync_unpacked_extension_writes_all_files_and_is_idempotent() {
+    let tmp = std::env::temp_dir().join(format!("rebound-ext-sync-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let first = sync_unpacked_extension_to(&tmp).unwrap();
+    assert_eq!(first, EMBED_EXTENSION_FILES.len());
+    let manifest_txt = fs::read_to_string(tmp.join("manifest.json")).unwrap();
+    assert!(manifest_txt.contains(crate::config::APP_VERSION));
+    assert!(tmp.join("background.js").is_file());
+    assert!(tmp.join("icon.png").is_file());
+    // Second sync without changes rewrites 0 files
+    let second = sync_unpacked_extension_to(&tmp).unwrap();
+    assert_eq!(second, 0);
+    // Modifying one file causes only that file to be restored
+    fs::write(tmp.join("manifest.json"), b"{}").unwrap();
+    let third = sync_unpacked_extension_to(&tmp).unwrap();
+    assert_eq!(third, 1);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v334_account_prefix_model_urls_cdp_paths_and_media_save_work() {
+    assert_eq!(
+        extract_google_account_prefix("https://aistudio.google.com/u/2/prompts/new_chat"),
+        "/u/2"
+    );
+    assert_eq!(
+        extract_google_account_prefix("https://aistudio.google.com/prompts/new_chat"),
+        ""
+    );
+    assert_eq!(
+        build_aistudio_surface_url("chat", "/u/1", Some("gemini-4-neon")),
+        "https://aistudio.google.com/u/1/prompts/new_chat?model=gemini-4-neon"
+    );
+    assert_eq!(
+        build_aistudio_surface_url("speech", "/u/1", Some("gemini-3.8-flash-tts")),
+        "https://aistudio.google.com/u/1/generate-speech"
+    );
+    assert_eq!(
+        build_aistudio_surface_url("history", "/u/1", None),
+        "https://aistudio.google.com/u/1/library"
+    );
+    assert_eq!(
+        build_aistudio_surface_url("gallery", "/u/1", None),
+        "https://aistudio.google.com/u/1/gallery"
+    );
+    assert_eq!(
+        build_aistudio_surface_url("dashboard", "/u/1", None),
+        "https://aistudio.google.com/u/1/usage"
+    );
+
+    let prefs = AiStudioPrefs::default();
+    assert!(!prefs.dynamic_thinking);
+    assert!(prefs.auto_max_output);
+    assert!(prefs.auto_retry_errors);
+    assert!(prefs.auto_wrap_up_enabled);
+
+    let tmp = std::env::temp_dir().join(format!("rebound-v334-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(tmp.join("report.docx"), b"PK\x03\x04fake-docx").unwrap();
+    fs::write(tmp.join(".env"), b"SECRET=1").unwrap();
+
+    let (abs, errs) = resolve_project_attachment_paths(
+        &tmp,
+        &["report.docx".to_string(), ".env".to_string(), "../bad.txt".to_string()],
+    )
+    .unwrap();
+    assert_eq!(abs.len(), 1);
+    assert!(abs[0].ends_with("report.docx"));
+    assert_eq!(errs.len(), 2);
+
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let saved = save_generated_media_to_project(
+        &tmp,
+        "demo",
+        "aistudio-media",
+        &[json!({
+            "filename": "hero.png",
+            "mimeType": "image/png",
+            "data": png_b64
+        })],
+    )
+    .unwrap();
+    assert_eq!(saved["ok"].as_bool(), Some(true));
+    assert_eq!(saved["count"].as_u64(), Some(1));
+    assert!(saved["changeId"].as_u64().is_some());
+    assert!(tmp.join("aistudio-media").join("hero.png").is_file());
+
+    // Verify undo_change reverts saved AI Studio media cleanly.
+    let change_id = saved["changeId"].as_u64().unwrap();
+    let (undo_entry_id, _, _) =
+        crate::history::undo_change(&tmp, &HashMap::new(), false, true, Some(change_id)).unwrap();
+    assert!(undo_entry_id > change_id);
+    let changes_after = crate::history::load_changes(&tmp).unwrap();
+    assert!(changes_after.iter().any(|c| c.id == change_id && c.undone));
+    assert!(!tmp.join("aistudio-media").join("hero.png").exists());
+
+    // Verify filenames containing literal ".." (not ParentDir) are allowed while project rules block restricted paths.
+    fs::write(tmp.join("v1..v2.png"), b"png").unwrap();
+    fs::create_dir_all(tmp.join("private-vault")).unwrap();
+    fs::write(tmp.join("private-vault").join("secret.txt"), b"classified").unwrap();
+    let rules = crate::config::RulesConfig {
+        blocked_paths: vec!["private-vault/**".into()],
+        read_only_files: vec!["locked/**".into()],
+        ..Default::default()
+    };
+    let (ok_paths, rule_errs) = resolve_project_attachment_paths_with_rules(
+        &tmp,
+        &[
+            "v1..v2.png".to_string(),
+            "private-vault/secret.txt".to_string(),
+            "../escape.txt".to_string(),
+        ],
+        &rules,
+    )
+    .unwrap();
+    assert_eq!(ok_paths.len(), 1);
+    assert!(ok_paths[0].ends_with("v1..v2.png"));
+    assert_eq!(rule_errs.len(), 2);
+
+    let blocked_save = save_generated_media_to_project_with_rules(
+        &tmp,
+        "demo",
+        "locked",
+        &[json!({ "filename": "out.png", "mimeType": "image/png", "data": png_b64 })],
+        &rules,
+    );
+    assert!(blocked_save.is_err());
+    assert!(!tmp.join("locked").exists());
+
+    let _ = fs::remove_dir_all(crate::history::hist_dir(&tmp));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn capture_attachment_helpers_confine_to_captures_dir() {
+    let tmp = std::env::temp_dir().join(format!("rebound-cap-att-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let png_bytes = crate::mcp_hub::decode_base64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    )
+    .unwrap();
+    fs::write(tmp.join("vm_shot_1.png"), &png_bytes).unwrap();
+    fs::write(tmp.join("empty.png"), b"").unwrap();
+    fs::write(tmp.join("notes.txt"), b"not an image").unwrap();
+
+    let (abs, errs) = resolve_capture_attachment_paths_in(
+        &tmp,
+        &[
+            "vm_shot_1.png".to_string(),
+            "../escape.png".to_string(),
+            "notes.txt".to_string(),
+            "empty.png".to_string(),
+        ],
+    );
+    assert_eq!(abs.len(), 1);
+    assert!(abs[0].ends_with("vm_shot_1.png"));
+    assert_eq!(errs.len(), 3);
+
+    let (items, read_errs) = read_capture_files_for_attachment_in(
+        &tmp,
+        &["vm_shot_1.png".to_string(), "../escape.png".to_string()],
+    );
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["filename"].as_str(), Some("vm_shot_1.png"));
+    assert_eq!(items[0]["mimeType"].as_str(), Some("image/png"));
+    assert!(!items[0]["data"].as_str().unwrap_or("").is_empty());
+    assert_eq!(read_errs.len(), 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

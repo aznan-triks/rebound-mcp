@@ -434,3 +434,191 @@ pub fn ensure_startup_entry(enabled: bool) -> &'static str {
         "absent"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_time() -> DateTime<Local> {
+        let naive = NaiveDateTime::parse_from_str("2026-11-24T20:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+        Local.from_local_datetime(&naive).single().unwrap()
+    }
+
+    fn mk_box(t: DateTime<Local>, min_ago: i64) -> BoxState {
+        BoxState {
+            easy_mcp_pid: Some(1),
+            started_at: (t - Duration::minutes(min_ago)).format("%Y-%m-%dT%H:%M:%S").to_string(),
+            dossier: String::new(),
+            synchro: false,
+            moteur: String::new(),
+            custom_cli: String::new(),
+            wsl_distro: String::new(),
+        }
+    }
+
+    fn mk_act(
+        t: DateTime<Local>,
+        call_min_ago: Option<i64>,
+        running_jobs: u64,
+        written_min_ago: Option<i64>,
+    ) -> ActivityState {
+        let w = written_min_ago.unwrap_or_else(|| call_min_ago.unwrap_or(59));
+        ActivityState {
+            pid: 1,
+            last_call: call_min_ago.map(|m| (t - Duration::minutes(m)).to_utc().to_rfc3339()),
+            running_jobs,
+            written_at: (t - Duration::minutes(w)).to_utc().to_rfc3339(),
+        }
+    }
+
+    #[test]
+    fn supervisor_decision_matrix_matches_legacy_spec() {
+        let t = base_time();
+        let cfg = SupervisorSettings {
+            auto_off: true,
+            idle_minutes: 15.0,
+            ..Default::default()
+        };
+
+        // Nothing started -> eteint / rien
+        let d = decide_supervisor(t, "", None, None, true, &cfg, None, None);
+        assert_eq!((d.state, d.action), ("eteint", "rien"));
+
+        // Operation running -> allumage / rien
+        let bs60 = mk_box(t, 60);
+        let act5 = mk_act(t, Some(5), 0, None);
+        let d = decide_supervisor(t, "allumage", Some(&bs60), Some(&act5), true, &cfg, None, None);
+        assert_eq!((d.state, d.action), ("allumage", "rien"));
+
+        // Server not ready yet (1 min) -> wait
+        let bs1 = mk_box(t, 1);
+        let d = decide_supervisor(t, "", Some(&bs1), None, false, &cfg, None, None);
+        assert_eq!(d.action, "rien");
+
+        // Server dead after 10 min -> abandonne / nettoyer
+        let bs10 = mk_box(t, 10);
+        let d = decide_supervisor(t, "", Some(&bs10), None, false, &cfg, None, None);
+        assert_eq!((d.state, d.action), ("abandonne", "nettoyer"));
+
+        // Stale activity file from previous run (reused PID) -> nettoyer
+        let act_old = mk_act(t, None, 0, Some(30));
+        let d = decide_supervisor(t, "", Some(&bs10), Some(&act_old), true, &cfg, None, None);
+        assert_eq!(d.action, "nettoyer");
+
+        // Last call 5 min ago -> ~10 min left
+        let d = decide_supervisor(t, "", Some(&bs60), Some(&act5), true, &cfg, None, None);
+        assert_eq!(d.action, "rien");
+        assert_eq!(d.remaining_minutes.unwrap().round() as i64, 10);
+
+        // 14.5 min idle -> avertir
+        let act_14_5 = ActivityState {
+            pid: 1,
+            last_call: Some((t - Duration::seconds(14 * 60 + 30)).to_utc().to_rfc3339()),
+            running_jobs: 0,
+            written_at: (t - Duration::seconds(14 * 60 + 30)).to_utc().to_rfc3339(),
+        };
+        let d = decide_supervisor(t, "", Some(&bs60), Some(&act_14_5), true, &cfg, None, None);
+        assert_eq!(d.action, "avertir");
+
+        // Timeout passed and warned 1 min ago -> eteindre
+        let act16 = mk_act(t, Some(16), 0, None);
+        let d = decide_supervisor(
+            t,
+            "",
+            Some(&bs60),
+            Some(&act16),
+            true,
+            &cfg,
+            None,
+            Some(t - Duration::minutes(1)),
+        );
+        assert_eq!(d.action, "eteindre");
+
+        // Warned 20 s ago -> keep waiting
+        let d = decide_supervisor(
+            t,
+            "",
+            Some(&bs60),
+            Some(&act16),
+            true,
+            &cfg,
+            None,
+            Some(t - Duration::seconds(20)),
+        );
+        assert_eq!(d.action, "rien");
+
+        // Warning older than last activity -> warn again
+        let d = decide_supervisor(
+            t,
+            "",
+            Some(&bs60),
+            Some(&act16),
+            true,
+            &cfg,
+            None,
+            Some(t - Duration::minutes(30)),
+        );
+        assert_eq!(d.action, "avertir");
+
+        // Running job with fresh activity file -> rien, ~15 min left
+        let act_job_fresh = mk_act(t, Some(40), 1, Some(1));
+        let d = decide_supervisor(t, "", Some(&bs60), Some(&act_job_fresh), true, &cfg, None, None);
+        assert_eq!(d.action, "rien");
+        assert!(d.remaining_minutes.unwrap() >= 14.9);
+
+        // Running job with stale activity file (10 min) -> avertir
+        let act_job_stale = mk_act(t, Some(40), 1, Some(10));
+        let d = decide_supervisor(t, "", Some(&bs60), Some(&act_job_stale), true, &cfg, None, None);
+        assert_eq!(d.action, "avertir");
+
+        // Auto-shutdown disabled -> rien
+        let cfg_off = SupervisorSettings {
+            auto_off: false,
+            idle_minutes: 15.0,
+            ..Default::default()
+        };
+        let act40 = mk_act(t, Some(40), 0, None);
+        let d = decide_supervisor(t, "", Some(&bs60), Some(&act40), true, &cfg_off, None, None);
+        assert_eq!(d.action, "rien");
+
+        // Keep running active -> rien; expired -> avertir
+        let d = decide_supervisor(
+            t,
+            "",
+            Some(&bs60),
+            Some(&act40),
+            true,
+            &cfg,
+            Some(t + Duration::minutes(30)),
+            None,
+        );
+        assert_eq!(d.action, "rien");
+        let d = decide_supervisor(
+            t,
+            "",
+            Some(&bs60),
+            Some(&act40),
+            true,
+            &cfg,
+            Some(t - Duration::minutes(1)),
+            None,
+        );
+        assert_eq!(d.action, "avertir");
+
+        // No calls yet: counts from startup time (3 min ago -> 12 min left)
+        let bs3 = mk_box(t, 3);
+        let act_no_call = mk_act(t, None, 0, Some(2));
+        let d = decide_supervisor(t, "", Some(&bs3), Some(&act_no_call), true, &cfg, None, None);
+        assert_eq!(d.action, "rien");
+        assert_eq!(d.remaining_minutes.unwrap().round() as i64, 12);
+    }
+
+    #[test]
+    fn parse_local_datetime_handles_utc_and_naive() {
+        let u = parse_local_datetime("2026-11-24T19:00:00.000Z").expect("RFC3339 UTC");
+        assert_eq!(u.to_utc().to_rfc3339(), "2026-11-24T19:00:00+00:00");
+        let l = parse_local_datetime("2026-11-24T19:00:00").expect("naive local");
+        assert_eq!(l.format("%Y-%m-%dT%H:%M:%S").to_string(), "2026-11-24T19:00:00");
+        assert!(parse_local_datetime("   ").is_none());
+    }
+}

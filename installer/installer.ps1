@@ -834,17 +834,6 @@ if (-not $Verifier) {
     $l.IconLocation = if (Test-Path $icoPath) { $icoPath } else { $InstalledNative }
     $l.Save()
     Ok (Get-Texte 'inst.s9.ok_native')
-  } elseif (Get-Command pwsh -ErrorAction SilentlyContinue) {
-    $pw = (Get-Command pwsh).Source
-    $l.TargetPath = $pw
-    $l.Arguments = "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$(Join-Path $App 'interface\serveur.ps1')`""
-    $l.WorkingDirectory = Join-Path $App 'interface'
-    if (Test-Path $icoPath) { $l.IconLocation = $icoPath }
-    $l.Save()
-    . (Join-Path $App 'superviseur\logique.ps1')
-    [void](Set-DemarrageWindows $true)
-    Start-Process $pw -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $App 'superviseur\superviseur.ps1')`""
-    Ok (Get-Texte 'inst.s9.ok')
   } else {
     Attention (Get-Texte 'inst.detect.pwsh_missing')
   }

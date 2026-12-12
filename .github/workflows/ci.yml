@@ -49,29 +49,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - name: Layer & language checks
-        run: |
-          node test-couches.js
-          node test-langue.js
-      - name: Node.js security & functional tests
-        run: |
-          node test-durci.js
-          node test-historique.js
-          node test-git-lecture.js
-          node test-multi.js
-          node test-batch.js
-          node test-correctifs.js
-          node test-scene.js
-          node test-aistudio-bridge.js
-      - name: Build & test Rust binary (Linux)
+      - name: Build & test Rust binary and integration suites (Linux)
         run: |
           cargo build --release --manifest-path rust/Cargo.toml
           cargo test --release --manifest-path rust/Cargo.toml
-      - name: E2E Rust & multi-session tests (Linux)
+      - name: Browser UI & extension JS tests
         run: |
-          node test-rust.js
-          node test-compat-agents.js
-          node test-multisession.js
+          node test-scene.js
+          node test-aistudio-bridge.js
       - name: Verify native Linux bwrap check command
         run: |
           ./rust/target/release/easy-mcp sandbox check-bwrap || true
@@ -90,29 +75,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - name: Layer & language checks
-        run: |
-          node test-couches.js
-          node test-langue.js
-      - name: Node.js security & functional tests
-        run: |
-          node test-durci.js
-          node test-historique.js
-          node test-git-lecture.js
-          node test-multi.js
-          node test-batch.js
-          node test-correctifs.js
-          node test-scene.js
-          node test-aistudio-bridge.js
-      - name: Build & test Rust binary (macOS)
+      - name: Build & test Rust binary and integration suites (macOS)
         run: |
           cargo build --release --manifest-path rust/Cargo.toml
           cargo test --release --manifest-path rust/Cargo.toml
-      - name: E2E Rust & multi-session tests (macOS)
+      - name: Browser UI & extension JS tests
         run: |
-          node test-rust.js
-          node test-compat-agents.js
-          node test-multisession.js
+          node test-scene.js
+          node test-aistudio-bridge.js
 
   windows:
     name: Windows (x64)
@@ -128,26 +98,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - name: Layer & language checks
-        run: |
-          node test-couches.js
-          node test-langue.js
-      - name: Node.js security & functional tests
-        run: |
-          node test-durci.js
-          node test-historique.js
-          node test-git-lecture.js
-          node test-multi.js
-          node test-batch.js
-          node test-correctifs.js
-          node test-scene.js
-          node test-aistudio-bridge.js
-      - name: Build & test Rust binary (Windows)
+      - name: Build & test Rust binary and integration suites (Windows)
         run: |
           cargo build --release --manifest-path rust/Cargo.toml
           cargo test --release --manifest-path rust/Cargo.toml
-      - name: E2E Rust & multi-session tests (Windows)
+      - name: Browser UI & extension JS tests
         run: |
-          node test-rust.js
-          node test-compat-agents.js
-          node test-multisession.js
+          node test-scene.js
+          node test-aistudio-bridge.js

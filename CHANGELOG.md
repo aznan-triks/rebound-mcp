@@ -3,6 +3,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.37.0] - 2026-12-12 — 100% Canonical Rust Runtime & Test Suites, Zero Linux libxdo Dependency, Gemini Web Draft Fix & Modular Cleanup
+
+### Changed & Fixed
+
+**Plain** :
+- **100% canonical Rust runtime**: retired the legacy Node.js server (`server.js`, `easy-mcp.js`, `package.json`) and duplicate PowerShell server/supervisor scripts in favor of the single compiled Rust binary, with all static guards and end-to-end server suites running natively via `cargo test`.
+- **Clean Linux binaries with zero `libxdo` dependency**: dropped the unused `libxdo.so.3` dynamic link from `tray-icon` on Linux and added an `ldd` release guard so Linux builds run out of the box on minimal distributions.
+- **No more false `Draft` pauses on Gemini Web**: Auto-Continue now ignores empty Angular attachment shells, residual `<input type="file">` elements from previous turns, and tiny SVG icons so it no longer freezes when your composer is actually empty.
+- **Cleaner modular codebase**: split `aistudio.rs` and `ui.rs` into focused submodules (`prefs`, `windows_cdp`, `updates`, `permanents`, `tests`), excluded linked Git worktrees from `find_files`/`search_files`, and clarified multi-repo Git error messages.
+
+**Technical** :
+- `rust/tests/{common/mod.rs,repo_guards.rs,mcp_core.rs,mcp_security_git.rs,scene_server.rs,mcp_icons_and_stress.rs,ui_server.rs,harness_and_worktrees.rs}`, `rust/src/supervisor.rs`: migrated all architecture/i18n/version static guards and E2E/unit server tests to `cargo test`; switched CI, `publish.json`, and local rebuild scripts to Rust-only server execution (keeping Node.js strictly for browser JS tests `test-scene.js` and `test-aistudio-bridge.js`).
+- `rust/Cargo.toml`, `rust/Cargo.lock`, `.github/workflows/{ci,release}.yml`: switched to `tray-icon = { version = "0.21", default-features = false }`, removed `libxdo-dev` from CI/release workflows, and added an `ldd` check in `release.yml`.
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: hardened `hasComposerAttachment()` to ignore zero-height/empty Angular shells, stale `<input type="file">` nodes, and `<24px` SVG icons.
+- `rust/src/aistudio/{prefs,windows_cdp,tests}.rs`, `rust/src/ui/{updates,permanents,tests}.rs`, `rust/src/tools.rs`: extracted focused submodules from `aistudio.rs` and `ui.rs`, excluded linked Git worktrees in `find_files`/`search_files`, and improved `resolve_git_repo` multi-repo error messages.
+
 ## [3.36.0] - 2026-12-12 — Reliable Windows CDP Auto-Approver, Gemini Web Draft/Double-Send Guard, Autonomous Worktrees & Zero-Shift Studio UI
 
 ### Added & Fixed

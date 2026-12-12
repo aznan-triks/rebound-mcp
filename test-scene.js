@@ -48,81 +48,12 @@ ok('preview: shallowest index.html chosen', choisirEntree(['docs/a.html', 'web/i
   const fallback = choisirFilm(m => !m.includes('mp4') && !m.includes('h264'), false, 1280, 720);
   ok('recording: no MP4/H264 falls back to VP8 in webm', fallback.ext === 'webm' && fallback.type.includes('vp8'), JSON.stringify(fallback)); }
 
-// ---- server ----
-const SERVER = path.join(__dirname, 'server.js');
-const TOKEN = 'e'.repeat(48);
-const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-scene-'));
-const home = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-home-'));
-fs.writeFileSync(path.join(proj, 'a.lua'), 'local life = 100\nlocal speed = 16\nreturn life\n');
-fs.writeFileSync(path.join(proj, '.env'), 'KEY=must-not-leak\n');
-let srv = null, log = '', PORT = 0;
-let id = 0;
-async function call(name, args) {
-  const r = await fetch(`http://127.0.0.1:${PORT}/mcp/${TOKEN}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }) });
-  return JSON.parse((await r.text()).match(/\{[\s\S]*\}/)[0]).result.content[0].text;
+// ---- frontend JS syntax check (server & preview tests migrated to rust/tests/scene_server.rs) ----
+{
+  const { spawnSync } = require('child_process');
+  const chkApp = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'app.js')], { encoding: 'utf8' });
+  const chkScene = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'scene-logique.js')], { encoding: 'utf8' });
+  ok('interface/app.js & scene-logique.js valid JS syntax', chkApp.status === 0 && chkScene.status === 0, chkApp.stderr || chkScene.stderr);
 }
-(async () => {
-  PORT = await freePort();
-  const childEnv = { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', EASY_MCP_ENABLE_SHELL: '1', HOME: home, USERPROFILE: home, LOCALAPPDATA: home };
-  delete childEnv.REBOUND_MCP_HOME;
-  delete childEnv.EASY_MCP_HOME;
-  srv = spawn(process.execPath, [SERVER, proj, '--port', String(PORT), '--no-open'], {
-    env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
-  srv.stdout.on('data', d => log += d); srv.stderr.on('data', d => log += d);
-  const admPath = path.join(home, '.easy-mcp', `admin-${PORT}.json`);
-  for (let i = 0; i < 100 && (!log.includes(String(PORT)) || !fs.existsSync(admPath)); i++) await new Promise(r => setTimeout(r, 40));
-  const adm = JSON.parse(fs.readFileSync(admPath, 'utf8')).admin;
-  const scene = q => fetch(`http://127.0.0.1:${PORT}/api/scene?${q}`, { headers: { 'X-Easy-Mcp-Admin': adm } }).then(r => r.json());
-  let s = await scene('depuis=0&arbre=1');
-  ok('project tree, excluding secret files', s.arbre.includes('a.lua') && !s.arbre.some(f => f.includes('.env')), JSON.stringify(s.arbre));
-  const depart = s.seq;
-  await call('read_file', { path: './a.lua' });
-  await call('edit_file', { path: 'a.lua', old_text: 'speed = 16', new_text: 'speed = 24' });
-  await call('write_file', { path: 'src/new.lua', content: 'print("hi")\n' });
-  await call('write_file', { path: '.env', content: 'KEY=other\n' }).catch(() => {});
-  await call('delete_path', { path: 'src/new.lua' });
-  s = await scene('depuis=' + depart);
-  const ev = s.evenements;
-  ok('read: normalized path', ev.some(e => e.type === 'lu' && e.chemin === 'a.lua'), JSON.stringify(ev));
-  const ed = ev.find(e => e.type === 'ecrit' && e.outil === 'edit_file');
-  ok('edit: full before and after', ed && ed.avant.includes('speed = 16') && ed.apres.includes('speed = 24') && ed.existe, JSON.stringify(ed));
-  const cree = ev.find(e => e.type === 'ecrit' && e.chemin === 'src/new.lua' && e.existe);
-  ok('create: before null, after present', cree && cree.avant === null && cree.apres === 'print("hi")\n', JSON.stringify(cree));
-  ok('delete: existe false, before kept', ev.some(e => e.type === 'ecrit' && e.chemin === 'src/new.lua' && !e.existe && e.avant), JSON.stringify(ev));
-  ok('secret file: content never in scene', !JSON.stringify(ev).includes('KEY='), JSON.stringify(ev));
-  ok('depuis: nothing new after latest seq', (await scene('depuis=' + s.seq)).evenements.length === 0);
-  await call('execute_command', { command: 'echo line1&& echo line2' });
-  const cmd = (await scene('depuis=' + s.seq)).evenements.find(e => e.type === 'cmd');
-  ok('command: text and output', cmd && cmd.commande.startsWith('echo') && /line1[\s\S]*line2/.test(cmd.sortie) && cmd.ok, JSON.stringify(cmd));
-  { // site preview: separate local server
-    fs.writeFileSync(path.join(proj, 'index.html'), '<h1>Hi</h1>');
-    const base = (await scene('depuis=0')).apercu;
-    ok('preview: secret local URL on another port', /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\/$/.test(base) && !base.includes(`:${PORT}/`), base);
-    const get = (u, host) => new Promise(r => { const x = new URL(u); http.get({ host: '127.0.0.1', port: x.port, path: x.pathname, headers: host ? { Host: host } : {} }, s => { let b = ''; s.on('data', d => b += d); s.on('end', () => r({ code: s.statusCode, b, type: s.headers['content-type'] })); }); });
-    let r = await get(base + 'index.html'); ok('preview: page served', r.code === 200 && r.b === '<h1>Hi</h1>' && /text\/html/.test(r.type), JSON.stringify(r));
-    r = await get(base); ok('preview: folder -> index.html', r.code === 200 && r.b.includes('Hi'));
-    ok('preview: secret file refused', (await get(base + '.env')).code === 404);
-    ok('preview: folder escape refused', (await get(base + '..%2F..%2Fwindows%2Fwin.ini')).code === 404);
-    ok('preview: wrong secret refused', (await get(base.replace(/[0-9a-f]{32}/, '0'.repeat(32)) + 'index.html')).code === 404);
-    ok('preview: foreign Host header refused (rebinding)', (await get(base + 'index.html', 'evil.example:80')).code === 404);
-  }
-  const refus = await fetch(`http://127.0.0.1:${PORT}/api/scene?depuis=0`);
-  ok(`api/scene refused without secret (HTTP ${refus.status})`, refus.status === 401 || refus.status === 403);
-  { // frontend JS syntax check (without coupling to internal function names or DOM IDs)
-    const { spawnSync } = require('child_process');
-    const chkApp = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'app.js')], { encoding: 'utf8' });
-    const chkScene = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'scene-logique.js')], { encoding: 'utf8' });
-    ok('interface/app.js & scene-logique.js valid JS syntax', chkApp.status === 0 && chkScene.status === 0, chkApp.stderr || chkScene.stderr);
-  }
-  await new Promise(resolve => {
-    if (srv.exitCode !== null) return resolve();
-    srv.once('exit', resolve);
-    try { srv.kill(); } catch {}
-    setTimeout(() => { try { srv.kill('SIGKILL'); } catch {} resolve(); }, 1500);
-  });
-  console.log(res.join('\n'));
-  try { fs.rmSync(proj, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
-  try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
-  process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
-})().catch(e => { console.log(res.join('\n')); console.log('ERROR', e, '\nLOG:', log); if (srv) srv.kill(); process.exit(2); });
+console.log(res.join('\n'));
+process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);

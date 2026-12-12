@@ -728,74 +728,7 @@ function freePort() {
     JSON.stringify({ formattedLen: formatted.length, formattedBatchLen: formattedBatch.length, ansiClean, subStats })
   );
 
-  // 6. Live security & extension-origin check against Node server.js
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rebound-aistudio-node-'));
-  const port = await freePort();
-  const tok = 'aistudio_test_token_1234567890abcdef';
-  const srv = spawn(process.execPath, [path.join(ROOT, 'server.js'), tmpDir, '--port', String(port)], {
-    env: {
-      ...process.env,
-      EASY_MCP_TOKEN: tok,
-      EASY_MCP_TUNNEL: 'none',
-      EASY_MCP_DISABLE_SHELL: '1',
-      HOME: tmpDir,
-      USERPROFILE: tmpDir,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let srvLog = '';
-  srv.stdout.on('data', d => (srvLog += d));
-  srv.stderr.on('data', d => (srvLog += d));
-  for (let i = 0; i < 60; i++) {
-    try {
-      const probe = await fetch(`${LOOPBACK}:${port}/`);
-      if (probe.status) break;
-    } catch {}
-    await new Promise(r => setTimeout(r, 80));
-  }
-
-  try {
-    const base = `${LOOPBACK}:${port}`;
-    const extInit = await fetch(`${base}/mcp/${tok}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/event-stream',
-        Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop',
-        'Sec-Fetch-Site': 'cross-site',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Google AI Studio', version: '1.0.0' } },
-      }),
-    });
-    const webBlocked = await fetch(`${base}/mcp/${tok}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Origin: 'https://evil.example',
-        'Sec-Fetch-Site': 'cross-site',
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
-    });
-    const adminBlocked = await fetch(`${base}/api/shutdown`, {
-      method: 'POST',
-      headers: {
-        Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop',
-        'Sec-Fetch-Site': 'cross-site',
-      },
-    });
-    ok(
-      'Node server.js allows chrome-extension:// on /mcp while blocking cross-site web origins and admin routes',
-      extInit.status === 200 && webBlocked.status === 403 && adminBlocked.status === 403,
-      JSON.stringify({ extInit: extInit.status, webBlocked: webBlocked.status, adminBlocked: adminBlocked.status })
-    );
-  } finally {
-    srv.kill();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+  // 6. Live extension-origin security check moved to Rust integration suite (`rust/tests/mcp_core.rs`).
 
   // 3.26.0: Auto-Continue smart wait ([REBOUND_WAIT:Ns], async cues, progressive backoff, pill countdown)
   {
@@ -1921,15 +1854,32 @@ function freePort() {
       const detectedAttach = typeof gemini.hasComposerAttachment === 'function' && gemini.hasComposerAttachment(docWithAttach);
       const blockedSubmit = await gemini.submitPrompt(docWithAttach, 'Continue (relance auto #1)', { allowNonEmpty: true });
 
-      // Case 1b: Permanent "+" add-attachment button in composer must NOT trigger a false positive in hasComposerAttachment
+      // Case 1b: Permanent "+" add-attachment button, empty Angular file-preview shells (600x0 or empty 600x24),
+      // stale <input type="file"> from a previous turn, and inline SVG/tiny icons must NOT trigger Draft false positives
       const addAttachBtn = mkNode('button', {
         className: 'upload-card-button',
         attrs: { 'data-test-id': 'add-attachment-button', 'aria-label': 'Add files' },
       });
+      const collapsedPreview = mkNode('uploader-file-preview', { className: 'file-preview-container', text: '' });
+      collapsedPreview.getBoundingClientRect = () => ({ left: 10, top: 10, width: 600, height: 0 });
+      const emptyBoxPreview = mkNode('div', { className: 'file-preview-wrapper', text: '   ' });
+      emptyBoxPreview.getBoundingClientRect = () => ({ left: 10, top: 10, width: 600, height: 24 });
+      const staleFileInput = mkNode('input', { attrs: { type: 'file' } });
+      staleFileInput.files = [{ name: 'already-sent.png' }];
+      const svgIconImg = mkNode('img', { src: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' });
+      const tinyIconImg = mkNode('img', { src: 'data:image/png;base64,AAAA' });
+      tinyIconImg.getBoundingClientRect = () => ({ left: 10, top: 10, width: 16, height: 16 });
       const composerAreaAddBtnOnly = mkNode('div', {
         className: 'input-area-container',
         matches: sel => sel.includes('input-area-container'),
-        qsa: sel => (sel.includes('[data-test-id*="attachment" i]') ? [addAttachBtn] : []),
+        qsa: sel => {
+          if (sel.includes('[data-test-id*="attachment" i]')) return [addAttachBtn];
+          if (sel === 'uploader-file-preview') return [collapsedPreview];
+          if (sel === '[class*="file-preview"]') return [collapsedPreview, emptyBoxPreview];
+          if (sel === 'input[type="file"]') return [staleFileInput];
+          if (sel === 'img[src^="data:image/"]') return [svgIconImg, tinyIconImg];
+          return [];
+        },
       });
       const composerAddBtnOnly = mkNode('div', {
         editable: true,

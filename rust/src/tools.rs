@@ -1582,6 +1582,12 @@ fn is_ignored_dir_name(name: &str) -> bool {
     ) || low.starts_with(".venv")
 }
 
+fn is_linked_git_worktree_dir(entry: &ignore::DirEntry) -> bool {
+    entry.depth() > 0
+        && entry.file_type().is_some_and(|ft| ft.is_dir())
+        && entry.path().join(".git").is_file()
+}
+
 async fn run_pre_tool_hook(
     rules: &RulesConfig,
     tool_name: &str,
@@ -2520,7 +2526,7 @@ async fn execute_single_tool(
                 .git_ignore(true)
                 .filter_entry(|e| {
                     let n = e.file_name().to_string_lossy();
-                    !is_ignored_dir_name(&n)
+                    !is_ignored_dir_name(&n) && !is_linked_git_worktree_dir(e)
                 })
                 .build();
 
@@ -2587,7 +2593,7 @@ async fn execute_single_tool(
                 .git_ignore(true)
                 .filter_entry(|e| {
                     let n = e.file_name().to_string_lossy();
-                    !is_ignored_dir_name(&n)
+                    !is_ignored_dir_name(&n) && !is_linked_git_worktree_dir(e)
                 })
                 .build();
 
@@ -3775,6 +3781,14 @@ fn resolve_git_repo(root: &Path, repo: Option<&str>, skip_jail: bool) -> Result<
     let repos = find_git_repos(root);
     if repos.len() == 1 {
         return Ok(root.join(&repos[0]));
+    }
+    if repos.len() > 1 {
+        let list = repos
+            .iter()
+            .map(|r| format!("\"{r}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("Multiple Git repositories found ({list}); pass repo parameter to select one.");
     }
     Ok(root.to_path_buf())
 }

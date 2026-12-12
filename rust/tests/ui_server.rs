@@ -1,0 +1,465 @@
+//! E2E integration tests for `easy-mcp ui --no-browser` migrated from `test-rust.js` section 6.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use reqwest::Client;
+use serde_json::{json, Value};
+
+use common::{easy_mcp_bin, free_port, ServerOptions, TempDir, TestServer};
+
+struct TestUiServer {
+    child: Child,
+    url: String,
+    base_url: String,
+    token: String,
+    client: Client,
+}
+
+impl TestUiServer {
+    fn start(home: &Path) -> Self {
+        let mut cmd = Command::new(easy_mcp_bin());
+        cmd.args(["ui", "--no-browser"])
+            .env_remove("REBOUND_MCP_HOME")
+            .env_remove("EASY_MCP_HOME")
+            .env_remove("REBOUND_MCP_DEBUG")
+            .env_remove("EASY_MCP_DEBUG")
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_DATA_HOME", home)
+            .env("LOCALAPPDATA", home)
+            .env("EASY_MCP_NO_TS_BOUNCE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = cmd.spawn().expect("failed to spawn easy-mcp ui");
+        let stdout = child.stdout.take().expect("missing UI stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .expect("failed to read UI server URL from stdout");
+        let url = line.trim().to_string();
+        assert!(
+            url.starts_with("http://127.0.0.1:"),
+            "unexpected UI stdout URL: {url}"
+        );
+        let parsed = url::Url::parse(&url).expect("invalid UI URL");
+        let token = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "t")
+            .map(|(_, v)| v.to_string())
+            .expect("missing ?t= token in UI URL");
+        let base_url = format!(
+            "{}://{}:{}",
+            parsed.scheme(),
+            parsed.host_str().unwrap(),
+            parsed.port().unwrap()
+        );
+        let client = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+
+        Self {
+            child,
+            url,
+            base_url,
+            token,
+            client,
+        }
+    }
+
+    async fn get_json(&self, path: &str) -> Value {
+        self.client
+            .get(format!("{}{path}", self.base_url))
+            .header("X-Token", &self.token)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("GET {path} failed: {e}"))
+            .json()
+            .await
+            .unwrap_or_else(|e| panic!("invalid JSON from GET {path}: {e}"))
+    }
+
+    async fn post_json(&self, path: &str, body: Value) -> Value {
+        self.client
+            .post(format!("{}{path}", self.base_url))
+            .header("X-Token", &self.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("POST {path} failed: {e}"))
+            .json()
+            .await
+            .unwrap_or_else(|e| panic!("invalid JSON from POST {path}: {e}"))
+    }
+}
+
+impl Drop for TestUiServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tokio::test]
+async fn ui_server_core_settings_ide_mode_and_permanent_folders() {
+    let proj = TempDir::new("easymcp-ui-proj");
+    proj.write("hello.txt", "hello\n");
+    proj.write("proj-private-note.txt", "top-private\n");
+
+    let srv = TestServer::start_with("ui-mcp", proj, ServerOptions::default()).await;
+    let init = srv
+        .rpc(
+            "initialize",
+            json!({ "protocolVersion": "2025-11-25", "clientInfo": { "name": "UiTester" } }),
+            None,
+        )
+        .await;
+    let sid = init.session_id.expect("missing session id");
+
+    let ui = TestUiServer::start(&srv.home.path);
+
+    // 1. HTML + Favicon + auth gates + headless show-window
+    let html_resp = ui.client.get(format!("{}/", ui.base_url)).send().await.unwrap();
+    assert_eq!(html_resp.status().as_u16(), 200);
+    let html_txt = html_resp.text().await.unwrap();
+    assert!(html_txt.contains("<title>rebound-mcp</title>"));
+
+    let fav_resp = ui
+        .client
+        .get(format!("{}/favicon.ico", ui.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fav_resp.status().as_u16(), 200);
+    let fav_bytes = fav_resp.bytes().await.unwrap();
+    assert!(fav_bytes.len() > 64 && &fav_bytes[..4] == &[0, 0, 1, 0]);
+
+    assert_eq!(
+        ui.client
+            .get(format!("{}/api/etat", ui.base_url))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        ui.client
+            .post(format!("{}/api/show-window", ui.base_url))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    let show_win = ui.post_json("/api/show-window", json!({})).await;
+    assert_eq!(show_win["ok"], Value::Bool(true));
+    assert_eq!(show_win["native"], Value::Bool(false));
+
+    // 2. Single-instance check: second `ui --no-browser` reuses existing UI server
+    let second = Command::new(easy_mcp_bin())
+        .args(["ui", "--no-browser"])
+        .env("HOME", &srv.home.path)
+        .env("USERPROFILE", &srv.home.path)
+        .env("XDG_DATA_HOME", &srv.home.path)
+        .env("LOCALAPPDATA", &srv.home.path)
+        .output()
+        .expect("failed to run second ui instance");
+    assert!(second.status.success());
+    assert_eq!(String::from_utf8_lossy(&second.stdout).trim(), ui.url);
+
+    // 3. /api/config schema & settings toggles
+    let cfg = ui.get_json("/api/config").await;
+    let champs = cfg["champs"].as_array().expect("missing champs");
+    let keys: Vec<&str> = champs.iter().filter_map(|c| c["k"].as_str()).collect();
+    let uniq: BTreeSet<&str> = keys.iter().copied().collect();
+    assert!(keys.len() >= 40, "expected >= 40 config fields, got {}", keys.len());
+    assert_eq!(uniq.len(), keys.len(), "duplicate keys in /api/config");
+    assert!(champs.iter().all(|c| {
+        c["libelle"]
+            .as_str()
+            .is_some_and(|l| !l.is_empty() && !l.starts_with("cfg."))
+    }));
+    assert!(cfg["themes"].is_array());
+
+    for (key, v1, v2) in [
+        ("easy:ui.trayIcon", "False", "True"),
+        ("easy:tailscaleRefreshOnLaunch", "False", "True"),
+        ("easy:autoCleanDeadRootFunnel", "True", "False"),
+    ] {
+        assert_eq!(ui.post_json("/api/reglages", json!({ key: v1 })).await["ok"], Value::Bool(true));
+        let c1 = ui.get_json("/api/config").await;
+        let got1 = c1["champs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["k"] == key)
+            .and_then(|c| c["valeur"].as_str());
+        assert_eq!(got1, Some(v1), "toggle {key} -> {v1}");
+        assert_eq!(ui.post_json("/api/reglages", json!({ key: v2 })).await["ok"], Value::Bool(true));
+    }
+
+    assert_eq!(
+        ui.post_json("/api/reglages", json!({ "easy:rules.instructionsFile": "AGENTS.md" })).await["ok"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        ui.post_json("/api/reglages", json!({ "easy:rules.instructionsFile": "" })).await["ok"],
+        Value::Bool(true)
+    );
+
+    // 4. Dynamic external folders & live MCP hot-reload
+    let ext1 = TempDir::new("easymcp-ext1");
+    let ext2 = TempDir::new("easymcp-ext2");
+    ext1.write("hot.txt", "hot-reloaded-ok");
+    let save_ok = ui
+        .post_json(
+            "/api/reglages",
+            json!({
+                "easy:lecture": json!({
+                    "docs": ext1.path.to_string_lossy(),
+                    "shared_notes": ext2.path.to_string_lossy()
+                }).to_string()
+            }),
+        )
+        .await;
+    assert_eq!(save_ok["ok"], Value::Bool(true));
+    let save_bad = ui
+        .post_json(
+            "/api/reglages",
+            json!({
+                "easy:lecture": json!({ "bad alias!": ext1.path.to_string_lossy() }).to_string()
+            }),
+        )
+        .await;
+    assert_eq!(save_bad["ok"], Value::Bool(false));
+
+    let hot_read = srv
+        .call_tool("read_file", json!({ "path": "@docs/hot.txt" }), Some(&sid))
+        .await;
+    assert!(hot_read.contains("hot-reloaded-ok"), "hot reload failed: {hot_read}");
+
+    // 5. /api/mcp discovers running MCP instance
+    let mcp_info = ui.get_json("/api/mcp").await;
+    assert_eq!(mcp_info["enMarche"], Value::Bool(true));
+    assert_eq!(mcp_info["port"], json!(srv.port));
+    assert!(mcp_info["appels"].is_number() && mcp_info["derniers"].is_array());
+
+    // 6. Studio IDE Mode E2E (create, read hash, write, conflict, exec with MCP shell off, rename, delete)
+    let ide_create = ui
+        .post_json(
+            "/api/studio-file-op",
+            json!({ "port": srv.port, "op": "create", "path": "ide-demo.txt" }),
+        )
+        .await;
+    assert_eq!(ide_create["ok"], Value::Bool(true));
+    let ide_read0 = ui
+        .get_json(&format!("/api/scene-file?port={}&path=ide-demo.txt&raw=1", srv.port))
+        .await;
+    let hash0 = ide_read0["hash"].as_str().expect("missing hash0");
+    assert_eq!(hash0.len(), 64);
+
+    let ide_write1 = ui
+        .post_json(
+            "/api/studio-write",
+            json!({
+                "port": srv.port,
+                "path": "ide-demo.txt",
+                "content": "hello studio ide\n",
+                "expectedHash": hash0
+            }),
+        )
+        .await;
+    assert_eq!(ide_write1["ok"], Value::Bool(true));
+    assert!(ide_write1["changeId"].as_i64().unwrap_or(0) > 0);
+
+    let ide_conflict = ui
+        .post_json(
+            "/api/studio-write",
+            json!({
+                "port": srv.port,
+                "path": "ide-demo.txt",
+                "content": "stale overwrite",
+                "expectedHash": hash0
+            }),
+        )
+        .await;
+    assert_eq!(ide_conflict["ok"], Value::Bool(false));
+    assert_eq!(ide_conflict["conflict"], Value::Bool(true));
+
+    let ide_exec = ui
+        .post_json(
+            "/api/studio-exec",
+            json!({ "port": srv.port, "command": "echo studio-ide-cmd-ok", "waitMs": 4000 }),
+        )
+        .await;
+    assert_eq!(ide_exec["ok"], Value::Bool(true));
+    assert!(ide_exec["output"]
+        .as_str()
+        .unwrap_or("")
+        .contains("studio-ide-cmd-ok"));
+
+    let ide_rename = ui
+        .post_json(
+            "/api/studio-file-op",
+            json!({ "port": srv.port, "op": "rename", "path": "ide-demo.txt", "newPath": "ide-renamed.txt" }),
+        )
+        .await;
+    assert_eq!(ide_rename["ok"], Value::Bool(true));
+    let ide_del = ui
+        .post_json(
+            "/api/studio-file-op",
+            json!({ "port": srv.port, "op": "delete", "path": "ide-renamed.txt" }),
+        )
+        .await;
+    assert_eq!(ide_del["ok"], Value::Bool(true));
+    assert!(!srv.proj.exists("ide-renamed.txt"));
+
+    // 7. Permanent folders CRUD & link safety
+    let perm_dir = TempDir::new("rebound-perm");
+    let perm_add = ui
+        .post_json(
+            "/api/action",
+            json!({
+                "nom": "ajouter-permanente",
+                "dossier": perm_dir.path.to_string_lossy(),
+                "slug": "Mon Dossier",
+                "demarrer": false,
+                "autostart": true
+            }),
+        )
+        .await;
+    assert_eq!(perm_add["ok"], Value::Bool(true));
+    let mcp_after = ui.get_json("/api/mcp").await;
+    let perm_item = mcp_after["permanentes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["slug"] == "mon-dossier")
+        .expect("permanent item missing");
+    assert!(perm_item.get("token").is_none(), "token must not leak in /api/mcp");
+    let perm_id = perm_item["id"].as_str().unwrap().to_string();
+
+    let copy_stopped = ui
+        .post_json("/api/action", json!({ "nom": "lien-permanente", "id": perm_id }))
+        .await;
+    assert_eq!(copy_stopped["ok"], Value::Bool(false));
+
+    assert_eq!(
+        ui.post_json(
+            "/api/action",
+            json!({ "nom": "basculer-autostart", "id": perm_id, "autostart": false })
+        )
+        .await["ok"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        ui.post_json("/api/action", json!({ "nom": "supprimer-permanente", "id": perm_id }))
+            .await["ok"],
+        Value::Bool(true)
+    );
+
+    // 8. /api/env & /api/prefs
+    let env_resp = ui.get_json("/api/env").await;
+    assert!(env_resp["os"].is_string() && env_resp["recommendedEngine"].is_string());
+    let prefs = ui
+        .post_json(
+            "/api/prefs",
+            json!({ "onboardingDone": true, "settingsView": "all", "projectsSort": "nom-asc" }),
+        )
+        .await;
+    assert_eq!(prefs["ok"], Value::Bool(true));
+    assert_eq!(prefs["prefs"]["projectsSort"], "nom-asc");
+
+    // 9. Non-rebound TCP occupant on permanent port is refused safely without killing it
+    let orphan_dir = TempDir::new("rebound-orphan");
+    let orphan_port = free_port();
+    let perm_json_path = srv.home.path.join(".easy-mcp/permanent-instances.json");
+    fs::write(
+        &perm_json_path,
+        serde_json::to_string_pretty(&json!([{
+            "id": "orphan01",
+            "slug": "orphan-test",
+            "folder": orphan_dir.path.to_string_lossy(),
+            "port": orphan_port,
+            "token": "orphantok123456",
+            "autostart": false
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    let blocker = TcpListener::bind(("127.0.0.1", orphan_port)).expect("bind blocker");
+    let blocked_start = ui
+        .post_json(
+            "/api/action",
+            json!({ "nom": "demarrer-permanente", "id": "orphan01" }),
+        )
+        .await;
+    assert_eq!(blocked_start["ok"], Value::Bool(false));
+    drop(blocker);
+    let _ = fs::remove_file(&perm_json_path);
+
+    // 10. Per-project config inheritance, overrides, hot-reload, preset & reset
+    let proj_str = srv.proj.path.to_string_lossy().to_string();
+    let enc_proj = percent_encoding::utf8_percent_encode(
+        &proj_str,
+        percent_encoding::NON_ALPHANUMERIC,
+    )
+    .to_string();
+    let cfg_before = ui.get_json(&format!("/api/config?project={enc_proj}")).await;
+    assert_eq!(cfg_before["scope"], "project");
+    assert_eq!(cfg_before["overrideCount"], 0);
+
+    let save_ov = ui
+        .post_json(
+            "/api/reglages",
+            json!({
+                "_project": proj_str,
+                "easy:rules.blockedPaths": "proj-private-note.txt",
+                "easy:trustMode": "undoable",
+                "bac:moteur": "custom",
+                "bac:binaireConteneur": "finch"
+            }),
+        )
+        .await;
+    assert_eq!(save_ov["ok"], Value::Bool(true));
+    let blocked_rd = srv
+        .call_tool("read_file", json!({ "path": "proj-private-note.txt" }), Some(&sid))
+        .await;
+    assert!(
+        blocked_rd.to_lowercase().contains("blocked by rules"),
+        "project override did not hot-reload: {blocked_rd}"
+    );
+
+    let preset_audit = ui
+        .post_json("/api/reglages", json!({ "_project": proj_str, "_preset": "audit" }))
+        .await;
+    assert_eq!(preset_audit["ok"], Value::Bool(true));
+    let cfg_audit = ui.get_json(&format!("/api/config?project={enc_proj}")).await;
+    let ro_val = cfg_audit["champs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["k"] == "easy:readOnly")
+        .and_then(|c| c["valeur"].as_str());
+    assert_eq!(ro_val, Some("True"));
+
+    assert_eq!(
+        ui.post_json("/api/reglages", json!({ "_project": proj_str, "_resetAll": true }))
+            .await["ok"],
+        Value::Bool(true)
+    );
+}

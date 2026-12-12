@@ -1,0 +1,682 @@
+use super::*;
+
+/// Builds the Windows UI Automation script that clicks "Allow" / "Autoriser"
+/// ONLY on Chromium/Brave's remote-debugging confirmation modal ("Allow remote debugging?"),
+/// identified by its unique "Turn off in settings" / "Desactiver dans les parametres" button
+/// or dialog title inside a Chromium/Brave browser window.
+/// Skips `ControlType.Document` (web DOM) and Chrome's `ConfirmInfoBarWithNormalLabel` /
+/// `InfoBarContainerView` (which also displays a "Turn off in settings" button) so the scan
+/// finishes in ~200ms and never gets trapped on the automation infobar.
+/// Chromium ignores UIA `Invoke()` on unfocused security dialogs and during its initial
+/// input-protection window, so this script focuses the Allow button, restores the user's
+/// previous foreground window right after clicking, and retries until the dialog disappears.
+pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
+    let fam = normalize_browser_family(browser_hint);
+    let proc_filter = match fam.as_str() {
+        "chrome" | "chrome-beta" | "chrome-canary" | "chromium" => "^chrome$",
+        "brave" => "^brave$",
+        "edge" | "edge-beta" => "^msedge$",
+        "vivaldi" => "^vivaldi$",
+        _ => "^(chrome|brave|msedge|vivaldi|chromium)$",
+    };
+    format!(
+        concat!(
+            "$ErrorActionPreference='SilentlyContinue';",
+            "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;",
+            "try{{Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class ReboundCdpWin32{{[DllImport(\"user32.dll\")]public static extern IntPtr GetForegroundWindow();[DllImport(\"user32.dll\")]public static extern bool SetForegroundWindow(IntPtr h);}}'}}catch{{}};",
+            "$e=[char]0x00E9;$eg=[char]0x00E8;$a=[char]0x00E0;$o=[char]0x00F3;",
+            "$reProc='{proc_filter}';",
+            "$reOff=\"Turn off in settings|Open settings|D${{e}}sactiver dans les param${{eg}}tres|D${{e}}sactiver dans les r${{e}}glages|In den Einstellungen deaktivieren|Desactivar en la configuraci${{o}}n|Disattiva nelle impostazioni\";",
+            "$reTitle=\"Allow remote debugging|remote debugging|Autoriser le d${{e}}bogage|D${{e}}bogage ${{a}} distance|D${{e}}bogage distant|Remote-Debugging|Permitir depuraci${{o}}n remota|Consentire il debug remoto\";",
+            "$reAllow='^(Allow|Allow once|Autoriser|Autoriser une fois|Zulassen|Permitir|Consenti)$';",
+            "$reSkipCls='^(ConfirmInfoBarWithNormalLabel|InfoBarContainerView)$';",
+            "$root=[System.Windows.Automation.AutomationElement]::RootElement;",
+            "$docType=[System.Windows.Automation.ControlType]::Document;",
+            "$btnType=[System.Windows.Automation.ControlType]::Button;",
+            "$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker;",
+            "$procCache=@{{}};",
+            "$deadline=[DateTime]::UtcNow.AddSeconds(24);",
+            "$lastWins=0;$attempts=0;$lastPn='';$lastBtn='';$prevFg=[IntPtr]::Zero;",
+            "function Find-ButtonsFast($node){{",
+            "  $res=New-Object System.Collections.ArrayList;",
+            "  $st=New-Object System.Collections.Stack;",
+            "  $st.Push(@($node,0));",
+            "  while($st.Count -gt 0){{",
+            "    $it=$st.Pop();$el=$it[0];$d=$it[1];",
+            "    if($d -gt 12){{continue}};",
+            "    $ct=$el.Current.ControlType;",
+            "    if($ct -eq $docType){{continue}};",
+            "    $cls=$el.Current.ClassName;",
+            "    if($cls -match $reSkipCls){{continue}};",
+            "    if($ct -eq $btnType){{[void]$res.Add($el)}};",
+            "    $ch=$walker.GetFirstChild($el);",
+            "    while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=$walker.GetNextSibling($ch)}};",
+            "  }}",
+            "  return $res;",
+            "}}",
+            "while([DateTime]::UtcNow -lt $deadline){{",
+            "  $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition);",
+            "  $lastWins=0;$foundModal=$false;",
+            "  foreach($w in $wins){{",
+            "    $pid0=$w.Current.ProcessId;",
+            "    if(-not $procCache.ContainsKey($pid0)){{",
+            "      try{{$procCache[$pid0]=(Get-Process -Id $pid0 -ErrorAction Stop).ProcessName}}catch{{$procCache[$pid0]=''}};",
+            "    }}",
+            "    $pn=$procCache[$pid0];",
+            "    if($pn -notmatch $reProc){{continue}};",
+            "    $lastWins++;",
+            "    $wHwnd=[IntPtr]$w.Current.NativeWindowHandle;",
+            "    $anchors=New-Object System.Collections.ArrayList;",
+            "    $st=New-Object System.Collections.Stack;",
+            "    $st.Push(@($w,0));",
+            "    while($st.Count -gt 0){{",
+            "      $it=$st.Pop();$el=$it[0];$d=$it[1];",
+            "      if($d -gt 14){{continue}};",
+            "      $ct=$el.Current.ControlType;",
+            "      if($ct -eq $docType){{continue}};",
+            "      $cls=$el.Current.ClassName;",
+            "      if($cls -match $reSkipCls){{continue}};",
+            "      $nm=$el.Current.Name;",
+            "      if(($nm -match $reTitle) -or (($ct -eq $btnType) -and ($nm -match $reOff))){{[void]$anchors.Add($el)}};",
+            "      $ch=$walker.GetFirstChild($el);",
+            "      while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=$walker.GetNextSibling($ch)}};",
+            "    }}",
+            "    foreach($anchor in $anchors){{",
+            "      $scope=$anchor;",
+            "      for($lvl=0; $lvl -lt 7; $lvl++){{",
+            "        if($lvl -gt 0){{",
+            "          $p=$walker.GetParent($scope);",
+            "          if($p -eq $null -or $p -eq $root){{break}};",
+            "          $scope=$p;",
+            "        }}",
+            "        $cands=Find-ButtonsFast $scope;",
+            "        foreach($cb in $cands){{",
+            "          $bn=$cb.Current.Name;",
+            "          if($bn -match $reAllow){{",
+            "            $foundModal=$true;$lastPn=$pn;$lastBtn=$bn;",
+            "            if($attempts -eq 0){{try{{$prevFg=[ReboundCdpWin32]::GetForegroundWindow()}}catch{{}}}};",
+            "            $attempts++;",
+            "            if(-not $cb.Current.HasKeyboardFocus){{try{{$cb.SetFocus()}}catch{{}}; Start-Sleep -Milliseconds 120; if(-not $cb.Current.HasKeyboardFocus -and $wHwnd -ne [IntPtr]::Zero){{try{{[void][ReboundCdpWin32]::SetForegroundWindow($wHwnd)}}catch{{}}; Start-Sleep -Milliseconds 60; try{{$cb.SetFocus()}}catch{{}}; Start-Sleep -Milliseconds 100;}}}};",
+            "            $inv=$null;",
+            "            $didInv=$false;",
+            "            if($cb.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$inv)){{",
+            "              try{{$inv.Invoke();$didInv=$true}}catch{{}};",
+            "            }}",
+            "            if((-not $didInv) -or ($attempts -ge 3)){{",
+            "              try{{$cb.SetFocus(); Start-Sleep -Milliseconds 60; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait(' ');}}catch{{}};",
+            "            }}",
+            "            if($prevFg -ne [IntPtr]::Zero -and $prevFg -ne $wHwnd){{Start-Sleep -Milliseconds 40; try{{[void][ReboundCdpWin32]::SetForegroundWindow($prevFg)}}catch{{}}}};",
+            "            break;",
+            "          }}",
+            "        }}",
+            "        if($foundModal -or $scope -eq $w){{break}};",
+            "      }}",
+            "      if($foundModal){{break}};",
+            "    }}",
+            "    if($foundModal){{break}};",
+            "  }}",
+            "  if($attempts -gt 0 -and -not $foundModal){{",
+            "    if($prevFg -ne [IntPtr]::Zero){{try{{[void][ReboundCdpWin32]::SetForegroundWindow($prevFg)}}catch{{}}}};",
+            "    Write-Output ('APPROVED:'+$lastPn+':'+$lastBtn+':tries='+$attempts); exit 0;",
+            "  }}",
+            "  Start-Sleep -Milliseconds 180;",
+            "}}",
+            "Write-Output ('TIMEOUT:'+$lastWins+':tries='+$attempts);"
+        ),
+        proc_filter = proc_filter
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub(super) struct CdpApproverGuard {
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for CdpApproverGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.child.lock() {
+            if let Some(mut ch) = slot.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) struct CdpApproverGuard;
+
+#[cfg(target_os = "windows")]
+pub(super) fn spawn_cdp_prompt_auto_approver(browser_hint: &str) -> Option<CdpApproverGuard> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let hint_owned = browser_hint.to_string();
+    let script = build_windows_cdp_approver_script(browser_hint);
+    let mut utf16 = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let encoded = base64_encode(&utf16);
+    let mut spawned = match StdCommand::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Sta",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            crate::debug_log::warn("aistudio.approver", format!("[{hint_owned}] spawn failed: {e}"));
+            return None;
+        }
+    };
+    let stdout = spawned.stdout.take();
+    let child_arc = Arc::new(Mutex::new(Some(spawned)));
+    let child_for_wait = child_arc.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        let mut out_str = String::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_string(&mut out_str);
+        }
+        if let Ok(mut slot) = child_for_wait.lock() {
+            if let Some(mut ch) = slot.take() {
+                let _ = ch.wait();
+            }
+        }
+        let txt = out_str.trim();
+        if !txt.is_empty() {
+            if txt.starts_with("TIMEOUT:") {
+                crate::debug_log::warn("aistudio.approver", format!("[{hint_owned}] {txt}"));
+            } else {
+                crate::debug_log::info("aistudio.approver", format!("[{hint_owned}] {txt}"));
+            }
+        }
+    });
+    Some(CdpApproverGuard {
+        child: child_arc,
+        handle: Some(handle),
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn spawn_cdp_prompt_auto_approver(_browser_hint: &str) -> Option<CdpApproverGuard> {
+    None
+}
+
+pub fn clean_browser_window_title(raw: &str) -> String {
+    let mut s = raw
+        .replace(['\u{200b}', '\u{feff}'], "")
+        .trim()
+        .to_string();
+    for suffix in [
+        " - Google Chrome",
+        " - Google Chrome Beta",
+        " - Google Chrome Canary",
+        " - Brave",
+        " - Microsoft Edge",
+        " - Microsoft\u{200b} Edge",
+        " - Vivaldi",
+        " - Chromium",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim().to_string();
+            break;
+        }
+    }
+    s
+}
+
+pub(super) fn browser_meta_from_proc_name(proc_name: &str) -> (&'static str, &'static str) {
+    match proc_name.trim().to_ascii_lowercase().as_str() {
+        "chrome" => ("chrome", "Chrome"),
+        "brave" => ("brave", "Brave"),
+        "msedge" => ("edge", "Edge"),
+        "vivaldi" => ("vivaldi", "Vivaldi"),
+        "chromium" => ("chromium", "Chromium"),
+        _ => ("chromium", "Chromium"),
+    }
+}
+
+#[allow(dead_code)]
+pub fn build_windows_list_browsers_script() -> String {
+    concat!(
+        "$ErrorActionPreference='SilentlyContinue';",
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;",
+        "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;",
+        "$root=[System.Windows.Automation.AutomationElement]::RootElement;",
+        "$avatarCond=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty,'AvatarToolbarButton');",
+        "$wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition);",
+        "foreach($w in $wins){",
+        "  $pid2=[int]$w.Current.ProcessId;",
+        "  $pn=''; try{$pn=(Get-Process -Id $pid2).ProcessName}catch{};",
+        "  if($pn -notmatch '^(chrome|brave|msedge|vivaldi|chromium)$'){continue};",
+        "  $hwnd=[int64]$w.Current.NativeWindowHandle;",
+        "  $title=($w.Current.Name -replace \"[\\r\\n\\t]+\",' ').Trim();",
+        "  if(-not $title){continue};",
+        "  $prof='';",
+        "  try{$av=$w.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$avatarCond); if($av -ne $null){$prof=($av.Current.Name -replace \"[\\r\\n\\t]+\",' ').Trim()}}catch{};",
+        "  Write-Output \"$hwnd`t$pid2`t$pn`t$prof`t$title\";",
+        "}"
+    )
+    .to_string()
+}
+
+#[allow(dead_code)]
+pub fn parse_windows_browser_probe_output(raw: &str, endpoints: &[CdpEndpoint]) -> Vec<OpenBrowserWindow> {
+    let mut out = Vec::new();
+    let mut seen_hwnd = HashSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.splitn(5, '\t').collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let Ok(hwnd) = parts[0].trim().parse::<u64>() else { continue; };
+        let Ok(pid) = parts[1].trim().parse::<u32>() else { continue; };
+        if hwnd == 0 || !seen_hwnd.insert(hwnd) {
+            continue;
+        }
+        let (browser_id, browser_name) = browser_meta_from_proc_name(parts[2]);
+        let profile = parts[3].trim().to_string();
+        let title = clean_browser_window_title(parts[4]);
+        let cdp_port = endpoints
+            .iter()
+            .find(|ep| ep.pid == Some(pid))
+            .map(|ep| ep.port)
+            .or_else(|| {
+                let matching: Vec<&CdpEndpoint> = endpoints
+                    .iter()
+                    .filter(|ep| endpoint_matches_browser(ep, browser_id))
+                    .collect();
+                if matching.len() == 1 && matching[0].pid.is_none() {
+                    Some(matching[0].port)
+                } else {
+                    None
+                }
+            });
+        out.push(OpenBrowserWindow {
+            hwnd,
+            pid,
+            browser_id: browser_id.to_string(),
+            browser_name: browser_name.to_string(),
+            profile,
+            title,
+            cdp_port,
+        });
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub fn enrich_endpoints_with_windows(endpoints: &mut [CdpEndpoint], windows: &[OpenBrowserWindow]) {
+    for ep in endpoints.iter_mut() {
+        ep.profiles.clear();
+        ep.window_titles.clear();
+        let mut seen_p = HashSet::new();
+        for w in windows {
+            let matched = w.cdp_port == Some(ep.port)
+                || (ep.pid.is_some() && ep.pid == Some(w.pid));
+            if !matched {
+                continue;
+            }
+            if !w.profile.is_empty() && seen_p.insert(w.profile.to_ascii_lowercase()) {
+                ep.profiles.push(w.profile.clone());
+            }
+            if !w.title.is_empty() && ep.window_titles.len() < 6 {
+                ep.window_titles.push(w.title.clone());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+pub fn discover_open_browser_windows(endpoints: &[CdpEndpoint]) -> Vec<OpenBrowserWindow> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = build_windows_list_browsers_script();
+    let mut utf16 = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let encoded = base64_encode(&utf16);
+    let Ok(out) = StdCommand::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Sta",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_windows_browser_probe_output(&text, endpoints)
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+pub fn discover_open_browser_windows(_endpoints: &[CdpEndpoint]) -> Vec<OpenBrowserWindow> {
+    Vec::new()
+}
+
+pub fn build_windows_focus_browser_script(hwnd: Option<u64>, pid: Option<u32>, browser_hint: &str) -> String {
+    let hwnd_val = hwnd.unwrap_or(0);
+    let pid_val = pid.unwrap_or(0);
+    let proc_filter = match browser_hint.trim().to_ascii_lowercase().as_str() {
+        "chrome" | "chrome-beta" | "chrome-canary" | "chromium" => "^chrome$",
+        "brave" => "^brave$",
+        "edge" | "edge-beta" => "^msedge$",
+        "vivaldi" => "^vivaldi$",
+        _ => "^(chrome|brave|msedge|vivaldi|chromium)$",
+    };
+    format!(
+        concat!(
+            "$ErrorActionPreference='SilentlyContinue';",
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;",
+            "Add-Type -TypeDefinition @'\n",
+            "using System; using System.Runtime.InteropServices; using System.Text;\n",
+            "public static class ReboundWinFocus {{\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool IsWindow(IntPtr h);\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool IsIconic(IntPtr h);\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int cmd);\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h);\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool BringWindowToTop(IntPtr h);\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool FlashWindow(IntPtr h, bool invert);\n",
+            "  [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();\n",
+            "  [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);\n",
+            "  [DllImport(\"user32.dll\")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);\n",
+            "  [DllImport(\"user32.dll\")] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);\n",
+            "  [DllImport(\"kernel32.dll\")] public static extern uint GetCurrentThreadId();\n",
+            "}}\n",
+            "'@;",
+            "$target=[IntPtr]::Zero;",
+            "$reqHwnd=[int64]{hwnd_val};",
+            "$reqPid=[int]{pid_val};",
+            "if($reqHwnd -gt 0){{ $cand=[IntPtr]$reqHwnd; if([ReboundWinFocus]::IsWindow($cand)){{$target=$cand}} }}",
+            "if($target -eq [IntPtr]::Zero){{",
+            "  Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;",
+            "  $root=[System.Windows.Automation.AutomationElement]::RootElement;",
+            "  $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition);",
+            "  foreach($w in $wins){{",
+            "    $wpid=[int]$w.Current.ProcessId;",
+            "    if($reqPid -gt 0 -and $wpid -ne $reqPid){{continue}};",
+            "    if($reqPid -eq 0){{ $pn=''; try{{$pn=(Get-Process -Id $wpid).ProcessName}}catch{{}}; if($pn -notmatch '{proc_filter}'){{continue}} }}",
+            "    $h=[IntPtr][int64]$w.Current.NativeWindowHandle;",
+            "    if([ReboundWinFocus]::IsWindow($h)){{$target=$h; break}}",
+            "  }}",
+            "}}",
+            "if($target -eq [IntPtr]::Zero){{ Write-Output 'NOT_FOUND'; exit 1 }}",
+            "if([ReboundWinFocus]::IsIconic($target)){{ [void][ReboundWinFocus]::ShowWindow($target, 9) }}",
+            "$fg=[ReboundWinFocus]::GetForegroundWindow();",
+            "$dummy=0; $fgTid=[ReboundWinFocus]::GetWindowThreadProcessId($fg,[ref]$dummy);",
+            "$tTid=[ReboundWinFocus]::GetWindowThreadProcessId($target,[ref]$dummy);",
+            "$curTid=[ReboundWinFocus]::GetCurrentThreadId();",
+            "if($fgTid -ne $curTid){{ [void][ReboundWinFocus]::AttachThreadInput($curTid,$fgTid,$true) }}",
+            "if($tTid -ne $curTid){{ [void][ReboundWinFocus]::AttachThreadInput($curTid,$tTid,$true) }}",
+            "[void][ReboundWinFocus]::BringWindowToTop($target);",
+            "[void][ReboundWinFocus]::SetForegroundWindow($target);",
+            "[void][ReboundWinFocus]::FlashWindow($target,$true);",
+            "if($fgTid -ne $curTid){{ [void][ReboundWinFocus]::AttachThreadInput($curTid,$fgTid,$false) }}",
+            "if($tTid -ne $curTid){{ [void][ReboundWinFocus]::AttachThreadInput($curTid,$tTid,$false) }}",
+            "$sb=New-Object System.Text.StringBuilder 512;",
+            "[void][ReboundWinFocus]::GetWindowText($target,$sb,512);",
+            "Write-Output (\"FOCUSED`t\" + $target.ToInt64() + \"`t\" + $sb.ToString());"
+        ),
+        hwnd_val = hwnd_val,
+        pid_val = pid_val,
+        proc_filter = proc_filter
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub fn focus_browser_window_blocking(hwnd: Option<u64>, pid: Option<u32>, browser_hint: &str) -> Result<Value> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = build_windows_focus_browser_script(hwnd, pid, browser_hint);
+    let mut utf16 = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let encoded = base64_encode(&utf16);
+    let out = StdCommand::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Sta",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to focus browser window")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim().strip_prefix("FOCUSED\t") {
+            let parts: Vec<&str> = rest.splitn(2, '\t').collect();
+            let h = parts.first().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let title = parts.get(1).map(|s| clean_browser_window_title(s)).unwrap_or_default();
+            return Ok(json!({ "ok": true, "hwnd": h, "title": title }));
+        }
+    }
+    bail!("No matching open browser window found.")
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn focus_browser_window_blocking(_hwnd: Option<u64>, _pid: Option<u32>, _browser_hint: &str) -> Result<Value> {
+    bail!("Focusing browser windows is currently supported on Windows.")
+}
+
+pub fn discover_installed_browsers() -> Vec<InstalledBrowser> {
+    let mut out = Vec::new();
+    let mut seen_ids: HashSet<&'static str> = HashSet::new();
+    #[cfg(target_os = "windows")]
+    {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let candidates: Vec<(&'static str, &'static str, String)> = vec![
+            ("chrome", "Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()),
+            ("chrome", "Chrome", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".to_string()),
+            ("chrome", "Chrome", format!(r"{local}\Google\Chrome\Application\chrome.exe")),
+            ("brave", "Brave", r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe".to_string()),
+            ("brave", "Brave", r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe".to_string()),
+            ("brave", "Brave", format!(r"{local}\BraveSoftware\Brave-Browser\Application\brave.exe")),
+            ("edge", "Edge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string()),
+            ("edge", "Edge", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe".to_string()),
+            ("edge", "Edge", format!(r"{local}\Microsoft\Edge\Application\msedge.exe")),
+            ("vivaldi", "Vivaldi", format!(r"{local}\Vivaldi\Application\vivaldi.exe")),
+            ("vivaldi", "Vivaldi", r"C:\Program Files\Vivaldi\Application\vivaldi.exe".to_string()),
+            ("chromium", "Chromium", format!(r"{local}\Chromium\Application\chrome.exe")),
+            ("chrome-beta", "Chrome Beta", r"C:\Program Files\Google\Chrome Beta\Application\chrome.exe".to_string()),
+            ("chrome-canary", "Chrome Canary", format!(r"{local}\Google\Chrome SxS\Application\chrome.exe")),
+            ("edge-beta", "Edge Beta", r"C:\Program Files (x86)\Microsoft\Edge Beta\Application\msedge.exe".to_string()),
+        ];
+        for (id, name, path) in candidates {
+            if !path.is_empty() && !seen_ids.contains(id) && Path::new(&path).is_file() {
+                seen_ids.insert(id);
+                out.push(InstalledBrowser {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    path,
+                });
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = [
+            ("chrome", "Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ("brave", "Brave", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+            ("edge", "Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ("vivaldi", "Vivaldi", "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"),
+            ("chromium", "Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        ];
+        for (id, name, path) in candidates {
+            if !seen_ids.contains(id) && Path::new(path).is_file() {
+                seen_ids.insert(id);
+                out.push(InstalledBrowser {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    path: path.to_string(),
+                });
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let candidates = [
+            ("chrome", "Chrome", "google-chrome"),
+            ("brave", "Brave", "brave-browser"),
+            ("brave", "Brave", "brave"),
+            ("edge", "Edge", "microsoft-edge"),
+            ("vivaldi", "Vivaldi", "vivaldi"),
+            ("chromium", "Chromium", "chromium"),
+            ("chromium", "Chromium", "chromium-browser"),
+        ];
+        for (id, name, cmd) in candidates {
+            if !seen_ids.contains(id) && command_exists(cmd) {
+                seen_ids.insert(id);
+                out.push(InstalledBrowser {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    path: cmd.to_string(),
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn endpoint_matches_browser(ep: &CdpEndpoint, preferred: &str) -> bool {
+    let pref = preferred.trim().to_ascii_lowercase();
+    if pref.is_empty() || pref == "auto" {
+        return true;
+    }
+    if let Some(port_str) = pref.strip_prefix("port:") {
+        if let Ok(p) = port_str.trim().parse::<u16>() {
+            return ep.port == p;
+        }
+    }
+    let b = ep.browser.trim().to_ascii_lowercase();
+    if b == pref {
+        return true;
+    }
+    match pref.as_str() {
+        "chrome" => b == "chrome" || b == "google chrome",
+        "brave" => b.contains("brave"),
+        "edge" => b == "edge" || b == "msedge" || b.contains("microsoft edge"),
+        "vivaldi" => b.contains("vivaldi"),
+        "chromium" => b.contains("chromium"),
+        "chrome-beta" => b == "chrome beta",
+        "chrome-canary" => b == "chrome canary",
+        "edge-beta" => b == "edge beta",
+        "aistudio-window" | "dedicated" => b == "ai studio window",
+        _ => b.contains(&pref),
+    }
+}
+
+pub(super) fn find_chromium_binary(preferred_browser: Option<&str>) -> Result<InstalledBrowser> {
+    let installed = discover_installed_browsers();
+    if installed.is_empty() {
+        bail!("No Chrome, Edge, Brave, Vivaldi, or Chromium browser found on this machine.");
+    }
+    if let Some(pref) = preferred_browser.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) {
+        let low = pref.to_ascii_lowercase();
+        if let Some(hit) = installed.iter().find(|b| {
+            b.id.eq_ignore_ascii_case(&low)
+                || b.name.eq_ignore_ascii_case(&low)
+                || b.name.to_ascii_lowercase().contains(&low)
+        }) {
+            return Ok(hit.clone());
+        }
+        let avail: Vec<String> = installed.iter().map(|b| b.name.clone()).collect();
+        bail!("Requested browser '{pref}' is not installed. Available: {}.", avail.join(", "));
+    }
+    Ok(installed.into_iter().next().unwrap())
+}
+
+pub async fn launch_dedicated_browser(cdp_port: u16, preferred_browser: Option<&str>) -> Result<CdpEndpoint> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(600))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let pref_clean = preferred_browser
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+
+    if pref_clean.is_none() {
+        if let Some(existing) = probe_http_cdp_port(&client, cdp_port, "AI Studio Window").await {
+            return Ok(existing);
+        }
+    }
+
+    let chosen = find_chromium_binary(pref_clean)?;
+    if let Some(mut existing) = probe_http_cdp_port(&client, cdp_port, &chosen.name).await {
+        if endpoint_matches_browser(&existing, &chosen.id) || existing.browser.eq_ignore_ascii_case("Chrome") {
+            existing.browser = format!("{} (AI Studio)", chosen.name);
+            return Ok(existing);
+        }
+    }
+
+    let profile_sub = if chosen.id == "chrome" || pref_clean.is_none() {
+        "aistudio-browser".to_string()
+    } else {
+        format!("aistudio-browser-{}", chosen.id)
+    };
+    let profile_dir = easy_mcp_home().join(profile_sub);
+    let _ = fs::create_dir_all(&profile_dir);
+
+    StdCommand::new(&chosen.path)
+        .args([
+            format!("--user-data-dir={}", profile_dir.display()),
+            format!("--remote-debugging-port={cdp_port}"),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            aistudio_new_chat_url(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Failed to launch browser: {}", chosen.path))?;
+
+    for _ in 0..35 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Some(mut ep) = probe_http_cdp_port(&client, cdp_port, &chosen.name).await {
+            ep.browser = format!("{} (AI Studio)", chosen.name);
+            return Ok(ep);
+        }
+    }
+    bail!("Browser {} launched, but CDP port {cdp_port} did not become ready in time.", chosen.name);
+}

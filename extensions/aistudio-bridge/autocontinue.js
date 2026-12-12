@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.36.0';
+  const AUTOCONTINUE_VERSION = '3.37.0';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -1667,8 +1667,55 @@
       const root = doc || document;
       const zone = this.findComposerZone(root);
       if (!zone || typeof zone.querySelectorAll !== 'function') return false;
+      const minimized = typeof document !== 'undefined' &&
+        document.hidden &&
+        typeof window !== 'undefined' &&
+        (window.innerWidth === 0 || window.innerHeight === 0);
+      const getRect = el => (el && typeof el.getBoundingClientRect === 'function'
+        ? el.getBoundingClientRect()
+        : { width: 80, height: 32 });
+      const hasRealArea = (el, minW = 8, minH = 8) => {
+        if (minimized) return true;
+        const r = getRect(el);
+        return r.width >= minW && r.height >= minH;
+      };
       const ignore = el => !el || !isVisible(el) || Boolean(el.closest && el.closest('#rebound-autocontinue-host, model-response, user-query, bard-avatar'));
-      const previewSelectors = [
+      const isValidPreviewImg = img => {
+        if (!img || ignore(img) || !hasRealArea(img, 24, 24)) return false;
+        const src = String((img.getAttribute && img.getAttribute('src')) || img.src || '');
+        if (/^data:image\/svg\+xml/i.test(src)) return false;
+        const clsAlt = `${img.className || ''} ${(img.getAttribute && img.getAttribute('alt')) || ''}`;
+        if (/\b(?:avatar|profile|user-icon|favicon|logo|icon|badge)\b/i.test(clsAlt)) return false;
+        return true;
+      };
+
+      // 1. Explicit visible remove-attachment buttons inside the composer
+      const removeSelectors = [
+        'button[aria-label*="Remove file" i]',
+        'button[aria-label*="Remove image" i]',
+        'button[aria-label*="Remove attachment" i]',
+        'button[aria-label*="Cancel upload" i]',
+        'button[aria-label*="Supprimer le fichier" i]',
+        'button[aria-label*="Supprimer" i][aria-label*="image" i]',
+        'button[aria-label*="Supprimer la pi\u00e8ce jointe" i]',
+        'button[aria-label*="Retirer" i][aria-label*="fichier" i]',
+      ];
+      for (const sel of removeSelectors) {
+        for (const n of [...zone.querySelectorAll(sel)]) {
+          if (!ignore(n) && hasRealArea(n, 8, 8)) return true;
+        }
+      }
+
+      // 2. Visible non-icon staged image previews (blob: or raster data:image/)
+      for (const sel of ['img[src^="blob:"]', 'img[src^="data:image/"]']) {
+        for (const img of [...zone.querySelectorAll(sel)]) {
+          if (isValidPreviewImg(img)) return true;
+        }
+      }
+
+      // 3. Preview/chip containers: must have real non-zero area AND actual attachment content
+      // (ignores permanently mounted empty Angular shells like <uploader-file-preview> or 600x0 wrappers).
+      const containerSelectors = [
         'uploader-file-preview',
         'file-preview',
         'image-preview',
@@ -1681,28 +1728,20 @@
         '[class*="attachment-preview"]',
         '[class*="attachment-chip"]',
         '[class*="image-preview"]',
-        'img[src^="blob:"]',
-        'img[src^="data:image/"]',
-        'button[aria-label*="Remove file" i]',
-        'button[aria-label*="Remove image" i]',
-        'button[aria-label*="Remove attachment" i]',
-        'button[aria-label*="Supprimer le fichier" i]',
-        'button[aria-label*="Supprimer" i][aria-label*="image" i]',
-        'button[aria-label*="Supprimer la pi\u00e8ce jointe" i]',
       ];
-      for (const sel of previewSelectors) {
-        const nodes = [...zone.querySelectorAll(sel)];
-        for (const n of nodes) {
-          if (ignore(n)) continue;
-          if (n.tagName === 'IMG') {
-            const clsAlt = `${n.className || ''} ${(n.getAttribute && n.getAttribute('alt')) || ''}`;
-            if (/\b(?:avatar|profile|user-icon|favicon|logo)\b/i.test(clsAlt)) continue;
-          }
-          return true;
+      for (const sel of containerSelectors) {
+        for (const n of [...zone.querySelectorAll(sel)]) {
+          if (ignore(n) || !hasRealArea(n, 16, 16)) continue;
+          const hasImg = typeof n.querySelectorAll === 'function' &&
+            [...n.querySelectorAll('img')].some(isValidPreviewImg);
+          if (hasImg) return true;
+          const hasBtn = typeof n.querySelectorAll === 'function' &&
+            [...n.querySelectorAll('button')].some(b => !ignore(b) && hasRealArea(b, 8, 8));
+          if (hasBtn) return true;
+          const txt = String(n.textContent || '').trim();
+          if (txt.length > 0 && hasRealArea(n, 24, 16)) return true;
         }
       }
-      const fileInputs = [...zone.querySelectorAll('input[type="file"]')];
-      if (fileInputs.some(fi => fi && fi.files && fi.files.length > 0)) return true;
       return false;
     },
     extractTurnText(turnEl) {
