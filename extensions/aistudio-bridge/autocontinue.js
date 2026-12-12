@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.35.3';
+  const AUTOCONTINUE_VERSION = '3.36.0';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -666,6 +666,11 @@
       return { state: 'user_stopped', action: 'stop', reason: 'user_stopped_generation' };
     }
 
+    // Never fire a retry or auto-continue while the latest user turn has not yet received a model response.
+    if (snap.pendingUserTurn) {
+      return { state: 'awaiting_response', action: 'wait', reason: 'awaiting_model_response' };
+    }
+
     if (isMcpConnectingText(snap.lastTurnText) && !snap.hasRetryButton && !isTransientErrorText(snap.errorText)) {
       return { state: 'mcp_connecting', action: 'wait', reason: 'mcp_tool_connecting' };
     }
@@ -724,6 +729,20 @@
       return { state: 'rate_limit', action: 'stop', reason: 'rate_limit_reached' };
     };
 
+    const text = String(snap.lastTurnText || '').trim();
+    const explicitAskEarly = hasExplicitAskTag(text);
+    const explicitDoneEarly =
+      hasExplicitDoneTag(text) ||
+      (hasExplicitCompletionCue(text) &&
+        !hasExplicitContinueCue(text) &&
+        !hasUnclosedCodeFence(text) &&
+        !hasOpenChecklistItems(text) &&
+        !parseWaitDirective(text));
+    // Never hijack or overwrite an unsent user attachment (image/screenshot/file) staged in the chat composer.
+    if (snap.hasUserAttachment && !explicitAskEarly && !explicitDoneEarly) {
+      return { state: 'composer_attachment', action: 'wait', reason: 'user_attachment_in_composer' };
+    }
+
     if (snap.hasRetryButton || isTransientErrorText(errText)) {
       if (rateLimit && rateLimit.limited) {
         return gateRateLimit({ state: 'transient_error', action: 'send_retry', reason: 'rate_limit' });
@@ -742,7 +761,6 @@
       return { state: 'limit_reached', action: 'stop', reason: `max_consecutive_reached (${maxConsecutive})` };
     }
 
-    const text = String(snap.lastTurnText || '').trim();
     if (!text && !snap.hasContinueButton) {
       if (rateLimit && rateLimit.limited) {
         return gateRateLimit({ state: 'needs_continue_prompt', action: 'send_prompt', reason: 'rate_limit' });
@@ -1451,6 +1469,7 @@
   const GEMINI_STOP_QUERY = [
     'button[aria-label*="Stop response" i]',
     'button[aria-label*="Stop generating" i]',
+    'button[aria-label="Stop" i]',
     'button[aria-label*="Stop" i][class*="send"]',
     'button[aria-label*="Arr\u00eater" i]',
     'button[aria-label*="Interrompre" i]',
@@ -1595,6 +1614,96 @@
         if (list.length) return list;
       }
       return [];
+    },
+    findUserTurns(doc) {
+      const root = doc || document;
+      const strategies = [
+        () => [...root.querySelectorAll('user-query')],
+        () => [...root.querySelectorAll('[data-message-author-role="user"], [data-turn-role="user"], .user-query-container')],
+      ];
+      for (const fn of strategies) {
+        const list = fn().filter(el => el && el.isConnected && !(el.closest && el.closest('#rebound-autocontinue-host')));
+        if (list.length) return list;
+      }
+      return [];
+    },
+    hasPendingUnansweredUserTurn(doc) {
+      const root = doc || document;
+      const userTurns = this.findUserTurns(root);
+      if (!userTurns.length) return false;
+      const modelTurns = this.findModelTurns(root);
+      if (!modelTurns.length) {
+        return !this.findRetryButton(root);
+      }
+      const lastUser = userTurns[userTurns.length - 1];
+      const lastModel = modelTurns[modelTurns.length - 1];
+      if (typeof lastModel.compareDocumentPosition === 'function') {
+        const pos = lastModel.compareDocumentPosition(lastUser);
+        if (pos & 4) return !this.findRetryButton(root);
+      } else if (userTurns.length > modelTurns.length) {
+        return !this.findRetryButton(root);
+      }
+      const lastText = this.extractTurnText(lastModel);
+      if (!lastText) {
+        const hasActions = [...lastModel.querySelectorAll('message-actions, .response-footer, .buttons-container')].some(isVisible);
+        const hasMedia = [...lastModel.querySelectorAll('img, video, audio, canvas')].some(isVisible);
+        const hasErr = Boolean(this.detectErrorText(root)) || Boolean(this.detectRateLimit(root));
+        if (!hasActions && !hasMedia && !hasErr && !this.findRetryButton(root)) {
+          return true;
+        }
+      }
+      return false;
+    },
+    findComposerZone(doc) {
+      const root = doc || document;
+      const composer = this.findComposer(root);
+      if (!composer) return null;
+      return (composer.closest && composer.closest('input-container, .input-area-container, .input-area, .bottom-container, form, footer'))
+        || (composer.parentElement && composer.parentElement.parentElement)
+        || composer.parentElement
+        || composer;
+    },
+    hasComposerAttachment(doc) {
+      const root = doc || document;
+      const zone = this.findComposerZone(root);
+      if (!zone || typeof zone.querySelectorAll !== 'function') return false;
+      const ignore = el => !el || !isVisible(el) || Boolean(el.closest && el.closest('#rebound-autocontinue-host, model-response, user-query, bard-avatar'));
+      const previewSelectors = [
+        'uploader-file-preview',
+        'file-preview',
+        'image-preview',
+        'xap-file-preview',
+        '[data-test-id*="file-preview" i]',
+        '[data-test-id*="attachment-preview" i]',
+        '[data-test-id*="attachment-chip" i]',
+        '[data-test-id*="uploaded-file" i]',
+        '[class*="file-preview"]',
+        '[class*="attachment-preview"]',
+        '[class*="attachment-chip"]',
+        '[class*="image-preview"]',
+        'img[src^="blob:"]',
+        'img[src^="data:image/"]',
+        'button[aria-label*="Remove file" i]',
+        'button[aria-label*="Remove image" i]',
+        'button[aria-label*="Remove attachment" i]',
+        'button[aria-label*="Supprimer le fichier" i]',
+        'button[aria-label*="Supprimer" i][aria-label*="image" i]',
+        'button[aria-label*="Supprimer la pi\u00e8ce jointe" i]',
+      ];
+      for (const sel of previewSelectors) {
+        const nodes = [...zone.querySelectorAll(sel)];
+        for (const n of nodes) {
+          if (ignore(n)) continue;
+          if (n.tagName === 'IMG') {
+            const clsAlt = `${n.className || ''} ${(n.getAttribute && n.getAttribute('alt')) || ''}`;
+            if (/\b(?:avatar|profile|user-icon|favicon|logo)\b/i.test(clsAlt)) continue;
+          }
+          return true;
+        }
+      }
+      const fileInputs = [...zone.querySelectorAll('input[type="file"]')];
+      if (fileInputs.some(fi => fi && fi.files && fi.files.length > 0)) return true;
+      return false;
     },
     extractTurnText(turnEl) {
       if (!turnEl) return '';
@@ -1859,6 +1968,17 @@
     },
     findSendButton(doc) {
       const root = doc || document;
+      const isStopLike = b => {
+        if (!b) return false;
+        if (b.classList && (b.classList.contains('stop') || b.classList.contains('stop-button'))) return true;
+        const lbl = `${b.getAttribute('aria-label') || ''} ${cleanButtonLabel(b)}`;
+        const ascii = lbl.normalize ? lbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : lbl;
+        if (/\b(stop|arret|arreter|interrompre|feedback|commentaire|signaler)\b/i.test(ascii)) return true;
+        if (b.querySelector && b.querySelector('.stop-icon, [class*="stop-icon"], mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"]')) return true;
+        const ico = b.querySelector && b.querySelector('mat-icon, .google-symbols');
+        if (ico && /^stop(_circle)?$/i.test(String(ico.textContent || '').trim())) return true;
+        return false;
+      };
       const selectors = [
         'button.send-button:not([disabled])',
         'button[aria-label*="Send message" i]:not([disabled])',
@@ -1869,9 +1989,8 @@
       for (const sel of selectors) {
         const btn = [...root.querySelectorAll(sel)].find(b => {
           if (b.closest('#rebound-autocontinue-host') || !isVisible(b)) return false;
-          if (b.getAttribute('aria-disabled') === 'true') return false;
-          const lbl = `${b.getAttribute('aria-label') || ''} ${cleanButtonLabel(b)}`;
-          return !/\b(stop|arr\u00eat|interrompre|feedback|commentaire|signaler)\b/i.test(lbl);
+          if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+          return !isStopLike(b);
         });
         if (btn) return btn;
       }
@@ -1879,7 +1998,7 @@
       for (const ico of sendIcons) {
         const btn = ico.closest('button:not([disabled])');
         if (!btn || btn.closest('#rebound-autocontinue-host') || !isVisible(btn)) continue;
-        if (btn.getAttribute('aria-disabled') === 'true') continue;
+        if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || isStopLike(btn)) continue;
         return btn;
       }
       return null;
@@ -1955,14 +2074,29 @@
     async submitPrompt(doc, text, opts) {
       const root = doc || document;
       const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
+      const allowAttachments = Boolean(opts && opts.allowAttachments);
       if (this.isGenerating(root)) return { ok: false, reason: 'Model is currently generating' };
       const composer = this.findComposer(root);
       if (!composer) return { ok: false, reason: 'Chat composer not found' };
+      const hasAttachNow = typeof this.hasComposerAttachment === 'function' && this.hasComposerAttachment(root);
+      if (!allowAttachments && hasAttachNow) {
+        return { ok: false, hasUserAttachment: true, reason: 'User attachment present in composer' };
+      }
       const existing = getEditableText(composer);
       if (!allowNonEmpty && existing) {
         // Never overwrite text already in the composer (user typing or stale unsent draft).
         return { ok: false, reason: 'Composer not empty' };
       }
+      const initialUserCount = typeof this.findUserTurns === 'function' ? this.findUserTurns(root).length : 0;
+      const initialModelCount = typeof this.findModelTurns === 'function' ? this.findModelTurns(root).length : 0;
+      const didSubmitTakeEffect = () => {
+        if (this.isGenerating(root)) return true;
+        if (!getEditableText(composer)) return true;
+        if (typeof this.findUserTurns === 'function' && this.findUserTurns(root).length > initialUserCount) return true;
+        if (typeof this.findModelTurns === 'function' && this.findModelTurns(root).length > initialModelCount) return true;
+        if (hasAttachNow && typeof this.hasComposerAttachment === 'function' && !this.hasComposerAttachment(root)) return true;
+        return false;
+      };
       if (!setEditableValue(composer, text)) {
         return { ok: false, reason: 'Failed to write prompt into composer' };
       }
@@ -1989,22 +2123,41 @@
       const deadline = Date.now() + 1200;
       while (Date.now() < deadline) {
         await bgSleep(35);
-        if (this.isGenerating(root)) return { ok: true };
+        if (didSubmitTakeEffect()) return { ok: true };
         sendBtn = this.findSendButton(root);
         if (sendBtn) break;
       }
-      if (this.isGenerating(root)) return { ok: true };
+      if (didSubmitTakeEffect()) return { ok: true };
+      if (!allowAttachments && typeof this.hasComposerAttachment === 'function' && this.hasComposerAttachment(root)) {
+        return { ok: false, hasUserAttachment: true, reason: 'User attachment present in composer' };
+      }
+      const isSendConsumed = btn => Boolean(
+        btn && (!btn.isConnected || btn.disabled || btn.getAttribute('aria-disabled') === 'true' || !this.findSendButton(root))
+      );
       if (sendBtn) {
         sendBtn.click();
-        const confirmEnd = Date.now() + 850;
+        const confirmEnd = Date.now() + (hasAttachNow ? 2600 : 1600);
         while (Date.now() < confirmEnd) {
           await bgSleep(45);
-          if (this.isGenerating(root) || !getEditableText(composer)) {
+          if (didSubmitTakeEffect()) {
             return { ok: true };
           }
         }
+        // If Gemini consumed/disabled the Send button after click, wait a grace window and NEVER fire duplicate Enter/CDP sends.
+        if (isSendConsumed(sendBtn)) {
+          const graceEnd = Date.now() + 1800;
+          while (Date.now() < graceEnd) {
+            await bgSleep(60);
+            if (didSubmitTakeEffect()) {
+              return { ok: true };
+            }
+          }
+          if (isSendConsumed(sendBtn)) {
+            return { ok: true, pending: true };
+          }
+        }
       }
-      // Fallback 1: focus composer and dispatch synthetic Enter key sequence.
+      // Fallback 1: focus composer and dispatch synthetic Enter key sequence (only if click was not accepted).
       if (typeof composer.focus === 'function') composer.focus();
       for (const type of ['keydown', 'keypress', 'keyup']) {
         composer.dispatchEvent(new KeyboardEvent(type, {
@@ -2016,21 +2169,24 @@
           cancelable: true,
         }));
       }
-      const enterEnd = Date.now() + 650;
+      const enterEnd = Date.now() + 900;
       while (Date.now() < enterEnd) {
         await bgSleep(45);
-        if (this.isGenerating(root) || !getEditableText(composer)) {
+        if (didSubmitTakeEffect()) {
           return { ok: true };
         }
+      }
+      if (sendBtn && isSendConsumed(sendBtn)) {
+        return { ok: true, pending: true };
       }
       // Fallback 2: trusted CDP Input.dispatchKeyEvent(Enter) — works even in background tabs without stealing focus.
       if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
         if (typeof composer.focus === 'function') composer.focus();
         await window.__reboundCdpSend({ type: 'CDP_DISPATCH_ENTER', ctrlKey: false }).catch(() => {});
-        const cdpEnd = Date.now() + 750;
+        const cdpEnd = Date.now() + 1200;
         while (Date.now() < cdpEnd) {
           await bgSleep(45);
-          if (this.isGenerating(root) || !getEditableText(composer)) {
+          if (didSubmitTakeEffect()) {
             return { ok: true };
           }
         }
@@ -2075,8 +2231,10 @@
         ? 'Attach'
         : s.status === 'extracting'
           ? 'Extract'
-          : s.status === 'generating'
+          : s.status === 'generating' || s.status === 'awaiting_response'
             ? 'Live'
+        : s.status === 'composer_attachment'
+          ? 'Draft'
         : s.status === 'mcp_busy'
           ? 'Busy'
           : s.status === 'cooldown'
@@ -2107,25 +2265,42 @@
   // ---- Browser Runtime & Floating Shadow DOM Cockpit (per-tab, OFF by default) ----
 
   function mountAutoContinueUI(adapter) {
+    const hasCdpBridge = typeof window.__reboundCdpSend === 'function';
     const docRoot = document.documentElement;
     const existingVer = docRoot && docRoot.dataset ? docRoot.dataset.reboundAcVersion : '';
     const existingOwner = docRoot && docRoot.dataset ? docRoot.dataset.reboundAcOwner : '';
-    if (existingOwner && existingVer === AUTOCONTINUE_VERSION && document.getElementById('rebound-autocontinue-host')) {
+    const existingHasCdp = docRoot && docRoot.dataset ? docRoot.dataset.reboundAcHasCdp === '1' : false;
+    const shouldUpgradeToCdp = hasCdpBridge && !existingHasCdp;
+    if (
+      existingOwner &&
+      existingVer === AUTOCONTINUE_VERSION &&
+      !shouldUpgradeToCdp &&
+      document.getElementById('rebound-autocontinue-host')
+    ) {
       return;
     }
-    if (window.__reboundAutoContinueMounted && window.__reboundAutoContinueVersion === AUTOCONTINUE_VERSION) return;
+    if (
+      window.__reboundAutoContinueMounted &&
+      window.__reboundAutoContinueVersion === AUTOCONTINUE_VERSION &&
+      !shouldUpgradeToCdp
+    ) {
+      return;
+    }
     if (typeof window.__reboundAutoContinueUnmount === 'function') {
       try { window.__reboundAutoContinueUnmount(); } catch { /* ignore */ }
     }
     const instanceId = `ac_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+    // Write dataset ownership BEFORE dispatching takeover so cross-world listeners
+    // (where CustomEvent.detail becomes null across Chrome MAIN/ISOLATED worlds) unmount immediately.
+    if (docRoot && docRoot.dataset) {
+      docRoot.dataset.reboundAcOwner = instanceId;
+      docRoot.dataset.reboundAcVersion = AUTOCONTINUE_VERSION;
+      docRoot.dataset.reboundAcHasCdp = hasCdpBridge ? '1' : '0';
+    }
     // Notify any instance running in another JS world (Extension ISOLATED vs CDP MAIN) to unmount cleanly.
     try {
       document.dispatchEvent(new CustomEvent('rebound-autocontinue-takeover', { detail: { instanceId, version: AUTOCONTINUE_VERSION } }));
     } catch { /* ignore */ }
-    if (docRoot && docRoot.dataset) {
-      docRoot.dataset.reboundAcOwner = instanceId;
-      docRoot.dataset.reboundAcVersion = AUTOCONTINUE_VERSION;
-    }
     window.__reboundAutoContinueMounted = true;
     window.__reboundAutoContinueVersion = AUTOCONTINUE_VERSION;
 
@@ -2472,6 +2647,40 @@
         return;
       }
 
+      if (typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document)) {
+        pendingSettleDueAt = 0;
+        clearDelayState();
+        if (settleTimer) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+        if (state.status !== 'awaiting_response') {
+          state.status = 'awaiting_response';
+          state.statusReason = 'Waiting for model response...';
+          render();
+        }
+        return;
+      }
+
+      if (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document)) {
+        const turnsAtt = adapter.findModelTurns(document);
+        const lastAttTxt = turnsAtt.length ? adapter.extractTurnText(turnsAtt[turnsAtt.length - 1]) : '';
+        const isTerminalTurn = hasExplicitAskTag(lastAttTxt) || hasExplicitDoneTag(lastAttTxt);
+        if (!isTerminalTurn) {
+          pendingSettleDueAt = 0;
+          if (settleTimer) {
+            clearTimeout(settleTimer);
+            settleTimer = null;
+          }
+          if (state.status !== 'composer_attachment') {
+            state.status = 'composer_attachment';
+            state.statusReason = 'Waiting: unsent attachment in composer';
+            render();
+          }
+          return;
+        }
+      }
+
       // If we are counting down a smart delay / async wait / rate-limit reset on this turn, update countdown or fire when due
       if (state.delayUntil > 0) {
         const nowTs = Date.now();
@@ -2534,6 +2743,8 @@
       // O(1) idle skip when nothing changed and no continue/confirm/retry control, busy MCP job, queued attachment, or armed draft is pending
       if (
         state.status !== 'mcp_busy' &&
+        state.status !== 'composer_attachment' &&
+        state.status !== 'awaiting_response' &&
         !continueBtn &&
         !confirmBtn &&
         !retryBtn &&
@@ -2551,6 +2762,8 @@
 
       if (
         state.status !== 'mcp_busy' &&
+        state.status !== 'composer_attachment' &&
+        state.status !== 'awaiting_response' &&
         !continueBtn &&
         !confirmBtn &&
         !retryBtn &&
@@ -2798,6 +3011,8 @@
       }
       const snapshot = {
         isGenerating: false,
+        pendingUserTurn: typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document),
+        hasUserAttachment: typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document),
         hasContinueButton: Boolean(continueBtn),
         hasConfirmButton: Boolean(confirmBtn),
         hasRetryButton: Boolean(retryBtn),
@@ -2842,8 +3057,18 @@
       }
 
       if (effectiveDecision.action === 'wait') {
-        state.status = effectiveDecision.state === 'mcp_busy' ? 'mcp_busy' : 'watching';
-        state.statusReason = effectiveDecision.reason;
+        state.status = effectiveDecision.state === 'mcp_busy'
+          ? 'mcp_busy'
+          : effectiveDecision.state === 'composer_attachment'
+            ? 'composer_attachment'
+            : effectiveDecision.state === 'awaiting_response'
+              ? 'awaiting_response'
+              : 'watching';
+        state.statusReason = effectiveDecision.state === 'composer_attachment'
+          ? 'Waiting: unsent attachment in composer'
+          : effectiveDecision.state === 'awaiting_response'
+            ? 'Waiting for model response...'
+            : effectiveDecision.reason;
         render();
         return;
       }
@@ -3039,7 +3264,7 @@
             );
             const basePrompt = buildAttachmentFollowUpPrompt(effectiveDecision.attachLabels || [], { isFrench: isFr });
             const merged = mergePromptWithComposerDraft(basePrompt, rawComposerDraft, state.lastSubmittedPrompt);
-            const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
+            const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true, allowAttachments: true });
             const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
             if (sentOk) {
               state.lastSubmittedPrompt = merged.text;
@@ -3113,7 +3338,12 @@
               ? `Sent retry prompt + composer text (${state.consecutiveRetries}/${state.maxRetries})`
               : `Sent retry prompt (${state.consecutiveRetries}/${state.maxRetries})`, true);
           } else {
-            stopNow((sendRes && sendRes.reason) || 'Could not submit retry prompt', true);
+            if (sendRes && sendRes.hasUserAttachment) {
+              state.status = 'composer_attachment';
+              state.statusReason = 'Waiting: unsent attachment in composer';
+            } else {
+              stopNow((sendRes && sendRes.reason) || 'Could not submit retry prompt', true);
+            }
           }
           return;
         }
@@ -3159,6 +3389,11 @@
           const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
           const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
           if (!sentOk) {
+            if (sendRes && sendRes.hasUserAttachment) {
+              state.status = 'composer_attachment';
+              state.statusReason = 'Waiting: unsent attachment in composer';
+              return;
+            }
             if (adapter.isGenerating(document)) {
               state.status = 'generating';
               state.statusReason = 'Model responding...';
@@ -3214,7 +3449,10 @@
       if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
       const composer = adapter.findComposer(document);
       if (!composer || (target !== composer && !composer.contains(target))) return;
-      const hasDraft = Boolean(getEditableText(composer));
+      const hasDraft = Boolean(
+        getEditableText(composer) ||
+        (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document))
+      );
       state.composerDraftArmed = false;
       state.consecutiveCount = 0;
       state.consecutiveRetries = 0;
@@ -3245,7 +3483,10 @@
         || (target.closest && target.closest('button.send-button') && !adapter.isGenerating(document));
       if (clickedSend) {
         const comp = adapter.findComposer(document);
-        const hasDraft = Boolean(comp && getEditableText(comp));
+        const hasDraft = Boolean(
+          (comp && getEditableText(comp)) ||
+          (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document))
+        );
         state.composerDraftArmed = false;
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
@@ -3257,7 +3498,18 @@
         }
       }
     };
+    const onDocComposerPasteOrDrop = ev => {
+      if (!ev.isTrusted || state.inFlight) return;
+      const target = ev.target;
+      if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
+      const zone = typeof adapter.findComposerZone === 'function' ? adapter.findComposerZone(document) : adapter.findComposer(document);
+      if (zone && (target === zone || zone.contains(target))) {
+        state.lastComposerInputAt = Date.now();
+      }
+    };
     document.addEventListener('input', onDocInput, true);
+    document.addEventListener('paste', onDocComposerPasteOrDrop, true);
+    document.addEventListener('drop', onDocComposerPasteOrDrop, true);
     document.addEventListener('keydown', onDocKeydown, true);
     document.addEventListener('click', onDocClick, true);
 
@@ -3391,9 +3643,9 @@
     function render() {
       const dotCls = !state.enabled
         ? (state.pausedByManualStop || state.status === 'paused_manual_stop' ? 'warn' : '')
-        : state.status === 'generating' || state.status === 'waiting' || state.status === 'allowing' || state.status === 'mcp_busy' || state.status === 'cooldown'
+        : state.status === 'generating' || state.status === 'awaiting_response' || state.status === 'waiting' || state.status === 'allowing' || state.status === 'mcp_busy' || state.status === 'cooldown'
           ? 'busy'
-          : state.status === 'stopped'
+          : state.status === 'stopped' || state.status === 'composer_attachment'
             ? 'warn'
             : 'on';
       const summary = formatPillSummary(state);
@@ -3987,7 +4239,8 @@
     render();
     fetchGroundTruth().then(gt => { if (gt) render(); });
     const onTakeover = ev => {
-      const otherId = ev && ev.detail && ev.detail.instanceId;
+      const otherId = (ev && ev.detail && ev.detail.instanceId)
+        || (docRoot && docRoot.dataset ? docRoot.dataset.reboundAcOwner : '');
       if (otherId && otherId !== instanceId) {
         unmountSelf();
       }
@@ -4060,6 +4313,8 @@
       disconnectObserver();
       clearInterval(hostGuardTimer);
       document.removeEventListener('input', onDocInput, true);
+      document.removeEventListener('paste', onDocComposerPasteOrDrop, true);
+      document.removeEventListener('drop', onDocComposerPasteOrDrop, true);
       document.removeEventListener('keydown', onDocKeydown, true);
       document.removeEventListener('click', onDocClick, true);
       document.removeEventListener('rebound-autocontinue-takeover', onTakeover);
@@ -4067,6 +4322,7 @@
       if (docRoot && docRoot.dataset && docRoot.dataset.reboundAcOwner === instanceId) {
         delete docRoot.dataset.reboundAcOwner;
         delete docRoot.dataset.reboundAcVersion;
+        delete docRoot.dataset.reboundAcHasCdp;
       }
       window.__reboundAutoContinueMounted = false;
     }

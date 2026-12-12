@@ -313,7 +313,9 @@ const NO_WINDOW_EXIT_SECS: u64 = 45;
 pub use crate::supervisor::list_running_instances;
 
 pub fn translate_ui_text(lang: &str, key: &str, vars: &[(&str, String)]) -> String {
-    let textes: Value = serde_json::from_slice(EMBED_TEXTES_JSON).unwrap_or_else(|_| json!({}));
+    static TEXTES_CACHE: OnceLock<Value> = OnceLock::new();
+    let textes = TEXTES_CACHE
+        .get_or_init(|| serde_json::from_slice(EMBED_TEXTES_JSON).unwrap_or_else(|_| json!({})));
     let mut s = textes
         .get(lang)
         .and_then(|m| m.get(key))
@@ -420,10 +422,14 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
     if running.is_empty() {
         return (0, Vec::new());
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1200))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    static BG_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = BG_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(1200))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
     let mut pending_total = 0usize;
     let mut alerts = Vec::new();
     for inst in running {
@@ -1227,7 +1233,12 @@ async fn run_ui_server_inner(
                     }
                 }
 
-                if last_auto_repair.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                let repair_interval = if st.funnel_repair_failures.read().unwrap().is_empty() {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_secs(10)
+                };
+                if last_auto_repair.is_none_or(|t| t.elapsed() >= repair_interval) {
                     last_auto_repair = Some(Instant::now());
                     auto_repair_permanent_funnel_routes(&st, &mut repair_tracker).await;
                 }
@@ -3939,12 +3950,13 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>, read_on
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     let sess = query.get("session").map(|s| s.as_str()).unwrap_or("");
+    let lite = query.get("lite").map(|s| s == "1" || s == "true").unwrap_or(false);
     let mut all = state.list_instances();
     if target_port > 0 && !all.iter().any(|r| r.port == target_port) {
         state.invalidate_instances_cache();
         all = state.list_instances();
     }
-    let permanentes = build_permanentes_json(state, &all);
+    let permanentes = if lite { Vec::new() } else { build_permanentes_json(state, &all) };
     if all.is_empty() {
         return Json(json!({ "enMarche": false, "instances": [], "permanentes": permanentes })).into_response();
     }
@@ -4015,33 +4027,36 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>, read_on
         .into_response();
     };
 
-    let global_cfg = load_config();
-    let inst: Vec<Value> = all
-        .iter()
-        .map(|r| {
-            let ov = if r.project.is_empty() {
-                Map::new()
-            } else {
-                crate::config::load_project_overrides_from(&global_cfg, Path::new(&r.project))
-            };
-            let ov_count = crate::config::count_project_overrides(&ov);
-            let ov_badges = crate::config::project_override_badges(&ov);
-            let git_branch = if r.project.is_empty() {
-                None
-            } else {
-                read_git_branch(Path::new(&r.project))
-            };
-            json!({
-                "port": r.port,
-                "dossier": r.project,
-                "sandbox": r.sandbox,
-                "actif": r.port == target.port,
-                "overrideCount": ov_count,
-                "overrideBadges": ov_badges,
-                "gitBranch": git_branch,
+    let inst: Vec<Value> = if lite {
+        Vec::new()
+    } else {
+        let global_cfg = load_config();
+        all.iter()
+            .map(|r| {
+                let ov = if r.project.is_empty() {
+                    Map::new()
+                } else {
+                    crate::config::load_project_overrides_from(&global_cfg, Path::new(&r.project))
+                };
+                let ov_count = crate::config::count_project_overrides(&ov);
+                let ov_badges = crate::config::project_override_badges(&ov);
+                let git_branch = if r.project.is_empty() {
+                    None
+                } else {
+                    read_git_branch(Path::new(&r.project))
+                };
+                json!({
+                    "port": r.port,
+                    "dossier": r.project,
+                    "sandbox": r.sandbox,
+                    "actif": r.port == target.port,
+                    "overrideCount": ov_count,
+                    "overrideBadges": ov_badges,
+                    "gitBranch": git_branch,
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
 
     let fmt_time = |iso: &str| {
         parse_local_datetime(iso)
@@ -4240,6 +4255,8 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>, read_on
         "horsDossier": d["skipJail"],
         "reseauLocal": d["allowPrivateNetwork"],
         "autoApproveRequests": d["autoApproveRequests"],
+        "worktreeIsolation": d["worktreeIsolation"],
+        "budgetAppelMs": d["budgetAppelMs"],
         "trustMode": d["trustMode"],
         "toolsHash": d["toolsHash"],
         "taches": taches,
@@ -4436,10 +4453,13 @@ async fn handle_ui_mcp_setting(state: &UiState, body: &Bytes) -> Response {
     let b: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
     let port = b.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
     let mut patch = Map::new();
-    for k in ["readOnly", "disableShell", "skipJail", "allowPrivateNetwork"] {
+    for k in ["readOnly", "disableShell", "skipJail", "allowPrivateNetwork", "worktreeIsolation"] {
         if let Some(v) = b.get(k).and_then(|x| x.as_bool()) {
             patch.insert(k.into(), json!(v));
         }
+    }
+    if let Some(bm) = b.get("budgetAppelMs").and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))) {
+        patch.insert("budgetAppelMs".into(), json!(bm.clamp(3_000, 60_000)));
     }
     if let Some(raw_aa) = b.get("autoApproveRequests").and_then(|x| x.as_str()) {
         let norm = crate::config::normalize_auto_approve_mode(raw_aa);

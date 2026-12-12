@@ -656,6 +656,57 @@ impl SessionHub {
             .collect()
     }
 
+    /// Summarizes peer AI sessions recently active on this project (excluding `current_session_id`),
+    /// so parallel agents know when another session is editing the same repo and can self-isolate.
+    pub fn peer_sessions_summary(&self, current_session_id: &str) -> Vec<String> {
+        let cur_meta = self.sessions.get(current_session_id);
+        let cur_client = cur_meta
+            .map(|s| readable_client_name(&s.client).to_ascii_lowercase())
+            .unwrap_or_default();
+        let cur_title = cur_meta
+            .map(|s| s.title.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for s in self.list_sessions() {
+            let sid = s["id"].as_str().unwrap_or("");
+            if sid.is_empty() || sid == current_session_id {
+                continue;
+            }
+            let active = s["active"].as_u64().unwrap_or(0);
+            let idle = s["idleSec"].as_u64().unwrap_or(u64::MAX);
+            if active == 0 && idle > 600 {
+                continue;
+            }
+            let peer_client = readable_client_name(s["client"].as_str().unwrap_or("")).to_ascii_lowercase();
+            let peer_title = s["title"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            if !cur_title.is_empty() && peer_client == cur_client && peer_title == cur_title {
+                continue;
+            }
+            let disp = s["displayName"].as_str().unwrap_or("Agent");
+            let state = if active > 0 {
+                let tool = s["activeTool"].as_str().unwrap_or("working");
+                let tgt = s["activeTarget"].as_str().unwrap_or("");
+                if tgt.is_empty() {
+                    format!("active: {tool}")
+                } else {
+                    format!("active: {tool} {tgt}")
+                }
+            } else {
+                format!("idle {idle}s")
+            };
+            let recent: Vec<&str> = s["recentTargets"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).take(3).collect())
+                .unwrap_or_default();
+            if recent.is_empty() {
+                out.push(format!("- {disp} ({state})"));
+            } else {
+                out.push(format!("- {disp} ({state}; recent: {})", recent.join(", ")));
+            }
+        }
+        out
+    }
+
     pub fn set_session_activity(&mut self, session_id: &str, tool: &str, target: &str, zone: &str) {
         if session_id.is_empty() {
             return;
@@ -774,6 +825,7 @@ pub fn server_instructions(
         "For multi-file edits use apply_patch (atomic unified diff, one undo entry); for long tasks track steps with plan_manage.".to_string(),
         "When executing multi-step tasks or auto-continued web sessions: update plan_manage as each step completes, end with [REBOUND_WAIT:30s] (or another duration) if waiting for an async/external process to finish before re-checking, and end your final response with [REBOUND_DONE] once every step is complete, or [REBOUND_ASK] when blocked on a human choice, credentials, or owner-only action.".to_string(),
         "Git repository in a subfolder: use the repo parameter on git tools (get_current_project lists repositories in the folder).".to_string(),
+        "Parallel sessions on the same Git repo: NEVER stop or ask the user for arbitration when a peer session is active — call manage_worktree(action=\"enter\", name=\"<short-task-name>\") immediately to isolate your edits and commits in your own Git worktree (reattachable across reconnects by the same name).".to_string(),
         "Every write, move, or deletion is recorded: list_changes lists them, undo_change reverts them (tell the user after an error).".to_string(),
         "Paths outside this folder are inaccessible, except read-only lent folders read via @name/path (list_directory on \"@\" lists them).".to_string(),
     ];
@@ -1234,8 +1286,17 @@ pub async fn handle_rpc(
                 }
             }
             if let Some(ref block) = ctx_suffix {
+                let peers = hub.lock().unwrap().peer_sessions_summary(session_id);
+                let peer_note = if peers.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\n\n--- Active peer AI sessions on this project ---\n{}\nTip: call manage_worktree(action=\"enter\", name=\"<task>\") to isolate your own Git worktree and work in parallel without conflicts.",
+                        peers.join("\n")
+                    )
+                };
                 if let Ok(ref mut out) = res {
-                    out.text = format!("{}\n\n{block}", out.text);
+                    out.text = format!("{}\n\n{block}{peer_note}", out.text);
                 }
             }
 

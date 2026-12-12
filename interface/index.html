@@ -21,7 +21,6 @@
       <h1>rebound-mcp</h1>
       <div class="brand-upd-wrap" id="brand-upd-wrap">
         <button type="button" class="brand-version" id="brand-version" hidden aria-expanded="false" aria-haspopup="true" data-t-title="ui.upd.open_updates" title="Updates"></button>
-        <button type="button" class="mini-btn principal brand-upd-quick" id="btn-topbar-upd-install" hidden data-t="ui.upd.quick_install">Update</button>
         <div class="brand-upd-pop" id="topbar-upd-pop" hidden role="dialog" aria-label="Updates">
           <div class="brand-upd-pop-head">
             <strong id="topbar-upd-title" data-t="ui.upd.open_updates">Updates</strong>
@@ -98,15 +97,6 @@
   </header>
 
   <div id="connexion" class="bandeau" hidden data-t="ui.banner.disconnected">Connection lost: the window is no longer receiving status updates. Relaunch the "rebound-mcp" shortcut.</div>
-  <div id="bandeau-update" class="bandeau-update" hidden role="region" aria-live="polite">
-    <span id="update-banner-txt"></span>
-    <div class="bandeau-actions">
-      <button type="button" class="mini-btn" id="btn-update-details" data-t="ui.upd.open_updates">Open Updates</button>
-      <a id="btn-update-notes" class="mini-btn" href="#" target="_blank" rel="noopener" hidden data-t="ui.upd.release_notes">Release notes</a>
-      <button type="button" class="mini-btn principal" id="btn-update-install" data-t="ui.upd.install">Install now</button>
-      <button type="button" class="mini-btn" id="btn-update-dismiss" data-t="ui.upd.dismiss">Later</button>
-    </div>
-  </div>
   <div id="bandeau-updated-ok" class="bandeau-updated-ok" hidden role="status" aria-live="polite">
     <span id="updated-ok-txt"></span>
     <div class="bandeau-actions">
@@ -496,8 +486,8 @@
                 <div class="ui-more-wrap" data-more-scope="solo-ed">
                   <button type="button" class="mini-btn mini-ico ui-more-btn" aria-expanded="false" aria-haspopup="true" data-t-title="ui.studio.more_actions" title="More actions">⋯</button>
                   <div class="ui-more-menu">
-                    <button type="button" class="mini-btn mini-ico" id="ed-prev-hunk" disabled hidden data-t-title="ui.studio.prev_change" title="Previous change">↑</button>
-                    <button type="button" class="mini-btn mini-ico" id="ed-next-hunk" disabled hidden data-t-title="ui.studio.next_change" title="Next change">↓</button>
+                    <button type="button" class="mini-btn mini-ico" id="ed-prev-hunk" disabled data-t-title="ui.studio.prev_change" title="Previous change">↑</button>
+                    <button type="button" class="mini-btn mini-ico" id="ed-next-hunk" disabled data-t-title="ui.studio.next_change" title="Next change">↓</button>
                     <button type="button" class="mini-btn mini-ico" id="ed-chercher" data-t-title="ui.studio.find_title" title="Find in file (Ctrl+F)">🔎</button>
                     <button type="button" class="mini-btn" id="ed-annuler" hidden data-t="ui.studio.undo_file" data-t-title="ui.studio.undo_file_title" title="Undo this file change">↩ Undo</button>
                     <button type="button" class="mini-btn mini-ico" id="ed-copier-chemin" disabled data-t-title="ui.studio.copy_path_title" title="Copy file path">📋</button>
@@ -765,16 +755,41 @@
               <span></span>
               <p class="aide doux" data-t="ui.session.private_net_help">Allow HTTP/HTTPS requests to LAN IPs (192.168.x.x, localhost, Tailscale).</p>
             </div>
+            <div class="ligne ligne-toggle ligne-info" id="ligne-worktree">
+              <label for="mcp-worktree" data-t="ui.session.worktree">Session Git worktree</label>
+              <input type="checkbox" class="interrupteur" id="mcp-worktree" data-mcp="worktreeIsolation">
+              <span></span>
+              <p class="aide doux" data-t="ui.session.worktree_help">Isolates each parallel AI session in its own Git worktree (.rebound-worktrees/) so agents never overwrite each other.</p>
+            </div>
+            <div class="ligne ligne-toggle ligne-info" id="ligne-budget">
+              <label for="mcp-budget" data-t="ui.session.budget">Call timeout budget</label>
+              <select id="mcp-budget" class="input-compact" data-mcp-select="budgetAppelMs">
+                <option value="5000">5 s</option>
+                <option value="15000">15 s</option>
+                <option value="30000">30 s</option>
+                <option value="60000">60 s</option>
+              </select>
+              <span></span>
+              <p class="aide doux" data-t="ui.session.budget_help">Maximum wait before a long shell command continues as a background job.</p>
+            </div>
             <div class="ligne ligne-toggle ligne-info" id="ligne-auto-approve">
               <label for="mcp-auto-approve" data-t="ui.session.auto_approve">Auto-approve requests</label>
-              <select id="mcp-auto-approve" class="input-compact" data-mcp-select="autoApproveRequests">
+              <div class="seg-group" id="mcp-auto-approve-seg" role="group">
+                <button type="button" class="mini-btn seg-btn" data-aa-mode="off" aria-pressed="true" data-t="ui.session.aa_off">Manual</button>
+                <button type="button" class="mini-btn seg-btn" data-aa-mode="safe" aria-pressed="false" data-t="ui.session.aa_safe">Smart</button>
+                <button type="button" class="mini-btn seg-btn" data-aa-mode="session" aria-pressed="false" data-t="ui.session.aa_session">Session</button>
+              </div>
+              <select id="mcp-auto-approve" class="input-compact" data-mcp-select="autoApproveRequests" hidden>
                 <option value="off" data-t="cfg.auto_approve.off">Manual (ask for every request)</option>
                 <option value="safe" data-t="cfg.auto_approve.safe">Smart (read-only tools, safe folders, declared tasks)</option>
                 <option value="session" data-t="cfg.auto_approve.session">Auto for this session (respects blocked paths &amp; deny)</option>
               </select>
               <span></span>
-              <p class="aide doux" data-t="ui.session.auto_approve_help">Automatically accepts agent access requests for this session without modifying permanent rules.</p>
+              <p class="aide doux" id="mcp-auto-approve-desc" data-t="ui.session.auto_approve_help">Automatically accepts agent access requests for this session without modifying permanent rules.</p>
             </div>
+          </div>
+
+          <div class="carte studio-seance-perms-card" id="carte-seance-activite">
             <div class="section-titre-badge">
               <h3 data-t="ui.session.jobs">Running jobs</h3>
               <span class="compte-pill" id="taches-compte">0</span>

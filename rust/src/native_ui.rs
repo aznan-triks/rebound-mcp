@@ -310,7 +310,7 @@ fn create_webview<'a>(
 
     #[cfg(target_os = "windows")]
     let builder = builder.with_additional_browser_args(
-        "--in-process-gpu --renderer-process-limit=1 --disable-webgl --disable-gpu-shader-disk-cache --disk-cache-size=2097152 --media-cache-size=2097152 --disable-extensions --disable-sync --disable-background-networking --disable-component-update --disable-default-apps --disable-speech-api --disable-breakpad --disable-crash-reporter --disable-metrics --disable-metrics-reporting --no-pings --disable-domain-reliability --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,SpareRendererForSitePerProcess --js-flags=--max-old-space-size=256",
+        "--in-process-gpu --renderer-process-limit=1 --disable-webgl --disable-gpu-shader-disk-cache --disk-cache-size=2097152 --media-cache-size=2097152 --disable-extensions --disable-sync --disable-background-networking --disable-component-update --disable-default-apps --disable-speech-api --disable-breakpad --disable-crash-reporter --disable-metrics --disable-metrics-reporting --no-pings --disable-domain-reliability --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,SpareRendererForSitePerProcess --js-flags=--max-old-space-size=128",
     );
 
     // On Linux, `build_gtk` works on both Wayland and X11 (`build(window)` only supports X11).
@@ -345,6 +345,25 @@ fn create_webview<'a>(
     }
 
     Ok(wv)
+}
+
+#[cfg(target_os = "windows")]
+fn set_webview_memory_low(wv: &WebView, low: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows_core::Interface;
+    if let Ok(wv19) = wv.webview().cast::<ICoreWebView2_19>() {
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        unsafe {
+            let _ = wv19.SetMemoryUsageTargetLevel(level);
+        }
+    }
 }
 
 fn restore_window_and_webview(
@@ -547,7 +566,7 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
             let mut last_tip = String::new();
             let mut seen_alerts: HashSet<String> = HashSet::new();
             loop {
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 let lang = detect_ui_lang();
                 let (pending_count, alerts) = poll_background_alerts(&lang).await;
                 let active_keys: HashSet<String> = alerts.iter().map(|a| a.key.clone()).collect();
@@ -843,7 +862,20 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                 *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent { event, .. } => match event {
+                WindowEvent::Focused(focused) => {
+                    #[cfg(target_os = "windows")]
+                    if let Some(ref wv) = webview {
+                        set_webview_memory_low(wv, !focused || window.is_minimized());
+                    }
+                    let _ = focused;
+                }
                 WindowEvent::Resized(sz) => {
+                    #[cfg(target_os = "windows")]
+                    if let Some(ref wv) = webview {
+                        if window.is_minimized() {
+                            set_webview_memory_low(wv, true);
+                        }
+                    }
                     if !window.is_minimized() && is_valid_window_size(sz.width, sz.height) {
                         last_size = sz;
                     }

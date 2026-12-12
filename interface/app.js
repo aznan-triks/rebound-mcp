@@ -885,7 +885,7 @@ function majChronosDirect() {
     }
   }
 }
-setInterval(() => { if (!document.hidden) majChronosDirect(); }, 500);
+setInterval(() => { if (!document.hidden && (document.hasFocus ? document.hasFocus() : true)) majChronosDirect(); }, 1000);
 
 function carte(a, cls, multiSess = false, callKey = '') {
   const cat = categorieOutil(a.outil);
@@ -1917,8 +1917,6 @@ function majHunks() {
   const desactive = hunksActuels.length === 0;
   $('#ed-prev-hunk').disabled = desactive;
   $('#ed-next-hunk').disabled = desactive;
-  $('#ed-prev-hunk').hidden = desactive;
-  $('#ed-next-hunk').hidden = desactive;
 }
 function allerHunk(delta) {
   if (!hunksActuels.length) return;
@@ -5341,6 +5339,18 @@ function ingererSceneMulti(st, s) {
   for (const k of [...notifsEnvoyees]) {
     if (k.startsWith(`access:${st.port}:`) && !activeMultiKeys.has(k)) notifsEnvoyees.delete(k);
   }
+  if (st.tabOrder.length > 4) {
+    for (let i = 4; i < st.tabOrder.length; i++) {
+      const stalePath = st.tabOrder[i];
+      if (stalePath === st.selectedFile) continue;
+      const stale = st.files.get(stalePath);
+      if (stale) {
+        stale.lignesHtml = null;
+        stale.avant = null;
+        stale.apres = null;
+      }
+    }
+  }
   const evs = Array.isArray(s.evenements) ? s.evenements : [];
   const hadPrevSeq = st.seq > 0;
   if (typeof s.seq === 'number') st.seq = s.seq;
@@ -6343,7 +6353,7 @@ function creerTuileMulti(st) {
   });
   const headMore = creerMenuOverflow('multi-head', [paneBtns, bCopy]);
   acts.append(headMore, bFocus);
-  head.append(ident, tilePlan, status, acts);
+  head.append(ident, status, tilePlan, acts);
 
   const accessBox = document.createElement('div');
   accessBox.className = 'multi-tile-access';
@@ -6435,10 +6445,10 @@ function creerTuileMulti(st) {
   const edTools = document.createElement('div');
   edTools.className = 'mini-actions multi-ed-tools';
   const bPrevHunk = Object.assign(document.createElement('button'), {
-    type: 'button', className: 'mini-btn mini-ico', disabled: true, hidden: true, textContent: '↑', title: t('ui.studio.prev_change')
+    type: 'button', className: 'mini-btn mini-ico', disabled: true, textContent: '↑', title: t('ui.studio.prev_change')
   });
   const bNextHunk = Object.assign(document.createElement('button'), {
-    type: 'button', className: 'mini-btn mini-ico', disabled: true, hidden: true, textContent: '↓', title: t('ui.studio.next_change')
+    type: 'button', className: 'mini-btn mini-ico', disabled: true, textContent: '↓', title: t('ui.studio.next_change')
   });
   const allerHunkTuileMulti = delta => {
     const hunks = collecterHunksEditeur(code);
@@ -6830,8 +6840,8 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
     if (refs.edTitle) { refs.edTitle.textContent = t('ui.studio.editor_idle'); refs.edTitle.title = ''; }
     if (refs.edStats) refs.edStats.hidden = true;
     if (refs.bUndo) refs.bUndo.hidden = true;
-    if (refs.bPrevHunk) { refs.bPrevHunk.disabled = true; refs.bPrevHunk.hidden = true; }
-    if (refs.bNextHunk) { refs.bNextHunk.disabled = true; refs.bNextHunk.hidden = true; }
+    if (refs.bPrevHunk) refs.bPrevHunk.disabled = true;
+    if (refs.bNextHunk) refs.bNextHunk.disabled = true;
     if (refs.bCopyPath) refs.bCopyPath.disabled = true;
     if (refs.bOpenOs) refs.bOpenOs.disabled = true;
     if (refs.bCopyCode) refs.bCopyCode.disabled = true;
@@ -6990,8 +7000,8 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
   code.replaceChildren(refs.codePin, frag);
   code.dataset.hunkIdx = '-1';
   const hasHunks = collecterHunksEditeur(code).length > 0;
-  if (refs.bPrevHunk) { refs.bPrevHunk.disabled = !hasHunks; refs.bPrevHunk.hidden = !hasHunks; }
-  if (refs.bNextHunk) { refs.bNextHunk.disabled = !hasHunks; refs.bNextHunk.hidden = !hasHunks; }
+  if (refs.bPrevHunk) refs.bPrevHunk.disabled = !hasHunks;
+  if (refs.bNextHunk) refs.bNextHunk.disabled = !hasHunks;
   majPinTuileMulti(refs, st);
   if (refs.edFindBar && !refs.edFindBar.hidden && typeof refs.runTileFind === 'function') {
     refs.runTileFind(0);
@@ -7369,7 +7379,7 @@ async function sonderMultiMaintenant() {
       await Promise.allSettled(instancesConnues.map(async inst => {
         const st = obtenirEtatMulti(inst);
         const [mcpRes, sceneRes] = await Promise.allSettled([
-          api(`mcp?port=${inst.port}`),
+          api(`mcp?port=${inst.port}&lite=1`),
           api(`scene?port=${inst.port}&depuis=${st.seq}&pre=1&arbre=${st.treeLoaded ? 0 : 1}`)
         ]);
         if (mcpRes.status === 'fulfilled' && mcpRes.value) {
@@ -7390,7 +7400,7 @@ async function sonderMultiMaintenant() {
       const others = instancesConnues.filter(i => i.port !== instancePort);
       const activeNames = [];
       await Promise.allSettled(others.map(async inst => {
-        const m = await api(`mcp?port=${inst.port}`);
+        const m = await api(`mcp?port=${inst.port}&lite=1`);
         if (m && Array.isArray(m.enCours) && m.enCours.length > 0) {
           activeNames.push(nomDossier(inst.dossier));
         }
@@ -7844,7 +7854,7 @@ function afficherMcp(m) {
     }
   }
 
-  const etats = { readOnly: m.lectureSeule, disableShell: !m.shell, skipJail: m.horsDossier, allowPrivateNetwork: !!m.reseauLocal };
+  const etats = { readOnly: m.lectureSeule, disableShell: !m.shell, skipJail: m.horsDossier, allowPrivateNetwork: !!m.reseauLocal, worktreeIsolation: !!m.worktreeIsolation };
   for (const c of document.querySelectorAll('input[data-mcp]')) {
     if (document.activeElement !== c) c.checked = c.dataset.inverse ? !etats[c.dataset.mcp] : etats[c.dataset.mcp];
   }
@@ -7856,9 +7866,26 @@ function afficherMcp(m) {
     $('#ligne-hors').classList.toggle('actif', !!m.horsDossier);
   }
   if ($('#ligne-reseau')) $('#ligne-reseau').classList.toggle('actif', !!m.reseauLocal);
+  if ($('#ligne-worktree')) $('#ligne-worktree').classList.toggle('actif', !!m.worktreeIsolation);
+  const selBudget = $('#mcp-budget');
+  if (selBudget && document.activeElement !== selBudget && Number(m.budgetAppelMs) > 0) {
+    const bVal = String(m.budgetAppelMs);
+    if (![...selBudget.options].some(o => o.value === bVal)) {
+      selBudget.add(new Option(`${Math.round(Number(m.budgetAppelMs) / 1000)} s`, bVal));
+    }
+    selBudget.value = bVal;
+  }
   const aaMode = (m && m.autoApproveRequests) || 'off';
   const selAa = $('#mcp-auto-approve');
   if (selAa && document.activeElement !== selAa) selAa.value = aaMode;
+  for (const btn of document.querySelectorAll('#mcp-auto-approve-seg [data-aa-mode]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.aaMode === aaMode));
+  }
+  const aaDesc = $('#mcp-auto-approve-desc');
+  if (aaDesc) {
+    const k = aaMode === 'session' ? 'cfg.auto_approve.session' : (aaMode === 'safe' ? 'cfg.auto_approve.safe' : 'cfg.auto_approve.off');
+    aaDesc.textContent = t(k);
+  }
   if ($('#ligne-auto-approve')) {
     $('#ligne-auto-approve').classList.toggle('actif', aaMode !== 'off');
     $('#ligne-auto-approve').classList.toggle('ligne-warn', aaMode === 'session');
@@ -8716,7 +8743,18 @@ for (const c of document.querySelectorAll('input[data-mcp]')) c.addEventListener
 });
 for (const s of document.querySelectorAll('select[data-mcp-select]')) s.addEventListener('change', async () => {
   await avecChargement(s, async () => {
-    const r = await api('mcp-reglage', { port: instancePort, [s.dataset.mcpSelect]: s.value }).catch(e => ({ ok: false, message: e.message }));
+    const rawVal = s.dataset.mcpSelect === 'budgetAppelMs' ? Number(s.value) : s.value;
+    const r = await api('mcp-reglage', { port: instancePort, [s.dataset.mcpSelect]: rawVal }).catch(e => ({ ok: false, message: e.message }));
+    toast(r.message, !r.ok);
+    dernierSigAcces = '';
+    await sonder();
+    sonderScene();
+  });
+});
+for (const b of document.querySelectorAll('#mcp-auto-approve-seg [data-aa-mode]')) b.addEventListener('click', async () => {
+  const mode = b.dataset.aaMode || 'off';
+  await avecChargement(b, async () => {
+    const r = await api('mcp-reglage', { port: instancePort, autoApproveRequests: mode }).catch(e => ({ ok: false, message: e.message }));
     toast(r.message, !r.ok);
     dernierSigAcces = '';
     await sonder();
@@ -9957,7 +9995,6 @@ function ouvrirSectionMisesAJour() {
 function majProgressionUpdate(prog) {
   const box = $('#upd-progress');
   const popProg = $('#topbar-upd-prog');
-  const quickBtn = $('#btn-topbar-upd-install');
   if (!prog) return;
   const active = !!prog.active;
   const phase = prog.phase || 'idle';
@@ -10012,16 +10049,6 @@ function majProgressionUpdate(prog) {
   if (popTxt) {
     popTxt.textContent = detailTxt ? `${pct}% · ${detailTxt}` : `${pct}%`;
     popTxt.classList.toggle('err', isErr);
-  }
-  if (quickBtn && !quickBtn.hidden) {
-    if (active) {
-      quickBtn.disabled = true;
-      quickBtn.textContent = phase === 'restarting' ? '↻ …' : `${pct}%`;
-    } else {
-      quickBtn.disabled = false;
-      const staged = dernierUpdate && dernierUpdate.stagedVersion && dernierUpdate.stagedVersion === dernierUpdate.latestVersion;
-      quickBtn.textContent = t(staged ? 'ui.upd.install_ready' : 'ui.upd.quick_install');
-    }
   }
   if (phase === 'restarting' && !updRestartReconnecting) {
     updRestartReconnecting = true;
@@ -10514,17 +10541,12 @@ function majAffichageUpdate(upd) {
     appVersion = curVer;
     const bv = $('#brand-version');
     if (bv) {
-      bv.textContent = avail ? `v${curVer} · ⬆ v${upd.latestVersion}` : 'v' + curVer;
+      bv.textContent = avail ? `v${curVer} ↑` : 'v' + curVer;
+      bv.title = avail
+        ? t('ui.upd.banner', { latest: upd.latestVersion, current: curVer })
+        : t('ui.upd.open_updates');
       bv.classList.toggle('has-update', avail);
       bv.hidden = false;
-    }
-  }
-  const quickInst = $('#btn-topbar-upd-install');
-  if (quickInst) {
-    quickInst.hidden = !(avail && canSelf);
-    if (avail && canSelf && !updInstalling) {
-      quickInst.textContent = t(staged ? 'ui.upd.install_ready' : 'ui.upd.quick_install');
-      quickInst.title = t('ui.upd.banner', { latest: upd.latestVersion, current: curVer || '?' });
     }
   }
   if ($('#topbar-upd-ver')) {
@@ -10564,20 +10586,6 @@ function majAffichageUpdate(upd) {
     okBanner.hidden = !showOk;
     if (showOk && $('#updated-ok-txt')) {
       $('#updated-ok-txt').textContent = t('ui.upd.just_updated', { from: upd.justUpdatedFrom, to: curVer || '?' });
-    }
-  }
-  const banner = $('#bandeau-update');
-  if (banner) {
-    banner.hidden = !avail || updateDismissedVer === upd.latestVersion;
-    if (avail) {
-      $('#update-banner-txt').textContent = t('ui.upd.banner', { latest: upd.latestVersion, current: curVer || '?' });
-      const ln = $('#btn-update-notes');
-      if (ln) { ln.hidden = !upd.releaseUrl; if (upd.releaseUrl) ln.href = upd.releaseUrl; }
-      const bInstTop = $('#btn-update-install');
-      if (bInstTop) {
-        bInstTop.hidden = !canSelf;
-        bInstTop.textContent = t(staged ? 'ui.upd.install_ready' : 'ui.upd.install');
-      }
     }
   }
   if ($('#upd-current-ver')) $('#upd-current-ver').textContent = t('ui.upd.current_version', { ver: curVer || '?' });
@@ -13165,16 +13173,21 @@ async function chargerConfig() {
     };
     $('#btn-densite-confort')?.addEventListener('click', () => setDensite(false));
     $('#btn-densite-compact')?.addEventListener('click', () => setDensite(true));
+    const COMPACT_CLASSES = ['compact-palette-kbd', 'compact-palette', 'compact-titre', 'compact-funnel', 'compact-tabs', 'compact-proj'];
+    let lastTopbarCompactLevel = 0;
+    let lastTopbarInline = false;
+    let lastTopbarWidth = 0;
     function ajusterModeInstancesBarre() {
       const wrap = $('#instances-barre');
       const inline = $('#instances-inline');
       const droite = $('.barre-droite');
       const barre = $('.barre');
       const onglets = $('.onglets');
+      const agentsPill = $('#barre-agents-pill');
       if (!droite || !barre) return;
 
-      const barreDeborde = () => {
-        const margin = 4;
+      const barreDeborde = (extraMargin = 0) => {
+        const margin = 4 + Math.max(0, extraMargin);
         if (barre.scrollWidth > barre.clientWidth + 1) return true;
         if (droite.scrollWidth > droite.clientWidth + 1) return true;
         const bRect = barre.getBoundingClientRect();
@@ -13182,7 +13195,7 @@ async function chargerConfig() {
         if (dRect.right > bRect.right - 2) return true;
         if (onglets) {
           const oRect = onglets.getBoundingClientRect();
-          if (oRect.right > dRect.left - 2) return true;
+          if (oRect.right > dRect.left - 2 - Math.max(0, extraMargin)) return true;
         }
         const style = getComputedStyle(droite);
         const gap = parseFloat(style.columnGap || style.gap) || 0;
@@ -13202,11 +13215,37 @@ async function chargerConfig() {
         return needed > droite.clientWidth - margin;
       };
 
-      barre.classList.remove('compact-palette-kbd', 'compact-palette', 'compact-titre', 'compact-funnel', 'compact-tabs', 'compact-proj');
+      const applyLevel = (lvl, useInline) => {
+        for (let i = 0; i < COMPACT_CLASSES.length; i++) {
+          barre.classList.toggle(COMPACT_CLASSES[i], i < lvl);
+        }
+        if (wrap) wrap.classList.toggle('mode-inline', Boolean(useInline));
+      };
 
-      if (wrap && !wrap.hidden && inline && inline.children.length > 0) {
-        wrap.classList.add('mode-inline');
-        if (!barreDeborde()) {
+      const curWidth = barre.clientWidth;
+      const widthGrew = lastTopbarWidth > 0 && curWidth - lastTopbarWidth >= 16;
+      const widthChanged = Math.abs(curWidth - lastTopbarWidth) >= 2;
+      // Reserve hysteresis when un-compacting so transient pills (#barre-agents-pill) never make topbar buttons bounce back and forth.
+      const agentsHiddenPad = agentsPill && agentsPill.hidden ? 52 : 0;
+      const uncompactMargin = widthGrew ? 8 : (24 + agentsHiddenPad);
+      const canTryInline = Boolean(wrap && !wrap.hidden && inline && inline.children.length > 0);
+
+      // Fast stable path: if window width didn't change and current layout does not overflow, keep current compaction level frozen.
+      if (!widthChanged && lastTopbarWidth > 0 && !barreDeborde(0)) {
+        if (!canTryInline && lastTopbarInline && wrap) {
+          wrap.classList.remove('mode-inline');
+          lastTopbarInline = false;
+        }
+        return;
+      }
+
+      if (canTryInline) {
+        applyLevel(0, true);
+        const inlineMargin = lastTopbarInline ? 0 : uncompactMargin;
+        if (!barreDeborde(inlineMargin)) {
+          lastTopbarCompactLevel = 0;
+          lastTopbarInline = true;
+          lastTopbarWidth = curWidth;
           const pop = $('#instances-menu-pop');
           if (pop && !pop.hidden) {
             pop.hidden = true;
@@ -13214,19 +13253,18 @@ async function chargerConfig() {
           }
           return;
         }
-        wrap.classList.remove('mode-inline');
-      } else if (wrap) {
-        wrap.classList.remove('mode-inline');
       }
 
-      // Strict monotonic compaction order so the active project name stays intact until last resort:
-      // 1) Ctrl+K kbd label -> 2) Palette button -> 3) Brand title -> 4) Funnel text -> 5) Tab labels -> 6) Project name shrink
-      if (barreDeborde()) barre.classList.add('compact-palette-kbd');
-      if (barreDeborde()) barre.classList.add('compact-palette');
-      if (barreDeborde()) barre.classList.add('compact-titre');
-      if (barreDeborde()) barre.classList.add('compact-funnel');
-      if (barreDeborde()) barre.classList.add('compact-tabs');
-      if (barreDeborde()) barre.classList.add('compact-proj');
+      // Compute minimum compact level strictly monotonically; require hysteresis margin before stepping DOWN from lastTopbarCompactLevel.
+      let nextLevel = 0;
+      applyLevel(0, false);
+      while (nextLevel < COMPACT_CLASSES.length && barreDeborde(nextLevel < lastTopbarCompactLevel ? uncompactMargin : 0)) {
+        nextLevel += 1;
+        applyLevel(nextLevel, false);
+      }
+      lastTopbarCompactLevel = nextLevel;
+      lastTopbarInline = false;
+      lastTopbarWidth = curWidth;
     }
     window.ajusterModeInstancesBarre = ajusterModeInstancesBarre;
     if (typeof ResizeObserver !== 'undefined') {
@@ -13558,17 +13596,7 @@ async function chargerConfig() {
       if ($('#modal-sans-bac')) $('#modal-sans-bac').hidden = true;
       await lancerBacDirectement(ctx.dossier, ctx.btn, ctx.cardKey, ctx.setCardTransition);
     });
-    $('#btn-update-dismiss')?.addEventListener('click', () => {
-      updateDismissedVer = (dernierUpdate && dernierUpdate.latestVersion) || 'dismissed';
-      sessionStorage.setItem('upd_dismissed', updateDismissedVer);
-      sauverPrefs({ dismissedUpdate: updateDismissedVer });
-      if ($('#bandeau-update')) $('#bandeau-update').hidden = true;
-    });
     $('#brand-version')?.addEventListener('click', basculerMenuUpdateTopbar);
-    $('#btn-topbar-upd-install')?.addEventListener('click', ev => {
-      ev.stopPropagation();
-      installerMiseAJour(ev.currentTarget, { stayOnTab: true });
-    });
     $('#btn-pop-upd-install')?.addEventListener('click', ev => installerMiseAJour(ev.currentTarget, { stayOnTab: true }));
     $('#btn-pop-upd-stage')?.addEventListener('click', ev => preTelechargerMiseAJour(ev.currentTarget));
     $('#btn-pop-upd-check')?.addEventListener('click', ev => verifierMiseAJour(ev.currentTarget));
@@ -15019,7 +15047,12 @@ async function chargerConfig() {
       if (actif) dernierActifTs = Date.now();
       const reposMs = Date.now() - dernierActifTs;
       const surStudio = ongletActuel === 'studio';
-      const delai = (!surStudio || vueMultiActive) ? 3000 : (actif ? 400 : (reposMs > 15000 ? 2000 : 1000));
+      const unfocused = typeof document.hasFocus === 'function' && !document.hasFocus();
+      const delai = (!surStudio || vueMultiActive)
+        ? 4000
+        : unfocused
+          ? (actif ? 1800 : 4000)
+          : (actif ? 500 : (reposMs > 15000 ? 2500 : 1200));
       sceneTimer = setTimeout(boucleScene, delai);
     };
     boucleScene();
@@ -15030,9 +15063,10 @@ async function chargerConfig() {
       if (ongletActuel === 'studio' && instancesConnues.length >= 2) {
         try { actif = await sonderMultiMaintenant(); } catch {}
       }
+      const unfocused = typeof document.hasFocus === 'function' && !document.hasFocus();
       const delai = vueMultiActive
-        ? (actif ? 600 : 1600)
-        : (ongletActuel === 'studio' && instancesConnues.length >= 2 ? 3500 : 4000);
+        ? (unfocused ? (actif ? 2400 : 4500) : (actif ? 1100 : 2600))
+        : (ongletActuel === 'studio' && instancesConnues.length >= 2 ? 4500 : 5000);
       multiTimer = setTimeout(boucleMulti, delai);
     };
     boucleMulti();
@@ -15050,10 +15084,26 @@ async function chargerConfig() {
         } catch {}
       }
       const reposMs = Date.now() - dernierActifTs;
-      const delai = vueMultiActive ? 2500 : (actif ? 350 : (reposMs > 15000 ? 2500 : 1200));
+      const unfocused = typeof document.hasFocus === 'function' && !document.hasFocus();
+      const delai = vueMultiActive
+        ? 3000
+        : unfocused
+          ? (actif ? 1500 : 4000)
+          : (actif ? 450 : (reposMs > 15000 ? 2800 : 1400));
       directTimer = setTimeout(boucleDirect, delai);
     };
     boucleDirect();
+
+    const syncFocusPerf = () => {
+      const blurred = document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus());
+      document.body.classList.toggle('hors-focus', blurred);
+    };
+    window.addEventListener('blur', syncFocusPerf);
+    window.addEventListener('focus', () => {
+      syncFocusPerf();
+      dernierActifTs = Date.now();
+    });
+    syncFocusPerf();
 
     let netDebounceTimer = null;
     window.addEventListener('online', () => {

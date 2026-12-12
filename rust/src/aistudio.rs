@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1562,6 +1562,9 @@ pub fn save_aistudio_prefs(
 /// Skips `ControlType.Document` (web DOM) and Chrome's `ConfirmInfoBarWithNormalLabel` /
 /// `InfoBarContainerView` (which also displays a "Turn off in settings" button) so the scan
 /// finishes in ~200ms and never gets trapped on the automation infobar.
+/// Chromium ignores UIA `Invoke()` on unfocused security dialogs and during its initial
+/// input-protection window, so this script focuses the Allow button, restores the user's
+/// previous foreground window right after clicking, and retries until the dialog disappears.
 pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
     let fam = normalize_browser_family(browser_hint);
     let proc_filter = match fam.as_str() {
@@ -1575,6 +1578,7 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
         concat!(
             "$ErrorActionPreference='SilentlyContinue';",
             "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;",
+            "try{{Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class ReboundCdpWin32{{[DllImport(\"user32.dll\")]public static extern IntPtr GetForegroundWindow();[DllImport(\"user32.dll\")]public static extern bool SetForegroundWindow(IntPtr h);}}'}}catch{{}};",
             "$e=[char]0x00E9;$eg=[char]0x00E8;$a=[char]0x00E0;$o=[char]0x00F3;",
             "$reProc='{proc_filter}';",
             "$reOff=\"Turn off in settings|Open settings|D${{e}}sactiver dans les param${{eg}}tres|D${{e}}sactiver dans les r${{e}}glages|In den Einstellungen deaktivieren|Desactivar en la configuraci${{o}}n|Disattiva nelle impostazioni\";",
@@ -1587,7 +1591,7 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
             "$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker;",
             "$procCache=@{{}};",
             "$deadline=[DateTime]::UtcNow.AddSeconds(24);",
-            "$lastWins=0;",
+            "$lastWins=0;$attempts=0;$lastPn='';$lastBtn='';$prevFg=[IntPtr]::Zero;",
             "function Find-ButtonsFast($node){{",
             "  $res=New-Object System.Collections.ArrayList;",
             "  $st=New-Object System.Collections.Stack;",
@@ -1601,13 +1605,13 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
             "    if($cls -match $reSkipCls){{continue}};",
             "    if($ct -eq $btnType){{[void]$res.Add($el)}};",
             "    $ch=$walker.GetFirstChild($el);",
-            "    while($ch -ne $null){{$st.Push(@($ch,$d+1));$ch=$walker.GetNextSibling($ch)}};",
+            "    while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=$walker.GetNextSibling($ch)}};",
             "  }}",
             "  return $res;",
             "}}",
             "while([DateTime]::UtcNow -lt $deadline){{",
             "  $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition);",
-            "  $lastWins=0;",
+            "  $lastWins=0;$foundModal=$false;",
             "  foreach($w in $wins){{",
             "    $pid0=$w.Current.ProcessId;",
             "    if(-not $procCache.ContainsKey($pid0)){{",
@@ -1616,6 +1620,7 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
             "    $pn=$procCache[$pid0];",
             "    if($pn -notmatch $reProc){{continue}};",
             "    $lastWins++;",
+            "    $wHwnd=[IntPtr]$w.Current.NativeWindowHandle;",
             "    $anchors=New-Object System.Collections.ArrayList;",
             "    $st=New-Object System.Collections.Stack;",
             "    $st.Push(@($w,0));",
@@ -1629,7 +1634,7 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
             "      $nm=$el.Current.Name;",
             "      if(($nm -match $reTitle) -or (($ct -eq $btnType) -and ($nm -match $reOff))){{[void]$anchors.Add($el)}};",
             "      $ch=$walker.GetFirstChild($el);",
-            "      while($ch -ne $null){{$st.Push(@($ch,$d+1));$ch=$walker.GetNextSibling($ch)}};",
+            "      while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=$walker.GetNextSibling($ch)}};",
             "    }}",
             "    foreach($anchor in $anchors){{",
             "      $scope=$anchor;",
@@ -1643,20 +1648,35 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
             "        foreach($cb in $cands){{",
             "          $bn=$cb.Current.Name;",
             "          if($bn -match $reAllow){{",
+            "            $foundModal=$true;$lastPn=$pn;$lastBtn=$bn;",
+            "            if($attempts -eq 0){{try{{$prevFg=[ReboundCdpWin32]::GetForegroundWindow()}}catch{{}}}};",
+            "            $attempts++;",
+            "            if(-not $cb.Current.HasKeyboardFocus){{try{{$cb.SetFocus()}}catch{{}}; Start-Sleep -Milliseconds 120; if(-not $cb.Current.HasKeyboardFocus -and $wHwnd -ne [IntPtr]::Zero){{try{{[void][ReboundCdpWin32]::SetForegroundWindow($wHwnd)}}catch{{}}; Start-Sleep -Milliseconds 60; try{{$cb.SetFocus()}}catch{{}}; Start-Sleep -Milliseconds 100;}}}};",
             "            $inv=$null;",
+            "            $didInv=$false;",
             "            if($cb.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$inv)){{",
-            "              $inv.Invoke(); Write-Output ('APPROVED:'+$pn+':'+$bn); exit 0;",
+            "              try{{$inv.Invoke();$didInv=$true}}catch{{}};",
             "            }}",
-            "            try{{$cb.SetFocus(); Start-Sleep -Milliseconds 60; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait(' '); Write-Output ('APPROVED_KEY:'+$pn+':'+$bn); exit 0;}}catch{{}}",
+            "            if((-not $didInv) -or ($attempts -ge 3)){{",
+            "              try{{$cb.SetFocus(); Start-Sleep -Milliseconds 60; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait(' ');}}catch{{}};",
+            "            }}",
+            "            if($prevFg -ne [IntPtr]::Zero -and $prevFg -ne $wHwnd){{Start-Sleep -Milliseconds 40; try{{[void][ReboundCdpWin32]::SetForegroundWindow($prevFg)}}catch{{}}}};",
+            "            break;",
             "          }}",
             "        }}",
-            "        if($scope -eq $w){{break}};",
+            "        if($foundModal -or $scope -eq $w){{break}};",
             "      }}",
+            "      if($foundModal){{break}};",
             "    }}",
+            "    if($foundModal){{break}};",
             "  }}",
-            "  Start-Sleep -Milliseconds 150;",
+            "  if($attempts -gt 0 -and -not $foundModal){{",
+            "    if($prevFg -ne [IntPtr]::Zero){{try{{[void][ReboundCdpWin32]::SetForegroundWindow($prevFg)}}catch{{}}}};",
+            "    Write-Output ('APPROVED:'+$lastPn+':'+$lastBtn+':tries='+$attempts); exit 0;",
+            "  }}",
+            "  Start-Sleep -Milliseconds 180;",
             "}}",
-            "Write-Output ('TIMEOUT:'+$lastWins);"
+            "Write-Output ('TIMEOUT:'+$lastWins+':tries='+$attempts);"
         ),
         proc_filter = proc_filter
     )
@@ -5431,13 +5451,40 @@ pub struct ConnectedBrowserInfo {
     pub error: String,
 }
 
+#[derive(Default)]
+struct StopSignal {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl StopSignal {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
 #[derive(Clone)]
 struct BrowserConnSlot {
     key: String,
     family: String,
     cdp_port: u16,
     pid: Option<u32>,
-    stop: Arc<Notify>,
+    stop: Arc<StopSignal>,
     done: Arc<Notify>,
     status: Arc<Mutex<AiStudioStatus>>,
     ctrl_tx: Arc<Mutex<Option<mpsc::UnboundedSender<CdpControlCmd>>>>,
@@ -5531,9 +5578,34 @@ impl AiStudioManager {
         false
     }
 
+    fn all_wanted_browsers_have_active_slots(&self, prefs: &AiStudioPrefs) -> bool {
+        let map = self.connections.lock().unwrap();
+        let has_family = |fam: &str| -> bool {
+            map.values().any(|slot| {
+                if slot.family != fam {
+                    return false;
+                }
+                let st = slot.status.lock().unwrap();
+                st.running || st.connected || st.phase == "connecting" || st.phase == "reconnecting"
+            })
+        };
+        if !prefs.auto_link_browsers.is_empty() {
+            return prefs.auto_link_browsers.iter().all(|b| has_family(b));
+        }
+        if prefs.persistent {
+            let fam = normalize_browser_family(&prefs.browser);
+            if fam.is_empty() || fam == "auto" {
+                return false;
+            }
+            return has_family(&fam);
+        }
+        true
+    }
+
+    #[cfg(test)]
     async fn stop_conflicting_slots(&self, ep: &CdpEndpoint) {
         let ep_key = endpoint_identity_key(ep);
-        let to_stop: Vec<(Arc<Notify>, Arc<Notify>)> = {
+        let to_stop: Vec<Arc<Notify>> = {
             let mut map = self.connections.lock().unwrap();
             let mut matched_keys = Vec::new();
             for (k, slot) in map.iter() {
@@ -5547,13 +5619,13 @@ impl AiStudioManager {
             let mut stops = Vec::new();
             for k in matched_keys {
                 if let Some(slot) = map.remove(&k) {
-                    slot.stop.notify_waiters();
-                    stops.push((slot.stop, slot.done));
+                    slot.stop.cancel();
+                    stops.push(slot.done);
                 }
             }
             stops
         };
-        for (_, done) in to_stop {
+        for done in to_stop {
             let _ = tokio::time::timeout(Duration::from_millis(1200), done.notified()).await;
         }
     }
@@ -5908,6 +5980,9 @@ impl AiStudioManager {
                 if !prefs.persistent && prefs.auto_link_browsers.is_empty() {
                     break;
                 }
+                if mgr.all_wanted_browsers_have_active_slots(&prefs) {
+                    continue;
+                }
                 let endpoints = discover_cdp_endpoints(None).await;
                 let now = Instant::now();
                 for ep in endpoints {
@@ -5982,7 +6057,7 @@ impl AiStudioManager {
             .collect();
         for k in keys {
             if let Some(slot) = map.remove(&k) {
-                slot.stop.notify_waiters();
+                slot.stop.cancel();
                 self.failed_backoff
                     .lock()
                     .unwrap()
@@ -5998,7 +6073,7 @@ impl AiStudioManager {
             map.drain().map(|(_, s)| s).collect()
         };
         for slot in slots {
-            slot.stop.notify_waiters();
+            slot.stop.cancel();
         }
         self.failed_backoff.lock().unwrap().clear();
         let mut st = self.status.lock().unwrap();
@@ -6187,14 +6262,9 @@ impl AiStudioManager {
         selected_browser: String,
         preferred_port: Option<u16>,
     ) -> Result<()> {
-        if self.has_active_slot_for(&ep) {
-            return Ok(());
-        }
-        self.stop_conflicting_slots(&ep).await;
-
         let key = endpoint_identity_key(&ep);
         let family = normalize_browser_family(&ep.browser);
-        let stop = Arc::new(Notify::new());
+        let stop = Arc::new(StopSignal::default());
         let done = Arc::new(Notify::new());
         let slot_status = Arc::new(Mutex::new(AiStudioStatus {
             running: true,
@@ -6215,8 +6285,31 @@ impl AiStudioManager {
         let ctrl_slot: Arc<Mutex<Option<mpsc::UnboundedSender<CdpControlCmd>>>> =
             Arc::new(Mutex::new(None));
 
-        {
+        // Atomically check for an active slot, retire any stale conflicting slots,
+        // and reserve this slot under one lock so concurrent callers can never open
+        // duplicate CDP WebSockets (or trigger stacked Chrome approval modals).
+        let stale_dones: Vec<Arc<Notify>> = {
             let mut map = self.connections.lock().unwrap();
+            let mut stale_keys = Vec::new();
+            for (k, slot) in map.iter() {
+                let same_identity = *k == key
+                    || (ep.pid.filter(|&p| p > 0).is_some() && slot.pid == ep.pid)
+                    || (ep.port > 0 && slot.cdp_port == ep.port);
+                if same_identity {
+                    let st = slot.status.lock().unwrap();
+                    if st.running || st.connected || st.phase == "connecting" || st.phase == "reconnecting" {
+                        return Ok(());
+                    }
+                    stale_keys.push(k.clone());
+                }
+            }
+            let mut dones = Vec::new();
+            for k in stale_keys {
+                if let Some(old) = map.remove(&k) {
+                    old.stop.cancel();
+                    dones.push(old.done);
+                }
+            }
             map.insert(
                 key.clone(),
                 BrowserConnSlot {
@@ -6230,6 +6323,10 @@ impl AiStudioManager {
                     ctrl_tx: ctrl_slot.clone(),
                 },
             );
+            dones
+        };
+        for old_done in stale_dones {
+            let _ = tokio::time::timeout(Duration::from_millis(1200), old_done.notified()).await;
         }
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
@@ -6239,6 +6336,7 @@ impl AiStudioManager {
         let key_for_task = key.clone();
         let family_for_task = family.clone();
         let done_for_task = done.clone();
+        let stop_for_timeout = stop.clone();
         let mut current_ep = ep.clone();
 
         tokio::spawn(async move {
@@ -6246,6 +6344,9 @@ impl AiStudioManager {
             let mut first_attempt = true;
             let mut consecutive_failures: u32 = 0;
             loop {
+                if stop.is_cancelled() {
+                    break;
+                }
                 let effective_auto_approve =
                     auto_approve_cdp_prompt || load_aistudio_prefs().auto_approve_cdp_prompt;
                 let is_prompted = current_ep.source == "DevToolsActivePort";
@@ -6337,7 +6438,7 @@ impl AiStudioManager {
                         consecutive_failures.saturating_add(wait_tries),
                     ));
                     tokio::select! {
-                        _ = stop.notified() => {
+                        _ = stop.cancelled() => {
                             let mut st = status_arc.lock().unwrap();
                             st.running = false;
                             st.connected = false;
@@ -6389,9 +6490,14 @@ impl AiStudioManager {
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err(anyhow!("AI Studio bridge stopped unexpectedly.")),
             Err(_) => {
+                stop_for_timeout.cancel();
                 let mut map = self.connections.lock().unwrap();
-                if let Some(s) = map.remove(&key) {
-                    s.stop.notify_waiters();
+                let remove_it = map
+                    .get(&key)
+                    .map(|s| Arc::ptr_eq(&s.stop, &stop_for_timeout))
+                    .unwrap_or(false);
+                if remove_it {
+                    map.remove(&key);
                 }
                 Err(anyhow!(
                     "Timed out waiting for Chrome/Edge/Brave to approve remote debugging or attach to AI Studio."
@@ -6406,18 +6512,29 @@ async fn run_cdp_bridge_loop(
     auto_open_tab: bool,
     persistent: bool,
     auto_approve_cdp_prompt: bool,
-    stop: Arc<Notify>,
+    stop: Arc<StopSignal>,
     status: Arc<Mutex<AiStudioStatus>>,
     total_calls: Arc<AtomicU64>,
     ctrl_slot: Arc<Mutex<Option<mpsc::UnboundedSender<CdpControlCmd>>>>,
     ready_tx: &mut Option<tokio::sync::oneshot::Sender<Result<()>>>,
 ) -> Result<()> {
+    if stop.is_cancelled() {
+        bail!("CDP bridge stopped before connecting.");
+    }
     let approver = if auto_approve_cdp_prompt && ep.source == "DevToolsActivePort" {
         spawn_cdp_prompt_auto_approver(&ep.browser)
     } else {
         None
     };
-    let ws_res = connect_loopback_ws(ep.port, &ep.ws_path).await;
+    let ws_res = tokio::select! {
+        _ = stop.cancelled() => Err(anyhow!("CDP bridge stopped while waiting for remote debugging approval.")),
+        res = connect_loopback_ws(ep.port, &ep.ws_path) => res,
+    };
+    if ws_res.is_ok() && approver.is_some() {
+        // Brief grace window so the approver finishes restoring the previous foreground window
+        // and flushing its APPROVED log before its process is cleaned up.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
     drop(approver);
     let (mut ws_rx, mut ws_tx) = ws_res?;
     let mut cdp_id: u64 = 1;
@@ -6707,7 +6824,7 @@ async fn run_cdp_bridge_loop(
 
     loop {
         tokio::select! {
-            _ = stop.notified() => {
+            _ = stop.cancelled() => {
                 let _ = ws_tx.send_close().await;
                 break;
             }
@@ -7843,8 +7960,15 @@ mod tests {
             .await;
 
             // Expect Runtime.evaluate calling window.__reboundCdpReply("cdp_1", ...)
-            let reply_cmd: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
-            let expr = reply_cmd["params"]["expression"].as_str().unwrap_or("").to_string();
+            // Skip any background heartbeat (__reboundCdpTick) frames that may arrive first under load.
+            let expr = loop {
+                let reply_cmd: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+                let candidate = reply_cmd["params"]["expression"].as_str().unwrap_or("").to_string();
+                if candidate.contains("__reboundCdpTick") {
+                    continue;
+                }
+                break candidate;
+            };
             let _ = reply_tx.send(expr);
         });
 
@@ -8037,9 +8161,15 @@ mod tests {
                 .to_string(),
             )
             .await;
-            let reply_cmd: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
-            let sid = reply_cmd["sessionId"].as_str().unwrap_or("").to_string();
-            let expr = reply_cmd["params"]["expression"].as_str().unwrap_or("").to_string();
+            let (sid, expr) = loop {
+                let reply_cmd: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+                let candidate = reply_cmd["params"]["expression"].as_str().unwrap_or("").to_string();
+                if candidate.contains("__reboundCdpTick") {
+                    continue;
+                }
+                let s = reply_cmd["sessionId"].as_str().unwrap_or("").to_string();
+                break (s, candidate);
+            };
             let _ = tab2_reply_tx.send((sid, expr));
             let _ = done_rx.await;
         });
@@ -8094,6 +8224,131 @@ mod tests {
         assert!(!s_chrome.contains("TreeScope]::Descendants"));
         let s_auto = build_windows_cdp_approver_script("auto");
         assert!(s_auto.contains("^(chrome|brave|msedge|vivaldi|chromium)$"));
+    }
+
+    #[test]
+    fn windows_cdp_approver_script_fixes_depth_focus_retry_and_foreground_restore() {
+        let s = build_windows_cdp_approver_script("chrome");
+        // PowerShell comma operator binds tighter than '+': @($ch,$d+1) pushes a 3-element array with $d=0 forever
+        assert!(
+            !s.contains("$ch,$d+1"),
+            "approver script must wrap ($d+1) in parentheses to avoid PowerShell comma precedence bug"
+        );
+        assert!(s.contains("($d+1)"));
+        // Chromium ignores UIA InvokePattern on unfocused RemoteDebuggingDialog unless focused
+        assert!(s.contains("HasKeyboardFocus"));
+        assert!(s.contains("SetFocus()"));
+        // Must save and restore previous foreground window when SetFocus is needed
+        assert!(s.contains("GetForegroundWindow"));
+        assert!(s.contains("SetForegroundWindow"));
+        // Must NOT exit immediately on first Invoke() without verifying the modal closed
+        assert!(
+            !s.contains("$inv.Invoke(); Write-Output ('APPROVED:'+$pn+':'+$bn); exit 0;"),
+            "approver script must verify the modal closed and retry across Chromium input-protection delay"
+        );
+        assert!(s.contains("APPROVED:"));
+    }
+
+    #[test]
+    fn auto_link_watcher_skips_discovery_when_all_wanted_browsers_connected() {
+        let mgr = AiStudioManager::default();
+        let mut prefs = AiStudioPrefs::default();
+        prefs.persistent = true;
+        prefs.browser = "chrome".to_string();
+        prefs.auto_link_browsers = vec!["chrome".to_string()];
+
+        assert!(!mgr.all_wanted_browsers_have_active_slots(&prefs));
+
+        // Insert an active Chrome slot
+        {
+            let mut map = mgr.connections.lock().unwrap();
+            map.insert(
+                "pid:1234".to_string(),
+                BrowserConnSlot {
+                    key: "pid:1234".to_string(),
+                    family: "chrome".to_string(),
+                    cdp_port: 9224,
+                    pid: Some(1234),
+                    stop: Arc::new(StopSignal::default()),
+                    done: Arc::new(Notify::new()),
+                    status: Arc::new(Mutex::new(AiStudioStatus {
+                        running: true,
+                        connected: true,
+                        phase: "connected".to_string(),
+                        ..Default::default()
+                    })),
+                    ctrl_tx: Arc::new(Mutex::new(None)),
+                },
+            );
+        }
+
+        assert!(mgr.all_wanted_browsers_have_active_slots(&prefs));
+
+        // Adding brave to auto_link_browsers means not all wanted browsers are connected
+        prefs.auto_link_browsers.push("brave".to_string());
+        assert!(!mgr.all_wanted_browsers_have_active_slots(&prefs));
+
+        // With empty auto_link_browsers and browser == "auto", never skip discovery
+        prefs.auto_link_browsers.clear();
+        prefs.browser = "auto".to_string();
+        assert!(!mgr.all_wanted_browsers_have_active_slots(&prefs));
+    }
+
+    #[tokio::test]
+    async fn attach_endpoint_slot_prevents_concurrent_duplicate_connections_and_cancels_hanging_handshake() {
+        use std::sync::atomic::AtomicUsize;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        // Mock server that holds TCP connections open without completing WebSocket handshake
+        let srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+
+        let mgr = AiStudioManager::default();
+        let ep = CdpEndpoint {
+            browser: "Chrome".to_string(),
+            port,
+            ws_path: "/devtools/browser/hanging".to_string(),
+            source: "test".to_string(),
+            pid: Some(99999),
+            profiles: Vec::new(),
+            window_titles: Vec::new(),
+        };
+
+        let mgr1 = mgr.clone();
+        let ep1 = ep.clone();
+        let h1 = tokio::spawn(async move {
+            mgr1.attach_endpoint_slot(ep1, false, true, false, "chrome".to_string(), None).await
+        });
+
+        // Wait briefly so h1 reserves the slot and starts its handshake
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Second concurrent attach for the exact same endpoint must short-circuit immediately
+        // without opening a second TCP connection (no stacked Chrome approval modal).
+        let r2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            mgr.attach_endpoint_slot(ep.clone(), false, true, false, "chrome".to_string(), None),
+        )
+        .await
+        .expect("second concurrent attach should return immediately");
+        assert!(r2.is_ok());
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "only one CDP handshake must be attempted");
+
+        // Disconnecting must immediately cancel the hanging handshake via StopSignal
+        mgr.disconnect();
+        let r1 = tokio::time::timeout(Duration::from_secs(3), h1)
+            .await
+            .expect("hanging handshake should abort immediately on disconnect")
+            .unwrap();
+        assert!(r1.is_err());
+        srv.abort();
     }
 
     #[test]

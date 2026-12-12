@@ -17,7 +17,7 @@ use crate::security::{is_secret_rel_path, rel_of};
 
 pub const SCENE_MAX: usize = 120;
 pub const SCENE_TEXT_MAX: u64 = 200 * 1024;
-pub const SCENE_TOTAL_TEXT_BUDGET: usize = 4 * 1024 * 1024;
+pub const SCENE_TOTAL_TEXT_BUDGET: usize = 2 * 1024 * 1024;
 pub const SCENE_INIT_MAX_EVENTS: usize = 50;
 pub const TREE_MAX: usize = 3000;
 const LCS_MAX: usize = 250_000;

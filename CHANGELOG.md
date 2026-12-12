@@ -3,6 +3,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.36.0] - 2026-12-12 — Reliable Windows CDP Auto-Approver, Gemini Web Draft/Double-Send Guard, Autonomous Worktrees & Zero-Shift Studio UI
+
+### Added & Fixed
+
+**Plain** :
+- **Reliable Windows Chrome/Brave "Allow remote debugging?" auto-approval**: fixed the auto-approver failing on unfocused Chrome dialogs and stacking repeated prompts. It now focuses the **Allow** button (restoring your active window right after), retries until the modal actually closes, cancels hanging handshakes cleanly, and stops polling once your browsers are connected.
+- **Gemini Web Auto-Continue draft & double-send protection**: Auto-Continue no longer hijacks images or files sitting in your composer draft (shows a `Draft` pause state instead), waits when a user message has no reply yet, prevents duplicate prompt sends, and strictly separates Stop and Send buttons.
+- **Autonomous Git worktrees & peer session visibility**: agents can now manage isolated Git worktrees directly (`manage_worktree`) and see active peer sessions cleanly, paired with a redesigned 2-card Session drawer (Git Worktree, Call Budget, Manual/Smart/Session modes) and a single version/update popover.
+- **Zero-layout-shift Studio UI & lower RAM/CPU usage**: stabilized topbar buttons with hysteresis, positioned status dots and icon spinners without shifting adjacent controls, kept hunk navigation buttons in place, and reduced dashboard polling overhead with cached translations and lightweight `/api/mcp?lite=1` snapshots.
+
+**Technical** :
+- `rust/src/aistudio.rs`: fixed PowerShell depth increment precedence `($d+1)` in `build_windows_cdp_approver_script()`, added keyboard focus (`SetFocus()` + `SetForegroundWindow` fallback) before `InvokePattern.Invoke()`, modal-close verification retry loop, previous foreground window restoration, `StopSignal` (`AtomicBool` + `Notify`) to cancel hanging WebSocket handshakes immediately, atomic slot reservation in `attach_endpoint_slot()`, and `all_wanted_browsers_have_active_slots()` gating in `ensure_auto_link_watcher()`.
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: added `findComposerZone()`/`hasComposerAttachment()` (`composer_attachment` state / `Draft` pill, `allowAttachments` guard), `findUserTurns()`/`findModelTurns()` + `isSendConsumed()` grace window in `submitPrompt()`, `hasPendingUnansweredUserTurn()` (`awaiting_response`), strict `isStopLike` isolation in `findStopButton()`/`findSendButton()`, and cross-world takeover lock (`reboundAcOwner`/`reboundAcHasCdp` written before dispatch).
+- `rust/src/{ui,native_ui,scene,worktree,mcp,tools}.rs`, `interface/{index.html,app.js,app.css,textes.json}`: added `OnceLock` text cache, `/api/mcp?lite=1`, `manage_worktree`, `peer_sessions_summary`, unified `#brand-version` popover, 2-card Session drawer, topbar hysteresis in `ajusterModeInstancesBarre()`, absolute `.seance-btn-dot`/`.multi-alert-dot`, centered `button.mini-ico.en-cours` spinner, stable disabled `↑`/`↓` hunk buttons, and stabilized `tilePlan`.
+
 ## [3.35.3] - 2026-12-12 — Human-Locked Turn Limits, Full AI Studio Playground Controls & Clean Anti-Overflow Studio UI
 
 ### Fixed

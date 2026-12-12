@@ -676,6 +676,14 @@ button.en-cours {
   color: var(--texte) !important;
   padding-left: 28px;
 }
+button.mini-ico.en-cours {
+  padding-left: 0;
+  color: transparent !important;
+}
+button.mini-ico.en-cours::before {
+  left: 50%;
+  margin-left: -5.5px;
+}
 button.en-cours::before {
   content: "";
   position: absolute;
@@ -2451,7 +2459,17 @@ body.modal-changelog-open .barre *::after {
 
 /* Studio integrated Session & Live Controls drawer + Inspector sub-bars */
 .studio-seance-btn { position: relative; display: inline-flex; align-items: center; gap: 5px; }
-.seance-btn-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 6px color-mix(in srgb, var(--ok) 70%, transparent); }
+.seance-btn-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--ok) 70%, transparent);
+  pointer-events: none;
+}
 .seance-btn-dot.warn { background: #f59e0b; box-shadow: 0 0 6px rgba(245, 158, 11, .75); }
 .studio-seance-backdrop {
   position: fixed;
@@ -3640,13 +3658,6 @@ details.groupe-reglages[open] > summary { margin-bottom: 10px; }
   align-items: center;
   gap: 5px;
 }
-.brand-upd-quick {
-  padding: 2px 9px;
-  font-size: 11px;
-  line-height: 1.35;
-  white-space: nowrap;
-}
-.brand-upd-quick[hidden] { display: none; }
 .brand-upd-pop {
   position: absolute;
   top: calc(100% + 7px);
@@ -4405,13 +4416,18 @@ button.barre-statut-pill:not(:disabled):hover { filter: brightness(1.12); }
   color: var(--texte);
   flex: none;
 }
+.studio-vue-switch .seg-btn { position: relative; }
 .multi-alert-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: var(--ok);
   box-shadow: 0 0 7px var(--ok);
   animation: pouls 1.1s ease-in-out infinite;
+  pointer-events: none;
 }
 .studio-multi-controls {
   display: inline-flex;
@@ -8361,4 +8377,20 @@ body.geo-portrait .map-lbl { display: none; }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Performance: disable expensive full-window backdrop-filter blur in Studio/Multi and pause infinite animations when unfocused or hidden */
+body.vue-studio .barre,
+body.vue-studio .carte,
+body.vue-studio .studio-popover,
+body.vue-studio .inst-menu-pop {
+  backdrop-filter: none !important;
+}
+body.hors-focus *,
+body.hors-focus *::before,
+body.hors-focus *::after,
+body.en-veille *,
+body.en-veille *::before,
+body.en-veille *::after {
+  animation-play-state: paused !important;
 }

@@ -121,6 +121,25 @@ pub fn session_slug(session_id: &str) -> String {
     }
 }
 
+/// Sanitizes an explicit agent-provided worktree/task name into a safe folder & branch slug.
+pub fn sanitize_worktree_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 36 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
 /// Ensures `.rebound-worktrees/` is listed in `<repo>/.git/info/exclude` without touching `.gitignore`.
 pub fn ensure_git_info_exclude(base_root: &Path) -> Result<()> {
     let info_dir = base_root.join(".git").join("info");
@@ -216,50 +235,98 @@ impl WorktreeManager {
         base_root: &Path,
         session_id: &str,
     ) -> Result<Option<SessionWorktree>> {
-        if !self.enabled || session_id.trim().is_empty() {
+        if session_id.trim().is_empty() {
             return Ok(None);
         }
         let canon_base = fs::canonicalize(base_root).unwrap_or_else(|_| base_root.to_path_buf());
+        // Always honor an explicit per-session worktree entered via manage_worktree, even if global isolation is off.
         if let Some(existing) = self.entries.get(session_id) {
             if existing.base_root == canon_base && existing.worktree_path.is_dir() {
                 return Ok(Some(existing.clone()));
             }
         }
-        if !repo_has_head(&canon_base) {
+        if !self.enabled {
             return Ok(None);
         }
-        let _ = ensure_git_info_exclude(&canon_base);
+        self.create_or_attach_worktree(&canon_base, session_id, None)
+            .map(Some)
+            .or_else(|e| {
+                if !repo_has_head(&canon_base) {
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
+            })
+    }
 
-        let slug = session_slug(session_id);
+    /// Explicitly enters (creates or reattaches by name) an isolated Git worktree for `session_id`,
+    /// regardless of whether global `worktreeIsolation` is enabled.
+    pub fn enter_named_session(
+        &mut self,
+        base_root: &Path,
+        session_id: &str,
+        name: Option<&str>,
+    ) -> Result<SessionWorktree> {
+        if session_id.trim().is_empty() {
+            bail!("Cannot enter a session worktree without an MCP session ID.");
+        }
+        let canon_base = fs::canonicalize(base_root).unwrap_or_else(|_| base_root.to_path_buf());
+        self.create_or_attach_worktree(&canon_base, session_id, name)
+    }
+
+    fn create_or_attach_worktree(
+        &mut self,
+        canon_base: &Path,
+        session_id: &str,
+        explicit_name: Option<&str>,
+    ) -> Result<SessionWorktree> {
+        if !repo_has_head(canon_base) {
+            bail!("Project root is not a Git repository with an existing HEAD commit.");
+        }
+        let _ = ensure_git_info_exclude(canon_base);
+
+        let clean_name = explicit_name.map(sanitize_worktree_name).filter(|s| !s.is_empty());
+        let (slug, mut branch) = match clean_name {
+            Some(n) => (n.clone(), format!("rebound/{n}")),
+            None => {
+                let s = session_slug(session_id);
+                (s.clone(), format!("rebound/session-{s}"))
+            }
+        };
         let container_dir = canon_base.join(WORKTREES_DIR_NAME);
         fs::create_dir_all(&container_dir)?;
         let wt_path = container_dir.join(&slug);
-        let mut branch = format!("rebound/session-{slug}");
 
-        if !wt_path.join(".git").is_file() {
+        if wt_path.join(".git").is_file() {
+            // Reattach to existing managed worktree (e.g. after stateless client reconnect)
+            if let Ok(cur_branch) = run_git_plain(&wt_path, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+                if !cur_branch.is_empty() && cur_branch != "HEAD" {
+                    branch = cur_branch;
+                }
+            }
+        } else {
             if wt_path.exists() {
                 let _ = fs::remove_dir_all(&wt_path);
             }
             let wt_str = display_path(&wt_path);
-            if branch_exists(&canon_base, &branch) {
-                // Reuse branch if free, otherwise pick a unique suffix
-                if run_git_plain(&canon_base, &["worktree", "add", "--force", &wt_str, &branch])
+            if branch_exists(canon_base, &branch) {
+                if run_git_plain(canon_base, &["worktree", "add", "--force", &wt_str, &branch])
                     .is_err()
                 {
                     let suffix = Utc::now().format("%H%M%S").to_string();
-                    branch = format!("rebound/session-{slug}-{suffix}");
+                    branch = format!("{branch}-{suffix}");
                     run_git_plain(
-                        &canon_base,
+                        canon_base,
                         &["worktree", "add", "-b", &branch, &wt_str, "HEAD"],
                     )?;
                 }
             } else {
                 run_git_plain(
-                    &canon_base,
+                    canon_base,
                     &["worktree", "add", "-b", &branch, &wt_str, "HEAD"],
                 )?;
             }
-            rewrite_worktree_gitfile_relative(&canon_base, &wt_path)?;
+            rewrite_worktree_gitfile_relative(canon_base, &wt_path)?;
         }
 
         let canon_wt = fs::canonicalize(&wt_path).unwrap_or(wt_path);
@@ -267,12 +334,20 @@ impl WorktreeManager {
             session_id: session_id.to_string(),
             slug,
             branch,
-            base_root: canon_base,
+            base_root: canon_base.to_path_buf(),
             worktree_path: canon_wt,
             created_at: Utc::now().to_rfc3339(),
         };
         self.entries.insert(session_id.to_string(), entry.clone());
-        Ok(Some(entry))
+        Ok(entry)
+    }
+
+    /// Detaches `session_id` from its worktree back to the main project root.
+    /// Clean worktrees are removed automatically; dirty/committed ones are preserved on disk.
+    pub fn leave_session(&mut self, session_id: &str) -> Result<Option<CleanupOutcome>> {
+        let outcome = self.cleanup_session(session_id, false, false)?;
+        self.entries.remove(session_id);
+        Ok(outcome)
     }
 
     pub fn get(&self, session_id: &str) -> Option<SessionWorktree> {
@@ -510,5 +585,43 @@ mod tests {
             sandbox_dir_for("/travail/", "abc-1234"),
             "/travail/.rebound-worktrees/abc-1234"
         );
+    }
+
+    #[test]
+    fn on_demand_named_worktree_works_when_global_disabled_and_reattaches() {
+        let repo = init_temp_repo("ondemand");
+        let mut mgr = WorktreeManager::new(false);
+        assert!(mgr.ensure_session(&repo, "s1").unwrap().is_none());
+
+        let wt1 = mgr
+            .enter_named_session(&repo, "s1", Some("Ticket 02 / UI"))
+            .unwrap();
+        assert_eq!(wt1.slug, "ticket-02-ui");
+        assert_eq!(wt1.branch, "rebound/ticket-02-ui");
+        // Subsequent ensure_session honors explicit worktree even with global enabled=false
+        assert_eq!(
+            mgr.ensure_session(&repo, "s1").unwrap().unwrap().worktree_path,
+            wt1.worktree_path
+        );
+        fs::write(wt1.worktree_path.join("app.txt"), "ticket-02\n").unwrap();
+
+        // Stateless reconnect with a new session_id reattaches to the same named worktree
+        let wt2 = mgr
+            .enter_named_session(&repo, "s2", Some("Ticket 02 / UI"))
+            .unwrap();
+        assert_eq!(wt2.worktree_path, wt1.worktree_path);
+        assert_eq!(
+            fs::read_to_string(wt2.worktree_path.join("app.txt")).unwrap(),
+            "ticket-02\n"
+        );
+
+        // Leaving detaches the session while preserving uncommitted changes on disk
+        let left = mgr.leave_session("s2").unwrap().unwrap();
+        assert!(!left.removed);
+        assert!(mgr.get("s2").is_none());
+        assert!(wt2.worktree_path.is_dir());
+
+        let _ = mgr.cleanup_all(true, true);
+        let _ = fs::remove_dir_all(&repo);
     }
 }

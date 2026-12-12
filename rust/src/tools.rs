@@ -526,6 +526,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "get_recent_calls",
     "plan_manage",
     "set_session_title",
+    "manage_worktree",
     "code_intel",
     "ext_search",
 ];
@@ -650,8 +651,10 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, allow_private_network: b
             json!({"type":"object","properties":{"repo":{"type":"string"}}}), false, false),
         def("fetch_url", "Fetch an HTTP/HTTPS URL (SSRF-protected by default; local/LAN IPs allowed when allowPrivateNetwork is enabled).",
             json!({"type":"object","properties":{"url":{"type":"string"},"method":{"type":"string"},"headers":{"type":"object"},"body":{"type":"string"}},"required":["url"]}), true, false),
-        def("get_current_project", "Return the current project folder and git repositories inside it.",
+        def("get_current_project", "Return the current project folder, git repositories, active worktree, and any peer AI sessions currently working on this project.",
             json!({"type":"object","properties":{}}), true, false),
+        def("manage_worktree", "Isolate this session in its own Git worktree under .rebound-worktrees/<name> so parallel AI sessions can edit and commit safely without conflicts (works even when global worktree isolation is off; reattachable by name across reconnects). Actions: status, enter, leave, list.",
+            json!({"type":"object","properties":{"action":{"type":"string","enum":["status","enter","leave","list"]},"name":{"type":"string","description":"Short task or branch slug for action='enter' (e.g. 'ticket-02'); reuses existing worktree if present"}},"required":["action"]}), true, false),
         def("list_skills", "List available skills (/name) discovered from the project, configured directories, lent folders, and standard global skill folders.",
             json!({"type":"object","properties":{"query":{"type":"string"}}}), true, false),
         def("use_skill", "Load a skill (SKILL.md) by slash command or name (e.g. '/my-skill' or 'my-skill').",
@@ -2902,10 +2905,103 @@ async fn execute_single_tool(
                     )
                 })
                 .unwrap_or_default();
+            let peers = ctx.hub.lock().unwrap().peer_sessions_summary(session_id);
+            let peers_note = if peers.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\nPeer sessions on this project:\n{}\n(Use manage_worktree(action=\"enter\", name=\"<task>\") to isolate in parallel.)",
+                    peers.join("\n")
+                )
+            };
             Ok(format!(
-                "{}\nGit repositories: {repo_str}{wt_note}",
+                "{}\nGit repositories: {repo_str}{wt_note}{peers_note}",
                 display_path(&root)
             ))
+        }
+
+        "manage_worktree" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status")
+                .trim()
+                .to_ascii_lowercase();
+            let mut wt = ctx.worktrees.lock().unwrap();
+            match action.as_str() {
+                "status" => {
+                    if let Some(cur) = wt.get(session_id) {
+                        Ok(format!(
+                            "Active session worktree: {} (branch: {}, path: {}, base: {})",
+                            cur.slug,
+                            cur.branch,
+                            display_path(&cur.worktree_path),
+                            display_path(&cur.base_root)
+                        ))
+                    } else {
+                        let global_state = if wt.enabled { "enabled" } else { "off (on-demand available)" };
+                        Ok(format!(
+                            "Using main working tree: {} (global worktree isolation: {global_state}). Call manage_worktree(action=\"enter\", name=\"<task>\") to isolate.",
+                            display_path(&base_root)
+                        ))
+                    }
+                }
+                "enter" => {
+                    let name = args
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let entry = wt.enter_named_session(&base_root, session_id, name)?;
+                    Ok(format!(
+                        "Entered isolated Git worktree '{}' (branch: {}, path: {}). All file reads, edits, commands, and git commits for this session now run in this worktree without touching {}.",
+                        entry.slug,
+                        entry.branch,
+                        display_path(&entry.worktree_path),
+                        display_path(&entry.base_root)
+                    ))
+                }
+                "leave" => match wt.leave_session(session_id)? {
+                    Some(outcome) if outcome.removed => Ok(format!(
+                        "Left and removed clean worktree '{}' (branch deleted: {}). Now back on main working tree {}.",
+                        outcome.slug,
+                        outcome.branch_deleted,
+                        display_path(&base_root)
+                    )),
+                    Some(outcome) => Ok(format!(
+                        "Left worktree '{}' (preserved on disk: {}; branch: {}). Now back on main working tree {}.",
+                        outcome.slug,
+                        outcome.preserved_reason,
+                        outcome.branch,
+                        display_path(&base_root)
+                    )),
+                    None => Ok(format!(
+                        "Session was not in a worktree (already on main working tree {}).",
+                        display_path(&base_root)
+                    )),
+                },
+                "list" => {
+                    let list = wt.list_info(&base_root);
+                    if list.is_empty() {
+                        Ok("No active managed worktrees for this project.".to_string())
+                    } else {
+                        let lines: Vec<String> = list
+                            .iter()
+                            .map(|w| {
+                                format!(
+                                    "- {} (branch: {}, dirty: {}, commitsAhead: {})",
+                                    w["slug"].as_str().unwrap_or("?"),
+                                    w["branch"].as_str().unwrap_or("?"),
+                                    w["dirty"].as_bool().unwrap_or(false),
+                                    w["commitsAhead"].as_u64().unwrap_or(0)
+                                )
+                            })
+                            .collect();
+                        Ok(lines.join("\n"))
+                    }
+                }
+                other => bail!("Invalid manage_worktree action '{other}' (expected: status, enter, leave, list)"),
+            }
         }
 
         "list_skills" => {

@@ -1806,6 +1806,272 @@ function freePort() {
     );
   }
 
+  // 48. Gemini Web Auto-Continue anti-duplicate-send, user attachment guard, Stop/Send isolation, pending user turn & cross-world takeover
+  {
+    const gemini = AC.getAdapterForHost('gemini.google.com');
+    const acSrc = fs.readFileSync(path.join(EXT_DIR, 'autocontinue.js'), 'utf8');
+
+    // 48a. classifyTurnState must wait on pendingUserTurn and on unsent user composer attachment (never hijack or double-send #1)
+    const dPendingUser = AC.classifyTurnState(
+      { isGenerating: false, pendingUserTurn: true, lastTurnText: '\u00c9tape 1 termin\u00e9e, je continue.' },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8 }
+    );
+    const dPendingUserWithStaleErr = AC.classifyTurnState(
+      { isGenerating: false, pendingUserTurn: true, errorText: 'Something went wrong', lastTurnText: '\u00c9tape 1 termin\u00e9e.' },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8 }
+    );
+    const dUserAttach = AC.classifyTurnState(
+      { isGenerating: false, hasUserAttachment: true, lastTurnText: '\u00c9tape 1 termin\u00e9e, je continue.' },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8 }
+    );
+    const dUserAttachDone = AC.classifyTurnState(
+      { isGenerating: false, hasUserAttachment: true, lastTurnText: 'Tout est termin\u00e9. [REBOUND_DONE]' },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8 }
+    );
+
+    // 48b. DOM behavioral tests for hasComposerAttachment, findStopButton/findSendButton isolation, and submitPrompt anti-double-send
+    const prevDoc = global.document;
+    const prevWin = global.window;
+    const prevEvent = global.Event;
+    const prevInputEvent = global.InputEvent;
+    const prevKeyboardEvent = global.KeyboardEvent;
+    try {
+      global.Event = class FakeEvent { constructor(t, o) { this.type = t; Object.assign(this, o); } };
+      global.InputEvent = class FakeInputEvent extends global.Event {};
+      global.KeyboardEvent = class FakeKeyboardEvent extends global.Event {};
+      global.window = { innerWidth: 1280, innerHeight: 800 };
+
+      const mkNode = (tag, opts = {}) => {
+        const node = {
+          tagName: tag.toUpperCase(),
+          isConnected: true,
+          disabled: Boolean(opts.disabled),
+          isContentEditable: Boolean(opts.editable),
+          className: opts.className || '',
+          textContent: opts.text || '',
+          innerText: opts.text || '',
+          src: opts.src || '',
+          attrs: Object.assign({}, opts.attrs || {}),
+          children: opts.children || [],
+          parentElement: opts.parent || null,
+          classList: {
+            contains: c => String(node.className || '').split(/\s+/).includes(c),
+          },
+          getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+          setAttribute(k, v) { this.attrs[k] = String(v); },
+          getBoundingClientRect: () => ({ left: 10, top: 10, width: 80, height: 32 }),
+          getClientRects: () => [{ left: 10, top: 10, width: 80, height: 32 }],
+          closest(sel) {
+            let cur = this;
+            while (cur) {
+              if (cur._matches && cur._matches(sel)) return cur;
+              cur = cur.parentElement;
+            }
+            return null;
+          },
+          querySelector(sel) { return (this.querySelectorAll(sel) || [])[0] || null; },
+          querySelectorAll(sel) { return opts.qsa ? opts.qsa(sel, this) : []; },
+          cloneNode() { return { querySelectorAll: () => [], textContent: this.textContent }; },
+          replaceChildren() { this.textContent = ''; this.innerText = ''; },
+          appendChild(ch) {
+            this.textContent = (this.textContent ? this.textContent + '\n' : '') + (ch.textContent || '');
+            this.innerText = this.textContent;
+          },
+          focus() {},
+          dispatchEvent(ev) {
+            if (opts.onDispatch) opts.onDispatch(ev);
+            return true;
+          },
+          click() { if (opts.onClick) opts.onClick(this); },
+          _matches: opts.matches || (() => false),
+        };
+        return node;
+      };
+
+      // Case 1: Composer has a user-pasted image preview -> hasComposerAttachment === true and submitPrompt refuses without allowAttachments
+      const blobImg = mkNode('img', { src: 'blob:https://gemini.google.com/abc-123' });
+      const composerAreaWithImg = mkNode('div', {
+        className: 'input-area-container',
+        matches: sel => sel.includes('input-area-container'),
+        qsa: sel => (sel.includes('img[src^="blob:"]') ? [blobImg] : []),
+      });
+      let sendClickedWithAttach = 0;
+      const sendBtnAttach = mkNode('button', {
+        className: 'send-button',
+        attrs: { 'aria-label': 'Send message' },
+        parent: composerAreaWithImg,
+        onClick: () => { sendClickedWithAttach += 1; },
+      });
+      const composerWithImg = mkNode('div', {
+        editable: true,
+        className: 'ql-editor',
+        attrs: { contenteditable: 'true', role: 'textbox' },
+        parent: composerAreaWithImg,
+      });
+      const docWithAttach = {
+        hidden: false,
+        createElement: tag => mkNode(tag),
+        querySelectorAll(sel) {
+          if (sel.includes('.ql-editor')) return [composerWithImg];
+          if (sel.includes('button.send-button')) return [sendBtnAttach];
+          return [];
+        },
+      };
+      global.document = docWithAttach;
+      const detectedAttach = typeof gemini.hasComposerAttachment === 'function' && gemini.hasComposerAttachment(docWithAttach);
+      const blockedSubmit = await gemini.submitPrompt(docWithAttach, 'Continue (relance auto #1)', { allowNonEmpty: true });
+
+      // Case 1b: Permanent "+" add-attachment button in composer must NOT trigger a false positive in hasComposerAttachment
+      const addAttachBtn = mkNode('button', {
+        className: 'upload-card-button',
+        attrs: { 'data-test-id': 'add-attachment-button', 'aria-label': 'Add files' },
+      });
+      const composerAreaAddBtnOnly = mkNode('div', {
+        className: 'input-area-container',
+        matches: sel => sel.includes('input-area-container'),
+        qsa: sel => (sel.includes('[data-test-id*="attachment" i]') ? [addAttachBtn] : []),
+      });
+      const composerAddBtnOnly = mkNode('div', {
+        editable: true,
+        className: 'ql-editor',
+        attrs: { contenteditable: 'true', role: 'textbox' },
+        parent: composerAreaAddBtnOnly,
+      });
+      const docAddBtnOnly = {
+        hidden: false,
+        querySelectorAll: sel => (sel.includes('.ql-editor') ? [composerAddBtnOnly] : []),
+      };
+      const noFalseAttach = gemini.hasComposerAttachment(docAddBtnOnly) === false;
+      const pillDraft = AC.formatPillSummary({ enabled: true, status: 'composer_attachment', consecutiveCount: 0, maxConsecutive: 8 });
+
+      // Case 2: Slow submit where sendBtn.click() adds a new user-query (and disables sendBtn) while composer text stays non-empty -> NO Enter/CDP fallback double-submit!
+      let clickCount = 0;
+      let enterDispatches = 0;
+      let cdpEnterCalls = 0;
+      const userTurns = [mkNode('user-query', { text: 'Initial prompt' })];
+      const composerAreaClean = mkNode('div', {
+        className: 'input-area-container',
+        matches: sel => sel.includes('input-area-container'),
+        qsa: () => [],
+      });
+      const composerSlow = mkNode('div', {
+        editable: true,
+        className: 'ql-editor',
+        attrs: { contenteditable: 'true', role: 'textbox' },
+        parent: composerAreaClean,
+        onDispatch: ev => { if (ev && ev.type === 'keydown' && ev.key === 'Enter') enterDispatches += 1; },
+      });
+      const sendBtnSlow = mkNode('button', {
+        className: 'send-button',
+        attrs: { 'aria-label': 'Send message' },
+        parent: composerAreaClean,
+        onClick(btn) {
+          clickCount += 1;
+          btn.disabled = true;
+          // Simulate slow Gemini UI: user turn appears after 120ms while .ql-editor still hasn't cleared yet
+          setTimeout(() => {
+            userTurns.push(mkNode('user-query', { text: 'Continue (relance auto #1)' }));
+          }, 120);
+        },
+      });
+      global.window.__reboundCdpSend = async msg => {
+        if (msg && msg.type === 'CDP_DISPATCH_ENTER') cdpEnterCalls += 1;
+        return { ok: true };
+      };
+      const docSlow = {
+        hidden: false,
+        createElement: tag => mkNode(tag),
+        querySelectorAll(sel) {
+          if (sel.includes('.ql-editor')) return [composerSlow];
+          if (sel.includes('button.send-button')) return sendBtnSlow.disabled ? [] : [sendBtnSlow];
+          if (sel.includes('user-query')) return userTurns;
+          return [];
+        },
+      };
+      global.document = docSlow;
+      const slowSubmitRes = await gemini.submitPrompt(docSlow, 'Continue (relance auto #1)', { allowNonEmpty: true });
+
+      // Case 3: Stop button with bare aria-label="Stop" or .stop-icon is recognized as Stop and NEVER returned by findSendButton
+      const stopIconChild = mkNode('div', { className: 'stop-icon' });
+      const bareStopBtn = mkNode('button', {
+        className: 'send-button stop',
+        attrs: { 'aria-label': 'Stop' },
+        qsa: sel => (sel.includes('stop-icon') ? [stopIconChild] : []),
+      });
+      const docBareStop = {
+        hidden: false,
+        querySelectorAll(sel) {
+          if (sel.includes('aria-label="Stop"') || sel.includes('.send-button.stop') || sel.includes('button.send-button')) return [bareStopBtn];
+          return [];
+        },
+      };
+      const foundBareStop = gemini.findStopButton(docBareStop) === bareStopBtn;
+      const sendRejectedStop = gemini.findSendButton(docBareStop) === null;
+
+      // Case 4: Cross-world takeover reads dataset.reboundAcOwner (immune to null CustomEvent.detail) & upgrades ISOLATED -> CDP
+      const crossWorldFixed = /docRoot\.dataset\.reboundAcOwner\s*=\s*instanceId[\s\S]{0,400}rebound-autocontinue-takeover/.test(acSrc) &&
+        /reboundAcHasCdp/.test(acSrc) &&
+        /onTakeover[\s\S]{0,260}reboundAcOwner/.test(acSrc);
+
+      ok(
+        'Gemini Web Auto-Continue blocks hijacking user attachments, prevents submitPrompt double-sends, waits on unanswered user turns, isolates Stop/Send, and fixes cross-world takeover',
+        dPendingUser.state === 'awaiting_response' && dPendingUser.action === 'wait' &&
+          dPendingUserWithStaleErr.state === 'awaiting_response' && dPendingUserWithStaleErr.action === 'wait' &&
+          dUserAttach.state === 'composer_attachment' && dUserAttach.action === 'wait' &&
+          dUserAttachDone.state === 'done' && dUserAttachDone.action === 'stop' &&
+          detectedAttach === true &&
+          noFalseAttach === true &&
+          pillDraft.shortState === 'Draft' &&
+          blockedSubmit && blockedSubmit.ok === false && blockedSubmit.hasUserAttachment === true && sendClickedWithAttach === 0 &&
+          slowSubmitRes && slowSubmitRes.ok === true && clickCount === 1 && enterDispatches === 0 && cdpEnterCalls === 0 &&
+          foundBareStop === true && sendRejectedStop === true &&
+          crossWorldFixed === true,
+        JSON.stringify({
+          dPendingUser,
+          dPendingUserWithStaleErr,
+          dUserAttach,
+          dUserAttachDone,
+          detectedAttach,
+          blockedSubmit,
+          sendClickedWithAttach,
+          slowSubmitRes,
+          clickCount,
+          enterDispatches,
+          cdpEnterCalls,
+          foundBareStop,
+          sendRejectedStop,
+          crossWorldFixed,
+        })
+      );
+    } finally {
+      if (prevDoc === undefined) delete global.document; else global.document = prevDoc;
+      if (prevWin === undefined) delete global.window; else global.window = prevWin;
+      if (prevEvent === undefined) delete global.Event; else global.Event = prevEvent;
+      if (prevInputEvent === undefined) delete global.InputEvent; else global.InputEvent = prevInputEvent;
+      if (prevKeyboardEvent === undefined) delete global.KeyboardEvent; else global.KeyboardEvent = prevKeyboardEvent;
+    }
+  }
+
+  // 49. Studio UI anti-layout-shift: topbar compaction hysteresis, absolute notification dots, fixed icon spinner & non-jumping hunk buttons
+  {
+    const appJs = fs.readFileSync(path.join(ROOT, 'interface', 'app.js'), 'utf8');
+    const appCss = fs.readFileSync(path.join(ROOT, 'interface', 'app.css'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(ROOT, 'interface', 'index.html'), 'utf8');
+    const topbarHysteresis = /lastTopbarCompactLevel/.test(appJs) && /uncompactMargin/.test(appJs) && /agentsHiddenPad/.test(appJs);
+    const absoluteDots = /\.seance-btn-dot\s*\{[\s\S]{0,160}position:\s*absolute;/.test(appCss) &&
+      /\.multi-alert-dot\s*\{[\s\S]{0,160}position:\s*absolute;/.test(appCss) &&
+      /button\.mini-ico\.en-cours\s*\{[\s\S]{0,120}padding-left:\s*0;/.test(appCss);
+    const stableHunks = !/id="ed-prev-hunk"[^>]*\bhidden\b/.test(indexHtml) &&
+      !/id="ed-next-hunk"[^>]*\bhidden\b/.test(indexHtml) &&
+      !/\$\('#ed-prev-hunk'\)\.hidden\s*=/.test(appJs) &&
+      !/refs\.bPrevHunk\.hidden\s*=/.test(appJs);
+    ok(
+      'Studio UI eliminates button layout shifts (topbar hysteresis, absolute status dots, centered icon spinner, stable hunk buttons)',
+      topbarHysteresis && absoluteDots && stableHunks,
+      JSON.stringify({ topbarHysteresis, absoluteDots, stableHunks })
+    );
+  }
+
   console.log(results.join('\n'));
   process.exit(results.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(err => {
