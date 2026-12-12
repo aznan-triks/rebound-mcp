@@ -992,15 +992,24 @@ fn parse_listed_entries(name: &str, shown: &str, text: &str) -> Vec<String> {
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty()
-            || trimmed.starts_with('[')
+            || trimmed.starts_with("Directory:")
             || trimmed.starts_with("Showing ")
             || trimmed.starts_with("No ")
+            || trimmed.starts_with("[rebound-mcp")
+            || trimmed.starts_with("[hook ")
         {
             continue;
         }
+        let upper_dir = trimmed.starts_with("[DIR]") || trimmed.starts_with("[dir]");
+        let upper_file = trimmed.starts_with("[FILE]") || trimmed.starts_with("[file]");
+        if trimmed.starts_with('[') && !upper_dir && !upper_file {
+            continue;
+        }
         let cleaned = trimmed
-            .strip_prefix("[dir] ")
-            .or_else(|| trimmed.strip_prefix("[file] "))
+            .strip_prefix("[DIR]")
+            .or_else(|| trimmed.strip_prefix("[FILE]"))
+            .or_else(|| trimmed.strip_prefix("[dir]"))
+            .or_else(|| trimmed.strip_prefix("[file]"))
             .or_else(|| trimmed.strip_prefix("d "))
             .or_else(|| trimmed.strip_prefix("- "))
             .unwrap_or(trimmed)
@@ -1009,7 +1018,7 @@ fn parse_listed_entries(name: &str, shown: &str, text: &str) -> Vec<String> {
         if entry.is_empty() || entry == "." || entry == ".." {
             continue;
         }
-        let is_dir = trimmed.starts_with("[dir]") || entry.ends_with('/');
+        let is_dir = upper_dir || entry.ends_with('/');
         let norm = entry.trim_end_matches('/').replace('\\', "/");
         if norm.is_empty() {
             continue;
@@ -4425,5 +4434,13 @@ mod edit_hint_tests {
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].id, r_read.id);
         assert_eq!(store.requests.iter().find(|r| r.id == r_write.id).unwrap().status, "pending");
+    }
+
+    #[test]
+    fn parse_listed_entries_ignores_directory_header_and_parses_uppercase_tags() {
+        let sample = "Directory: .\n\n[DIR]  .git/\n[FILE] AGENTS.md (5312 bytes)\n[FILE] package.json (549 bytes)\n";
+        let entries = parse_listed_entries("list_directory", ".", sample);
+        assert!(!entries.iter().any(|e| e.starts_with("Directory:")), "got {entries:?}");
+        assert_eq!(entries, vec![".git/", "AGENTS.md", "package.json"]);
     }
 }

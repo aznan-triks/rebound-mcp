@@ -378,10 +378,15 @@ function libelleSessionAlerte(sid, obj = null, sessionsList = null) {
   return 'Agent';
 }
 const echappeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+function badgeSessionCourt(s) {
+  if (!s) return 'S1';
+  const base = String(s.baseLabel || s.label || 'S1').trim();
+  return base.length > 14 ? base.slice(0, 13) + '…' : base;
+}
 function badgeSessionHtml(id) {
   if (sessionMetaMap.size < 2) return '';
   const s = infoSession(id);
-  return s ? `<span class="sess-tag" style="--sess-c:${echappeHtml(s.couleur)}">${echappeHtml(s.label)}</span>` : '';
+  return s ? `<span class="sess-tag" style="--sess-c:${echappeHtml(s.couleur)}" title="${echappeHtml(s.label)}">${echappeHtml(badgeSessionCourt(s))}</span>` : '';
 }
 const GEAR_SVG_HTML = '<span class="barre-agents-gear" aria-hidden="true"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>';
 function animerCopie(el) {
@@ -1103,7 +1108,7 @@ function synchroniserTerminalActif(enCours) {
     const entete = Object.assign(document.createElement('div'), { className: 'term-entete' });
     if (a.sessionId && sessionMetaMap.size >= 2) {
       const s = infoSession(a.sessionId);
-      const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: s.label });
+      const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: badgeSessionCourt(s), title: s.label });
       sp.style.setProperty('--sess-c', s.couleur);
       entete.append(sp);
     }
@@ -1253,10 +1258,61 @@ function fermerTousMenus(sauf = '') {
     $('#sessions-pilules .sessions-menu-btn')?.setAttribute('aria-expanded', 'false');
   }
   if (sauf !== 'perm-more') fermerMenusCartes();
+  if (sauf !== 'ui-more') {
+    for (const w of document.querySelectorAll('.ui-more-wrap.ouvert')) {
+      w.classList.remove('ouvert');
+      w.querySelector('.ui-more-btn')?.setAttribute('aria-expanded', 'false');
+    }
+  }
   if (sauf !== 'seance-drawer' && $('#studio-seance-drawer') && !$('#studio-seance-drawer').hidden) {
     ouvrirSeanceTiroir(false);
   }
 }
+function creerMenuOverflow(scope, items) {
+  const wrap = document.createElement('div');
+  wrap.className = 'ui-more-wrap';
+  wrap.dataset.moreScope = scope;
+  const btn = Object.assign(document.createElement('button'), {
+    type: 'button',
+    className: 'mini-btn mini-ico ui-more-btn',
+    textContent: '⋯',
+    title: t('ui.studio.more_actions')
+  });
+  btn.setAttribute('aria-expanded', 'false');
+  btn.setAttribute('aria-haspopup', 'true');
+  const menu = document.createElement('div');
+  menu.className = 'ui-more-menu';
+  menu.append(...items);
+  wrap.append(btn, menu);
+  return wrap;
+}
+document.addEventListener('click', ev => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('.ui-more-btn') : null;
+  if (btn) {
+    ev.stopPropagation();
+    const wrap = btn.closest('.ui-more-wrap');
+    if (!wrap) return;
+    const wasOpen = wrap.classList.contains('ouvert');
+    fermerTousMenus('ui-more');
+    for (const w of document.querySelectorAll('.ui-more-wrap.ouvert')) {
+      if (w !== wrap) {
+        w.classList.remove('ouvert');
+        w.querySelector('.ui-more-btn')?.setAttribute('aria-expanded', 'false');
+      }
+    }
+    wrap.classList.toggle('ouvert', !wasOpen);
+    btn.setAttribute('aria-expanded', String(!wasOpen));
+    return;
+  }
+  const inMenu = ev.target && ev.target.closest ? ev.target.closest('.ui-more-menu') : null;
+  if (inMenu && ev.target.closest('button, a')) {
+    const wrap = inMenu.closest('.ui-more-wrap');
+    if (wrap && wrap.classList.contains('ouvert')) {
+      wrap.classList.remove('ouvert');
+      wrap.querySelector('.ui-more-btn')?.setAttribute('aria-expanded', 'false');
+    }
+  }
+});
 function positionnerPopover(pop, anchor = null) {
   if (!pop || pop.hidden) return;
   if (pop.classList.contains('sessions-menu-pop')) {
@@ -3246,7 +3302,7 @@ function majOngletsEditeur() {
       if (info.sessionId && sessionMetaMap.size >= 2) {
         const s = infoSession(info.sessionId);
         if (s) {
-          const sp = Object.assign(document.createElement('span'), { className: 'ed-tab-sess', textContent: s.label });
+          const sp = Object.assign(document.createElement('span'), { className: 'ed-tab-sess', textContent: badgeSessionCourt(s), title: s.label });
           sp.style.setProperty('--sess-c', s.couleur);
           b.append(sp);
         }
@@ -3964,7 +4020,7 @@ async function jouerCmd(e, vite) {
   const corps = Object.assign(document.createElement('div'), { className: 'term-sortie' });
   if (e && e.source === 'human') {
     entete.append(Object.assign(document.createElement('span'), { className: 'term-you-badge', textContent: t('ui.studio.ide_you_badge') }));
-  } else if (e.sessionId && sessionMetaMap.size >= 2) { const s = infoSession(e.sessionId); const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: s.label }); sp.style.setProperty('--sess-c', s.couleur); entete.append(sp); }
+  } else if (e.sessionId && sessionMetaMap.size >= 2) { const s = infoSession(e.sessionId); const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: badgeSessionCourt(s), title: s.label }); sp.style.setProperty('--sess-c', s.couleur); entete.append(sp); }
   entete.append(invite, heure, badge);
   bloc.replaceChildren(entete, corps);
   if (!blocExistant) {
@@ -4797,10 +4853,7 @@ let multiOrder = (() => {
   try { const a = JSON.parse(localStorage.getItem('studio_multi_order') || '[]'); return Array.isArray(a) ? a.map(String) : []; }
   catch { return []; }
 })();
-let multiSpans = (() => {
-  try { const o = JSON.parse(localStorage.getItem('studio_multi_spans') || '{}'); return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {}; }
-  catch { return {}; }
-})();
+try { localStorage.removeItem('studio_multi_spans'); } catch {}
 let multiDragKey = '';
 
 function cleProjetMulti(instOrSt) {
@@ -4811,13 +4864,11 @@ function sauverLayoutMulti() {
   try {
     localStorage.setItem('studio_multi_cols', vueMultiCols);
     localStorage.setItem('studio_multi_order', JSON.stringify(multiOrder));
-    localStorage.setItem('studio_multi_spans', JSON.stringify(multiSpans));
   } catch {}
 }
 function aLayoutMultiPerso() {
   if (vueMultiCols !== 'auto') return true;
-  if (multiOrder.length > 0) return true;
-  return Object.values(multiSpans).some(s => s && ((s.c && s.c !== 1) || (s.r && s.r !== 1)));
+  return multiOrder.length > 0;
 }
 function ordreVisiblesMulti(list) {
   if (!multiOrder.length) return list;
@@ -4841,28 +4892,9 @@ function reordonnerTuilesMulti(srcKey, dstKey) {
   majVueMultiUI(false);
   rendreGrilleMulti(false);
 }
-function cyclerSpanColMulti(key) {
-  const cur = multiSpans[key] || { c: 1, r: 1 };
-  const nextC = cur.c === 1 ? 2 : cur.c === 2 ? 'full' : 1;
-  multiSpans[key] = { c: nextC, r: cur.r || 1 };
-  if (multiSpans[key].c === 1 && multiSpans[key].r === 1) delete multiSpans[key];
-  sauverLayoutMulti();
-  majVueMultiUI(false);
-  appliquerGeometrieMulti(true);
-}
-function cyclerSpanRowMulti(key) {
-  const cur = multiSpans[key] || { c: 1, r: 1 };
-  const nextR = cur.r === 2 ? 1 : 2;
-  multiSpans[key] = { c: cur.c || 1, r: nextR };
-  if (multiSpans[key].c === 1 && multiSpans[key].r === 1) delete multiSpans[key];
-  sauverLayoutMulti();
-  majVueMultiUI(false);
-  appliquerGeometrieMulti(true);
-}
 function reinitialiserLayoutMulti() {
   vueMultiCols = 'auto';
   multiOrder = [];
-  multiSpans = {};
   sauverLayoutMulti();
   majVueMultiUI(false);
   rendreGrilleMulti(false);
@@ -4945,16 +4977,10 @@ function appliquerGeometrieMulti(force = false) {
   const H = Math.round(rect.height) || grid.offsetHeight || Math.max(300, window.innerHeight - 130);
   const firstEl = tiles[0];
 
-  const spansSig = tiles.map(el => {
-    const sp = multiSpans[el.dataset.projKey || ''];
-    return sp ? `${sp.c || 1}x${sp.r || 1}` : '1x1';
-  }).join(',');
-
   if (!force && multiGeomMemo
     && multiGeomMemo.n === n
     && multiGeomMemo.layout === vueMultiLayout
     && multiGeomMemo.customCols === vueMultiCols
-    && multiGeomMemo.spansSig === spansSig
     && multiGeomMemo.firstEl === firstEl
     && Math.abs(multiGeomMemo.W - W) <= 2
     && Math.abs(multiGeomMemo.H - H) <= 2) {
@@ -5029,14 +5055,9 @@ function appliquerGeometrieMulti(force = false) {
     }
   }
 
-  const hasCustomSpans = tiles.some(el => {
-    const sp = multiSpans[el.dataset.projKey || ''];
-    return sp && ((sp.c && sp.c !== 1) || (sp.r && sp.r !== 1));
-  });
-
   // Zero-hole Bento spanning with aspect-ratio hysteresis when fitting all tiles in viewport
   let bento = '';
-  if (!hasCustomSpans && vueMultiCols === 'auto' && !scrollY && !scrollX && cols * rows > n && cols >= 2 && rows >= 2) {
+  if (vueMultiCols === 'auto' && !scrollY && !scrollX && cols * rows > n && cols >= 2 && rows >= 2) {
     const extra = cols * rows - n;
     if (extra === 1 && cols === 2 && rows === 2) {
       const wasRow = sameTopologyContext && multiGeomMemo.bento === 'row:2';
@@ -5051,7 +5072,6 @@ function appliquerGeometrieMulti(force = false) {
     && multiGeomMemo.n === n
     && multiGeomMemo.layout === vueMultiLayout
     && multiGeomMemo.customCols === vueMultiCols
-    && multiGeomMemo.spansSig === spansSig
     && multiGeomMemo.cols === cols
     && multiGeomMemo.rows === rows
     && multiGeomMemo.scrollY === scrollY
@@ -5062,7 +5082,7 @@ function appliquerGeometrieMulti(force = false) {
     && multiGeomMemo.minRow === minRow
     && multiGeomMemo.firstEl === firstEl;
 
-  multiGeomMemo = { n, layout: vueMultiLayout, customCols: vueMultiCols, spansSig, cols, rows, scrollY, scrollX, bento, gap, minCol, minRow, W, H, firstEl };
+  multiGeomMemo = { n, layout: vueMultiLayout, customCols: vueMultiCols, cols, rows, scrollY, scrollX, bento, gap, minCol, minRow, W, H, firstEl };
   if (unchanged) return;
 
   grid.style.setProperty('--multi-gap', gap + 'px');
@@ -5076,23 +5096,11 @@ function appliquerGeometrieMulti(force = false) {
   for (const el of tiles) {
     el.style.gridColumn = '';
     el.style.gridRow = '';
-    const sp = multiSpans[el.dataset.projKey || ''];
-    if (sp && vueMultiLayout === 'grid') {
-      if (sp.c === 'full') el.style.gridColumn = '1 / -1';
-      else if (sp.c === 2 && cols >= 2) el.style.gridColumn = 'span 2';
-      if (sp.r === 2) el.style.gridRow = 'span 2';
-    }
-    const bCol = el.querySelector('.multi-span-col');
-    const bRow = el.querySelector('.multi-span-row');
-    if (bCol) bCol.setAttribute('aria-pressed', String(!!(sp && sp.c && sp.c !== 1)));
-    if (bRow) bRow.setAttribute('aria-pressed', String(!!(sp && sp.r === 2)));
   }
-  if (!hasCustomSpans) {
-    if (bento === 'row:2') {
-      tiles[0].style.gridRow = 'span 2';
-    } else if (bento.startsWith('col:')) {
-      tiles[0].style.gridColumn = `span ${bento.slice(4)}`;
-    }
+  if (bento === 'row:2') {
+    tiles[0].style.gridRow = 'span 2';
+  } else if (bento.startsWith('col:')) {
+    tiles[0].style.gridColumn = `span ${bento.slice(4)}`;
   }
 }
 
@@ -6309,26 +6317,6 @@ function creerTuileMulti(st) {
 
   const acts = document.createElement('div');
   acts.className = 'multi-tile-acts';
-  const bSpanCol = Object.assign(document.createElement('button'), {
-    type: 'button',
-    className: 'mini-btn mini-ico multi-span-col',
-    textContent: '↔',
-    title: t('ui.studio.multi_span_col_title')
-  });
-  bSpanCol.addEventListener('click', ev => {
-    ev.stopPropagation();
-    cyclerSpanColMulti(root.dataset.projKey || projKey);
-  });
-  const bSpanRow = Object.assign(document.createElement('button'), {
-    type: 'button',
-    className: 'mini-btn mini-ico multi-span-row',
-    textContent: '↕',
-    title: t('ui.studio.multi_span_row_title')
-  });
-  bSpanRow.addEventListener('click', ev => {
-    ev.stopPropagation();
-    cyclerSpanRowMulti(root.dataset.projKey || projKey);
-  });
   const bCopy = Object.assign(document.createElement('button'), {
     type: 'button',
     className: 'mini-btn mini-ico',
@@ -6345,7 +6333,7 @@ function creerTuileMulti(st) {
   });
   const bFocus = Object.assign(document.createElement('button'), {
     type: 'button',
-    className: 'mini-btn principal',
+    className: 'mini-btn principal multi-focus-btn',
     textContent: '↗ ' + t('ui.studio.multi_focus'),
     title: t('ui.studio.multi_focus_title')
   });
@@ -6353,7 +6341,8 @@ function creerTuileMulti(st) {
     ev.stopPropagation();
     focusProjetDepuisMulti(st.port);
   });
-  acts.append(paneBtns, bSpanCol, bSpanRow, bCopy, bFocus);
+  const headMore = creerMenuOverflow('multi-head', [paneBtns, bCopy]);
+  acts.append(headMore, bFocus);
   head.append(ident, tilePlan, status, acts);
 
   const accessBox = document.createElement('div');
@@ -6598,7 +6587,8 @@ function creerTuileMulti(st) {
   bFindNext.addEventListener('click', () => runTileFind(1));
   bFindClose.addEventListener('click', () => { edFindBar.hidden = true; edFindInput.value = ''; runTileFind(0); });
 
-  edTools.append(bPrevHunk, bNextHunk, modeSeg, bFind, bUndo, bCopyPath, bOpenOs, bCopyCode, bFollow);
+  const edMore = creerMenuOverflow('multi-ed', [bPrevHunk, bNextHunk, bFind, bUndo, bCopyPath, bOpenOs, bCopyCode]);
+  edTools.append(modeSeg, edMore, bFollow);
   edBar.append(edProgress, edTitleWrap, edTools);
 
   const code = document.createElement('div');
@@ -7953,7 +7943,7 @@ function afficherAppelsFiltres(liste) {
     const h = Object.assign(document.createElement('span'), { className: 'doux', textContent: a.heure });
     const nm = Object.assign(document.createElement('span'), { textContent: a.outil + (a.cible ? ' · ' + a.cible : '') });
     const ms = Object.assign(document.createElement('span'), { className: 'appel-ms', textContent: `${a.ms} ms` });
-    if (a.sessionId && sessionMetaMap.size >= 2) { const s = infoSession(a.sessionId); const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: s.label }); sp.style.setProperty('--sess-c', s.couleur); row.append(sp); }
+    if (a.sessionId && sessionMetaMap.size >= 2) { const s = infoSession(a.sessionId); const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: badgeSessionCourt(s), title: s.label }); sp.style.setProperty('--sess-c', s.couleur); row.append(sp); }
     row.append(st, h, nm, ms);
     l.append(row);
     const det = Object.assign(document.createElement('pre'), { className: 'appel-detail', hidden: !estOuvert });
@@ -8605,7 +8595,7 @@ function majSessionsSeance(sessList) {
     const meta = infoSession(s.id);
     const row = Object.assign(document.createElement('div'), { className: 'session-row' + (s.active > 0 ? ' actif' : '') });
     const info = Object.assign(document.createElement('div'), { className: 'session-row-info' });
-    const tag = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: meta.label });
+    const tag = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: badgeSessionCourt(meta), title: meta.label });
     tag.style.setProperty('--sess-c', meta.couleur);
     const curTool = s.activeTool || s.lastTool || '';
     const curTarget = s.activeTarget || s.lastTarget || '';

@@ -312,7 +312,7 @@
               <button type="button" class="mini-btn seg-btn" data-multi-cols="4" aria-pressed="false">4</button>
             </div>
             <button type="button" class="btn-toggle" id="studio-multi-actifs" aria-pressed="false" data-t="ui.studio.multi_only_active" data-t-title="ui.studio.multi_only_active_title" title="Show only projects with live activity">Active</button>
-            <button type="button" class="mini-btn" id="studio-multi-reset" hidden data-t="ui.studio.multi_reset_layout" data-t-title="ui.studio.multi_reset_layout_title" title="Reset cell order and sizes">↺ Layout</button>
+            <button type="button" class="mini-btn" id="studio-multi-reset" hidden data-t="ui.studio.multi_reset_layout" data-t-title="ui.studio.multi_reset_layout_title" title="Reset cell order and columns">↺ Layout</button>
           </div>
 
           <div class="rec-hud" id="rec-hud" hidden>
@@ -486,8 +486,6 @@
                 <span class="diff-stats" id="ed-stats" hidden></span>
               </div>
               <div class="mini-actions ed-outils">
-                <button type="button" class="mini-btn mini-ico" id="ed-prev-hunk" disabled hidden data-t-title="ui.studio.prev_change" title="Previous change">↑</button>
-                <button type="button" class="mini-btn mini-ico" id="ed-next-hunk" disabled hidden data-t-title="ui.studio.next_change" title="Next change">↓</button>
                 <div class="seg-group" role="group">
                   <button type="button" class="mini-btn seg-btn" id="mode-diff" aria-pressed="true" data-t="ui.studio.view_diff">Diff</button>
                   <button type="button" class="mini-btn seg-btn" id="mode-code" aria-pressed="false" data-t="ui.studio.view_code">Code</button>
@@ -495,11 +493,18 @@
                 <button type="button" class="mini-btn ide-only" id="ide-switch-edit" hidden data-t="ui.studio.ide_edit_btn" data-t-title="ui.studio.ide_edit_title" title="Switch to Code view to edit this file">✎ Edit</button>
                 <button type="button" class="mini-btn principal ide-only" id="ide-save-btn" hidden disabled data-t="ui.studio.ide_save" data-t-title="ui.studio.ide_save_title" title="Save file (Ctrl+S)">Save</button>
                 <button type="button" class="mini-btn mini-ico ide-only" id="ide-revert-btn" hidden data-t-title="ui.studio.ide_revert_title" title="Discard unsaved local edits">↺</button>
-                <button type="button" class="mini-btn mini-ico" id="ed-chercher" data-t-title="ui.studio.find_title" title="Find in file (Ctrl+F)">🔎</button>
-                <button type="button" class="mini-btn" id="ed-annuler" hidden data-t="ui.studio.undo_file" data-t-title="ui.studio.undo_file_title" title="Undo this file change">↩ Undo</button>
-                <button type="button" class="mini-btn mini-ico" id="ed-copier-chemin" disabled data-t-title="ui.studio.copy_path_title" title="Copy file path">📋</button>
-                <button type="button" class="mini-btn mini-ico" id="ed-ouvrir-os" disabled data-t-title="ui.studio.open_in_editor_title" title="Open in system editor">↗</button>
-                <button type="button" class="mini-btn" id="ed-copier" data-t="ui.studio.copy_code" disabled>Copy</button>
+                <div class="ui-more-wrap" data-more-scope="solo-ed">
+                  <button type="button" class="mini-btn mini-ico ui-more-btn" aria-expanded="false" aria-haspopup="true" data-t-title="ui.studio.more_actions" title="More actions">⋯</button>
+                  <div class="ui-more-menu">
+                    <button type="button" class="mini-btn mini-ico" id="ed-prev-hunk" disabled hidden data-t-title="ui.studio.prev_change" title="Previous change">↑</button>
+                    <button type="button" class="mini-btn mini-ico" id="ed-next-hunk" disabled hidden data-t-title="ui.studio.next_change" title="Next change">↓</button>
+                    <button type="button" class="mini-btn mini-ico" id="ed-chercher" data-t-title="ui.studio.find_title" title="Find in file (Ctrl+F)">🔎</button>
+                    <button type="button" class="mini-btn" id="ed-annuler" hidden data-t="ui.studio.undo_file" data-t-title="ui.studio.undo_file_title" title="Undo this file change">↩ Undo</button>
+                    <button type="button" class="mini-btn mini-ico" id="ed-copier-chemin" disabled data-t-title="ui.studio.copy_path_title" title="Copy file path">📋</button>
+                    <button type="button" class="mini-btn mini-ico" id="ed-ouvrir-os" disabled data-t-title="ui.studio.open_in_editor_title" title="Open in system editor">↗</button>
+                    <button type="button" class="mini-btn" id="ed-copier" data-t="ui.studio.copy_code" disabled>Copy</button>
+                  </div>
+                </div>
                 <button type="button" class="mini-btn btn-suivre" id="ed-suivre" aria-pressed="true" data-t="ui.studio.follow_live" data-t-title="ui.studio.follow_live_title" title="Follow live">Follow</button>
               </div>
             </div>

@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.35.2';
+  const AUTOCONTINUE_VERSION = '3.35.3';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -594,9 +594,25 @@
     return `${h}h${String(m).padStart(2, '0')}m`;
   }
 
+  function isMcpConnectingText(text) {
+    const raw = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!raw || raw.length > 140) return false;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    return /^(?:\.{2,3}\s*|\u2026\s*)?(?:connecting to|connexion a|calling tool|appel de l['’]outil|running tool|execution de l['’]outil)\b/i.test(ascii);
+  }
+
+  function isManualStopBannerText(text) {
+    const raw = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!raw || raw.length > 140) return false;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    return /^(you stopped (this )?response|response stopped|generation stopped|stopped by user|vous avez arrete cette reponse|reponse arretee|generation arretee|generation interrompue|arrete par l['’]utilisateur|arret volontaire)\b[.!\s]*$/i.test(ascii)
+      || /\b(you stopped this response|vous avez arrete cette reponse)\b/i.test(ascii);
+  }
+
   function isTransientErrorText(text) {
     const raw = String(text || '').trim();
     if (!raw) return false;
+    if (isManualStopBannerText(raw)) return false;
     if (parseRateLimitBanner(raw)) return false;
     const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
     return /(something went wrong|une erreur s'est produite|network error|erreur reseau|try again|reessayer|temporarily unavailable|rate limit|too many requests|connection lost|connexion perdue|failed to generate)/i.test(ascii);
@@ -639,6 +655,19 @@
 
     if (snap.isGenerating) {
       return { state: 'generating', action: 'wait', reason: 'model_streaming' };
+    }
+
+    // Voluntary user stop always takes precedence over retry/continue heuristics.
+    if (
+      snap.userStopped ||
+      isManualStopBannerText(snap.errorText) ||
+      isManualStopBannerText(snap.lastTurnText)
+    ) {
+      return { state: 'user_stopped', action: 'stop', reason: 'user_stopped_generation' };
+    }
+
+    if (isMcpConnectingText(snap.lastTurnText) && !snap.hasRetryButton && !isTransientErrorText(snap.errorText)) {
+      return { state: 'mcp_connecting', action: 'wait', reason: 'mcp_tool_connecting' };
     }
 
     // Server ground truth (live MCP jobs, active tool calls, pending access approvals, plan_manage state)
@@ -1061,9 +1090,14 @@
     const ctxQuotaPct = Number((snapshot && snapshot.contextPct) || 0) || 0;
     const quotaPct = Math.max(turnQuotaPct, ctxQuotaPct);
     if (wrapEnabled && quotaPct >= wrapThreshold) {
+      const isCtxTriggered = ctxQuotaPct >= wrapThreshold;
       return isFrench
-        ? `Cl\u00f4ture auto de session (quota ${quotaPct}% >= ${wrapThreshold}% \u2014 anti-d\u00e9gradation du mod\u00e8le) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
-        : `Auto session wrap-up (${quotaPct}% >= ${wrapThreshold}% session quota — anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`;
+        ? (isCtxTriggered
+          ? `Cl\u00f4ture auto de session (contexte ${ctxQuotaPct}% >= ${wrapThreshold}% \u2014 anti-d\u00e9gradation du mod\u00e8le) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
+          : `Cl\u00f4ture auto de session (limite de relances auto ${stepNum}/${maxCons} \u2014 anti-d\u00e9gradation du mod\u00e8le) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`)
+        : (isCtxTriggered
+          ? `Auto session wrap-up (${ctxQuotaPct}% >= ${wrapThreshold}% context quota \u2014 anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`
+          : `Auto session wrap-up (${quotaPct}% >= ${wrapThreshold}% \u2014 turn ${stepNum}/${maxCons}, anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`);
     }
     const stepHintFr = nextStep ? ` Prochaine \u00e9tape du plan : \u00ab ${nextStep} \u00bb.` : '';
     const stepHintEn = nextStep ? ` Next plan step: "${nextStep}".` : '';
@@ -1534,6 +1568,9 @@
         lastTurn &&
         [...lastTurn.querySelectorAll('message-actions, .response-footer, .buttons-container')].some(isVisible)
       );
+      if (!lastTurnHasActions && lastTurn && isMcpConnectingText(this.extractTurnText(lastTurn))) {
+        return true;
+      }
       const busyScope = lastTurn || root;
       const busyNodes = busyScope.querySelectorAll(
         '[aria-busy="true"], mat-progress-bar, bard-avatar[is-loading="true"], .response-streaming, [data-streaming="true"]'
@@ -2012,6 +2049,16 @@
     const max = Number(s.maxConsecutive || DEFAULT_CONFIG.maxConsecutive);
     const count = Number(s.consecutiveCount || 0);
     if (!s.enabled) {
+      if (s.pausedByManualStop || s.status === 'paused_manual_stop') {
+        return {
+          label: 'Rebound · Auto PAUSE',
+          shortState: 'Stop',
+          quickAction: 'ON',
+          tooltip: s.statusReason
+            ? `Auto-Continue paused — ${s.statusReason}`
+            : 'Auto-Continue paused after manual Stop — send a message to resume automatically or click ON',
+        };
+      }
       return {
         label: 'Rebound · Auto OFF',
         shortState: '',
@@ -2107,8 +2154,9 @@
       consecutiveRetries: 0,
       allowCount: 0,
       asyncWaitStreak: 0,
-      status: 'off', // off | watching | generating | allowing | cooldown | waiting | sent | stopped | done
+      status: 'off', // off | watching | generating | allowing | cooldown | waiting | sent | stopped | paused_manual_stop | done
       statusReason: '',
+      pausedByManualStop: false,
       delayUntil: 0,
       delayTotalSec: 0,
       delayReason: '',
@@ -2244,6 +2292,7 @@
 
     function stopNow(reason, isErr) {
       state.enabled = false;
+      state.pausedByManualStop = false;
       state.inFlight = false;
       state.mcpBusySince = 0;
       state.status = 'stopped';
@@ -2251,6 +2300,21 @@
       clearTimers();
       disconnectObserver();
       addLog('stop', state.statusReason, !isErr);
+      render();
+    }
+
+    function pauseAfterManualStop(reason) {
+      state.enabled = false;
+      state.pausedByManualStop = true;
+      state.inFlight = false;
+      state.mcpBusySince = 0;
+      state.composerDraftArmed = false;
+      state.status = 'paused_manual_stop';
+      state.statusReason = reason || 'Paused: you stopped the response (send a message to resume)';
+      clearTimers();
+      disconnectObserver();
+      snapshotCurrentTurns();
+      addLog('stop', state.statusReason, true);
       render();
     }
 
@@ -2319,6 +2383,7 @@
       const want = Boolean(next);
       if (want === state.enabled) return;
       state.enabled = want;
+      state.pausedByManualStop = false;
       clearTimers();
       if (want) {
         state.consecutiveCount = 0;
@@ -2840,6 +2905,10 @@
         lastProcessedEl = lastTurn;
         lastProcessedRaw = rawText;
         if (cleanText) seenTurnKeys.add(turnKey);
+        if (effectiveDecision.state === 'user_stopped') {
+          pauseAfterManualStop('Paused: response stopped by user (send a message to resume)');
+          return;
+        }
         if (effectiveDecision.state === 'done') {
           state.status = 'done';
           state.statusReason = effectiveDecision.reason === 'explicit_completion'
@@ -3029,6 +3098,13 @@
           if (sentOk) {
             state.lastSubmittedPrompt = merged.text;
             state.composerDraftArmed = false;
+            if (cleanText) {
+              state.previousTexts.push(cleanText);
+              if (state.previousTexts.length > 6) state.previousTexts.shift();
+              seenTurnKeys.add(turnKey);
+            }
+            lastProcessedEl = lastTurn;
+            lastProcessedRaw = rawText;
             state.status = 'sent';
             state.statusReason = merged.mergedDraft
               ? `Retry prompt #${state.consecutiveRetries}/${state.maxRetries} (+ composer text)`
@@ -3138,6 +3214,7 @@
       if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
       const composer = adapter.findComposer(document);
       if (!composer || (target !== composer && !composer.contains(target))) return;
+      const hasDraft = Boolean(getEditableText(composer));
       state.composerDraftArmed = false;
       state.consecutiveCount = 0;
       state.consecutiveRetries = 0;
@@ -3146,14 +3223,38 @@
       waitedTurnKey = '';
       clearDelayState();
       state.previousTexts = [];
+      if (state.pausedByManualStop && hasDraft) {
+        addLog('info', 'User sent a new message — resuming Auto-Continue', true);
+        setEnabled(true);
+      }
     };
     const onDocClick = ev => {
-      if (ev.isTrusted && !state.inFlight && ev.target && ev.target.closest && ev.target.closest('button.send-button')) {
+      if (!ev.isTrusted) return;
+      const target = ev.target;
+      if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
+      const stopBtn = typeof adapter.findStopButton === 'function' ? adapter.findStopButton(document) : null;
+      if (stopBtn && (target === stopBtn || stopBtn.contains(target))) {
+        if (state.enabled) {
+          pauseAfterManualStop('Paused: you clicked Stop (send a message to resume)');
+        }
+        return;
+      }
+      if (state.inFlight) return;
+      const sendBtn = typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
+      const clickedSend = (sendBtn && (target === sendBtn || sendBtn.contains(target)))
+        || (target.closest && target.closest('button.send-button') && !adapter.isGenerating(document));
+      if (clickedSend) {
+        const comp = adapter.findComposer(document);
+        const hasDraft = Boolean(comp && getEditableText(comp));
         state.composerDraftArmed = false;
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
         state.allowCount = 0;
         state.previousTexts = [];
+        if (state.pausedByManualStop && hasDraft) {
+          addLog('info', 'User sent a new message — resuming Auto-Continue', true);
+          setEnabled(true);
+        }
       }
     };
     document.addEventListener('input', onDocInput, true);
@@ -3289,7 +3390,7 @@
 
     function render() {
       const dotCls = !state.enabled
-        ? ''
+        ? (state.pausedByManualStop || state.status === 'paused_manual_stop' ? 'warn' : '')
         : state.status === 'generating' || state.status === 'waiting' || state.status === 'allowing' || state.status === 'mcp_busy' || state.status === 'cooldown'
           ? 'busy'
           : state.status === 'stopped'
@@ -4010,6 +4111,8 @@
     detectAsyncProcessWaitCue,
     parseRateLimitBanner,
     formatCountdownCompact,
+    isMcpConnectingText,
+    isManualStopBannerText,
     isTransientErrorText,
     getChatConversationKey,
     isNewChatUrlTransition,

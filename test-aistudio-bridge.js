@@ -1342,7 +1342,7 @@ function freePort() {
         clickRes === true && cdpClickCount === 0 && domFallbackClicked === true &&
         !('data-rebound-passthrough' in fakeHost.attrs) &&
         contentSrc.includes('function renderPill()') &&
-        contentSrc.includes('function positionWrapAboveChatBar()') &&
+        contentSrc.includes('function positionWrapAboveChatBar(') &&
         contentSrc.includes('data-rebound-passthrough="1"') &&
         contentSrc.includes('seg-modes') &&
         contentSrc.includes('activeMediaTask.saving') &&
@@ -1576,6 +1576,233 @@ function freePort() {
         pillRl.shortState === 'Limit 21:03' &&
         frPrompt.startsWith('Continue (relance auto #4)'),
       JSON.stringify({ rlAbs, rlPm, rlFrRel, rlNoTime, dWaitRl, dStopRl, dDoneWithRl, pillRl, frPrompt })
+    );
+  }
+
+  // 42. Voluntary manual stop pauses Auto-Continue (never retries/continues) and resumes on next user message
+  {
+    const acSrc = fs.readFileSync(path.join(EXT_DIR, 'autocontinue.js'), 'utf8');
+    const ctSrc = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
+    const stopEn = typeof AC.isManualStopBannerText === 'function' && AC.isManualStopBannerText('You stopped this response');
+    const stopFr = typeof AC.isManualStopBannerText === 'function' && AC.isManualStopBannerText('Vous avez arr\u00eat\u00e9 cette r\u00e9ponse');
+    const stopShortFr = typeof AC.isManualStopBannerText === 'function' && AC.isManualStopBannerText('R\u00e9ponse arr\u00eat\u00e9e');
+    const stopFalseNormal = typeof AC.isManualStopBannerText === 'function' && AC.isManualStopBannerText('I finished editing the file and ran the tests.');
+    const stopFalseLong = typeof AC.isManualStopBannerText === 'function' && AC.isManualStopBannerText('Here is a long explanation about how Gemini shows "You stopped this response" in the UI when a user interrupts a long generation. '.repeat(2));
+    const notTransient = AC.isTransientErrorText('You stopped this response') === false && AC.isTransientErrorText('Vous avez arr\u00eat\u00e9 cette r\u00e9ponse') === false;
+    const dUserStopFlag = AC.classifyTurnState(
+      { isGenerating: false, userStopped: true, hasContinueButton: true, hasRetryButton: true, lastTurnText: 'Je passe \u00e0 la suite.' },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8 }
+    );
+    const dUserStopErr = AC.classifyTurnState(
+      { isGenerating: false, errorText: 'You stopped this response', hasRetryButton: true, lastTurnText: 'Step 1 done, continuing...' },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8 }
+    );
+    const dUserStopTurn = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: 'Vous avez arr\u00eat\u00e9 cette r\u00e9ponse' },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8 }
+    );
+    const pillPaused = AC.formatPillSummary({
+      enabled: false,
+      pausedByManualStop: true,
+      status: 'paused_manual_stop',
+      statusReason: 'Paused: you clicked Stop',
+      consecutiveCount: 2,
+      maxConsecutive: 8,
+    });
+    const acHasClickGuard = /pauseAfterManualStop/.test(acSrc) && /findStopButton/.test(acSrc) && /pausedByManualStop/.test(acSrc);
+    const ctHasStopGuard = /pausedByManualStop/.test(ctSrc) && /findStopButton/.test(ctSrc);
+    ok(
+      'manual stop detection pauses Auto-Continue (no retry/continue) and wires auto-resume on next user message',
+      stopEn === true && stopFr === true && stopShortFr === true &&
+        stopFalseNormal === false && stopFalseLong === false && notTransient &&
+        dUserStopFlag.state === 'user_stopped' && dUserStopFlag.action === 'stop' && dUserStopFlag.reason === 'user_stopped_generation' &&
+        dUserStopErr.state === 'user_stopped' && dUserStopErr.action === 'stop' &&
+        dUserStopTurn.state === 'user_stopped' && dUserStopTurn.action === 'stop' &&
+        pillPaused.label === 'Rebound · Auto PAUSE' && pillPaused.shortState === 'Stop' && pillPaused.quickAction === 'ON' &&
+        acHasClickGuard && ctHasStopGuard,
+      JSON.stringify({ stopEn, stopFr, stopShortFr, stopFalseNormal, stopFalseLong, notTransient, dUserStopFlag, dUserStopErr, dUserStopTurn, pillPaused, acHasClickGuard, ctHasStopGuard })
+    );
+  }
+
+  // 43. Studio UI: cell span buttons removed and anti-overflow menu wired
+  {
+    const appJs = fs.readFileSync(path.join(ROOT, 'interface', 'app.js'), 'utf8');
+    const appCss = fs.readFileSync(path.join(ROOT, 'interface', 'app.css'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(ROOT, 'interface', 'index.html'), 'utf8');
+    const noSpanBtns = !/multi-span-col|multi-span-row|cyclerSpanColMulti|cyclerSpanRowMulti/.test(appJs) &&
+      !/multi-span-col|multi-span-row/.test(appCss);
+    const hasMoreMenu = /creerMenuOverflow/.test(appJs) && /\.ui-more-wrap/.test(appCss) && /ui-more-wrap/.test(indexHtml);
+    ok(
+      'Studio UI removes cell span buttons/logic and wires anti-overflow menu',
+      noSpanBtns && hasMoreMenu,
+      JSON.stringify({ noSpanBtns, hasMoreMenu })
+    );
+  }
+
+  // 44. Anti-spam guard: never fire during "Connecting to Rebound Mcp/..." and clarify turn-cap vs usage-quota wrap-up
+  {
+    const acSrc = fs.readFileSync(path.join(EXT_DIR, 'autocontinue.js'), 'utf8');
+    const connEn = typeof AC.isMcpConnectingText === 'function' && AC.isMcpConnectingText('Connecting to Rebound Mcp/projets');
+    const connFr = typeof AC.isMcpConnectingText === 'function' && AC.isMcpConnectingText('Connexion \u00e0 Rebound Mcp/projets');
+    const connNormal = typeof AC.isMcpConnectingText === 'function' && AC.isMcpConnectingText('Le serveur MCP a red\u00e9marr\u00e9, tout est termin\u00e9.');
+    const dConn = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: 'Connecting to Rebound Mcp/projets' },
+      { previousTexts: [], consecutiveCount: 5, maxConsecutive: 8 }
+    );
+    const wrapTurnFr = AC.buildContinuationPrompt(
+      { lastTurnText: '\u00c9tape 7 termin\u00e9e, je continue.' },
+      { maxConsecutive: 8 },
+      8
+    );
+    const wrapCtxFr = AC.buildContinuationPrompt(
+      { lastTurnText: '\u00c9tape 2 termin\u00e9e, je continue.', contextPct: 93 },
+      { maxConsecutive: 8 },
+      2
+    );
+    const retryTracksHistory = /if \(effectiveDecision\.action === 'send_retry'\)[\s\S]{0,900}seenTurnKeys\.add\(turnKey\)/.test(acSrc);
+    ok(
+      'Auto-Continue waits on MCP Connecting turns, tracks send_retry history, and distinguishes turn-cap from quota in wrap-up',
+      connEn === true && connFr === true && connNormal === false &&
+        dConn.state === 'mcp_connecting' && dConn.action === 'wait' &&
+        wrapTurnFr.includes('relances auto 8/8') && !wrapTurnFr.includes('quota 100%') &&
+        wrapCtxFr.includes('contexte 93%') &&
+        retryTracksHistory,
+      JSON.stringify({ connEn, connFr, connNormal, dConn, wrapTurnFr, wrapCtxFr, retryTracksHistory })
+    );
+  }
+
+  // 45. Human-locked settings guard: AI aistudio_set_settings cannot alter maxConsecutiveTurns/mode/autoWrapUp and never persists to disk
+  {
+    const ctSrc = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
+    const setBlockMatch = ctSrc.match(/if \(tool === 'aistudio_set_settings'\) \{[\s\S]*?\n    \}/);
+    const setBlock = setBlockMatch ? setBlockMatch[0] : '';
+    const blocksTurns = !/patch\.maxConsecutiveTurns\s*=/.test(setBlock);
+    const blocksMode = !/patch\.mode\s*=/.test(setBlock);
+    const blocksWrap = !/patch\.autoWrapUpEnabled\s*=/.test(setBlock) && !/patch\.autoWrapUpPct\s*=/.test(setBlock);
+    const nonPersistent = /sendBg\(\{\s*type:\s*'SET_SETTINGS',\s*patch,\s*persist:\s*false\s*\}\)/.test(setBlock);
+    const bgSrcPersist = fs.readFileSync(path.join(EXT_DIR, 'background.js'), 'utf8');
+    const bgHonorsPersist = /if \(msg\.persist !== false\)\s*\{\s*await saveStore\(\{\s*settings:\s*next\s*\}\)/.test(bgSrcPersist);
+    const protoTool = (P.AISTUDIO_META_TOOLS || []).find(t => t && t.name === 'aistudio_set_settings');
+    const protoProps = (protoTool && protoTool.inputSchema && protoTool.inputSchema.properties) || {};
+    const protoExcludesHumanGuards = !('maxConsecutiveTurns' in protoProps) && !('mode' in protoProps) && !('autoWrapUpEnabled' in protoProps) && !('autoWrapUpPct' in protoProps);
+    ok(
+      'AI aistudio_set_settings blocks human guardrails (maxConsecutiveTurns/mode/autoWrapUp) and uses persist: false',
+      Boolean(setBlock) && blocksTurns && blocksMode && blocksWrap && nonPersistent && bgHonorsPersist && protoExcludesHumanGuards,
+      JSON.stringify({ hasBlock: Boolean(setBlock), blocksTurns, blocksMode, blocksWrap, nonPersistent, bgHonorsPersist, protoExcludesHumanGuards })
+    );
+  }
+
+  // 46. Visual stability & screenshot audit fixes: compact session badges, unclipped Undo/Undo all, non-overlapping minimap, stable AI Studio overlay
+  {
+    const ctSrc = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
+    const appJs = fs.readFileSync(path.join(ROOT, 'interface', 'app.js'), 'utf8');
+    const appCss = fs.readFileSync(path.join(ROOT, 'interface', 'app.css'), 'utf8');
+    const overlayStable = /if \(drawerOpen \|\| wrapHovered\) return;/.test(ctSrc) &&
+      /const prevDrawerScrollTop = drawer\.scrollTop;/.test(ctSrc);
+    const compactSessBadge = /function badgeSessionCourt\(/.test(appJs) &&
+      /\.sess-tag\s*\{[\s\S]{0,400}max-width:/.test(appCss) &&
+      /\.ed-tab-sess\s*\{[\s\S]{0,400}max-width:/.test(appCss);
+    const chgUnclipped = /\.chg-item-info\s*\{[^}]*flex:\s*1 1 0[^}]*overflow:\s*hidden/.test(appCss) &&
+      /\.insp-chg-bar\s*>\s*span\s*\{[^}]*text-overflow:\s*ellipsis/.test(appCss);
+    const minimapNonOverlapping = /\.studio-map\s*\{[\s\S]{0,400}position:\s*relative;/.test(appCss);
+    ok(
+      'Studio UI fixes compact session badges, Undo clipping, minimap/timeline overlap, and AI Studio overlay stability',
+      overlayStable && compactSessBadge && chgUnclipped && minimapNonOverlapping,
+      JSON.stringify({ overlayStable, compactSessBadge, chgUnclipped, minimapNonOverlapping })
+    );
+  }
+
+  // 47. AI Studio Playground full controls: Long Decode (1048576), searchSource, safetySettings, Edit JSON schema, turn edit/delete/append, topbar actions & surfaces
+  {
+    const cfgTool = (P.AISTUDIO_META_TOOLS || []).find(t => t && t.name === 'aistudio_configure');
+    const cfgProps = (cfgTool && cfgTool.inputSchema && cfgTool.inputSchema.properties) || {};
+    const uiTool = (P.AISTUDIO_META_TOOLS || []).find(t => t && t.name === 'aistudio_ui_action');
+    const uiActions = (uiTool && uiTool.inputSchema && uiTool.inputSchema.properties && uiTool.inputSchema.properties.action && uiTool.inputSchema.properties.action.enum) || [];
+    const uiSurfaces = (uiTool && uiTool.inputSchema && uiTool.inputSchema.properties && uiTool.inputSchema.properties.surface && uiTool.inputSchema.properties.surface.enum) || [];
+
+    const hasSchemaProps = 'searchSource' in cfgProps && 'safetySettings' in cfgProps;
+    const hasActions = ['append_turn', 'delete_turn', 'edit_turn', 'reset_settings', 'get_code', 'make_app', 'set_title', 'attach_youtube', 'open_tools_menu']
+      .every(a => uiActions.includes(a));
+    const hasSurfaces = ['history', 'my_apps', 'gallery', 'dashboard'].every(s => uiSurfaces.includes(s));
+
+    // Behavioral check on Long Decode clamping: 'long_decode' -> 1048576 while 'max' defaults to 65536 when rawMax is absent
+    const ldRes = PWR.clampSettingValue('long_decode', 1, 0, 65536);
+    const ldBounded = PWR.clampSettingValue('long_decode', 1, 1048576, 65536);
+    const numLongDecode = PWR.clampSettingValue(200000, 1, 1048576, 65536);
+
+    // Behavioral check on Edit JSON schema aria-label matching without "structured" text on the button itself
+    let editSchemaClicked = false;
+    let savedSchemaVal = '';
+    const prevDoc = global.document;
+    const prevWin = global.window;
+    const mkEl = (tag, opts = {}) => ({
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      disabled: false,
+      value: opts.value || '',
+      textContent: opts.text || '',
+      attrs: opts.attrs || {},
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getBoundingClientRect: () => ({ left: 10, top: 10, width: 80, height: 28 }),
+      getClientRects: () => [{ left: 10, top: 10, width: 80, height: 28 }],
+      closest: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      dispatchEvent: () => true,
+      click() { if (opts.onClick) opts.onClick(this); },
+    });
+    const fakeEditBtn = mkEl('button', {
+      text: 'Edit',
+      attrs: { 'aria-label': 'Edit JSON schema' },
+      onClick() { editSchemaClicked = true; },
+    });
+    const fakeTextarea = mkEl('textarea', {});
+    const fakeSaveBtn = mkEl('button', {
+      text: 'Save',
+      onClick() { savedSchemaVal = fakeTextarea.value; },
+    });
+    const fakeToggle = mkEl('button', {
+      attrs: { role: 'switch', 'aria-label': 'Structured outputs', 'aria-checked': 'true' },
+    });
+    const fakeDoc = {
+      hidden: false,
+      querySelector(sel) {
+        if (sel.includes('textarea')) return fakeTextarea;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel.includes('mat-slide-toggle') || sel.includes('switch')) return [fakeToggle];
+        if (sel.includes('mat-dialog-container')) return [fakeSaveBtn];
+        if (sel.includes('button')) return [fakeEditBtn];
+        return [];
+      },
+    };
+    global.document = fakeDoc;
+    global.window = { innerWidth: 1280, innerHeight: 800 };
+    const schemaRes = await PWR.setStructuredOutputSchemaDom(fakeDoc, { type: 'object', properties: { ok: { type: 'boolean' } } });
+    if (prevDoc === undefined) delete global.document; else global.document = prevDoc;
+    if (prevWin === undefined) delete global.window; else global.window = prevWin;
+
+    const hasPowerHelpers = typeof PWR.setSafetySettingsDom === 'function' &&
+      typeof PWR.deleteTurnDom === 'function' &&
+      typeof PWR.editTurnDom === 'function' &&
+      typeof PWR.getCodeSnippetDom === 'function' &&
+      typeof PWR.setPromptTitleDom === 'function' &&
+      typeof PWR.attachYoutubeUrlDom === 'function';
+
+    const ctSrc = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
+    const contentHandles = ctSrc.includes("act === 'append_turn'") &&
+      ctSrc.includes("act === 'delete_turn'") &&
+      ctSrc.includes("act === 'edit_turn'");
+
+    ok(
+      'AI Studio Playground exposes full controls (Long Decode 1M, searchSource, safetySettings, Edit JSON schema, append/edit/delete turn, get_code, make_app, reset_settings, set_title, attach_youtube, surfaces)',
+      hasSchemaProps && hasActions && hasSurfaces &&
+        ldRes.value === 1048576 && ldBounded.value === 1048576 && numLongDecode.value === 200000 &&
+        schemaRes && schemaRes.ok === true && editSchemaClicked && savedSchemaVal.includes('"ok"') &&
+        hasPowerHelpers && contentHandles,
+      JSON.stringify({ hasSchemaProps, hasActions, hasSurfaces, ldRes, ldBounded, numLongDecode, schemaRes, editSchemaClicked, savedLen: savedSchemaVal.length, hasPowerHelpers, contentHandles })
     );
   }
 

@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.35.2';
+  const BRIDGE_VERSION = '3.35.3';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -112,6 +112,7 @@
   let executing = false;
   let executingStartedAt = 0;
   let aborted = false;
+  let pausedByManualStop = false;
   let consecutiveAutoTurns = 0;
   let sessionWrapUpSent = false;
   let consecutiveSmoothTurns = 0;
@@ -2133,32 +2134,32 @@
       if (!autoPilotEnabled) {
         return makeRes(false, '', 'Agent Auto-Pilot is disabled. Ask the user to enable Auto-Pilot to change bridge settings.');
       }
+      const blockedHumanKeys = ['mode', 'maxConsecutiveTurns', 'autoWrapUpEnabled', 'autoWrapUpPct'].filter(k => args[k] !== undefined);
       const patch = {};
-      if (typeof args.mode === 'string' && ['full_auto', 'read_auto', 'manual'].includes(args.mode)) patch.mode = args.mode;
-      if (typeof args.maxConsecutiveTurns === 'number' && Number.isFinite(args.maxConsecutiveTurns)) patch.maxConsecutiveTurns = Math.max(0, Math.min(5000, Math.round(args.maxConsecutiveTurns)));
       if (typeof args.turnDelayMs === 'number' && Number.isFinite(args.turnDelayMs)) patch.turnDelayMs = Math.max(0, Math.min(30000, Math.round(args.turnDelayMs)));
       if (typeof args.resultBudgetChars === 'number' && Number.isFinite(args.resultBudgetChars)) patch.resultBudgetChars = Math.max(32000, Math.min(800000, Math.round(args.resultBudgetChars)));
       if (typeof args.virtualCursor === 'boolean') patch.virtualCursor = args.virtualCursor;
       if (typeof args.autoSubmitSeed === 'boolean') patch.autoSubmitSeed = args.autoSubmitSeed;
       if (typeof args.autoMaxOutput === 'boolean') patch.autoMaxOutput = args.autoMaxOutput;
       if (typeof args.autoRetryErrors === 'boolean') patch.autoRetryErrors = args.autoRetryErrors;
-      if (typeof args.autoWrapUpEnabled === 'boolean') patch.autoWrapUpEnabled = args.autoWrapUpEnabled;
-      if (typeof args.autoWrapUpPct === 'number' && Number.isFinite(args.autoWrapUpPct)) patch.autoWrapUpPct = Math.max(50, Math.min(99, Math.round(args.autoWrapUpPct)));
       if (typeof args.dynamicThinking === 'boolean') {
         patch.dynamicThinking = args.dynamicThinking;
         dynamicThinkingEnabled = args.dynamicThinking;
       }
       if (!Object.keys(patch).length) {
+        if (blockedHumanKeys.length) {
+          return makeRes(false, '', `Refused: ${blockedHumanKeys.join(', ')} are user-controlled guardrails and cannot be changed by the agent.`);
+        }
         return makeRes(false, '', 'No valid bridge settings supplied.');
       }
-      const r = await sendBg({ type: 'SET_SETTINGS', patch });
+      const r = await sendBg({ type: 'SET_SETTINGS', patch, persist: false });
       if (r && r.state) {
         bridgeState = r.state;
         syncRuntimeFromBridgeSettings();
         renderUI();
       }
-      addLog({ kind: 'info', label: `Bridge settings updated: ${Object.keys(patch).join(', ')}`, ok: true });
-      return makeRes(true, JSON.stringify({ updated: patch, settings: bridgeState.settings }, null, 2));
+      addLog({ kind: 'info', label: `Bridge settings updated (session only): ${Object.keys(patch).join(', ')}`, ok: true });
+      return makeRes(true, JSON.stringify({ updated: patch, blockedHumanKeys, persisted: false, settings: bridgeState.settings }, null, 2));
     }
 
     if (tool === 'aistudio_ui_action') {
@@ -2203,6 +2204,46 @@
           digest: compacted.slice(-8).join('\n---\n'),
           tip: 'Pass applyToDom=true to compact oversized old <rebound_results> in-place, or call aistudio_branch_handoff for a clean 0%-context tab.',
         }, null, 2));
+      }
+      if (act === 'append_turn') {
+        const textToAppend = String(args.text || args.prompt || '').trim();
+        if (!textToAppend) return makeRes(false, '', 'Missing "text" or "prompt" for append_turn.');
+        const input = findPromptInput();
+        if (!input) return makeRes(false, '', 'AI Studio prompt composer not found.');
+        setNativeInputValue(input, textToAppend);
+        await bgSleep(120);
+        if (PWR && typeof PWR.humanPressKey === 'function') {
+          await PWR.humanPressKey('Enter', { altKey: true });
+        } else {
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', altKey: true, bubbles: true, cancelable: true }));
+        }
+        await bgSleep(220);
+        addLog({ kind: 'info', label: `Appended turn (Alt+Enter, ${textToAppend.length} chars)`, ok: true });
+        return makeRes(true, JSON.stringify({ ok: true, action: 'append_turn', length: textToAppend.length }));
+      }
+      if (act === 'delete_turn') {
+        const allTurns = [...document.querySelectorAll('ms-chat-turn, .chat-turn-container')].filter(el => el && el.isConnected && !el.closest('#rebound-aistudio-host'));
+        const turns = allTurns.length ? allTurns : findModelTurns();
+        if (!turns.length) return makeRes(false, '', 'No turn available to delete.');
+        const idx = typeof args.turnIndex === 'number' && args.turnIndex >= 0 && args.turnIndex < turns.length ? args.turnIndex : turns.length - 1;
+        const dRes = PWR && typeof PWR.deleteTurnDom === 'function'
+          ? await PWR.deleteTurnDom(document, turns[idx])
+          : { ok: false, error: 'Delete helper unavailable.' };
+        addLog({ kind: 'info', label: `Deleted turn #${idx + 1}`, ok: Boolean(dRes.ok) });
+        return makeRes(Boolean(dRes.ok), JSON.stringify(dRes, null, 2), dRes.error || 'Delete turn failed');
+      }
+      if (act === 'edit_turn') {
+        const replacement = String(args.text ?? args.prompt ?? '');
+        if (!replacement) return makeRes(false, '', 'Missing "text" or "prompt" for edit_turn.');
+        const allTurns = [...document.querySelectorAll('ms-chat-turn, .chat-turn-container')].filter(el => el && el.isConnected && !el.closest('#rebound-aistudio-host'));
+        const turns = allTurns.length ? allTurns : findModelTurns();
+        if (!turns.length) return makeRes(false, '', 'No turn available to edit.');
+        const idx = typeof args.turnIndex === 'number' && args.turnIndex >= 0 && args.turnIndex < turns.length ? args.turnIndex : turns.length - 1;
+        const eRes = PWR && typeof PWR.editTurnDom === 'function'
+          ? await PWR.editTurnDom(document, turns[idx], replacement)
+          : { ok: false, error: 'Edit helper unavailable.' };
+        addLog({ kind: 'info', label: `Edited turn #${idx + 1}`, ok: Boolean(eRes.ok) });
+        return makeRes(Boolean(eRes.ok), JSON.stringify(eRes, null, 2), eRes.error || 'Edit turn failed');
       }
       if (act === 'branch_from_turn') {
         const turns = findModelTurns();
@@ -2967,24 +3008,53 @@
     await executeAndReply(calls, `${lastIdx}-${P.fnv1aHex(txt)}`, turnSig);
   }
 
-  // Reset consecutive auto-turn counter when the user manually types/sends a message.
+  // Reset consecutive auto-turn counter when the user manually types/sends a message,
+  // and pause auto-execution when the user voluntarily clicks the Stop button.
   const onDocKeydown = ev => {
     if (!isOwnerActive()) return;
     if (ev.isTrusted && !executing && (ev.key === 'Enter')) {
       if (ev.target === host || (ev.target && host.contains(ev.target))) return;
       consecutiveAutoTurns = 0;
+      const wasPaused = pausedByManualStop;
       aborted = false;
+      pausedByManualStop = false;
       runawayStoppedTurn = -1;
+      if (wasPaused) {
+        addLog({ kind: 'info', label: 'User sent a new message — resuming auto-execution', ok: true });
+        renderUI();
+      }
     }
   };
   const onDocClick = ev => {
     if (!isOwnerActive()) return;
-    if (ev.isTrusted && !executing) {
-      const runBtn = ev.target && ev.target.closest && ev.target.closest('ms-run-button, button.run-button');
+    if (!ev.isTrusted) return;
+    const target = ev.target;
+    if (!target || target === host || (target.closest && host.contains(target))) return;
+    const stopBtn = findStopButton();
+    if (stopBtn && (target === stopBtn || stopBtn.contains(target))) {
+      aborted = true;
+      pausedByManualStop = true;
+      transientRetryState.nextAt = 0;
+      if (stabilityTimer) {
+        clearTimeout(stabilityTimer);
+        stabilityTimer = null;
+      }
+      addLog({ kind: 'info', label: 'Paused: you clicked Stop (send a message to resume)', ok: true });
+      renderUI();
+      return;
+    }
+    if (!executing) {
+      const runBtn = target.closest && target.closest('ms-run-button, button.run-button');
       if (runBtn) {
         consecutiveAutoTurns = 0;
+        const wasPaused = pausedByManualStop;
         aborted = false;
+        pausedByManualStop = false;
         runawayStoppedTurn = -1;
+        if (wasPaused) {
+          addLog({ kind: 'info', label: 'User sent a new message — resuming auto-execution', ok: true });
+          renderUI();
+        }
       }
     }
   };
@@ -3133,11 +3203,19 @@
   wrap.append(drawer, pill);
   shadow.appendChild(wrap);
 
+  let wrapHovered = false;
+  wrap.addEventListener('pointerenter', () => { wrapHovered = true; });
+  wrap.addEventListener('pointerleave', () => { wrapHovered = false; });
+
   let lastAnchorPosKey = '';
   let lastAnchorBottom = 96;
   let lastAnchorRight = 24;
-  function positionWrapAboveChatBar() {
+  function positionWrapAboveChatBar(force) {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    // Never shift the floating cockpit while the user is interacting with the open drawer or hovering the pill.
+    if (!force) {
+      if (drawerOpen || wrapHovered) return;
+    }
     const vw = Number(window.innerWidth || 0);
     const vh = Number(window.innerHeight || 0);
     if (vw <= 0 || vh <= 0) return;
@@ -3157,6 +3235,10 @@
         }
       }
     } catch { /* fallback to default above-bar offset */ }
+    // Anti-jitter deadband: ignore sub-6px layout oscillations when already positioned.
+    if (!force && lastAnchorPosKey && Math.abs(bottomPx - lastAnchorBottom) < 6 && Math.abs(rightPx - lastAnchorRight) < 6) {
+      return;
+    }
     const posKey = `${bottomPx}:${rightPx}:${maxDrawerH}`;
     if (posKey === lastAnchorPosKey) return;
     lastAnchorPosKey = posKey;
@@ -3231,13 +3313,15 @@
       : '';
     const dotCls = executing || transientRetryState.inProgress
       ? 'busy'
-      : retryWaitSec > 0 || pendingManual || instStatus === 'outdated'
+      : pausedByManualStop || retryWaitSec > 0 || pendingManual || instStatus === 'outdated'
         ? 'warn'
         : connectedProjects.length
           ? 'ok'
           : '';
     const statusText = executing
       ? `Rebound · Running tools${execElapsed ? ' (' + execElapsed + ')' : '...'}`
+      : pausedByManualStop
+        ? 'Rebound · Auto PAUSE (Stop)'
       : transientRetryState.inProgress
         ? 'Rebound · Retrying turn...'
         : retryWaitSec > 0
@@ -3309,6 +3393,7 @@
       }
     }
 
+    const prevDrawerScrollTop = drawer.scrollTop;
     drawer.replaceChildren();
 
     // Header (pure DOM, zero innerHTML for Google Trusted Types compatibility)
@@ -4262,6 +4347,9 @@
       }
       logCard.append(lh, list);
       drawer.append(logCard);
+    }
+    if (prevDrawerScrollTop > 0) {
+      drawer.scrollTop = prevDrawerScrollTop;
     }
   }
 

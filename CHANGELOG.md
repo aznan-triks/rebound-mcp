@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.35.3] - 2026-12-12 — Human-Locked Turn Limits, Full AI Studio Playground Controls & Clean Anti-Overflow Studio UI
+
+### Fixed
+
+**Plain** :
+- **Turn limit & mode locked to user control**: AI agents in Google AI Studio can no longer overwrite your turn cap, execution mode, or wrap-up settings, and temporary tuning stays session-only.
+- **Complete Google AI Studio Playground controls**: added Long Decode output length up to 1M tokens, search source, safety settings, JSON schema edit, turn append/edit/delete, code export, title edit, YouTube links, reset, Make app, and direct navigation.
+- **Stable, clutter-free Studio & AI Studio interface**: shortened session badges so filenames stay readable, prevented clipped Undo buttons, moved the minimap out of the timeline bar, added overflow menus, and froze the AI Studio pill while open or hovered.
+- **Voluntary Stop detection & clean file tree**: pausing generation keeps Auto-Continue paused until your next message, waits properly during tool handshakes, and removes phantom directory headers from the file tree.
+
+**Technical** :
+- `extensions/aistudio-bridge/{protocol.js,power.js,content.js,background.js,autocontinue.js,manifest.json,README.md}`, `rust/src/aistudio.rs`, `test-aistudio-bridge.js`: blocked `maxConsecutiveTurns`/`mode`/`autoWrapUp*` in `aistudio_set_settings` with `persist: false` (honored in both Rust CDP and `background.js`), added `long_decode` (`1048576`) clamping, `searchSource`, `safetySettings` (`setSafetySettingsDom`), `Edit JSON schema` aria-label match, `append_turn`/`delete_turn`/`edit_turn`/`reset_settings`/`get_code`/`make_app`/`set_title`/`attach_youtube`/`open_tools_menu`, extended `build_aistudio_surface_url` (`history`, `my_apps`, `gallery`, `dashboard`), stabilized `positionWrapAboveChatBar()` (`drawerOpen || wrapHovered` + 6px deadband + `drawer.scrollTop` retention), added `isManualStopBannerText()`/`pauseAfterManualStop()`/`isMcpConnectingText()`, and added unit tests.
+- `interface/{index.html,app.js,app.css,textes.json}`, `rust/src/tools.rs`: added `badgeSessionCourt()` + `.sess-tag`/`.ed-tab-sess` max-width ellipsis, fixed `.chg-item-info`/`.insp-chg-bar` Undo clipping, changed `.studio-map` to relative flow above Studio so it never overlaps `.studio-timeline`, removed `cyclerSpanColMulti`/`cyclerSpanRowMulti`, added `creerMenuOverflow()` / `.ui-more-wrap` (`@container edbar max-width: 760px`), and fixed `parse_listed_entries()` to ignore `Directory:` headers and parse `[DIR]`/`[FILE]` tags.
+
 ## [3.35.2] - 2026-12-11 — Gemini Web Rate-Limit Pause, Auto-Attach Hardening & Session Stability
 
 ### Fixed

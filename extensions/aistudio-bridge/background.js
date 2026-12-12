@@ -502,8 +502,13 @@ async function handleMessage(msg) {
       if (typeof patch.dynamicThinking === 'boolean') next.dynamicThinking = patch.dynamicThinking;
       if (typeof patch.defaultProfile === 'string') next.defaultProfile = patch.defaultProfile.trim().slice(0, 48);
       if (Array.isArray(patch.customProfiles)) next.customProfiles = patch.customProfiles.slice(0, 24);
-      await saveStore({ settings: next });
-      return { ok: true, state: await buildFullState() };
+      if (msg.persist !== false) {
+        await saveStore({ settings: next });
+        return { ok: true, state: await buildFullState() };
+      }
+      const st = await buildFullState();
+      st.settings = next;
+      return { ok: true, state: st };
     }
 
     case 'SET_CHAT_TITLE': {

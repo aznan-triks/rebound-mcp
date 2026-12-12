@@ -509,10 +509,13 @@ fn build_aistudio_surface_url(surface: &str, account_prefix: &str, model: Option
         .and_then(sanitize_model_query_id)
         .map(|m| format!("model={m}"));
     match surface {
-        "build" | "apps" => format!("https://{AISTUDIO_HOST}{acct}/apps"),
+        "build" | "apps" | "my_apps" => format!("https://{AISTUDIO_HOST}{acct}/apps"),
         "live" => format!("https://{AISTUDIO_HOST}{acct}/live"),
         "speech" | "tts" => format!("https://{AISTUDIO_HOST}{acct}/generate-speech"),
         "agents" => format!("https://{AISTUDIO_HOST}{acct}/agent-dashboard"),
+        "history" | "library" => format!("https://{AISTUDIO_HOST}{acct}/library"),
+        "gallery" => format!("https://{AISTUDIO_HOST}{acct}/gallery"),
+        "dashboard" | "usage" => format!("https://{AISTUDIO_HOST}{acct}/usage"),
         "gemini" => format!("https://{GEMINI_WEB_HOST}{acct}/app"),
         "compare" => match model_q {
             Some(mq) => format!("https://{AISTUDIO_HOST}{acct}/prompts/new_chat?compare=true&{mq}"),
@@ -8814,6 +8817,18 @@ mod tests {
         assert_eq!(
             build_aistudio_surface_url("speech", "/u/1", Some("gemini-3.8-flash-tts")),
             "https://aistudio.google.com/u/1/generate-speech"
+        );
+        assert_eq!(
+            build_aistudio_surface_url("history", "/u/1", None),
+            "https://aistudio.google.com/u/1/library"
+        );
+        assert_eq!(
+            build_aistudio_surface_url("gallery", "/u/1", None),
+            "https://aistudio.google.com/u/1/gallery"
+        );
+        assert_eq!(
+            build_aistudio_surface_url("dashboard", "/u/1", None),
+            "https://aistudio.google.com/u/1/usage"
         );
 
         let prefs = AiStudioPrefs::default();

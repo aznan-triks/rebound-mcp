@@ -284,8 +284,13 @@
   function clampSettingValue(desired, min, max, fallbackMax) {
     const lo = Number.isFinite(Number(min)) ? Number(min) : 0;
     const rawHi = Number(max);
+    const desNorm = typeof desired === 'string' ? desired.trim().toLowerCase() : desired;
+    if (desNorm === 'long_decode' || desNorm === '1m') {
+      const ldHi = Number.isFinite(rawHi) && rawHi > lo ? rawHi : 1048576;
+      return { value: ldHi, min: lo, max: ldHi, clamped: false };
+    }
     const hi = Number.isFinite(rawHi) && rawHi > lo ? rawHi : (Number(fallbackMax) || 65536);
-    if (desired === 'max' || desired === Infinity) {
+    if (desNorm === 'max' || desired === Infinity) {
       return { value: hi, min: lo, max: hi, clamped: false };
     }
     const num = Number(desired);
@@ -1337,7 +1342,7 @@
     const editBtn = [...scope.querySelectorAll('button:not([disabled])')].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el)).find(b => {
       const txt = `${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`;
       const rowTxt = (b.closest('.settings-item, .tool-row, div')?.textContent || '');
-      return /\b(edit|schema|modifier)\b/i.test(txt) && /structured|structur/i.test(txt + ' ' + rowTxt);
+      return /edit\s*json\s*schema/i.test(txt) || (/\b(edit|schema|modifier)\b/i.test(txt) && /structured|structur/i.test(txt + ' ' + rowTxt));
     });
     if (editBtn) {
       await humanClick(editBtn);
@@ -1398,7 +1403,8 @@
     }
     const min = Number(inp.min || 1) || 1;
     const rawMax = Number(inp.max || inp.getAttribute('aria-valuemax') || 0);
-    const clamped = clampSettingValue(desiredTokens, min, rawMax, 65536);
+    const fallbackMax = typeof desiredTokens === 'number' && desiredTokens > 65536 ? 1048576 : 65536;
+    const clamped = clampSettingValue(desiredTokens, min, rawMax, fallbackMax);
     setNativeInputElValue(inp, String(Math.round(clamped.value)));
     return { ok: true, found: true, value: Math.round(clamped.value), max: clamped.max, clamped: clamped.clamped };
   }
@@ -1764,6 +1770,21 @@
       else skipped.push('Structured Output schema');
     }
 
+    if (typeof p.searchSource === 'string' && p.searchSource.trim()) {
+      await ensureToolsSectionOpen(root);
+      await setToggleStateHuman(root, /grounding with google search|google search/i, true);
+      await bgSleep(160);
+      const srcRes = await setSelectSettingDom(root, /grounding.*source|\bsource\b/i, p.searchSource.trim());
+      if (srcRes.found && srcRes.value) applied.push(`Search source: ${srcRes.value}`);
+      else skipped.push('Search source');
+    }
+
+    if (typeof p.safetySettings === 'string' && p.safetySettings.trim()) {
+      const safRes = await setSafetySettingsDom(root, p.safetySettings.trim());
+      if (safRes.ok) applied.push(`Safety settings: ${safRes.level}`);
+      else skipped.push('Safety settings');
+    }
+
     let nextThinking = '';
     if (p.thinking != null || typeof p.thinkingBudget === 'number') {
       const lvl = p.thinking != null ? normalizeThinkingLevelName(p.thinking) : 'high';
@@ -1826,8 +1847,9 @@
       if (isMediaOnlyModelName(p.model || curState.model)) {
         skipped.push('Output length (unsupported on media/Nano Banana models)');
       } else {
-        const desiredOut = String(p.outputLength).trim().toLowerCase() === 'max'
-          ? 'max'
+        const rawOutStr = String(p.outputLength).trim().toLowerCase();
+        const desiredOut = (rawOutStr === 'max' || rawOutStr === 'long_decode' || rawOutStr === '1m')
+          ? rawOutStr
           : Number(p.outputLength);
         const oRes = await setOutputLengthDom(root, desiredOut);
         if (oRes.found) {
@@ -2067,6 +2089,37 @@
     }
     if (action === 'close_panel') {
       await humanPressKey('Escape');
+      return { ok: true, action };
+    }
+    if (action === 'reset_settings') {
+      await ensureRunSettingsPanelOpen(root);
+      const btn = root.querySelector('#resetSettingsBtn') || [...root.querySelectorAll('button:not([disabled])')].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el)).find(b => /reset\s*default\s*settings|r[e\u00e9]initialiser/i.test(`${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.textContent || ''}`));
+      if (!btn) return { ok: false, action, error: 'Reset default settings button not found.' };
+      await humanClick(btn);
+      await bgSleep(220);
+      return { ok: true, action };
+    }
+    if (action === 'get_code') {
+      return getCodeSnippetDom(root);
+    }
+    if (action === 'make_app') {
+      const btn = [...root.querySelectorAll('button:not([disabled])')].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el)).find(b => /make\s*this\s*an\s*app|cr[e\u00e9]er\s*une\s*app/i.test(`${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.textContent || ''}`));
+      if (!btn) return { ok: false, action, error: '"Make this an app" button not found.' };
+      await humanClick(btn);
+      await bgSleep(260);
+      return { ok: true, action };
+    }
+    if (action === 'set_title') {
+      return setPromptTitleDom(root, a.title || a.target || '', a.description || '');
+    }
+    if (action === 'attach_youtube') {
+      return attachYoutubeUrlDom(root, a.url || a.target || '');
+    }
+    if (action === 'open_tools_menu') {
+      const btn = [...root.querySelectorAll('button:not([disabled])')].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el)).find(b => /open\s*tools\s*menu|tools\s*enabled/i.test(`${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.textContent || ''}`));
+      if (!btn) return { ok: false, action, error: 'Composer tools menu button not found.' };
+      await humanClick(btn);
+      await bgSleep(220);
       return { ok: true, action };
     }
     if (action === 'click') {
@@ -2351,6 +2404,234 @@
     await humanClick(branchBtn);
     await bgSleep(240);
     return { ok: true, action: 'branch_from_turn' };
+  }
+
+  async function setSafetySettingsDom(doc, levelInput) {
+    const root = doc || document;
+    const raw = String(levelInput || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+    if (!raw) return { ok: false, level: '', error: 'Missing safetySettings level.' };
+    await ensureRunSettingsPanelOpen(root);
+    await ensureAdvancedSettingsOpen(root);
+    const scope = findRunSettingsPanel(root) || root;
+    const editBtn = [...scope.querySelectorAll('button:not([disabled])')].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el)).find(b => {
+      const meta = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.textContent || ''}`;
+      return /edit\s*safety\s*settings|safety\s*settings/i.test(meta);
+    });
+    if (!editBtn) return { ok: false, level: raw, error: 'Edit safety settings button not found.' };
+    await humanClick(editBtn);
+    await bgSleep(260);
+    const dialog = root.querySelector('mat-dialog-container, [role="dialog"]');
+    if (!dialog || !isVisible(dialog)) {
+      return { ok: false, level: raw, error: 'Safety settings dialog did not open.' };
+    }
+    const sliderValMap = {
+      off: 0, block_none: 0,
+      block_only_high: 1,
+      block_medium_and_above: 2, default: 2,
+      block_low_and_above: 3,
+    };
+    const labelMap = {
+      off: /off|block\s*none|aucun/i,
+      block_none: /off|block\s*none|aucun/i,
+      block_only_high: /block\s*(?:few|only\s*high)|[e\u00e9]lev/i,
+      block_medium_and_above: /block\s*(?:some|medium)|moyen/i,
+      default: /block\s*(?:some|medium)|default/i,
+      block_low_and_above: /block\s*(?:most|low)|faible/i,
+    };
+    let adjusted = 0;
+    const sliders = [...dialog.querySelectorAll('input[type="range"], mat-slider input')].filter(isVisible);
+    if (sliders.length && raw in sliderValMap) {
+      const targetNum = sliderValMap[raw];
+      for (const s of sliders) {
+        const min = Number(s.min || 0);
+        const max = Number(s.max || 3);
+        const val = Math.max(min, Math.min(max, targetNum));
+        setNativeInputElValue(s, String(val));
+        adjusted += 1;
+      }
+    }
+    const selects = [...dialog.querySelectorAll('mat-select, select')].filter(isVisible);
+    const wantRe = labelMap[raw] || new RegExp(raw.replace(/_/g, '\\s*'), 'i');
+    for (const sel of selects) {
+      if (sel.tagName === 'SELECT') {
+        const opt = [...sel.options].find(o => wantRe.test(`${o.value} ${o.textContent || ''}`));
+        if (opt) {
+          sel.value = opt.value;
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          adjusted += 1;
+        }
+      } else {
+        await humanClick(sel);
+        await bgSleep(160);
+        const opts = [...root.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"]')].filter(isVisible);
+        const hit = opts.find(o => wantRe.test((o.textContent || '').trim()));
+        if (hit) {
+          await humanClick(hit);
+          await bgSleep(100);
+          adjusted += 1;
+        } else {
+          await humanPressKey('Escape');
+        }
+      }
+    }
+    const closeBtn = [...dialog.querySelectorAll('button:not([disabled])')].filter(isVisible).find(b => /\b(save|apply|done|close|enregistrer|fermer)\b/i.test(`${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`));
+    if (closeBtn) {
+      await humanClick(closeBtn);
+      await bgSleep(180);
+    } else {
+      await humanPressKey('Escape');
+    }
+    return { ok: adjusted > 0, level: raw, adjusted };
+  }
+
+  async function deleteTurnDom(doc, turnEl) {
+    const root = doc || document;
+    if (!turnEl || typeof turnEl.querySelectorAll !== 'function') {
+      return { ok: false, error: 'Target turn not found for deletion.' };
+    }
+    const moreBtn = [...turnEl.querySelectorAll('button:not([disabled]), [role="button"]')].filter(isVisible).find(b => {
+      const meta = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.textContent || ''}`;
+      return /\b(open\s*options|more|options|menu|plus)\b/i.test(meta) || /more_vert|more_horiz/i.test(meta);
+    });
+    if (!moreBtn) return { ok: false, error: 'Turn options menu button not found.' };
+    await humanClick(moreBtn);
+    await bgSleep(220);
+    const menuItems = [...root.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')].filter(isVisible);
+    const delBtn = menuItems.find(it => /\b(delete|remove|supprimer)\b/i.test(`${it.getAttribute('aria-label') || ''} ${it.textContent || ''}`));
+    if (!delBtn) {
+      await humanPressKey('Escape');
+      return { ok: false, error: '"Delete" menu item not found.' };
+    }
+    await humanClick(delBtn);
+    await bgSleep(220);
+    const confirmBtn = [...root.querySelectorAll('mat-dialog-container button:not([disabled])')].filter(isVisible).find(b => /\b(delete|confirm|supprimer)\b/i.test(`${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`));
+    if (confirmBtn) {
+      await humanClick(confirmBtn);
+      await bgSleep(180);
+    }
+    return { ok: true, action: 'delete_turn' };
+  }
+
+  async function editTurnDom(doc, turnEl, newText) {
+    if (!turnEl || typeof turnEl.querySelectorAll !== 'function') {
+      return { ok: false, error: 'Target turn not found for editing.' };
+    }
+    const replacement = String(newText || '');
+    const editBtn = [...turnEl.querySelectorAll('button:not([disabled]), [role="button"]')].filter(isVisible).find(b => {
+      const meta = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.textContent || ''}`;
+      return /\b(edit|modifier)\b/i.test(meta) || /^edit$/i.test((b.querySelector('mat-icon, .material-symbols-outlined')?.textContent || '').trim());
+    });
+    if (!editBtn) return { ok: false, error: 'Turn Edit button not found.' };
+    await humanClick(editBtn);
+    await bgSleep(220);
+    const ta = turnEl.querySelector('textarea, [contenteditable="true"]');
+    if (!ta || !isVisible(ta)) return { ok: false, error: 'Turn editor textarea not found.' };
+    if (ta.tagName === 'TEXTAREA') {
+      const proto = typeof window !== 'undefined' && window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype;
+      const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) desc.set.call(ta, replacement);
+      else ta.value = replacement;
+    } else {
+      ta.textContent = replacement;
+    }
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    ta.dispatchEvent(new Event('change', { bubbles: true }));
+    await bgSleep(140);
+    const doneBtn = [...turnEl.querySelectorAll('button:not([disabled])')].filter(isVisible).find(b => {
+      const meta = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.textContent || ''}`;
+      return /\b(stop\s*editing|done|save|terminer|enregistrer|check)\b/i.test(meta);
+    });
+    if (doneBtn) await humanClick(doneBtn);
+    else await humanPressKey('Escape');
+    await bgSleep(160);
+    return { ok: true, action: 'edit_turn', length: replacement.length };
+  }
+
+  async function getCodeSnippetDom(doc) {
+    const root = doc || document;
+    const btn = root.querySelector('#getCodeBtn') || [...root.querySelectorAll('button:not([disabled])')].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el)).find(b => /\bget\s*code\b/i.test(`${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`));
+    if (!btn) return { ok: false, action: 'get_code', error: '"Get code" button not found.' };
+    await humanClick(btn);
+    await bgSleep(340);
+    const dialog = root.querySelector('mat-dialog-container, [role="dialog"]');
+    let code = '';
+    if (dialog) {
+      const codeEl = dialog.querySelector('pre code, pre, code, textarea');
+      if (codeEl) code = String(codeEl.value || codeEl.textContent || '').trim();
+    }
+    await humanPressKey('Escape');
+    await bgSleep(120);
+    return { ok: Boolean(code), action: 'get_code', code: code.slice(0, 24000), error: code ? '' : 'Code snippet dialog empty.' };
+  }
+
+  async function setPromptTitleDom(doc, title, description) {
+    const root = doc || document;
+    const cleanTitle = String(title || '').trim();
+    if (!cleanTitle) return { ok: false, action: 'set_title', error: 'Missing "title" argument.' };
+    const btn = [...root.querySelectorAll('button:not([disabled])')].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el)).find(b => /edit\s*prompt\s*title|rename\s*prompt/i.test(`${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''} ${b.textContent || ''}`));
+    if (!btn) return { ok: false, action: 'set_title', error: 'Edit prompt title button not found.' };
+    await humanClick(btn);
+    await bgSleep(260);
+    const dialog = root.querySelector('mat-dialog-container, [role="dialog"]') || root;
+    const titleInp = [...dialog.querySelectorAll('input[type="text"], input:not([type])')].find(isVisible);
+    if (!titleInp) {
+      await humanPressKey('Escape');
+      return { ok: false, action: 'set_title', error: 'Prompt title input not found.' };
+    }
+    setNativeInputElValue(titleInp, cleanTitle);
+    const cleanDesc = String(description || '').trim();
+    if (cleanDesc) {
+      const descTa = dialog.querySelector('textarea');
+      if (descTa && isVisible(descTa)) {
+        const proto = typeof window !== 'undefined' && window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype;
+        const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+        if (desc && desc.set) desc.set.call(descTa, cleanDesc);
+        else descTa.value = cleanDesc;
+        descTa.dispatchEvent(new Event('input', { bubbles: true }));
+        descTa.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
+    await bgSleep(140);
+    const saveBtn = [...dialog.querySelectorAll('button:not([disabled])')].filter(isVisible).find(b => /\b(save|apply|done|enregistrer)\b/i.test(`${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`));
+    if (saveBtn) {
+      await humanClick(saveBtn);
+      await bgSleep(180);
+    } else {
+      await humanPressKey('Enter');
+    }
+    return { ok: true, action: 'set_title', title: cleanTitle };
+  }
+
+  async function attachYoutubeUrlDom(doc, url) {
+    const root = doc || document;
+    const cleanUrl = String(url || '').trim();
+    if (!/^https?:\/\/(?:www\.|m\.)?(?:youtube\.com|youtu\.be)\//i.test(cleanUrl)) {
+      return { ok: false, action: 'attach_youtube', error: 'Valid YouTube URL required.' };
+    }
+    const plusBtn = [...root.querySelectorAll('button:not([disabled])')].filter(el => !el.closest('#rebound-aistudio-host') && isVisible(el)).find(b => /insert\s*images|add\s*media|attach|upload/i.test(`${b.getAttribute('aria-label') || ''} ${b.getAttribute('mattooltip') || ''}`));
+    if (!plusBtn) return { ok: false, action: 'attach_youtube', error: 'Composer insert media (+) button not found.' };
+    await humanClick(plusBtn);
+    await bgSleep(220);
+    const ytItem = [...root.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button')].filter(isVisible).find(it => /youtube/i.test(`${it.getAttribute('aria-label') || ''} ${it.textContent || ''}`));
+    if (!ytItem) {
+      await humanPressKey('Escape');
+      return { ok: false, action: 'attach_youtube', error: 'YouTube Video option not found in insert menu.' };
+    }
+    await humanClick(ytItem);
+    await bgSleep(240);
+    const dialog = root.querySelector('mat-dialog-container, [role="dialog"]') || root;
+    const inp = [...dialog.querySelectorAll('input[type="url"], input[type="text"], input:not([type])')].find(isVisible);
+    if (!inp) {
+      await humanPressKey('Escape');
+      return { ok: false, action: 'attach_youtube', error: 'YouTube URL input not found.' };
+    }
+    setNativeInputElValue(inp, cleanUrl);
+    await bgSleep(140);
+    const okBtn = [...dialog.querySelectorAll('button:not([disabled])')].filter(isVisible).find(b => /\b(save|add|insert|done|ok|ajouter)\b/i.test(`${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`));
+    if (okBtn) await humanClick(okBtn);
+    else await humanPressKey('Enter');
+    await bgSleep(200);
+    return { ok: true, action: 'attach_youtube', url: cleanUrl };
   }
 
   /**
@@ -2646,6 +2927,7 @@
     setMediaResolutionDom,
     setSelectSettingDom,
     setStructuredOutputSchemaDom,
+    setSafetySettingsDom,
     addStopSequencesDom,
     listAvailableModelsDom,
     selectModelDom,
@@ -2662,6 +2944,11 @@
     pickNextFallbackModel,
     findTurnRerunButton,
     branchFromTurnDom,
+    deleteTurnDom,
+    editTurnDom,
+    getCodeSnippetDom,
+    setPromptTitleDom,
+    attachYoutubeUrlDom,
     compactOldTurnsInDom,
     extractGeneratedMediaFromTurnDom,
     installPassiveNetworkTelemetry,
