@@ -8105,20 +8105,20 @@ mod tests {
             window_titles: Vec::new(),
         }];
         let sample = concat!(
-            "18549292\t18628\tchrome\tBig Nan (Nan)\tCible Chrome - Google Chrome\n",
-            "31723580\t18628\tchrome\tTrois (Agent IA)\tGoogle AI Studio - Google Chrome\n",
-            "199160\t18628\tchrome\tIlker\tPipeline Sheets - Google Chrome\n"
+            "18549292\t18628\tchrome\tWork (Main)\tTarget Chrome - Google Chrome\n",
+            "31723580\t18628\tchrome\tAgent Profile\tGoogle AI Studio - Google Chrome\n",
+            "199160\t18628\tchrome\tGuest\tPipeline Sheets - Google Chrome\n"
         );
         let wins = parse_windows_browser_probe_output(sample, &eps);
         assert_eq!(wins.len(), 3);
-        assert_eq!(wins[0].profile, "Big Nan (Nan)");
-        assert_eq!(wins[0].title, "Cible Chrome");
+        assert_eq!(wins[0].profile, "Work (Main)");
+        assert_eq!(wins[0].title, "Target Chrome");
         assert_eq!(wins[0].cdp_port, Some(9224));
-        assert_eq!(wins[1].profile, "Trois (Agent IA)");
-        assert_eq!(wins[2].profile, "Ilker");
+        assert_eq!(wins[1].profile, "Agent Profile");
+        assert_eq!(wins[2].profile, "Guest");
 
         enrich_endpoints_with_windows(&mut eps, &wins);
-        assert_eq!(eps[0].profiles, vec!["Big Nan (Nan)", "Trois (Agent IA)", "Ilker"]);
+        assert_eq!(eps[0].profiles, vec!["Work (Main)", "Agent Profile", "Guest"]);
         assert_eq!(eps[0].window_titles.len(), 3);
 
         let focus_script = build_windows_focus_browser_script(Some(18549292), None, "chrome");

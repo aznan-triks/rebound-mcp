@@ -1556,7 +1556,7 @@ mod tests {
             "Web": {
                 "box.tail123.ts.net:443": {
                     "Handlers": {
-                        "/": { "Proxy": "http://192.168.2.23:8083" },
+                        "/": { "Proxy": "http://192.0.2.23:8083" },
                         "/projets": { "Proxy": "http://127.0.0.1:9510" }
                     }
                 }
@@ -1564,7 +1564,7 @@ mod tests {
         }"#;
         assert_eq!(
             parse_root_funnel_proxy_json(with_root).as_deref(),
-            Some("http://192.168.2.23:8083")
+            Some("http://192.0.2.23:8083")
         );
 
         let without_root = br#"{
@@ -1624,7 +1624,7 @@ mod tests {
         assert!(is_local_target_in_ports("http://127.0.0.1:9497/foo", &ports));
         assert!(is_local_target_in_ports("https://localhost:9510?x=1", &ports));
         assert!(!is_local_target_in_ports("http://127.0.0.1:8083", &ports));
-        assert!(!is_local_target_in_ports("http://192.168.2.23:8083", &ports));
+        assert!(!is_local_target_in_ports("http://192.0.2.23:8083", &ports));
         assert!(!is_local_target_in_ports("", &ports));
     }
 }
