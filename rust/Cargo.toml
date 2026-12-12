@@ -29,7 +29,7 @@ sysinfo = "0.35"
 tao = "0.34"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tray-icon = "0.21"
+tray-icon = { version = "0.21", default-features = false }
 url = "2"
 walkdir = "2"
 webbrowser = "1"
