@@ -2978,6 +2978,8 @@ async fn execute_single_tool(
             let canon = fs::canonicalize(&target).unwrap_or(target);
             *ctx.project_root.write().unwrap() = canon.clone();
             ctx.scene.lock().unwrap().switch_project(&canon);
+    ctx.plans.lock().unwrap().switch_project(&canon);
+    ctx.hub.lock().unwrap().reset_context_injection_cache();
             crate::config::add_recent_project(&display_path(&canon));
             Ok(format!("Project switched to {}", display_path(&canon)))
         }

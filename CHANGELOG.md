@@ -3,6 +3,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.35.2] - 2026-12-11 — Gemini Web Rate-Limit Pause, Auto-Attach Hardening & Session Stability
+
+### Fixed
+
+**Plain** :
+- **Automatic pause on Gemini Web usage limit (`Limit reached · Resets at HH:MM`)**: Auto-Continue now detects Gemini Web quota banners above the composer (English & French, absolute clock or relative duration) and automatically pauses until the reset time (with a live `Limit HH:MM` badge in the pill and an instant auto-resume if the banner disappears early, e.g. after switching models) instead of repeatedly sending continuation prompts against a blocked quota.
+- **French language detection for auto-continue prompts**: broadened French vocabulary matching (`termines`, `etapes`, `recapitulatif`, `validee`, `fusion`, etc.) so French sessions no longer receive English `Continue (auto-continue #N)` prompts.
+- **Reliable Gemini Web Auto-Attach retries**: when an image/file upload fails on a turn, Rebound Auto no longer marks the turn or queued attachment IDs as consumed — it retries once and stops with an explicit error instead of sending a blind `Continue` prompt without the requested images.
+- **No more `[rebound-mcp session context]` spam on reconnects**: deduplicated session-context injection atomically per client (15-minute window, reset on project switch) so stateless reconnects and parallel tool calls no longer re-append 8-10 KB of project rules to every tool response.
+- **Disk-backed `plan_manage` persistence**: session plans are now persisted atomically to `<hist_dir>/plans.json` per project so they survive reconnects and server restarts.
+- **Windows hook timeouts & UTF-8 output**: raised `PreToolUse` default timeout from 5 s to 15 s (cap 30 s; `PostToolUse` 10 s; `SessionStart`/`UserPromptSubmit` 8 s) and set `PYTHONUTF8=1` + `PYTHONIOENCODING=utf-8` on spawned hooks to prevent Windows mojibake.
+- **No more stuck "EN COURS" / ghost active calls after client disconnects or Windows pipe inheritance**: added an RAII `ActiveCallGuard` (`Drop`) around MCP tool calls so cancelled/disconnected HTTP requests never leak ghost `execute_command` entries in `active_calls` / Studio Terminal for hours, and bounded post-exit stdout/stderr pipe draining to 2 s in `jobs.rs` so inherited Windows grandchild handles cannot keep finished jobs stuck in `running`.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: added `parseRateLimitBanner()`, `formatCountdownCompact()`, and Gemini Web `detectRateLimit(doc)` (scoped to composer/global banners outside conversation turns), excluded rate-limit banners from `isTransientErrorText()`, added `wait_rate_limit` gating in `classifyTurnState()` and `actAfterSettle()`, added early-clear check in `evaluatePage()`, `Limit HH:MM` pill/drawer countdown rendering, broadened `isFrench` regex in `buildContinuationPrompt()`, gated `attachedTurnKeys`/`consumedAttachmentIds`/`ACK_PENDING_ATTACHMENTS` on upload success with 1 retry before stopping (`attachFailCounts`), and added unit tests.
+- `rust/src/{mcp.rs,jobs.rs,harness.rs,server.rs,tools.rs,hooks.rs}`: added `ActiveCallGuard` RAII cleanup on future drop, bounded post-exit pipe drain (`2 s`) in `attach_child_to_manager()`, added `SessionHub::claim_context_injection()` + `last_context_injected_by_client` + `reset_context_injection_cache()`, added `PlanStore::load_for_project()` / `save()` / `switch_project()` backed by `plans.json`, wired `switch_project()` in `server.rs` & `tools.rs`, increased hook timeouts and added `PYTHONUTF8=1`/`PYTHONIOENCODING=utf-8` in `spawn_shell_hook()`.
+
 ## [3.35.1] - 2026-12-11 — Windows CDP Auto-Approver Infobar Fix & AI Studio Click/Preset Hardening
 
 ### Fixed

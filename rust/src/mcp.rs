@@ -90,6 +90,7 @@ pub struct SessionHub {
     pub last_call_at: Option<String>,
     pub attachment_seq: u64,
     pub pending_attachments: VecDeque<PendingAttachment>,
+    pub last_context_injected_by_client: HashMap<String, Instant>,
 }
 
 fn readable_client_name(raw: &str) -> String {
@@ -280,10 +281,33 @@ impl SessionHub {
         if session_id.is_empty() {
             return false;
         }
-        self.sessions
-            .get(session_id)
-            .map(|s| !s.context_injected)
-            .unwrap_or(true)
+        let Some(s) = self.sessions.get(session_id) else {
+            return true;
+        };
+        if s.context_injected {
+            return false;
+        }
+        let client_key = readable_client_name(&s.client);
+        if let Some(prev) = self.last_context_injected_by_client.get(&client_key) {
+            if prev.elapsed() < Duration::from_secs(900) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Atomically checks and claims context injection for this session so parallel calls
+    /// on the same session cannot double-inject. Client-level deduplication is recorded only
+    /// once a non-empty context block is actually injected (`record_client_context_injected`).
+    pub fn claim_context_injection(&mut self, session_id: &str) -> bool {
+        if !self.needs_context_injection(session_id) {
+            return false;
+        }
+        self.touch_session(session_id, None, None);
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            s.context_injected = true;
+        }
+        true
     }
 
     pub fn mark_context_injected(&mut self, session_id: &str) {
@@ -293,7 +317,14 @@ impl SessionHub {
         self.touch_session(session_id, None, None);
         if let Some(s) = self.sessions.get_mut(session_id) {
             s.context_injected = true;
+            let client_key = readable_client_name(&s.client);
+            self.last_context_injected_by_client
+                .insert(client_key, Instant::now());
         }
+    }
+
+    pub fn reset_context_injection_cache(&mut self) {
+        self.last_context_injected_by_client.clear();
     }
 
     pub fn set_session_title(&mut self, session_id: &str, title: &str, agent: Option<&str>) -> bool {
@@ -901,6 +932,49 @@ pub fn server_instructions(
     lines.join("\n")
 }
 
+/// RAII guard ensuring an active call is always removed from `SessionHub::active_calls`
+/// even if the HTTP request future is cancelled/dropped mid-execution (client disconnect/timeout).
+struct ActiveCallGuard {
+    hub: Arc<Mutex<SessionHub>>,
+    active_id: u64,
+    finished: bool,
+}
+
+impl ActiveCallGuard {
+    fn new(hub: &Arc<Mutex<SessionHub>>, tool: &str, cible: &str, session_id: &str) -> Self {
+        let active_id = hub.lock().unwrap().start_active_call(tool, cible, session_id);
+        Self {
+            hub: Arc::clone(hub),
+            active_id,
+            finished: false,
+        }
+    }
+
+    fn finish(
+        mut self,
+        tool: &str,
+        ok: bool,
+        ms: u64,
+        cible: String,
+        session_id: &str,
+    ) {
+        self.finished = true;
+        if let Ok(mut g) = self.hub.lock() {
+            g.finish_call(self.active_id, tool, ok, ms, cible, session_id);
+        }
+    }
+}
+
+impl Drop for ActiveCallGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Ok(mut g) = self.hub.lock() {
+                g.active_calls.remove(&self.active_id);
+            }
+        }
+    }
+}
+
 pub async fn handle_rpc(
     msg: Value,
     session_id: &str,
@@ -1119,15 +1193,13 @@ pub async fn handle_rpc(
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let cible = extract_target(tool_name, &tool_args);
-            let active_id = hub.lock().unwrap().start_active_call(tool_name, &cible, session_id);
+            let active_guard = ActiveCallGuard::new(hub, tool_name, &cible, session_id);
             let t0 = Instant::now();
             let deadline = t0 + Duration::from_millis(tool_ctx.current_budget_ms());
             let mut res = execute_tool_rich(tool_ctx, tool_name, tool_args, deadline, session_id).await;
             let ms = t0.elapsed().as_millis() as u64;
             let ok = res.is_ok();
-            hub.lock()
-                .unwrap()
-                .finish_call(active_id, tool_name, ok, ms, cible, session_id);
+            active_guard.finish(tool_name, ok, ms, cible, session_id);
             write_activity_fn();
 
             let is_structured_json_tool = matches!(
@@ -1140,14 +1212,12 @@ pub async fn handle_rpc(
             });
             let should_try_ctx = !is_structured_json_tool
                 && !output_looks_json
-                && hub.lock().unwrap().needs_context_injection(session_id);
+                && hub.lock().unwrap().claim_context_injection(session_id);
             let mut ctx_suffix: Option<String> = None;
             if should_try_ctx {
                 let root = tool_ctx.project_root.read().unwrap().clone();
                 let rules = crate::config::current_rules_for_project(&root);
-                if !rules.auto_inject_project_context {
-                    hub.lock().unwrap().mark_context_injected(session_id);
-                } else {
+                if rules.auto_inject_project_context {
                     let ro = tool_ctx.current_read_only_folders();
                     if let Some(block) = crate::hooks::build_session_context_block(
                         &root,
@@ -1355,5 +1425,49 @@ mod tests {
         let cleared = hub.ack_pending_attachments(&[], true);
         assert_eq!(cleared, 16);
         assert!(hub.list_pending_attachments().is_empty());
+    }
+
+    #[test]
+    fn context_injection_deduplicates_across_stateless_client_reconnects() {
+        let mut hub = SessionHub::default();
+        hub.touch_session("s1", Some("gemini-web"), None);
+        assert!(hub.claim_context_injection("s1"));
+        assert!(!hub.claim_context_injection("s1"));
+        hub.mark_context_injected("s1");
+
+        // Stateless reconnect with a brand-new session_id for the same client
+        hub.touch_session("s2", Some("gemini-web"), None);
+        assert!(!hub.claim_context_injection("s2"));
+
+        // Different client still receives context once
+        hub.touch_session("s3", Some("claude-code"), None);
+        assert!(hub.claim_context_injection("s3"));
+        hub.mark_context_injected("s3");
+        assert!(!hub.claim_context_injection("s3"));
+
+        // Switching project resets the client cache so new sessions get the new project's context
+        hub.reset_context_injection_cache();
+        hub.touch_session("s4", Some("gemini-web"), None);
+        assert!(hub.claim_context_injection("s4"));
+    }
+
+    #[test]
+    fn active_call_guard_cleans_up_on_cancelled_drop() {
+        let hub = Arc::new(Mutex::new(SessionHub::default()));
+        {
+            let _guard = ActiveCallGuard::new(&hub, "execute_command", "godot --import", "s-drop");
+            assert_eq!(hub.lock().unwrap().active_calls.len(), 1);
+            // Dropped without calling finish() — simulates HTTP client disconnect/cancellation
+        }
+        assert!(
+            hub.lock().unwrap().active_calls.is_empty(),
+            "active_calls must be cleaned up when future is dropped"
+        );
+
+        let guard2 = ActiveCallGuard::new(&hub, "execute_command", "echo ok", "s-ok");
+        assert_eq!(hub.lock().unwrap().active_calls.len(), 1);
+        guard2.finish("execute_command", true, 12, "echo ok".to_string(), "s-ok");
+        assert!(hub.lock().unwrap().active_calls.is_empty());
+        assert_eq!(hub.lock().unwrap().total_calls, 1);
     }
 }

@@ -2,7 +2,8 @@
 //! atomic multi-file unified diff (`apply_patch`), and typed parameter validation for `run_task`.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -135,6 +136,7 @@ pub struct SessionPlan {
 #[derive(Debug, Default)]
 pub struct PlanStore {
     plans: HashMap<String, SessionPlan>,
+    persist_path: Option<PathBuf>,
 }
 
 fn normalize_step_status(raw: &str) -> Result<String> {
@@ -149,6 +151,32 @@ fn normalize_step_status(raw: &str) -> Result<String> {
 }
 
 impl PlanStore {
+    pub fn load_for_project(project_root: &Path) -> Self {
+        let path = crate::history::hist_dir(project_root).join("plans.json");
+        let mut plans = HashMap::new();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(loaded) = serde_json::from_str::<HashMap<String, SessionPlan>>(&raw) {
+                plans = loaded;
+            }
+        }
+        Self {
+            plans,
+            persist_path: Some(path),
+        }
+    }
+
+    pub fn switch_project(&mut self, project_root: &Path) {
+        *self = Self::load_for_project(project_root);
+    }
+
+    fn save(&self) {
+        if let Some(ref path) = self.persist_path {
+            if let Ok(bytes) = serde_json::to_vec(&self.plans) {
+                let _ = crate::config::write_atomic(path, &bytes, false);
+            }
+        }
+    }
+
     fn key(scope: &str) -> String {
         let t = scope.trim();
         if t.is_empty() {
@@ -182,6 +210,7 @@ impl PlanStore {
             updated_at: Utc::now().to_rfc3339(),
         };
         self.plans.insert(Self::key(scope), plan.clone());
+        self.save();
         Ok(plan)
     }
 
@@ -213,11 +242,14 @@ impl PlanStore {
             step.title = t.to_string();
         }
         plan.updated_at = Utc::now().to_rfc3339();
-        Ok(plan.clone())
+        let out = plan.clone();
+        self.save();
+        Ok(out)
     }
 
     pub fn clear(&mut self, scope: &str) {
         self.plans.remove(&Self::key(scope));
+        self.save();
     }
 
     pub fn summary_json(&self) -> Value {
@@ -769,6 +801,36 @@ mod tests {
         let txt = PlanStore::format_plan(&updated);
         assert!(txt.contains("Progress: 1/2 done"));
         assert!(txt.contains("[x] 1: Add idempotency"));
+    }
+
+    #[test]
+    fn plan_store_persists_to_disk_and_reloads_for_project() {
+        let dir = std::env::temp_dir().join(format!("rebound-plan-persist-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        {
+            let mut ps = PlanStore::load_for_project(&dir);
+            ps.clear("default");
+            ps.set(
+                "default",
+                "Survive reconnect".into(),
+                vec![PlanStep {
+                    id: "1".into(),
+                    title: "Persist plan".into(),
+                    status: "in_progress".into(),
+                    note: String::new(),
+                }],
+            )
+            .unwrap();
+            ps.update_step("default", "1", Some("done"), Some("saved"), None)
+                .unwrap();
+        }
+        let reloaded = PlanStore::load_for_project(&dir);
+        let plan = reloaded.get("default").expect("plan should reload from plans.json");
+        assert_eq!(plan.goal, "Survive reconnect");
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].status, "done");
+        assert_eq!(plan.steps[0].note, "saved");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -545,11 +545,13 @@ fn attach_child_to_manager(
     let e_wait = entry.clone();
     tokio::spawn(async move {
         let wait_res = child.wait().await;
+        // Bound pipe drain after child exit so a Windows grandchild inheriting stdout/stderr
+        // handles cannot keep the job stuck in "running" forever.
         if let Some(t) = stdout_task {
-            let _ = t.await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
         }
         if let Some(t) = stderr_task {
-            let _ = t.await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
         }
         match wait_res {
             Ok(status) => {

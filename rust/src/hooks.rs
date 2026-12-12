@@ -281,7 +281,7 @@ fn push_hook_dedup(
     if cmd_clean.is_empty() {
         return;
     }
-    let timeout = timeout_secs.clamp(1, 10);
+    let timeout = timeout_secs.clamp(1, 30);
     let key = (event, cmd_clean.clone());
     if let Some(&idx) = seen.get(&key) {
         // If duplicate appears with a broader wildcard matcher, widen the existing entry.
@@ -526,7 +526,7 @@ pub fn discover_hooks_with_home(
             HookEvent::PreToolUse,
             String::new(),
             rules.pre_tool_hook.clone(),
-            5,
+            15,
             "config:rules.preToolHook",
         );
     }
@@ -567,6 +567,8 @@ fn spawn_shell_hook(hook_cmd: &str, project_root: &Path) -> Result<tokio::proces
         c
     };
     cmd.current_dir(project_root)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -613,7 +615,7 @@ async fn run_single_pre_hook(
         let _ = stdin.shutdown().await;
     }
 
-    let timeout = Duration::from_secs(hook.timeout_secs.clamp(1, 10));
+    let timeout = Duration::from_secs(hook.timeout_secs.clamp(1, 30));
     let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(res) => res?,
         Err(_) => bail!("preToolHook timed out after {} s", timeout.as_secs()),
@@ -735,7 +737,7 @@ async fn run_single_post_hook(
     if remaining < Duration::from_millis(300) {
         return String::new();
     }
-    let timeout = remaining.min(Duration::from_secs(hook.timeout_secs.clamp(1, 4)));
+    let timeout = remaining.min(Duration::from_secs(hook.timeout_secs.clamp(1, 10)));
 
     let Ok(mut child) = spawn_shell_hook(&hook.command, project_root) else {
         return format!("failed to start postToolHook: {}", hook.command);
@@ -893,7 +895,7 @@ pub async fn run_session_start_hooks_with_home(
                 let _ = stdin.write_all(payload.to_string().as_bytes()).await;
                 let _ = stdin.shutdown().await;
             }
-            let per_timeout = budget.min(Duration::from_secs(h.timeout_secs.clamp(1, 3)));
+            let per_timeout = budget.min(Duration::from_secs(h.timeout_secs.clamp(1, 8)));
             let Ok(Ok(out)) = tokio::time::timeout(per_timeout, child.wait_with_output()).await else {
                 return (idx, None);
             };
@@ -979,7 +981,7 @@ pub async fn run_user_prompt_submit_hooks_with_home(
                 let _ = stdin.write_all(payload.to_string().as_bytes()).await;
                 let _ = stdin.shutdown().await;
             }
-            let per_timeout = budget.min(Duration::from_secs(h.timeout_secs.clamp(1, 3)));
+            let per_timeout = budget.min(Duration::from_secs(h.timeout_secs.clamp(1, 8)));
             let Ok(Ok(out)) = tokio::time::timeout(per_timeout, child.wait_with_output()).await else {
                 return (idx, None);
             };

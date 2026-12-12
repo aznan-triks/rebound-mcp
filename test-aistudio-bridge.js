@@ -1527,6 +1527,58 @@ function freePort() {
     );
   }
 
+  // v3.35.2: Gemini Web rate-limit banner detection ("Limit reached · Resets at HH:MM") & French continuation detection
+  {
+    const now1830 = new Date(2026, 11, 11, 18, 30, 0).getTime();
+    const rlAbs = AC.parseRateLimitBanner('Limit reached · Resets at 21:03 See usage Upgrade', now1830);
+    const rlPm = AC.parseRateLimitBanner('Limit reached · Resets at 9:03 PM', now1830);
+    const rlFrRel = AC.parseRateLimitBanner('Limite atteinte \u00b7 R\u00e9initialisation dans 1 h 30 min', now1830);
+    const rlNoTime = AC.parseRateLimitBanner("You've reached your usage limit", now1830);
+    const rlNormal = AC.parseRateLimitBanner('Fusion et push termin\u00e9s sur origin/main.', now1830);
+    const dWaitRl = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: '\u00c9tape 1 termin\u00e9e, je passe \u00e0 la suite.', rateLimit: rlAbs },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8 }
+    );
+    const dStopRl = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: '\u00c9tape 1 termin\u00e9e, je passe \u00e0 la suite.', rateLimit: rlNoTime },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8 }
+    );
+    const dDoneWithRl = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: 'Tout est termin\u00e9. [REBOUND_DONE]', rateLimit: rlAbs },
+      { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8 }
+    );
+    const pillRl = AC.formatPillSummary({
+      enabled: true,
+      status: 'cooldown',
+      delayUntil: now1830 + 3600000,
+      delayIsRateLimit: true,
+      delayResetLabel: '21:03',
+      consecutiveCount: 0,
+      maxConsecutive: 8,
+    });
+    const frPrompt = AC.buildContinuationPrompt(
+      { lastTurnText: 'Fusion et push termin\u00e9s sur origin/main.\nR\u00e9capitulatif final : sauvegard\u00e9e et valid\u00e9e.' },
+      { promptPreset: 'general' },
+      4
+    );
+    ok(
+      'v3.35.2: rate-limit banner pauses until reset time (not transient retry) and French recap triggers French prompt',
+      rlAbs && rlAbs.limited === true && rlAbs.resetLabel === '21:03' && rlAbs.waitSeconds > 9000 && rlAbs.waitSeconds < 9300 &&
+        rlPm && rlPm.resetLabel === '21:03' &&
+        rlFrRel && rlFrRel.waitSeconds === 5415 &&
+        rlNoTime && rlNoTime.limited === true && rlNoTime.waitSeconds === 0 &&
+        rlNormal === null &&
+        AC.isTransientErrorText('Limit reached · Resets at 21:03') === false &&
+        AC.isTransientErrorText('Something went wrong') === true &&
+        dWaitRl.state === 'rate_limit' && dWaitRl.action === 'wait_rate_limit' && dWaitRl.resetLabel === '21:03' &&
+        dStopRl.state === 'rate_limit' && dStopRl.action === 'stop' && dStopRl.reason === 'rate_limit_reached' &&
+        dDoneWithRl.state === 'done' && dDoneWithRl.action === 'stop' &&
+        pillRl.shortState === 'Limit 21:03' &&
+        frPrompt.startsWith('Continue (relance auto #4)'),
+      JSON.stringify({ rlAbs, rlPm, rlFrRel, rlNoTime, dWaitRl, dStopRl, dDoneWithRl, pillRl, frPrompt })
+    );
+  }
+
   console.log(results.join('\n'));
   process.exit(results.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(err => {

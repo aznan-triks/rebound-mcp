@@ -620,7 +620,9 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
             access: Arc::new(Mutex::new(crate::tools::AccessStore::default())),
             hub: Arc::clone(&hub),
             idempotency: Arc::new(Mutex::new(crate::harness::IdempotencyStore::default())),
-            plans: Arc::new(Mutex::new(crate::harness::PlanStore::default())),
+            plans: Arc::new(Mutex::new(crate::harness::PlanStore::load_for_project(
+                &project_canon,
+            ))),
             mcp_hub: Arc::new(crate::mcp_hub::ExternalMcpHub::default()),
             lsp: Arc::new(crate::lsp::LspHub::default()),
             worktrees: Arc::new(Mutex::new(crate::worktree::WorktreeManager::new(
@@ -1658,6 +1660,8 @@ async fn handle_admin(
             *state.tool_ctx.project_root.write().unwrap() = canon.clone();
             state.reload_effective_project_settings(&canon);
             state.tool_ctx.scene.lock().unwrap().switch_project(&canon);
+            state.tool_ctx.plans.lock().unwrap().switch_project(&canon);
+            state.hub.lock().unwrap().reset_context_injection_cache();
             let recents = add_recent_project(&canon.to_string_lossy());
             *state.recent_projects.write().unwrap() = recents;
             state.write_admin_file();

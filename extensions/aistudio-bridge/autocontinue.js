@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.35.1';
+  const AUTOCONTINUE_VERSION = '3.35.2';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -524,9 +524,80 @@
     return ownerPatterns.some(re => re.test(ascii));
   }
 
+  function parseRateLimitBanner(text, nowMs) {
+    const raw = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!raw || raw.length > 320) return null;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    const isLimit = /\b(?:limit\s+reached|usage\s+limit\s+reached|message\s+limit\s+reached|you(?:'ve|\s+have)\s+reached\s+(?:your|the)\s+(?:\w+\s+)?limit|limite\s+atteinte|vous\s+avez\s+atteint\s+(?:votre|la)\s+limite|quota\s+(?:atteint|exceeded|reached|epuise)|limite\s+d['’]utilisation|limite\s+de\s+messages)\b/i.test(ascii);
+    if (!isLimit) return null;
+
+    const now = Number.isFinite(nowMs) ? Number(nowMs) : Date.now();
+    const SAFETY_PAD_SEC = 15;
+    let resetAtMs = 0;
+    let waitSeconds = 0;
+    let resetLabel = '';
+
+    // Relative form: "Resets in 2 hours 15 minutes", "Reinitialisation dans 45 min"
+    const rel = ascii.match(/\b(?:resets?|available|try\s+again|reinitialis\w*|disponible|reprend\w*)\s+(?:in|dans)\s+(?:(\d+)\s*(?:h|hr|hrs|hour|hours|heure|heures)\s*)?(?:(\d+)\s*(?:m|min|mins|minute|minutes))?/i);
+    if (rel && (rel[1] || rel[2])) {
+      const hrs = Number(rel[1] || 0);
+      const mins = Number(rel[2] || 0);
+      const totalSec = hrs * 3600 + mins * 60;
+      if (totalSec > 0 && totalSec <= 86400) {
+        waitSeconds = Math.min(86400, totalSec + SAFETY_PAD_SEC);
+        resetAtMs = now + waitSeconds * 1000;
+        const d = new Date(resetAtMs);
+        resetLabel = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      }
+    }
+
+    // Absolute clock form: "Resets at 21:03", "Resets at 9:03 PM", "Reinitialisation a 21h03", "until 21:03"
+    if (!waitSeconds) {
+      const abs = ascii.match(/\b(?:resets?|available|reinitialis\w*|disponible|jusqu['’]a|until|back)\s*(?:at|a|@)?\s*(\d{1,2})(?:[:h](\d{2}))?\s*(am|pm)?\b/i);
+      if (abs && (abs[2] != null || abs[3])) {
+        let hh = Number(abs[1]);
+        const mm = Number(abs[2] || 0);
+        const meridiem = abs[3] ? abs[3].toLowerCase() : '';
+        if (meridiem === 'pm' && hh >= 1 && hh <= 11) hh += 12;
+        if (meridiem === 'am' && hh === 12) hh = 0;
+        if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+          const target = new Date(now);
+          target.setHours(hh, mm, SAFETY_PAD_SEC, 0);
+          // If the clock time already passed by more than 2 minutes today, assume tomorrow
+          if (target.getTime() <= now - 120000) {
+            target.setDate(target.getDate() + 1);
+          }
+          const diffSec = Math.ceil((target.getTime() - now) / 1000);
+          waitSeconds = Math.max(SAFETY_PAD_SEC, Math.min(86400, diffSec));
+          resetAtMs = now + waitSeconds * 1000;
+          resetLabel = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+        }
+      }
+    }
+
+    return {
+      limited: true,
+      rawText: raw.slice(0, 160),
+      resetAtMs,
+      waitSeconds,
+      resetLabel,
+    };
+  }
+
+  function formatCountdownCompact(sec) {
+    const s = Math.max(1, Math.ceil(Number(sec || 0)));
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.ceil(s / 60)}m`;
+    const h = Math.floor(s / 3600);
+    const m = Math.ceil((s % 3600) / 60);
+    if (m >= 60) return `${h + 1}h00m`;
+    return `${h}h${String(m).padStart(2, '0')}m`;
+  }
+
   function isTransientErrorText(text) {
     const raw = String(text || '').trim();
     if (!raw) return false;
+    if (parseRateLimitBanner(raw)) return false;
     const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
     return /(something went wrong|une erreur s'est produite|network error|erreur reseau|try again|reessayer|temporarily unavailable|rate limit|too many requests|connection lost|connexion perdue|failed to generate)/i.test(ascii);
   }
@@ -602,7 +673,32 @@
     }
 
     const errText = String(snap.errorText || '').trim();
+    const rateLimit = (snap.rateLimit && snap.rateLimit.limited)
+      ? snap.rateLimit
+      : parseRateLimitBanner(errText, hist.nowMs);
+    const gateRateLimit = decision => {
+      if (!rateLimit || !rateLimit.limited || !decision) return decision;
+      if (decision.action === 'stop' || decision.action === 'wait' || decision.action === 'extract_media') {
+        return decision;
+      }
+      const waitSec = Number(rateLimit.waitSeconds || 0);
+      if (waitSec > 0) {
+        return {
+          state: 'rate_limit',
+          action: 'wait_rate_limit',
+          reason: rateLimit.resetLabel ? `rate_limit_reset (${rateLimit.resetLabel})` : `rate_limit_wait (${waitSec}s)`,
+          delaySec: waitSec,
+          resetAtMs: Number(rateLimit.resetAtMs || 0),
+          resetLabel: String(rateLimit.resetLabel || ''),
+        };
+      }
+      return { state: 'rate_limit', action: 'stop', reason: 'rate_limit_reached' };
+    };
+
     if (snap.hasRetryButton || isTransientErrorText(errText)) {
+      if (rateLimit && rateLimit.limited) {
+        return gateRateLimit({ state: 'transient_error', action: 'send_retry', reason: 'rate_limit' });
+      }
       if (retries >= maxRetries) {
         return { state: 'error_limit', action: 'stop', reason: `max_retries_reached (${maxRetries})` };
       }
@@ -619,12 +715,18 @@
 
     const text = String(snap.lastTurnText || '').trim();
     if (!text && !snap.hasContinueButton) {
+      if (rateLimit && rateLimit.limited) {
+        return gateRateLimit({ state: 'needs_continue_prompt', action: 'send_prompt', reason: 'rate_limit' });
+      }
       return { state: 'idle', action: 'wait', reason: 'no_turn_text' };
     }
 
     const withDelay = decision => {
-      if (!decision || (decision.action !== 'send_prompt' && decision.action !== 'click_continue' && decision.action !== 'click_confirm')) {
+      if (!decision || (decision.action !== 'send_prompt' && decision.action !== 'click_continue' && decision.action !== 'click_confirm' && decision.action !== 'attach_and_send')) {
         return decision;
+      }
+      if (rateLimit && rateLimit.limited) {
+        return gateRateLimit(decision);
       }
       const minDelaySec = Math.max(0, Math.min(300, Number(hist.minDelaySec || 0) || 0));
       const asyncCue = detectAsyncProcessWaitCue(text, {
@@ -941,7 +1043,7 @@
       gt.nextStepTitle
     );
     const nextStep = canUsePlanStep ? String(gt.nextStepTitle).trim() : '';
-    const isFrench = /\b(etape|suite|termine|verification|fichier|continuer|reprendre|envoie|prochaine|reponse|section|partie|tableau|resume)\b/i.test(
+    const isFrench = /\b(etapes?|suite|termines?|terminee?s?|verification|verifiee?s?|fichiers?|continuer|reprendre|envoie|prochaine?s?|reponses?|sections?|parties?|tableaux?|resumes?|recapitulatif|validee?s?|corrigee?s?|dossiers?|projets?|voici|taches?|fusion|sauvegarde|restauration|branche|maintenant|ensuite|effectuee?s?|mis\s+a\s+jour|mise\s+a\s+jour)\b/i.test(
       text.normalize ? text.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : text
     );
 
@@ -1619,6 +1721,46 @@
       }
       return '';
     },
+    detectRateLimit(doc) {
+      const root = doc || document;
+      const inTurn = el => Boolean(
+        el && el.closest && el.closest('model-response, user-query, message-content, .model-response-text, .response-content, #rebound-autocontinue-host')
+      );
+      const tryEl = el => {
+        if (!el || inTurn(el) || !isVisible(el)) return null;
+        const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt || txt.length > 320) return null;
+        return parseRateLimitBanner(txt);
+      };
+      // 1. Check compact elements near the composer (e.g. Gemini "Limit reached · Resets at 21:03")
+      const composer = this.findComposer(root);
+      const wrap = composer && composer.closest
+        ? composer.closest('input-container, .input-area-container, .input-area, .bottom-container, form, footer')
+        : null;
+      if (wrap) {
+        for (const el of wrap.querySelectorAll('div, p, span, section, aside, [role="alert"], [role="status"]')) {
+          const hit = tryEl(el);
+          if (hit) return hit;
+        }
+      }
+      // 2. Fallback: global banners / alerts outside conversation turns
+      const bannerSelectors = [
+        '[role="alert"]',
+        '[role="status"]',
+        'snack-bar-container',
+        '[class*="limit"]',
+        '[class*="quota"]',
+        '[class*="banner"]',
+        '[class*="upsell"]',
+      ];
+      for (const sel of bannerSelectors) {
+        for (const el of root.querySelectorAll(sel)) {
+          const hit = tryEl(el);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    },
     detectConversationTitle(doc) {
       const root = doc || document;
       const key = getChatConversationKey(typeof location !== 'undefined' ? location.href : '');
@@ -1891,7 +2033,9 @@
         : s.status === 'mcp_busy'
           ? 'Busy'
           : s.status === 'cooldown'
-            ? (delayRemSec > 0 ? `Wait ${delayRemSec}s` : 'Wait')
+            ? (s.delayIsRateLimit
+              ? (s.delayResetLabel ? `Limit ${s.delayResetLabel}` : (delayRemSec > 0 ? `Limit ${formatCountdownCompact(delayRemSec)}` : 'Limit'))
+              : (delayRemSec > 0 ? `Wait ${formatCountdownCompact(delayRemSec)}` : 'Wait'))
             : s.status === 'waiting'
               ? 'Check'
               : s.status === 'sent'
@@ -1970,6 +2114,8 @@
       delayReason: '',
       delayTurnKey: '',
       delayIsAsyncWait: false,
+      delayIsRateLimit: false,
+      delayResetLabel: '',
       drawerOpen: false,
       harnessConfirmOpen: false,
       harnessDraft: '',
@@ -2031,6 +2177,7 @@
     const seenTurnKeys = new Set();
     const consumedAttachmentIds = new Set();
     const attachedTurnKeys = new Set();
+    const attachFailCounts = new Map();
     const extractedTurnKeys = new Set();
     const clickedAllowButtons = new WeakMap();
     let lastProcessedEl = null;
@@ -2058,6 +2205,8 @@
       state.delayReason = '';
       state.delayTurnKey = '';
       state.delayIsAsyncWait = false;
+      state.delayIsRateLimit = false;
+      state.delayResetLabel = '';
       if (delayTimer) {
         clearTimeout(delayTimer);
         delayTimer = null;
@@ -2258,20 +2407,36 @@
         return;
       }
 
-      // If we are counting down a smart delay / async wait on this turn, update countdown or fire when due
+      // If we are counting down a smart delay / async wait / rate-limit reset on this turn, update countdown or fire when due
       if (state.delayUntil > 0) {
         const nowTs = Date.now();
+        if (state.delayIsRateLimit && typeof adapter.detectRateLimit === 'function') {
+          const rlStillActive = adapter.detectRateLimit(document);
+          if (!rlStillActive) {
+            clearDelayState();
+            addLog('info', 'Rate limit banner cleared — resuming', true);
+            await actAfterSettle();
+            return;
+          }
+        }
         if (nowTs < state.delayUntil) {
           const rem = Math.max(1, Math.ceil((state.delayUntil - nowTs) / 1000));
           state.status = 'cooldown';
-          state.statusReason = `Waiting ${rem}s / ${state.delayTotalSec}s (${state.delayReason})`;
+          state.statusReason = state.delayIsRateLimit
+            ? (state.delayResetLabel
+              ? `Rate limit · resets at ${state.delayResetLabel} (${formatCountdownCompact(rem)} left)`
+              : `Rate limit · waiting ${formatCountdownCompact(rem)}`)
+            : `Waiting ${rem}s / ${state.delayTotalSec}s (${state.delayReason})`;
           render();
           return;
         }
         const finishedKey = state.delayTurnKey;
         const wasAsync = state.delayIsAsyncWait;
+        const wasRateLimit = state.delayIsRateLimit;
         clearDelayState();
-        waitedTurnKey = finishedKey || '__waited__';
+        if (!wasRateLimit) {
+          waitedTurnKey = finishedKey || '__waited__';
+        }
         if (wasAsync) {
           state.asyncWaitStreak += 1;
         } else {
@@ -2538,6 +2703,7 @@
       const confirmBtn = typeof adapter.findConfirmButton === 'function' ? adapter.findConfirmButton(document) : null;
       const retryBtn = adapter.findRetryButton(document);
       const errorText = adapter.detectErrorText(document);
+      const rateLimit = typeof adapter.detectRateLimit === 'function' ? adapter.detectRateLimit(document) : null;
       const settledSig = `${lastIdx}:${fnv1aHex(cleanText)}:${Boolean(continueBtn)}:${Boolean(confirmBtn)}:${Boolean(retryBtn)}`;
       if (pendingSettleSig && settledSig !== pendingSettleSig) {
         // Content or controls changed during settleMs -> still streaming; wait another settle window.
@@ -2571,6 +2737,7 @@
         hasConfirmButton: Boolean(confirmBtn),
         hasRetryButton: Boolean(retryBtn),
         errorText,
+        rateLimit,
         lastTurnText: cleanText,
         groundTruth,
       };
@@ -2612,6 +2779,30 @@
       if (effectiveDecision.action === 'wait') {
         state.status = effectiveDecision.state === 'mcp_busy' ? 'mcp_busy' : 'watching';
         state.statusReason = effectiveDecision.reason;
+        render();
+        return;
+      }
+
+      if (effectiveDecision.action === 'wait_rate_limit') {
+        const rlDelaySec = Math.max(15, Number(effectiveDecision.delaySec || 0));
+        clearDelayState();
+        state.delayTotalSec = rlDelaySec;
+        state.delayUntil = Date.now() + rlDelaySec * 1000;
+        state.delayReason = effectiveDecision.reason || 'rate_limit';
+        state.delayTurnKey = turnKey;
+        state.delayIsAsyncWait = false;
+        state.delayIsRateLimit = true;
+        state.delayResetLabel = String(effectiveDecision.resetLabel || '');
+        state.status = 'cooldown';
+        state.statusReason = state.delayResetLabel
+          ? `Rate limit · resets at ${state.delayResetLabel} (${formatCountdownCompact(rlDelaySec)} left)`
+          : `Rate limit · waiting ${formatCountdownCompact(rlDelaySec)}`;
+        addLog('wait', state.statusReason, true);
+        delayTimer = setTimeout(() => {
+          delayTimer = null;
+          if (!state.enabled || state.inFlight) return;
+          evaluatePage().catch(() => {});
+        }, Math.min(rlDelaySec * 1000 + 80, 2147483000));
         render();
         return;
       }
@@ -2752,9 +2943,7 @@
           return;
         }
         if (effectiveDecision.action === 'attach_and_send') {
-          attachedTurnKeys.add(turnKey);
           const attIds = Array.isArray(effectiveDecision.attachmentIds) ? effectiveDecision.attachmentIds : [];
-          for (const id of attIds) consumedAttachmentIds.add(id);
           state.status = 'attaching';
           state.statusReason = `Attaching ${(effectiveDecision.attachLabels || []).length || 1} file(s)...`;
           render();
@@ -2764,16 +2953,19 @@
             capturePaths: effectiveDecision.capturePaths || [],
             includeLatestStudioMedia: Boolean(effectiveDecision.includeLatestStudioMedia),
           });
-          if (attIds.length && typeof window.__reboundCdpSend === 'function') {
-            window.__reboundCdpSend({
-              type: 'ACK_PENDING_ATTACHMENTS',
-              port: groundTruth && groundTruth.matchedPort ? groundTruth.matchedPort : 0,
-              project: resolveActiveProjectName(),
-              ids: attIds,
-            }).catch(() => {});
-          }
           if (attRes && attRes.ok && attRes.attached > 0) {
-            const isFr = /\b(etape|suite|termine|fichier|image|capture|voir|regarde|analyse|continu)\b/i.test(
+            attachedTurnKeys.add(turnKey);
+            attachFailCounts.delete(turnKey);
+            for (const id of attIds) consumedAttachmentIds.add(id);
+            if (attIds.length && typeof window.__reboundCdpSend === 'function') {
+              window.__reboundCdpSend({
+                type: 'ACK_PENDING_ATTACHMENTS',
+                port: groundTruth && groundTruth.matchedPort ? groundTruth.matchedPort : 0,
+                project: resolveActiveProjectName(),
+                ids: attIds,
+              }).catch(() => {});
+            }
+            const isFr = /\b(etapes?|suite|termines?|terminee?s?|fichiers?|images?|captures?|voir|regarde|analyse|continu\w*)\b/i.test(
               cleanText.normalize ? cleanText.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : cleanText
             );
             const basePrompt = buildAttachmentFollowUpPrompt(effectiveDecision.attachLabels || [], { isFrench: isFr });
@@ -2800,9 +2992,21 @@
               stopNow((sendRes && sendRes.reason) || 'Attached files, but could not submit prompt', true);
             }
           } else {
-            addLog('attach', `Attach failed: ${(attRes && attRes.error) || 'unknown error'}`, false);
-            state.status = 'watching';
-            state.statusReason = 'Attach failed — watching';
+            const fails = Number(attachFailCounts.get(turnKey) || 0) + 1;
+            attachFailCounts.set(turnKey, fails);
+            const errMsg = (attRes && attRes.error) || 'unknown error';
+            addLog('attach', `Attach failed (attempt ${fails}/2): ${errMsg}`, false);
+            if (fails >= 2) {
+              // Never fall through to a blind Continue prompt when requested media failed to attach.
+              stopNow(`Auto-attach failed after ${fails} attempts: ${errMsg}`, true);
+            } else {
+              state.status = 'waiting';
+              state.statusReason = 'Attach failed — retrying once...';
+              settleTimer = setTimeout(() => {
+                settleTimer = null;
+                actAfterSettle().catch(() => {});
+              }, 1600);
+            }
           }
           return;
         }
@@ -3272,8 +3476,12 @@
         const cdTxt = document.createElement('span');
         cdTxt.className = 'muted';
         const rem = Math.max(1, Math.ceil((state.delayUntil - Date.now()) / 1000));
-        cdTxt.textContent = `Smart delay active (${rem}s left)`;
-        const bSkipDelay = Object.assign(document.createElement('button'), { type: 'button', className: 'btn primary sm', textContent: 'Continue now' });
+        cdTxt.textContent = state.delayIsRateLimit
+          ? (state.delayResetLabel
+            ? `Rate limit · resets at ${state.delayResetLabel} (${formatCountdownCompact(rem)} left)`
+            : `Rate limit active (${formatCountdownCompact(rem)} left)`)
+          : `Smart delay active (${formatCountdownCompact(rem)} left)`;
+        const bSkipDelay = Object.assign(document.createElement('button'), { type: 'button', className: 'btn primary sm', textContent: state.delayIsRateLimit ? 'Retry now' : 'Continue now' });
         bSkipDelay.addEventListener('click', () => {
           const key = state.delayTurnKey || '__skipped__';
           clearDelayState();
@@ -3800,6 +4008,8 @@
     buildExtractionFollowUpPrompt,
     extractMediaFromTurnDom,
     detectAsyncProcessWaitCue,
+    parseRateLimitBanner,
+    formatCountdownCompact,
     isTransientErrorText,
     getChatConversationKey,
     isNewChatUrlTransition,
