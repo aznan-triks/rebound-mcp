@@ -77,6 +77,7 @@ function makeEnv(homeDir) {
     HOME: homeDir,
     USERPROFILE: homeDir,
     XDG_DATA_HOME: homeDir,
+    XDG_CONFIG_HOME: homeDir,
     LOCALAPPDATA: homeDir,
     EASY_MCP_TUNNEL: 'none',
     EASY_MCP_NO_TS_BOUNCE: '1',
@@ -209,6 +210,7 @@ class CdpClient {
 
 async function launchHeadlessBrowser(browserBin, profileDir) {
   const debugPort = await freePort();
+  const extraArgs = process.platform === 'linux' ? ['--no-sandbox', '--disable-dev-shm-usage'] : [];
   const child = spawn(browserBin, [
     '--headless=new',
     '--disable-gpu',
@@ -216,6 +218,7 @@ async function launchHeadlessBrowser(browserBin, profileDir) {
     '--no-default-browser-check',
     '--disable-extensions',
     '--disable-background-networking',
+    ...extraArgs,
     '--window-size=1280,860',
     `--remote-debugging-port=${debugPort}`,
     `--user-data-dir=${profileDir}`,
@@ -414,8 +417,140 @@ function killProc(p) {
       studioMulti.multiActive && studioMulti.tiles === 2 && studioMulti.sseActive && studioMulti.soloPlanHidden,
       JSON.stringify({ tiles: studioMulti.tiles, sseActive: studioMulti.sseActive, soloPlanHidden: studioMulti.soloPlanHidden })
     );
+
+    // 4b. Studio Multi toolbar buttons end-to-end: Active filter (initial activity + empty geometry reset + restore), layouts, columns, reset
+    const multiToolbarRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const actifsBtn = document.querySelector('#studio-multi-actifs');
+      const grid = document.querySelector('#studio-multi-grid');
+      if (!actifsBtn || !grid) return { ok: false, reason: 'missing elements' };
+
+      // Toggle Active ON: proj-alpha was edited in Step 3 (<60s), proj-beta is idle -> should filter to 1 tile
+      actifsBtn.click();
+      await wait(120);
+      const activeOnPressed = actifsBtn.getAttribute('aria-pressed') === 'true';
+      const activeOnTiles = grid.querySelectorAll(':scope > .multi-tile').length;
+      const activeOnHasAlpha = (grid.textContent || '').includes('proj-alpha');
+
+      // Simulate 60s expiration on all multiStates -> should show .studio-multi-vide AND reset grid geometry
+      for (const st of multiStates.values()) st.lastEventTs = Date.now() - 120000;
+      rendreGrilleMulti(false);
+      await wait(80);
+      const emptyVisible = Boolean(grid.querySelector('.studio-multi-vide'));
+      const emptyCols = grid.style.getPropertyValue('--multi-cols').trim();
+      const emptyNoScroll = !grid.classList.contains('multi-scroll') && !grid.classList.contains('multi-scroll-x');
+
+      // Toggle Active OFF -> restores both tiles
+      actifsBtn.click();
+      await wait(120);
+      const activeOffPressed = actifsBtn.getAttribute('aria-pressed') === 'false';
+      const activeOffTiles = grid.querySelectorAll(':scope > .multi-tile').length;
+
+      // Exercise layout buttons (cols -> rows -> grid), column picker (1 -> reset)
+      document.querySelector('[data-multi-layout="cols"]')?.click();
+      await wait(80);
+      const colsPressed = document.querySelector('[data-multi-layout="cols"]')?.getAttribute('aria-pressed') === 'true';
+      document.querySelector('[data-multi-layout="rows"]')?.click();
+      await wait(80);
+      const rowsPressed = document.querySelector('[data-multi-layout="rows"]')?.getAttribute('aria-pressed') === 'true';
+      document.querySelector('[data-multi-layout="grid"]')?.click();
+      await wait(80);
+      document.querySelector('[data-multi-cols="1"]')?.click();
+      await wait(80);
+      const col1Pressed = document.querySelector('[data-multi-cols="1"]')?.getAttribute('aria-pressed') === 'true';
+      const resetShown = document.querySelector('#studio-multi-reset')?.hidden === false;
+      document.querySelector('#studio-multi-reset')?.click();
+      await wait(80);
+      const resetHiddenAfter = document.querySelector('#studio-multi-reset')?.hidden === true;
+      const autoColRestored = document.querySelector('[data-multi-cols="auto"]')?.getAttribute('aria-pressed') === 'true';
+
+      return {
+        activeOnPressed, activeOnTiles, activeOnHasAlpha,
+        emptyVisible, emptyCols, emptyNoScroll,
+        activeOffPressed, activeOffTiles,
+        colsPressed, rowsPressed, col1Pressed, resetShown, resetHiddenAfter, autoColRestored
+      };
+    })()`);
+    ok(
+      '4b. Studio Multi toolbar (Active filter, 60s expiry empty-state geometry reset, layouts, columns, reset) works end-to-end',
+      multiToolbarRes.activeOnPressed &&
+        multiToolbarRes.activeOnTiles === 1 &&
+        multiToolbarRes.activeOnHasAlpha &&
+        multiToolbarRes.emptyVisible &&
+        multiToolbarRes.emptyCols === '1' &&
+        multiToolbarRes.emptyNoScroll &&
+        multiToolbarRes.activeOffPressed &&
+        multiToolbarRes.activeOffTiles === 2 &&
+        multiToolbarRes.colsPressed &&
+        multiToolbarRes.rowsPressed &&
+        multiToolbarRes.col1Pressed &&
+        multiToolbarRes.resetShown &&
+        multiToolbarRes.resetHiddenAfter &&
+        multiToolbarRes.autoColRestored,
+      JSON.stringify(multiToolbarRes)
+    );
+
     await cdp.evalJson(`(() => { document.querySelector('#studio-vue-solo')?.click(); return true; })()`);
     await sleep(150);
+
+    // 4c. Studio Solo toolbar controls end-to-end (Controls drawer, Display menu, pane toggles, IDE mode)
+    const soloControlsRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const seanceBtn = document.querySelector('#studio-seance-btn');
+      const seanceDrawer = document.querySelector('#studio-seance-drawer');
+      seanceBtn?.click();
+      await wait(100);
+      const drawerOpened = seanceDrawer?.hidden === false && seanceBtn?.getAttribute('aria-expanded') === 'true';
+      seanceBtn?.click();
+      await wait(100);
+      const drawerClosed = seanceDrawer?.hidden === true;
+
+      const menuBtn = document.querySelector('#studio-menu-btn');
+      const menuPop = document.querySelector('#studio-menu-pop');
+      menuBtn?.click();
+      await wait(100);
+      const menuOpened = menuPop?.hidden === false;
+
+      const toggleArbre = document.querySelector('#toggle-arbre');
+      const prevArbre = toggleArbre?.getAttribute('aria-pressed');
+      toggleArbre?.click();
+      await wait(80);
+      const arbreToggled = toggleArbre?.getAttribute('aria-pressed') !== prevArbre;
+      toggleArbre?.click();
+      await wait(80);
+
+      const toggleTerm = document.querySelector('#toggle-terminal');
+      const prevTerm = toggleTerm?.getAttribute('aria-pressed');
+      toggleTerm?.click();
+      await wait(80);
+      const termToggled = toggleTerm?.getAttribute('aria-pressed') !== prevTerm;
+      toggleTerm?.click();
+      await wait(80);
+
+      const toggleFil = document.querySelector('#toggle-fil');
+      const prevFil = toggleFil?.getAttribute('aria-pressed');
+      toggleFil?.click();
+      await wait(80);
+      const filToggled = toggleFil?.getAttribute('aria-pressed') !== prevFil;
+      toggleFil?.click();
+      await wait(80);
+
+      menuBtn?.click();
+      await wait(80);
+      const menuClosed = menuPop?.hidden === true;
+      return { drawerOpened, drawerClosed, menuOpened, arbreToggled, termToggled, filToggled, menuClosed };
+    })()`);
+    ok(
+      '4c. Studio Solo controls (Controls drawer, Display menu, Files/Terminal/Inspector pane toggles) work end-to-end',
+      soloControlsRes.drawerOpened &&
+        soloControlsRes.drawerClosed &&
+        soloControlsRes.menuOpened &&
+        soloControlsRes.arbreToggled &&
+        soloControlsRes.termToggled &&
+        soloControlsRes.filToggled &&
+        soloControlsRes.menuClosed,
+      JSON.stringify(soloControlsRes)
+    );
 
     // 5. Integrate tab (lazy ES module /modules/integrate.js) + 4 sub-tabs + translated labels
     await cdp.evalJson(`(() => { document.querySelector('[data-onglet="integrer"]')?.click(); return true; })()`);
@@ -449,6 +584,27 @@ function killProc(p) {
       })`);
       return st.visible && st.inputs >= 10 ? st : null;
     }, 8000, 150);
+    const settingsCatsRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const catBtns = [...document.querySelectorAll('#reglages-nav .reglages-nav-btn[data-reg-cat]')];
+      let switched = 0;
+      for (const b of catBtns.slice(0, 4)) {
+        b.click();
+        await wait(60);
+        if (b.getAttribute('aria-selected') === 'true') switched++;
+      }
+      const searchInp = document.querySelector('#filtre-reglages');
+      let searchOk = true;
+      if (searchInp) {
+        searchInp.value = 'port';
+        searchInp.dispatchEvent(new Event('input', { bubbles: true }));
+        await wait(80);
+        document.querySelector('#btn-clear-reglages-search')?.click();
+        await wait(60);
+        searchOk = searchInp.value === '';
+      }
+      return { totalCats: catBtns.length, switched, searchOk };
+    })()`);
     const modalsRes = await cdp.evalJson(`(async () => {
       document.querySelector('[data-onglet="lancer"]')?.click();
       await new Promise(r => setTimeout(r, 100));
@@ -465,9 +621,9 @@ function killProc(p) {
       };
     })()`);
     ok(
-      '6. Settings tab, Projects tab, and Command Palette render and toggle cleanly',
-      settingsRes.visible && settingsRes.inputs >= 10 && modalsRes.projectsVisible && modalsRes.palOpen && modalsRes.palClosed,
-      JSON.stringify({ settingsRes, modalsRes })
+      '6. Settings tab (categories + search), Projects tab, and Command Palette render and toggle cleanly',
+      settingsRes.visible && settingsRes.inputs >= 10 && settingsCatsRes.totalCats >= 4 && settingsCatsRes.switched >= 4 && settingsCatsRes.searchOk && modalsRes.projectsVisible && modalsRes.palOpen && modalsRes.palClosed,
+      JSON.stringify({ settingsRes, settingsCatsRes, modalsRes })
     );
 
     // 7. Zero uncaught exceptions, console errors, or failed HTTP requests
@@ -479,7 +635,10 @@ function killProc(p) {
   } catch (err) {
     ok('Browser QA runner completed without harness error', false, `${err.message} | exceptions=${JSON.stringify(pageExceptions)} | console=${JSON.stringify(consoleErrors)} | http=${JSON.stringify(failedHttp)}`);
   } finally {
-    if (cdp) cdp.close();
+    if (cdp) {
+      try { await cdp.send('Browser.close'); } catch {}
+      cdp.close();
+    }
     for (const p of procs) killProc(p);
     await sleep(250);
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}

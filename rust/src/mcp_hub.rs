@@ -2348,6 +2348,7 @@ fn collect_claude_plugin_cache_mcp_files(home: &Path) -> Vec<PathBuf> {
 }
 
 fn collect_claude_desktop_msix_mcp_files() -> Vec<PathBuf> {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut out = Vec::new();
     #[cfg(target_os = "windows")]
     {

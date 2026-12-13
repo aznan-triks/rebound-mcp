@@ -2099,6 +2099,99 @@ function freePort() {
       hasLazyIntegrate,
       JSON.stringify({ hasLazyIntegrate, modLen: modIntSrc.length })
     );
+
+    // 55. Gemini Web Draft priority over MCP Busy + outer findComposerZone + Studio Multi active filter fixes
+    {
+      const busyGt = { connectedServers: 1, runningJobs: 1, activeCalls: 0, pendingAccessCount: 0, hasPlan: false };
+      const stAttachOverBusy = AC.classifyTurnState(
+        { isGenerating: false, hasUserAttachment: true, lastTurnText: 'Step 1 done, continuing to the next step.', groundTruth: busyGt },
+        { consecutiveCount: 1, maxConsecutive: 8 }
+      );
+      const stDraftOverBusy = AC.classifyTurnState(
+        { isGenerating: false, hasUserDraft: true, lastTurnText: 'Step 1 done, continuing to the next step.', groundTruth: busyGt },
+        { consecutiveCount: 1, maxConsecutive: 8 }
+      );
+      const stTypingDraft = AC.classifyTurnState(
+        { isGenerating: false, hasUserDraft: true, isTypingDraft: true, lastTurnText: 'Step 1 done, continuing to the next step.' },
+        { consecutiveCount: 1, maxConsecutive: 8 }
+      );
+      const pillDraftText = AC.formatPillSummary({ enabled: true, status: 'composer_draft', consecutiveCount: 1, maxConsecutive: 8 });
+      const gemini = AC.getAdapterForHost('gemini.google.com');
+      const prevDoc55 = global.document;
+      const prevWin55 = global.window;
+      global.window = { innerWidth: 1280, innerHeight: 800, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) };
+      const mkSimple = (tag, opts = {}) => ({
+        tagName: tag.toUpperCase(),
+        isConnected: true,
+        className: opts.className || '',
+        textContent: opts.text || '',
+        parentElement: opts.parent || null,
+        getAttribute: k => (opts.attrs && k in opts.attrs ? opts.attrs[k] : null),
+        getBoundingClientRect: () => ({ left: 10, top: 10, width: opts.w ?? 120, height: opts.h ?? 36 }),
+        closest(sel) {
+          let cur = this;
+          while (cur) {
+            if (cur._matches && cur._matches(sel)) return cur;
+            cur = cur.parentElement;
+          }
+          return null;
+        },
+        querySelectorAll: sel => (opts.qsa ? opts.qsa(sel) : []),
+      });
+      const chipRemoveBtn = mkSimple('button', { attrs: { 'aria-label': 'Supprimer' }, w: 20, h: 20 });
+      const siblingChip = mkSimple('div', {
+        className: 'file-chip-item',
+        text: 'capture.png',
+        w: 140,
+        h: 36,
+        qsa: sel => (sel === 'button' ? [chipRemoveBtn] : []),
+      });
+      const outerInputContainer = mkSimple('input-container', {
+        className: 'input-area-container',
+        matches: sel => sel.includes('input-container') || sel.includes('input-area-container'),
+        qsa: sel => (sel === '[class*="file-chip"]' ? [siblingChip] : []),
+      });
+      const innerInputArea = mkSimple('div', {
+        className: 'input-area',
+        parent: outerInputContainer,
+        matches: sel => sel.includes('.input-area') && !sel.includes('input-area-container'),
+        qsa: () => [],
+      });
+      const nestedEditor = mkSimple('div', {
+        className: 'ql-editor',
+        parent: innerInputArea,
+        attrs: { contenteditable: 'true', role: 'textbox' },
+      });
+      const docNested = {
+        hidden: false,
+        querySelectorAll: sel => (sel.includes('.ql-editor') ? [nestedEditor] : []),
+      };
+      global.document = docNested;
+      const resolvedZone = gemini.findComposerZone(docNested);
+      const detectedSiblingChip = gemini.hasComposerAttachment(docNested) === true;
+      global.document = prevDoc55;
+      global.window = prevWin55;
+      ok(
+        'Gemini Web Draft (attachment & text) takes priority over MCP Busy and scans outer input-container zone',
+        stAttachOverBusy.state === 'composer_attachment' &&
+          stAttachOverBusy.action === 'wait' &&
+          stDraftOverBusy.state === 'composer_draft' &&
+          stDraftOverBusy.action === 'wait' &&
+          stTypingDraft.state === 'composer_draft' &&
+          stTypingDraft.action === 'wait' &&
+          pillDraftText.shortState === 'Draft' &&
+          resolvedZone === outerInputContainer &&
+          detectedSiblingChip,
+        JSON.stringify({
+          stAttachOverBusy: stAttachOverBusy.state,
+          stDraftOverBusy: stDraftOverBusy.state,
+          stTypingDraft: stTypingDraft.state,
+          pillDraft: pillDraftText.shortState,
+          zoneOuter: resolvedZone === outerInputContainer,
+          detectedSiblingChip,
+        })
+      );
+    }
   }
 
   console.log(results.join('\n'));

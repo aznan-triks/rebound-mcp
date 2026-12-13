@@ -383,6 +383,7 @@ fn collect_claude_plugin_cache_skill_dirs(home: &Path) -> Vec<(String, PathBuf)>
 }
 
 fn collect_claude_desktop_msix_skill_dirs() -> Vec<PathBuf> {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut out = Vec::new();
     #[cfg(target_os = "windows")]
     {

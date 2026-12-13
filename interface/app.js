@@ -5023,11 +5023,13 @@ function appliquerGeometrieMulti(force = false) {
   const tiles = [...grid.querySelectorAll(':scope > .multi-tile')];
   const n = tiles.length;
   if (!n) {
-    if (!multiGeomMemo || multiGeomMemo.n !== 0) {
+    if (force || !multiGeomMemo || multiGeomMemo.n !== 0) {
       grid.classList.remove('multi-scroll', 'multi-scroll-x');
       grid.style.setProperty('--multi-cols', '1');
       grid.style.setProperty('--multi-rows', '1');
-      multiGeomMemo = { n: 0, layout: vueMultiLayout, cols: 1, rows: 1, scrollY: false, scrollX: false, bento: '', gap: 0, minCol: '', minRow: '', W: 0, H: 0, firstEl: null };
+      grid.style.removeProperty('--multi-min-col');
+      grid.style.removeProperty('--multi-min-row');
+      multiGeomMemo = { n: 0, layout: vueMultiLayout, customCols: vueMultiCols, cols: 1, rows: 1, scrollY: false, scrollX: false, bento: '', gap: 0, minCol: '', minRow: '', W: 0, H: 0, firstEl: null };
     }
     return;
   }
@@ -5528,6 +5530,16 @@ function ingererSceneMulti(st, s) {
       }
       touched = true;
     }
+  }
+  if (touched && !hadPrevSeq) {
+    let latestTs = 0;
+    for (const e of evs) {
+      if (e && e.ts) {
+        const parsed = Date.parse(e.ts);
+        if (Number.isFinite(parsed) && parsed > latestTs) latestTs = parsed;
+      }
+    }
+    if (latestTs > st.lastEventTs) st.lastEventTs = latestTs;
   }
   if (touched && hadPrevSeq) {
     st.lastEventTs = Date.now();
@@ -7391,6 +7403,7 @@ function rendreGrilleMulti(forceAll = false) {
       className: 'studio-multi-vide',
       textContent: t('ui.studio.multi_no_active')
     }));
+    appliquerGeometrieMulti(true);
     return;
   }
 
@@ -14043,6 +14056,8 @@ async function chargerConfig() {
         syncFluxMultiSSE();
         if (!multiSseActif) {
           try { actif = await sonderMultiMaintenant(); } catch {}
+        } else if (vueMultiActive && vueMultiActifsSeulement) {
+          rendreGrilleMulti(false);
         }
       } else {
         fermerFluxMultiSSE();

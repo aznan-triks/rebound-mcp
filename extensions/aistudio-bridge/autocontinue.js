@@ -675,6 +675,24 @@
       return { state: 'mcp_connecting', action: 'wait', reason: 'mcp_tool_connecting' };
     }
 
+    const text = String(snap.lastTurnText || '').trim();
+    const explicitAskEarly = hasExplicitAskTag(text);
+    const explicitDoneEarly =
+      hasExplicitDoneTag(text) ||
+      (hasExplicitCompletionCue(text) &&
+        !hasExplicitContinueCue(text) &&
+        !hasUnclosedCodeFence(text) &&
+        !hasOpenChecklistItems(text) &&
+        !parseWaitDirective(text));
+    // Never hijack or overwrite an unsent user attachment (image/screenshot/file) staged in the chat composer,
+    // even if a background MCP job/call is running on the server (Draft must take precedence over Busy).
+    if (snap.hasUserAttachment && !explicitAskEarly && !explicitDoneEarly) {
+      return { state: 'composer_attachment', action: 'wait', reason: 'user_attachment_in_composer' };
+    }
+    if (snap.hasUserDraft && snap.isTypingDraft && !explicitAskEarly && !explicitDoneEarly) {
+      return { state: 'composer_draft', action: 'wait', reason: 'user_typing_draft' };
+    }
+
     // Server ground truth (live MCP jobs, active tool calls, pending access approvals, plan_manage state)
     const gt = snap.groundTruth && Number(snap.groundTruth.connectedServers || 0) > 0 ? snap.groundTruth : null;
     let mcpBusyEscalated = false;
@@ -683,6 +701,9 @@
       const runningJobs = Number(gt.runningJobs || 0);
       const activeCalls = Number(gt.activeCalls || 0);
       if (runningJobs > 0 || activeCalls > 0) {
+        if (snap.hasUserDraft && !explicitAskEarly && !explicitDoneEarly) {
+          return { state: 'composer_draft', action: 'wait', reason: 'user_draft_in_composer' };
+        }
         mcpBusyReason = runningJobs > 0 ? `mcp_jobs_running (${runningJobs})` : `mcp_calls_active (${activeCalls})`;
         const busyElapsedMs = Math.max(0, Number(hist.mcpBusyElapsedMs || 0) || 0);
         const busyFallbackMs = Math.max(5000, Number(hist.mcpBusyFallbackMs || 18000) || 18000);
@@ -728,20 +749,6 @@
       }
       return { state: 'rate_limit', action: 'stop', reason: 'rate_limit_reached' };
     };
-
-    const text = String(snap.lastTurnText || '').trim();
-    const explicitAskEarly = hasExplicitAskTag(text);
-    const explicitDoneEarly =
-      hasExplicitDoneTag(text) ||
-      (hasExplicitCompletionCue(text) &&
-        !hasExplicitContinueCue(text) &&
-        !hasUnclosedCodeFence(text) &&
-        !hasOpenChecklistItems(text) &&
-        !parseWaitDirective(text));
-    // Never hijack or overwrite an unsent user attachment (image/screenshot/file) staged in the chat composer.
-    if (snap.hasUserAttachment && !explicitAskEarly && !explicitDoneEarly) {
-      return { state: 'composer_attachment', action: 'wait', reason: 'user_attachment_in_composer' };
-    }
 
     if (snap.hasRetryButton || isTransientErrorText(errText)) {
       if (rateLimit && rateLimit.limited) {
@@ -1658,8 +1665,15 @@
       const root = doc || document;
       const composer = this.findComposer(root);
       if (!composer) return null;
-      return (composer.closest && composer.closest('input-container, .input-area-container, .input-area, .bottom-container, form, footer'))
-        || (composer.parentElement && composer.parentElement.parentElement)
+      if (composer.closest) {
+        // Prefer outer input-container / .input-area-container over inner .input-area so sibling
+        // attachment preview trays mounted above the editor are always included in the zone.
+        const outer = composer.closest('input-container, .input-area-container');
+        if (outer) return outer;
+        const inner = composer.closest('.input-area, .bottom-container, form, footer');
+        if (inner) return inner;
+      }
+      return (composer.parentElement && composer.parentElement.parentElement)
         || composer.parentElement
         || composer;
     },
@@ -1694,11 +1708,14 @@
         'button[aria-label*="Remove file" i]',
         'button[aria-label*="Remove image" i]',
         'button[aria-label*="Remove attachment" i]',
+        'button[aria-label*="Delete file" i]',
+        'button[aria-label*="Delete image" i]',
         'button[aria-label*="Cancel upload" i]',
         'button[aria-label*="Supprimer le fichier" i]',
         'button[aria-label*="Supprimer" i][aria-label*="image" i]',
         'button[aria-label*="Supprimer la pi\u00e8ce jointe" i]',
         'button[aria-label*="Retirer" i][aria-label*="fichier" i]',
+        'button[aria-label*="Retirer" i][aria-label*="image" i]',
       ];
       for (const sel of removeSelectors) {
         for (const n of [...zone.querySelectorAll(sel)]) {
@@ -1717,16 +1734,22 @@
       // (ignores permanently mounted empty Angular shells like <uploader-file-preview> or 600x0 wrappers).
       const containerSelectors = [
         'uploader-file-preview',
+        'uploader-file-preview-list',
         'file-preview',
         'image-preview',
         'xap-file-preview',
+        'xap-file-upload-preview',
         '[data-test-id*="file-preview" i]',
         '[data-test-id*="attachment-preview" i]',
         '[data-test-id*="attachment-chip" i]',
+        '[data-test-id*="file-chip" i]',
+        '[data-test-id*="image-preview" i]',
         '[data-test-id*="uploaded-file" i]',
         '[class*="file-preview"]',
+        '[class*="upload-preview"]',
         '[class*="attachment-preview"]',
         '[class*="attachment-chip"]',
+        '[class*="file-chip"]',
         '[class*="image-preview"]',
       ];
       for (const sel of containerSelectors) {
@@ -2272,7 +2295,7 @@
           ? 'Extract'
           : s.status === 'generating' || s.status === 'awaiting_response'
             ? 'Live'
-        : s.status === 'composer_attachment'
+        : s.status === 'composer_attachment' || s.status === 'composer_draft'
           ? 'Draft'
         : s.status === 'mcp_busy'
           ? 'Busy'
@@ -2720,6 +2743,31 @@
         }
       }
 
+      const compLive = adapter.findComposer(document);
+      const liveDraftText = compLive ? getEditableText(compLive) : '';
+      const hasLiveUserDraft = Boolean(liveDraftText && !isStaleAutoContinueText(liveDraftText, '', state.lastSubmittedPrompt));
+      const isActivelyTypingDraft = Boolean(hasLiveUserDraft && state.lastComposerInputAt && (Date.now() - state.lastComposerInputAt < 2500));
+      if (hasLiveUserDraft && (isActivelyTypingDraft || state.status === 'mcp_busy')) {
+        const turnsDraft = adapter.findModelTurns(document);
+        const lastDraftTxt = turnsDraft.length ? adapter.extractTurnText(turnsDraft[turnsDraft.length - 1]) : '';
+        const isTerminalDraftTurn = hasExplicitAskTag(lastDraftTxt) || hasExplicitDoneTag(lastDraftTxt);
+        if (!isTerminalDraftTurn) {
+          pendingSettleDueAt = 0;
+          if (settleTimer) {
+            clearTimeout(settleTimer);
+            settleTimer = null;
+          }
+          if (state.status !== 'composer_draft') {
+            state.status = 'composer_draft';
+            state.statusReason = isActivelyTypingDraft
+              ? 'Waiting: typing draft in composer'
+              : 'Waiting: unsent draft in composer';
+            render();
+          }
+          return;
+        }
+      }
+
       // If we are counting down a smart delay / async wait / rate-limit reset on this turn, update countdown or fire when due
       if (state.delayUntil > 0) {
         const nowTs = Date.now();
@@ -2783,6 +2831,7 @@
       if (
         state.status !== 'mcp_busy' &&
         state.status !== 'composer_attachment' &&
+        state.status !== 'composer_draft' &&
         state.status !== 'awaiting_response' &&
         !continueBtn &&
         !confirmBtn &&
@@ -2802,6 +2851,7 @@
       if (
         state.status !== 'mcp_busy' &&
         state.status !== 'composer_attachment' &&
+        state.status !== 'composer_draft' &&
         state.status !== 'awaiting_response' &&
         !continueBtn &&
         !confirmBtn &&
@@ -3048,10 +3098,18 @@
       } else {
         state.mcpBusySince = 0;
       }
+      const compNow = adapter.findComposer(document);
+      const rawComposerDraft = compNow ? getEditableText(compNow) : '';
+      const hasUserDraft = Boolean(rawComposerDraft && !isStaleAutoContinueText(rawComposerDraft, '', state.lastSubmittedPrompt));
+      if (!hasUserDraft) state.composerDraftArmed = false;
+      const isTypingDraft = Boolean(hasUserDraft && state.lastComposerInputAt && (Date.now() - state.lastComposerInputAt < 2500));
+
       const snapshot = {
         isGenerating: false,
         pendingUserTurn: typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document),
         hasUserAttachment: typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document),
+        hasUserDraft,
+        isTypingDraft,
         hasContinueButton: Boolean(continueBtn),
         hasConfirmButton: Boolean(confirmBtn),
         hasRetryButton: Boolean(retryBtn),
@@ -3080,11 +3138,6 @@
         mcpBusyElapsedMs: state.mcpBusySince ? (Date.now() - state.mcpBusySince) : 0,
       });
 
-      const compNow = adapter.findComposer(document);
-      const rawComposerDraft = compNow ? getEditableText(compNow) : '';
-      const hasUserDraft = Boolean(rawComposerDraft && !isStaleAutoContinueText(rawComposerDraft, '', state.lastSubmittedPrompt));
-      if (!hasUserDraft) state.composerDraftArmed = false;
-
       let effectiveDecision = decision;
       // Never hijack or prefix a manually typed composer message once a turn is already done or waiting for user input.
       if (hasUserDraft && decision.state !== 'done' && (decision.action === 'click_continue' || decision.action === 'click_confirm')) {
@@ -3100,14 +3153,18 @@
           ? 'mcp_busy'
           : effectiveDecision.state === 'composer_attachment'
             ? 'composer_attachment'
-            : effectiveDecision.state === 'awaiting_response'
-              ? 'awaiting_response'
-              : 'watching';
+            : effectiveDecision.state === 'composer_draft'
+              ? 'composer_draft'
+              : effectiveDecision.state === 'awaiting_response'
+                ? 'awaiting_response'
+                : 'watching';
         state.statusReason = effectiveDecision.state === 'composer_attachment'
           ? 'Waiting: unsent attachment in composer'
-          : effectiveDecision.state === 'awaiting_response'
-            ? 'Waiting for model response...'
-            : effectiveDecision.reason;
+          : effectiveDecision.state === 'composer_draft'
+            ? (effectiveDecision.reason === 'user_typing_draft' ? 'Waiting: typing draft in composer' : 'Waiting: unsent draft in composer')
+            : effectiveDecision.state === 'awaiting_response'
+              ? 'Waiting for model response...'
+              : effectiveDecision.reason;
         render();
         return;
       }
@@ -3684,7 +3741,7 @@
         ? (state.pausedByManualStop || state.status === 'paused_manual_stop' ? 'warn' : '')
         : state.status === 'generating' || state.status === 'awaiting_response' || state.status === 'waiting' || state.status === 'allowing' || state.status === 'mcp_busy' || state.status === 'cooldown'
           ? 'busy'
-          : state.status === 'stopped' || state.status === 'composer_attachment'
+          : state.status === 'stopped' || state.status === 'composer_attachment' || state.status === 'composer_draft'
             ? 'warn'
             : 'on';
       const summary = formatPillSummary(state);

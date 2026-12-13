@@ -10,6 +10,7 @@ use super::*;
 /// Chromium ignores UIA `Invoke()` on unfocused security dialogs and during its initial
 /// input-protection window, so this script focuses the Allow button, restores the user's
 /// previous foreground window right after clicking, and retries until the dialog disappears.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
     let fam = normalize_browser_family(browser_hint);
     let proc_filter = match fam.as_str() {
@@ -387,6 +388,7 @@ pub fn discover_open_browser_windows(_endpoints: &[CdpEndpoint]) -> Vec<OpenBrow
     Vec::new()
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn build_windows_focus_browser_script(hwnd: Option<u64>, pid: Option<u32>, browser_hint: &str) -> String {
     let hwnd_val = hwnd.unwrap_or(0);
     let pid_val = pid.unwrap_or(0);

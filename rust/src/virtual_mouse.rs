@@ -14,7 +14,9 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
+#[cfg(target_os = "windows")]
+use anyhow::Context;
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone)]
@@ -83,6 +85,7 @@ pub fn map_key_name_to_vk(key: &str) -> Option<u32> {
 
 /// Picks a distinct, high-contrast RGBA accent color for a session's virtual cursor
 /// (never white, so it is immediately distinguishable from the user's OS pointer).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn session_cursor_rgb(session_id: &str) -> (u8, u8, u8) {
     const PALETTE: &[(u8, u8, u8)] = &[
         (34, 211, 238),  // cyan neon
@@ -102,6 +105,7 @@ pub fn session_cursor_rgb(session_id: &str) -> (u8, u8, u8) {
 
 /// Returns true if a window class belongs to Chromium / Electron (where background
 /// PostMessage clicks on web content may be ignored and CDP / browser_click is preferred).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn is_chromium_window_class(class_name: &str) -> bool {
     let low = class_name.to_ascii_lowercase();
     low.starts_with("chrome_widgetwin") || low.contains("chromium") || low.contains("electron")
