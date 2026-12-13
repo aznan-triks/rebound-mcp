@@ -166,6 +166,10 @@ let vueMultiLayout = ['grid', 'cols', 'rows'].includes(localStorage.getItem('stu
   : 'grid';
 let vueMultiActifsSeulement = localStorage.getItem('studio_multi_actifs') === '1';
 let vueMultiActive = false;
+let multiSseSource = null;
+let multiSseKey = '';
+let multiSseActif = false;
+let _integrerModPromise = null;
 let studioIdePref = localStorage.getItem('studio_ide_mode') === '1';
 const ideDrafts = new Map();
 const ideRenderedJobIds = new Set();
@@ -198,6 +202,7 @@ let dernierUpdate = null;
 let updateDismissedVer = sessionStorage.getItem('upd_dismissed') || '';
 let densiteCompacte = URL_DENSITY ? URL_DENSITY === 'compact' : localStorage.getItem('densite') === 'compact';
 let animationsReduites = localStorage.getItem('reduced_motion') === '1';
+let ANIME = !animationsReduites && !matchMedia('(prefers-reduced-motion: reduce)').matches;
 let notifsActives = localStorage.getItem('notif_sound') !== '0';
 let confirmCallback = null;
 let hostTasksListe = [];
@@ -1372,7 +1377,7 @@ function ouvrirOnglet(nom, memoriserChoix = true) {
   if (nom === 'reglages' && typeof majBoutonProjetActifReglages === 'function') {
     majBoutonProjetActifReglages();
   }
-  if (nom === 'integrer' && typeof rendrePanneauIntegrer === 'function') {
+  if (nom === 'integrer' && typeof rendrePanneauIntegrer === 'function' && Object.keys(TEXTES.en || {}).length > 0) {
     rendrePanneauIntegrer();
   }
   if (nom === 'studio' && vueMultiActive) {
@@ -1383,7 +1388,6 @@ function ouvrirOnglet(nom, memoriserChoix = true) {
 }
 for (const b of document.querySelectorAll('[data-onglet]')) b.addEventListener('click', () => ouvrirOnglet(b.dataset.onglet));
 for (const b of document.querySelectorAll('[data-aller]')) b.addEventListener('click', () => ouvrirOnglet(b.dataset.aller));
-ouvrirOnglet(URL_TAB || ongletActuel || 'lancer', false);
 
 function pleinEcran(oui) { document.body.classList.toggle('plein', oui); }
 addEventListener('keydown', e => {
@@ -2352,7 +2356,6 @@ $('#filmer-pause').addEventListener('click', () => {
 
 // ---- Studio: live file tree, live typed code, scrolling terminal (data: /api/scene?pre=1; fallback: scene-logique.js) ----
 const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm, opType, opText, enrichirOpsDiffIntra, marquerPlagesHtml } = window.SceneLogique;
-let ANIME = !animationsReduites && !matchMedia('(prefers-reduced-motion: reduce)').matches;
 const FRAPPE_MS = 380, CONTEXTE = 40, TERMINAL_MAX = 80, FICHIERS_MAX = 25, FIL_MAX = 100, TIMELINE_MAX = 60, RATTRAPAGE = 24, MEM_BUDGET_TEXTE = 4 * 1024 * 1024;
 const pause = ms => new Promise(r => setTimeout(r, ms));
 let sceneDepuis = 0, sceneVue = false, attente = [], enJeu = false, racine = null, rafraichirArbre = false;
@@ -7410,10 +7413,6 @@ function rendreGrilleMulti(forceAll = false) {
   appliquerGeometrieMulti();
 }
 
-let multiSseSource = null;
-let multiSseKey = '';
-let multiSseActif = false;
-
 function fermerFluxMultiSSE() {
   if (multiSseSource) {
     try { multiSseSource.close(); } catch {}
@@ -10940,7 +10939,6 @@ async function rollbackMiseAJour(btn) {
 }
 
 // ---- Integrate tab (lazy-loaded native ES module: interface/modules/integrate.js) ----
-let _integrerModPromise = null;
 async function rendrePanneauIntegrer() {
   if (!_integrerModPromise) _integrerModPromise = import('./modules/integrate.js');
   const mod = await _integrerModPromise;
@@ -12141,6 +12139,7 @@ async function chargerConfig() {
   try {
     appliquerPrefsUI();
     majDispositionStudio();
+    ouvrirOnglet(URL_TAB || ongletActuel || 'lancer', false);
     const setDensite = compact => {
       if (densiteCompacte === compact) return;
       densiteCompacte = compact;
@@ -14001,6 +14000,9 @@ async function chargerConfig() {
     appliquerModeEmbedModulaire();
     brancherPostMessageEmbed();
     await sonder();
+    if (ongletActuel === 'integrer' && typeof rendrePanneauIntegrer === 'function') {
+      rendrePanneauIntegrer();
+    }
     chargerEnv(false).then(() => {
       if (!onboardingAutoChecked && !onboardingDone && !EMBED_MODE && !URL_TAB) {
         onboardingAutoChecked = true;

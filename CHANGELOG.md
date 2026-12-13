@@ -3,6 +3,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.38.1] - 2026-12-13 — Hotfix Dashboard Startup Crash & Real Headless-Browser UI Gate
+
+### Fixed
+
+**Plain** :
+- **Fixed blank or broken dashboard on launch**: resolved a startup script error introduced in the previous release that stopped the interface from loading translations, active projects, and tab buttons.
+- **Fixed direct tab links on startup**: opening directly on the Integrate or Credits views now renders properly translated content without stalling.
+
+**Technical** :
+- `interface/app.js`, `interface/modules/integrate.js`: moved initial `ouvrirOnglet(URL_TAB || ongletActuel || 'lancer', false)` into the startup IIFE (after all top-level `let`/`const` initializations, preventing TDZ crashes on `multiSseSource`, `_integrerModPromise`, `ANIME`, and `STATIC_SETTINGS_CARDS`), hoisted `multiSse*`/`_integrerModPromise`/`ANIME`, gated pre-i18n `rendrePanneauIntegrer()` until `TEXTES` loads + re-rendered after `sonder()`, and added `_integrerRenderSeq` stale-fetch guard in `integrate.js`.
+
+### Added
+
+**Plain** :
+- **Automated real-browser interface verification**: every release now boots the standalone app in a real headless browser across all tabs, live edits, and Multi-Project streaming to block broken builds before publishing.
+
+**Technical** :
+- `test-ui-browser.js`, `.github/workflows/ci.yml`, `publish.json`: added zero-dependency CDP browser E2E suite exercising standalone embedded assets (`include_bytes!`), 6 deep-link boots, live MCP `edit_file` intra-line diff (`diff-seg-add`), Studio Multi SSE, lazy `/modules/integrate.js` 4-subtab rendering, Settings, Projects, Command Palette, and zero-error assertions.
+
 ## [3.38.0] - 2026-12-13 — Rust-Offloaded Studio Engine (Intra-Line Diff, Incremental Tree, Multi SSE), Lazy ES Modules, Modular Architecture & AI Studio Turn-Limit Wrap-Up
 
 ### Added, Changed & Fixed

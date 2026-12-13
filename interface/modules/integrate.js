@@ -50,10 +50,13 @@ const INTEGRER_SIZE_PRESETS = {
   banner: { w: '100%', h: '64px' },
 };
 
+let _integrerRenderSeq = 0;
+
 export async function rendrePanneauIntegrer(ctx) {
   const { $, api, t, toast, animerCopie, creerIconeProjet, nomDossier, JETON, instancePort, dernierMcp } = ctx;
   const cont = $('#integrer-blocs');
   if (!cont) return;
+  const renderSeq = ++_integrerRenderSeq;
   let snips = null;
   try { snips = await api('snippets' + (instancePort ? '?port=' + instancePort : '')); }
   catch {
@@ -80,6 +83,7 @@ export async function rendrePanneauIntegrer(ctx) {
       projects: [],
     };
   }
+  if (renderSeq !== _integrerRenderSeq) return;
 
   const copyText = async (txt, btn) => {
     if (!txt) return;
