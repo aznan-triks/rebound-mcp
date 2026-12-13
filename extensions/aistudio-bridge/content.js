@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.37.0';
+  const BRIDGE_VERSION = '3.38.0';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -115,6 +115,7 @@
   let pausedByManualStop = false;
   let consecutiveAutoTurns = 0;
   let sessionWrapUpSent = false;
+  let turnLimitWrapUpSent = false;
   let consecutiveSmoothTurns = 0;
   let activeProfileId = '';
   let currentThinkingLevel = 'high';
@@ -1928,6 +1929,8 @@
     }
     pendingManual = null;
     consecutiveAutoTurns = 0;
+    sessionWrapUpSent = false;
+    turnLimitWrapUpSent = false;
     runawayStoppedTurn = -1;
     const turns = findModelTurns();
     turns.forEach((turnEl, idx) => {
@@ -1938,8 +1941,8 @@
     });
   }
 
-  function getLiveAiStudioStateMeta() {
-    const turnsInfo = { used: consecutiveAutoTurns, max: getTurnCap() };
+  function getLiveAiStudioStateMeta(turnOffset = 0) {
+    const turnsInfo = { used: consecutiveAutoTurns + (Number(turnOffset) || 0), max: getTurnCap() };
     if (PWR && typeof PWR.readRunSettingsStateDom === 'function') {
       return PWR.readRunSettingsStateDom(document, {
         model: liveTelemetry.model,
@@ -2533,7 +2536,7 @@
 
       let stateMeta = null;
       try {
-        stateMeta = getLiveAiStudioStateMeta();
+        stateMeta = getLiveAiStudioStateMeta(1);
       } catch {
         stateMeta = null;
       }
@@ -2559,24 +2562,38 @@
       const turnPctNow = maxTurnsNow > 0 ? Math.round((nextTurnNum / maxTurnsNow) * 100) : 0;
       const quotaPctNow = Math.max(ctxPctNow, turnPctNow);
       const quotaReason = ctxPctNow >= turnPctNow ? `context_${ctxPctNow}pct` : `turns_${nextTurnNum}_of_${maxTurnsNow}`;
+      const penultimateTurnWarn = maxTurnsNow >= 2 && nextTurnNum >= maxTurnsNow - 1 && turnPctNow >= 50;
+      let activeWrapNotice = '';
 
       if (maxTurnsNow > 0 && nextTurnNum >= maxTurnsNow && typeof P.buildTurnLimitWrapUpNotice === 'function') {
         const wrapNotice = P.buildTurnLimitWrapUpNotice(nextTurnNum, maxTurnsNow);
         if (wrapNotice) {
+          activeWrapNotice = wrapNotice;
           formattedPayload = formattedPayload.endsWith('</rebound_results>')
             ? `${formattedPayload.slice(0, -'</rebound_results>'.length)}${wrapNotice}\n</rebound_results>`
             : `${formattedPayload}\n${wrapNotice}`;
           sessionWrapUpSent = true;
+          turnLimitWrapUpSent = true;
           addLog({ kind: 'info', label: `Final turn (${nextTurnNum}/${maxTurnsNow}): sent wrap-up notice`, ok: true });
         }
-      } else if (wrapEnabled && !sessionWrapUpSent && quotaPctNow >= wrapThreshold && typeof P.buildSessionQuotaWrapUpNotice === 'function') {
-        const qNotice = P.buildSessionQuotaWrapUpNotice(quotaPctNow, wrapThreshold, quotaReason);
+      } else if (wrapEnabled && !sessionWrapUpSent && (quotaPctNow >= wrapThreshold || penultimateTurnWarn) && typeof P.buildSessionQuotaWrapUpNotice === 'function') {
+        const effPct = quotaPctNow >= wrapThreshold ? quotaPctNow : turnPctNow;
+        const effThr = quotaPctNow >= wrapThreshold ? wrapThreshold : Math.max(50, Math.min(wrapThreshold, turnPctNow));
+        const effReason = quotaPctNow >= wrapThreshold ? quotaReason : `turns_${nextTurnNum}_of_${maxTurnsNow}`;
+        const qNotice = P.buildSessionQuotaWrapUpNotice(effPct, effThr, effReason);
         if (qNotice) {
+          activeWrapNotice = qNotice;
           formattedPayload = formattedPayload.endsWith('</rebound_results>')
             ? `${formattedPayload.slice(0, -'</rebound_results>'.length)}${qNotice}\n</rebound_results>`
             : `${formattedPayload}\n${qNotice}`;
           sessionWrapUpSent = true;
-          addLog({ kind: 'info', label: `Auto wrap-up (${quotaPctNow}% >= ${wrapThreshold}% session quota — anti-degradation)`, ok: true });
+          addLog({
+            kind: 'info',
+            label: effReason.startsWith('turns_')
+              ? `Auto wrap-up (${nextTurnNum}/${maxTurnsNow} turns — wrap up for next session)`
+              : `Auto wrap-up (${effPct}% >= ${effThr}% session quota — anti-degradation)`,
+            ok: true,
+          });
         }
       }
 
@@ -2596,11 +2613,15 @@
         for (let i = 0; i < nativeWidgets.length; i++) {
           const w = nativeWidgets[i];
           const r = resultsList[i];
-          const payload = JSON.stringify({
+          const payloadObj = {
             status: r.ok ? 'ok' : 'error',
             project: r.project || '',
             output: r.ok ? (r.text || '') : (r.error || ''),
-          });
+          };
+          if (activeWrapNotice && i === nativeWidgets.length - 1) {
+            payloadObj.rebound_notice = activeWrapNotice;
+          }
+          const payload = JSON.stringify(payloadObj);
           setNativeInputValue(w.responseInput, payload);
           if (w.submitButton && w.submitButton.isConnected) {
             w.submitButton.click();
@@ -2707,6 +2728,7 @@
         renderUI();
       } else {
         sessionWrapUpSent = false;
+        turnLimitWrapUpSent = false;
         autoMaxOutputAppliedForUrl = '';
         activeMediaTask = null;
         maxTokensRecoveredTurns.clear();
@@ -2985,6 +3007,41 @@
     const turnLimitHit = maxTurns > 0 && consecutiveAutoTurns >= maxTurns;
     const hasWrite = calls.some(c => c.isWrite);
 
+    if (
+      turnLimitHit &&
+      mode !== 'manual' &&
+      !(mode === 'read_auto' && hasWrite) &&
+      !turnLimitWrapUpSent &&
+      typeof P.buildTurnLimitWrapUpNotice === 'function'
+    ) {
+      const wrapNotice = P.buildTurnLimitWrapUpNotice(consecutiveAutoTurns, maxTurns);
+      if (wrapNotice) {
+        executing = true;
+        executingStartedAt = Date.now();
+        try {
+          const sentWrap = await submitPromptToAiStudio(wrapNotice, []);
+          if (sentWrap) {
+            seenTurnSignatures.add(turnSig);
+            lastProcessedTurnEl = lastTurn;
+            lastProcessedRaw = rawText;
+            sessionWrapUpSent = true;
+            turnLimitWrapUpSent = true;
+            addLog({
+              kind: 'info',
+              label: `Turn limit reached (${consecutiveAutoTurns}/${maxTurns}): auto-sent wrap-up instruction for next session`,
+              ok: true,
+            });
+            showToast(`Turn limit reached (${consecutiveAutoTurns}/${maxTurns}) — asked agent to wrap up for next session.`, false);
+            renderUI();
+            return;
+          }
+        } finally {
+          executing = false;
+          executingStartedAt = 0;
+        }
+      }
+    }
+
     if (mode === 'manual' || (mode === 'read_auto' && hasWrite) || turnLimitHit) {
       pendingManual = {
         calls,
@@ -3015,6 +3072,8 @@
     if (ev.isTrusted && !executing && (ev.key === 'Enter')) {
       if (ev.target === host || (ev.target && host.contains(ev.target))) return;
       consecutiveAutoTurns = 0;
+      sessionWrapUpSent = false;
+      turnLimitWrapUpSent = false;
       const wasPaused = pausedByManualStop;
       aborted = false;
       pausedByManualStop = false;
@@ -3047,6 +3106,8 @@
       const runBtn = target.closest && target.closest('ms-run-button, button.run-button');
       if (runBtn) {
         consecutiveAutoTurns = 0;
+        sessionWrapUpSent = false;
+        turnLimitWrapUpSent = false;
         const wasPaused = pausedByManualStop;
         aborted = false;
         pausedByManualStop = false;
@@ -3474,6 +3535,8 @@
       bRun.addEventListener('click', () => {
         const pm = pendingManual;
         consecutiveAutoTurns = 0;
+        sessionWrapUpSent = false;
+        turnLimitWrapUpSent = false;
         executeAndReply(pm.calls, pm.turnId, pm.turnSig);
       });
       const bSkip = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: 'Skip' });
@@ -3495,6 +3558,8 @@
           renderUI();
           const notice = P.buildTurnLimitWrapUpNotice(pm.maxTurns || consecutiveAutoTurns, pm.maxTurns || consecutiveAutoTurns);
           if (notice) {
+            sessionWrapUpSent = true;
+            turnLimitWrapUpSent = true;
             await submitPromptToAiStudio(notice, []);
             addLog({ kind: 'info', label: 'Sent session wrap-up instruction', ok: true });
           }
@@ -3840,6 +3905,13 @@
       }
       const r = await sendBg({ type: 'SET_SETTINGS', patch: { maxConsecutiveTurns: nextVal } });
       if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
+      if (nextVal === 0 || consecutiveAutoTurns < nextVal) {
+        turnLimitWrapUpSent = false;
+        const wrapThr = Math.max(50, Math.min(99, Number(bridgeState.settings && bridgeState.settings.autoWrapUpPct) || 90));
+        if (nextVal === 0 || Math.round(((consecutiveAutoTurns + 1) / nextVal) * 100) < wrapThr) {
+          sessionWrapUpSent = false;
+        }
+      }
       showToast(nextVal === 0 ? 'Turn cap set to Unlimited.' : `Turn cap set to ${nextVal} turns.`, false);
       renderUI();
     });

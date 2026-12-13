@@ -20,6 +20,7 @@ pub const SCENE_TEXT_MAX: u64 = 200 * 1024;
 pub const SCENE_TOTAL_TEXT_BUDGET: usize = 2 * 1024 * 1024;
 pub const SCENE_INIT_MAX_EVENTS: usize = 50;
 pub const TREE_MAX: usize = 3000;
+pub const TREE_CACHE_TTL: Duration = Duration::from_secs(20);
 const LCS_MAX: usize = 250_000;
 const HIGHLIGHT_MAX_LINE: usize = 2_000;
 const PRE_RAW_KEEP_MAX: usize = 48 * 1024;
@@ -29,6 +30,15 @@ pub const SCENE_FILE_MAX_LIMIT: usize = 1_000;
 const SCENE_FILE_COUNT_MAX_BYTES: u64 = 25 * 1024 * 1024;
 const SCENE_FILE_RAW_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
+#[derive(Debug, Clone)]
+pub struct TreeCache {
+    pub root: PathBuf,
+    pub rels: Vec<String>,
+    pub is_cut: bool,
+    pub entree_apercu: String,
+    pub built_at: Instant,
+}
+
 #[derive(Debug)]
 pub struct SceneLog {
     pub seq: u64,
@@ -36,6 +46,7 @@ pub struct SceneLog {
     pub persist_path: Option<PathBuf>,
     save_scheduled: Arc<AtomicBool>,
     pending_save: Arc<Mutex<Option<(PathBuf, u64, Vec<Value>)>>>,
+    pub tree_cache: Option<TreeCache>,
 }
 
 impl Default for SceneLog {
@@ -46,6 +57,7 @@ impl Default for SceneLog {
             persist_path: None,
             save_scheduled: Arc::new(AtomicBool::new(false)),
             pending_save: Arc::new(Mutex::new(None)),
+            tree_cache: None,
         }
     }
 }
@@ -89,6 +101,7 @@ impl SceneLog {
             persist_path: Some(path.clone()),
             save_scheduled: Arc::new(AtomicBool::new(false)),
             pending_save: Arc::new(Mutex::new(None)),
+            tree_cache: None,
         };
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
@@ -114,6 +127,72 @@ impl SceneLog {
 
     pub fn switch_project(&mut self, project_root: &Path) {
         *self = Self::load_for_project(project_root);
+    }
+
+    pub fn get_cached_tree(&self, root: &Path, ttl: Duration) -> Option<(Vec<String>, bool, String)> {
+        let c = self.tree_cache.as_ref()?;
+        if c.root == root && c.built_at.elapsed() < ttl {
+            Some((c.rels.clone(), c.is_cut, c.entree_apercu.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub fn set_cached_tree(
+        &mut self,
+        root: PathBuf,
+        rels: Vec<String>,
+        is_cut: bool,
+        entree_apercu: String,
+    ) {
+        self.tree_cache = Some(TreeCache {
+            root,
+            rels,
+            is_cut,
+            entree_apercu,
+            built_at: Instant::now(),
+        });
+    }
+
+    pub fn apply_tree_event(&mut self, ev: &Map<String, Value>) {
+        let kind = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "cmd" {
+            self.tree_cache = None;
+            return;
+        }
+        if kind != "ecrit" {
+            return;
+        }
+        let Some(cache) = self.tree_cache.as_mut() else {
+            return;
+        };
+        let chemin = ev.get("chemin").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if chemin.is_empty() || is_secret_rel_path(chemin) || classify_path_zone(chemin) != "project" {
+            return;
+        }
+        let exists = ev.get("existe").and_then(|v| v.as_bool()).unwrap_or(true);
+        let is_html = {
+            let low = chemin.to_ascii_lowercase();
+            low.ends_with(".html") || low.ends_with(".htm")
+        };
+        if exists {
+            if !cache.rels.iter().any(|r| r == chemin) {
+                if cache.rels.len() < TREE_MAX {
+                    cache.rels.push(chemin.to_string());
+                    if is_html {
+                        cache.entree_apercu = choose_preview_entry(&cache.rels);
+                    }
+                } else {
+                    cache.is_cut = true;
+                }
+            }
+        } else {
+            let before = cache.rels.len();
+            cache.rels.retain(|r| r != chemin);
+            if cache.rels.len() != before && cache.entree_apercu == chemin {
+                cache.entree_apercu = choose_preview_entry(&cache.rels);
+            }
+        }
     }
 
     fn enforce_budget(&mut self) {
@@ -170,6 +249,7 @@ impl SceneLog {
     }
 
     pub fn push(&mut self, mut ev: Map<String, Value>) {
+        self.apply_tree_event(&ev);
         self.seq += 1;
         ev.insert("seq".into(), json!(self.seq));
         ev.insert("ts".into(), json!(Utc::now().to_rfc3339()));
@@ -567,6 +647,265 @@ pub fn highlight_line(line: &str, ext: &str) -> String {
     out
 }
 
+const INTRA_TOKEN_DP_MAX: usize = 2_400;
+const INTRA_PAIR_BLOCK_MAX: usize = 40;
+
+fn tokenize_intra(s: &str) -> Vec<(&str, usize, usize)> {
+    let mut out = Vec::new();
+    let mut iter = s.char_indices().peekable();
+    let mut char_idx = 0usize;
+    let classify = |c: char| -> u8 {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            0
+        } else if c.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    while let Some(&(byte_start, first_ch)) = iter.peek() {
+        let cls = classify(first_ch);
+        let tok_char_start = char_idx;
+        let mut byte_end = byte_start;
+        while let Some(&(b, ch)) = iter.peek() {
+            if classify(ch) != cls {
+                break;
+            }
+            byte_end = b + ch.len_utf8();
+            char_idx += 1;
+            iter.next();
+        }
+        out.push((&s[byte_start..byte_end], tok_char_start, char_idx));
+    }
+    out
+}
+
+fn merge_char_ranges(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if s >= e {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out
+}
+
+/// Computes changed character-index spans `[start, end)` between a removed line and an added line.
+/// Matches `interface/scene-logique.js` (`diffIntraLigne`) while running natively in Rust.
+pub fn diff_intra_line(before: &str, after: &str) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    if before.is_empty() || after.is_empty() || before == after {
+        return (Vec::new(), Vec::new());
+    }
+    let a_chars = before.chars().count();
+    let b_chars = after.chars().count();
+    if a_chars > HIGHLIGHT_MAX_LINE || b_chars > HIGHLIGHT_MAX_LINE {
+        return (Vec::new(), Vec::new());
+    }
+    let max_len = a_chars.max(b_chars);
+    let ta = tokenize_intra(before);
+    let tb = tokenize_intra(after);
+    let (del, add) = if ta.len().saturating_mul(tb.len()) <= INTRA_TOKEN_DP_MAX {
+        let n = ta.len();
+        let m = tb.len();
+        let w = m + 1;
+        let mut dp = vec![0u16; (n + 1) * w];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * w + j] = if ta[i].0 == tb[j].0 {
+                    dp[(i + 1) * w + j + 1].saturating_add(1)
+                } else {
+                    dp[(i + 1) * w + j].max(dp[i * w + j + 1])
+                };
+            }
+        }
+        let mut del_raw = Vec::new();
+        let mut add_raw = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < n || j < m {
+            if i < n && j < m && ta[i].0 == tb[j].0 {
+                i += 1;
+                j += 1;
+            } else if i < n && (j >= m || dp[(i + 1) * w + j] >= dp[i * w + j + 1]) {
+                del_raw.push((ta[i].1, ta[i].2));
+                i += 1;
+            } else {
+                add_raw.push((tb[j].1, tb[j].2));
+                j += 1;
+            }
+        }
+        (merge_char_ranges(del_raw), merge_char_ranges(add_raw))
+    } else {
+        let ca: Vec<char> = before.chars().collect();
+        let cb: Vec<char> = after.chars().collect();
+        let mut p = 0usize;
+        while p < ca.len() && p < cb.len() && ca[p] == cb[p] {
+            p += 1;
+        }
+        let mut s = 0usize;
+        while s < ca.len() - p && s < cb.len() - p && ca[ca.len() - 1 - s] == cb[cb.len() - 1 - s] {
+            s += 1;
+        }
+        let mut del_raw = Vec::new();
+        let mut add_raw = Vec::new();
+        if p < ca.len() - s {
+            del_raw.push((p, ca.len() - s));
+        }
+        if p < cb.len() - s {
+            add_raw.push((p, cb.len() - s));
+        }
+        (del_raw, add_raw)
+    };
+
+    let del_len: usize = del.iter().map(|(s, e)| e - s).sum();
+    let add_len: usize = add.iter().map(|(s, e)| e - s).sum();
+    let common = a_chars.saturating_sub(del_len).min(b_chars.saturating_sub(add_len));
+    if common * 4 < max_len {
+        return (Vec::new(), Vec::new());
+    }
+    (del, add)
+}
+
+/// Wraps logical character ranges `[start, end)` inside syntax-highlighted HTML without breaking
+/// HTML tags or entities.
+pub fn mark_html_ranges(html: &str, ranges: &[(usize, usize)], cls: &str) -> String {
+    if html.is_empty() || ranges.is_empty() || cls.is_empty() {
+        return html.to_string();
+    }
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len() + ranges.len() * (cls.len() + 24));
+    let mut i = 0usize;
+    let mut pos = 0usize;
+    let mut r_idx = 0usize;
+    let mut in_mark = false;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let Some(rel_end) = html[i..].find('>') else {
+                out.push_str(&html[i..]);
+                break;
+            };
+            let end_tag = i + rel_end;
+            let was_marked = in_mark;
+            if was_marked {
+                out.push_str("</span>");
+                in_mark = false;
+            }
+            out.push_str(&html[i..=end_tag]);
+            i = end_tag + 1;
+            if was_marked && r_idx < ranges.len() && pos >= ranges[r_idx].0 && pos < ranges[r_idx].1 {
+                out.push_str("<span class=\"");
+                out.push_str(cls);
+                out.push_str("\">");
+                in_mark = true;
+            }
+            continue;
+        }
+        while r_idx < ranges.len() && pos >= ranges[r_idx].1 {
+            if in_mark {
+                out.push_str("</span>");
+                in_mark = false;
+            }
+            r_idx += 1;
+        }
+        let active = r_idx < ranges.len() && pos >= ranges[r_idx].0 && pos < ranges[r_idx].1;
+        if active && !in_mark {
+            out.push_str("<span class=\"");
+            out.push_str(cls);
+            out.push_str("\">");
+            in_mark = true;
+        } else if !active && in_mark {
+            out.push_str("</span>");
+            in_mark = false;
+        }
+
+        if bytes[i] == b'&' {
+            if let Some(rel_semi) = html[i + 1..].find(';') {
+                if rel_semi < 8 {
+                    let end_ent = i + 1 + rel_semi;
+                    out.push_str(&html[i..=end_ent]);
+                    i = end_ent + 1;
+                    pos += 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = html[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    if in_mark {
+        out.push_str("</span>");
+    }
+    out
+}
+
+fn enrich_pre_ops_intra(ops_json: &mut [Value]) {
+    let len = ops_json.len();
+    let mut i = 0usize;
+    while i < len {
+        if ops_json[i].get("t").and_then(|v| v.as_str()) != Some("-") {
+            i += 1;
+            continue;
+        }
+        let rem_start = i;
+        while i < len && ops_json[i].get("t").and_then(|v| v.as_str()) == Some("-") {
+            i += 1;
+        }
+        let rem_end = i;
+        let add_start = i;
+        while i < len && ops_json[i].get("t").and_then(|v| v.as_str()) == Some("+") {
+            i += 1;
+        }
+        let add_end = i;
+        let pairs = INTRA_PAIR_BLOCK_MAX.min(rem_end - rem_start).min(add_end - add_start);
+        for k in 0..pairs {
+            let r_idx = rem_start + k;
+            let a_idx = add_start + k;
+            let (rem_x, rem_h) = {
+                let obj = &ops_json[r_idx];
+                (
+                    obj.get("x").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    obj.get("h").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                )
+            };
+            let (add_x, add_h) = {
+                let obj = &ops_json[a_idx];
+                (
+                    obj.get("x").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    obj.get("h").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                )
+            };
+            if rem_x.is_empty() || add_x.is_empty() {
+                continue;
+            }
+            let (del_ranges, add_ranges) = diff_intra_line(&rem_x, &add_x);
+            if !del_ranges.is_empty() {
+                let marked = mark_html_ranges(&rem_h, &del_ranges, "diff-seg-del");
+                if let Some(m) = ops_json[r_idx].as_object_mut() {
+                    m.insert("hm".into(), json!(marked));
+                }
+            }
+            if !add_ranges.is_empty() {
+                let marked = mark_html_ranges(&add_h, &add_ranges, "diff-seg-add");
+                if let Some(m) = ops_json[a_idx].as_object_mut() {
+                    m.insert("hm".into(), json!(marked));
+                }
+            }
+        }
+    }
+}
+
 /// Entry page for site preview: shallowest `.html`/`.htm`, preferring `index.html`; empty if none.
 pub fn choose_preview_entry(files: &[String]) -> String {
     let mut pages: Vec<&String> = files
@@ -767,7 +1106,7 @@ pub fn pre_render_event(ev: &Value, context: usize) -> Value {
             let plus = diff.iter().filter(|o| o.kind == '+').count();
             let moins = diff.iter().filter(|o| o.kind == '-').count();
             let win = window_ops(diff, context);
-            let ops_json: Vec<Value> = win
+            let mut ops_json: Vec<Value> = win
                 .into_iter()
                 .map(|w| match w {
                     WindowOp::Skip(s) => json!({ "t": "…", "s": s }),
@@ -783,8 +1122,10 @@ pub fn pre_render_event(ev: &Value, context: usize) -> Value {
                     }
                 })
                 .collect();
+            enrich_pre_ops_intra(&mut ops_json);
 
             out.insert("ops".into(), Value::Array(ops_json));
+            out.insert("intra".into(), json!(true));
             out.insert("plus".into(), json!(plus));
             out.insert("moins".into(), json!(moins));
             out.insert("estNeuf".into(), json!(avant.is_none()));
@@ -1074,8 +1415,33 @@ mod tests {
         let pre_ops = pre["ops"].as_array().unwrap();
         let rem = pre_ops.iter().find(|o| o["t"] == "-").unwrap();
         let add = pre_ops.iter().find(|o| o["t"] == "+").unwrap();
+        assert_eq!(pre["intra"], json!(true));
         assert_eq!(rem["x"], "const speed = 16;");
         assert_eq!(add["x"], "const speed = 24;");
+        assert!(rem["hm"].as_str().unwrap().contains(r#"<span class="diff-seg-del">16</span>"#));
+        assert!(add["hm"].as_str().unwrap().contains(r#"<span class="diff-seg-add">24</span>"#));
+        assert!(!rem["h"].as_str().unwrap().contains("diff-seg-del"));
+        assert!(!add["h"].as_str().unwrap().contains("diff-seg-add"));
+    }
+
+    #[test]
+    fn diff_intra_line_and_mark_html_ranges_preserve_entities_and_utf8() {
+        let before = "const label = \"caf\u{00E9} <1>\";";
+        let after = "const label = \"caf\u{00E9} <2>\";";
+        let (del, add) = diff_intra_line(before, after);
+        assert_eq!(del.len(), 1);
+        assert_eq!(add.len(), 1);
+        let h_before = highlight_line(before, "js");
+        let h_after = highlight_line(after, "js");
+        let m_del = mark_html_ranges(&h_before, &del, "diff-seg-del");
+        let m_add = mark_html_ranges(&h_after, &add, "diff-seg-add");
+        assert!(m_del.contains(r#"<span class="diff-seg-del">1</span>"#), "got: {m_del}");
+        assert!(m_add.contains(r#"<span class="diff-seg-add">2</span>"#), "got: {m_add}");
+        assert!(m_del.contains("&lt;") && m_add.contains("&lt;"));
+
+        // Completely unrelated lines skip noisy full-line marking (< 25% common)
+        let (d_none, a_none) = diff_intra_line("alpha()", "zzzzzzzzzzzz()");
+        assert!(d_none.is_empty() && a_none.is_empty());
     }
 
     #[test]
@@ -1216,5 +1582,46 @@ mod tests {
         assert!(resolve_capture_file(&dir, "../shot_1.png").is_none());
         assert!(resolve_capture_file(&dir, "shot_1.txt").is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_tree_cache_updates_on_writes_and_invalidates_on_cmd() {
+        let root = PathBuf::from("demo-root");
+        let mut log = SceneLog::default();
+        log.set_cached_tree(
+            root.clone(),
+            vec!["src/main.rs".into(), "index.html".into()],
+            false,
+            "index.html".into(),
+        );
+        let hit = log.get_cached_tree(&root, TREE_CACHE_TTL).unwrap();
+        assert_eq!(hit.0.len(), 2);
+        assert_eq!(hit.2, "index.html");
+
+        // Adding a new project file updates cache incrementally without re-walking disk
+        let mut ev_add = Map::new();
+        ev_add.insert("type".into(), json!("ecrit"));
+        ev_add.insert("chemin".into(), json!("src/new.rs"));
+        ev_add.insert("existe".into(), json!(true));
+        log.push(ev_add);
+        let hit2 = log.get_cached_tree(&root, TREE_CACHE_TTL).unwrap();
+        assert!(hit2.0.iter().any(|p| p == "src/new.rs"));
+
+        // Deleting index.html removes it and clears entree_apercu
+        let mut ev_del = Map::new();
+        ev_del.insert("type".into(), json!("ecrit"));
+        ev_del.insert("chemin".into(), json!("index.html"));
+        ev_del.insert("existe".into(), json!(false));
+        log.push(ev_del);
+        let hit3 = log.get_cached_tree(&root, TREE_CACHE_TTL).unwrap();
+        assert!(!hit3.0.iter().any(|p| p == "index.html"));
+        assert_eq!(hit3.2, "");
+
+        // Shell commands invalidate cache cleanly
+        let mut ev_cmd = Map::new();
+        ev_cmd.insert("type".into(), json!("cmd"));
+        ev_cmd.insert("commande".into(), json!("git status"));
+        log.push(ev_cmd);
+        assert!(log.get_cached_tree(&root, TREE_CACHE_TTL).is_none());
     }
 }

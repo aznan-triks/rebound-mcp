@@ -2020,6 +2020,85 @@ function freePort() {
       topbarHysteresis && absoluteDots && stableHunks,
       JSON.stringify({ topbarHysteresis, absoluteDots, stableHunks })
     );
+
+    // 50. Studio Multi hides solo plan pill & avoids button.en-cours spinner/pointer-events collision
+    const multiHidesSoloPlanJs = /const hasPlan = !vueMultiActive && Boolean\(plan && plan\.hasPlan/.test(appJs) &&
+      /if \(vueMultiActive\)[\s\S]{0,220}majPlanStudio\(null\);/.test(appJs);
+    const multiHidesSoloPlanCss = /\.zone-studio\.vue-multi \.studio-topbar \.live-plan-wrap\s*\{\s*display:\s*none;\s*\}/.test(appCss);
+    const planActiveNoSpinner = /const hasLiveCalls = Boolean\(dernierMcp && Array\.isArray\(dernierMcp\.enCours\) && dernierMcp\.enCours\.length > 0\);/.test(appJs) &&
+      /pill\.classList\.toggle\('plan-actif', inProg && !complete && hasLiveCalls\);/.test(appJs) &&
+      !/pill\.classList\.toggle\('en-cours'/.test(appJs) &&
+      /\.live-plan-pill\.plan-actif\s*\{/.test(appCss) &&
+      !/\.live-plan-pill\.en-cours\s*\{/.test(appCss);
+    ok(
+      'Studio Multi hides solo plan pill and avoids button.en-cours spinner/pointer-events lock on idle plans',
+      multiHidesSoloPlanJs && multiHidesSoloPlanCss && planActiveNoSpinner,
+      JSON.stringify({ multiHidesSoloPlanJs, multiHidesSoloPlanCss, planActiveNoSpinner })
+    );
+
+    // 51. AI Studio turn-limit wrap-up parity with other sites (configured 25/50/... cap)
+    const contentJs51 = fs.readFileSync(path.join(ROOT, 'extensions', 'aistudio-bridge', 'content.js'), 'utf8');
+    const turnNotice50 = P.buildTurnLimitWrapUpNotice(50, 50);
+    const turnQuotaNotice = P.buildSessionQuotaWrapUpNotice(92, 90, 'turns_23_of_25');
+    const ctxQuotaNotice = P.buildSessionQuotaWrapUpNotice(92, 90, 'context_92pct');
+    const hasAutoTurnWrap = /turnLimitHit\s*&&[\s\S]{0,180}!turnLimitWrapUpSent[\s\S]{0,240}buildTurnLimitWrapUpNotice\(consecutiveAutoTurns,\s*maxTurns\)[\s\S]{0,200}submitPromptToAiStudio\(wrapNotice,\s*\[\]\)/.test(contentJs51);
+    const hasNativeFcNotice = /payloadObj\.rebound_notice\s*=\s*activeWrapNotice/.test(contentJs51);
+    const hasStateTurnOffset = /getLiveAiStudioStateMeta\(1\)/.test(contentJs51);
+    const resetsWrapOnUserTurn = /consecutiveAutoTurns\s*=\s*0;\s*sessionWrapUpSent\s*=\s*false;\s*turnLimitWrapUpSent\s*=\s*false;/.test(contentJs51);
+    ok(
+      'AI Studio auto-sends next-session wrap-up notice on configured Rebound MCP turn limit (including Native FC and turns_X_of_Y phrasing)',
+      turnNotice50.includes('TURN LIMIT REACHED (50/50)') &&
+        turnNotice50.includes('Rebound MCP turn limit') &&
+        turnNotice50.includes('[REBOUND_DONE]') &&
+        turnQuotaNotice.includes('TURN LIMIT WRAP-UP (23/25') &&
+        !turnQuotaNotice.includes('context saturation') &&
+        ctxQuotaNotice.includes('SESSION QUOTA WRAP-UP (92% >= 90%') &&
+        hasAutoTurnWrap &&
+        hasNativeFcNotice &&
+        hasStateTurnOffset &&
+        resetsWrapOnUserTurn,
+      JSON.stringify({ hasAutoTurnWrap, hasNativeFcNotice, hasStateTurnOffset, resetsWrapOnUserTurn, turnQuotaNotice: turnQuotaNotice.slice(0, 120) })
+    );
+
+    // 52. A2 Studio Solo/Multi shared editor helpers (single source of truth for stats, diff lines, and code lines)
+    const hasSharedA2 = /function appliquerStatsDiffEl\(/.test(appJs) &&
+      /function construireLigneDiffEl\(/.test(appJs) &&
+      /function construireFragmentCodeLignes\(/.test(appJs) &&
+      /const ligneCode = \(o, ext\) => construireLigneDiffEl\(o, ext, false\);/.test(appJs) &&
+      /appliquerStatsDiffEl\(refs\.edStats,\s*info\.plus,\s*info\.moins,\s*false\);/.test(appJs) &&
+      /const d = construireLigneDiffEl\(o,\s*ext,\s*true\);/.test(appJs) &&
+      (appJs.match(/construireFragmentCodeLignes\(/g) || []).length >= 5;
+    ok(
+      'Studio Solo and Multi share unified editor helpers (stats, diff lines, code line fragments)',
+      hasSharedA2,
+      JSON.stringify({ hasSharedA2 })
+    );
+
+    // 53. Option A Step 2: Rust-precomputed intra-line diff short-circuit + Multi SSE/aggregated sync
+    const hasRustIntraShortcut = /function htmlLigneDiff\(o, ext, type\)/.test(appJs) &&
+      /if \(o && o\.hm !== undefined\) return o\.hm;/.test(appJs) &&
+      /_intraDone:\s*Boolean\(e\.intra\)/.test(appJs);
+    const hasMultiSseAndSync = /function syncFluxMultiSSE\(/.test(appJs) &&
+      /new EventSource\('\.\/api\/events\?' \+ qs\.toString\(\)\)/.test(appJs) &&
+      /qs\.set\('scope', 'multi'\)/.test(appJs) &&
+      /api\('multi-sync\?' \+ construireQueryMulti\(mode\)\)/.test(appJs) &&
+      /if \(!multiSseActif\)/.test(appJs);
+    ok(
+      'Option A Step 2: Rust pre-rendered intra-line diff shortcut and Multi SSE/aggregated sync wired',
+      hasRustIntraShortcut && hasMultiSseAndSync,
+      JSON.stringify({ hasRustIntraShortcut, hasMultiSseAndSync })
+    );
+
+    // 54. Option A Step 3: Lazy-loaded native ES module for Integrate tab (zero bundler)
+    const modIntPath = path.join(ROOT, 'interface', 'modules', 'integrate.js');
+    const modIntSrc = fs.existsSync(modIntPath) ? fs.readFileSync(modIntPath, 'utf8') : '';
+    const hasLazyIntegrate = /import\('\.\/modules\/integrate\.js'\)/.test(appJs) &&
+      /export async function rendrePanneauIntegrer\(ctx\)/.test(modIntSrc);
+    ok(
+      'Option A Step 3: Integrate tab extracted into lazy-loaded native ES module (interface/modules/integrate.js)',
+      hasLazyIntegrate,
+      JSON.stringify({ hasLazyIntegrate, modLen: modIntSrc.length })
+    );
   }
 
   console.log(results.join('\n'));

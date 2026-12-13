@@ -53,7 +53,8 @@ ok('preview: shallowest index.html chosen', choisirEntree(['docs/a.html', 'web/i
   const { spawnSync } = require('child_process');
   const chkApp = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'app.js')], { encoding: 'utf8' });
   const chkScene = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'scene-logique.js')], { encoding: 'utf8' });
-  ok('interface/app.js & scene-logique.js valid JS syntax', chkApp.status === 0 && chkScene.status === 0, chkApp.stderr || chkScene.stderr);
+  const chkModInt = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'modules', 'integrate.js')], { encoding: 'utf8' });
+  ok('interface/app.js, modules/integrate.js & scene-logique.js valid JS syntax', chkApp.status === 0 && chkScene.status === 0 && chkModInt.status === 0, chkApp.stderr || chkModInt.stderr || chkScene.stderr);
 }
 console.log(res.join('\n'));
 process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);

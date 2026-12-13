@@ -935,7 +935,7 @@ function majPlanStudio(plan) {
   const fillEl = $('#live-plan-fill');
   const pop = $('#live-plan-pop');
   if (!wrap || !pill) return;
-  const hasPlan = Boolean(plan && plan.hasPlan && Number(plan.totalSteps || 0) > 0);
+  const hasPlan = !vueMultiActive && Boolean(plan && plan.hasPlan && Number(plan.totalSteps || 0) > 0);
   if (!hasPlan) {
     wrap.hidden = true;
     if (pop) pop.hidden = true;
@@ -954,7 +954,8 @@ function majPlanStudio(plan) {
   const label = nextTitle && !complete ? `${baseLbl} · ${nextTitle.slice(0, 34)}` : baseLbl;
   if (txtEl && txtEl.textContent !== label) txtEl.textContent = label;
   if (fillEl) fillEl.style.width = `${pct}%`;
-  pill.classList.toggle('en-cours', inProg && !complete);
+  const hasLiveCalls = Boolean(dernierMcp && Array.isArray(dernierMcp.enCours) && dernierMcp.enCours.length > 0);
+  pill.classList.toggle('plan-actif', inProg && !complete && hasLiveCalls);
   pill.classList.toggle('complet', complete);
   const goals = Array.isArray(plan.goals) ? plan.goals.filter(Boolean) : [];
   pill.title = goals.length ? `${goals[0]} (${done}/${total})` : `${baseLbl} (${pct}%)`;
@@ -1378,6 +1379,7 @@ function ouvrirOnglet(nom, memoriserChoix = true) {
     if (typeof appliquerGeometrieMulti === 'function') requestAnimationFrame(appliquerGeometrieMulti);
     if (typeof sonderMultiMaintenant === 'function') sonderMultiMaintenant();
   }
+  if (typeof syncFluxMultiSSE === 'function') syncFluxMultiSSE();
 }
 for (const b of document.querySelectorAll('[data-onglet]')) b.addEventListener('click', () => ouvrirOnglet(b.dataset.onglet));
 for (const b of document.querySelectorAll('[data-aller]')) b.addEventListener('click', () => ouvrirOnglet(b.dataset.aller));
@@ -1881,7 +1883,7 @@ if ($('#apercu-recharger')) $('#apercu-recharger').addEventListener('click', () 
 $('#mode-diff').addEventListener('click', () => { modeEditeur = 'diff'; localStorage.setItem('studio_mode', 'diff'); majDispositionStudio(); sauverPrefs({ editorMode: 'diff' }); if (fichierAffiche) afficherFichierEditeur(fichierAffiche, false); });
 $('#mode-code').addEventListener('click', () => { modeEditeur = 'code'; localStorage.setItem('studio_mode', 'code'); majDispositionStudio(); sauverPrefs({ editorMode: 'code' }); if (fichierAffiche) afficherFichierEditeur(fichierAffiche, false); });
 
-// Shared Studio Solo/Multi helpers (A2: single source of truth for editor badge & hunk collection)
+// Shared Studio Solo/Multi helpers (A2: single source of truth for editor badge, stats, hunks, diff & code lines)
 const ED_MODE_BADGE_MAP = {
   r: ['badge-lu', 'ui.studio.badge_read'],
   m: ['badge-m', 'ui.studio.badge_edit'],
@@ -1898,6 +1900,87 @@ function appliquerBadgeModeEditeur(el, etat) {
   } else {
     el.hidden = true;
   }
+}
+function appliquerStatsDiffEl(el, plus, moins, animer = false) {
+  if (!el) return;
+  if (!plus && !moins) {
+    el.hidden = true;
+    if (animer) el.dataset.sig = '';
+    return;
+  }
+  el.hidden = false;
+  el.innerHTML = `<span class="diff-plus">+${plus}</span><span class="diff-moins">−${moins}</span>`;
+  if (animer) {
+    const sig = `${plus}:${moins}`;
+    if (el.dataset.sig !== sig) {
+      el.dataset.sig = sig;
+      pulseElement(el, 'stats-pop', 340);
+    }
+  }
+}
+function htmlLigneDiff(o, ext, type) {
+  if (o && o.hm !== undefined) return o.hm;
+  const baseHtml = o && o.h !== undefined ? o.h : surligner(opText(o), ext);
+  if (type === '+' && o && o._addRanges) return marquerPlagesHtml(baseHtml, o._addRanges, 'diff-seg-add');
+  if (type === '-' && o && o._delRanges) return marquerPlagesHtml(baseHtml, o._delRanges, 'diff-seg-del');
+  return baseHtml;
+}
+function construireLigneDiffEl(o, ext, inclureAjoutHtml = true) {
+  const type = opType(o);
+  const d = document.createElement('div');
+  if (type === '…' || type === 'saut') {
+    d.className = 'l saut';
+    d.dataset.n = '';
+    d.textContent = t('ui.studio.skipped_lines', { count: o.saute ?? o.s ?? 0 });
+    return d;
+  }
+  d.className = 'l' + (type === '+' ? ' plus' : type === '-' ? ' moins' : '');
+  d.dataset.n = type === '-' ? '−' : (o.n ?? '');
+  if (type !== '+' || inclureAjoutHtml) {
+    d.innerHTML = htmlLigneDiff(o, ext, type);
+  }
+  return d;
+}
+function construireFragmentCodeLignes(opts) {
+  const frag = document.createDocumentFragment();
+  let premiereLue = null;
+  const debut = Number(opts.debut) || 0;
+  const fin = Number(opts.fin) || (debut ? debut + 25 : 0);
+  const marquerToutLu = !!opts.marquerToutLu;
+  const marquerMax = Number(opts.marquerMax) || Infinity;
+  const differeLecture = !!opts.differeLecture;
+  if (Array.isArray(opts.lignesHtml)) {
+    const baseNum = opts.baseNum || 1;
+    const startIdx = Math.max(0, Number(opts.startIdx) || 0);
+    const endIdx = Math.min(opts.lignesHtml.length, Number(opts.endIdx) || opts.lignesHtml.length);
+    for (let i = startIdx; i < endIdx; i++) {
+      const num = baseNum + i;
+      const d = document.createElement('div');
+      const estLue = marquerToutLu ? (i < marquerMax) : (debut > 0 && num >= debut && num <= fin);
+      d.className = 'l' + (estLue && !differeLecture ? ' ligne-lue' : '');
+      if (estLue && differeLecture) d.dataset.aLire = '1';
+      d.dataset.n = num;
+      d.innerHTML = opts.lignesHtml[i];
+      if (estLue && !premiereLue) premiereLue = d;
+      frag.append(d);
+    }
+  } else {
+    const texte = opts.texte || '';
+    const lignesBrutes = texte === '' ? [] : texte.split('\n');
+    const maxL = Math.min(lignesBrutes.length, Number(opts.maxLines) || lignesBrutes.length);
+    for (let i = 0; i < maxL; i++) {
+      const num = i + 1;
+      const d = document.createElement('div');
+      const estLue = marquerToutLu ? (i < marquerMax) : (debut > 0 && num >= debut && num <= fin);
+      d.className = 'l' + (estLue && !differeLecture ? ' ligne-lue' : '');
+      if (estLue && differeLecture) d.dataset.aLire = '1';
+      d.dataset.n = num;
+      d.innerHTML = surligner(lignesBrutes[i], opts.ext || '');
+      if (estLue && !premiereLue) premiereLue = d;
+      frag.append(d);
+    }
+  }
+  return { frag, premiereLue };
 }
 function collecterHunksEditeur(codeEl) {
   if (!codeEl) return [];
@@ -3338,27 +3421,9 @@ function majOngletsEditeur() {
   }
 }
 
-const ligneCode = (o, ext) => {
-  const type = opType(o);
-  const d = document.createElement('div'); d.className = 'l' + (type === '+' ? ' plus' : type === '-' ? ' moins' : (type === '…' || type === 'saut') ? ' saut' : '');
-  d.dataset.n = type === '-' ? '−' : (type === '…' || type === 'saut') ? '' : (o.n ?? '');
-  if (type === '…' || type === 'saut') d.textContent = t('ui.studio.skipped_lines', { count: o.saute ?? o.s ?? 0 });
-  else if (type !== '+') {
-    const baseHtml = o.h !== undefined ? o.h : surligner(opText(o), ext);
-    d.innerHTML = (type === '-' && o._delRanges) ? marquerPlagesHtml(baseHtml, o._delRanges, 'diff-seg-del') : baseHtml;
-  }
-  return d;
-};
+const ligneCode = (o, ext) => construireLigneDiffEl(o, ext, false);
 function majStatsDiff(plus, moins) {
-  const st = $('#ed-stats');
-  if (!plus && !moins) { st.hidden = true; st.dataset.sig = ''; return; }
-  st.hidden = false;
-  const sig = `${plus}:${moins}`;
-  st.innerHTML = `<span class="diff-plus">+${plus}</span><span class="diff-moins">−${moins}</span>`;
-  if (st.dataset.sig !== sig) {
-    st.dataset.sig = sig;
-    pulseElement(st, 'stats-pop', 340);
-  }
+  appliquerStatsDiffEl($('#ed-stats'), plus, moins, true);
 }
 const SCENE_CHUNK_LINES = 300;
 function formaterTailleOctets(n) {
@@ -3572,38 +3637,35 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
     const debutLu = Number(e.debut) || 0;
     const finLu = Number(e.fin) || (debutLu ? debutLu + 25 : 0);
     const marquerToutLu = pourLecture && debutLu === 0;
-    let premiereLue = null;
     const frag = document.createDocumentFragment();
+    let premiereLue = null;
     if (Array.isArray(e.lignesHtml)) {
-      const baseNum = e.winDebut || 1;
       if (e.hasPrev) frag.append(creerBarreChunk(e, 'prev'));
-      for (let idx = 0; idx < e.lignesHtml.length; idx++) {
-        const num = baseNum + idx;
-        const d = document.createElement('div');
-        const estLue = marquerToutLu ? (idx < 160) : (debutLu > 0 && num >= debutLu && num <= finLu);
-        d.className = 'l' + (estLue && !differeLecture ? ' ligne-lue' : '');
-        if (estLue && differeLecture) d.dataset.aLire = '1';
-        d.dataset.n = num;
-        d.innerHTML = e.lignesHtml[idx];
-        if (estLue && !premiereLue) premiereLue = d;
-        frag.append(d);
-      }
+      const built = construireFragmentCodeLignes({
+        lignesHtml: e.lignesHtml,
+        baseNum: e.winDebut || 1,
+        debut: debutLu,
+        fin: finLu,
+        marquerToutLu,
+        marquerMax: 160,
+        differeLecture,
+      });
+      premiereLue = built.premiereLue;
+      frag.append(built.frag);
       if (e.hasMore) frag.append(creerBarreChunk(e, 'next'));
     } else {
-      const texte = e.existe ? (e.apres ?? '') : (e.avant ?? '');
-      const lignesBrutes = texte === '' ? [] : texte.split('\n');
-      const maxL = Math.min(lignesBrutes.length, 2000);
-      for (let idx = 0; idx < maxL; idx++) {
-        const num = idx + 1;
-        const d = document.createElement('div');
-        const estLue = marquerToutLu ? (idx < 160) : (debutLu > 0 && num >= debutLu && num <= finLu);
-        d.className = 'l' + (estLue && !differeLecture ? ' ligne-lue' : '');
-        if (estLue && differeLecture) d.dataset.aLire = '1';
-        d.dataset.n = num;
-        d.innerHTML = surligner(lignesBrutes[idx], ext);
-        if (estLue && !premiereLue) premiereLue = d;
-        frag.append(d);
-      }
+      const built = construireFragmentCodeLignes({
+        texte: e.existe ? (e.apres ?? '') : (e.avant ?? ''),
+        ext,
+        maxLines: 2000,
+        debut: debutLu,
+        fin: finLu,
+        marquerToutLu,
+        marquerMax: 160,
+        differeLecture,
+      });
+      premiereLue = built.premiereLue;
+      frag.append(built.frag);
     }
     code.replaceChildren(frag);
     $('#reperes').replaceChildren();
@@ -3639,8 +3701,7 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
   if (vite) {
     if (animer) retirees.forEach(l => l.remove());
     ajouts.forEach(l => {
-      const baseHtml = l.o.h !== undefined ? l.o.h : surligner(l.text, ext);
-      l.el.innerHTML = l.o._addRanges ? marquerPlagesHtml(baseHtml, l.o._addRanges, 'diff-seg-add') : baseHtml;
+      l.el.innerHTML = htmlLigneDiff(l.o, ext, '+');
     });
     const visibles = [...code.children];
     poserReperes(visibles.map(el => el.classList.contains('plus') ? '+' : el.classList.contains('moins') ? '-' : ' '), visibles);
@@ -3685,8 +3746,7 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
     for (let idx = 0; idx < ajouts.length; idx++) {
       const { o, text, el } = ajouts[idx];
       if (fichierAffiche !== e) { curseur.remove(); el.classList.remove('ligne-active'); return; }
-      const baseHtml = o.h !== undefined ? o.h : surligner(text, ext);
-      const htmlLigne = o._addRanges ? marquerPlagesHtml(baseHtml, o._addRanges, 'diff-seg-add') : baseHtml;
+      const htmlLigne = htmlLigneDiff(o, ext, '+');
       if (performance.now() - animStart > duree + 160 || attente.length >= RATTRAPAGE) {
         const restant = ajouts.length - idx;
         const parFrame = Math.max(3, Math.ceil(restant / 4));
@@ -3696,8 +3756,7 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
           for (let j = k; j < finLot; j++) {
             const it = ajouts[j];
             it.el.classList.remove('a-ecrire');
-            const bHtml = it.o.h !== undefined ? it.o.h : surligner(it.text, ext);
-            it.el.innerHTML = it.o._addRanges ? marquerPlagesHtml(bHtml, it.o._addRanges, 'diff-seg-add') : bHtml;
+            it.el.innerHTML = htmlLigneDiff(it.o, ext, '+');
             it.el.classList.remove('ligne-active');
             doneLines++;
           }
@@ -3905,6 +3964,7 @@ function construireEntreeEcrit(e) {
     existe: e.existe, erreur: e.erreur,
     changeId: e.changeId || 0, sessionId: e.sessionId || '',
     plus, moins,
+    _intraDone: Boolean(e.intra),
     etat: !e.existe ? 'd' : estNeuf ? 'n' : 'm',
   };
 }
@@ -5211,14 +5271,17 @@ function majVueMultiUI(forceRender = false) {
     brancherResizeMulti();
     arreterReflexion(false);
     effacerCurseurs();
+    majPlanStudio(null);
     if (changed || forceRender) rendreGrilleMulti(true);
     appliquerGeometrieMulti();
     majStatutGlobalMulti();
   } else if (changed) {
     for (const [p, refs] of multiTileEls.entries()) cacherCurseurTuile(refs, multiStates.get(p));
     majStatutLive(false, [], '');
+    majPlanStudio(dernierMcp ? dernierMcp.plan : null);
   }
   if (typeof majModeIdeUI === 'function') majModeIdeUI();
+  if (typeof syncFluxMultiSSE === 'function') syncFluxMultiSSE();
 }
 
 function basculerVueMulti(oui) {
@@ -5274,7 +5337,8 @@ function majMultiInstances(insts) {
     multiStates.get(dernierMcp.port).mcp = dernierMcp;
   }
   majVueMultiUI(prevSig !== nextSig);
-  if (vueMultiActive && prevSig !== nextSig) sonderMultiMaintenant();
+  if (typeof syncFluxMultiSSE === 'function') syncFluxMultiSSE(prevSig !== nextSig);
+  if (vueMultiActive && prevSig !== nextSig && !multiSseActif) sonderMultiMaintenant();
 }
 
 function ingererSceneMulti(st, s) {
@@ -5700,8 +5764,7 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
         ajouts.push({ o, text, el: d });
         if (!premier) premier = d;
       } else {
-        const baseHtml = o.h !== undefined ? o.h : surligner(text, ext);
-        d.innerHTML = (tp === '-' && o._delRanges) ? marquerPlagesHtml(baseHtml, o._delRanges, 'diff-seg-del') : baseHtml;
+        d.innerHTML = htmlLigneDiff(o, ext, tp);
         if (tp === '-') {
           retirees.push(d);
           if (!premier) premier = d;
@@ -5754,8 +5817,7 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
       }
       const { o, text, el } = ajouts[idx];
       if (st.codeRenderToken !== token || !vueMultiActive) { caret.remove(); el.classList.remove('ligne-active'); return; }
-      const baseHtml = o.h !== undefined ? o.h : surligner(text, ext);
-      const htmlLigne = o._addRanges ? marquerPlagesHtml(baseHtml, o._addRanges, 'diff-seg-add') : baseHtml;
+      const htmlLigne = htmlLigneDiff(o, ext, '+');
       if (performance.now() - animStart > duree + 160 || st.animQueue.length >= 6) {
         const restant = ajouts.length - idx;
         const parFrame = Math.max(3, Math.ceil(restant / 3));
@@ -5765,8 +5827,7 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
           for (let j = k; j < finLot; j++) {
             const it = ajouts[j];
             it.el.classList.remove('a-ecrire');
-            const bHtml = it.o.h !== undefined ? it.o.h : surligner(it.text, ext);
-            it.el.innerHTML = it.o._addRanges ? marquerPlagesHtml(bHtml, it.o._addRanges, 'diff-seg-add') : bHtml;
+            it.el.innerHTML = htmlLigneDiff(it.o, ext, '+');
             it.el.classList.remove('ligne-active');
           }
           const dernierEl = ajouts[finLot - 1].el;
@@ -6856,14 +6917,7 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
   if (refs.edTitle) { refs.edTitle.textContent = info.chemin; refs.edTitle.title = info.chemin; }
   if (refs.bCopyPath) refs.bCopyPath.disabled = !info.chemin;
   if (refs.bOpenOs) refs.bOpenOs.disabled = !info.chemin || !info.existe;
-  if (refs.edStats) {
-    if (info.plus || info.moins) {
-      refs.edStats.hidden = false;
-      refs.edStats.innerHTML = `<span class="diff-plus">+${info.plus}</span><span class="diff-moins">−${info.moins}</span>`;
-    } else {
-      refs.edStats.hidden = true;
-    }
-  }
+  appliquerStatsDiffEl(refs.edStats, info.plus, info.moins, false);
   if (refs.bUndo) refs.bUndo.hidden = !info.changeId;
   if (refs.bCopyCode) refs.bCopyCode.disabled = info.avant === null && info.apres === null && !info.ops && !info.lignesHtml && (!info.existe || !!info.raison);
 
@@ -6903,21 +6957,8 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
     const slice = info.ops.slice(startIdx, startIdx + MULTI_LINES_MAX);
     for (const o of slice) {
       const tp = opType(o);
-      const d = document.createElement('div');
-      if (tp === '…' || tp === 'saut') {
-        d.className = 'l saut';
-        d.textContent = t('ui.studio.skipped_lines', { count: o.saute ?? o.s ?? 0 });
-      } else {
-        d.className = 'l' + (tp === '+' ? ' plus' : tp === '-' ? ' moins' : '');
-        d.dataset.n = tp === '-' ? '−' : (o.n || '');
-        const baseHtml = o.h !== undefined ? o.h : surligner(opText(o), ext);
-        d.innerHTML = tp === '+' && o._addRanges
-          ? marquerPlagesHtml(baseHtml, o._addRanges, 'diff-seg-add')
-          : tp === '-' && o._delRanges
-            ? marquerPlagesHtml(baseHtml, o._delRanges, 'diff-seg-del')
-            : baseHtml;
-        if (!scrollTarget && (tp === '+' || tp === '-')) scrollTarget = d;
-      }
+      const d = construireLigneDiffEl(o, ext, true);
+      if (!scrollTarget && (tp === '+' || tp === '-')) scrollTarget = d;
       frag.append(d);
     }
   } else if (!wantDiff && Array.isArray(info.ops) && info.ops.length && !info.lignesHtml && info.apres === null) {
@@ -6937,17 +6978,18 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
     const relDebut = inWin ? (debut - baseNum) : 0;
     const startIdx = relDebut > 10 ? Math.min(Math.max(0, info.lignesHtml.length - 1), relDebut - 8) : 0;
     const endIdx = Math.min(info.lignesHtml.length, startIdx + MULTI_LINES_MAX);
-    for (let i = startIdx; i < endIdx; i++) {
-      const num = baseNum + i;
-      const d = document.createElement('div');
-      const estLue = marquerToutLu || (debut > 0 && num >= debut && num <= fin);
-      d.className = 'l' + (estLue && !differeLecture ? ' ligne-lue' : '');
-      if (estLue && differeLecture) d.dataset.aLire = '1';
-      d.dataset.n = num;
-      d.innerHTML = info.lignesHtml[i];
-      if (estLue && !scrollTarget) scrollTarget = d;
-      frag.append(d);
-    }
+    const built = construireFragmentCodeLignes({
+      lignesHtml: info.lignesHtml,
+      baseNum,
+      startIdx,
+      endIdx,
+      debut,
+      fin,
+      marquerToutLu,
+      differeLecture,
+    });
+    scrollTarget = built.premiereLue;
+    frag.append(built.frag);
   } else {
     const txt = info.existe ? (info.apres ?? '') : (info.avant ?? '');
     if (!txt) {
@@ -6979,22 +7021,20 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
       majPinTuileMulti(refs, st);
       return;
     }
-    const lines = txt.split('\n');
-    const maxL = Math.min(lines.length, MULTI_LINES_MAX);
     const debut = Number(info.debut) || 0;
     const fin = Number(info.fin) || (debut ? debut + 25 : 0);
     const marquerToutLu = pourLecture && debut === 0;
-    for (let i = 0; i < maxL; i++) {
-      const num = i + 1;
-      const d = document.createElement('div');
-      const estLue = marquerToutLu || (debut > 0 && num >= debut && num <= fin);
-      d.className = 'l' + (estLue && !differeLecture ? ' ligne-lue' : '');
-      if (estLue && differeLecture) d.dataset.aLire = '1';
-      d.dataset.n = num;
-      d.innerHTML = surligner(lines[i], ext);
-      if (estLue && !scrollTarget) scrollTarget = d;
-      frag.append(d);
-    }
+    const built = construireFragmentCodeLignes({
+      texte: txt,
+      ext,
+      maxLines: MULTI_LINES_MAX,
+      debut,
+      fin,
+      marquerToutLu,
+      differeLecture,
+    });
+    scrollTarget = built.premiereLue;
+    frag.append(built.frag);
   }
   if (scrollTarget && !differeLecture) scrollTarget.classList.add('multi-line-active');
   code.replaceChildren(refs.codePin, frag);
@@ -7370,45 +7410,170 @@ function rendreGrilleMulti(forceAll = false) {
   appliquerGeometrieMulti();
 }
 
+let multiSseSource = null;
+let multiSseKey = '';
+let multiSseActif = false;
+
+function fermerFluxMultiSSE() {
+  if (multiSseSource) {
+    try { multiSseSource.close(); } catch {}
+    multiSseSource = null;
+  }
+  multiSseKey = '';
+  multiSseActif = false;
+}
+
+function construireQueryMulti(mode) {
+  const qs = new URLSearchParams();
+  qs.set('mode', mode);
+  if (mode === 'activity') {
+    if (instancePort) qs.set('exclude', String(instancePort));
+    return qs.toString();
+  }
+  const seqs = [];
+  const trees = [];
+  for (const inst of instancesConnues) {
+    const st = obtenirEtatMulti(inst);
+    seqs.push(`${inst.port}:${st.seq || 0}`);
+    if (!st.treeLoaded) trees.push(String(inst.port));
+  }
+  if (seqs.length) qs.set('seqs', seqs.join(','));
+  if (trees.length) qs.set('trees', trees.join(','));
+  return qs.toString();
+}
+
+function appliquerPayloadMulti(data) {
+  if (!data || !data.ok) return false;
+  if (data.mode === 'activity') {
+    const activeNames = Array.isArray(data.active)
+      ? data.active.map(a => nomDossier(a.dossier)).filter(Boolean)
+      : [];
+    const dot = $('#studio-multi-dot');
+    const btn = $('#studio-vue-multi');
+    if (dot) dot.hidden = activeNames.length === 0;
+    if (btn) btn.title = activeNames.length ? t('ui.studio.multi_other_active', { projects: activeNames.join(', ') }) : '';
+    return activeNames.length > 0;
+  }
+  let anyActive = !!data.active;
+  const items = Array.isArray(data.items) ? data.items : [];
+  for (const item of items) {
+    const inst = instancesConnues.find(i => i.port === item.port) || {
+      port: item.port,
+      dossier: item.dossier || '',
+      sandbox: !!item.sandbox,
+    };
+    const st = obtenirEtatMulti(inst);
+    if (item.mcp) {
+      st.mcp = item.mcp;
+      if (Array.isArray(st.mcp.enCours) && st.mcp.enCours.length > 0) {
+        st.lastEventTs = Date.now();
+        anyActive = true;
+      }
+    }
+    if (item.scene) {
+      if (ingererSceneMulti(st, item.scene)) anyActive = true;
+    }
+  }
+  if (vueMultiActive) {
+    rendreGrilleMulti(false);
+    majStatutGlobalMulti();
+  }
+  return anyActive;
+}
+
+function syncFluxMultiSSE(forceReconnect = false) {
+  const canStream = typeof EventSource === 'function'
+    && !document.hidden
+    && ongletActuel === 'studio'
+    && instancesConnues.length >= 2
+    && Boolean(JETON);
+  if (!canStream) {
+    fermerFluxMultiSSE();
+    return;
+  }
+  const mode = vueMultiActive ? 'full' : 'activity';
+  const portsSig = instancesConnues.map(i => i.port).sort((a, b) => a - b).join(',');
+  const nextKey = `${mode}|${portsSig}|${mode === 'activity' ? instancePort : ''}`;
+  if (!forceReconnect && multiSseSource && multiSseKey === nextKey && multiSseSource.readyState !== 2) {
+    return;
+  }
+  fermerFluxMultiSSE();
+  const qs = new URLSearchParams(construireQueryMulti(mode));
+  qs.set('scope', 'multi');
+  qs.set('t', JETON);
+  try {
+    const es = new EventSource('./api/events?' + qs.toString());
+    multiSseSource = es;
+    multiSseKey = nextKey;
+    es.onopen = () => {
+      if (multiSseSource === es) multiSseActif = true;
+    };
+    es.addEventListener('multi', ev => {
+      if (multiSseSource !== es) return;
+      multiSseActif = true;
+      try {
+        const parsed = JSON.parse(ev.data);
+        appliquerPayloadMulti(parsed);
+      } catch {}
+    });
+    es.onerror = () => {
+      if (multiSseSource !== es) return;
+      multiSseActif = false;
+      if (es.readyState === 2) {
+        multiSseSource = null;
+        multiSseKey = '';
+      }
+    };
+  } catch {
+    fermerFluxMultiSSE();
+  }
+}
+
 async function sonderMultiMaintenant() {
   if (multiSondeEnCours || document.hidden || instancesConnues.length < 2) return false;
   multiSondeEnCours = true;
   let anyActive = false;
   try {
-    if (vueMultiActive) {
-      await Promise.allSettled(instancesConnues.map(async inst => {
-        const st = obtenirEtatMulti(inst);
-        const [mcpRes, sceneRes] = await Promise.allSettled([
-          api(`mcp?port=${inst.port}&lite=1`),
-          api(`scene?port=${inst.port}&depuis=${st.seq}&pre=1&arbre=${st.treeLoaded ? 0 : 1}`)
-        ]);
-        if (mcpRes.status === 'fulfilled' && mcpRes.value) {
-          st.mcp = mcpRes.value;
-          if (Array.isArray(st.mcp.enCours) && st.mcp.enCours.length > 0) {
-            st.lastEventTs = Date.now();
-            anyActive = true;
+    const mode = vueMultiActive ? 'full' : (ongletActuel === 'studio' ? 'activity' : '');
+    if (!mode) return false;
+    try {
+      const data = await api('multi-sync?' + construireQueryMulti(mode));
+      anyActive = appliquerPayloadMulti(data);
+    } catch {
+      if (mode === 'full') {
+        await Promise.allSettled(instancesConnues.map(async inst => {
+          const st = obtenirEtatMulti(inst);
+          const [mcpRes, sceneRes] = await Promise.allSettled([
+            api(`mcp?port=${inst.port}&lite=1`),
+            api(`scene?port=${inst.port}&depuis=${st.seq}&pre=1&arbre=${st.treeLoaded ? 0 : 1}`)
+          ]);
+          if (mcpRes.status === 'fulfilled' && mcpRes.value) {
+            st.mcp = mcpRes.value;
+            if (Array.isArray(st.mcp.enCours) && st.mcp.enCours.length > 0) {
+              st.lastEventTs = Date.now();
+              anyActive = true;
+            }
           }
-        }
-        if (sceneRes.status === 'fulfilled' && sceneRes.value) {
-          if (ingererSceneMulti(st, sceneRes.value)) anyActive = true;
-        }
-      }));
-      rendreGrilleMulti(false);
-      majStatutGlobalMulti();
-    } else if (ongletActuel === 'studio') {
-      // Solo mode with 2+ instances: lightweight check on background instances for the alert dot
-      const others = instancesConnues.filter(i => i.port !== instancePort);
-      const activeNames = [];
-      await Promise.allSettled(others.map(async inst => {
-        const m = await api(`mcp?port=${inst.port}&lite=1`);
-        if (m && Array.isArray(m.enCours) && m.enCours.length > 0) {
-          activeNames.push(nomDossier(inst.dossier));
-        }
-      }));
-      const dot = $('#studio-multi-dot');
-      const btn = $('#studio-vue-multi');
-      if (dot) dot.hidden = activeNames.length === 0;
-      if (btn) btn.title = activeNames.length ? t('ui.studio.multi_other_active', { projects: activeNames.join(', ') }) : '';
+          if (sceneRes.status === 'fulfilled' && sceneRes.value) {
+            if (ingererSceneMulti(st, sceneRes.value)) anyActive = true;
+          }
+        }));
+        rendreGrilleMulti(false);
+        majStatutGlobalMulti();
+      } else {
+        const others = instancesConnues.filter(i => i.port !== instancePort);
+        const activeNames = [];
+        await Promise.allSettled(others.map(async inst => {
+          const m = await api(`mcp?port=${inst.port}&lite=1`);
+          if (m && Array.isArray(m.enCours) && m.enCours.length > 0) {
+            activeNames.push(nomDossier(inst.dossier));
+          }
+        }));
+        const dot = $('#studio-multi-dot');
+        const btn = $('#studio-vue-multi');
+        if (dot) dot.hidden = activeNames.length === 0;
+        if (btn) btn.title = activeNames.length ? t('ui.studio.multi_other_active', { projects: activeNames.join(', ') }) : '';
+      }
     }
   } finally {
     multiSondeEnCours = false;
@@ -10774,1203 +10939,15 @@ async function rollbackMiseAJour(btn) {
   }));
 }
 
-let integrerCatActive = 0;
-let integrerMcpTab = 0;
-let integrerFmtTab = 0;
-let integrerSrvTab = 0;
-const integrerBuilderState = {
-  mode: 'single',
-  widget: 'studio',
-  modules: ['kpis', 'activity', 'terminal'],
-  project: '',
-  chrome: 'none',
-  bg: 'theme',
-  theme: '',
-  density: 'compact',
-  readonly: true,
-  autoResize: true,
-  group: '',
-  tokenMode: 'ro',
-  size: 'card',
-};
-
-const INTEGRER_WIDGET_DEFS = [
-  { id: 'studio', key: 'ui.integrate.w_studio' },
-  { id: 'editor', key: 'ui.integrate.w_editor' },
-  { id: 'terminal', key: 'ui.integrate.w_terminal' },
-  { id: 'tree', key: 'ui.integrate.w_tree' },
-  { id: 'preview', key: 'ui.integrate.w_preview' },
-  { id: 'activity', key: 'ui.integrate.w_activity' },
-  { id: 'changes', key: 'ui.integrate.w_changes' },
-  { id: 'live-strip', key: 'ui.integrate.w_live_strip' },
-  { id: 'projects', key: 'ui.integrate.w_projects' },
-  { id: 'kpis', key: 'ui.integrate.w_kpis' },
-  { id: 'permissions', key: 'ui.integrate.w_permissions' },
-  { id: 'calls', key: 'ui.integrate.w_calls' },
-  { id: 'multi', key: 'ui.integrate.w_multi' },
-  { id: 'doctor', key: 'ui.integrate.w_doctor' },
-  { id: 'full', key: 'ui.integrate.w_full' },
-];
-
-const INTEGRER_COMPOSABLE = [
-  'live-strip', 'kpis', 'projects', 'editor', 'tree', 'terminal',
-  'preview', 'activity', 'changes', 'permissions', 'calls',
-];
-
-const INTEGRER_SIZE_PRESETS = {
-  card: { w: '360px', h: '420px' },
-  sidebar: { w: '320px', h: '640px' },
-  portrait: { w: '390px', h: '700px' },
-  wide: { w: '100%', h: '520px' },
-  banner: { w: '100%', h: '64px' },
-};
-
+// ---- Integrate tab (lazy-loaded native ES module: interface/modules/integrate.js) ----
+let _integrerModPromise = null;
 async function rendrePanneauIntegrer() {
-  const cont = $('#integrer-blocs');
-  if (!cont) return;
-  let snips = null;
-  try { snips = await api('snippets' + (instancePort ? '?port=' + instancePort : '')); }
-  catch {
-    const u = (dernierMcp && dernierMcp.lien) || '';
-    const s = (dernierMcp && dernierMcp.lienSse) || '';
-    const base = location.origin;
-    snips = {
-      mcpUrl: u,
-      sseUrl: s,
-      claudeDesktop: u ? JSON.stringify({ mcpServers: { 'rebound-mcp': { type: 'http', url: u } } }, null, 2) : '',
-      vscode: u ? JSON.stringify({ servers: { 'rebound-mcp': { type: 'http', url: u } } }, null, 2) : '',
-      uiPort: Number(location.port || 9490),
-      uiConfiguredPort: 0,
-      uiHost: '127.0.0.1',
-      uiBaseUrl: base,
-      readOnlyToken: '',
-      hasReadOnlyToken: false,
-      embedOrigins: '',
-      corsOrigins: '',
-      allowedHosts: '',
-      embedScriptUrl: `${base}/embed.js`,
-      summaryUrl: `${base}/api/widgets/summary`,
-      eventsUrl: `${base}/api/events`,
-      projects: [],
-    };
-  }
-
-  const copyText = async (txt, btn) => {
-    if (!txt) return;
-    try { await navigator.clipboard.writeText(txt); animerCopie(btn); toast(t('ui.session.connect_copied')); }
-    catch { toast(t('ui.studio.copy_failed'), true); }
-  };
-
-  const catRow = Object.assign(document.createElement('div'), { className: 'integrer-cat-tabs', role: 'tablist' });
-  const catBody = document.createElement('div');
-  const activeProjDir = (dernierMcp && dernierMcp.enMarche && dernierMcp.dossier) ? dernierMcp.dossier : '';
-  let projBanner = null;
-  if (activeProjDir) {
-    projBanner = Object.assign(document.createElement('div'), { className: 'integrer-proj-banner', title: activeProjDir });
-    projBanner.append(
-      creerIconeProjet(activeProjDir, 'integrer-proj-ico', 18),
-      Object.assign(document.createElement('strong'), { textContent: nomDossier(activeProjDir) }),
-      Object.assign(document.createElement('span'), { className: 'doux', textContent: dernierMcp.port ? `:${dernierMcp.port}` : '' })
-    );
-  }
-  const catDefs = [
-    t('ui.integrate.cat_mcp'),
-    t('ui.integrate.tab_aistudio'),
-    t('ui.integrate.cat_widgets'),
-    t('ui.integrate.cat_servers'),
-  ];
-
-  const getAiStudioSection = () => {
-    const linkFallbackMsg = (snips && snips.linkError) || t('ui.session.link_pending');
-    const aiStudioHint = t('ui.integrate.aistudio_hint', { dir: (snips && snips.aiStudioExtDir) || 'extensions/aistudio-bridge' });
-    const aiStudioVal = (snips && (snips.aiStudioBundle || snips.localMcpUrl || snips.mcpUrl)) || '';
-    return { id: 'aistudio', titre: t('ui.integrate.tab_aistudio'), val: aiStudioVal || linkFallbackMsg, vide: !aiStudioVal, aide: aiStudioHint };
-  };
-
-  const renderMcpPane = () => {
-    const linkFallbackMsg = (snips && snips.linkError) || t('ui.session.link_pending');
-    const geminiCliVal = (snips && snips.geminiCli) || '';
-    const sections = [
-      { id: 'mcp', titre: t('ui.integrate.tab_mcp'), val: snips.mcpUrl || linkFallbackMsg, vide: !snips.mcpUrl, full: true },
-      { id: 'claude', titre: t('ui.integrate.tab_claude'), val: snips.claudeDesktop || linkFallbackMsg, vide: !snips.claudeDesktop },
-      { id: 'gemini_cli', titre: t('ui.integrate.tab_gemini_cli'), val: geminiCliVal || linkFallbackMsg, vide: !geminiCliVal, aide: t('ui.integrate.gemini_cli_hint') },
-      { id: 'vscode', titre: t('ui.integrate.tab_vscode'), val: snips.vscode || linkFallbackMsg, vide: !snips.vscode },
-      { id: 'sse', titre: t('ui.integrate.tab_sse'), val: snips.sseUrl || linkFallbackMsg, vide: !snips.sseUrl },
-    ];
-    const grid = Object.assign(document.createElement('div'), { className: 'integrer-cards-grid' });
-    for (const sec of sections) {
-      const card = Object.assign(document.createElement('div'), { className: 'integrer-item' + (sec.full ? ' integrer-item-full' : '') });
-      const top = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-      const titleEl = Object.assign(document.createElement('strong'), { textContent: sec.titre });
-      const bCopy = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy'), disabled: sec.vide });
-      const hintEl = Object.assign(document.createElement('p'), { className: 'aide doux', hidden: !sec.aide, textContent: sec.aide || '' });
-      const pre = Object.assign(document.createElement('pre'), { className: 'integrer-pre', textContent: sec.val });
-      bCopy.addEventListener('click', () => { if (!sec.vide) copyText(sec.val, bCopy); });
-      top.append(titleEl, bCopy);
-      card.append(top, hintEl, pre);
-      grid.append(card);
-    }
-    catBody.replaceChildren(grid);
-  };
-
-  const renderAiStudioPane = () => {
-    const sec = getAiStudioSection();
-    const renderAiStudioView = (sec) => {
-      const wrap = document.createElement('div');
-      wrap.className = 'integrer-blocs';
-
-      // Priority #1: Direct zero-extension CDP bridge (dedicated window OR existing Chrome/Edge tab)
-      const directCard = Object.assign(document.createElement('div'), { className: 'integrer-item' });
-      const dTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-      const dTitle = Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.aistudio_direct_title') });
-      const dState = Object.assign(document.createElement('span'), { className: 'doux', textContent: '...' });
-      dTop.append(dTitle, dState);
-      const dDesc = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: t('ui.integrate.aistudio_direct_desc') });
-      const dOpts = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
-      const bLbl = Object.assign(document.createElement('label'), { className: 'doux', textContent: t('ui.integrate.aistudio_browser_label') });
-      const bSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_browser_label') });
-      bSel.add(new Option(t('ui.integrate.aistudio_browser_auto'), 'auto'));
-      const bRefWins = Object.assign(document.createElement('button'), {
-        type: 'button',
-        className: 'mini-btn',
-        textContent: '↻',
-        title: t('ui.integrate.aistudio_refresh_btn'),
-      });
-      const pWrap = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
-      const pCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: false });
-      const pTxt = Object.assign(document.createElement('span'), { textContent: t('ui.integrate.aistudio_persistent_label') });
-      pWrap.append(pCb, pTxt);
-      const aaWrap = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
-      const aaCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: false });
-      const aaTxt = Object.assign(document.createElement('span'), { textContent: t('ui.integrate.aistudio_auto_approve_label') });
-      aaWrap.append(aaCb, aaTxt);
-      dOpts.append(bLbl, bSel, bRefWins, pWrap, aaWrap);
-      const dDiag = Object.assign(document.createElement('div'), { className: 'aistudio-wins aistudio-diag', hidden: true });
-      const dWins = Object.assign(document.createElement('div'), { className: 'aistudio-wins', hidden: true });
-      const dActions = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
-      const bAttach = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.aistudio_attach_btn') });
-      const bLaunch = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.aistudio_launch_btn') });
-      const bDisc = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', hidden: true, textContent: t('ui.integrate.aistudio_disconnect_btn') });
-      const dErr = Object.assign(document.createElement('p'), { className: 'aide', hidden: true });
-      dActions.append(bAttach, bLaunch, bDisc);
-
-      // Persistent Power Suite presets (no hardcoded turn/delay/budget caps)
-      const presetBox = Object.assign(document.createElement('div'), { className: 'aistudio-power-box' });
-      const prTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-      prTop.append(Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.aistudio_presets_title') }));
-      const prRow1 = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
-      const modeSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_mode_label') });
-      modeSel.add(new Option(t('ui.integrate.aistudio_mode_full'), 'full_auto'));
-      modeSel.add(new Option(t('ui.integrate.aistudio_mode_read'), 'read_auto'));
-      modeSel.add(new Option(t('ui.integrate.aistudio_mode_manual'), 'manual'));
-      const turnSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_turns_label') });
-      for (const [val, lbl] of [
-        ['10', '10'],
-        ['25', '25'],
-        ['50', '50'],
-        ['100', '100'],
-        ['0', t('ui.integrate.aistudio_turns_unlimited')],
-      ]) {
-        turnSel.add(new Option(`${t('ui.integrate.aistudio_turns_label')}: ${lbl}`, val));
-      }
-      const delaySel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_delay_label') });
-      for (const ms of [0, 120, 400, 1000]) {
-        delaySel.add(new Option(`${t('ui.integrate.aistudio_delay_label')}: ${ms}ms`, String(ms)));
-      }
-      const budgetSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_budget_label') });
-      for (const [val, lbl] of [['120000', '120k'], ['220000', '220k'], ['400000', '400k'], ['650000', '650k']]) {
-        budgetSel.add(new Option(`${t('ui.integrate.aistudio_budget_label')}: ${lbl}`, val));
-      }
-      prRow1.append(modeSel, turnSel, delaySel, budgetSel);
-
-      const prRow2 = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
-      const mkPrCb = (key, defVal) => {
-        const lbl = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
-        const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: defVal });
-        lbl.append(cb, Object.assign(document.createElement('span'), { textContent: t(key) }));
-        return { lbl, cb };
-      };
-      const vcOpt = mkPrCb('ui.integrate.aistudio_vcursor_label', true);
-      const asOpt = mkPrCb('ui.integrate.aistudio_autosubmit_label', true);
-      const apOpt = mkPrCb('ui.integrate.aistudio_autopilot_label', true);
-      const autoMaxOpt = mkPrCb('ui.integrate.aistudio_automax_label', true);
-      const autoRetryOpt = mkPrCb('ui.integrate.aistudio_autoretry_label', true);
-      const autoWrapOpt = mkPrCb('ui.integrate.aistudio_autowrap_label', true);
-      prRow2.append(vcOpt.lbl, asOpt.lbl, apOpt.lbl, autoMaxOpt.lbl, autoRetryOpt.lbl, autoWrapOpt.lbl);
-      presetBox.append(prTop, prRow1, prRow2);
-
-      const saveBridgePresets = async () => {
-        try {
-          const r = await api('action', {
-            nom: 'aistudio-prefs',
-            bridgeSettings: {
-              mode: modeSel.value || 'full_auto',
-              maxConsecutiveTurns: Number(turnSel.value),
-              turnDelayMs: Number(delaySel.value),
-              resultBudgetChars: Number(budgetSel.value),
-              virtualCursor: !!vcOpt.cb.checked,
-              autoSubmitSeed: !!asOpt.cb.checked,
-              autoPilot: !!apOpt.cb.checked,
-              autoMaxOutput: !!autoMaxOpt.cb.checked,
-              autoRetryErrors: !!autoRetryOpt.cb.checked,
-              autoWrapUpEnabled: !!autoWrapOpt.cb.checked,
-            },
-          });
-          if (r && r.status) paintStatus(r.status);
-          toast(t('ui.integrate.aistudio_presets_saved'));
-        } catch { /* ignore */ }
-      };
-      modeSel.addEventListener('change', saveBridgePresets);
-      turnSel.addEventListener('change', saveBridgePresets);
-      delaySel.addEventListener('change', saveBridgePresets);
-      budgetSel.addEventListener('change', saveBridgePresets);
-      vcOpt.cb.addEventListener('change', saveBridgePresets);
-      asOpt.cb.addEventListener('change', saveBridgePresets);
-      apOpt.cb.addEventListener('change', saveBridgePresets);
-      autoMaxOpt.cb.addEventListener('change', saveBridgePresets);
-      autoRetryOpt.cb.addEventListener('change', saveBridgePresets);
-      autoWrapOpt.cb.addEventListener('change', saveBridgePresets);
-
-      // Power Suite live telemetry + Surfaces (Compare / Build / Live) + Multi-Tab Swarm controls
-      const pwrBox = Object.assign(document.createElement('div'), { className: 'aistudio-power-box', hidden: true });
-      const pwrTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-      const pwrTitle = Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.aistudio_power_title') });
-      const pwrTel = Object.assign(document.createElement('span'), { className: 'doux', textContent: '' });
-      pwrTop.append(pwrTitle, pwrTel);
-      const pwrCtxTrack = Object.assign(document.createElement('div'), { className: 'aistudio-ctx-track', hidden: true });
-      const pwrCtxFill = Object.assign(document.createElement('span'), { className: 'aistudio-ctx-fill' });
-      pwrCtxTrack.append(pwrCtxFill);
-      const pwrSurfs = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
-      const mkSurfBtn = (surf, key) => {
-        const b = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t(key) });
-        b.addEventListener('click', async () => {
-          b.disabled = true;
-          try {
-            const r = await api('action', { nom: 'aistudio-open-surface', surface: surf });
-            if (r && r.status) paintStatus(r.status);
-            toast(r && r.ok ? t('ui.integrate.aistudio_surface_opened') : ((r && r.error) || 'Error'), !(r && r.ok));
-          } finally { b.disabled = false; }
-        });
-        return b;
-      };
-      pwrSurfs.append(
-        mkSurfBtn('gemini', 'ui.integrate.aistudio_open_gemini'),
-        mkSurfBtn('compare', 'ui.integrate.aistudio_open_compare'),
-        mkSurfBtn('build', 'ui.integrate.aistudio_open_build'),
-        mkSurfBtn('live', 'ui.integrate.aistudio_open_live'),
-        mkSurfBtn('speech', 'ui.integrate.aistudio_open_speech'),
-        mkSurfBtn('agents', 'ui.integrate.aistudio_open_agents')
-      );
-      const swRow = Object.assign(document.createElement('div'), { className: 'aistudio-swarm-box' });
-      const swTa = Object.assign(document.createElement('textarea'), {
-        className: 'aistudio-swarm-ta',
-        rows: 2,
-        placeholder: t('ui.integrate.aistudio_swarm_ph'),
-      });
-      const swCtrl = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
-      const swWtLbl = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
-      const swWtCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: true });
-      swWtLbl.append(swWtCb, Object.assign(document.createElement('span'), { textContent: t('ui.integrate.aistudio_swarm_wt') }));
-      const swCmpLbl = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
-      const swCmpCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: true });
-      swCmpLbl.append(swCmpCb, Object.assign(document.createElement('span'), { textContent: t('ui.integrate.aistudio_swarm_cmp') }));
-      const bSwarmGo = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.aistudio_swarm_launch') });
-      const bSwarmStop = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn danger', hidden: true, textContent: t('ui.integrate.aistudio_swarm_stop') });
-      swCtrl.append(swWtLbl, swCmpLbl, bSwarmGo, bSwarmStop);
-      const swList = Object.assign(document.createElement('div'), { className: 'doux aistudio-win-note', hidden: true });
-      swRow.append(swTa, swCtrl, swList);
-      pwrBox.append(pwrTop, pwrCtxTrack, pwrSurfs, swRow);
-
-      bSwarmGo.addEventListener('click', async () => {
-        const tasks = swTa.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-        if (!tasks.length) { toast(t('ui.integrate.aistudio_swarm_empty'), true); return; }
-        bSwarmGo.disabled = true;
-        try {
-          const r = await api('action', {
-            nom: 'aistudio-swarm-spawn',
-            tasks,
-            useWorktrees: !!swWtCb.checked,
-            openCompare: !!swCmpCb.checked,
-          });
-          if (r && r.status) paintStatus(r.status);
-          toast(r && r.ok ? t('ui.integrate.aistudio_swarm_ok', { count: String((r.result && r.result.count) || tasks.length) }) : ((r && r.error) || 'Error'), !(r && r.ok));
-        } finally { bSwarmGo.disabled = false; }
-      });
-      bSwarmStop.addEventListener('click', async () => {
-        bSwarmStop.disabled = true;
-        try {
-          const r = await api('action', { nom: 'aistudio-swarm-stop' });
-          if (r && r.status) paintStatus(r.status);
-          toast(t('ui.integrate.aistudio_swarm_stopped'));
-        } finally { bSwarmStop.disabled = false; }
-      });
-
-      directCard.append(dTop, dDesc, dOpts, dDiag, dWins, dActions, presetBox, pwrBox, dErr);
-
-      const inspectUrlForBrowser = (fam) => {
-        if (fam === 'brave') return 'brave://inspect/#remote-debugging';
-        if (fam === 'edge') return 'edge://inspect/#remote-debugging';
-        if (fam === 'vivaldi') return 'vivaldi://inspect/#remote-debugging';
-        return 'chrome://inspect/#remote-debugging';
-      };
-
-      let currentAutoLink = [];
-
-      const renderBrowserDiag = (st) => {
-        const installed = Array.isArray(st.installedBrowsers) ? st.installedBrowsers : [];
-        const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
-        const conns = Array.isArray(st.connectedBrowsers) ? st.connectedBrowsers : [];
-        if (Array.isArray(st.autoLinkBrowsers)) {
-          currentAutoLink = [...st.autoLinkBrowsers];
-        }
-        const autoLinkSet = new Set(currentAutoLink);
-        const seenFam = new Set();
-        const rows = [];
-        for (const b of installed) {
-          const fam = normalizeBrowserFamily(b.id || b.name);
-          if (!fam || seenFam.has(fam)) continue;
-          seenFam.add(fam);
-          const liveHit = det.find(d => normalizeBrowserFamily(d.browser) === fam);
-          const connHit = conns.find(c => normalizeBrowserFamily(c.family || c.browser) === fam && (c.connected || c.running));
-          rows.push({
-            name: b.name || fam,
-            fam,
-            ready: Boolean(liveHit),
-            port: (connHit && connHit.cdpPort) || (liveHit ? liveHit.port : 0),
-            connected: Boolean(connHit && connHit.connected),
-            connPhase: connHit ? connHit.phase : '',
-            connTabs: connHit ? Number(connHit.attachedTabs || 0) : 0,
-            connKey: connHit ? connHit.key : '',
-            inspectUrl: inspectUrlForBrowser(fam),
-          });
-        }
-        for (const d of det) {
-          const fam = normalizeBrowserFamily(d.browser);
-          if (fam && seenFam.has(fam)) continue;
-          if (fam) seenFam.add(fam);
-          const connHit = conns.find(c => normalizeBrowserFamily(c.family || c.browser) === fam && (c.connected || c.running));
-          rows.push({
-            name: d.browser || 'Browser',
-            fam: fam || 'chrome',
-            ready: true,
-            port: d.port || 0,
-            connected: Boolean(connHit && connHit.connected),
-            connPhase: connHit ? connHit.phase : '',
-            connTabs: connHit ? Number(connHit.attachedTabs || 0) : 0,
-            connKey: connHit ? connHit.key : '',
-            inspectUrl: inspectUrlForBrowser(fam || 'chrome'),
-          });
-        }
-        dDiag.hidden = false;
-        dDiag.replaceChildren();
-        const hdr = Object.assign(document.createElement('div'), {
-          className: 'aistudio-wins-hdr',
-          textContent: t('ui.integrate.aistudio_diag_title'),
-        });
-        dDiag.append(hdr);
-        if (!rows.length) {
-          dDiag.append(Object.assign(document.createElement('p'), {
-            className: 'aide doux aistudio-win-note',
-            textContent: t('ui.integrate.aistudio_diag_none'),
-          }));
-          return;
-        }
-        let hasInactive = false;
-        for (const row of rows) {
-          const line = Object.assign(document.createElement('div'), { className: 'aistudio-win-row' });
-          const info = Object.assign(document.createElement('div'), { className: 'aistudio-win-info' });
-          const alLbl = Object.assign(document.createElement('label'), {
-            className: 'perm-auto-lbl',
-            title: t('ui.integrate.aistudio_autolink_tip', { browser: row.name }),
-          });
-          const alCb = Object.assign(document.createElement('input'), {
-            type: 'checkbox',
-            checked: autoLinkSet.has(row.fam),
-          });
-          alCb.addEventListener('change', async () => {
-            const next = new Set(currentAutoLink);
-            if (alCb.checked) next.add(row.fam);
-            else next.delete(row.fam);
-            currentAutoLink = [...next];
-            try {
-              const r = await api('action', {
-                nom: 'aistudio-prefs',
-                browser: bSel.value || 'auto',
-                persistent: !!pCb.checked,
-                autoApproveCdpPrompt: !!aaCb.checked,
-                autoLinkBrowsers: currentAutoLink,
-              });
-              if (r && r.status) paintStatus(r.status);
-              if (alCb.checked && row.ready && !row.connected) {
-                const cr = await api('action', {
-                  nom: 'aistudio-connect',
-                  browser: row.fam,
-                  autoOpen: false,
-                  persistent: true,
-                  autoApproveCdpPrompt: !!aaCb.checked,
-                });
-                if (cr && cr.status) paintStatus(cr.status);
-              }
-            } catch { /* ignore */ }
-          });
-          const nameEl = Object.assign(document.createElement('strong'), { className: 'aistudio-win-title', textContent: row.name });
-          alLbl.append(alCb, nameEl);
-          const badge = Object.assign(document.createElement('span'), {
-            className: 'aistudio-cdp-pill ' + (row.connected ? 'ready' : (row.ready ? 'ready' : 'off')),
-            textContent: row.connected
-              ? t('ui.integrate.aistudio_browser_linked', { tabs: String(row.connTabs) })
-              : row.ready
-                ? t('ui.integrate.aistudio_cdp_ready') + (row.port ? ' :' + row.port : '')
-                : t('ui.integrate.aistudio_cdp_off'),
-          });
-          info.append(alLbl, badge);
-          line.append(info);
-          if (row.connected) {
-            const bDiscOne = Object.assign(document.createElement('button'), {
-              type: 'button',
-              className: 'mini-btn',
-              textContent: t('ui.integrate.aistudio_disconnect_one'),
-            });
-            bDiscOne.addEventListener('click', async () => {
-              bDiscOne.disabled = true;
-              try {
-                const r = await api('action', { nom: 'aistudio-disconnect', browser: row.connKey || row.fam });
-                if (r && r.status) paintStatus(r.status);
-              } finally { bDiscOne.disabled = false; }
-            });
-            line.append(bDiscOne);
-          } else if (row.ready) {
-            const bConnOne = Object.assign(document.createElement('button'), {
-              type: 'button',
-              className: 'mini-btn principal',
-              textContent: t('ui.integrate.aistudio_connect_one'),
-            });
-            bConnOne.addEventListener('click', async () => {
-              bConnOne.disabled = true;
-              try {
-                const r = await api('action', {
-                  nom: 'aistudio-connect',
-                  browser: row.fam,
-                  autoOpen: false,
-                  persistent: !!pCb.checked || autoLinkSet.has(row.fam),
-                  autoApproveCdpPrompt: !!aaCb.checked,
-                });
-                if (r && r.status) paintStatus(r.status);
-                if (r && !r.ok) toast((r && r.error) || 'Connection failed', true);
-              } finally { bConnOne.disabled = false; }
-            });
-            line.append(bConnOne);
-          } else {
-            hasInactive = true;
-            const urlCode = Object.assign(document.createElement('code'), {
-              className: 'aistudio-inspect-url',
-              textContent: row.inspectUrl,
-            });
-            const bCopyUrl = Object.assign(document.createElement('button'), {
-              type: 'button',
-              className: 'mini-btn',
-              textContent: t('ui.integrate.aistudio_copy_inspect'),
-            });
-            bCopyUrl.addEventListener('click', () => copyText(row.inspectUrl, bCopyUrl));
-            line.append(urlCode, bCopyUrl);
-          }
-          dDiag.append(line);
-        }
-        dDiag.append(Object.assign(document.createElement('p'), {
-          className: 'aide doux aistudio-win-note',
-          textContent: hasInactive ? t('ui.integrate.aistudio_diag_help') : t('ui.integrate.aistudio_autolink_help'),
-        }));
-      };
-
-      const renderAttachedTabs = (st) => {
-        const tabs = Array.isArray(st.attachedTabList) ? st.attachedTabList : [];
-        if (!st.connected) {
-          dWins.hidden = true;
-          dWins.replaceChildren();
-          return;
-        }
-        dWins.hidden = false;
-        dWins.replaceChildren();
-        if (!tabs.length) {
-          dWins.append(Object.assign(document.createElement('p'), {
-            className: 'aide doux aistudio-win-note',
-            textContent: t('ui.integrate.aistudio_no_tabs_hint'),
-          }));
-          return;
-        }
-        const hdr = Object.assign(document.createElement('div'), {
-          className: 'aistudio-wins-hdr',
-          textContent: t('ui.integrate.aistudio_attached_tabs_label'),
-        });
-        const list = Object.assign(document.createElement('div'), { className: 'aistudio-tab-chips' });
-        for (const tab of tabs) {
-          const isGemini = /gemini\.google\.com/i.test(String(tab.url || ''));
-          const chip = Object.assign(document.createElement('span'), { className: 'aistudio-tab-chip' });
-          const kind = Object.assign(document.createElement('span'), {
-            className: 'aistudio-win-prof ' + (isGemini ? 'gemini' : 'aistudio'),
-            textContent: (tab.browser ? tab.browser + ' · ' : '') + (isGemini ? 'Gemini Web' : 'AI Studio'),
-          });
-          const ttl = Object.assign(document.createElement('span'), {
-            className: 'aistudio-win-title',
-            textContent: tab.title || (isGemini ? 'Gemini Web' : 'Google AI Studio'),
-          });
-          chip.append(kind, ttl);
-          list.append(chip);
-        }
-        dWins.append(hdr, list);
-      };
-
-      const normalizeBrowserFamily = (name) => {
-        const low = String(name || '').trim().toLowerCase();
-        if (!low) return '';
-        if (low.includes('edge')) return 'edge';
-        if (low.includes('brave')) return 'brave';
-        if (low.includes('vivaldi')) return 'vivaldi';
-        if (low.includes('chromium')) return 'chromium';
-        if (low.includes('chrome')) return 'chrome';
-        return low;
-      };
-
-      const syncBrowserSelect = (st) => {
-        const installed = Array.isArray(st.installedBrowsers) ? st.installedBrowsers : [];
-        const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
-        const wanted = st.selectedBrowser || bSel.value || 'auto';
-        const seenIds = new Set(['auto']);
-        const seenFamilies = new Set();
-        const opts = [{ v: 'auto', l: t('ui.integrate.aistudio_browser_auto') }];
-        const readyLbl = t('ui.integrate.aistudio_cdp_ready');
-        for (const b of installed) {
-          const id = String(b.id || '').toLowerCase();
-          const fam = normalizeBrowserFamily(id || b.name);
-          if (!id || seenIds.has(id) || (fam && seenFamilies.has(fam))) continue;
-          seenIds.add(id);
-          if (fam) seenFamilies.add(fam);
-          const liveHit = det.find(d => normalizeBrowserFamily(d.browser) === fam);
-          opts.push({ v: id, l: liveHit ? b.name + ' (' + readyLbl + ')' : b.name });
-        }
-        for (const d of det) {
-          const fam = normalizeBrowserFamily(d.browser);
-          if (fam && seenFamilies.has(fam)) continue;
-          const val = 'port:' + d.port;
-          if (seenIds.has(val)) continue;
-          seenIds.add(val);
-          if (fam) seenFamilies.add(fam);
-          opts.push({ v: val, l: (d.browser || 'Browser') + ' (' + readyLbl + ')' });
-        }
-        const sig = opts.map(o => o.v + ':' + o.l).join('|');
-        if (bSel.dataset.sig !== sig) {
-          bSel.dataset.sig = sig;
-          bSel.replaceChildren(...opts.map(o => new Option(o.l, o.v)));
-        }
-        if ([...bSel.options].some(o => o.value === wanted)) bSel.value = wanted;
-        if (typeof st.persistent === 'boolean' && document.activeElement !== pCb) pCb.checked = st.persistent;
-        if (typeof st.autoApproveCdpPrompt === 'boolean' && document.activeElement !== aaCb) aaCb.checked = st.autoApproveCdpPrompt;
-        const bs = st.bridgeSettings;
-        if (bs && typeof bs === 'object') {
-          if (bs.mode && document.activeElement !== modeSel && [...modeSel.options].some(o => o.value === bs.mode)) {
-            modeSel.value = bs.mode;
-          }
-          if (typeof bs.maxConsecutiveTurns === 'number' && document.activeElement !== turnSel) {
-            const vStr = String(bs.maxConsecutiveTurns);
-            if (![...turnSel.options].some(o => o.value === vStr)) {
-              turnSel.add(new Option(`${t('ui.integrate.aistudio_turns_label')}: ${vStr}`, vStr));
-            }
-            turnSel.value = vStr;
-          }
-          if (typeof bs.turnDelayMs === 'number' && document.activeElement !== delaySel) {
-            const dStr = String(bs.turnDelayMs);
-            if (![...delaySel.options].some(o => o.value === dStr)) {
-              delaySel.add(new Option(`${t('ui.integrate.aistudio_delay_label')}: ${dStr}ms`, dStr));
-            }
-            delaySel.value = dStr;
-          }
-          if (typeof bs.resultBudgetChars === 'number' && document.activeElement !== budgetSel) {
-            const bStr = String(bs.resultBudgetChars);
-            if (![...budgetSel.options].some(o => o.value === bStr)) {
-              budgetSel.add(new Option(`${t('ui.integrate.aistudio_budget_label')}: ${Math.round(bs.resultBudgetChars / 1000)}k`, bStr));
-            }
-            budgetSel.value = bStr;
-          }
-          if (typeof bs.virtualCursor === 'boolean' && document.activeElement !== vcOpt.cb) vcOpt.cb.checked = bs.virtualCursor;
-          if (typeof bs.autoSubmitSeed === 'boolean' && document.activeElement !== asOpt.cb) asOpt.cb.checked = bs.autoSubmitSeed;
-          if (typeof bs.autoPilot === 'boolean' && document.activeElement !== apOpt.cb) apOpt.cb.checked = bs.autoPilot;
-          if (typeof bs.autoMaxOutput === 'boolean' && document.activeElement !== autoMaxOpt.cb) autoMaxOpt.cb.checked = bs.autoMaxOutput;
-          if (typeof bs.autoRetryErrors === 'boolean' && document.activeElement !== autoRetryOpt.cb) autoRetryOpt.cb.checked = bs.autoRetryErrors;
-          if (typeof bs.autoWrapUpEnabled === 'boolean' && document.activeElement !== autoWrapOpt.cb) autoWrapOpt.cb.checked = bs.autoWrapUpEnabled;
-        }
-      };
-
-      const paintStatus = (st) => {
-        if (!st) return;
-        syncBrowserSelect(st);
-        renderBrowserDiag(st);
-        renderAttachedTabs(st);
-        pwrBox.hidden = !st.connected;
-        if (st.connected) {
-          const tel = st.telemetry || {};
-          const used = Number(tel.totalTokens || 0);
-          const win = Number(tel.contextWindow || 1048576) || 1048576;
-          const pct = used > 0 ? Math.round((used / win) * 1000) / 10 : 0;
-          pwrTel.textContent = used > 0
-            ? `${used.toLocaleString()} / ${Math.round(win / 1000)}k (${pct}%)${tel.finishReason ? ' · ' + tel.finishReason : ''}`
-            : t('ui.integrate.aistudio_tel_idle');
-          pwrCtxTrack.hidden = used <= 0;
-          if (used > 0) {
-            pwrCtxFill.style.width = `${Math.min(100, pct)}%`;
-            pwrCtxFill.className = 'aistudio-ctx-fill' + (pct >= 80 ? ' crit' : pct >= 60 ? ' warn' : '');
-          }
-          const workers = Array.isArray(st.swarmWorkers) ? st.swarmWorkers : [];
-          bSwarmStop.hidden = workers.length === 0;
-          swList.hidden = workers.length === 0;
-          if (workers.length) {
-            swList.textContent = workers.map(w => `${w.role}${w.branch ? ' [' + w.branch + ']' : ''}`).join(' · ');
-          }
-        }
-        const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
-        const uniqDetNames = [...new Set(det.map(b => b.browser || 'Browser'))];
-        if (st.connected) {
-          const baseTab = st.tabTitle || 'Google AI Studio';
-          const extraTabs = (Number(st.attachedTabs) || 1) > 1 ? ' (+' + (Number(st.attachedTabs) - 1) + ')' : '';
-          dState.textContent = t('ui.integrate.aistudio_status_connected', {
-            browser: st.browser || 'Browser',
-            tab: baseTab + extraTabs,
-            calls: String(st.totalCalls || 0),
-          });
-          bDisc.hidden = false;
-        } else if (st.phase === 'reconnecting') {
-          dState.textContent = t('ui.integrate.aistudio_status_reconnecting', { browser: st.browser || st.selectedBrowser || 'Browser' });
-          bDisc.hidden = false;
-        } else if (uniqDetNames.length) {
-          dState.textContent = t('ui.integrate.aistudio_status_ready', { browser: uniqDetNames.join(', ') });
-          bDisc.hidden = true;
-        } else {
-          dState.textContent = t('ui.integrate.aistudio_status_idle');
-          bDisc.hidden = true;
-        }
-        if (st.error) {
-          dErr.textContent = st.error;
-          dErr.hidden = false;
-        } else {
-          dErr.textContent = '';
-          dErr.hidden = true;
-        }
-      };
-
-      const refreshDirect = async () => {
-        try { paintStatus(await api('aistudio/status')); }
-        catch { dState.textContent = t('ui.integrate.aistudio_status_idle'); }
-      };
-
-      const savePrefsOnly = () => {
-        api('action', {
-          nom: 'aistudio-prefs',
-          browser: bSel.value || 'auto',
-          persistent: !!pCb.checked,
-          autoApproveCdpPrompt: !!aaCb.checked,
-          autoLinkBrowsers: currentAutoLink,
-        }).catch(() => {});
-      };
-      bSel.addEventListener('change', savePrefsOnly);
-      bRefWins.addEventListener('click', () => refreshDirect());
-      pCb.addEventListener('change', savePrefsOnly);
-      aaCb.addEventListener('change', savePrefsOnly);
-
-      const runDirectAction = async (nom, btn) => {
-        bAttach.disabled = true;
-        bLaunch.disabled = true;
-        bDisc.disabled = true;
-        dErr.hidden = true;
-        try {
-          const payload = {
-            nom,
-            browser: bSel.value || 'auto',
-            persistent: !!pCb.checked,
-            autoApproveCdpPrompt: !!aaCb.checked,
-          };
-          const r = await api('action', payload);
-          if (r && r.status) paintStatus(r.status);
-          if (r && r.ok) {
-            toast(nom === 'aistudio-disconnect' ? t('ui.integrate.aistudio_disconnected_toast') : t('ui.integrate.aistudio_connected_toast'));
-          } else {
-            const errMsg = (r && (r.error || r.message)) || 'Connection failed';
-            dErr.textContent = errMsg;
-            dErr.hidden = false;
-            toast(errMsg, true);
-          }
-        } catch (e) {
-          const errMsg = e && e.message ? e.message : String(e);
-          dErr.textContent = errMsg;
-          dErr.hidden = false;
-          toast(errMsg, true);
-        } finally {
-          bAttach.disabled = false;
-          bLaunch.disabled = false;
-          bDisc.disabled = false;
-          void btn;
-        }
-      };
-
-      bAttach.addEventListener('click', () => runDirectAction('aistudio-connect', bAttach));
-      bLaunch.addEventListener('click', () => runDirectAction('aistudio-launch', bLaunch));
-      bDisc.addEventListener('click', () => runDirectAction('aistudio-disconnect', bDisc));
-      refreshDirect();
-
-      // Priority #2 (Alternative): Chrome/Edge Extension
-      const extCard = Object.assign(document.createElement('div'), { className: 'integrer-item' });
-      const eTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-      const eTitle = Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.aistudio_ext_title') });
-      const eCopy = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.copy'), disabled: sec.vide });
-      const eHint = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: sec.aide || '' });
-      const ePre = Object.assign(document.createElement('pre'), { className: 'integrer-pre', textContent: sec.val });
-      eCopy.addEventListener('click', () => { if (!sec.vide) copyText(sec.val, eCopy); });
-      eTop.append(eTitle, eCopy);
-      extCard.append(eTop, eHint, ePre);
-
-      wrap.append(directCard, extCard);
-      return wrap;
-    };
-
-    catBody.replaceChildren(renderAiStudioView(sec));
-  };
-
-  const renderWidgetsPane = () => {
-    const st = integrerBuilderState;
-    const baseOrigin = location.origin;
-    const grid = Object.assign(document.createElement('div'), { className: 'integrer-builder-grid' });
-    const left = Object.assign(document.createElement('div'), { className: 'integrer-controls' });
-    const right = Object.assign(document.createElement('div'), { className: 'integrer-right-col' });
-
-    const mkSelect = (labelTxt, opts, val, onChange) => {
-      const wrap = Object.assign(document.createElement('label'), { className: 'integrer-field' });
-      wrap.append(Object.assign(document.createElement('span'), { textContent: labelTxt }));
-      const sel = document.createElement('select');
-      for (const [v, l] of opts) sel.add(new Option(l, v, v === val, v === val));
-      sel.addEventListener('change', () => { onChange(sel.value); refreshOutputs(); });
-      wrap.append(sel);
-      return wrap;
-    };
-
-    const modeSeg = Object.assign(document.createElement('div'), { className: 'seg-group', role: 'group' });
-    const bSingle = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn seg-btn', textContent: t('ui.integrate.mode_single') });
-    const bCompose = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn seg-btn', textContent: t('ui.integrate.mode_compose') });
-    modeSeg.append(bSingle, bCompose);
-
-    const singleSelWrap = mkSelect(
-      t('ui.integrate.widget_label'),
-      INTEGRER_WIDGET_DEFS.map(d => [d.id, t(d.key)]),
-      st.widget,
-      v => {
-        st.widget = v;
-        if (v === 'live-strip') st.size = 'banner';
-      }
-    );
-
-    const composeWrap = document.createElement('div');
-    composeWrap.className = 'integrer-field';
-    composeWrap.append(Object.assign(document.createElement('span'), { textContent: t('ui.integrate.compose_hint') }));
-    const checks = Object.assign(document.createElement('div'), { className: 'integrer-checks' });
-    for (const id of INTEGRER_COMPOSABLE) {
-      const def = INTEGRER_WIDGET_DEFS.find(d => d.id === id);
-      const lbl = document.createElement('label');
-      const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: st.modules.includes(id) });
-      cb.addEventListener('change', () => {
-        if (cb.checked) { if (!st.modules.includes(id)) st.modules.push(id); }
-        else st.modules = st.modules.filter(x => x !== id);
-        if (!st.modules.length) { st.modules.push('kpis'); cb.checked = true; }
-        refreshOutputs();
-      });
-      lbl.append(cb, document.createTextNode(def ? t(def.key) : id));
-      checks.append(lbl);
-    }
-    composeWrap.append(checks);
-
-    const projOpts = [['', t('ui.integrate.project_auto')]];
-    for (const p of (snips.projects || [])) {
-      projOpts.push([p.slug, `${p.name} (/${p.slug})`]);
-    }
-    const projSel = mkSelect(t('ui.integrate.project_label'), projOpts, st.project, v => { st.project = v; });
-
-    const row1 = Object.assign(document.createElement('div'), { className: 'integrer-field-row' });
-    row1.append(
-      mkSelect(t('ui.integrate.chrome_label'), [
-        ['none', t('ui.integrate.chrome_none')],
-        ['minimal', t('ui.integrate.chrome_minimal')],
-        ['full', t('ui.integrate.chrome_full')],
-      ], st.chrome, v => { st.chrome = v; }),
-      mkSelect(t('ui.integrate.bg_label'), [
-        ['theme', t('ui.integrate.bg_theme')],
-        ['transparent', t('ui.integrate.bg_transparent')],
-      ], st.bg, v => { st.bg = v; }),
-    );
-
-    const themeOpts = [['', t('ui.integrate.theme_current')]];
-    const themeSelEl = $('#select-theme');
-    if (themeSelEl) {
-      for (const opt of [...themeSelEl.options]) themeOpts.push([opt.value, opt.textContent]);
-    }
-    const row2 = Object.assign(document.createElement('div'), { className: 'integrer-field-row' });
-    row2.append(
-      mkSelect(t('ui.integrate.theme_label'), themeOpts, st.theme, v => { st.theme = v; }),
-      mkSelect(t('ui.integrate.density_label'), [
-        ['', t('ui.integrate.density_auto')],
-        ['compact', t('ui.integrate.density_compact')],
-        ['comfort', t('ui.integrate.density_comfort')],
-      ], st.density, v => { st.density = v; }),
-    );
-
-    const tokSel = mkSelect(t('ui.integrate.include_token'), [
-      ['ro', t('ui.integrate.token_ro')],
-      ['none', t('ui.integrate.token_none')],
-      ['session', t('ui.integrate.token_session')],
-    ], st.tokenMode, v => { st.tokenMode = v; });
-
-    const groupField = Object.assign(document.createElement('label'), { className: 'integrer-field' });
-    groupField.append(Object.assign(document.createElement('span'), { textContent: t('ui.integrate.group_label') }));
-    const groupInput = Object.assign(document.createElement('input'), {
-      type: 'text',
-      value: st.group,
-      placeholder: t('ui.integrate.group_ph'),
-    });
-    groupInput.addEventListener('input', () => { st.group = groupInput.value.trim(); refreshOutputs(); });
-    groupField.append(groupInput);
-
-    const toggles = Object.assign(document.createElement('div'), { className: 'integrer-toggles-row' });
-    const mkCb = (lbl, checked, onChange) => {
-      const l = document.createElement('label');
-      const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked });
-      cb.addEventListener('change', () => { onChange(cb.checked); refreshOutputs(); });
-      l.append(cb, document.createTextNode(lbl));
-      return l;
-    };
-    toggles.append(
-      mkCb(t('ui.integrate.readonly_label'), st.readonly, v => { st.readonly = v; }),
-      mkCb(t('ui.integrate.autoresize_label'), st.autoResize, v => { st.autoResize = v; }),
-    );
-
-    left.append(modeSeg, singleSelWrap, composeWrap, projSel, row1, row2, tokSel, groupField, toggles);
-
-    // Live interactive preview + 4 code output tabs
-    const previewBox = Object.assign(document.createElement('div'), { className: 'integrer-preview-box' });
-    const previewBar = Object.assign(document.createElement('div'), { className: 'integrer-preview-bar' });
-    const previewTitle = Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.preview_title') });
-    const previewActs = Object.assign(document.createElement('div'), { className: 'mini-actions' });
-    const sizeSel = document.createElement('select');
-    sizeSel.className = 'select-compact';
-    for (const [k, tk] of [
-      ['card', 'ui.integrate.size_card'],
-      ['sidebar', 'ui.integrate.size_sidebar'],
-      ['portrait', 'ui.integrate.size_portrait'],
-      ['wide', 'ui.integrate.size_wide'],
-      ['banner', 'ui.integrate.size_banner'],
-    ]) {
-      sizeSel.add(new Option(t(tk), k, k === st.size, k === st.size));
-    }
-    const openFullA = Object.assign(document.createElement('a'), {
-      className: 'mini-btn',
-      target: '_blank',
-      rel: 'noopener',
-      textContent: '↗ ' + t('ui.integrate.open_preview'),
-    });
-    previewActs.append(sizeSel, openFullA);
-    previewBar.append(previewTitle, previewActs);
-
-    const previewStage = Object.assign(document.createElement('div'), { className: 'integrer-preview-stage' });
-    const previewFrame = Object.assign(document.createElement('iframe'), {
-      className: 'integrer-preview-frame',
-      title: t('ui.integrate.preview_title'),
-    });
-    previewFrame.setAttribute('allow', 'clipboard-write');
-    previewStage.append(previewFrame);
-    previewBox.append(previewBar, previewStage);
-
-    const fmtTabs = Object.assign(document.createElement('div'), { className: 'integrer-tabs', role: 'tablist' });
-    const codeCard = Object.assign(document.createElement('div'), { className: 'integrer-item' });
-    const codeTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-    const codeTitle = document.createElement('strong');
-    const bCopyCode = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy') });
-    const codePre = Object.assign(document.createElement('pre'), { className: 'integrer-pre' });
-    codeTop.append(codeTitle, bCopyCode);
-    codeCard.append(codeTop, codePre);
-    right.append(previewBox, fmtTabs, codeCard);
-
-    let fmtSections = [];
-    const buildSnippetUrl = (forPreview = false) => {
-      const p = new URLSearchParams();
-      p.set('embed', '1');
-      if (forPreview) {
-        if (JETON) p.set('t', JETON);
-      } else if (st.tokenMode === 'ro') {
-        p.set('t', snips.readOnlyToken || 'YOUR_READONLY_TOKEN');
-      } else if (st.tokenMode === 'session' && JETON) {
-        p.set('t', JETON);
-      }
-      if (st.mode === 'compose') p.set('modules', st.modules.join(','));
-      else p.set('widget', st.widget);
-      if (st.project) p.set('project', st.project);
-      if (st.chrome) p.set('chrome', st.chrome);
-      if (st.bg === 'transparent') p.set('bg', 'transparent');
-      if (st.theme) p.set('theme', st.theme);
-      if (st.density) p.set('density', st.density);
-      if (st.readonly) p.set('readonly', '1');
-      if (st.group) p.set('group', st.group);
-      return `${baseOrigin}/?${p.toString()}`;
-    };
-
-    const showFmt = idx => {
-      integrerFmtTab = idx;
-      const sec = fmtSections[idx];
-      for (const [i, btn] of [...fmtTabs.children].entries()) btn.setAttribute('aria-selected', String(i === idx));
-      if (sec) {
-        codeTitle.textContent = sec.titre;
-        codePre.textContent = sec.val;
-      }
-    };
-
-    let lastPreviewUrl = '';
-    const refreshOutputs = () => {
-      const isCompose = st.mode === 'compose';
-      bSingle.setAttribute('aria-pressed', String(!isCompose));
-      bCompose.setAttribute('aria-pressed', String(isCompose));
-      singleSelWrap.hidden = isCompose;
-      composeWrap.hidden = !isCompose;
-
-      const sz = INTEGRER_SIZE_PRESETS[st.size] || INTEGRER_SIZE_PRESETS.card;
-      const pubUrl = buildSnippetUrl(false);
-      const prevUrl = buildSnippetUrl(true);
-      previewFrame.style.width = sz.w;
-      previewFrame.style.height = sz.h;
-      if (prevUrl !== lastPreviewUrl) {
-        lastPreviewUrl = prevUrl;
-        previewFrame.src = prevUrl;
-      }
-      openFullA.href = prevUrl;
-
-      const tokVal = st.tokenMode === 'ro' ? (snips.readOnlyToken || 'YOUR_READONLY_TOKEN') : (st.tokenMode === 'session' ? JETON : '');
-      const wcAttrs = [
-        `src="${baseOrigin}"`,
-        tokVal ? `token="${tokVal}"` : '',
-        isCompose ? `modules="${st.modules.join(',')}"` : `widget="${st.widget}"`,
-        st.project ? `project="${st.project}"` : '',
-        st.chrome ? `chrome="${st.chrome}"` : '',
-        st.bg === 'transparent' ? 'bg="transparent"' : '',
-        st.theme ? `theme="${st.theme}"` : '',
-        st.density ? `density="${st.density}"` : '',
-        st.readonly ? 'readonly' : '',
-        st.group ? `group="${st.group}"` : '',
-        st.autoResize ? 'auto-resize' : '',
-        `height="${sz.h}"`,
-      ].filter(Boolean).join(' ');
-
-      const jsOpts = {
-        src: baseOrigin,
-        ...(tokVal ? { token: tokVal } : {}),
-        ...(isCompose ? { modules: st.modules.join(',') } : { widget: st.widget }),
-        ...(st.project ? { project: st.project } : {}),
-        chrome: st.chrome,
-        ...(st.bg === 'transparent' ? { bg: 'transparent' } : {}),
-        ...(st.theme ? { theme: st.theme } : {}),
-        ...(st.density ? { density: st.density } : {}),
-        ...(st.readonly ? { readonly: true } : {}),
-        ...(st.group ? { group: st.group } : {}),
-        ...(st.autoResize ? { autoResize: true } : {}),
-        height: sz.h,
-      };
-
-      const iframeSnippet = `<iframe src="${pubUrl}" style="width:${sz.w};height:${sz.h};border:0;border-radius:12px${st.bg === 'transparent' ? ';background:transparent' : ''}" allow="clipboard-write"></iframe>`;
-      const wcSnippet = `<script src="${baseOrigin}/embed.js" defer></script>\n<rebound-widget ${wcAttrs}></rebound-widget>`;
-      const jsSnippet = `<div id="rebound-slot"></div>\n<script src="${baseOrigin}/embed.js"></script>\n<script>\n  const ctrl = ReboundEmbed.mount('#rebound-slot', ${JSON.stringify(jsOpts, null, 2)});\n</script>`;
-
-      fmtSections = [
-        { titre: t('ui.integrate.fmt_wc'), val: wcSnippet },
-        { titre: t('ui.integrate.fmt_iframe'), val: iframeSnippet },
-        { titre: t('ui.integrate.fmt_js'), val: jsSnippet },
-        { titre: t('ui.integrate.fmt_url'), val: pubUrl },
-      ];
-      if (integrerFmtTab >= fmtSections.length) integrerFmtTab = 0;
-      if (fmtTabs.children.length !== fmtSections.length) {
-        fmtTabs.replaceChildren(...fmtSections.map((sec, idx) => {
-          const b = Object.assign(document.createElement('button'), { type: 'button', role: 'tab', className: 'integrer-tab-btn', textContent: sec.titre });
-          b.addEventListener('click', () => showFmt(idx));
-          return b;
-        }));
-      }
-      showFmt(integrerFmtTab);
-    };
-
-    bSingle.addEventListener('click', () => { st.mode = 'single'; refreshOutputs(); });
-    bCompose.addEventListener('click', () => { st.mode = 'compose'; refreshOutputs(); });
-    sizeSel.addEventListener('change', () => { st.size = sizeSel.value; refreshOutputs(); });
-    bCopyCode.addEventListener('click', () => { const sec = fmtSections[integrerFmtTab]; if (sec) copyText(sec.val, bCopyCode); });
-
-    grid.append(left, right);
-    catBody.replaceChildren(grid);
-    refreshOutputs();
-  };
-
-  const renderServersPane = () => {
-    const portNum = snips.uiConfiguredPort || snips.uiPort || 9490;
-    const roTok = snips.readOnlyToken || 'YOUR_READONLY_TOKEN';
-    const base = `http://127.0.0.1:${portNum}`;
-
-    // 1. Read-only token manager
-    const roBox = Object.assign(document.createElement('div'), { className: 'integrer-ro-box' });
-    const roRow = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
-    const roTitle = Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.ro_section') });
-    const roActs = Object.assign(document.createElement('div'), { className: 'mini-actions' });
-    const bGen = Object.assign(document.createElement('button'), {
-      type: 'button',
-      className: 'mini-btn principal',
-      textContent: snips.hasReadOnlyToken ? t('ui.integrate.ro_rotate') : t('ui.integrate.ro_generate'),
-    });
-    const bCopyRo = Object.assign(document.createElement('button'), {
-      type: 'button',
-      className: 'mini-btn',
-      textContent: t('ui.integrate.copy'),
-      hidden: !snips.hasReadOnlyToken,
-    });
-    const bRevoke = Object.assign(document.createElement('button'), {
-      type: 'button',
-      className: 'mini-btn danger',
-      textContent: t('ui.integrate.ro_revoke'),
-      hidden: !snips.hasReadOnlyToken,
-    });
-    bGen.addEventListener('click', async () => {
-      const r = await api('action', { nom: 'generer-jeton-lecture' }).catch(e => ({ ok: false, message: e.message }));
-      toast(r.message || 'OK', !r.ok);
-      if (r.ok) { snips.readOnlyToken = r.token; snips.hasReadOnlyToken = true; renderServersPane(); }
-    });
-    bCopyRo.addEventListener('click', () => copyText(snips.readOnlyToken || '', bCopyRo));
-    bRevoke.addEventListener('click', async () => {
-      const r = await api('action', { nom: 'revoquer-jeton-lecture' }).catch(e => ({ ok: false, message: e.message }));
-      toast(r.message || 'OK', !r.ok);
-      if (r.ok) { snips.readOnlyToken = ''; snips.hasReadOnlyToken = false; renderServersPane(); }
-    });
-    roActs.append(bGen, bCopyRo, bRevoke);
-    roRow.append(roTitle, roActs);
-    const roDesc = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: t('ui.integrate.ro_desc') });
-    const roCode = Object.assign(document.createElement('code'), {
-      className: 'integrer-token-code',
-      textContent: snips.hasReadOnlyToken ? snips.readOnlyToken : t('ui.integrate.ro_absent'),
-    });
-    roBox.append(roRow, roDesc, roCode);
-
-    // 2. Live UI server / origins config editor
-    const netBox = Object.assign(document.createElement('div'), { className: 'integrer-net-box' });
-    netBox.append(Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.net_section') }));
-    const netGrid = Object.assign(document.createElement('div'), { className: 'integrer-net-grid' });
-    const mkInp = (lbl, val, ph = '', ty = 'text') => {
-      const wrap = Object.assign(document.createElement('label'), { className: 'integrer-field' });
-      wrap.append(Object.assign(document.createElement('span'), { textContent: lbl }));
-      const inp = Object.assign(document.createElement('input'), { type: ty, value: val || '', placeholder: ph });
-      wrap.append(inp);
-      return { wrap, inp };
-    };
-    const fPort = mkInp(t('ui.integrate.net_port'), String(snips.uiConfiguredPort || 0), '9490', 'number');
-    const fHost = mkInp(t('ui.integrate.net_host'), snips.uiHost || '127.0.0.1', '127.0.0.1');
-    const fEmbed = mkInp(t('ui.integrate.net_embed_origins'), snips.embedOrigins || '', 'https://dash.example.com');
-    const fCors = mkInp(t('ui.integrate.net_cors_origins'), snips.corsOrigins || '', 'https://dash.example.com');
-    const fHosts = mkInp(t('ui.integrate.net_allowed_hosts'), snips.allowedHosts || '', 'rebound.example.com');
-    netGrid.append(fPort.wrap, fHost.wrap, fEmbed.wrap, fCors.wrap, fHosts.wrap);
-    const bSaveNet = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.net_save') });
-    const restartHint = Object.assign(document.createElement('small'), { className: 'doux', hidden: true, textContent: t('ui.integrate.net_restart_hint') });
-    bSaveNet.addEventListener('click', async () => {
-      const r = await api('action', {
-        nom: 'sauver-embed-config',
-        port: Number(fPort.inp.value || 0),
-        host: fHost.inp.value.trim() || '127.0.0.1',
-        embedOrigins: fEmbed.inp.value,
-        corsOrigins: fCors.inp.value,
-        allowedHosts: fHosts.inp.value,
-      }).catch(e => ({ ok: false, message: e.message }));
-      toast(r.message || 'OK', !r.ok);
-      if (r.ok) {
-        snips.uiConfiguredPort = Number(fPort.inp.value || 0);
-        snips.uiHost = fHost.inp.value.trim() || '127.0.0.1';
-        snips.embedOrigins = fEmbed.inp.value;
-        snips.corsOrigins = fCors.inp.value;
-        snips.allowedHosts = fHosts.inp.value;
-        restartHint.hidden = !r.restartRequired;
-      }
-    });
-    const netFoot = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
-    netFoot.append(bSaveNet, restartHint);
-    netBox.append(netGrid, netFoot);
-
-    // 3. Ready-to-paste templates for dashboards, reverse proxies & Linux/macOS bars/daemons
-    const templates = [
-      {
-        titre: t('ui.integrate.srv_api'),
-        val: `# JSON summary (polling)\ncurl -H "Authorization: Bearer ${roTok}" "${base}/api/widgets/summary"\n\n# Live Server-Sent Events (SSE)\ncurl -N "${base}/api/events?t=${roTok}"\n\n# Headless fixed-port UI server (Linux / macOS / Windows)\nrebound-mcp ui --no-browser --port ${portNum} --embed-origins "https://dash.example.com" --cors-origins "https://dash.example.com" --allowed-hosts "rebound.example.com"`,
-      },
-      {
-        titre: t('ui.integrate.srv_homepage'),
-        val: `# Homepage (services.yaml) - customapi widget\n- rebound-mcp:\n    icon: mdi-robot\n    href: ${base}/?embed=1&widget=studio&t=${roTok}\n    widget:\n      type: customapi\n      url: ${base}/api/widgets/summary\n      headers:\n        X-Token: ${roTok}\n      mappings:\n        - field: activeProjects\n          label: Projects\n        - field: activeAgents\n          label: Live Agents\n        - field: totalCalls\n          label: Calls`,
-      },
-      {
-        titre: t('ui.integrate.srv_caddy'),
-        val: `rebound.example.com {\n  reverse_proxy 127.0.0.1:${portNum} {\n    header_up Host {host}\n  }\n}\n# Add rebound.example.com to Allowed hosts above.`,
-      },
-      {
-        titre: t('ui.integrate.srv_nginx'),
-        val: `server {\n  listen 443 ssl;\n  server_name rebound.example.com;\n  location / {\n    proxy_pass http://127.0.0.1:${portNum};\n    proxy_set_header Host $host;\n    proxy_http_version 1.1;\n    proxy_set_header Connection "";\n    proxy_buffering off;\n  }\n}`,
-      },
-      {
-        titre: t('ui.integrate.srv_tailscale'),
-        val: `# Serve widgets privately on your tailnet (HTTPS, zero config)\ntailscale serve --bg ${portNum}\n# Add your *.ts.net hostname to Allowed hosts & Embed origins above.`,
-      },
-      {
-        titre: t('ui.integrate.srv_systemd'),
-        val: `# ~/.config/systemd/user/rebound-mcp-ui.service\n[Unit]\nDescription=rebound-mcp Modular UI & Widget Server\nAfter=network.target\n\n[Service]\nExecStart=%h/.local/bin/rebound-mcp ui --no-browser --port ${portNum}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n# Enable: systemctl --user enable --now rebound-mcp-ui`,
-      },
-      {
-        titre: t('ui.integrate.srv_launchd'),
-        val: `<!-- ~/Library/LaunchAgents/com.reboundmcp.ui.plist -->\n<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n  <key>Label</key><string>com.reboundmcp.ui</string>\n  <key>ProgramArguments</key><array>\n    <string>/usr/local/bin/rebound-mcp</string>\n    <string>ui</string><string>--no-browser</string><string>--port</string><string>${portNum}</string>\n  </array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n</dict></plist>`,
-      },
-      {
-        titre: t('ui.integrate.srv_waybar'),
-        val: `// ~/.config/waybar/config.jsonc\n"custom/rebound": {\n  "exec": "curl -sf -H 'X-Token: ${roTok}' '${base}/api/widgets/summary' | jq -c '{text: (\\"MCP \\" + (.activeProjects|tostring) + \\" (\\" + (.activeAgents|tostring) + \\")\\"), tooltip: (.projects|map(.name + \\": \\" + (if .active then \\"ON\\" else \\"OFF\\" end))|join(\\"\\\\n\\"))}'",\n  "return-type": "json",\n  "interval": 5\n}`,
-      },
-      {
-        titre: t('ui.integrate.srv_swiftbar'),
-        val: `#!/usr/bin/env bash\n# Save as rebound-mcp.5s.sh in your SwiftBar plugins folder (chmod +x)\nJSON=$(curl -sf -H "X-Token: ${roTok}" "${base}/api/widgets/summary" || echo '{}')\nACT=$(echo "$JSON" | jq -r '.activeProjects // 0')\nAG=$(echo "$JSON" | jq -r '.activeAgents // 0')\necho "MCP \${ACT} (\${AG})"\necho "---"\necho "Open Studio | href=${base}/?t=${roTok}"`,
-      },
-      {
-        titre: t('ui.integrate.srv_agent_watcher'),
-        val: `// ==UserScript==\n// @name         rebound-mcp Agent Site Blocker Watcher\n// @match        https://gemini.google.com/*\n// @match        https://claude.ai/*\n// @match        https://chatgpt.com/*\n// @grant        GM_notification\n// ==/UserScript==\n// Alerts you when the AI website asks for tool approval ("Allow" / "Autoriser") or hits a blocking error.\n(() => {\n  const RE_WAIT = /\\b(allow once|always allow|allow tool|autoriser|toujours autoriser|something went wrong|rate limit|try again|network error)\\b/i;\n  let lastSig = '';\n  const notify = (msg) => {\n    if (typeof GM_notification === 'function') { GM_notification({ title: 'rebound-mcp - Agent needs you', text: msg, timeout: 6000 }); return; }\n    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification('rebound-mcp - Agent needs you', { body: msg });\n  };\n  if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission();\n  setInterval(() => {\n    const btns = [...document.querySelectorAll('button, [role="alert"], [role="dialog"]')];\n    const hit = btns.find(el => el.offsetParent && RE_WAIT.test((el.textContent || '').trim()));\n    const sig = hit ? (hit.textContent || '').trim().slice(0, 80) : '';\n    if (sig && sig !== lastSig) { lastSig = sig; notify(sig); }\n    if (!sig) lastSig = '';\n  }, 2500);\n})();`,
-      },
-    ];
-    const srvGrid = Object.assign(document.createElement('div'), { className: 'integrer-cards-grid' });
-    for (const tpl of templates) {
-      const srvCard = Object.assign(document.createElement('div'), { className: 'integrer-item' });
-      const srvTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-      const srvTitle = Object.assign(document.createElement('strong'), { textContent: tpl.titre });
-      const bCopySrv = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy') });
-      const srvPre = Object.assign(document.createElement('pre'), { className: 'integrer-pre', textContent: tpl.val });
-      bCopySrv.addEventListener('click', () => copyText(tpl.val, bCopySrv));
-      srvTop.append(srvTitle, bCopySrv);
-      srvCard.append(srvTop, srvPre);
-      srvGrid.append(srvCard);
-    }
-    catBody.replaceChildren(roBox, netBox, srvGrid);
-  };
-
-  const showCat = idx => {
-    if (idx < 0 || idx >= catDefs.length) idx = 0;
-    integrerCatActive = idx;
-    for (const [i, b] of [...catRow.children].entries()) b.setAttribute('aria-selected', String(i === idx));
-    if (idx === 0) renderMcpPane();
-    else if (idx === 1) renderAiStudioPane();
-    else if (idx === 2) renderWidgetsPane();
-    else renderServersPane();
-  };
-  catRow.replaceChildren(...catDefs.map((lbl, idx) => {
-    const b = Object.assign(document.createElement('button'), { type: 'button', role: 'tab', className: 'integrer-cat-btn', textContent: lbl });
-    b.addEventListener('click', () => showCat(idx));
-    return b;
-  }));
-  if (projBanner) cont.replaceChildren(projBanner, catRow, catBody);
-  else cont.replaceChildren(catRow, catBody);
-  showCat(integrerCatActive);
+  if (!_integrerModPromise) _integrerModPromise = import('./modules/integrate.js');
+  const mod = await _integrerModPromise;
+  return mod.rendrePanneauIntegrer({
+    $, api, t, toast, animerCopie, creerIconeProjet, nomDossier,
+    JETON, instancePort, dernierMcp,
+  });
 }
 
 // ---- Modular Embed Runtime (?widget=<id>, ?modules=a,b,c, postMessage bridge, auto-resize) ----
@@ -15058,15 +14035,22 @@ async function chargerConfig() {
     boucleScene();
 
     const boucleMulti = async () => {
-      if (document.hidden) { multiTimer = null; return; }
+      if (document.hidden) { multiTimer = null; fermerFluxMultiSSE(); return; }
       let actif = false;
       if (ongletActuel === 'studio' && instancesConnues.length >= 2) {
-        try { actif = await sonderMultiMaintenant(); } catch {}
+        syncFluxMultiSSE();
+        if (!multiSseActif) {
+          try { actif = await sonderMultiMaintenant(); } catch {}
+        }
+      } else {
+        fermerFluxMultiSSE();
       }
       const unfocused = typeof document.hasFocus === 'function' && !document.hasFocus();
-      const delai = vueMultiActive
-        ? (unfocused ? (actif ? 2400 : 4500) : (actif ? 1100 : 2600))
-        : (ongletActuel === 'studio' && instancesConnues.length >= 2 ? 4500 : 5000);
+      const delai = multiSseActif
+        ? 4500
+        : vueMultiActive
+          ? (unfocused ? (actif ? 2400 : 4500) : (actif ? 1100 : 2600))
+          : (ongletActuel === 'studio' && instancesConnues.length >= 2 ? 4500 : 5000);
       multiTimer = setTimeout(boucleMulti, delai);
     };
     boucleMulti();
@@ -15121,12 +14105,15 @@ async function chargerConfig() {
     document.addEventListener('visibilitychange', () => {
       const cache = document.hidden;
       document.body.classList.toggle('en-veille', cache);
-      if (!cache) {
+      if (cache) {
+        fermerFluxMultiSSE();
+      } else {
         dernierActifTs = Date.now();
         api('action', { nom: 'verifier-reseau' }).catch(() => null);
         sonder();
         if (!sceneTimer) boucleScene();
         if (!directTimer) boucleDirect();
+        syncFluxMultiSSE();
         if (!multiTimer) boucleMulti();
       }
     });

@@ -275,3 +275,16 @@ fn resolve_rebound_exe_recovers_renamed_or_moved_binary() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn multi_sync_query_parsers_ignore_invalid_tokens() {
+    let seqs = parse_port_seq_map(Some("9494:42, 9495:0, bad:1, 0:9, 9496:nope"));
+    assert_eq!(seqs.len(), 2);
+    assert_eq!(seqs.get(&9494), Some(&42));
+    assert_eq!(seqs.get(&9495), Some(&0));
+
+    let ports = parse_port_set(Some("9494, 0, abc, 9495"));
+    assert_eq!(ports.len(), 2);
+    assert!(ports.contains(&9494));
+    assert!(ports.contains(&9495));
+}

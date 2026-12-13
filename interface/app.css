@@ -2949,7 +2949,7 @@ mark.ed-match.courant { background: rgba(250, 204, 21, .82); color: #0b0f19; box
 .studio-topbar-gauche { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px 8px; flex: 1 1 0; min-width: 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 .studio-topbar .live-statut { height: 28px; min-width: 0; padding: 3px 9px; flex: 0 1 auto; }
 .zone-studio.vue-multi .studio-topbar .live-statut { min-width: 0; max-width: 170px; }
-.zone-studio.vue-multi .studio-topbar .live-plan-pill { max-width: 185px; }
+.zone-studio.vue-multi .studio-topbar .live-plan-wrap { display: none; }
 .studio-topbar .live-texte { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .studio-controles { flex: 0 1 auto; min-width: 0; max-width: 100%; flex-wrap: nowrap; overflow: visible; }
 .studio-controles > .btn-toggle,
@@ -4045,7 +4045,7 @@ button.barre-statut-pill:not(:disabled):hover { filter: brightness(1.12); }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.live-plan-pill.en-cours {
+.live-plan-pill.plan-actif {
   border-color: color-mix(in srgb, var(--champ-focus) 55%, var(--carte-bord));
   background: color-mix(in srgb, var(--champ-focus) 12%, var(--carte-fond));
 }

@@ -1256,7 +1256,7 @@
     const cap = Number(maxTurns || 0);
     const used = Number(usedTurns || 0);
     if (!Number.isFinite(cap) || cap <= 0 || used < cap) return '';
-    return `<rebound_notice type="turn_limit_reached" turns="${used}/${cap}">\nTURN LIMIT REACHED (${used}/${cap}): Automated execution is ending now. Wrap up cleanly for the next session: summarize what is completed, state exact current status and remaining next steps (update NEXT_SESSION.md / session plan if applicable), and end with a clear handoff response without starting new work or emitting further <rebound_call> blocks.\n</rebound_notice>`;
+    return `<rebound_notice type="turn_limit_reached" turns="${used}/${cap}">\nTURN LIMIT REACHED (${used}/${cap}): Automated execution is ending now because your configured Rebound MCP turn limit is reached. Wrap up cleanly for the next session: summarize what is completed, state exact current status and remaining next steps for the next session (noting any NEXT_SESSION.md / plan_manage updates needed), do NOT start new work or emit further <rebound_call> blocks, and end with a concise handoff response plus [REBOUND_DONE].\n</rebound_notice>`;
   }
 
   function buildSessionQuotaWrapUpNotice(quotaPct, thresholdPct, reason) {
@@ -1264,6 +1264,10 @@
     const thr = Math.max(50, Math.min(99, Math.round(Number(thresholdPct || 90) || 90)));
     if (!Number.isFinite(pct) || pct < thr) return '';
     const why = String(reason || 'session_quota').replace(/"/g, "'");
+    const turnsMatch = /^turns_(\d+)_of_(\d+)$/.exec(why);
+    if (turnsMatch) {
+      return `<rebound_notice type="session_quota_wrap_up" quota="${pct}%" threshold="${thr}%" reason="${why}">\nTURN LIMIT WRAP-UP (${turnsMatch[1]}/${turnsMatch[2]} — ${pct}% >= ${thr}% of configured Rebound MCP turn limit): Approaching your configured turn cap. Wrap up cleanly for the next session now: finish or safely checkpoint any in-progress edit, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, do NOT start new tasks, and end with a concise handoff summary plus [REBOUND_DONE].\n</rebound_notice>`;
+    }
     return `<rebound_notice type="session_quota_wrap_up" quota="${pct}%" threshold="${thr}%" reason="${why}">\nSESSION QUOTA WRAP-UP (${pct}% >= ${thr}% — anti-model-degradation): To preserve reasoning quality before context saturation, wrap up this session cleanly now: finish or safely checkpoint any in-progress edit, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, do NOT start new tasks, and end with a concise handoff summary plus [REBOUND_DONE].\n</rebound_notice>`;
   }
 

@@ -3,6 +3,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.38.0] - 2026-12-13 — Rust-Offloaded Studio Engine (Intra-Line Diff, Incremental Tree, Multi SSE), Lazy ES Modules, Modular Architecture & AI Studio Turn-Limit Wrap-Up
+
+### Added, Changed & Fixed
+
+**Plain** :
+- **Faster, lighter Studio UI with zero visual regressions**: intra-line diff highlighting, syntax highlighting, and project file-tree updates now run natively in Rust, while Multi-Project Studio switches from repeated per-project polling to a single aggregated Server-Sent Events stream (`/api/events?scope=multi` + `/api/multi-sync`), cutting idle wakeups and WebView2 CPU/RAM usage without altering any animation or theme.
+- **Faster dashboard startup via lazy-loaded secondary tabs**: extracted the full Integrate tab (~1,200 lines) into a native browser ES module (`interface/modules/integrate.js`, zero bundler) served directly by the Rust binary and loaded only when opened.
+- **Automatic AI Studio wrap-up on configured turn limits**: when a session reaches your configured turn cap (`25`/`50`/…), Google AI Studio now automatically sends a clear handoff wrap-up notice (matching Gemini Web and other clients) with `NEXT_SESSION.md` / `plan_manage` / `[REBOUND_DONE]` guidance and propagates notices in Native Function Calling.
+- **Cleaner Studio Multi plan bar & modular Rust backend**: hid the solo plan pill in Multi view (where each tile already shows its own plan progress), fixed idle plan pills triggering button spinner/pointer locks, unified Solo/Multi editor helpers, and split `rust/src/aistudio.rs` and `rust/src/ui.rs` into 11 additional focused submodules (`actions`, `ws`, `discovery`, `formatting`, `context_media`, `tray_alerts`, `funnel_health`, `security_http`, `backup_widgets`, `film`, `prefs_snippets`).
+
+**Technical** :
+- `rust/src/scene.rs`, `rust/src/server.rs`, `interface/app.js`, `test-aistudio-bridge.js`: ported `diff_intra_line()`, `mark_html_ranges()`, and `enrich_pre_ops_intra()` into `pre_render_event()` (emitting `intra: true` and marked `hm` while preserving raw `h`), added `htmlLigneDiff()` and `_intraDone` short-circuit in `app.js` with `pre=0` fallback intact, and added `TreeCache` (`TREE_CACHE_TTL = 20s`, incremental `apply_tree_event()` on `ecrit`, invalidation on `cmd`/`switch_project`) wired into `GET /api/scene?arbre=1`.
+- `rust/src/ui.rs`, `rust/src/ui/backup_widgets.rs`, `rust/src/ui/tests.rs`, `rust/tests/ui_server.rs`, `interface/app.js`: added `GET /api/multi-sync` (`mode=full|activity`, parallelized via `futures_util::future::join_all`), extended `GET /api/events?scope=multi` with adaptive cadence and delta suppression, and wired `syncFluxMultiSSE()` / `appliquerPayloadMulti()` in `app.js`.
+- `interface/modules/integrate.js`, `interface/app.js`, `rust/src/ui.rs`, `publish.json`, `test-scene.js`: extracted `rendrePanneauIntegrer` into a lazy-loaded native ES module embedded via `include_bytes!` and served at `/modules/integrate.js`.
+- `rust/src/aistudio/{ws,discovery,formatting,context_media}.rs`, `rust/src/ui/{actions,tray_alerts,funnel_health,security_http,backup_widgets,film,prefs_snippets}.rs`, `interface/{app.js,app.css}`: extracted 11 focused Rust submodules (~5,900 lines moved out of `aistudio.rs` and `ui.rs`), unified `appliquerStatsDiffEl()`/`construireLigneDiffEl()`/`construireFragmentCodeLignes()`, hid `#live-plan-wrap` in Multi view, and replaced `.en-cours` with `.plan-actif` on `#live-plan-pill`.
+- `extensions/aistudio-bridge/{protocol.js,content.js}`, `test-aistudio-bridge.js`: updated `buildTurnLimitWrapUpNotice()` and `buildSessionQuotaWrapUpNotice()` (`turns_X_of_Y`), added automatic wrap-up dispatch with `turnLimitWrapUpSent` anti-loop lock, Native FC `rebound_notice` propagation, and `getLiveAiStudioStateMeta(1)` turn alignment.
+
 ## [3.37.0] - 2026-12-12 — 100% Canonical Rust Runtime & Test Suites, Zero Linux libxdo Dependency, Gemini Web Draft Fix & Modular Cleanup
 
 ### Changed & Fixed

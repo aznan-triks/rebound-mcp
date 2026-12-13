@@ -1175,21 +1175,41 @@ async fn handle_admin(
 
             if want_tree {
                 let root = state.tool_ctx.project_root.read().unwrap().clone();
-                let ro_folders = state.tool_ctx.current_read_only_folders();
-                let (rels, is_cut, entree_apercu) = tokio::task::spawn_blocking(move || {
-                    let (files, cut) = list_project_files(&root, Duration::from_secs(2));
-                    let total = files.len();
-                    let rels: Vec<String> = files
-                        .iter()
-                        .map(|f| rel_of(&root, &ro_folders, f))
-                        .filter(|r| !is_secret_rel_path(r))
-                        .take(TREE_MAX)
-                        .collect();
-                    let entree = choose_preview_entry(&rels);
-                    (rels, total > TREE_MAX || cut, entree)
-                })
-                .await
-                .unwrap_or_else(|_| (Vec::new(), true, String::new()));
+                let cached = state
+                    .tool_ctx
+                    .scene
+                    .lock()
+                    .unwrap()
+                    .get_cached_tree(&root, crate::scene::TREE_CACHE_TTL);
+                let (rels, is_cut, entree_apercu) = if let Some(hit) = cached {
+                    hit
+                } else {
+                    let ro_folders = state.tool_ctx.current_read_only_folders();
+                    let root_walk = root.clone();
+                    let fresh = tokio::task::spawn_blocking(move || {
+                        let (files, cut) = list_project_files(&root_walk, Duration::from_secs(2));
+                        let total = files.len();
+                        let rels: Vec<String> = files
+                            .iter()
+                            .map(|f| rel_of(&root_walk, &ro_folders, f))
+                            .filter(|r| !is_secret_rel_path(r))
+                            .take(TREE_MAX)
+                            .collect();
+                        let entree = choose_preview_entry(&rels);
+                        (rels, total > TREE_MAX || cut, entree)
+                    })
+                    .await
+                    .unwrap_or_else(|_| (Vec::new(), true, String::new()));
+                    if !fresh.0.is_empty() || !fresh.1 {
+                        state.tool_ctx.scene.lock().unwrap().set_cached_tree(
+                            root,
+                            fresh.0.clone(),
+                            fresh.1,
+                            fresh.2.clone(),
+                        );
+                    }
+                    fresh
+                };
                 out.insert("arbreCoupe".into(), json!(is_cut));
                 out.insert("arbre".into(), json!(rels));
                 if !entree_apercu.is_empty() {

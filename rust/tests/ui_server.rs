@@ -145,6 +145,25 @@ async fn ui_server_core_settings_ide_mode_and_permanent_folders() {
     let fav_bytes = fav_resp.bytes().await.unwrap();
     assert!(fav_bytes.len() > 64 && &fav_bytes[..4] == &[0, 0, 1, 0]);
 
+    let mod_resp = ui
+        .client
+        .get(format!("{}/modules/integrate.js", ui.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mod_resp.status().as_u16(), 200);
+    let mod_text = mod_resp.text().await.unwrap();
+    assert!(mod_text.contains("export async function rendrePanneauIntegrer"));
+
+    let ms_full = ui.get_json("/api/multi-sync?mode=full").await;
+    assert_eq!(ms_full["ok"], Value::Bool(true));
+    assert_eq!(ms_full["mode"], json!("full"));
+    assert!(ms_full["items"].is_array());
+    let ms_act = ui.get_json("/api/multi-sync?mode=activity").await;
+    assert_eq!(ms_act["ok"], Value::Bool(true));
+    assert_eq!(ms_act["mode"], json!("activity"));
+    assert!(ms_act["active"].is_array());
+
     assert_eq!(
         ui.client
             .get(format!("{}/api/etat", ui.base_url))
