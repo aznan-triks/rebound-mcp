@@ -318,6 +318,7 @@ export async function rendrePanneauIntegrer(ctx) {
         try {
           const r = await api('action', {
             nom: 'aistudio-swarm-spawn',
+            project: activeProjDir ? nomDossier(activeProjDir) : '',
             tasks,
             useWorktrees: !!swWtCb.checked,
             openCompare: !!swCmpCb.checked,

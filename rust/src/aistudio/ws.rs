@@ -79,6 +79,8 @@ pub(super) struct WsReader {
     rx: OwnedReadHalf,
     buf: Vec<u8>,
     pos: usize,
+    frag_buf: Vec<u8>,
+    in_frag: bool,
 }
 
 pub(super) enum WsEvent {
@@ -128,7 +130,7 @@ impl WsReader {
         } else {
             let b = self.read_exact_buffered(8).await?;
             let v = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            if v > 32 * 1024 * 1024 {
+            if v > 72 * 1024 * 1024 {
                 bail!("WebSocket frame too large: {v}");
             }
             v as usize
@@ -149,31 +151,47 @@ impl WsReader {
     }
 
     pub(super) async fn next_event(&mut self) -> Result<WsEvent> {
-        let mut frag_buf: Vec<u8> = Vec::new();
-        let mut in_frag = false;
         loop {
             let (fin, opcode, payload) = match self.read_frame().await {
                 Ok(f) => f,
-                Err(_) => return Ok(WsEvent::Closed),
+                Err(_) => {
+                    self.frag_buf.clear();
+                    self.in_frag = false;
+                    return Ok(WsEvent::Closed);
+                }
             };
             match opcode {
-                0x8 => return Ok(WsEvent::Closed),
+                0x8 => {
+                    self.frag_buf.clear();
+                    self.in_frag = false;
+                    return Ok(WsEvent::Closed);
+                }
+                // RFC 6455 §5.4: control frames (Ping/Pong) may be injected in the middle of a fragmented message.
                 0x9 => return Ok(WsEvent::Ping(payload)),
                 0xA => continue,
                 0x1 | 0x2 => {
                     if fin {
+                        self.frag_buf.clear();
+                        self.in_frag = false;
                         let s = String::from_utf8_lossy(&payload).into_owned();
                         return Ok(WsEvent::Text(s));
                     }
-                    frag_buf.clear();
-                    frag_buf.extend_from_slice(&payload);
-                    in_frag = true;
+                    self.frag_buf.clear();
+                    self.frag_buf.extend_from_slice(&payload);
+                    self.in_frag = true;
                 }
                 0x0 => {
-                    if in_frag {
-                        frag_buf.extend_from_slice(&payload);
+                    if self.in_frag {
+                        if self.frag_buf.len().saturating_add(payload.len()) > 72 * 1024 * 1024 {
+                            self.frag_buf.clear();
+                            self.in_frag = false;
+                            return Ok(WsEvent::Closed);
+                        }
+                        self.frag_buf.extend_from_slice(&payload);
                         if fin {
-                            let s = String::from_utf8_lossy(&frag_buf).into_owned();
+                            let bytes = std::mem::take(&mut self.frag_buf);
+                            self.in_frag = false;
+                            let s = String::from_utf8_lossy(&bytes).into_owned();
                             return Ok(WsEvent::Text(s));
                         }
                     }
@@ -228,5 +246,14 @@ pub(super) async fn connect_loopback_ws(port: u16, ws_path: &str) -> Result<(WsR
     }
     let leftover = header_buf[header_end..].to_vec();
     let (rx, tx) = stream.into_split();
-    Ok((WsReader { rx, buf: leftover, pos: 0 }, WsWriter { tx }))
+    Ok((
+        WsReader {
+            rx,
+            buf: leftover,
+            pos: 0,
+            frag_buf: Vec::new(),
+            in_frag: false,
+        },
+        WsWriter { tx },
+    ))
 }

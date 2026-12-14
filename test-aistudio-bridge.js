@@ -1282,7 +1282,8 @@ function freePort() {
         acSrc.includes('data-rebound-passthrough="1"') &&
         acSrc.includes('seg-modes') &&
         !bgSrcUpd.includes('unescape(encodeURIComponent(') &&
-        bgSrcUpd.includes('new TextEncoder().encode(res.text)') &&
+        bgSrcUpd.includes('new TextEncoder().encode(cleanText)') &&
+        bgSrcUpd.includes('stripReadFileFormatting') &&
         !appJsSrc.includes('/api/capture/${') &&
         appJsSrc.includes('/api/scene-capture?name=') &&
         appJsSrc.includes('function appliquerBadgeModeEditeur(') &&
@@ -2471,6 +2472,183 @@ function freePort() {
         'AI Studio preset idempotency handles CDK dialog overlays, mat-icon labels, aria-haspopup=menu, same-name updates without duplicates, and single-flight lock',
         hasHelpers && behavioralOk,
         JSON.stringify(diag)
+      );
+    }
+
+    // 59. Gemini Web Auto-Continue stale completed plan guard & negative/conditional completion cue guard
+    {
+      const nowMs = Date.now();
+      const stalePlanGt = {
+        connectedServers: 1,
+        runningJobs: 0,
+        activeCalls: 0,
+        pendingAccessCount: 0,
+        hasPlan: true,
+        totalSteps: 4,
+        doneSteps: 4,
+        remainingSteps: 0,
+        blockedSteps: 0,
+        nextStepTitle: '',
+        planUpdatedAtMs: nowMs - 60000,
+      };
+      const stStalePlan = AC.classifyTurnState(
+        {
+          isGenerating: false,
+          hasContinueButton: false,
+          hasRetryButton: false,
+          errorText: '',
+          lastTurnText: '\u00c9tape 1 appliqu\u00e9e, je passe \u00e0 la suite des corrections.',
+          groundTruth: stalePlanGt,
+        },
+        {
+          previousTexts: [],
+          consecutiveCount: 0,
+          consecutiveRetries: 0,
+          maxConsecutive: 8,
+          continueMode: 'until_done',
+          sessionActivitySinceMs: nowMs,
+          nowMs,
+        }
+      );
+      const stFreshPlan = AC.classifyTurnState(
+        {
+          isGenerating: false,
+          hasContinueButton: false,
+          hasRetryButton: false,
+          errorText: '',
+          lastTurnText: 'Derni\u00e8re v\u00e9rification pass\u00e9e.',
+          groundTruth: Object.assign({}, stalePlanGt, { planUpdatedAtMs: nowMs + 500 }),
+        },
+        {
+          previousTexts: [],
+          consecutiveCount: 0,
+          consecutiveRetries: 0,
+          maxConsecutive: 8,
+          continueMode: 'until_done',
+          sessionActivitySinceMs: nowMs,
+          nowMs: nowMs + 1000,
+        }
+      );
+      const negFr = AC.hasExplicitCompletionCue("La t\u00e2che n'est pas encore termin\u00e9e, il reste des corrections.");
+      const negEn = AC.hasExplicitCompletionCue('Not all done yet, moving to the next file.');
+      const condFr = AC.hasExplicitCompletionCue('On commite d\u00e8s que tout est termin\u00e9.');
+      const condEn = AC.hasExplicitCompletionCue('Notify me once everything is complete.');
+      const questFr = AC.hasExplicitCompletionCue('Tout est termin\u00e9 ?');
+      const quotedFr = AC.hasExplicitCompletionCue('La pastille affiche "tout est termin\u00e9" par erreur.');
+      const fencedFr = AC.hasExplicitCompletionCue('```\nTout est termin\u00e9\n```\nOn continue.');
+      const realDoneFr = AC.hasExplicitCompletionCue('Les tests sont verts, tout est termin\u00e9.');
+      ok(
+        'Auto-Continue ignores stale completed plans from prior sessions and rejects negated/conditional/quoted completion cues',
+        stStalePlan.action === 'send_prompt' &&
+          stStalePlan.reason === 'until_done_active' &&
+          stFreshPlan.state === 'done' &&
+          stFreshPlan.reason === 'mcp_plan_complete' &&
+          negFr === false &&
+          negEn === false &&
+          condFr === false &&
+          condEn === false &&
+          questFr === false &&
+          quotedFr === false &&
+          fencedFr === false &&
+          realDoneFr === true,
+        JSON.stringify({ stStalePlan, stFreshPlan, negFr, negEn, condFr, condEn, questFr, quotedFr, fencedFr, realDoneFr })
+      );
+    }
+
+    // 60. AI Studio protocol security & transport parity (WRITE_TOOLS, strict retry, token redaction, read_file strip, ext meta-tool filter)
+    {
+      const writeChecks = [
+        'virtual_mouse',
+        'fetch_url',
+        'manage_worktree',
+        'plan_manage',
+        'request_access',
+        'aistudio_extract_media',
+        'aistudio_generate_media',
+        'aistudio_spawn_swarm',
+        'aistudio_ui_action',
+        'aistudio_configure',
+      ].every(t => P.isWriteTool(t) === true);
+      const readChecks = ['read_file', 'batch_read', 'aistudio_get_state', 'aistudio_list_models']
+        .every(t => P.isWriteTool(t) === false);
+
+      const retryRead = P.shouldRetryMcpError('read_file', 'HTTP 503') && P.shouldRetryMcpError('read_file', 'timed out');
+      const retryIdem = P.shouldRetryMcpError('write_file', 'HTTP 503') && !P.shouldRetryMcpError('write_file', 'timed out');
+      const retryNonIdem = !P.shouldRetryMcpError('execute_command', 'HTTP 503') &&
+        !P.shouldRetryMcpError('undo_change', 'Failed to fetch') &&
+        !P.shouldRetryMcpError('git_push', 'HTTP 502') &&
+        P.shouldRetryMcpError('undo_change', 'HTTP 404: session not found');
+
+      const redacted = P.sanitizeMcpError(`POST ${LOOPBACK}:9491/mcp/secret_tok_99 failed`);
+      const rawReadOut = 'File: config.json (3 lines)\n\n   1 | {\n   2 |   "ok": true\n   3 | }\n\n[hook note] info';
+      const strippedJson = P.stripReadFileFormatting(rawReadOut);
+      const parsedStripped = JSON.parse(strippedJson);
+      const untouchedRaw = P.stripReadFileFormatting('{"raw": 1}');
+
+      const extMeta = P.getMetaToolsForTransport('ext').map(t => t.name);
+      const cdpMeta = P.getMetaToolsForTransport('cdp').map(t => t.name);
+      const extPrompt = P.buildSystemInstructions({
+        projects: [{ id: 'p1', name: 'demo', folder: 'D:/demo', enabled: true }],
+        toolsByProject: { p1: [{ name: 'read_file', description: 'Read file', inputSchema: { type: 'object', properties: {} } }] },
+        transport: 'ext',
+      });
+      const extDecls = P.buildGeminiFunctionDeclarationsForProjects(
+        [{ id: 'p1', name: 'demo', enabled: true, connected: true }],
+        { p1: [{ name: 'read_file', description: 'Read file', inputSchema: { type: 'object', properties: {} } }] },
+        { transport: 'ext' }
+      ).map(d => d.name);
+
+      ok(
+        'Protocol enforces side-effect WRITE_TOOLS, strict non-idempotent retry, token redaction, clean read_file stripping, and ext transport meta-tool filtering',
+        writeChecks &&
+          readChecks &&
+          retryRead &&
+          retryIdem &&
+          retryNonIdem &&
+          !redacted.includes('secret_tok_99') &&
+          redacted.includes('/mcp/[REDACTED]') &&
+          parsedStripped.ok === true &&
+          untouchedRaw === '{"raw": 1}' &&
+          !extMeta.includes('aistudio_spawn_swarm') &&
+          !extMeta.includes('aistudio_extract_media') &&
+          cdpMeta.includes('aistudio_spawn_swarm') &&
+          !extPrompt.includes('aistudio_spawn_swarm') &&
+          !extDecls.includes('aistudio_spawn_swarm'),
+        JSON.stringify({ writeChecks, readChecks, retryRead, retryIdem, retryNonIdem, redacted, strippedJson, extMetaCount: extMeta.length, cdpMetaCount: cdpMeta.length })
+      );
+    }
+
+    // 61. power.js transient error false-positive guard & TextEncoder UTF-8 SVG extraction
+    {
+      const prose429 = PWR.detectTransientTurnError('HTTP 429 and 503 are common status codes when an API sees high demand or something went wrong.');
+      const proseQuestion = PWR.detectTransientTurnError('Why did the server return 503 under high demand?');
+      const realMarker = PWR.detectTransientTurnError({
+        textContent: 'Something went wrong (503)',
+        querySelector: sel => (sel.includes('error') ? {} : null),
+      });
+      const realNotice = PWR.detectTransientTurnError('', ['503 service under high demand']);
+
+      const fakeSvg = {
+        outerHTML: '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><text>R\u00e9sum\u00e9 \u00e9\u00e0\u00e7</text>' + ' '.repeat(60) + '</svg>',
+        closest: () => null,
+        getBoundingClientRect: () => ({ width: 120, height: 120 }),
+      };
+      const fakeTurn = {
+        querySelectorAll: sel => (sel === 'svg' ? [fakeSvg] : []),
+      };
+      const svgMedia = await PWR.extractGeneratedMediaFromTurnDom(fakeTurn, { filenamePrefix: 'utf8' });
+      const decodedSvg = svgMedia.length ? Buffer.from(svgMedia[0].data, 'base64').toString('utf8') : '';
+
+      ok(
+        'detectTransientTurnError rejects conversational 429/503/high-demand prose while keeping real error markers/notices, and SVG extraction preserves UTF-8 cleanly',
+        prose429.matched === false &&
+          proseQuestion.matched === false &&
+          realMarker.matched === true &&
+          realNotice.matched === true &&
+          svgMedia.length === 1 &&
+          svgMedia[0].mimeType === 'image/svg+xml' &&
+          decodedSvg.includes('R\u00e9sum\u00e9 \u00e9\u00e0\u00e7'),
+        JSON.stringify({ prose429, proseQuestion, realMarker, realNotice, svgCount: svgMedia.length })
       );
     }
   }

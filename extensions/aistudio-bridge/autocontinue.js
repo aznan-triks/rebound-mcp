@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.39.0';
+  const AUTOCONTINUE_VERSION = '3.39.1';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -492,7 +492,9 @@
     const raw = String(text || '');
     if (!raw.trim()) return false;
     if (hasExplicitDoneTag(raw)) return true;
-    const tail = raw.slice(-900);
+    const stripped = stripQuotedProtocolTags(raw)
+      .replace(/[\u00ab"'][^\u00bb"'\n]{1,120}[\u00bb"']/g, ' ');
+    const tail = stripped.slice(-900);
     const ascii = tail.normalize ? tail.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : tail;
     const patterns = [
       /\b(?:tache|travail|migration|release|deploiement)\s+(?:est\s+)?(?:entierement\s+|completement\s+)?termine[es]?\b/i,
@@ -503,7 +505,17 @@
       /\b(?:all done|fully complete|task complete|everything is (?:now )?(?:complete|done|finished)|work is (?:now )?(?:complete|done|finished)|all steps (?:are )?complete|nothing left to do|no (?:remaining|further) (?:steps?|tasks?|actions?|work))\b/i,
       /\baucune action restante\b/i,
     ];
-    return patterns.some(re => re.test(ascii));
+    const negOrCondPrefixRe = /(?:^|[\n.!;:])[^\n.!;:]{0,60}\b(?:n['’]est\s+pas|ne\s+sont\s+pas|pas\s+encore|non|jamais|not\s+(?:yet\s+)?|isn['’]t|aren['’]t|wasn['’]t|until|before|once|when|if|si|quand|lorsque|des\s+que|tant\s+que|avant\s+que|verifier\s+(?:si|que)|check\s+(?:if|whether))\s*$/i;
+    for (const re of patterns) {
+      const m = re.exec(ascii);
+      if (!m) continue;
+      const before = ascii.slice(Math.max(0, m.index - 80), m.index);
+      const after = ascii.slice(m.index + m[0].length, m.index + m[0].length + 6);
+      if (negOrCondPrefixRe.test(before)) continue;
+      if (/^\s*\?/.test(after)) continue;
+      return true;
+    }
+    return false;
   }
 
   function hasBlockingUserQuestion(text) {
@@ -935,7 +947,16 @@
         });
       }
       if (totalSteps > 0 && remainingSteps === 0) {
-        return { state: 'done', action: 'stop', reason: 'mcp_plan_complete' };
+        const planUpdatedAtMs = Number(gt.planUpdatedAtMs || 0);
+        const activitySinceMs = Number(hist.sessionActivitySinceMs || 0);
+        const nowRefMs = Number.isFinite(hist.nowMs) ? Number(hist.nowMs) : Date.now();
+        const isStaleCompletedPlan = planUpdatedAtMs > 0 && (
+          (activitySinceMs > 0 && planUpdatedAtMs < activitySinceMs) ||
+          (activitySinceMs <= 0 && nowRefMs - planUpdatedAtMs > 15 * 60 * 1000)
+        );
+        if (!isStaleCompletedPlan) {
+          return { state: 'done', action: 'stop', reason: 'mcp_plan_complete' };
+        }
       }
     }
 
@@ -995,6 +1016,7 @@
       remainingSteps: 0,
       blockedSteps: 0,
       nextStepTitle: '',
+      planUpdatedAtMs: 0,
       projects,
       servers: servers || [],
       defaultIconDataUrl,
@@ -1031,6 +1053,7 @@
       remainingSteps: Number(srv.remainingSteps || 0),
       blockedSteps: Number(srv.blockedSteps || 0),
       nextStepTitle: String(srv.nextStepTitle || ''),
+      planUpdatedAtMs: Number(srv.planUpdatedAtMs || 0),
       projects,
       servers,
       defaultIconDataUrl,
@@ -2413,6 +2436,7 @@
       inFlight: false,
       lastActionAt: 0,
       lastAllowAt: 0,
+      sessionActivitySinceMs: Date.now(),
       lastComposerInputAt: 0,
       composerDraftArmed: false,
       lastSubmittedPrompt: '',
@@ -2634,6 +2658,7 @@
         state.allowCount = 0;
         state.asyncWaitStreak = 0;
         state.mcpBusySince = 0;
+        state.sessionActivitySinceMs = Date.now();
         state.lastUrl = location.href;
         state.boundConversationUrl = location.href;
         waitedTurnKey = '';
@@ -3142,6 +3167,7 @@
         asyncWaitStreak: state.asyncWaitStreak,
         backoffEnabled: state.backoffEnabled,
         mcpBusyElapsedMs: state.mcpBusySince ? (Date.now() - state.mcpBusySince) : 0,
+        sessionActivitySinceMs: state.sessionActivitySinceMs,
       });
 
       let effectiveDecision = decision;
@@ -3583,6 +3609,7 @@
       state.consecutiveRetries = 0;
       state.allowCount = 0;
       state.asyncWaitStreak = 0;
+      state.sessionActivitySinceMs = Date.now();
       waitedTurnKey = '';
       clearDelayState();
       state.previousTexts = [];
@@ -3616,6 +3643,7 @@
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
         state.allowCount = 0;
+        state.sessionActivitySinceMs = Date.now();
         state.previousTexts = [];
         if (state.pausedByManualStop && hasDraft) {
           addLog('info', 'User sent a new message — resuming Auto-Continue', true);
@@ -3977,8 +4005,18 @@
         const projLabel = gt.matchedProject
           ? `${gt.matchedProject}${gt.scopeMode === 'manual' ? ' (pinned)' : ''}`
           : `${Number(gt.connectedServers)} server${Number(gt.connectedServers) > 1 ? 's' : ''}`;
+        const isStalePlan = Boolean(
+          gt.hasPlan &&
+          Number(gt.totalSteps || 0) > 0 &&
+          Number(gt.remainingSteps || 0) === 0 &&
+          Number(gt.planUpdatedAtMs || 0) > 0 &&
+          state.sessionActivitySinceMs > 0 &&
+          Number(gt.planUpdatedAtMs) < state.sessionActivitySinceMs
+        );
         const planTxt = gt.hasPlan
-          ? `Plan ${gt.doneSteps || 0}/${gt.totalSteps || 0} done${gt.nextStepTitle ? ` (next: ${gt.nextStepTitle})` : ''}`
+          ? (isStalePlan
+            ? `Previous plan ${gt.doneSteps || 0}/${gt.totalSteps || 0} done (stale — ignored)`
+            : `Plan ${gt.doneSteps || 0}/${gt.totalSteps || 0} done${gt.nextStepTitle ? ` (next: ${gt.nextStepTitle})` : ''}`)
           : 'No active plan';
         gtLine.textContent = `MCP ground truth (${projLabel}): ${planTxt}`;
       } else if (gt && gt.scopeMode === 'none') {
@@ -4235,6 +4273,7 @@
         state.consecutiveRetries = 0;
         state.allowCount = 0;
         state.asyncWaitStreak = 0;
+        state.sessionActivitySinceMs = Date.now();
         waitedTurnKey = '';
         clearDelayState();
         state.previousTexts = [];

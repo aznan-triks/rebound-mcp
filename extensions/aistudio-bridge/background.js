@@ -26,6 +26,16 @@ const DEFAULT_SETTINGS = {
 // Runtime in-memory MCP connection state per project ID (survives across tab messages while SW is alive).
 const runtime = new Map();
 let lastSyncedTitles = new Map(); // projectId -> title
+const tabSessionSettings = new Map(); // tabKey -> partial settings patch (persist: false)
+let inFlightToolCalls = 0;
+let pendingDeferredReload = false;
+
+function sanitizeErr(err) {
+  const raw = err && err.message ? err.message : String(err || '');
+  return typeof ReboundProtocol.sanitizeMcpError === 'function'
+    ? ReboundProtocol.sanitizeMcpError(raw)
+    : raw.replace(/(\/mcp\/)[A-Za-z0-9_-]+/g, '$1[REDACTED]');
+}
 
 function getRuntime(projectId) {
   let st = runtime.get(projectId);
@@ -83,7 +93,7 @@ function parseSseOrJsonText(text, contentType) {
 
 let rpcSeq = 1;
 
-async function mcpPost(project, bodyObj, sessionId) {
+async function mcpPost(project, bodyObj, sessionId, timeoutMs) {
   const headers = {
     'Content-Type': 'application/json',
     'Accept': 'application/json, text/event-stream',
@@ -91,18 +101,31 @@ async function mcpPost(project, bodyObj, sessionId) {
   if (sessionId) {
     headers['Mcp-Session-Id'] = sessionId;
   }
-  const resp = await fetch(project.url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(bodyObj),
-  });
-  const nextSid = resp.headers.get('mcp-session-id') || sessionId || '';
-  const text = await resp.text();
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status}: ${text.slice(0, 240) || resp.statusText}`);
+  const limitMs = Math.max(1000, Number(timeoutMs) || 180000);
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), limitMs) : null;
+  try {
+    const resp = await fetch(project.url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(bodyObj),
+      signal: ctrl ? ctrl.signal : undefined,
+    });
+    const nextSid = resp.headers.get('mcp-session-id') || sessionId || '';
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}: ${sanitizeErr(text.slice(0, 240) || resp.statusText)}`);
+    }
+    const parsed = parseSseOrJsonText(text, resp.headers.get('content-type'));
+    return { status: resp.status, sessionId: nextSid, body: parsed };
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error(`MCP request timed out after ${Math.round(limitMs / 1000)}s`);
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  const parsed = parseSseOrJsonText(text, resp.headers.get('content-type'));
-  return { status: resp.status, sessionId: nextSid, body: parsed };
 }
 
 async function connectProject(project, forceReconnect) {
@@ -132,7 +155,8 @@ async function connectProject(project, forceReconnect) {
             },
           },
         },
-        ''
+        '',
+        15000
       );
       if (initResp.body && initResp.body.error) {
         throw new Error(initResp.body.error.message || 'MCP initialize failed');
@@ -149,7 +173,8 @@ async function connectProject(project, forceReconnect) {
         await mcpPost(
           project,
           { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
-          sid
+          sid,
+          10000
         );
       } catch {
         // Some servers return 202/204 or ignore notifications; safe to proceed.
@@ -158,7 +183,8 @@ async function connectProject(project, forceReconnect) {
       const listResp = await mcpPost(
         project,
         { jsonrpc: '2.0', id: rpcSeq++, method: 'tools/list', params: {} },
-        sid
+        sid,
+        15000
       );
       if (listResp.body && listResp.body.error) {
         throw new Error(listResp.body.error.message || 'MCP tools/list failed');
@@ -176,7 +202,7 @@ async function connectProject(project, forceReconnect) {
       return st;
     } catch (err) {
       st.connected = false;
-      st.lastError = err && err.message ? err.message : String(err);
+      st.lastError = sanitizeErr(err);
       st.lastCheckedAt = Date.now();
       return st;
     } finally {
@@ -280,8 +306,13 @@ async function callProjectTool(project, toolName, args, retryOnExpired) {
     if (resp.sessionId) st.sessionId = resp.sessionId;
     const ms = Date.now() - t0;
     if (resp.body && resp.body.error) {
-      const msg = resp.body.error.message || JSON.stringify(resp.body.error);
-      if (retryOnExpired && /session|not initialized|404/i.test(msg)) {
+      const msg = sanitizeErr(resp.body.error.message || JSON.stringify(resp.body.error));
+      const canRetry = retryOnExpired && (
+        typeof ReboundProtocol.shouldRetryMcpError === 'function'
+          ? ReboundProtocol.shouldRetryMcpError(toolName, msg)
+          : !ReboundProtocol.isWriteTool(toolName)
+      );
+      if (canRetry && /session|not initialized|404/i.test(msg)) {
         await connectProject(project, true);
         return callProjectTool(project, toolName, args, false);
       }
@@ -293,10 +324,15 @@ async function callProjectTool(project, toolName, args, retryOnExpired) {
     const images = isErr ? [] : (typeof ReboundProtocol.extractMcpMedia === 'function'
       ? ReboundProtocol.extractMcpMedia(resultObj)
       : ReboundProtocol.extractMcpImages(resultObj));
-    return { ok: !isErr, ms, text, error: isErr ? text : '', images };
+    return { ok: !isErr, ms, text: isErr ? '' : text, error: isErr ? sanitizeErr(text) : '', images };
   } catch (err) {
-    const msg = err && err.message ? err.message : String(err);
-    if (retryOnExpired && /HTTP 404|HTTP 502|HTTP 503|Failed to fetch|NetworkError|session/i.test(msg)) {
+    const msg = sanitizeErr(err);
+    const canRetry = retryOnExpired && (
+      typeof ReboundProtocol.shouldRetryMcpError === 'function'
+        ? ReboundProtocol.shouldRetryMcpError(toolName, msg)
+        : !ReboundProtocol.isWriteTool(toolName)
+    );
+    if (canRetry && /HTTP 404|HTTP 502|HTTP 503|Failed to fetch|NetworkError|session/i.test(msg)) {
       if (/HTTP 502|HTTP 503|Failed to fetch|NetworkError/i.test(msg)) {
         await new Promise(resolve => setTimeout(resolve, 1500));
       }
@@ -309,7 +345,7 @@ async function callProjectTool(project, toolName, args, retryOnExpired) {
   }
 }
 
-function resolveTargetProject(projects, requestedName) {
+function resolveTargetProject(projects, requestedName, allowPartial) {
   const enabled = projects.filter(p => p.enabled);
   if (!enabled.length) return { error: 'No enabled rebound-mcp project. Paste a link in the Rebound cockpit.' };
   const req = String(requestedName || '').trim().toLowerCase();
@@ -321,34 +357,42 @@ function resolveTargetProject(projects, requestedName) {
   }
   const exact = enabled.find(p => p.name.toLowerCase() === req);
   if (exact) return { project: exact };
-  const partials = enabled.filter(p => p.name.toLowerCase().includes(req));
-  if (partials.length === 1) return { project: partials[0] };
-  if (partials.length > 1) {
-    return {
-      error: `Ambiguous project "${requestedName}" matches: ${partials.map(p => p.name).join(', ')}`,
-    };
+  if (allowPartial !== false) {
+    const partials = enabled.filter(p => p.name.toLowerCase().includes(req));
+    if (partials.length === 1) return { project: partials[0] };
+    if (partials.length > 1) {
+      return {
+        error: `Ambiguous project "${requestedName}" matches: ${partials.map(p => p.name).join(', ')}`,
+      };
+    }
   }
   return {
     error: `Unknown project "${requestedName}". Active projects: ${enabled.map(p => p.name).join(', ')}`,
   };
 }
 
-async function buildFullState() {
-  const { projects, settings } = await loadStore();
+async function buildFullState(tabKey) {
+  const { projects, settings: storedSettings } = await loadStore();
+  const sessionPatch = tabKey && tabSessionSettings.get(tabKey);
+  const settings = sessionPatch ? Object.assign({}, storedSettings, sessionPatch) : storedSettings;
   const toolsByProject = {};
   const instructionsByProject = {};
   const enrichedProjects = projects.map(p => {
     const st = getRuntime(p.id);
     toolsByProject[p.id] = st.tools;
     instructionsByProject[p.id] = st.instructions;
-    return Object.assign({}, p, {
+    return {
+      id: p.id,
+      name: p.name,
+      folder: p.folder || '',
+      port: p.port || 0,
+      enabled: Boolean(p.enabled),
       connected: st.connected,
       connecting: st.connecting,
       toolCount: st.tools.length,
       iconDataUrl: st.iconDataUrl || p.iconDataUrl || '',
-      lastError: st.lastError,
-      sessionId: st.sessionId,
-    });
+      lastError: sanitizeErr(st.lastError),
+    };
   });
 
   const enabledConnected = enrichedProjects.filter(p => p.enabled && p.connected);
@@ -364,10 +408,12 @@ async function buildFullState() {
         projects: enabledConnected,
         toolsByProject,
         instructionsByProject,
+        transport: 'ext',
       })
     : '';
 
   return {
+    transport: 'ext',
     projects: enrichedProjects,
     toolsByProject,
     instructionsByProject,
@@ -396,7 +442,10 @@ async function syncChatTitle(title, targetProjectName) {
   }
 }
 
-async function handleMessage(msg) {
+async function handleMessage(msg, sender) {
+  const tabKey = sender && sender.tab && typeof sender.tab.id === 'number'
+    ? `tab_${sender.tab.id}`
+    : 'global';
   switch (msg && msg.type) {
     case 'GET_STATE': {
       const { projects } = await loadStore();
@@ -405,13 +454,13 @@ async function handleMessage(msg) {
       if (toConnect.length && msg.autoConnect !== false) {
         await Promise.all(toConnect.map(p => connectProject(p, false)));
       }
-      return { ok: true, state: await buildFullState() };
+      return { ok: true, state: await buildFullState(tabKey) };
     }
 
     case 'CONNECT_ALL': {
       const { projects } = await loadStore();
       await Promise.all(projects.filter(p => p.enabled).map(p => connectProject(p, true)));
-      return { ok: true, state: await buildFullState() };
+      return { ok: true, state: await buildFullState(tabKey) };
     }
 
     case 'CONNECT_ONE': {
@@ -419,7 +468,7 @@ async function handleMessage(msg) {
       const target = projects.find(p => p.id === msg.projectId);
       if (!target) return { ok: false, error: 'Project not found' };
       await connectProject(target, true);
-      return { ok: true, state: await buildFullState() };
+      return { ok: true, state: await buildFullState(tabKey) };
     }
 
     case 'IMPORT_BUNDLE': {
@@ -446,7 +495,7 @@ async function handleMessage(msg) {
         const p = byUrl.get(item.url);
         return p ? connectProject(p, true) : Promise.resolve();
       }));
-      return { ok: true, importedCount: imported.length, state: await buildFullState() };
+      return { ok: true, importedCount: imported.length, state: await buildFullState(tabKey) };
     }
 
     case 'TOGGLE_PROJECT': {
@@ -457,7 +506,7 @@ async function handleMessage(msg) {
         await saveStore({ projects });
         if (target.enabled) await connectProject(target, false);
       }
-      return { ok: true, state: await buildFullState() };
+      return { ok: true, state: await buildFullState(tabKey) };
     }
 
     case 'REMOVE_PROJECT': {
@@ -466,49 +515,64 @@ async function handleMessage(msg) {
       runtime.delete(msg.projectId);
       lastSyncedTitles.delete(msg.projectId);
       await saveStore({ projects: next });
-      return { ok: true, state: await buildFullState() };
+      return { ok: true, state: await buildFullState(tabKey) };
     }
 
     case 'SET_SETTINGS': {
       const { settings } = await loadStore();
       const patch = (msg.patch && typeof msg.patch === 'object') ? msg.patch : {};
-      const next = Object.assign({}, settings);
-      if (patch.mode && ['full_auto', 'read_auto', 'manual'].includes(patch.mode)) next.mode = patch.mode;
-      if (typeof patch.autoInject === 'boolean') next.autoInject = patch.autoInject;
+      const base = msg.persist === false
+        ? Object.assign({}, settings, tabSessionSettings.get(tabKey) || {})
+        : settings;
+      const next = Object.assign({}, base);
+      const cleanPatch = {};
+      if (patch.mode && ['full_auto', 'read_auto', 'manual'].includes(patch.mode)) { next.mode = patch.mode; cleanPatch.mode = next.mode; }
+      if (typeof patch.autoInject === 'boolean') { next.autoInject = patch.autoInject; cleanPatch.autoInject = next.autoInject; }
       if (typeof patch.maxConsecutiveTurns === 'number' && Number.isFinite(patch.maxConsecutiveTurns)) {
         next.maxConsecutiveTurns = Math.max(0, Math.min(5000, Math.round(patch.maxConsecutiveTurns)));
+        cleanPatch.maxConsecutiveTurns = next.maxConsecutiveTurns;
       }
       if (typeof patch.turnDelayMs === 'number' && Number.isFinite(patch.turnDelayMs)) {
         next.turnDelayMs = Math.max(0, Math.min(30000, Math.round(patch.turnDelayMs)));
+        cleanPatch.turnDelayMs = next.turnDelayMs;
       }
       if (typeof patch.resultBudgetChars === 'number' && Number.isFinite(patch.resultBudgetChars)) {
         next.resultBudgetChars = Math.max(32000, Math.min(800000, Math.round(patch.resultBudgetChars)));
+        cleanPatch.resultBudgetChars = next.resultBudgetChars;
       }
       if (typeof patch.contextWarnPct === 'number' && Number.isFinite(patch.contextWarnPct)) {
         next.contextWarnPct = Math.max(20, Math.min(95, Math.round(patch.contextWarnPct)));
+        cleanPatch.contextWarnPct = next.contextWarnPct;
       }
       if (typeof patch.contextCriticalPct === 'number' && Number.isFinite(patch.contextCriticalPct)) {
         next.contextCriticalPct = Math.max((next.contextWarnPct || 60) + 5, Math.min(99, Math.round(patch.contextCriticalPct)));
+        cleanPatch.contextCriticalPct = next.contextCriticalPct;
       }
-      if (typeof patch.autoWrapUpEnabled === 'boolean') next.autoWrapUpEnabled = patch.autoWrapUpEnabled;
+      if (typeof patch.autoWrapUpEnabled === 'boolean') { next.autoWrapUpEnabled = patch.autoWrapUpEnabled; cleanPatch.autoWrapUpEnabled = next.autoWrapUpEnabled; }
       if (typeof patch.autoWrapUpPct === 'number' && Number.isFinite(patch.autoWrapUpPct)) {
         next.autoWrapUpPct = Math.max(50, Math.min(99, Math.round(patch.autoWrapUpPct)));
+        cleanPatch.autoWrapUpPct = next.autoWrapUpPct;
       }
-      if (typeof patch.autoMaxOutput === 'boolean') next.autoMaxOutput = patch.autoMaxOutput;
-      if (typeof patch.autoRetryErrors === 'boolean') next.autoRetryErrors = patch.autoRetryErrors;
-      if (typeof patch.virtualCursor === 'boolean') next.virtualCursor = patch.virtualCursor;
-      if (typeof patch.autoSubmitSeed === 'boolean') next.autoSubmitSeed = patch.autoSubmitSeed;
-      if (typeof patch.autoPilot === 'boolean') next.autoPilot = patch.autoPilot;
-      if (typeof patch.dynamicThinking === 'boolean') next.dynamicThinking = patch.dynamicThinking;
-      if (typeof patch.defaultProfile === 'string') next.defaultProfile = patch.defaultProfile.trim().slice(0, 48);
-      if (Array.isArray(patch.customProfiles)) next.customProfiles = patch.customProfiles.slice(0, 24);
+      if (typeof patch.autoMaxOutput === 'boolean') { next.autoMaxOutput = patch.autoMaxOutput; cleanPatch.autoMaxOutput = next.autoMaxOutput; }
+      if (typeof patch.autoRetryErrors === 'boolean') { next.autoRetryErrors = patch.autoRetryErrors; cleanPatch.autoRetryErrors = next.autoRetryErrors; }
+      if (typeof patch.virtualCursor === 'boolean') { next.virtualCursor = patch.virtualCursor; cleanPatch.virtualCursor = next.virtualCursor; }
+      if (typeof patch.autoSubmitSeed === 'boolean') { next.autoSubmitSeed = patch.autoSubmitSeed; cleanPatch.autoSubmitSeed = next.autoSubmitSeed; }
+      if (typeof patch.autoPilot === 'boolean') { next.autoPilot = patch.autoPilot; cleanPatch.autoPilot = next.autoPilot; }
+      if (typeof patch.dynamicThinking === 'boolean') { next.dynamicThinking = patch.dynamicThinking; cleanPatch.dynamicThinking = next.dynamicThinking; }
+      if (typeof patch.defaultProfile === 'string') { next.defaultProfile = patch.defaultProfile.trim().slice(0, 48); cleanPatch.defaultProfile = next.defaultProfile; }
+      if (Array.isArray(patch.customProfiles)) { next.customProfiles = patch.customProfiles.slice(0, 24); cleanPatch.customProfiles = next.customProfiles; }
       if (msg.persist !== false) {
         await saveStore({ settings: next });
-        return { ok: true, state: await buildFullState() };
+        const curOv = tabSessionSettings.get(tabKey);
+        if (curOv) {
+          for (const k of Object.keys(cleanPatch)) delete curOv[k];
+          if (!Object.keys(curOv).length) tabSessionSettings.delete(tabKey);
+        }
+        return { ok: true, state: await buildFullState(tabKey) };
       }
-      const st = await buildFullState();
-      st.settings = next;
-      return { ok: true, state: st };
+      const nextOv = Object.assign({}, tabSessionSettings.get(tabKey) || {}, cleanPatch);
+      tabSessionSettings.set(tabKey, nextOv);
+      return { ok: true, state: await buildFullState(tabKey) };
     }
 
     case 'SET_CHAT_TITLE': {
@@ -522,7 +586,7 @@ async function handleMessage(msg) {
         ? projects.find(p => p.id === msg.projectId)
         : null;
       if (!target && msg.project) {
-        const resolved = resolveTargetProject(projects, msg.project);
+        const resolved = resolveTargetProject(projects, msg.project, false);
         if (resolved.project) target = resolved.project;
       }
       if (!target) {
@@ -543,80 +607,93 @@ async function handleMessage(msg) {
       const toolsByProject = {};
       for (const p of connected) toolsByProject[p.id] = getRuntime(p.id).tools;
       const decls = typeof ReboundProtocol.buildGeminiFunctionDeclarationsForProjects === 'function'
-        ? ReboundProtocol.buildGeminiFunctionDeclarationsForProjects(connected, toolsByProject)
-        : ReboundProtocol.toGeminiFunctionDeclarations(getRuntime(connected[0].id).tools);
+        ? ReboundProtocol.buildGeminiFunctionDeclarationsForProjects(connected, toolsByProject, { transport: 'ext' })
+        : ReboundProtocol.toGeminiFunctionDeclarations(getRuntime(connected[0].id).tools, { transport: 'ext' });
       return { ok: true, schemaJson: JSON.stringify(decls, null, 2), count: decls.length };
     }
 
     case 'EXECUTE_CALLS': {
-      const calls = Array.isArray(msg.calls) ? msg.calls : [];
-      const turnId = String(msg.turnId || Date.now());
-      const { projects } = await loadStore();
-      const allReadOnly = calls.every(c => c.valid && !ReboundProtocol.isWriteTool(c.tool));
+      inFlightToolCalls += 1;
+      try {
+        const calls = Array.isArray(msg.calls) ? msg.calls : [];
+        const turnId = String(msg.turnId || Date.now());
+        const { projects, settings: storedSettings } = await loadStore();
+        const sessionPatch = tabSessionSettings.get(tabKey);
+        const settings = sessionPatch ? Object.assign({}, storedSettings, sessionPatch) : storedSettings;
+        const allReadOnly = calls.every(c => c.valid && !ReboundProtocol.isWriteTool(c.tool));
 
-      const execOne = async (call, idx) => {
-        if (!call.valid) {
+        const execOne = async (call, idx) => {
+          if (!call.valid) {
+            return {
+              ok: false,
+              tool: call.tool || 'parse_error',
+              project: call.project || '',
+              ms: 0,
+              text: '',
+              error: call.error || 'Invalid call',
+            };
+          }
+          const allowPartial = !ReboundProtocol.isWriteTool(call.tool);
+          const resolved = resolveTargetProject(projects, call.project, allowPartial);
+          if (resolved.error) {
+            return {
+              ok: false,
+              tool: call.tool,
+              project: call.project || '',
+              ms: 0,
+              text: '',
+              error: resolved.error,
+            };
+          }
+          const proj = resolved.project;
+          const args = Object.assign({}, call.arguments || {});
+          if (ReboundProtocol.supportsIdempotencyKey(call.tool) && !args.idempotency_key) {
+            args.idempotency_key = ReboundProtocol.buildIdempotencyKey(turnId, idx, call.tool, args);
+          }
+          const res = await callProjectTool(proj, call.tool, args, true);
+          const sub = (res.ok && (call.tool === 'batch' || call.tool === 'batch_read') && typeof ReboundProtocol.detectBatchSubErrors === 'function')
+            ? ReboundProtocol.detectBatchSubErrors(res.text || '')
+            : { subErrors: 0, subTotal: 0 };
           return {
-            ok: false,
-            tool: call.tool || 'parse_error',
-            project: call.project || '',
-            ms: 0,
-            text: '',
-            error: call.error || 'Invalid call',
-          };
-        }
-        const resolved = resolveTargetProject(projects, call.project);
-        if (resolved.error) {
-          return {
-            ok: false,
+            ok: res.ok,
             tool: call.tool,
-            project: call.project || '',
-            ms: 0,
-            text: '',
-            error: resolved.error,
+            project: proj.name,
+            ms: res.ms || 0,
+            text: res.text || '',
+            error: res.error || '',
+            subErrors: sub.subErrors,
+            subTotal: sub.subTotal,
+            images: res.images || [],
           };
-        }
-        const proj = resolved.project;
-        const args = Object.assign({}, call.arguments || {});
-        if (ReboundProtocol.supportsIdempotencyKey(call.tool) && !args.idempotency_key) {
-          args.idempotency_key = ReboundProtocol.buildIdempotencyKey(turnId, idx, call.tool, args);
-        }
-        const res = await callProjectTool(proj, call.tool, args, true);
-        const sub = (res.ok && (call.tool === 'batch' || call.tool === 'batch_read') && typeof ReboundProtocol.detectBatchSubErrors === 'function')
-          ? ReboundProtocol.detectBatchSubErrors(res.text || '')
-          : { subErrors: 0, subTotal: 0 };
-        return {
-          ok: res.ok,
-          tool: call.tool,
-          project: proj.name,
-          ms: res.ms || 0,
-          text: res.text || '',
-          error: res.error || '',
-          subErrors: sub.subErrors,
-          subTotal: sub.subTotal,
-          images: res.images || [],
         };
-      };
 
-      let results;
-      if (allReadOnly && calls.length > 1) {
-        results = await Promise.all(calls.map((c, idx) => execOne(c, idx)));
-      } else {
-        results = [];
-        for (let i = 0; i < calls.length; i++) {
-          results.push(await execOne(calls[i], i));
+        let results;
+        if (allReadOnly && calls.length > 1) {
+          results = await Promise.all(calls.map((c, idx) => execOne(c, idx)));
+        } else {
+          results = [];
+          for (let i = 0; i < calls.length; i++) {
+            results.push(await execOne(calls[i], i));
+          }
+        }
+
+        const images = results.flatMap(r => r.images || []);
+        results.forEach(r => { delete r.images; });
+        const budgetChars = Number(settings && settings.resultBudgetChars) || 220000;
+        const formatted = ReboundProtocol.formatToolResults(results, { maxTotalChars: budgetChars });
+        if (msg && msg.compactResults) {
+          results.forEach(r => { r.text = ''; });
+        }
+        return { ok: true, results, formatted, images };
+      } finally {
+        inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
+        if (inFlightToolCalls === 0 && pendingDeferredReload) {
+          pendingDeferredReload = false;
+          setTimeout(() => {
+            try { chrome.runtime.reload(); } catch { /* ignore */ }
+          }, 120);
         }
       }
-
-      const images = results.flatMap(r => r.images || []);
-      results.forEach(r => { delete r.images; });
-      const { settings } = await loadStore();
-      const budgetChars = Number(settings && settings.resultBudgetChars) || 220000;
-      const formatted = ReboundProtocol.formatToolResults(results, { maxTotalChars: budgetChars });
-      if (msg && msg.compactResults) {
-        results.forEach(r => { r.text = ''; });
-      }
-      return { ok: true, results, formatted, images };
     }
 
     case 'REPORT_TELEMETRY': {
@@ -625,7 +702,7 @@ async function handleMessage(msg) {
 
     case 'SYNC_BUILD_FILES': {
       const { projects } = await loadStore();
-      const resolved = resolveTargetProject(projects, msg.project);
+      const resolved = resolveTargetProject(projects, msg.project, false);
       if (resolved.error) return { ok: false, error: resolved.error };
       const files = Array.isArray(msg.files) ? msg.files : [];
       if (!files.length) return { ok: false, error: 'No files detected to sync.' };
@@ -657,7 +734,10 @@ async function handleMessage(msg) {
             });
           }
         } else if (typeof res.text === 'string' && res.text.length > 0) {
-          const bytes = new TextEncoder().encode(res.text);
+          const cleanText = typeof ReboundProtocol.stripReadFileFormatting === 'function'
+            ? ReboundProtocol.stripReadFileFormatting(res.text)
+            : res.text;
+          const bytes = new TextEncoder().encode(cleanText);
           let bin = '';
           const chunk = 0x8000;
           for (let i = 0; i < bytes.length; i += chunk) {
@@ -766,9 +846,13 @@ async function checkForExtensionUpdate(hintServerVersion) {
       };
       if (plan.shouldReload) {
         await chrome.storage.local.set({ [EXT_UPDATE_GUARD_KEY]: plan.nextGuard });
-        setTimeout(() => {
-          try { chrome.runtime.reload(); } catch { /* ignore */ }
-        }, 80);
+        if (inFlightToolCalls > 0) {
+          pendingDeferredReload = true;
+        } else {
+          setTimeout(() => {
+            try { chrome.runtime.reload(); } catch { /* ignore */ }
+          }, 80);
+        }
       } else if (plan.reason === 'up_to_date' && guardState) {
         await chrome.storage.local.remove([EXT_UPDATE_GUARD_KEY]);
       }
@@ -870,9 +954,15 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
   });
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  handleMessage(msg)
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener(tabId => {
+    tabSessionSettings.delete(`tab_${tabId}`);
+  });
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  handleMessage(msg, sender)
     .then(res => sendResponse(res))
-    .catch(err => sendResponse({ ok: false, error: err && err.message ? err.message : String(err) }));
+    .catch(err => sendResponse({ ok: false, error: sanitizeErr(err) }));
   return true;
 });

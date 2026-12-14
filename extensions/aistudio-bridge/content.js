@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.39.0';
+  const BRIDGE_VERSION = '3.39.1';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -95,6 +95,8 @@
     try {
       if (sessionStorage.getItem(AUTOPILOT_TAB_KEY) == null) {
         if (typeof s.autoPilot === 'boolean') autoPilotEnabled = s.autoPilot;
+      }
+      if (sessionStorage.getItem(DYN_THINKING_TAB_KEY) == null) {
         if (typeof s.dynamicThinking === 'boolean') dynamicThinkingEnabled = s.dynamicThinking;
       }
     } catch { /* ignore */ }
@@ -111,6 +113,8 @@
   }
   let executing = false;
   let executingStartedAt = 0;
+  let execSeq = 0;
+  const openDetailsKeys = new Set();
   let aborted = false;
   let pausedByManualStop = false;
   let consecutiveAutoTurns = 0;
@@ -157,6 +161,7 @@
   const PRESET_SEL_TAB_KEY = 'rebound_aistudio_tab_preset_v1';
   const PROFILE_TAB_KEY = 'rebound_aistudio_tab_profile_v1';
   const AUTOPILOT_TAB_KEY = 'rebound_aistudio_tab_autopilot_v1';
+  const DYN_THINKING_TAB_KEY = 'rebound_aistudio_tab_dynthinking_v1';
   let selectedProjectIds = null; // null = default to all connected; Set<string> = explicit user subset
   let userClearedSelection = false;
 
@@ -181,9 +186,13 @@
       const savedAutoPilot = sessionStorage.getItem(AUTOPILOT_TAB_KEY);
       if (savedAutoPilot === '0') {
         autoPilotEnabled = false;
-        dynamicThinkingEnabled = false;
       } else if (savedAutoPilot === '1') {
         autoPilotEnabled = true;
+      }
+      const savedDynThinking = sessionStorage.getItem(DYN_THINKING_TAB_KEY);
+      if (savedDynThinking === '0') {
+        dynamicThinkingEnabled = false;
+      } else if (savedDynThinking === '1') {
         dynamicThinkingEnabled = true;
       }
     } catch {
@@ -228,6 +237,18 @@
       }));
     }
     return new Promise(resolve => {
+      let settled = false;
+      const msgType = msg && msg.type ? String(msg.type) : 'rpc';
+      const timeoutMs = msgType === 'EXECUTE_CALLS' ? 210000 : 30000;
+      const done = payload => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(payload);
+      };
+      const timer = setTimeout(() => {
+        done({ ok: false, error: `Extension bridge reply timed out (${msgType})` });
+      }, timeoutMs);
       try {
         chrome.runtime.sendMessage(msg, resp => {
           if (chrome.runtime.lastError) {
@@ -235,17 +256,17 @@
             if (/Extension context invalidated/i.test(em)) {
               dead = true;
             }
-            resolve({ ok: false, error: em });
+            done({ ok: false, error: em });
             return;
           }
-          resolve(resp || { ok: false, error: 'Empty response' });
+          done(resp || { ok: false, error: 'Empty response' });
         });
       } catch (err) {
         const em = err && err.message ? err.message : String(err);
         if (/Extension context invalidated/i.test(em)) {
           dead = true;
         }
-        resolve({ ok: false, error: em });
+        done({ ok: false, error: em });
       }
     });
   }
@@ -571,11 +592,13 @@
     }
 
     let prompt = '';
+    const curTransport = bridgeState.transport === 'cdp' ? 'cdp' : 'ext';
     if (hasToolsMap && typeof P.buildSystemInstructions === 'function') {
       prompt = P.buildSystemInstructions({
         projects: selected,
         toolsByProject,
         instructionsByProject,
+        transport: curTransport,
       });
     } else if (isFullSet && bridgeState.systemPrompt) {
       prompt = bridgeState.systemPrompt;
@@ -584,6 +607,7 @@
         projects: selected,
         toolsByProject,
         instructionsByProject,
+        transport: curTransport,
       });
     }
 
@@ -2058,23 +2082,42 @@
       if (desiredRes && PWR && typeof PWR.setMediaResolutionDom === 'function') {
         try { await PWR.setMediaResolutionDom(document, desiredRes); } catch { /* best-effort */ }
       }
-      // Prefer native CDP DOM.setFileInputFiles in Direct CDP mode (zero base64 overhead, handles large videos/PDFs/Office docs).
+      // Prefer native CDP DOM.setFileInputFiles in Direct CDP mode (zero base64 overhead, handles large videos/PDFs/Office docs),
+      // verifying that the AI Studio composer DOM actually mutated before reporting success.
       if (typeof window.__reboundCdpSend === 'function') {
-        const cdpResp = await sendBg({
-          type: 'CDP_ATTACH_FILES',
-          project: projName,
-          paths,
-          includeLatestStudioMedia: includeStudio,
-        });
-        if (cdpResp && cdpResp.ok && cdpResp.attached > 0) {
-          await waitForCondition(() => Boolean(findRunButton(findPromptInput())), 30000);
-          addLog({ kind: 'info', label: `Attached ${cdpResp.attached} file(s) (CDP native)`, ok: true });
-          return makeRes(true, JSON.stringify({
-            attached: cdpResp.attached,
-            via: 'cdp-native',
-            mediaResolution: desiredRes || 'default',
-            warnings: cdpResp.warnings || [],
-          }, null, 2));
+        const inp = findPromptInput();
+        const zone = (inp && inp.closest && inp.closest('ms-prompt-input-wrapper, ms-prompt-box, footer, form'))
+          || (inp && inp.parentElement)
+          || document.body;
+        let domMutated = false;
+        const obs = zone && typeof MutationObserver === 'function'
+          ? new MutationObserver(muts => {
+              if (muts.some(m => [...m.addedNodes].some(n => n && n.nodeType === 1))) domMutated = true;
+            })
+          : null;
+        if (obs) obs.observe(zone, { childList: true, subtree: true });
+        try {
+          const cdpResp = await sendBg({
+            type: 'CDP_ATTACH_FILES',
+            project: projName,
+            paths,
+            includeLatestStudioMedia: includeStudio,
+          });
+          if (cdpResp && cdpResp.ok && cdpResp.attached > 0) {
+            const mutated = obs ? await waitForCondition(() => domMutated, 2600, 80) : true;
+            if (mutated) {
+              await waitForCondition(() => Boolean(findRunButton(findPromptInput())), 30000);
+              addLog({ kind: 'info', label: `Attached ${cdpResp.attached} file(s) (CDP native)`, ok: true });
+              return makeRes(true, JSON.stringify({
+                attached: cdpResp.attached,
+                via: 'cdp-native',
+                mediaResolution: desiredRes || 'default',
+                warnings: cdpResp.warnings || [],
+              }, null, 2));
+            }
+          }
+        } finally {
+          if (obs) obs.disconnect();
         }
       }
       const mediaToAttach = [];
@@ -2431,6 +2474,7 @@
 
   async function executeAndReply(calls, turnId, turnSig) {
     if (!isOwnerActive() || executing) return;
+    const myExecSeq = ++execSeq;
     executing = true;
     executingStartedAt = Date.now();
     aborted = false;
@@ -2479,7 +2523,7 @@
           compactResults: !hasMetaCalls && !hasNativeWidgets,
         });
       }
-      if (!isOwnerActive()) return;
+      if (!isOwnerActive() || myExecSeq !== execSeq) return;
       if (aborted) {
         addLog({ kind: 'info', label: 'Stopped by user before replying', ok: false });
         return;
@@ -2630,7 +2674,7 @@
       if (delay > 0) {
         await bgSleep(delay);
       }
-      if (aborted) return;
+      if (aborted || myExecSeq !== execSeq) return;
 
       // If calls originated from AI Studio Native Function Calling widgets with inline response boxes, fill them directly.
       const nativeWidgets = calls.filter(c => c && c.native && c.responseInput && c.responseInput.isConnected);
@@ -2672,8 +2716,10 @@
       showToast(`Bridge reply error: ${errMsg}`, true);
       addLog({ kind: 'error', label: 'Bridge reply error', ok: false, detail: errMsg });
     } finally {
-      executing = false;
-      executingStartedAt = 0;
+      if (myExecSeq === execSeq) {
+        executing = false;
+        executingStartedAt = 0;
+      }
       renderUI();
     }
   }
@@ -3443,7 +3489,9 @@
       stopBtn.addEventListener('click', ev => {
         ev.stopPropagation();
         aborted = true;
+        execSeq += 1;
         executing = false;
+        executingStartedAt = 0;
         showToast('Auto-execution stopped.', true);
         renderUI();
       });
@@ -3835,6 +3883,11 @@
     if (bundle.prompt) {
       const prevBox = document.createElement('details');
       prevBox.className = 'preview-box';
+      prevBox.open = openDetailsKeys.has('preview');
+      prevBox.addEventListener('toggle', () => {
+        if (prevBox.open) openDetailsKeys.add('preview');
+        else openDetailsKeys.delete('preview');
+      });
       const prevSum = document.createElement('summary');
       prevSum.textContent = `Preview instructions (${selectedProjects.length} proj · ${bundle.toolCount} tools · ${bundle.prompt.length} chars)`;
       const prevPre = document.createElement('pre');
@@ -3950,6 +4003,11 @@
 
     const tuneDet = document.createElement('details');
     tuneDet.className = 'preview-box';
+    tuneDet.open = openDetailsKeys.has('presets');
+    tuneDet.addEventListener('toggle', () => {
+      if (tuneDet.open) openDetailsKeys.add('presets');
+      else openDetailsKeys.delete('presets');
+    });
     const tuneSum = document.createElement('summary');
     tuneSum.textContent = `Loop & Human Control Presets (${curDelayMs}ms · ${Math.round(curBudget / 1000)}k)`;
     const tuneBody = document.createElement('div');
@@ -4070,6 +4128,7 @@
       Boolean(dynamicThinkingEnabled),
       async val => {
         dynamicThinkingEnabled = val;
+        try { sessionStorage.setItem(DYN_THINKING_TAB_KEY, val ? '1' : '0'); } catch { /* ignore */ }
         const r = await sendBg({ type: 'SET_SETTINGS', patch: { dynamicThinking: val } });
         if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
         renderUI();
@@ -4284,6 +4343,11 @@
       if (isDirect) {
         const swDet = document.createElement('details');
         swDet.className = 'preview-box';
+        swDet.open = openDetailsKeys.has('swarm');
+        swDet.addEventListener('toggle', () => {
+          if (swDet.open) openDetailsKeys.add('swarm');
+          else openDetailsKeys.delete('swarm');
+        });
         const swSum = document.createElement('summary');
         swSum.textContent = 'Swarm (Worktrees) & Surfaces (Compare / Build / Live)';
         const swBody = document.createElement('div');

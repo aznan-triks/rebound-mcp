@@ -32,6 +32,27 @@
     'ext_call',
     'batch',
     'set_project',
+    'virtual_mouse',
+    'fetch_url',
+    'manage_worktree',
+    'plan_manage',
+    'request_access',
+    'aistudio_extract_media',
+    'aistudio_generate_media',
+    'aistudio_spawn_swarm',
+    'aistudio_branch_handoff',
+    'aistudio_ui_action',
+    'aistudio_configure',
+    'aistudio_apply_profile',
+    'aistudio_set_settings',
+    'aistudio_sync_native_fc',
+  ]);
+
+  const CDP_ONLY_META_TOOLS = new Set([
+    'aistudio_extract_media',
+    'aistudio_generate_media',
+    'aistudio_branch_handoff',
+    'aistudio_spawn_swarm',
   ]);
 
   const IDEMPOTENT_TOOLS = new Set([
@@ -280,6 +301,39 @@
 
   function supportsIdempotencyKey(toolName) {
     return IDEMPOTENT_TOOLS.has(String(toolName || '').trim());
+  }
+
+  function getMetaToolsForTransport(transport) {
+    if (String(transport || '').trim().toLowerCase() === 'ext') {
+      return AISTUDIO_META_TOOLS.filter(t => !CDP_ONLY_META_TOOLS.has(t.name));
+    }
+    return AISTUDIO_META_TOOLS;
+  }
+
+  function sanitizeMcpError(msg) {
+    return String(msg || '').replace(/(\/mcp\/)[A-Za-z0-9_-]+/g, '$1[REDACTED]');
+  }
+
+  function shouldRetryMcpError(toolName, errMsg) {
+    const tool = String(toolName || '').trim();
+    const low = String(errMsg || '').toLowerCase();
+    const isTimeout = low.includes('timed out') || low.includes('timeout') || low.includes('aborted');
+    if (!WRITE_TOOLS.has(tool)) return true;
+    if (isTimeout) return false;
+    if (IDEMPOTENT_TOOLS.has(tool)) return true;
+    return /http 404|session not found|invalid session|not initialized|unknown session/.test(low);
+  }
+
+  function stripReadFileFormatting(rawText) {
+    let text = String(rawText || '');
+    const headerMatch = text.match(/^File: [^\r\n]+\(\d+ lines[^\r\n]*\)\r?\n\r?\n/);
+    if (!headerMatch) return text;
+    text = text.slice(headerMatch[0].length);
+    text = text.replace(/\r?\n\r?\n\[hook note\][\s\S]*$/, '');
+    const hadTrailingNewline = /\r?\n$/.test(text);
+    const rawLines = text.replace(/\r?\n$/, '').split(/\r?\n/);
+    const stripped = rawLines.map(line => line.replace(/^\s*\d+ \| /, ''));
+    return stripped.join('\n') + (hadTrailingNewline ? '\n' : '');
   }
 
   function buildIdempotencyKey(turnId, callIndex, tool, args) {
@@ -1045,9 +1099,10 @@
       }
     }
 
+    const metaTools = getMetaToolsForTransport(opts && opts.transport);
     lines.push('', '## AI Studio self-control tools (dynamic runtime, bidirectional media & human-like UI)');
     lines.push('You can operate Google AI Studio itself like a human (list & pick 2026 models, adjust thinking up to xhigh, temperature, topP, outputLength, mediaResolution, structuredOutput + schema, stopSequences, Google Search, Google Maps, URL Context, Code Execution, Function Calling, attach local project files/images/video/audio/PDF/Office docs via native CDP upload, extract generated images/SVG/audio/video directly to disk, spawn Nano Banana 3 / TTS / Lyria / Omni media workers, inspect/click/rerun/branch UI controls via background CDP + independent virtual cursor, change bridge presets, branch clean handoff tabs, or launch Swarm workers) using the same <rebound_call> JSON syntax:');
-    for (const mt of AISTUDIO_META_TOOLS) {
+    for (const mt of metaTools) {
       lines.push(compactToolLine(mt));
     }
 
@@ -1653,7 +1708,7 @@
     const baseList = Array.isArray(tools) ? [...tools] : [];
     if (includeMeta) {
       const seen = new Set(baseList.map(t => String((t && t.name) || '').trim()));
-      for (const mt of AISTUDIO_META_TOOLS) {
+      for (const mt of getMetaToolsForTransport(opts && opts.transport)) {
         if (!seen.has(mt.name)) {
           baseList.push(mt);
           seen.add(mt.name);
@@ -1699,7 +1754,7 @@
     });
   }
 
-  function buildGeminiFunctionDeclarationsForProjects(projects, toolsByProject) {
+  function buildGeminiFunctionDeclarationsForProjects(projects, toolsByProject, opts) {
     const active = (Array.isArray(projects) ? projects : []).filter(p => p && p.enabled !== false && p.connected !== false);
     const map = toolsByProject || {};
     const projectNames = active.map(p => String(p.name || '').trim()).filter(Boolean);
@@ -1712,7 +1767,7 @@
         }
       }
     }
-    for (const mt of AISTUDIO_META_TOOLS) {
+    for (const mt of getMetaToolsForTransport(opts && opts.transport)) {
       if (!byName.has(mt.name)) byName.set(mt.name, mt);
     }
     return toGeminiFunctionDeclarations([...byName.values()], { projectNames });
@@ -1745,7 +1800,9 @@
     RESULT_BUDGET_PRESETS,
     CONTEXT_THRESHOLD_PRESETS,
     AISTUDIO_META_TOOLS,
+    CDP_ONLY_META_TOOLS,
     isAiStudioMetaTool,
+    getMetaToolsForTransport,
     formatStateMetaTag,
     buildTurnLimitWrapUpNotice,
     buildSessionQuotaWrapUpNotice,
@@ -1754,6 +1811,9 @@
     fnv1aHex,
     isWriteTool,
     supportsIdempotencyKey,
+    sanitizeMcpError,
+    shouldRetryMcpError,
+    stripReadFileFormatting,
     buildIdempotencyKey,
     normalizeMcpUrl,
     parseReboundImport,

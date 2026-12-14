@@ -2307,16 +2307,32 @@
 
     const inspectText = (txt, fromNotice) => {
       if (!txt) return null;
+      const trustedErrorSource = Boolean(fromNotice || hasErrorMarker);
       // Short error-shaped turn (or explicit error DOM marker / snackbar notice)
-      if (!fromNotice && !hasErrorMarker && txt.length > 420) return null;
-      if (/(?:quota\s*exceeded|daily\s*(?:limit|quota)|resource\s*exhausted|rate\s*limit\s*(?:exceeded|reached)|too\s*many\s*requests|\b429\b|exceeded\s+your\s+current\s+quota)/i.test(txt)) {
+      if (!trustedErrorSource && txt.length > 420) return null;
+      // Without a DOM error marker or snackbar notice, ignore conversational prose/explanations that merely discuss HTTP codes or errors.
+      const looksConversational = !trustedErrorSource && (
+        txt.length > 220 ||
+        /\?/.test(txt) ||
+        /(?:^|\s)(?:par\s+exemple|for\s+example|means|signifie|indique|common\s+status|code\s+http|http\s+status|voici|here\s+is|you\s+can|tu\s+peux)\b/i.test(txt)
+      );
+      if (/(?:quota\s*exceeded|daily\s*(?:limit|quota)|resource\s*exhausted|rate\s*limit\s*(?:exceeded|reached)|too\s*many\s*requests|exceeded\s+your\s+current\s+quota)/i.test(txt) && !looksConversational) {
         return { matched: true, kind: 'quota', reason: txt.slice(0, 140), waitSec: 12 };
       }
-      if (/(?:model\s+isn['\u2019]t\s+available\s+right\s+now|model\s+is\s+(?:currently\s+)?(?:unavailable|overloaded)|please\s+wait\s+a\s+minute\s+and\s+try\s+again|temporarily\s+unavailable|service\s+unavailable|\b503\b|currently\s+overloaded|high\s+demand)/i.test(txt)) {
+      if (trustedErrorSource && /\b429\b/.test(txt)) {
+        return { matched: true, kind: 'quota', reason: txt.slice(0, 140), waitSec: 12 };
+      }
+      if (/(?:model\s+isn['\u2019]t\s+available\s+right\s+now|model\s+is\s+(?:currently\s+)?(?:unavailable|overloaded)|please\s+wait\s+a\s+minute\s+and\s+try\s+again|temporarily\s+unavailable|service\s+unavailable|currently\s+overloaded)/i.test(txt) && !looksConversational) {
         const waitSec = /wait\s+a\s+minute/i.test(txt) ? 45 : 25;
         return { matched: true, kind: 'unavailable', reason: txt.slice(0, 140), waitSec };
       }
-      if (/(?:an\s+internal\s+error\s+has\s+occurred|something\s+went\s+wrong|failed\s+to\s+generate\s+content|failed\s+to\s+run\s+prompt|unable\s+to\s+process\s+your\s+request|network\s+error.*try\s+again|une\s+erreur\s+interne\s+est\s+survenue)/i.test(txt)) {
+      if (trustedErrorSource && /(?:\b503\b|high\s+demand)/i.test(txt)) {
+        return { matched: true, kind: 'unavailable', reason: txt.slice(0, 140), waitSec: 25 };
+      }
+      if (/(?:an\s+internal\s+error\s+has\s+occurred|failed\s+to\s+generate\s+content|failed\s+to\s+run\s+prompt|unable\s+to\s+process\s+your\s+request|network\s+error.*try\s+again|une\s+erreur\s+interne\s+est\s+survenue)/i.test(txt) && !looksConversational) {
+        return { matched: true, kind: 'transient', reason: txt.slice(0, 140), waitSec: 15 };
+      }
+      if (trustedErrorSource && /something\s+went\s+wrong/i.test(txt)) {
         return { matched: true, kind: 'transient', reason: txt.slice(0, 140), waitSec: 15 };
       }
       return null;
@@ -2806,9 +2822,19 @@
       try {
         const markup = svg.outerHTML || '';
         if (markup.length < 120) continue;
-        const b64 = typeof btoa === 'function'
-          ? btoa(unescape(encodeURIComponent(markup)))
-          : Buffer.from(markup, 'utf8').toString('base64');
+        let b64 = '';
+        if (typeof TextEncoder === 'function' && typeof btoa === 'function') {
+          const bytes = new TextEncoder().encode(markup);
+          let bin = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+          }
+          b64 = btoa(bin);
+        } else if (typeof Buffer !== 'undefined') {
+          b64 = Buffer.from(markup, 'utf8').toString('base64');
+        }
+        if (!b64) continue;
         items.push({
           kind: 'svg',
           mimeType: 'image/svg+xml',

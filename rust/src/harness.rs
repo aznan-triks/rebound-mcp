@@ -260,12 +260,23 @@ impl PlanStore {
         let mut in_progress_steps = 0usize;
         let mut blocked_steps = 0usize;
         let mut next_step_title = String::new();
+        let mut latest_updated_at = String::new();
+        let mut latest_updated_at_ms: u64 = 0;
         let mut goals = Vec::new();
         let mut steps_out = Vec::new();
         let mut scopes: Vec<&String> = self.plans.keys().collect();
         scopes.sort();
         for k in scopes {
             if let Some(plan) = self.plans.get(k) {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(plan.updated_at.trim()) {
+                    let ms = dt.timestamp_millis().max(0) as u64;
+                    if ms >= latest_updated_at_ms {
+                        latest_updated_at_ms = ms;
+                        latest_updated_at = plan.updated_at.clone();
+                    }
+                } else if latest_updated_at.is_empty() && !plan.updated_at.trim().is_empty() {
+                    latest_updated_at = plan.updated_at.clone();
+                }
                 if !plan.goal.trim().is_empty() {
                     goals.push(plan.goal.trim().to_string());
                 }
@@ -312,6 +323,8 @@ impl PlanStore {
             "inProgressSteps": in_progress_steps,
             "blockedSteps": blocked_steps,
             "nextStepTitle": next_step_title,
+            "updatedAt": latest_updated_at,
+            "updatedAtMs": latest_updated_at_ms,
             "goals": goals,
             "steps": steps_out,
         })

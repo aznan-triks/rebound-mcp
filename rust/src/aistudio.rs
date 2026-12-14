@@ -237,6 +237,7 @@ async fn fetch_autocontinue_ground_truth(
     let mut remaining_steps = 0usize;
     let mut blocked_steps = 0usize;
     let mut next_step_title = String::new();
+    let mut plan_updated_at_ms = 0u64;
     let mut servers: Vec<Value> = Vec::new();
 
     while let Some(joined) = set.join_next().await {
@@ -287,6 +288,7 @@ async fn fetch_autocontinue_ground_truth(
         let mut srv_remaining_steps = 0usize;
         let mut srv_blocked_steps = 0usize;
         let mut srv_next_step = String::new();
+        let mut srv_plan_updated_at_ms = 0u64;
         if let Some(plan) = dash.get("plan").and_then(|v| v.as_object()) {
             if plan.get("hasPlan").and_then(|v| v.as_bool()).unwrap_or(false) {
                 srv_has_plan = true;
@@ -295,6 +297,10 @@ async fn fetch_autocontinue_ground_truth(
                 srv_done_steps = plan.get("doneSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 srv_remaining_steps = plan.get("remainingSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 srv_blocked_steps = plan.get("blockedSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                srv_plan_updated_at_ms = plan.get("updatedAtMs").and_then(|v| v.as_u64()).unwrap_or(0);
+                if srv_plan_updated_at_ms > plan_updated_at_ms {
+                    plan_updated_at_ms = srv_plan_updated_at_ms;
+                }
                 total_steps += srv_total_steps;
                 done_steps += srv_done_steps;
                 remaining_steps += srv_remaining_steps;
@@ -365,6 +371,7 @@ async fn fetch_autocontinue_ground_truth(
             "remainingSteps": srv_remaining_steps,
             "blockedSteps": srv_blocked_steps,
             "nextStepTitle": srv_next_step,
+            "planUpdatedAtMs": srv_plan_updated_at_ms,
             "sessionTitles": session_titles,
             "activeClients": active_clients,
         }));
@@ -385,6 +392,7 @@ async fn fetch_autocontinue_ground_truth(
         "remainingSteps": remaining_steps,
         "blockedSteps": blocked_steps,
         "nextStepTitle": next_step_title,
+        "planUpdatedAtMs": plan_updated_at_ms,
         "servers": servers,
     })
 }
@@ -441,6 +449,11 @@ const WRITE_TOOLS: &[&str] = &[
     "ext_call",
     "batch",
     "set_project",
+    "virtual_mouse",
+    "fetch_url",
+    "manage_worktree",
+    "plan_manage",
+    "request_access",
 ];
 
 const IDEMPOTENT_TOOLS: &[&str] = &[
@@ -455,6 +468,30 @@ const IDEMPOTENT_TOOLS: &[&str] = &[
     "run_task",
     "ext_call",
 ];
+
+/// Determines whether a failed MCP tool call is safe to reconnect & retry.
+/// - Read-only tools can always retry.
+/// - Idempotent write tools (protected by `idempotency_key`) can retry except on timeout.
+/// - Non-idempotent side-effect tools (`execute_command`, `git_push`, `undo_change`, `start_job`,
+///   `virtual_mouse`, etc.) may ONLY retry when the server rejected the session before executing.
+fn should_retry_mcp_error(tool_name: &str, err_msg: &str) -> bool {
+    let low = err_msg.to_ascii_lowercase();
+    let is_timeout = low.contains("timed out") || low.contains("timeout");
+    if !WRITE_TOOLS.contains(&tool_name) {
+        return true;
+    }
+    if is_timeout {
+        return false;
+    }
+    if IDEMPOTENT_TOOLS.contains(&tool_name) {
+        return true;
+    }
+    low.contains("http 404")
+        || low.contains("session not found")
+        || low.contains("invalid session")
+        || low.contains("not initialized")
+        || low.contains("unknown session")
+}
 
 fn loopback_url(port: u16, path: &str) -> String {
     format!("{LOOPBACK_SCHEME}://{LOOPBACK_HOST}:{port}{path}")
@@ -613,6 +650,7 @@ struct LocalMcpBridge {
     last_synced_title: String,
     tab_synced_titles: HashMap<(String, String), String>,
     tab_sessions: HashMap<(String, String), String>,
+    tab_settings_overrides: HashMap<String, serde_json::Map<String, Value>>,
     last_refresh_at: Option<Instant>,
     total_calls: Arc<AtomicU64>,
     status: Option<Arc<Mutex<AiStudioStatus>>>,
@@ -747,6 +785,7 @@ impl LocalMcpBridge {
             last_synced_title: String::new(),
             tab_synced_titles: HashMap::new(),
             tab_sessions: HashMap::new(),
+            tab_settings_overrides: HashMap::new(),
             last_refresh_at: None,
             total_calls,
             status,
@@ -761,6 +800,17 @@ impl LocalMcpBridge {
         }
         self.tab_sessions.retain(|(tab, _), _| tab != cdp_sid);
         self.tab_synced_titles.retain(|(tab, _), _| tab != cdp_sid);
+        self.tab_settings_overrides.remove(cdp_sid);
+    }
+
+    fn effective_settings_for_tab(&self, cdp_sid: &str) -> BridgeSettings {
+        let mut eff = BridgeSettings::from_prefs(&self.settings.0);
+        if !cdp_sid.is_empty() {
+            if let Some(ov) = self.tab_settings_overrides.get(cdp_sid) {
+                eff.apply_patch(ov, false);
+            }
+        }
+        eff
     }
 
     fn effective_session_id(&self, cdp_sid: &str, proj_id: &str) -> (String, TabSessionMode) {
@@ -809,10 +859,11 @@ impl LocalMcpBridge {
         }
     }
 
-    fn state_version(&self) -> String {
+    fn state_version_for_tab(&self, cdp_sid: &str) -> String {
         let mut list: Vec<&ConnectedProject> = self.projects.values().collect();
         list.sort_by_key(|p| p.port);
-        let mut sig = self.settings.0.bridge_settings_sig();
+        let eff_settings = self.effective_settings_for_tab(cdp_sid);
+        let mut sig = eff_settings.0.bridge_settings_sig();
         for p in list {
             sig.push_str(&format!(
                 ";{}:{}:{}:{}:{}:{}:{}:{}",
@@ -1062,11 +1113,8 @@ impl LocalMcpBridge {
         let res = match self.mcp_post(&url, payload.clone(), &sid).await {
             Ok(v) => Ok(v),
             Err(first_err) => {
-                let err_txt = format!("{first_err:#}").to_ascii_lowercase();
-                let is_timeout = err_txt.contains("timed out") || err_txt.contains("timeout");
-                let is_write = WRITE_TOOLS.contains(&tool_name);
-                // Never replay a write/batch call after a timeout (it may still be executing on the server).
-                if is_timeout && is_write {
+                let err_txt = format!("{first_err:#}");
+                if !should_retry_mcp_error(tool_name, &err_txt) {
                     Err(first_err)
                 } else if sess_mode != TabSessionMode::Shared {
                     match connect_project_http(self.client.clone(), self.rpc_seq.clone(), url.clone()).await {
@@ -1109,6 +1157,14 @@ impl LocalMcpBridge {
     }
 
     fn resolve_project_id(&self, requested_name: &str) -> Result<(String, String), String> {
+        self.resolve_project_id_for_tool(requested_name, true)
+    }
+
+    fn resolve_project_id_for_tool(
+        &self,
+        requested_name: &str,
+        allow_partial: bool,
+    ) -> Result<(String, String), String> {
         let mut enabled: Vec<&ConnectedProject> = self.projects.values().filter(|p| p.enabled).collect();
         enabled.sort_by_key(|p| p.port);
         if enabled.is_empty() {
@@ -1128,28 +1184,31 @@ impl LocalMcpBridge {
         if let Some(p) = enabled.iter().find(|p| p.name.to_lowercase() == req) {
             return Ok((p.id.clone(), p.name.clone()));
         }
-        let partials: Vec<&ConnectedProject> = enabled
-            .iter()
-            .copied()
-            .filter(|p| p.name.to_lowercase().contains(&req))
-            .collect();
-        if partials.len() == 1 {
-            return Ok((partials[0].id.clone(), partials[0].name.clone()));
-        }
-        if partials.len() > 1 {
-            let names: Vec<&str> = partials.iter().map(|p| p.name.as_str()).collect();
-            return Err(format!(
-                "Ambiguous project \"{requested_name}\" matches: {}",
-                names.join(", ")
-            ));
+        if allow_partial {
+            let partials: Vec<&ConnectedProject> = enabled
+                .iter()
+                .copied()
+                .filter(|p| p.name.to_lowercase().contains(&req))
+                .collect();
+            if partials.len() == 1 {
+                return Ok((partials[0].id.clone(), partials[0].name.clone()));
+            }
+            if partials.len() > 1 {
+                let names: Vec<&str> = partials.iter().map(|p| p.name.as_str()).collect();
+                return Err(format!(
+                    "Ambiguous project \"{requested_name}\" matches: {}",
+                    names.join(", ")
+                ));
+            }
         }
         let names: Vec<&str> = enabled.iter().map(|p| p.name.as_str()).collect();
         Err(format!("Unknown project \"{requested_name}\". Active projects: {}", names.join(", ")))
     }
 
-    fn build_state_json(&self) -> Value {
+    fn build_state_json_for_tab(&self, cdp_sid: &str) -> Value {
         let mut list: Vec<&ConnectedProject> = self.projects.values().collect();
         list.sort_by_key(|p| p.port);
+        let eff_settings = self.effective_settings_for_tab(cdp_sid);
         let mut tools_map = serde_json::Map::new();
         let mut inst_map = serde_json::Map::new();
         let proj_json: Vec<Value> = list
@@ -1175,12 +1234,12 @@ impl LocalMcpBridge {
 
         json!({
             "transport": "cdp",
-            "stateVersion": self.state_version(),
+            "stateVersion": self.state_version_for_tab(cdp_sid),
             "defaultIconDataUrl": crate::icon::default_icon_data_url(),
             "projects": proj_json,
             "toolsByProject": Value::Object(tools_map),
             "instructionsByProject": Value::Object(inst_map),
-            "settings": self.settings.to_json(),
+            "settings": eff_settings.to_json(),
             "systemPrompt": "",
         })
     }
@@ -1201,15 +1260,15 @@ impl LocalMcpBridge {
                     self.prefs_rev = rev;
                 }
                 let known = msg.get("knownVersion").and_then(|v| v.as_str()).unwrap_or("");
-                let cur_ver = self.state_version();
+                let cur_ver = self.state_version_for_tab(cdp_sid);
                 if !known.is_empty() && known == cur_ver {
                     return json!({ "ok": true, "unchanged": true, "stateVersion": cur_ver });
                 }
-                json!({ "ok": true, "state": self.build_state_json() })
+                json!({ "ok": true, "state": self.build_state_json_for_tab(cdp_sid) })
             }
             "CONNECT_ALL" => {
                 self.refresh_projects(true).await;
-                json!({ "ok": true, "state": self.build_state_json() })
+                json!({ "ok": true, "state": self.build_state_json_for_tab(cdp_sid) })
             }
             "TOGGLE_PROJECT" => {
                 let pid = msg["projectId"].as_str().unwrap_or("");
@@ -1225,17 +1284,37 @@ impl LocalMcpBridge {
                 if en {
                     self.connect_project(pid).await;
                 }
-                json!({ "ok": true, "state": self.build_state_json() })
+                json!({ "ok": true, "state": self.build_state_json_for_tab(cdp_sid) })
             }
             "SET_SETTINGS" => {
                 if let Some(patch) = msg.get("patch").and_then(|v| v.as_object()) {
                     let persist = msg.get("persist").and_then(|v| v.as_bool()).unwrap_or(true);
-                    self.settings.apply_patch(patch, persist);
-                    if persist {
-                        self.prefs_rev = AISTUDIO_PREFS_REV.load(Ordering::Relaxed);
+                    if persist || cdp_sid.is_empty() {
+                        self.settings.apply_patch(patch, persist);
+                        if persist {
+                            self.prefs_rev = AISTUDIO_PREFS_REV.load(Ordering::Relaxed);
+                            if !cdp_sid.is_empty() {
+                                if let Some(ov) = self.tab_settings_overrides.get_mut(cdp_sid) {
+                                    for k in patch.keys() {
+                                        ov.remove(k);
+                                    }
+                                    if ov.is_empty() {
+                                        self.tab_settings_overrides.remove(cdp_sid);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let entry = self
+                            .tab_settings_overrides
+                            .entry(cdp_sid.to_string())
+                            .or_default();
+                        for (k, v) in patch {
+                            entry.insert(k.clone(), v.clone());
+                        }
                     }
                 }
-                json!({ "ok": true, "state": self.build_state_json() })
+                json!({ "ok": true, "state": self.build_state_json_for_tab(cdp_sid) })
             }
             "SET_CHAT_TITLE" => {
                 let title = msg["title"].as_str().unwrap_or("").trim().chars().take(80).collect::<String>();
@@ -1312,7 +1391,7 @@ impl LocalMcpBridge {
                         msg.get("project")
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.trim().is_empty())
-                            .and_then(|name| self.resolve_project_id(name).ok().map(|(pid, _)| pid))
+                            .and_then(|name| self.resolve_project_id_for_tool(name, false).ok().map(|(pid, _)| pid))
                     })
                     .or_else(|| {
                         self.projects
@@ -1415,7 +1494,7 @@ impl LocalMcpBridge {
             }
             "REPORT_TELEMETRY" => {
                 if let Some(ref status_arc) = self.status {
-                    let mut st = status_arc.lock().unwrap();
+                    let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(t) = msg.get("telemetry") {
                         let snap = TelemetrySnapshot {
                             prompt_tokens: t["promptTokens"].as_u64().unwrap_or(st.telemetry.prompt_tokens),
@@ -1663,7 +1742,7 @@ impl LocalMcpBridge {
             "SAVE_GENERATED_MEDIA" => {
                 self.refresh_projects_if_stale(Duration::from_secs(5)).await;
                 let req_proj = msg["project"].as_str().unwrap_or("").trim();
-                let (pid, pname) = match self.resolve_project_id(req_proj) {
+                let (pid, pname) = match self.resolve_project_id_for_tool(req_proj, false) {
                     Ok(v) => v,
                     Err(e) => return json!({ "ok": false, "error": e }),
                 };
@@ -1828,7 +1907,7 @@ impl LocalMcpBridge {
                     return json!({ "ok": false, "error": "Multi-tab Swarm requires Direct CDP mode." });
                 };
                 let req_proj = msg["project"].as_str().unwrap_or("").trim();
-                let (proj_name, proj_folder) = match self.resolve_project_id(req_proj) {
+                let (proj_name, proj_folder) = match self.resolve_project_id_for_tool(req_proj, false) {
                     Ok((pid, pname)) => {
                         let folder = self.projects.get(&pid).map(|p| p.folder.clone()).unwrap_or_default();
                         (pname, folder)
@@ -1910,14 +1989,14 @@ impl LocalMcpBridge {
                     let _ = tx.send(CdpControlCmd::CloseSwarmTabs);
                 }
                 if let Some(ref status_arc) = self.status {
-                    status_arc.lock().unwrap().swarm_workers.clear();
+                    status_arc.lock().unwrap_or_else(|e| e.into_inner()).swarm_workers.clear();
                 }
                 json!({ "ok": true })
             }
             "SYNC_BUILD_FILES" => {
                 self.refresh_projects_if_stale(Duration::from_secs(5)).await;
                 let req_proj = msg["project"].as_str().unwrap_or("").trim();
-                let (pid, pname) = match self.resolve_project_id(req_proj) {
+                let (pid, pname) = match self.resolve_project_id_for_tool(req_proj, false) {
                     Ok(v) => v,
                     Err(e) => return json!({ "ok": false, "error": e }),
                 };
@@ -2058,10 +2137,8 @@ async fn run_single_mcp_call_unlocked(
     let res = match mcp_post_with_client(&client, &url, payload.clone(), &sid).await {
         Ok(v) => Ok(v),
         Err(first_err) => {
-            let err_txt = format!("{first_err:#}").to_ascii_lowercase();
-            let is_timeout = err_txt.contains("timed out") || err_txt.contains("timeout");
-            let is_write = WRITE_TOOLS.contains(&tool.as_str());
-            if is_timeout && is_write {
+            let err_txt = format!("{first_err:#}");
+            if !should_retry_mcp_error(&tool, &err_txt) {
                 Err(first_err)
             } else {
                 match connect_project_http(client.clone(), seq.clone(), url.clone()).await {
@@ -2181,8 +2258,10 @@ async fn execute_calls_concurrent(
         let mut b = bridge.lock().await;
         b.refresh_projects_if_stale(Duration::from_secs(10)).await;
         let needs_fresh = calls.iter().any(|c| {
+            let t = c["tool"].as_str().unwrap_or("").trim();
+            let allow_partial = !WRITE_TOOLS.contains(&t);
             c["valid"].as_bool().unwrap_or(false)
-                && b.resolve_project_id(c["project"].as_str().unwrap_or("")).is_err()
+                && b.resolve_project_id_for_tool(c["project"].as_str().unwrap_or(""), allow_partial).is_err()
         });
         if needs_fresh {
             b.refresh_projects(false).await;
@@ -2205,7 +2284,8 @@ async fn execute_calls_concurrent(
                 ));
                 continue;
             }
-            let (pid, pname) = match b.resolve_project_id(&req_proj) {
+            let allow_partial = !WRITE_TOOLS.contains(&tool.as_str());
+            let (pid, pname) = match b.resolve_project_id_for_tool(&req_proj, allow_partial) {
                 Ok(v) => v,
                 Err(e) => {
                     slots[idx] = Some((
@@ -2277,7 +2357,8 @@ async fn execute_calls_concurrent(
                 args,
             });
         }
-        (b.client.clone(), b.rpc_seq.clone(), b.total_calls.clone(), b.settings.result_budget_chars)
+        let tab_budget = b.effective_settings_for_tab(&cdp_sid).result_budget_chars;
+        (b.client.clone(), b.rpc_seq.clone(), b.total_calls.clone(), tab_budget)
     }; // bridge lock dropped BEFORE any MCP tool HTTP I/O!
 
     let mut session_updates: Vec<(String, TabSessionMode, String)> = Vec::new();
@@ -2743,11 +2824,11 @@ impl AiStudioManager {
         let pref_fam = preferred_browser
             .map(normalize_browser_family)
             .filter(|f| !f.is_empty() && f != "auto");
-        let map = self.connections.lock().unwrap();
+        let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(fam) = pref_fam {
             for slot in map.values() {
                 if slot.family == fam {
-                    if let Some(tx) = slot.ctrl_tx.lock().unwrap().clone() {
+                    if let Some(tx) = slot.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                         return Some(tx);
                     }
                 }
@@ -2757,7 +2838,7 @@ impl AiStudioManager {
         keys.sort();
         for k in keys {
             if let Some(slot) = map.get(&k) {
-                if let Some(tx) = slot.ctrl_tx.lock().unwrap().clone() {
+                if let Some(tx) = slot.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                     return Some(tx);
                 }
             }
@@ -2767,13 +2848,13 @@ impl AiStudioManager {
 
     fn has_active_slot_for(&self, ep: &CdpEndpoint) -> bool {
         let ep_key = endpoint_identity_key(ep);
-        let map = self.connections.lock().unwrap();
+        let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
         for slot in map.values() {
             let same_identity = slot.key == ep_key
                 || (ep.pid.filter(|&p| p > 0).is_some() && slot.pid == ep.pid)
                 || (ep.port > 0 && slot.cdp_port == ep.port);
             if same_identity {
-                let st = slot.status.lock().unwrap();
+                let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
                 if st.running || st.connected || st.phase == "connecting" || st.phase == "reconnecting" {
                     return true;
                 }
@@ -2783,13 +2864,13 @@ impl AiStudioManager {
     }
 
     fn all_wanted_browsers_have_active_slots(&self, prefs: &AiStudioPrefs) -> bool {
-        let map = self.connections.lock().unwrap();
+        let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
         let has_family = |fam: &str| -> bool {
             map.values().any(|slot| {
                 if slot.family != fam {
                     return false;
                 }
-                let st = slot.status.lock().unwrap();
+                let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
                 st.running || st.connected || st.phase == "connecting" || st.phase == "reconnecting"
             })
         };
@@ -2810,7 +2891,7 @@ impl AiStudioManager {
     async fn stop_conflicting_slots(&self, ep: &CdpEndpoint) {
         let ep_key = endpoint_identity_key(ep);
         let to_stop: Vec<Arc<Notify>> = {
-            let mut map = self.connections.lock().unwrap();
+            let mut map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
             let mut matched_keys = Vec::new();
             for (k, slot) in map.iter() {
                 let same_identity = *k == ep_key
@@ -2835,7 +2916,7 @@ impl AiStudioManager {
     }
 
     pub async fn status_json(&self) -> Value {
-        let base = self.status.lock().unwrap().clone();
+        let base = self.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let total_calls = self.total_calls.load(Ordering::Relaxed);
         let prefs = load_aistudio_prefs();
         let selected_browser = if base.selected_browser.is_empty() {
@@ -2859,12 +2940,12 @@ impl AiStudioManager {
         let mut first_error = String::new();
 
         {
-            let map = self.connections.lock().unwrap();
+            let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
             let mut keys: Vec<String> = map.keys().cloned().collect();
             keys.sort();
             for k in keys {
                 if let Some(slot) = map.get(&k) {
-                    let st = slot.status.lock().unwrap().clone();
+                    let st = slot.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if st.running {
                         any_running = true;
                     }
@@ -2911,7 +2992,7 @@ impl AiStudioManager {
             }
         }
 
-        let watcher_active = self.watcher_stop.lock().unwrap().is_some();
+        let watcher_active = self.watcher_stop.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let phase = if any_connected {
             "connected".to_string()
         } else if any_reconnecting {
@@ -2989,20 +3070,54 @@ impl AiStudioManager {
         })
     }
 
-    pub async fn open_surface_tab(&self, surface: &str, seed_prompt: Option<String>) -> Result<Value> {
-        let (selected, acct_prefix) = {
-            let st = self.status.lock().unwrap();
-            let mut acct = extract_google_account_prefix(&st.tab_url);
-            if acct.is_empty() {
-                for tab in &st.attached_tab_list {
-                    acct = extract_google_account_prefix(&tab.url);
-                    if !acct.is_empty() {
-                        break;
+    fn active_google_account_prefix(&self, preferred_browser: Option<&str>) -> String {
+        let pref_fam = preferred_browser
+            .map(normalize_browser_family)
+            .filter(|f| !f.is_empty() && f != "auto");
+        let extract_from_status = |st: &AiStudioStatus| -> String {
+            let a = extract_google_account_prefix(&st.tab_url);
+            if !a.is_empty() {
+                return a;
+            }
+            for tab in &st.attached_tab_list {
+                let t = extract_google_account_prefix(&tab.url);
+                if !t.is_empty() {
+                    return t;
+                }
+            }
+            String::new()
+        };
+        let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref fam) = pref_fam {
+            for slot in map.values() {
+                if slot.family == *fam {
+                    let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
+                    let hit = extract_from_status(&st);
+                    if !hit.is_empty() {
+                        return hit;
                     }
                 }
             }
-            (st.selected_browser.clone(), acct)
-        };
+        }
+        let mut keys: Vec<String> = map.keys().cloned().collect();
+        keys.sort();
+        for k in keys {
+            if let Some(slot) = map.get(&k) {
+                let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
+                let hit = extract_from_status(&st);
+                if !hit.is_empty() {
+                    return hit;
+                }
+            }
+        }
+        drop(map);
+        let st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        extract_from_status(&st)
+    }
+
+    pub async fn open_surface_tab(&self, surface: &str, seed_prompt: Option<String>) -> Result<Value> {
+        let selected = self.status.lock().unwrap_or_else(|e| e.into_inner()).selected_browser.clone();
+        let acct_prefix = self.active_google_account_prefix(Some(&selected));
         let tx = self
             .pick_active_ctrl_tx(Some(&selected))
             .ok_or_else(|| anyhow!("Connect the Direct CDP bridge first before opening AI Studio tabs."))?;
@@ -3046,19 +3161,8 @@ impl AiStudioManager {
         use_worktrees: bool,
         open_compare: bool,
     ) -> Result<Value> {
-        let (selected, acct_prefix) = {
-            let st = self.status.lock().unwrap();
-            let mut acct = extract_google_account_prefix(&st.tab_url);
-            if acct.is_empty() {
-                for tab in &st.attached_tab_list {
-                    acct = extract_google_account_prefix(&tab.url);
-                    if !acct.is_empty() {
-                        break;
-                    }
-                }
-            }
-            (st.selected_browser.clone(), acct)
-        };
+        let selected = self.status.lock().unwrap_or_else(|e| e.into_inner()).selected_browser.clone();
+        let acct_prefix = self.active_google_account_prefix(Some(&selected));
         let tx = self
             .pick_active_ctrl_tx(Some(&selected))
             .ok_or_else(|| anyhow!("Connect the Direct CDP bridge first before launching a Swarm."))?;
@@ -3089,12 +3193,12 @@ impl AiStudioManager {
 
     pub fn stop_swarm(&self) -> Value {
         let mut closed = 0usize;
-        let map = self.connections.lock().unwrap();
+        let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
         for slot in map.values() {
-            if let Some(tx) = slot.ctrl_tx.lock().unwrap().clone() {
+            if let Some(tx) = slot.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 let _ = tx.send(CdpControlCmd::CloseSwarmTabs);
             }
-            let mut st = slot.status.lock().unwrap();
+            let mut st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
             closed += st.swarm_workers.len();
             st.swarm_workers.clear();
         }
@@ -3139,7 +3243,7 @@ impl AiStudioManager {
     ) -> AiStudioPrefs {
         let saved = save_aistudio_prefs(browser, persistent, auto_approve_cdp_prompt, auto_link_browsers);
         {
-            let mut st = self.status.lock().unwrap();
+            let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
             st.selected_browser = saved.browser.clone();
             st.persistent = saved.persistent;
             st.auto_approve_cdp_prompt = saved.auto_approve_cdp_prompt;
@@ -3153,14 +3257,14 @@ impl AiStudioManager {
     }
 
     fn stop_auto_link_watcher(&self) {
-        if let Some(n) = self.watcher_stop.lock().unwrap().take() {
+        if let Some(n) = self.watcher_stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
             n.notify_waiters();
         }
     }
 
     pub fn ensure_auto_link_watcher(&self) {
         let stop = {
-            let mut slot = self.watcher_stop.lock().unwrap();
+            let mut slot = self.watcher_stop.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_some() {
                 return;
             }
@@ -3206,7 +3310,7 @@ impl AiStudioManager {
                     let in_backoff = mgr
                         .failed_backoff
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .get(&key)
                         .map(|until| *until > now)
                         .unwrap_or(false);
@@ -3227,14 +3331,14 @@ impl AiStudioManager {
                         let wait_secs = if is_cdp_handshake_rejection(&e.to_string()) { 30 } else { 12 };
                         mgr.failed_backoff
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .insert(key, Instant::now() + Duration::from_secs(wait_secs));
                     } else {
-                        mgr.failed_backoff.lock().unwrap().remove(&key);
+                        mgr.failed_backoff.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
                     }
                 }
             }
-            let mut slot = mgr.watcher_stop.lock().unwrap();
+            let mut slot = mgr.watcher_stop.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cur) = slot.as_ref() {
                 if Arc::ptr_eq(cur, &stop) {
                     *slot = None;
@@ -3249,7 +3353,7 @@ impl AiStudioManager {
             return;
         }
         let wanted_fam = normalize_browser_family(&wanted);
-        let mut map = self.connections.lock().unwrap();
+        let mut map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<String> = map
             .iter()
             .filter(|(k, slot)| {
@@ -3264,7 +3368,7 @@ impl AiStudioManager {
                 slot.stop.cancel();
                 self.failed_backoff
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .insert(k, Instant::now() + Duration::from_secs(60));
             }
         }
@@ -3273,14 +3377,14 @@ impl AiStudioManager {
     pub fn disconnect(&self) {
         self.stop_auto_link_watcher();
         let slots: Vec<BrowserConnSlot> = {
-            let mut map = self.connections.lock().unwrap();
+            let mut map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, s)| s).collect()
         };
         for slot in slots {
             slot.stop.cancel();
         }
-        self.failed_backoff.lock().unwrap().clear();
-        let mut st = self.status.lock().unwrap();
+        self.failed_backoff.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
         st.running = false;
         st.connected = false;
         st.attached_tabs = 0;
@@ -3295,7 +3399,7 @@ impl AiStudioManager {
     pub fn disconnect_and_clear_persistent(&self) {
         self.disconnect();
         let _ = save_aistudio_prefs(None, Some(false), None, None);
-        let mut st = self.status.lock().unwrap();
+        let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
         st.persistent = false;
     }
 
@@ -3333,7 +3437,7 @@ impl AiStudioManager {
             .unwrap_or("auto");
         let saved = self.update_prefs(Some(pref_str), Some(persistent), auto_approve_cdp_prompt, None);
         let auto_approve = saved.auto_approve_cdp_prompt;
-        self.failed_backoff.lock().unwrap().clear();
+        self.failed_backoff.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
         let all_endpoints = discover_cdp_endpoints(preferred_port).await;
         let endpoints: Vec<CdpEndpoint> = if pref_str.eq_ignore_ascii_case("auto") {
@@ -3493,14 +3597,14 @@ impl AiStudioManager {
         // and reserve this slot under one lock so concurrent callers can never open
         // duplicate CDP WebSockets (or trigger stacked Chrome approval modals).
         let stale_dones: Vec<Arc<Notify>> = {
-            let mut map = self.connections.lock().unwrap();
+            let mut map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
             let mut stale_keys = Vec::new();
             for (k, slot) in map.iter() {
                 let same_identity = *k == key
                     || (ep.pid.filter(|&p| p > 0).is_some() && slot.pid == ep.pid)
                     || (ep.port > 0 && slot.cdp_port == ep.port);
                 if same_identity {
-                    let st = slot.status.lock().unwrap();
+                    let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
                     if st.running || st.connected || st.phase == "connecting" || st.phase == "reconnecting" {
                         return Ok(());
                     }
@@ -3580,7 +3684,7 @@ impl AiStudioManager {
                         let msg = e.to_string();
                         if let Some(tx) = ready_opt.take() {
                             {
-                                let mut st = status_arc.lock().unwrap();
+                                let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
                                 st.running = false;
                                 st.connected = false;
                                 st.attached_tabs = 0;
@@ -3591,7 +3695,7 @@ impl AiStudioManager {
                             break;
                         }
                         if !persistent || (is_prompted && is_cdp_handshake_rejection(&msg)) {
-                            let mut st = status_arc.lock().unwrap();
+                            let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
                             st.running = false;
                             st.connected = false;
                             st.attached_tabs = 0;
@@ -3602,7 +3706,7 @@ impl AiStudioManager {
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         let max_failures = if is_prompted { 2 } else { 6 };
                         if consecutive_failures >= max_failures {
-                            let mut st = status_arc.lock().unwrap();
+                            let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
                             st.running = false;
                             st.connected = false;
                             st.attached_tabs = 0;
@@ -3618,7 +3722,7 @@ impl AiStudioManager {
                     break;
                 }
                 if is_prompted && consecutive_failures >= 2 {
-                    let mut st = status_arc.lock().unwrap();
+                    let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
                     st.running = false;
                     st.connected = false;
                     st.attached_tabs = 0;
@@ -3626,7 +3730,7 @@ impl AiStudioManager {
                     break;
                 }
                 {
-                    let mut st = status_arc.lock().unwrap();
+                    let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
                     if !st.running {
                         break;
                     }
@@ -3643,7 +3747,7 @@ impl AiStudioManager {
                     ));
                     tokio::select! {
                         _ = stop.cancelled() => {
-                            let mut st = status_arc.lock().unwrap();
+                            let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
                             st.running = false;
                             st.connected = false;
                             st.attached_tabs = 0;
@@ -3654,7 +3758,7 @@ impl AiStudioManager {
                         _ = tokio::time::sleep(delay) => {}
                     }
                     {
-                        let st = status_arc.lock().unwrap();
+                        let st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
                         if !st.running {
                             done_for_task.notify_waiters();
                             return;
@@ -3671,13 +3775,13 @@ impl AiStudioManager {
                     wait_tries = wait_tries.saturating_add(1);
                 }
                 current_ep = found_next;
-                let mut st = status_arc.lock().unwrap();
+                let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
                 st.browser = current_ep.browser.clone();
                 st.cdp_port = current_ep.port;
             }
 
             {
-                let mut map = connections_arc.lock().unwrap();
+                let mut map = connections_arc.lock().unwrap_or_else(|e| e.into_inner());
                 let remove_it = map
                     .get(&key_for_task)
                     .map(|s| Arc::ptr_eq(&s.stop, &stop))
@@ -3695,7 +3799,7 @@ impl AiStudioManager {
             Ok(Err(_)) => Err(anyhow!("AI Studio bridge stopped unexpectedly.")),
             Err(_) => {
                 stop_for_timeout.cancel();
-                let mut map = self.connections.lock().unwrap();
+                let mut map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
                 let remove_it = map
                     .get(&key)
                     .map(|s| Arc::ptr_eq(&s.stop, &stop_for_timeout))
@@ -3964,7 +4068,7 @@ async fn run_cdp_bridge_loop(
     }
 
     {
-        let mut st = status.lock().unwrap();
+        let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
         st.running = true;
         st.connected = true;
         st.attached_tabs = attached_sessions.len();
@@ -3981,7 +4085,7 @@ async fn run_cdp_bridge_loop(
     // 4. Event loop: forward Runtime.bindingCalled -> LocalMcpBridge -> window.__reboundCdpReply
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<CdpControlCmd>();
-    *ctrl_slot.lock().unwrap() = Some(ctrl_tx.clone());
+    *ctrl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctrl_tx.clone());
     let tab_session_overrides: Arc<Mutex<HashMap<String, (String, String)>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let bridge = Arc::new(tokio::sync::Mutex::new(LocalMcpBridge::with_controls(
@@ -4102,7 +4206,7 @@ async fn run_cdp_bridge_loop(
                                 }
                             });
                         }
-                        status.lock().unwrap().swarm_workers.clear();
+                        status.lock().unwrap_or_else(|e| e.into_inner()).swarm_workers.clear();
                     }
                 }
             }
@@ -4193,7 +4297,7 @@ async fn run_cdp_bridge_loop(
                                         target_id: tid.clone(),
                                         url: pc.url.clone(),
                                     };
-                                    status.lock().unwrap().swarm_workers.push(worker);
+                                    status.lock().unwrap_or_else(|e| e.into_inner()).swarm_workers.push(worker);
                                 }
                                 if let Some(kind) = classify_cdp_target_url(&pc.url) {
                                     if !attached_targets.contains(&tid) {
@@ -4253,7 +4357,7 @@ async fn run_cdp_bridge_loop(
                                     for c in cmds {
                                         let _ = ws_tx.send_text(&c.to_string()).await;
                                     }
-                                    let mut st = status.lock().unwrap();
+                                    let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
                                     st.attached_tabs = attached_sessions.len();
                                     st.attached_tab_list = attached_tab_meta.values().cloned().collect();
                                     if !title.is_empty() {
@@ -4406,7 +4510,7 @@ async fn run_cdp_bridge_loop(
                                                         browser: ep.browser.clone(),
                                                     },
                                                 );
-                                                status.lock().unwrap().attached_tab_list =
+                                                status.lock().unwrap_or_else(|e| e.into_inner()).attached_tab_list =
                                                     attached_tab_meta.values().cloned().collect();
                                             }
                                         }
@@ -4438,7 +4542,7 @@ async fn run_cdp_bridge_loop(
                                     attached_tab_meta.remove(sid);
                                     attached_targets.remove(&tid);
                                     swarm_target_ids.remove(&tid);
-                                    let mut st = status.lock().unwrap();
+                                    let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
                                     st.attached_tabs = attached_sessions.len();
                                     st.attached_tab_list = attached_tab_meta.values().cloned().collect();
                                     st.swarm_workers.retain(|w| w.target_id != tid);
@@ -4926,8 +5030,8 @@ async fn run_cdp_bridge_loop(
     }
 
     {
-        *ctrl_slot.lock().unwrap() = None;
-        let mut st = status.lock().unwrap();
+        *ctrl_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
         st.connected = false;
         st.attached_tabs = 0;
         st.attached_tab_list.clear();

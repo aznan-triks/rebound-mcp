@@ -1714,7 +1714,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             let open_compare = b.get("openCompare").and_then(|v| v.as_bool()).unwrap_or(true);
             let raw_tasks = b.get("tasks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             let mut tasks: Vec<(String, String)> = Vec::new();
-            for (idx, item) in raw_tasks.iter().take(6).enumerate() {
+            for (idx, item) in raw_tasks.iter().take(10).enumerate() {
                 if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     tasks.push((format!("Worker-{}", idx + 1), s.to_string()));
                 } else if let Some(obj) = item.as_object() {

@@ -3,6 +3,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.39.1] - 2026-12-14 — AI Studio Bridge Hardening & Gemini Web Stale-Plan Auto-Continue Fix
+
+### Fixed
+
+**Plain** :
+- **No more false "Done" on Gemini Web Auto-Continue**: completed plans left over from earlier sessions no longer lock the Auto-Continue pill on `Done`, and negated, conditional, quoted, or interrogative phrases (such as "not done yet" or "once everything is complete") no longer stop continuation prematurely.
+- **Safer, more reliable Google AI Studio bridge (CDP & Extension)**: prevented duplicate retries of non-idempotent write/command tools after network errors, blocked partial-name project matching on write operations, expanded `Read Auto` approval checks to cover all side-effect tools (including `virtual_mouse`, `fetch_url`, `manage_worktree`, `plan_manage`, `request_access`, and AI Studio write meta-tools), and redacted secret `/mcp/` tokens across both transports.
+- **Fixed AI Studio Power Suite bugs & UX glitches**: enabling Auto-Pilot no longer silently re-enables Dynamic Thinking on tab reload; large media uploads/extractions (up to 48 MB) and interleaved WebSocket Pings no longer drop the CDP bridge; multi-account `/u/N/` prefixes now carry over when opening tabs or launching Swarm from the dashboard; Swarm from the Integrate tab now targets the active project and supports up to 10 tasks; clicking `STOP` cleanly cancels the active execution sequence; collapsible sections stay open across UI refreshes; and Extension mode hides CDP-only meta-tools while preserving clean text file attachments.
+- **Fewer false-positive transient retries**: short conversational replies mentioning `429`, `503`, `high demand`, or `something went wrong` without an error banner no longer trigger automatic turn reruns or model switches.
+
+**Technical** :
+- `rust/src/harness.rs`, `rust/src/aistudio.rs`, `extensions/aistudio-bridge/autocontinue.js`: exposed `updatedAt` and `updatedAtMs` in `PlanStore::summary_json()`, propagated `planUpdatedAtMs` in Auto-Continue ground truth, tracked `sessionActivitySinceMs` to ignore stale completed plans, and hardened `hasExplicitCompletionCue()` against code fences, quotes, negations, conditionals, and questions.
+- `rust/src/aistudio/ws.rs`, `rust/src/aistudio.rs`, `rust/src/ui/actions.rs`: raised `WsReader` frame cap to 72 MB and preserved `frag_buf`/`in_frag` across interleaved RFC 6455 Ping frames; expanded `WRITE_TOOLS` and added `should_retry_mcp_error` + strict exact-match project routing on writes (`resolve_project_id_for_tool`); isolated `persist: false` overrides per tab (`tab_settings_overrides`); read `/u/N/` prefixes from live `self.connections` slots (`active_google_account_prefix`); replaced production `.lock().unwrap()` calls with poison-safe `.unwrap_or_else(|e| e.into_inner())`; aligned UI Swarm task cap to 10.
+- `extensions/aistudio-bridge/{protocol,power,background,content}.js`, `interface/modules/integrate.js`: added `CDP_ONLY_META_TOOLS`, `getMetaToolsForTransport`, `sanitizeMcpError`, `shouldRetryMcpError`, and `stripReadFileFormatting`; added `AbortController` timeouts, per-tab `tabSessionSettings`, in-flight reload deferral (`inFlightToolCalls`), and stripped `url`/`sessionId` from page state in `background.js`; separated `AUTOPILOT_TAB_KEY` from `DYN_THINKING_TAB_KEY`, added `execSeq` STOP guard, `MutationObserver` verification for `CDP_ATTACH_FILES`, and `openDetailsKeys` persistence in `content.js`; tightened `detectTransientTurnError` and switched SVG base64 encoding to `TextEncoder` in `power.js`; passed `project` from `integrate.js` on `aistudio-swarm-spawn`.
+- `rust/src/aistudio/tests.rs`, `test-aistudio-bridge.js`: added behavioral regression tests covering RFC 6455 Ping fragmentation, strict write classification/retry/routing, per-tab session settings, `/u/N/` account prefix, `PlanStore` `updatedAtMs`, stale-plan Auto-Continue classification, protocol parity, transient-error false positives, and UTF-8 SVG extraction.
+
 ## [3.39.0] - 2026-12-14 — Studio Solo/Multi Live Animations, AI Studio Preset Deduplication, Auto-Attach Resilience & Multi-OS CI Hardening
 
 ### Fixed

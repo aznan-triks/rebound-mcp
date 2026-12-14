@@ -1435,3 +1435,144 @@ fn capture_attachment_helpers_confine_to_captures_dir() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn ws_reader_preserves_fragmented_message_across_interleaved_ping() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 2048];
+        let _ = stream.read(&mut req_buf).await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n")
+            .await
+            .unwrap();
+        // Fragment 1: FIN=0, opcode=0x1 ("hello ")
+        let mut frames = Vec::new();
+        frames.extend_from_slice(&[0x01, 6]);
+        frames.extend_from_slice(b"hello ");
+        // Interleaved Ping: FIN=1, opcode=0x9 ("pi")
+        frames.extend_from_slice(&[0x89, 2]);
+        frames.extend_from_slice(b"pi");
+        // Continuation fragment 2: FIN=1, opcode=0x0 ("world")
+        frames.extend_from_slice(&[0x80, 5]);
+        frames.extend_from_slice(b"world");
+        stream.write_all(&frames).await.unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    });
+
+    let (mut ws_rx, _ws_tx) = connect_loopback_ws(port, "/devtools/browser/test").await.unwrap();
+    match ws_rx.next_event().await.unwrap() {
+        WsEvent::Ping(p) => assert_eq!(p, b"pi"),
+        _ => panic!("expected Ping before final continuation fragment"),
+    }
+    match ws_rx.next_event().await.unwrap() {
+        WsEvent::Text(txt) => assert_eq!(txt, "hello world"),
+        _ => panic!("expected reassembled fragmented Text after interleaved Ping"),
+    }
+    let _ = srv.await;
+}
+
+#[test]
+fn write_classification_strict_retry_and_write_routing_guard_side_effects() {
+    for tool in ["virtual_mouse", "fetch_url", "manage_worktree", "plan_manage", "request_access"] {
+        assert!(WRITE_TOOLS.contains(&tool), "expected {tool} in WRITE_TOOLS");
+    }
+    assert!(should_retry_mcp_error("read_file", "HTTP 503 Service Unavailable"));
+    assert!(should_retry_mcp_error("read_file", "request timed out"));
+    assert!(should_retry_mcp_error("write_file", "HTTP 503 Service Unavailable"));
+    assert!(!should_retry_mcp_error("write_file", "request timed out"));
+    assert!(!should_retry_mcp_error("execute_command", "HTTP 503 Service Unavailable"));
+    assert!(!should_retry_mcp_error("undo_change", "connection reset"));
+    assert!(!should_retry_mcp_error("git_push", "HTTP 502 Bad Gateway"));
+    assert!(should_retry_mcp_error("undo_change", "HTTP 404: session not found"));
+
+    let mut bridge = LocalMcpBridge::new(Arc::new(AtomicU64::new(0)));
+    bridge.projects.insert(
+        "local_9201".to_string(),
+        ConnectedProject {
+            id: "local_9201".to_string(),
+            name: "app-prod".to_string(),
+            folder: "D:/dev/app-prod".to_string(),
+            port: 9201,
+            url: loopback_url(9201, "/mcp/tok"),
+            icon_data_url: String::new(),
+            enabled: true,
+            connected: true,
+            session_id: "sid-1".to_string(),
+            tools: Vec::new(),
+            instructions: String::new(),
+            last_error: String::new(),
+        },
+    );
+    // Partial match allowed for reads, strictly refused for writes
+    assert_eq!(bridge.resolve_project_id_for_tool("app", true).unwrap().1, "app-prod");
+    assert!(bridge.resolve_project_id_for_tool("app", false).is_err());
+    assert_eq!(bridge.resolve_project_id_for_tool("app-prod", false).unwrap().1, "app-prod");
+}
+
+#[tokio::test]
+async fn per_tab_session_settings_active_account_prefix_and_plan_updated_at_ms() {
+    let mut bridge = LocalMcpBridge::new(Arc::new(AtomicU64::new(0)));
+    let r1 = bridge
+        .handle_ui_msg_for_tab(
+            "tab-A",
+            &json!({ "type": "SET_SETTINGS", "persist": false, "patch": { "turnDelayMs": 777 } }),
+        )
+        .await;
+    assert_eq!(r1["state"]["settings"]["turnDelayMs"].as_u64(), Some(777));
+    // Another tab must NOT receive tab-A's non-persistent session override
+    let st_b = bridge.build_state_json_for_tab("tab-B");
+    assert_ne!(st_b["settings"]["turnDelayMs"].as_u64(), Some(777));
+    // Cleanup tab-A clears its session override
+    bridge.cleanup_tab("tab-A");
+    let st_a_after = bridge.build_state_json_for_tab("tab-A");
+    assert_ne!(st_a_after["settings"]["turnDelayMs"].as_u64(), Some(777));
+
+    // active_google_account_prefix reads /u/N from live connection slots (not only base self.status)
+    let mgr = AiStudioManager::default();
+    let slot_status = Arc::new(Mutex::new(AiStudioStatus {
+        running: true,
+        connected: true,
+        phase: "connected".to_string(),
+        browser: "Chrome".to_string(),
+        tab_url: build_aistudio_surface_url("chat", "/u/2", None),
+        ..Default::default()
+    }));
+    mgr.connections.lock().unwrap().insert(
+        "port:9229".to_string(),
+        BrowserConnSlot {
+            key: "port:9229".to_string(),
+            family: "chrome".to_string(),
+            cdp_port: 9229,
+            pid: None,
+            stop: Arc::new(StopSignal::default()),
+            done: Arc::new(Notify::new()),
+            status: slot_status,
+            ctrl_tx: Arc::new(Mutex::new(None)),
+        },
+    );
+    assert_eq!(mgr.active_google_account_prefix(Some("chrome")), "/u/2");
+
+    // PlanStore::summary_json exposes non-zero updatedAtMs for stale-plan detection in Auto-Continue
+    let mut store = crate::harness::PlanStore::default();
+    store
+        .set(
+            "default",
+            "Test goal".to_string(),
+            vec![crate::harness::PlanStep {
+                id: "1".to_string(),
+                title: "Step 1".to_string(),
+                status: "done".to_string(),
+                note: String::new(),
+            }],
+        )
+        .unwrap();
+    let summary = store.summary_json();
+    assert!(summary["updatedAtMs"].as_u64().unwrap_or(0) > 0);
+    assert!(!summary["updatedAt"].as_str().unwrap_or("").is_empty());
+}
