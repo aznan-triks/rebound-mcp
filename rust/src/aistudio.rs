@@ -1770,7 +1770,14 @@ impl LocalMcpBridge {
                                     proj_label = v["project"].as_str().unwrap_or("").to_string();
                                 }
                             }
-                            Err(e) => errors.push(e.to_string()),
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let inner = msg
+                                    .strip_prefix("No files could be prepared for attachment (")
+                                    .and_then(|s| s.strip_suffix(')'))
+                                    .unwrap_or(&msg);
+                                errors.push(inner.to_string());
+                            }
                         }
                     }
                     if !capture_paths.is_empty() {

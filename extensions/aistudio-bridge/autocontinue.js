@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.38.1';
+  const AUTOCONTINUE_VERSION = '3.39.0';
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -356,6 +356,12 @@
       if (projectPaths.length + capturePaths.length >= 6) break;
     }
     return { projectPaths, capturePaths, ids, labels };
+  }
+
+  function isPermanentMissingAttachmentError(errMsg) {
+    const s = String(errMsg || '').toLowerCase();
+    if (!s) return false;
+    return /\b(file not found|capture not found|no such file|enoent|outside project folder|not a file)\b/.test(s);
   }
 
   function buildAttachmentFollowUpPrompt(labels, opts) {
@@ -3382,9 +3388,32 @@
               stopNow((sendRes && sendRes.reason) || 'Attached files, but could not submit prompt', true);
             }
           } else {
+            const errMsg = (attRes && attRes.error) || 'unknown error';
+            const missingPermanent = isPermanentMissingAttachmentError(errMsg);
+            if (attIds.length && missingPermanent) {
+              for (const id of attIds) consumedAttachmentIds.add(id);
+              if (typeof window.__reboundCdpSend === 'function') {
+                window.__reboundCdpSend({
+                  type: 'ACK_PENDING_ATTACHMENTS',
+                  port: groundTruth && groundTruth.matchedPort ? groundTruth.matchedPort : 0,
+                  project: resolveActiveProjectName(),
+                  ids: attIds,
+                }).catch(() => {});
+              }
+            }
+            if (effectiveDecision.reason === 'mcp_auto_attach' && missingPermanent) {
+              attachFailCounts.delete(turnKey);
+              addLog('attach', `Skipped missing pending attachment(s): ${errMsg}`, false);
+              state.status = 'waiting';
+              state.statusReason = 'Skipped missing temp attachment(s) — continuing...';
+              settleTimer = setTimeout(() => {
+                settleTimer = null;
+                actAfterSettle().catch(() => {});
+              }, 250);
+              return;
+            }
             const fails = Number(attachFailCounts.get(turnKey) || 0) + 1;
             attachFailCounts.set(turnKey, fails);
-            const errMsg = (attRes && attRes.error) || 'unknown error';
             addLog('attach', `Attach failed (attempt ${fails}/2): ${errMsg}`, false);
             if (fails >= 2) {
               // Never fall through to a blind Continue prompt when requested media failed to attach.
@@ -4457,6 +4486,7 @@
     parseAttachDirectives,
     parseExtractDirectives,
     collectPendingAttachments,
+    isPermanentMissingAttachmentError,
     buildAttachmentFollowUpPrompt,
     buildExtractionFollowUpPrompt,
     extractMediaFromTurnDom,

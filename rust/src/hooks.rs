@@ -1140,6 +1140,66 @@ fn is_excluded_claude_md(path: &Path, excludes: &[String]) -> bool {
     excludes.iter().any(|ex| norm.contains(ex))
 }
 
+/// Loads Claude Code `enabledPlugins` flags across user and project settings
+/// (`~/.claude/settings.json`, `~/.claude/settings.local.json`, and optional
+/// `<project>/.claude/settings*.json`, with later files overriding earlier ones).
+pub(crate) fn load_claude_enabled_plugins(
+    home: &Path,
+    project_root: Option<&Path>,
+) -> HashMap<String, bool> {
+    let mut map = HashMap::new();
+    let mut candidates = vec![
+        home.join(".claude/settings.json"),
+        home.join(".claude/settings.local.json"),
+    ];
+    if let Some(root) = project_root {
+        candidates.push(root.join(".claude/settings.json"));
+        candidates.push(root.join(".claude/settings.local.json"));
+    }
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+        if let Some(obj) = v.get("enabledPlugins").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let Some(b) = val.as_bool() {
+                    let key = k.trim().to_ascii_lowercase();
+                    if !key.is_empty() {
+                        map.insert(key, b);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Returns true when a cached Claude plugin (`<marketplace>/<plugin>`) should be skipped
+/// because it is a hidden/temporary cache directory or explicitly disabled in `enabledPlugins`.
+pub(crate) fn is_claude_plugin_cache_entry_disabled(
+    marketplace: &str,
+    plugin: &str,
+    enabled_plugins: &HashMap<String, bool>,
+) -> bool {
+    let mkt = marketplace.trim();
+    let plg = plugin.trim();
+    if mkt.is_empty()
+        || plg.is_empty()
+        || mkt.starts_with('.')
+        || plg.starts_with('.')
+        || mkt.to_ascii_lowercase().starts_with("temp_git_")
+    {
+        return true;
+    }
+    let full_key = format!("{}@{}", plg.to_ascii_lowercase(), mkt.to_ascii_lowercase());
+    if let Some(&enabled) = enabled_plugins.get(&full_key) {
+        return !enabled;
+    }
+    if let Some(&enabled) = enabled_plugins.get(&plg.to_ascii_lowercase()) {
+        return !enabled;
+    }
+    false
+}
+
 fn collect_rules_dir_files(dir: &Path, max_files: usize) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if !dir.is_dir() {

@@ -1959,7 +1959,7 @@ pub fn discover_machine_mcp_servers(
     }
 
     // Claude Code plugins cache (~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/.mcp.json)
-    for mcp_file in collect_claude_plugin_cache_mcp_files(&home) {
+    for mcp_file in collect_claude_plugin_cache_mcp_files(&home, project_root) {
         global_sources.push((mcp_file, "Claude Code Plugin"));
     }
 
@@ -2310,21 +2310,40 @@ pub fn computer_use_presets_ui(configured_names: &HashSet<String>) -> Vec<Value>
         .collect()
 }
 
-fn collect_claude_plugin_cache_mcp_files(home: &Path) -> Vec<PathBuf> {
+fn collect_claude_plugin_cache_mcp_files(
+    home: &Path,
+    project_root: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let cache_root = home.join(".claude").join("plugins").join("cache");
     let Ok(mkts) = fs::read_dir(&cache_root) else {
         return out;
     };
+    let enabled_plugins = crate::hooks::load_claude_enabled_plugins(home, project_root);
     let mut mkt_dirs: Vec<PathBuf> = mkts.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     mkt_dirs.sort();
     for mkt in mkt_dirs {
+        let mkt_name = mkt.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if mkt_name.is_empty()
+            || mkt_name.starts_with('.')
+            || mkt_name.to_ascii_lowercase().starts_with("temp_git_")
+        {
+            continue;
+        }
         let Ok(plugins) = fs::read_dir(&mkt) else {
             continue;
         };
         let mut plug_dirs: Vec<PathBuf> = plugins.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         plug_dirs.sort();
         for pdir in plug_dirs {
+            let plugin_name = pdir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if crate::hooks::is_claude_plugin_cache_entry_disabled(
+                mkt_name,
+                plugin_name,
+                &enabled_plugins,
+            ) {
+                continue;
+            }
             let direct = pdir.join(".mcp.json");
             if direct.is_file() {
                 out.push(direct);
@@ -2673,9 +2692,35 @@ other_section:
         fs::write(v1.join(".mcp.json"), r#"{"mcpServers":{"old":{"command":"node"}}}"#).unwrap();
         fs::write(v2.join(".mcp.json"), r#"{"mcpServers":{"new":{"command":"node"}}}"#).unwrap();
 
-        let files = collect_claude_plugin_cache_mcp_files(&base);
+        let files = collect_claude_plugin_cache_mcp_files(&base, None);
         assert_eq!(files.len(), 1);
         assert!(files[0].ends_with(Path::new("2.2.3").join(".mcp.json")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_plugin_cache_mcp_skips_disabled_and_temp_plugins() {
+        let base = std::env::temp_dir().join(format!("rebound-mcp-filter-{}", crate::config::random_hex(6)));
+        fs::create_dir_all(base.join(".claude")).unwrap();
+        fs::write(
+            base.join(".claude/settings.json"),
+            r#"{"enabledPlugins":{"off@mkt":false,"on@mkt":true}}"#,
+        )
+        .unwrap();
+        for rel in [
+            ".claude/plugins/cache/mkt/off/1.0.0",
+            ".claude/plugins/cache/mkt/on/1.0.0",
+            ".claude/plugins/cache/temp_git_999/.claude",
+        ] {
+            let d = base.join(rel);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join(".mcp.json"), r#"{"mcpServers":{"s":{"command":"node"}}}"#).unwrap();
+        }
+
+        let files = collect_claude_plugin_cache_mcp_files(&base, None);
+        assert_eq!(files.len(), 1);
+        assert!(files[0].to_string_lossy().contains("on"));
 
         let _ = fs::remove_dir_all(&base);
     }

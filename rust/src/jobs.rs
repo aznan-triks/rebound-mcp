@@ -617,6 +617,54 @@ pub fn build_program_command(program: &str, args: &[String]) -> Command {
     cmd
 }
 
+fn format_sandbox_spawn_error(sandbox: Option<&SandboxSpec>, err: std::io::Error) -> anyhow::Error {
+    let Some(spec) = sandbox else {
+        return err.into();
+    };
+    let not_found = err.kind() == std::io::ErrorKind::NotFound;
+    match spec {
+        SandboxSpec::Container {
+            engine,
+            container,
+            cli_bin,
+        } => {
+            if not_found {
+                anyhow::anyhow!(
+                    "Sandbox unavailable: {engine} container CLI '{cli_bin}' not found (target container '{container}'). Install {engine} or start the sandbox before running commands ({err})"
+                )
+            } else {
+                anyhow::anyhow!(
+                    "Sandbox {engine} container CLI '{cli_bin}' failed to start for container '{container}': {err}"
+                )
+            }
+        }
+        SandboxSpec::WslBwrap {
+            distro, wsl_bin, ..
+        } => {
+            if not_found {
+                anyhow::anyhow!(
+                    "Sandbox unavailable: WSL binary '{wsl_bin}' not found (target distro '{distro}'): {err}"
+                )
+            } else {
+                anyhow::anyhow!(
+                    "Sandbox WSL binary '{wsl_bin}' failed to start for distro '{distro}': {err}"
+                )
+            }
+        }
+        SandboxSpec::LinuxBwrap { bwrap_bin, .. } => {
+            if not_found {
+                anyhow::anyhow!(
+                    "Sandbox unavailable: bubblewrap launcher failed (bwrap '{bwrap_bin}'): {err}"
+                )
+            } else {
+                anyhow::anyhow!(
+                    "Sandbox bubblewrap launcher failed (bwrap '{bwrap_bin}'): {err}"
+                )
+            }
+        }
+    }
+}
+
 pub fn spawn_background_job(
     manager: &Arc<Mutex<JobManager>>,
     command: &str,
@@ -626,7 +674,9 @@ pub fn spawn_background_job(
     sandbox_dir: &str,
 ) -> Result<Arc<Mutex<JobEntry>>> {
     let mut cmd = build_shell_command(command, cwd, base_root, sandbox, sandbox_dir);
-    let child = cmd.spawn()?;
+    let child = cmd
+        .spawn()
+        .map_err(|err| format_sandbox_spawn_error(sandbox, err))?;
     Ok(attach_child_to_manager(manager, command, child))
 }
 
@@ -903,5 +953,63 @@ mod tests {
             .await
             .unwrap();
         assert!(r2.contains("GOT:bye") && r2.contains("exited"), "unexpected r2: {r2}");
+    }
+
+    #[tokio::test]
+    async fn missing_sandbox_binary_returns_explicit_sandbox_error() {
+        let mgr = Arc::new(Mutex::new(JobManager::default()));
+        let cwd = std::env::temp_dir();
+
+        let container_spec = SandboxSpec::Container {
+            engine: "docker".to_string(),
+            container: "easy-mcp-missing-container".to_string(),
+            cli_bin: "rebound-mcp-nonexistent-sandbox-cli-99999".to_string(),
+        };
+        let err = run_command_with_budget(
+            &mgr,
+            "echo hi",
+            &cwd,
+            &cwd,
+            Some(&container_spec),
+            "/travail",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("missing container CLI must fail");
+        let msg = err.to_string();
+        let low = msg.to_lowercase();
+        assert!(
+            low.contains("sandbox")
+                && low.contains("docker")
+                && low.contains("container")
+                && msg.contains("rebound-mcp-nonexistent-sandbox-cli-99999")
+                && msg.contains("easy-mcp-missing-container"),
+            "expected explicit sandbox container error, got: {msg}"
+        );
+
+        let wsl_spec = SandboxSpec::WslBwrap {
+            distro: "rebound-missing-distro".to_string(),
+            wsl_bin: "rebound-mcp-nonexistent-wsl-99999".to_string(),
+            unshare_net: true,
+            tools_dir: None,
+        };
+        let wsl_err = spawn_background_job(
+            &mgr,
+            "echo hi",
+            &cwd,
+            &cwd,
+            Some(&wsl_spec),
+            "/travail",
+        )
+        .expect_err("missing WSL CLI must fail");
+        let wsl_msg = wsl_err.to_string();
+        let wsl_low = wsl_msg.to_lowercase();
+        assert!(
+            wsl_low.contains("sandbox")
+                && wsl_low.contains("wsl")
+                && wsl_msg.contains("rebound-mcp-nonexistent-wsl-99999")
+                && wsl_msg.contains("rebound-missing-distro"),
+            "expected explicit sandbox wsl error, got: {wsl_msg}"
+        );
     }
 }

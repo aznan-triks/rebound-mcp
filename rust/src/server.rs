@@ -28,7 +28,6 @@ use crate::history::load_changes;
 use crate::jobs::{bwrap_bin, wsl_bin, JobManager, SandboxSpec};
 use crate::mcp::{handle_rpc, SessionHub, DEFAULT_PROTOCOL_VERSION};
 use crate::preview::start_preview_server;
-use crate::sandbox::docker_bin;
 use crate::scene::{
     choose_preview_entry, image_mime_for_ext, list_project_files, list_recent_captures,
     pre_render_event, read_scene_file_window, resolve_capture_file, SceneLog,
@@ -307,7 +306,11 @@ impl AppState {
         let eff_rules = crate::config::current_rules_for_project(&root);
         let auto_approve = self.tool_ctx.active_auto_approve_mode(&eff_rules);
         let plan_summary = self.tool_ctx.plans.lock().unwrap().summary_json();
-        let pending_attachments = self.hub.lock().unwrap().list_pending_attachments();
+        let pending_attachments = self
+            .hub
+            .lock()
+            .unwrap()
+            .list_existing_pending_attachments(&root, &crate::config::captures_dir());
         let pending_access: Vec<Value> = self
             .tool_ctx
             .access
@@ -517,7 +520,8 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
             .filter(|s| !s.is_empty());
         let cli_bin = match env_cli {
             Some(c) => c,
-            None => crate::sandbox::resolve_container_cli(&engine, "").unwrap_or_else(|_| docker_bin()),
+            None => crate::sandbox::resolve_container_cli(&engine, "")
+                .unwrap_or_else(|_| engine.clone()),
         };
         Some(SandboxSpec::Container {
             engine,

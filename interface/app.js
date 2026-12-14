@@ -1380,11 +1380,11 @@ function ouvrirOnglet(nom, memoriserChoix = true) {
   if (nom === 'integrer' && typeof rendrePanneauIntegrer === 'function' && Object.keys(TEXTES.en || {}).length > 0) {
     rendrePanneauIntegrer();
   }
+  if (typeof syncFluxMultiSSE === 'function') syncFluxMultiSSE();
   if (nom === 'studio' && vueMultiActive) {
     if (typeof appliquerGeometrieMulti === 'function') requestAnimationFrame(appliquerGeometrieMulti);
-    if (typeof sonderMultiMaintenant === 'function') sonderMultiMaintenant();
+    if (!multiSseSource && typeof sonderMultiMaintenant === 'function') sonderMultiMaintenant();
   }
-  if (typeof syncFluxMultiSSE === 'function') syncFluxMultiSSE();
 }
 for (const b of document.querySelectorAll('[data-onglet]')) b.addEventListener('click', () => ouvrirOnglet(b.dataset.onglet));
 for (const b of document.querySelectorAll('[data-aller]')) b.addEventListener('click', () => ouvrirOnglet(b.dataset.aller));
@@ -4970,6 +4970,7 @@ function obtenirEtatMulti(inst) {
       dossier: inst.dossier || '',
       sandbox: !!inst.sandbox,
       seq: 0,
+      sceneSeen: false,
       mcp: null,
       files: new Map(),
       tabOrder: [],
@@ -5296,7 +5297,7 @@ function basculerVueMulti(oui) {
   sauverPrefs({ studioMulti: vueMultiPref });
   majVueMultiUI(true);
   if (vueMultiActive) {
-    sonderMultiMaintenant();
+    if (!multiSseSource) sonderMultiMaintenant();
   } else {
     sonder();
     sonderScene();
@@ -5343,13 +5344,14 @@ function majMultiInstances(insts) {
   }
   majVueMultiUI(prevSig !== nextSig);
   if (typeof syncFluxMultiSSE === 'function') syncFluxMultiSSE(prevSig !== nextSig);
-  if (vueMultiActive && prevSig !== nextSig && !multiSseActif) sonderMultiMaintenant();
+  if (vueMultiActive && prevSig !== nextSig && !multiSseSource) sonderMultiMaintenant();
 }
 
 function ingererSceneMulti(st, s) {
   if (!s || s.absent || s.erreur) return false;
   if (typeof s.seq === 'number' && s.seq < st.seq) {
     st.seq = 0;
+    st.sceneSeen = false;
     st.files.clear();
     st.tabOrder.length = 0;
     st.feed.length = 0;
@@ -5420,9 +5422,14 @@ function ingererSceneMulti(st, s) {
       }
     }
   }
-  const evs = Array.isArray(s.evenements) ? s.evenements : [];
-  const hadPrevSeq = st.seq > 0;
-  if (typeof s.seq === 'number') st.seq = s.seq;
+  const prevSeq = st.seq;
+  const wasSeen = st.sceneSeen;
+  st.sceneSeen = true;
+  const rawEvs = Array.isArray(s.evenements) ? s.evenements : [];
+  const evs = prevSeq > 0
+    ? rawEvs.filter(e => !e || typeof e.seq !== 'number' || e.seq > prevSeq)
+    : rawEvs;
+  if (typeof s.seq === 'number' && s.seq > st.seq) st.seq = s.seq;
   if (!evs.length) return false;
 
   let touched = false;
@@ -5531,7 +5538,7 @@ function ingererSceneMulti(st, s) {
       touched = true;
     }
   }
-  if (touched && !hadPrevSeq) {
+  if (touched && !wasSeen) {
     let latestTs = 0;
     for (const e of evs) {
       if (e && e.ts) {
@@ -5541,7 +5548,7 @@ function ingererSceneMulti(st, s) {
     }
     if (latestTs > st.lastEventTs) st.lastEventTs = latestTs;
   }
-  if (touched && hadPrevSeq) {
+  if (touched && wasSeen) {
     st.lastEventTs = Date.now();
     if (vueMultiActive && ongletActuel === 'studio' && ANIME && vitesseStudio !== 0) {
       for (const e of evs.slice(-12)) {
@@ -5550,7 +5557,6 @@ function ingererSceneMulti(st, s) {
         }
       }
       if (st.animQueue.length > 16) st.animQueue.splice(0, st.animQueue.length - 16);
-      if (!st.animating && st.animQueue.length) jouerSceneTuileMulti(st);
     }
   }
   return touched;
@@ -5910,7 +5916,7 @@ async function jouerSceneTuileMulti(st) {
           : t('ui.studio.cursor_edit', { file: nomCourt });
         st.dirtyTabs = true;
         st.dirtyCode = false;
-        majTuileMulti(st, false);
+        majTuileMulti(st, false, true);
         if (!vite) {
           const flashCls = !info.existe ? 'tile-flash-delete'
             : e.outil === 'undo_change' ? 'tile-flash-undo'
@@ -6027,7 +6033,7 @@ async function jouerSceneTuileMulti(st) {
         }
       } else if (e.type === 'cmd') {
         dernierMode = 'cmd';
-        majTuileMulti(st, false);
+        majTuileMulti(st, false, true);
         const target = (refs.termPane && refs.termPane.offsetHeight > 0) ? refs.termBody : refs.foot;
         await deplacerCurseurTuile(refs, st, target, `${t('ui.studio.cursor_cmd')} · ${(e.commande || '').slice(0, 24)}`, { mode: 'cmd', vite, ratioX: 0.25 });
         await animerTerminalTuileMulti(refs, st, e, vite);
@@ -6035,7 +6041,7 @@ async function jouerSceneTuileMulti(st) {
         if (!vite) pulseElement(refs.foot, e.ok ? 'term-ok' : 'term-ko', 660);
       } else if (e.type === 'ext' || e.type === 'web' || e.type === 'meta') {
         dernierMode = e.type === 'web' ? 'search' : 'nav';
-        majTuileMulti(st, false);
+        majTuileMulti(st, false, true);
         const cible = e.cible || e.url || e.outil || e.type;
         const flashCls = e.type === 'ext' ? 'tile-flash-ext' : e.type === 'web' ? 'tile-flash-web' : 'tile-flash-meta';
         if (!vite) pulseElement(refs.root, flashCls, 820);
@@ -6047,7 +6053,12 @@ async function jouerSceneTuileMulti(st) {
   } finally {
     st.animating = false;
     const refs = multiTileEls.get(st.port);
-    if (refs && refs.root.isConnected) programmerReposCurseurTuile(refs, st, dernierMode);
+    if (refs && refs.root.isConnected) {
+      if ((st.dirtyTree || st.dirtyTabs || st.dirtyCode) && vueMultiActive && ongletActuel === 'studio') {
+        majTuileMulti(st, false);
+      }
+      programmerReposCurseurTuile(refs, st, dernierMode);
+    }
   }
 }
 
@@ -7066,7 +7077,7 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
   }
 }
 
-function majTuileMulti(st, forceAll = false) {
+function majTuileMulti(st, forceAll = false, fromAnim = false) {
   let refs = multiTileEls.get(st.port);
   if (!refs) refs = creerTuileMulti(st);
   const m = st.mcp;
@@ -7258,8 +7269,8 @@ function majTuileMulti(st, forceAll = false) {
     }
   }
 
-  // File tree (left pane)
-  if (st.dirtyTree || forceAll) {
+  // File tree (left pane — skip clobbering while tile is mid-animation unless invoked by animation step)
+  if ((st.dirtyTree || forceAll) && (!st.animating || fromAnim || forceAll)) {
     st.dirtyTree = false;
     rendreArbreTuileMulti(refs, st);
   }
@@ -7298,8 +7309,8 @@ function majTuileMulti(st, forceAll = false) {
   }
   appliquerPanneauxTuileMulti(refs, st);
 
-  // File tabs
-  if (st.dirtyTabs || forceAll) {
+  // File tabs (skip clobbering while tile is mid-animation unless invoked by animation step)
+  if ((st.dirtyTabs || forceAll) && (!st.animating || fromAnim || forceAll)) {
     const prevMultiTabs = new Set([...refs.tabs.children].map(el => el.title));
     st.dirtyTabs = false;
     refs.tabs.replaceChildren(...st.tabOrder.slice(0, 8).map(ch => {
@@ -7454,6 +7465,16 @@ function construireQueryMulti(mode) {
   return qs.toString();
 }
 
+function lancerAnimationsMultiEnAttente() {
+  if (!vueMultiActive || ongletActuel !== 'studio') return;
+  for (const st of multiStates.values()) {
+    if (!st.animating && st.animQueue.length) {
+      const refs = multiTileEls.get(st.port);
+      if (refs && refs.root.isConnected) jouerSceneTuileMulti(st);
+    }
+  }
+}
+
 function appliquerPayloadMulti(data) {
   if (!data || !data.ok) return false;
   if (data.mode === 'activity') {
@@ -7489,6 +7510,7 @@ function appliquerPayloadMulti(data) {
   if (vueMultiActive) {
     rendreGrilleMulti(false);
     majStatutGlobalMulti();
+    lancerAnimationsMultiEnAttente();
   }
   return anyActive;
 }
@@ -7572,6 +7594,7 @@ async function sonderMultiMaintenant() {
         }));
         rendreGrilleMulti(false);
         majStatutGlobalMulti();
+        lancerAnimationsMultiEnAttente();
       } else {
         const others = instancesConnues.filter(i => i.port !== instancePort);
         const activeNames = [];

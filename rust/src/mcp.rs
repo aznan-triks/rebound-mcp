@@ -409,8 +409,26 @@ impl SessionHub {
         Some(id)
     }
 
+    #[cfg(test)]
     pub fn list_pending_attachments(&mut self) -> Vec<PendingAttachment> {
         self.prune_expired_attachments();
+        self.pending_attachments.iter().cloned().collect()
+    }
+
+    pub fn list_existing_pending_attachments(
+        &mut self,
+        project_root: &std::path::Path,
+        captures_root: &std::path::Path,
+    ) -> Vec<PendingAttachment> {
+        self.prune_expired_attachments();
+        self.pending_attachments.retain(|a| {
+            let candidate = if a.kind == "capture" {
+                captures_root.join(&a.path)
+            } else {
+                project_root.join(&a.path)
+            };
+            candidate.is_file()
+        });
         self.pending_attachments.iter().cloned().collect()
     }
 
@@ -1486,6 +1504,46 @@ mod tests {
         let cleared = hub.ack_pending_attachments(&[], true);
         assert_eq!(cleared, 16);
         assert!(hub.list_pending_attachments().is_empty());
+    }
+
+    #[test]
+    fn list_existing_pending_attachments_prunes_deleted_files() {
+        let base = std::env::temp_dir().join(format!(
+            "rebound_mcp_att_test_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let proj = base.join("proj");
+        let caps = base.join("caps");
+        std::fs::create_dir_all(proj.join(".tmp-audit")).unwrap();
+        std::fs::create_dir_all(&caps).unwrap();
+        let live_proj = proj.join(".tmp-audit/keep.png");
+        let dead_proj = proj.join(".tmp-audit/deleted.png");
+        let live_cap = caps.join("cap_live.png");
+        std::fs::write(&live_proj, b"png").unwrap();
+        std::fs::write(&dead_proj, b"png").unwrap();
+        std::fs::write(&live_cap, b"png").unwrap();
+
+        let mut hub = SessionHub::default();
+        hub.enqueue_attachment("project", ".tmp-audit/keep.png", "image/png", "read_file", "s1");
+        hub.enqueue_attachment("project", ".tmp-audit/deleted.png", "image/png", "read_file", "s1");
+        hub.enqueue_attachment("capture", "cap_live.png", "image/png", "virtual_mouse", "s1");
+        hub.enqueue_attachment("capture", "cap_missing.png", "image/png", "virtual_mouse", "s1");
+
+        std::fs::remove_file(&dead_proj).unwrap();
+
+        let existing = hub.list_existing_pending_attachments(&proj, &caps);
+        let paths: Vec<(&str, &str)> = existing
+            .iter()
+            .map(|a| (a.kind.as_str(), a.path.as_str()))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![("project", ".tmp-audit/keep.png"), ("capture", "cap_live.png")]
+        );
+        // Deleted entries must stay purged from the queue
+        assert_eq!(hub.list_pending_attachments().len(), 2);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

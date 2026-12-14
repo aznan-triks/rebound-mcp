@@ -16,6 +16,8 @@ rust/target/
 .env.*
 *.key
 *.pem
+CLAUDE.local.md
+.claude/settings.local.json
 
 # Generated (refreshed by hook)
 KANBAN.md

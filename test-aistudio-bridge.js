@@ -1385,7 +1385,11 @@ function freePort() {
         dAskBeatsAtt.action === 'stop' && dAskBeatsAtt.reason === 'needs_user_input' &&
         extractedDom.length === 2 && extractedDom[0].kind === 'image' && extractedDom[0].filename === 'hero-1.png' &&
         extractedDom[1].kind === 'svg' && extractedDom[1].filename === 'hero-2.svg' &&
-        pillAtt.shortState === 'Attach' && pillExt.shortState === 'Extract',
+        pillAtt.shortState === 'Attach' && pillExt.shortState === 'Extract' &&
+        AC.isPermanentMissingAttachmentError('No files could be prepared for attachment (.tmp-audit/01-home-dark.png: file not found)') === true &&
+        AC.isPermanentMissingAttachmentError('vm_1.png: capture not found or invalid') === true &&
+        AC.isPermanentMissingAttachmentError('Direct CDP bridge required for local file attachment.') === false &&
+        AC.isPermanentMissingAttachmentError('Failed to attach files to composer.') === false,
       JSON.stringify({ attParsed, exDefault, exFile, exDir, dAutoAtt, dAutoAttLoopGuard, dTagAtt, dExtractDone, dAskBeatsAtt, extractedDom: extractedDom.map(x => ({ kind: x.kind, filename: x.filename })) })
     );
   }
@@ -2190,6 +2194,283 @@ function freePort() {
           zoneOuter: resolvedZone === outerInputContainer,
           detectedSiblingChip,
         })
+      );
+    }
+
+    // 56. AI Studio preset idempotency (2026 Angular/CDK DOM: dialog inside .cdk-overlay-pane, mat-icon ligatures, aria-haspopup="menu", async menu open, repeated & concurrent injections)
+    {
+      const contentSrc56 = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
+      const hasHelpers =
+        typeof P.normalizeInstructionName === 'function' &&
+        typeof P.extractCleanElementLabel === 'function' &&
+        typeof P.itemMatchesCandidateName === 'function' &&
+        typeof P.findProfileSelector === 'function' &&
+        typeof P.findInstructionMenuItems === 'function' &&
+        typeof P.isProfileDropdownOpen === 'function' &&
+        typeof P.readCurrentInstructionProfileName === 'function' &&
+        typeof P.resolvePresetInjectionDecision === 'function';
+
+      let behavioralOk = false;
+      let diag = { hasHelpers };
+      if (hasHelpers) {
+        // Build a lightweight realistic Angular/CDK DOM tree
+        const mkEl = (tag, opts = {}) => {
+          const el = {
+            tagName: tag.toUpperCase(),
+            className: opts.className || '',
+            attrs: Object.assign({}, opts.attrs || {}),
+            children: [],
+            parentElement: null,
+            isConnected: true,
+            disabled: Boolean(opts.disabled),
+            readOnly: Boolean(opts.readOnly),
+            value: opts.value || '',
+            _text: opts.text || '',
+            _visible: opts.visible !== false,
+            getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+            setAttribute(k, v) { this.attrs[k] = String(v); },
+            getBoundingClientRect() { return this._visible ? { left: 10, top: 10, width: 160, height: 34 } : { left: 0, top: 0, width: 0, height: 0 }; },
+            get innerText() {
+              if (this.children.length) return this.children.map(c => c.innerText).filter(Boolean).join('\n');
+              return this._text;
+            },
+            get textContent() {
+              if (this.children.length) return this.children.map(c => c.textContent).filter(Boolean).join(' ');
+              return this._text;
+            },
+            append(...kids) {
+              for (const k of kids) { k.parentElement = this; this.children.push(k); }
+              return this;
+            },
+            contains(other) {
+              let cur = other;
+              while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+              return false;
+            },
+            matches(sel) {
+              return sel.split(',').some(part => {
+                const s = part.trim();
+                if (!s) return false;
+                if (s.includes(' ')) {
+                  const tokens = s.split(/\s+/);
+                  const leaf = tokens[tokens.length - 1];
+                  if (!this.matches(leaf)) return false;
+                  let anc = this.parentElement;
+                  for (let i = tokens.length - 2; i >= 0; i--) {
+                    while (anc && !anc.matches(tokens[i])) anc = anc.parentElement;
+                    if (!anc) return false;
+                    anc = anc.parentElement;
+                  }
+                  return true;
+                }
+                const tagM = s.match(/^([a-z0-9_-]+)/i);
+                if (tagM && this.tagName !== tagM[1].toUpperCase()) return false;
+                for (const cm of s.matchAll(/\.([a-z0-9_-]+)/gi)) {
+                  if (!String(this.className || '').split(/\s+/).includes(cm[1])) return false;
+                }
+                for (const am of s.matchAll(/\[([^\]=*~^$]+)(?:([*^$]?=)"([^"]*)")?\]/g)) {
+                  const attrVal = this.getAttribute(am[1]);
+                  if (am[2] === '=') { if (attrVal !== am[3]) return false; }
+                  else if (am[2] === '*=') { if (!String(attrVal || '').toLowerCase().includes(am[3].toLowerCase())) return false; }
+                  else if (attrVal == null) return false;
+                }
+                return true;
+              });
+            },
+            closest(sel) {
+              let cur = this;
+              while (cur) { if (cur.matches(sel)) return cur; cur = cur.parentElement; }
+              return null;
+            },
+            querySelectorAll(sel) {
+              const out = [];
+              const walk = node => {
+                for (const c of node.children) {
+                  if (c.matches(sel)) out.push(c);
+                  walk(c);
+                }
+              };
+              walk(this);
+              return out;
+            },
+            querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+          };
+          return el;
+        };
+
+        const docRoot = mkEl('body');
+        // Dialog inside .cdk-overlay-pane (exact Angular Material 2026 structure)
+        const dialogPane = mkEl('div', { className: 'cdk-overlay-pane' });
+        const dialog = mkEl('mat-dialog-container', { className: 'mat-mdc-dialog-container' });
+        const triggerIcon = mkEl('mat-icon', { className: 'material-symbols-outlined', text: 'arrow_drop_down', attrs: { 'aria-hidden': 'true' } });
+        const triggerLabel = mkEl('span', { text: 'Rebound · new-game' });
+        const selectorBtn = mkEl('button', { attrs: { 'aria-haspopup': 'menu', 'aria-expanded': 'false' } });
+        selectorBtn.append(triggerLabel, triggerIcon);
+        // A "Create new" button visible right inside the dialog (previously caused false positive in isProfileDropdownOpen!)
+        const inlineCreateBtn = mkEl('button', { text: 'Create new instruction' });
+        dialog.append(selectorBtn, inlineCreateBtn);
+        dialogPane.append(dialog);
+        docRoot.append(dialogPane);
+
+        // Second overlay pane: the actual dropdown menu (initially hidden/closed)
+        const menuPane = mkEl('div', { className: 'cdk-overlay-pane', visible: false });
+        const menuPanel = mkEl('div', { className: 'mat-mdc-menu-panel', attrs: { role: 'menu' }, visible: false });
+        const item1 = mkEl('button', { className: 'mat-mdc-menu-item', attrs: { role: 'menuitem' }, visible: false });
+        item1.append(
+          mkEl('mat-icon', { className: 'material-symbols-outlined', text: 'check', attrs: { 'aria-hidden': 'true' }, visible: false }),
+          mkEl('span', { text: 'Rebound · jeux-mobiles', visible: false }),
+          mkEl('button', { attrs: { 'aria-label': 'Delete' }, text: 'delete', visible: false })
+        );
+        const itemCreate = mkEl('button', { className: 'mat-mdc-menu-item', attrs: { role: 'menuitem' }, text: 'Create new instruction', visible: false });
+        menuPanel.append(item1, itemCreate);
+        menuPane.append(menuPanel);
+        docRoot.append(menuPane);
+
+        const isVis = el => Boolean(el && el._visible);
+        const foundSel = P.findProfileSelector(dialog, isVis);
+        const cleanCurName = P.readCurrentInstructionProfileName(dialog, isVis);
+        const closedBeforeOpen = P.isProfileDropdownOpen(dialog, foundSel, docRoot, isVis) === false;
+
+        // Open the dropdown menu
+        selectorBtn.setAttribute('aria-expanded', 'true');
+        for (const n of [menuPane, menuPanel, item1, ...item1.children, itemCreate]) n._visible = true;
+        const openAfterClick = P.isProfileDropdownOpen(dialog, foundSel, docRoot, isVis) === true;
+        const menuItems = P.findInstructionMenuItems(dialog, foundSel, docRoot, isVis);
+        const matchedItem = menuItems.find(it => P.itemMatchesCandidateName(it, ['Rebound · jeux-mobiles']));
+        const bulletNormMatch = P.normalizeInstructionName('Rebound \u2022  jeux-mobiles') === P.normalizeInstructionName('Rebound \u00b7 jeux-mobiles');
+
+        // Decision idempotency: existing Rebound preset with same name (even if meta.key drifted) updates in place, never duplicates
+        const cfgJ = P.buildInstructionConfig({ projects: [{ id: 'p-jm', name: 'jeux-mobiles', folder: '/workspace/jeux-mobiles', enabled: true, connected: true }] });
+        const oldBlock = P.buildSystemInstructions({
+          projects: [{ id: 'p-jm', name: 'jeux-mobiles', folder: '/workspace/old/jeux-mobiles', enabled: true, connected: true }],
+          toolsByProject: {},
+        });
+        const decActiveSameName = P.resolvePresetInjectionDecision({
+          forceNew: false,
+          currentName: 'Rebound · jeux-mobiles',
+          currentText: oldBlock,
+          targetConfig: cfgJ,
+        });
+        const decSelectedSameName = P.resolvePresetInjectionDecision({
+          forceNew: false,
+          currentName: 'Rebound · jeux-mobiles',
+          currentText: oldBlock,
+          targetConfig: cfgJ,
+          selectedName: 'Rebound · jeux-mobiles',
+        });
+        const decUserOther = P.resolvePresetInjectionDecision({
+          forceNew: false,
+          currentName: 'Translator',
+          currentText: 'Translate everything to French.',
+          targetConfig: cfgJ,
+        });
+        const decForceNew = P.resolvePresetInjectionDecision({
+          forceNew: true,
+          currentName: 'Rebound · jeux-mobiles',
+          currentText: oldBlock,
+          targetConfig: cfgJ,
+        });
+        const hasSingleFlightLock = /injectInFlight|injectingNow/.test(contentSrc56.slice(contentSrc56.indexOf('async function injectSystemInstructions'), contentSrc56.indexOf('async function ensurePersistentInjection')));
+
+        // Simulate 4 successive injection cycles on the mock AI Studio dropdown (preset already exists -> 0 duplicates created)
+        const savedPresets = [
+          { name: 'Translator', text: 'Translate everything to French.' },
+          { name: 'Rebound · jeux-mobiles', text: oldBlock },
+        ];
+        let activeIdx = 0; // starts on Translator
+        let createClicks = 0;
+        const runCycle = (forceNew = false) => {
+          const cur = savedPresets[activeIdx];
+          let dec = P.resolvePresetInjectionDecision({
+            forceNew,
+            currentName: cur.name,
+            currentText: cur.text,
+            targetConfig: cfgJ,
+          });
+          if (dec.action === 'create') {
+            createClicks++;
+            savedPresets.push({ name: dec.chosenName, text: 'updated' });
+            activeIdx = savedPresets.length - 1;
+            return 'created';
+          }
+          if (dec.action === 'update') {
+            savedPresets[activeIdx].text = 'updated';
+            return 'updated_active';
+          }
+          // Search dropdown items for matching preset
+          const hitIdx = savedPresets.findIndex(pr => P.normalizeInstructionName(pr.name) === P.normalizeInstructionName(cfgJ.profileName));
+          if (hitIdx !== -1) {
+            activeIdx = hitIdx;
+            const afterDec = P.resolvePresetInjectionDecision({
+              forceNew: false,
+              currentName: savedPresets[activeIdx].name,
+              currentText: savedPresets[activeIdx].text,
+              targetConfig: cfgJ,
+              selectedName: savedPresets[activeIdx].name,
+            });
+            if (afterDec.action === 'update') {
+              savedPresets[activeIdx].text = 'updated';
+              return 'updated_selected';
+            }
+          }
+          createClicks++;
+          savedPresets.push({ name: cfgJ.profileName, text: 'updated' });
+          activeIdx = savedPresets.length - 1;
+          return 'created';
+        };
+        const c1 = runCycle(false); // Translator active -> selects & updates Rebound · jeux-mobiles
+        const c2 = runCycle(false); // Rebound · jeux-mobiles active -> updates in place
+        savedPresets[activeIdx].text = oldBlock; // simulate drifted meta.key
+        const c3 = runCycle(false); // drifted key on same Rebound preset -> still updates in place
+        activeIdx = 0; // switch back to Translator
+        const c4 = runCycle(false); // selects & updates existing Rebound · jeux-mobiles again
+        const countBeforeForce = savedPresets.filter(p => p.name === 'Rebound · jeux-mobiles').length;
+        const c5 = runCycle(true);  // explicit + Create as new preset -> creates new
+        const countAfterForce = savedPresets.filter(p => p.name === 'Rebound · jeux-mobiles').length;
+
+        behavioralOk =
+          foundSel === selectorBtn &&
+          cleanCurName === 'Rebound · new-game' &&
+          closedBeforeOpen &&
+          openAfterClick &&
+          matchedItem === item1 &&
+          bulletNormMatch &&
+          decActiveSameName.action === 'update' &&
+          decSelectedSameName.action === 'update' &&
+          decUserOther.action === 'select_or_create' &&
+          decForceNew.action === 'create' &&
+          hasSingleFlightLock &&
+          c1 === 'updated_selected' &&
+          c2 === 'updated_active' &&
+          c3 === 'updated_active' &&
+          c4 === 'updated_selected' &&
+          countBeforeForce === 1 &&
+          c5 === 'created' &&
+          createClicks === 1 &&
+          countAfterForce === 2;
+        diag = {
+          hasHelpers,
+          foundSel: foundSel === selectorBtn,
+          cleanCurName,
+          closedBeforeOpen,
+          openAfterClick,
+          matchedItem: matchedItem === item1,
+          bulletNormMatch,
+          decActiveSameName,
+          decSelectedSameName,
+          decUserOther,
+          decForceNew,
+          hasSingleFlightLock,
+          cycles: [c1, c2, c3, c4, c5],
+          countBeforeForce,
+          countAfterForce,
+          createClicks,
+        };
+      }
+      ok(
+        'AI Studio preset idempotency handles CDK dialog overlays, mat-icon labels, aria-haspopup=menu, same-name updates without duplicates, and single-flight lock',
+        hasHelpers && behavioralOk,
+        JSON.stringify(diag)
       );
     }
   }

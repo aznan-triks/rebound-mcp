@@ -323,7 +323,7 @@ pub fn discover_skills(
     scan(home.join(".codex").join("skills"), "global", None);
 
     // 5. Claude Code plugins cache (~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/skills)
-    for (plugin_name, sdir) in collect_claude_plugin_cache_skill_dirs(&home) {
+    for (plugin_name, sdir) in collect_claude_plugin_cache_skill_dirs(&home, Some(project_root)) {
         scan(sdir, &format!("claude-plugin:{plugin_name}"), Some(&plugin_name));
     }
 
@@ -336,15 +336,26 @@ pub fn discover_skills(
     out
 }
 
-fn collect_claude_plugin_cache_skill_dirs(home: &Path) -> Vec<(String, PathBuf)> {
+fn collect_claude_plugin_cache_skill_dirs(
+    home: &Path,
+    project_root: Option<&Path>,
+) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
     let cache_root = home.join(".claude").join("plugins").join("cache");
     let Ok(mkts) = fs::read_dir(&cache_root) else {
         return found;
     };
+    let enabled_plugins = crate::hooks::load_claude_enabled_plugins(home, project_root);
     let mut mkt_dirs: Vec<PathBuf> = mkts.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     mkt_dirs.sort();
     for mkt in mkt_dirs {
+        let mkt_name = mkt.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if mkt_name.is_empty()
+            || mkt_name.starts_with('.')
+            || mkt_name.to_ascii_lowercase().starts_with("temp_git_")
+        {
+            continue;
+        }
         let Ok(plugins) = fs::read_dir(&mkt) else {
             continue;
         };
@@ -356,7 +367,11 @@ fn collect_claude_plugin_cache_skill_dirs(home: &Path) -> Vec<(String, PathBuf)>
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
-            if plugin_name.is_empty() {
+            if crate::hooks::is_claude_plugin_cache_entry_disabled(
+                mkt_name,
+                &plugin_name,
+                &enabled_plugins,
+            ) {
                 continue;
             }
             // Direct skills/ or versioned <ver>/skills/ (pick highest-sorted version dir containing skills/)
@@ -587,10 +602,57 @@ mod tests {
         fs::write(v1.join("SKILL.md"), "---\nname: old-skill\n---\nold").unwrap();
         fs::write(v2.join("SKILL.md"), "---\nname: new-skill\n---\nnew").unwrap();
 
-        let found = collect_claude_plugin_cache_skill_dirs(&base);
+        let found = collect_claude_plugin_cache_skill_dirs(&base, None);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, "ecc");
         assert!(found[0].1.ends_with(Path::new("2.2.3").join("skills")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_plugin_cache_respects_enabled_plugins_and_skips_temp_dirs() {
+        let base = std::env::temp_dir().join(format!("rebound-skill-filter-{}", crate::config::random_hex(6)));
+        let proj = base.join("proj");
+        fs::create_dir_all(base.join(".claude")).unwrap();
+        fs::create_dir_all(proj.join(".claude")).unwrap();
+        fs::write(
+            base.join(".claude/settings.json"),
+            r#"{"enabledPlugins":{"disabled-plug@mkt":false,"re-enabled@mkt":false,"active-plug@mkt":true}}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join(".claude/settings.json"),
+            r#"{"enabledPlugins":{"re-enabled@mkt":true}}"#,
+        )
+        .unwrap();
+
+        for rel in [
+            ".claude/plugins/cache/mkt/disabled-plug/1.0.0/skills/a",
+            ".claude/plugins/cache/mkt/re-enabled/1.0.0/skills/b",
+            ".claude/plugins/cache/mkt/active-plug/1.0.0/skills/c",
+            ".claude/plugins/cache/temp_git_12345/.agents/skills/d",
+            ".claude/plugins/cache/mkt/.hidden/skills/e",
+        ] {
+            let d = base.join(rel);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("SKILL.md"), "---\nname: x\n---\nx").unwrap();
+        }
+
+        let names_global: Vec<String> = collect_claude_plugin_cache_skill_dirs(&base, None)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(names_global, vec!["active-plug".to_string()]);
+
+        let names_proj: Vec<String> = collect_claude_plugin_cache_skill_dirs(&base, Some(&proj))
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            names_proj,
+            vec!["active-plug".to_string(), "re-enabled".to_string()]
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

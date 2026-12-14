@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.38.1';
+  const BRIDGE_VERSION = '3.39.0';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -148,6 +148,7 @@
   let activityLog = [];
   let lastInjection = { url: '', configKey: '', profileName: '', projects: [], action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
   let injectingNow = false;
+  let injectInFlight = null;
   let injectAttemptsForUrl = 0;
   let lastStateRefreshAt = 0;
   let refreshInFlight = null;
@@ -678,34 +679,17 @@
   }
 
   function findProfileNameInput(root) {
-    if (!root) return null;
-    const inputs = [...root.querySelectorAll('input')].filter(el => {
-      if (!isVisible(el) || el.disabled || el.readOnly) return false;
-      const tp = (el.getAttribute('type') || 'text').toLowerCase();
-      if (!['text', 'search', ''].includes(tp)) return false;
-      const meta = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.name || '') + ' ' + (el.id || '');
-      if (/\b(search|recherch|filter|filtr)\b/i.test(meta)) return false;
-      return true;
-    });
-    if (!inputs.length) return null;
-    const priority = inputs.find(el => {
-      const meta = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.name || '') + ' ' + (el.className || '');
-      return /(name|title|nom|titre|profile|profil|preset|instruction)/i.test(meta);
-    });
-    return priority || (inputs.length === 1 ? inputs[0] : null);
+    if (P && typeof P.findProfileNameInput === 'function') {
+      return P.findProfileNameInput(root, isVisible);
+    }
+    return null;
   }
 
   function findProfileSelector(panelRoot) {
-    if (!panelRoot) return null;
-    return [...panelRoot.querySelectorAll('mat-select, [role="combobox"], button[aria-haspopup="listbox"], button[aria-haspopup="menu"], button')].find(el => {
-      if (!isVisible(el) || el.disabled) return false;
-      const meta = el.tagName + ' ' + (el.className || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.innerText || el.textContent || '');
-      if (/\b(close|fermer|delete|supprimer|cancel|annuler|save|enregistrer|copy|copier|create|creer|new|nouveau|nouvelle)\b/i.test(meta)) return false;
-      if (el.tagName === 'MAT-SELECT' || el.getAttribute('role') === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') {
-        return true;
-      }
-      return /(preset|profile|profil|saved instruction|select instruction|choose instruction|default instruction|par d[e\u00e9]faut)/i.test(meta);
-    }) || null;
+    if (P && typeof P.findProfileSelector === 'function') {
+      return P.findProfileSelector(panelRoot, isVisible);
+    }
+    return null;
   }
 
   function findVisibleSavedInstructionItems(panelRoot) {
@@ -715,18 +699,8 @@
   }
 
   function readCurrentInstructionProfileName(panelRoot) {
-    if (!panelRoot) return '';
-    const nameInput = findProfileNameInput(panelRoot);
-    if (nameInput && String(nameInput.value || '').trim()) {
-      return String(nameInput.value || '').trim();
-    }
-    const sel = findProfileSelector(panelRoot);
-    if (sel) {
-      const raw = String(sel.innerText || sel.textContent || '').trim();
-      const firstLine = raw.split(/\r?\n/)[0] || '';
-      if (firstLine && !/^(select|choose|default|none|aucun|par d)/i.test(firstLine)) {
-        return firstLine.trim();
-      }
+    if (P && typeof P.readCurrentInstructionProfileName === 'function') {
+      return P.readCurrentInstructionProfileName(panelRoot, isVisible);
     }
     return '';
   }
@@ -747,40 +721,25 @@
   }
 
   function itemMatchesCandidateName(el, candidateNames) {
-    const raw = String((el && (el.innerText || el.textContent)) || '').trim();
-    if (!raw) return '';
-    const firstLine = raw.split(/\r?\n/)[0].trim().toLowerCase();
-    const fullNorm = raw.replace(/\s+/g, ' ').trim().toLowerCase();
-    for (const cand of candidateNames) {
-      const c = String(cand || '').trim().toLowerCase();
-      if (!c) continue;
-      if (firstLine === c || fullNorm === c) return cand;
+    if (P && typeof P.itemMatchesCandidateName === 'function') {
+      return P.itemMatchesCandidateName(el, candidateNames);
     }
     return '';
   }
 
   function isCreateInstructionText(raw) {
+    if (P && typeof P.isCreateInstructionText === 'function') {
+      return P.isCreateInstructionText(raw);
+    }
     const ascii = String(raw || '').normalize ? String(raw || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '') : String(raw || '');
     return /(create new|new instruction|new preset|new profile|nouvelle instruction|nouveau profil|creer un profil|creer une nouvelle|add instruction|save as|enregistrer sous)/i.test(ascii);
   }
 
   function findInstructionMenuItems(panelRoot, selectorEl) {
-    const seen = new Set();
-    const out = [];
-    const addEl = el => {
-      if (!el || seen.has(el) || !isVisible(el)) return;
-      if (selectorEl && (el === selectorEl || el.contains(selectorEl))) return;
-      if (el.closest('textarea')) return;
-      seen.add(el);
-      out.push(el);
-    };
-    const overlaySel = '.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="listitem"], .cdk-overlay-pane mat-list-item, .cdk-overlay-pane button, .cdk-overlay-pane li';
-    for (const el of document.querySelectorAll(overlaySel)) addEl(el);
-    if (panelRoot) {
-      const panelSel = 'mat-option, [role="option"], [role="menuitem"], [role="listitem"], mat-list-item, [class*="instruction-item"], [class*="saved-instruction"], [class*="dropdown"] button, [class*="dropdown"] [role="button"], [class*="dropdown"] li, [class*="menu"] button, [class*="menu"] [role="button"], [class*="menu"] li';
-      for (const el of panelRoot.querySelectorAll(panelSel)) addEl(el);
+    if (P && typeof P.findInstructionMenuItems === 'function') {
+      return P.findInstructionMenuItems(panelRoot, selectorEl, document, isVisible);
     }
-    return out;
+    return [];
   }
 
   function findCreateNewInstructionEl(panelRoot, selectorEl) {
@@ -816,11 +775,10 @@
   }
 
   function isProfileDropdownOpen(panelRoot, selectorEl) {
-    if (selectorEl && selectorEl.getAttribute('aria-expanded') === 'true') return true;
-    const overlayOpts = [...document.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitem"]')].filter(isVisible);
-    if (overlayOpts.length > 0) return true;
-    const items = findInstructionMenuItems(panelRoot, selectorEl);
-    return items.some(it => isCreateInstructionText(it.innerText || it.textContent || ''));
+    if (P && typeof P.isProfileDropdownOpen === 'function') {
+      return P.isProfileDropdownOpen(panelRoot, selectorEl, document, isVisible);
+    }
+    return false;
   }
 
   async function clickAiElement(el, opts) {
@@ -840,7 +798,18 @@
     if (!selectorEl) return false;
     if (isProfileDropdownOpen(panelRoot, selectorEl)) return true;
     await clickAiElement(selectorEl);
-    await new Promise(r => setTimeout(r, 280));
+    const deadline = Date.now() + 900;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 60));
+      if (isProfileDropdownOpen(panelRoot, selectorEl)) {
+        const items = findInstructionMenuItems(panelRoot, selectorEl);
+        if (items.length > 0) {
+          // Allow Angular one brief tick to finish rendering all options
+          await new Promise(r => setTimeout(r, 90));
+          return true;
+        }
+      }
+    }
     return isProfileDropdownOpen(panelRoot, selectorEl);
   }
 
@@ -867,18 +836,40 @@
     }
   }
 
+  async function waitForSelectedPresetSettle(prevTaValue, matchedName) {
+    const normMatched = P && typeof P.normalizeInstructionName === 'function'
+      ? P.normalizeInstructionName(matchedName)
+      : String(matchedName || '').trim().toLowerCase();
+    const deadline = Date.now() + 500;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 60));
+      const taNow = findSystemInstructionsTextarea();
+      const panelNow = findSystemInstructionsPanel(taNow);
+      const nameNow = readCurrentInstructionProfileName(panelNow);
+      const normNow = P && typeof P.normalizeInstructionName === 'function'
+        ? P.normalizeInstructionName(nameNow)
+        : String(nameNow || '').trim().toLowerCase();
+      if ((taNow && String(taNow.value || '') !== prevTaValue) || (normMatched && normNow === normMatched)) {
+        await new Promise(r => setTimeout(r, 80));
+        return;
+      }
+    }
+  }
+
   async function selectSavedInstructionByName(panelRoot, candidateNames, opts) {
     const cleanCandidates = (candidateNames || []).filter(Boolean);
     const keepOpenIfMissing = Boolean(opts && opts.keepOpenIfMissing);
     if (!panelRoot || !cleanCandidates.length) return { found: false, matchedName: '', hadUi: false };
 
+    const taBefore = findSystemInstructionsTextarea();
+    const prevTaValue = taBefore ? String(taBefore.value || '') : '';
     const selectorEl = findProfileSelector(panelRoot);
     const initialItems = findInstructionMenuItems(panelRoot, selectorEl);
     for (const item of initialItems) {
       const hit = itemMatchesCandidateName(item, cleanCandidates);
       if (hit) {
         await clickAiElement(item);
-        await new Promise(r => setTimeout(r, 300));
+        await waitForSelectedPresetSettle(prevTaValue, hit);
         return { found: true, matchedName: hit, hadUi: true };
       }
     }
@@ -887,13 +878,19 @@
       return { found: false, matchedName: '', hadUi: initialItems.length > 0 };
     }
     await ensureProfileDropdownOpen(panelRoot, selectorEl);
-    const menuItems = findInstructionMenuItems(panelRoot, selectorEl);
-    for (const item of menuItems) {
-      const hit = itemMatchesCandidateName(item, cleanCandidates);
-      if (hit) {
-        await clickAiElement(item);
-        await new Promise(r => setTimeout(r, 300));
-        return { found: true, matchedName: hit, hadUi: true };
+    let menuItems = findInstructionMenuItems(panelRoot, selectorEl);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      for (const item of menuItems) {
+        const hit = itemMatchesCandidateName(item, cleanCandidates);
+        if (hit) {
+          await clickAiElement(item);
+          await waitForSelectedPresetSettle(prevTaValue, hit);
+          return { found: true, matchedName: hit, hadUi: true };
+        }
+      }
+      if (attempt === 0) {
+        await new Promise(r => setTimeout(r, 120));
+        menuItems = findInstructionMenuItems(panelRoot, selectorEl);
       }
     }
     if (!keepOpenIfMissing) {
@@ -955,6 +952,21 @@
   }
 
   async function injectSystemInstructions(silentOrOpts) {
+    if (injectInFlight) {
+      return injectInFlight;
+    }
+    const run = _injectSystemInstructionsImpl(silentOrOpts);
+    injectInFlight = run;
+    injectingNow = true;
+    try {
+      return await run;
+    } finally {
+      if (injectInFlight === run) injectInFlight = null;
+      injectingNow = false;
+    }
+  }
+
+  async function _injectSystemInstructionsImpl(silentOrOpts) {
     const opts = typeof silentOrOpts === 'object' && silentOrOpts !== null
       ? silentOrOpts
       : { silent: Boolean(silentOrOpts), forceNew: false };
@@ -1032,9 +1044,17 @@
     const currentMatch = typeof P.doesInstructionMatchConfig === 'function'
       ? P.doesInstructionMatchConfig(ta ? ta.value : '', currentName, targetConfig)
       : { matches: false, reason: 'empty', hasReboundBlock: Boolean(ta && (ta.value || '').includes(P.MARKER_START)) };
+    const initialDecision = typeof P.resolvePresetInjectionDecision === 'function'
+      ? P.resolvePresetInjectionDecision({
+        forceNew,
+        currentName,
+        currentText: ta ? ta.value : '',
+        targetConfig,
+      })
+      : { action: forceNew ? 'create' : (currentMatch.matches ? 'update' : 'select_or_create'), chosenName: desiredProfile, writeFresh: forceNew };
 
     let action = 'injected';
-    let chosenName = desiredProfile;
+    let chosenName = initialDecision.chosenName || desiredProfile;
     let writeFresh = false;
 
     if (forceNew) {
@@ -1059,9 +1079,9 @@
         action = 'created';
         writeFresh = true;
       }
-    } else if (currentMatch.matches) {
+    } else if (initialDecision.action === 'update') {
       action = 'updated';
-      chosenName = desiredProfile || currentName;
+      chosenName = initialDecision.chosenName || desiredProfile || currentName;
     } else if (hasProfileUi) {
       const primaryNames = [targetConfig.profileName, targetConfig.exactName, targetConfig.legacyName].filter(Boolean);
       const selRes = await selectSavedInstructionByName(panelRoot, primaryNames, { keepOpenIfMissing: currentMatch.reason !== 'empty' });
@@ -1070,14 +1090,20 @@
 
       if (selRes.found) {
         const afterName = readCurrentInstructionProfileName(panelRoot) || selRes.matchedName;
-        const afterMatch = typeof P.doesInstructionMatchConfig === 'function'
-          ? P.doesInstructionMatchConfig(ta ? ta.value : '', afterName, targetConfig)
-          : { matches: true, reason: 'profile_name' };
-        if (afterMatch.matches) {
+        const afterDecision = typeof P.resolvePresetInjectionDecision === 'function'
+          ? P.resolvePresetInjectionDecision({
+            forceNew: false,
+            currentName: afterName,
+            currentText: ta ? ta.value : '',
+            targetConfig,
+            selectedName: selRes.matchedName,
+          })
+          : { action: 'update', chosenName: targetConfig.profileName };
+        if (afterDecision.action === 'update') {
           action = 'updated';
-          chosenName = targetConfig.profileName;
+          chosenName = afterDecision.chosenName || targetConfig.profileName;
         } else {
-          // Existing profile shares the base name but belongs to a different exact config: match exactName or create new.
+          // Existing profile shares a legacy non-Rebound name: match exactName or create with distinct exactName (#hash).
           const exactRes = targetConfig.exactName && targetConfig.exactName !== selRes.matchedName
             ? await selectSavedInstructionByName(panelRoot, [targetConfig.exactName])
             : { found: false };

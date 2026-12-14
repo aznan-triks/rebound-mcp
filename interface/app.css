@@ -7142,6 +7142,9 @@ body.geo-portrait .map-lbl { display: none; }
   padding: 0 1px;
   animation: diff-seg-pop .42s cubic-bezier(.16, 1, .3, 1);
 }
+.en-frappe .diff-seg-add:empty {
+  display: none;
+}
 @keyframes diff-seg-pop {
   0% { background: color-mix(in srgb, var(--ok) 62%, transparent); }
   100% { background: color-mix(in srgb, var(--ok) 36%, transparent); }

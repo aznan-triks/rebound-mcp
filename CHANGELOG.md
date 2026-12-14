@@ -3,6 +3,24 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.39.0] - 2026-12-14 — Studio Solo/Multi Live Animations, AI Studio Preset Deduplication, Auto-Attach Resilience & Multi-OS CI Hardening
+
+### Fixed
+
+**Plain** :
+- **Smooth, reliable live typing animations in Studio Solo & Multi**: fixed duplicate initial events when switching to Multi view, first-edit animations skipped on fresh projects, dropped animations when an idle tile wakes up under the *Active* filter, mid-typing tree/tab redraw interruptions, empty green diff pills while typing, and stale Multi grid geometry after 60 s of inactivity.
+- **No more duplicate System Instruction presets in Google AI Studio**: re-injecting instructions now reliably finds and updates existing presets across CDK dialog overlays, `mat-icon` labels, and menu triggers (`aria-haspopup="menu"`) with a single-flight lock, preventing duplicate presets from accumulating.
+- **Resilient Auto-Attach for deleted temporary files**: if a queued file or capture is deleted before attachment, rebound-mcp now prunes it automatically and acknowledges the missing file cleanly without tripping Auto-Continue OFF.
+- **Gemini Web Draft protection over MCP Busy**: when you have a draft message or file attachment in Gemini Web while a tool call is finishing, Auto-Continue now prioritizes `Draft` over `Busy` and scans the wider composer container so your draft is never interrupted.
+- **Clear sandbox errors & clean plugin discovery**: missing sandbox CLI binaries (e.g., Docker not installed on macOS) now report a clear, actionable `Sandbox` error instead of a raw OS error, and Claude plugin discovery skips disabled plugins and temporary cache folders.
+- **Green multi-OS CI (Windows, Linux, macOS)**: resolved non-Windows Rust compiler warnings (`-D warnings`) and hardened Linux headless-browser E2E flags.
+
+**Technical** :
+- `interface/app.js`, `interface/app.css`, `test-ui-browser.js`: eliminated duplicate SSE + polling initial ingestion in `ouvrirOnglet`/`basculerVueMulti`/`majMultiInstances`, deduplicated Multi scene events via `e.seq > prevSeq` with a `sceneSeen` flag, deferred `lancerAnimationsMultiEnAttente()` until after `rendreGrilleMulti(false)` (preserving `animQueue` on Active-filter wake-up), guarded tree/tab redraws with `majTuileMulti(st, false, fromAnim)` + `finally` flush, reset empty-state Multi grid geometry with 60 s expiry and initial `e.ts`, added `.en-frappe .diff-seg-add:empty { display: none; }`, and expanded CDP browser E2E checks (`3b`, `4`, `4a`, `4a2`, `4b`, `4c`).
+- `extensions/aistudio-bridge/{content,protocol}.js`, `test-aistudio-bridge.js`: hardened AI Studio System Instruction preset idempotency across CDK dialog overlays, `mat-icon` labels, `aria-haspopup="menu"` triggers, same-name in-place updates without creating duplicates, and a single-flight injection lock.
+- `rust/src/{mcp,server,aistudio}.rs`, `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: added `SessionHub::list_existing_pending_attachments` to prune missing files before `/api/dashboard`, removed duplicate `No files could be prepared for attachment` wrapping in `READ_PROJECT_FILES_FOR_ATTACH`, added `isPermanentMissingAttachmentError` auto-ack in `autocontinue.js`, prioritized `Draft` before `mcp_busy`, and widened `findComposerZone` / `hasComposerAttachment`.
+- `rust/src/{jobs,server,hooks,skills,mcp_hub,virtual_mouse}.rs`, `rust/src/aistudio/windows_cdp.rs`: added `format_sandbox_spawn_error` + OS-independent unit test `missing_sandbox_binary_returns_explicit_sandbox_error`, respected `enabledPlugins` and filtered hidden/`temp_git_*` cache entries across `hooks.rs`/`skills.rs`/`mcp_hub.rs`, silenced non-Windows `-D warnings`, and hardened Linux headless Chromium launch flags (`XDG_CONFIG_HOME`, `--no-sandbox`, `--disable-dev-shm-usage`).
+
 ## [3.38.1] - 2026-12-13 — Hotfix Dashboard Startup Crash & Real Headless-Browser UI Gate
 
 ### Fixed

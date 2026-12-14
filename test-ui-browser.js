@@ -400,6 +400,82 @@ function killProc(p) {
       JSON.stringify({ stats: soloLive.edStats, multiCount: soloLive.multiCount, snippet: soloLive.edHtml.slice(0, 260) })
     );
 
+    // 3b. Studio Solo live animations: progressive typing (en-frappe, ligne-active, caret, efface, ligne-ecrite) & agent cursor
+    await cdp.evalJson(`(() => {
+      const zone = document.querySelector('#zone-studio');
+      const code = document.querySelector('#ed-code');
+      const cursors = document.querySelector('#agent-curseurs');
+      const rec = {
+        anime: typeof ANIME !== 'undefined' ? Boolean(ANIME) : null,
+        vitesse: typeof vitesseStudio !== 'undefined' ? vitesseStudio : null,
+        sawEnFrappe: false,
+        sawEfface: false,
+        sawLigneActive: false,
+        sawLigneEcrite: false,
+        sawCaret: false,
+        sawCursorPret: false,
+        sawCursorTape: false,
+        typingFrames: 0,
+        lastActiveLen: -1,
+      };
+      const sample = () => {
+        if (code) {
+          if (code.classList.contains('en-frappe')) rec.sawEnFrappe = true;
+          if (code.querySelector('.l.efface')) rec.sawEfface = true;
+          const act = code.querySelector('.l.ligne-active');
+          if (act) {
+            rec.sawLigneActive = true;
+            const len = (act.textContent || '').length;
+            if (len !== rec.lastActiveLen) {
+              rec.lastActiveLen = len;
+              rec.typingFrames++;
+            }
+          }
+          if (code.querySelector('.l.ligne-ecrite')) rec.sawLigneEcrite = true;
+          if (code.querySelector('.curseur')) rec.sawCaret = true;
+        }
+        if (cursors) {
+          if (cursors.querySelector('.agent-curseur.pret')) rec.sawCursorPret = true;
+          if (cursors.querySelector('.agent-curseur.tape')) rec.sawCursorTape = true;
+        }
+      };
+      const obs = new MutationObserver(sample);
+      if (zone) obs.observe(zone, { subtree: true, childList: true, attributes: true, characterData: true });
+      window.__soloAnimObs = obs;
+      window.__soloAnimRec = rec;
+      return true;
+    })()`);
+    await callMcpTool(mcpA.port, mcpA.token, 'edit_file', {
+      path: 'main.js',
+      old_text: 'const speed = 24;',
+      new_text: 'const speed = 42;\nconst boost = true;',
+    });
+    const soloAnimDone = await waitFor(async () => {
+      const st = await cdp.evalJson(`({
+        edHtml: document.querySelector('#ed-code')?.innerHTML || '',
+        inFrappe: document.querySelector('#ed-code')?.classList.contains('en-frappe') || false,
+        leftoverAEcrire: document.querySelectorAll('#ed-code .l.a-ecrire').length,
+        rec: window.__soloAnimRec || null
+      })`);
+      return !st.inFrappe && st.edHtml.includes('42') && st.edHtml.includes('boost') && st.edHtml.includes('diff-seg-add') ? st : null;
+    }, 10000, 120);
+    await cdp.evalJson(`(() => { window.__soloAnimObs?.disconnect(); delete window.__soloAnimObs; return true; })()`);
+    const sRec = soloAnimDone.rec || {};
+    ok(
+      '3b. Studio Solo plays full live edit animation (efface, en-frappe, progressive typing, caret, ligne-ecrite, agent cursor)',
+      sRec.anime === true &&
+        sRec.sawEnFrappe &&
+        sRec.sawEfface &&
+        sRec.sawLigneActive &&
+        sRec.sawLigneEcrite &&
+        sRec.sawCaret &&
+        sRec.sawCursorPret &&
+        sRec.sawCursorTape &&
+        sRec.typingFrames >= 2 &&
+        soloAnimDone.leftoverAEcrire === 0,
+      JSON.stringify({ sRec, leftoverAEcrire: soloAnimDone.leftoverAEcrire })
+    );
+
     // 4. Studio Multi + aggregated SSE (/api/events?scope=multi) + live edit visible on tile
     await cdp.evalJson(`(() => { document.querySelector('#studio-vue-multi')?.click(); return true; })()`);
     const studioMulti = await waitFor(async () => {
@@ -412,10 +488,182 @@ function killProc(p) {
       })`);
       return st.multiActive && st.tiles === 2 && st.sseActive && st.gridText.includes('main.js') ? st : null;
     }, 10000, 150);
+    await sleep(450);
+    const multiInitCheck = await cdp.evalJson(`(() => {
+      const stA = multiStates.get(${mcpA.port});
+      return {
+        feedLen: stA ? stA.feed.length : -1,
+        animating: stA ? Boolean(stA.animating) : null,
+        queueLen: stA ? stA.animQueue.length : -1,
+      };
+    })()`);
     ok(
-      '4. Studio Multi streams 2 project tiles over aggregated SSE, shows main.js edit, and hides solo plan pill',
-      studioMulti.multiActive && studioMulti.tiles === 2 && studioMulti.sseActive && studioMulti.soloPlanHidden,
-      JSON.stringify({ tiles: studioMulti.tiles, sseActive: studioMulti.sseActive, soloPlanHidden: studioMulti.soloPlanHidden })
+      '4. Studio Multi streams 2 project tiles over aggregated SSE, shows main.js edit, hides solo plan pill, and avoids duplicate initial ingestion',
+      studioMulti.multiActive &&
+        studioMulti.tiles === 2 &&
+        studioMulti.sseActive &&
+        studioMulti.soloPlanHidden &&
+        multiInitCheck.feedLen === 2,
+      JSON.stringify({ tiles: studioMulti.tiles, sseActive: studioMulti.sseActive, soloPlanHidden: studioMulti.soloPlanHidden, multiInitCheck })
+    );
+
+    // 4a. Studio Multi live edit animation + no mid-animation tree/tab clobber + Active-filter wake-up animation
+    await cdp.evalJson(`(() => {
+      const grid = document.querySelector('#studio-multi-grid');
+      const rec = {
+        sawEnFrappe: false,
+        sawEfface: false,
+        sawLigneActive: false,
+        sawLigneEcrite: false,
+        sawCaret: false,
+        sawCursorPret: false,
+        sawCursorTape: false,
+        typingFrames: 0,
+        lastActiveLen: -1,
+      };
+      const sample = () => {
+        const tile = grid?.querySelector('.multi-tile[data-port="${mcpA.port}"]');
+        if (!tile) return;
+        const code = tile.querySelector('.multi-tile-code');
+        const cur = tile.querySelector('.agent-curseur');
+        if (code) {
+          if (code.classList.contains('en-frappe')) rec.sawEnFrappe = true;
+          if (code.querySelector('.l.efface')) rec.sawEfface = true;
+          const act = code.querySelector('.l.ligne-active');
+          if (act) {
+            rec.sawLigneActive = true;
+            const len = (act.textContent || '').length;
+            if (len !== rec.lastActiveLen) {
+              rec.lastActiveLen = len;
+              rec.typingFrames++;
+            }
+          }
+          if (code.querySelector('.l.ligne-ecrite')) rec.sawLigneEcrite = true;
+          if (code.querySelector('.curseur')) rec.sawCaret = true;
+        }
+        if (cur) {
+          if (cur.classList.contains('pret')) rec.sawCursorPret = true;
+          if (cur.classList.contains('tape')) rec.sawCursorTape = true;
+        }
+      };
+      const obs = new MutationObserver(sample);
+      if (grid) obs.observe(grid, { subtree: true, childList: true, attributes: true, characterData: true });
+      window.__multiAnimObs = obs;
+      window.__multiAnimRec = rec;
+      return true;
+    })()`);
+    await callMcpTool(mcpA.port, mcpA.token, 'edit_file', {
+      path: 'main.js',
+      old_text: 'const speed = 42;',
+      new_text: 'const speed = 99;\nconst turbo = 1;',
+    });
+    const multiAnimDone = await waitFor(async () => {
+      const st = await cdp.evalJson(`(() => {
+        const tile = document.querySelector('.multi-tile[data-port="${mcpA.port}"]');
+        const code = tile?.querySelector('.multi-tile-code');
+        return {
+          html: code?.innerHTML || '',
+          inFrappe: code?.classList.contains('en-frappe') || false,
+          leftoverAEcrire: code ? code.querySelectorAll('.l.a-ecrire').length : -1,
+          rec: window.__multiAnimRec || null,
+        };
+      })()`);
+      return !st.inFrappe && st.html.includes('99') && st.html.includes('turbo') && st.html.includes('diff-seg-add') ? st : null;
+    }, 10000, 120);
+    await cdp.evalJson(`(() => { window.__multiAnimObs?.disconnect(); delete window.__multiAnimObs; return true; })()`);
+    const mRec = multiAnimDone.rec || {};
+    ok(
+      '4a. Studio Multi plays full live edit animation on mounted tile (efface, en-frappe, progressive typing, caret, ligne-ecrite, tile cursor)',
+      mRec.sawEnFrappe &&
+        mRec.sawEfface &&
+        mRec.sawLigneActive &&
+        mRec.sawLigneEcrite &&
+        mRec.sawCaret &&
+        mRec.sawCursorPret &&
+        mRec.sawCursorTape &&
+        mRec.typingFrames >= 2 &&
+        multiAnimDone.leftoverAEcrire === 0,
+      JSON.stringify({ mRec, leftoverAEcrire: multiAnimDone.leftoverAEcrire })
+    );
+
+    // 4a2. Studio Multi Active-filter wake-up: an idle/unmounted tile that receives a live edit must mount AND animate (not drop animQueue)
+    await cdp.evalJson(`(() => {
+      const actifsBtn = document.querySelector('#studio-multi-actifs');
+      if (actifsBtn && actifsBtn.getAttribute('aria-pressed') !== 'true') actifsBtn.click();
+      for (const st of multiStates.values()) st.lastEventTs = Date.now() - 120000;
+      rendreGrilleMulti(false);
+      const grid = document.querySelector('#studio-multi-grid');
+      const rec = {
+        sawEnFrappe: false,
+        sawLigneActive: false,
+        sawLigneEcrite: false,
+        sawCursorPret: false,
+        typingFrames: 0,
+        lastActiveLen: -1,
+      };
+      const sample = () => {
+        const tile = grid?.querySelector('.multi-tile[data-port="${mcpB.port}"]');
+        if (!tile) return;
+        const code = tile.querySelector('.multi-tile-code');
+        const cur = tile.querySelector('.agent-curseur');
+        if (code) {
+          if (code.classList.contains('en-frappe')) rec.sawEnFrappe = true;
+          const act = code.querySelector('.l.ligne-active');
+          if (act) {
+            rec.sawLigneActive = true;
+            const len = (act.textContent || '').length;
+            if (len !== rec.lastActiveLen) {
+              rec.lastActiveLen = len;
+              rec.typingFrames++;
+            }
+          }
+          if (code.querySelector('.l.ligne-ecrite')) rec.sawLigneEcrite = true;
+        }
+        if (cur && cur.classList.contains('pret')) rec.sawCursorPret = true;
+      };
+      const obs = new MutationObserver(sample);
+      if (grid) obs.observe(grid, { subtree: true, childList: true, attributes: true, characterData: true });
+      window.__wakeAnimObs = obs;
+      window.__wakeAnimRec = rec;
+      return true;
+    })()`);
+    await callMcpTool(mcpB.port, mcpB.token, 'edit_file', {
+      path: 'app.py',
+      old_text: '    return "beta"',
+      new_text: '    return "beta-live"\n    # animated wake-up',
+    });
+    const wakeAnimDone = await waitFor(async () => {
+      const st = await cdp.evalJson(`(() => {
+        const tile = document.querySelector('.multi-tile[data-port="${mcpB.port}"]');
+        const code = tile?.querySelector('.multi-tile-code');
+        return {
+          mounted: Boolean(tile),
+          html: code?.innerHTML || '',
+          text: code?.textContent || '',
+          inFrappe: code?.classList.contains('en-frappe') || false,
+          rec: window.__wakeAnimRec || null,
+        };
+      })()`);
+      return st.mounted && !st.inFrappe && st.text.includes('beta-live') && st.html.includes('diff-seg-add') ? st : null;
+    }, 10000, 120);
+    await cdp.evalJson(`(() => {
+      window.__wakeAnimObs?.disconnect();
+      delete window.__wakeAnimObs;
+      const actifsBtn = document.querySelector('#studio-multi-actifs');
+      if (actifsBtn && actifsBtn.getAttribute('aria-pressed') === 'true') actifsBtn.click();
+      return true;
+    })()`);
+    await sleep(150);
+    const wRec = wakeAnimDone.rec || {};
+    ok(
+      '4a2. Studio Multi Active-filter wake-up mounts idle tile and plays live typing animation instead of dropping animQueue',
+      wakeAnimDone.mounted &&
+        wRec.sawEnFrappe &&
+        wRec.sawLigneActive &&
+        wRec.sawLigneEcrite &&
+        wRec.sawCursorPret &&
+        wRec.typingFrames >= 2,
+      JSON.stringify({ wakeAnimDone: { mounted: wakeAnimDone.mounted, wRec } })
     );
 
     // 4b. Studio Multi toolbar buttons end-to-end: Active filter (initial activity + empty geometry reset + restore), layouts, columns, reset
@@ -425,12 +673,12 @@ function killProc(p) {
       const grid = document.querySelector('#studio-multi-grid');
       if (!actifsBtn || !grid) return { ok: false, reason: 'missing elements' };
 
-      // Toggle Active ON: proj-alpha was edited in Step 3 (<60s), proj-beta is idle -> should filter to 1 tile
+      // Toggle Active ON: proj-beta was edited in Step 4a2 (<60s), proj-alpha is idle -> should filter to 1 tile
       actifsBtn.click();
       await wait(120);
       const activeOnPressed = actifsBtn.getAttribute('aria-pressed') === 'true';
       const activeOnTiles = grid.querySelectorAll(':scope > .multi-tile').length;
-      const activeOnHasAlpha = (grid.textContent || '').includes('proj-alpha');
+      const activeOnHasBeta = (grid.textContent || '').includes('proj-beta');
 
       // Simulate 60s expiration on all multiStates -> should show .studio-multi-vide AND reset grid geometry
       for (const st of multiStates.values()) st.lastEventTs = Date.now() - 120000;
@@ -465,7 +713,7 @@ function killProc(p) {
       const autoColRestored = document.querySelector('[data-multi-cols="auto"]')?.getAttribute('aria-pressed') === 'true';
 
       return {
-        activeOnPressed, activeOnTiles, activeOnHasAlpha,
+        activeOnPressed, activeOnTiles, activeOnHasBeta,
         emptyVisible, emptyCols, emptyNoScroll,
         activeOffPressed, activeOffTiles,
         colsPressed, rowsPressed, col1Pressed, resetShown, resetHiddenAfter, autoColRestored
@@ -475,7 +723,7 @@ function killProc(p) {
       '4b. Studio Multi toolbar (Active filter, 60s expiry empty-state geometry reset, layouts, columns, reset) works end-to-end',
       multiToolbarRes.activeOnPressed &&
         multiToolbarRes.activeOnTiles === 1 &&
-        multiToolbarRes.activeOnHasAlpha &&
+        multiToolbarRes.activeOnHasBeta &&
         multiToolbarRes.emptyVisible &&
         multiToolbarRes.emptyCols === '1' &&
         multiToolbarRes.emptyNoScroll &&

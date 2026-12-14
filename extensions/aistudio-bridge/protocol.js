@@ -665,14 +665,14 @@
     if (hasProfileUi) {
       const candidates = [targetConfig.profileName, targetConfig.exactName, targetConfig.legacyName]
         .filter(Boolean)
-        .map(s => s.trim().toLowerCase());
-      const savedHit = savedNames.find(nm => candidates.includes(nm.toLowerCase())) || '';
+        .map(s => normalizeInstructionName(s));
+      const savedHit = savedNames.find(nm => candidates.includes(normalizeInstructionName(nm))) || '';
       if (savedHit) {
         return {
           action: 'update',
           targetName: desiredName || savedHit,
           currentName,
-          preservesCurrent: Boolean(currentName && currentName.toLowerCase() !== savedHit.toLowerCase()),
+          preservesCurrent: Boolean(currentName && normalizeInstructionName(currentName) !== normalizeInstructionName(savedHit)),
           matchedSavedName: savedHit,
           reason: 'matches_saved',
           summary: `Select & update existing preset "${savedHit}".`,
@@ -722,6 +722,255 @@
       reason: 'inline_inject',
       summary: `Inject "${desiredName}" into System Instructions (preserving your own text).`,
     };
+  }
+
+  const MATERIAL_ICON_TOKENS_RE = /^(check|check_circle|done|description|article|subject|notes|tune|arrow_drop_down|expand_more|keyboard_arrow_down|unfold_more|more_vert|more_horiz|delete|delete_outline|edit|close|add|star|star_border|push_pin)$/i;
+
+  function normalizeInstructionName(raw) {
+    return String(raw || '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/[\u2022\u00b7\u2219\u25cf]/g, '\u00b7')
+      .replace(/\s*\u00b7\s*/g, ' \u00b7 ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
+  function stripMaterialIconTokens(raw) {
+    const parts = String(raw || '').replace(/\u00a0/g, ' ').trim().split(/\s+/).filter(Boolean);
+    while (parts.length > 1 && MATERIAL_ICON_TOKENS_RE.test(parts[0])) parts.shift();
+    while (parts.length > 1 && MATERIAL_ICON_TOKENS_RE.test(parts[parts.length - 1])) parts.pop();
+    return parts.join(' ').trim();
+  }
+
+  function isIconOrActionChild(node, rootEl) {
+    if (!node || node === rootEl) return false;
+    const tag = String(node.tagName || '').toUpperCase();
+    if (tag === 'MAT-ICON' || tag === 'SVG') return true;
+    const cls = String(node.className || '');
+    if (/(material-icons|material-symbols)/i.test(cls)) return true;
+    if (typeof node.getAttribute === 'function') {
+      if (node.getAttribute('aria-hidden') === 'true') return true;
+      if (tag === 'BUTTON' || node.getAttribute('role') === 'button') return true;
+    }
+    return false;
+  }
+
+  function extractCleanElementLabel(el) {
+    if (!el) return '';
+    const collect = (node, rootEl) => {
+      if (!node) return '';
+      if (node.nodeType === 3) return String(node.nodeValue || '');
+      if (isIconOrActionChild(node, rootEl)) return '';
+      const childList = node.childNodes && node.childNodes.length
+        ? [...node.childNodes]
+        : (Array.isArray(node.children) ? node.children : []);
+      if (childList.length) {
+        return childList.map(c => collect(c, rootEl)).filter(Boolean).join('\n');
+      }
+      if (typeof node._text === 'string') return node._text;
+      return String(node.innerText || node.textContent || '');
+    };
+    const collected = collect(el, el);
+    const firstNonEmpty = collected
+      .split(/\r?\n/)
+      .map(l => stripMaterialIconTokens(l))
+      .find(Boolean) || '';
+    if (firstNonEmpty) return firstNonEmpty;
+    if (typeof el.getAttribute === 'function') {
+      const aria = stripMaterialIconTokens(el.getAttribute('aria-label') || '');
+      if (aria) return aria;
+      const title = stripMaterialIconTokens(el.getAttribute('title') || '');
+      if (title) return title;
+    }
+    const rawFirst = String(el.innerText || el.textContent || '')
+      .split(/\r?\n/)
+      .map(l => stripMaterialIconTokens(l))
+      .find(Boolean) || '';
+    return rawFirst;
+  }
+
+  function isCreateInstructionText(raw) {
+    const ascii = String(raw || '').normalize ? String(raw || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '') : String(raw || '');
+    return /(create new|new instruction|new preset|new profile|nouvelle instruction|nouveau profil|creer un profil|creer une nouvelle|add instruction|save as|enregistrer sous)/i.test(ascii);
+  }
+
+  function itemMatchesCandidateName(el, candidateNames) {
+    if (!el || !Array.isArray(candidateNames) || !candidateNames.length) return '';
+    const cleanLabel = extractCleanElementLabel(el);
+    const raw = String(el.innerText || el.textContent || '').trim();
+    const rawFirst = raw ? stripMaterialIconTokens(raw.split(/\r?\n/)[0] || '') : '';
+    const rawFull = raw ? stripMaterialIconTokens(raw.replace(/\s+/g, ' ')) : '';
+    const aria = typeof el.getAttribute === 'function' ? stripMaterialIconTokens(el.getAttribute('aria-label') || '') : '';
+    const title = typeof el.getAttribute === 'function' ? stripMaterialIconTokens(el.getAttribute('title') || '') : '';
+    const probes = [cleanLabel, aria, title, rawFirst, rawFull]
+      .map(normalizeInstructionName)
+      .filter(Boolean);
+    if (!probes.length) return '';
+    for (const cand of candidateNames) {
+      const c = normalizeInstructionName(cand);
+      if (!c) continue;
+      if (probes.includes(c)) return cand;
+    }
+    return '';
+  }
+
+  function findProfileNameInput(root, isVisibleFn) {
+    if (!root) return null;
+    const isVis = typeof isVisibleFn === 'function' ? isVisibleFn : () => true;
+    const inputs = [...root.querySelectorAll('input')].filter(el => {
+      if (!isVis(el) || el.disabled || el.readOnly) return false;
+      const tp = (el.getAttribute('type') || 'text').toLowerCase();
+      if (!['text', 'search', ''].includes(tp)) return false;
+      const meta = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.name || '') + ' ' + (el.id || '');
+      if (/\b(search|recherch|filter|filtr)\b/i.test(meta)) return false;
+      return true;
+    });
+    if (!inputs.length) return null;
+    const priority = inputs.find(el => {
+      const meta = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.name || '') + ' ' + (el.className || '');
+      return /(name|title|nom|titre|profile|profil|preset|instruction)/i.test(meta);
+    });
+    return priority || (inputs.length === 1 ? inputs[0] : null);
+  }
+
+  function findProfileSelector(panelRoot, isVisibleFn) {
+    if (!panelRoot) return null;
+    const isVis = typeof isVisibleFn === 'function' ? isVisibleFn : () => true;
+    const candidates = [...panelRoot.querySelectorAll('mat-select, [role="combobox"], button[aria-haspopup="listbox"], button[aria-haspopup="menu"], button[aria-haspopup="true"], button')].filter(el => isVis(el) && !el.disabled);
+    const badControlMetaRe = /\b(close|fermer|delete|supprimer|cancel|annuler|save|enregistrer|copy|copier|create|creer|more|options|settings|parametres|actions)\b/i;
+
+    // Pass 1: explicit dropdown triggers (never reject based on active preset display text such as "Rebound · new-game")
+    const explicit = candidates.find(el => {
+      const tag = String(el.tagName || '').toUpperCase();
+      const role = el.getAttribute('role') || '';
+      const hasPopup = el.getAttribute('aria-haspopup') || '';
+      const isTrigger = tag === 'MAT-SELECT' || role === 'combobox' || hasPopup === 'listbox' || hasPopup === 'menu' || hasPopup === 'true';
+      if (!isTrigger) return false;
+      const attrMeta = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-test-id') || '') + ' ' + (el.className || '');
+      if (badControlMetaRe.test(attrMeta)) return false;
+      return true;
+    });
+    if (explicit) return explicit;
+
+    // Pass 2: generic button fallback matching preset/profile/instruction keywords
+    return candidates.find(el => {
+      const meta = el.tagName + ' ' + (el.className || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.innerText || el.textContent || '');
+      if (/\b(close|fermer|delete|supprimer|cancel|annuler|save|enregistrer|copy|copier|create|creer|new|nouveau|nouvelle)\b/i.test(meta)) return false;
+      return /(preset|profile|profil|saved instruction|select instruction|choose instruction|default instruction|par d[e\u00e9]faut)/i.test(meta);
+    }) || null;
+  }
+
+  function readCurrentInstructionProfileName(panelRoot, isVisibleFn) {
+    if (!panelRoot) return '';
+    const nameInput = findProfileNameInput(panelRoot, isVisibleFn);
+    if (nameInput && String(nameInput.value || '').trim()) {
+      return String(nameInput.value || '').trim();
+    }
+    const sel = findProfileSelector(panelRoot, isVisibleFn);
+    if (sel) {
+      const clean = extractCleanElementLabel(sel);
+      if (clean && !/^(select|choose|default|none|aucun|par d|untitled|no preset)/i.test(clean)) {
+        return clean;
+      }
+    }
+    return '';
+  }
+
+  function findDropdownOverlayContainers(panelRoot, selectorEl, doc, isVisibleFn) {
+    const d = doc || (typeof document !== 'undefined' ? document : null);
+    if (!d) return [];
+    const isVis = typeof isVisibleFn === 'function' ? isVisibleFn : () => true;
+    const panelOverlay = panelRoot && typeof panelRoot.closest === 'function'
+      ? panelRoot.closest('.cdk-overlay-pane')
+      : null;
+    const out = [];
+    const seen = new Set();
+    const add = el => {
+      if (!el || seen.has(el) || !isVis(el)) return;
+      seen.add(el);
+      out.push(el);
+    };
+    const menuPanels = d.querySelectorAll('.mat-mdc-select-panel, .mat-mdc-menu-panel, .mat-select-panel, .mat-menu-panel, [role="listbox"], [role="menu"]');
+    for (const el of menuPanels) add(el);
+    const panes = d.querySelectorAll('.cdk-overlay-pane');
+    for (const pane of panes) {
+      if (panelOverlay && pane === panelOverlay) continue;
+      if (panelRoot && (pane === panelRoot || (typeof pane.contains === 'function' && pane.contains(panelRoot)))) continue;
+      if (selectorEl && typeof pane.contains === 'function' && pane.contains(selectorEl)) continue;
+      add(pane);
+    }
+    return out;
+  }
+
+  function findInstructionMenuItems(panelRoot, selectorEl, doc, isVisibleFn) {
+    const isVis = typeof isVisibleFn === 'function' ? isVisibleFn : () => true;
+    const seen = new Set();
+    const out = [];
+    const addEl = el => {
+      if (!el || seen.has(el) || !isVis(el)) return;
+      if (selectorEl && (el === selectorEl || (typeof el.contains === 'function' && el.contains(selectorEl)))) return;
+      if (typeof el.closest === 'function' && el.closest('textarea')) return;
+      seen.add(el);
+      out.push(el);
+    };
+    const itemSel = 'mat-option, [role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="listitem"], mat-list-item, .mat-mdc-option, .mat-mdc-menu-item, .mdc-list-item, button, a, li';
+    const overlays = findDropdownOverlayContainers(panelRoot, selectorEl, doc, isVis);
+    for (const container of overlays) {
+      for (const el of container.querySelectorAll(itemSel)) addEl(el);
+    }
+    if (panelRoot) {
+      const panelSel = 'mat-option, [role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="listitem"], mat-list-item, [class*="instruction-item"], [class*="saved-instruction"]';
+      for (const el of panelRoot.querySelectorAll(panelSel)) addEl(el);
+    }
+    return out;
+  }
+
+  function isProfileDropdownOpen(panelRoot, selectorEl, doc, isVisibleFn) {
+    const isVis = typeof isVisibleFn === 'function' ? isVisibleFn : () => true;
+    if (selectorEl && selectorEl.getAttribute('aria-expanded') === 'true') return true;
+    const overlays = findDropdownOverlayContainers(panelRoot, selectorEl, doc, isVis);
+    if (!overlays.length) return false;
+    const optSel = 'mat-option, [role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], .mat-mdc-option, .mat-mdc-menu-item, button, li';
+    for (const container of overlays) {
+      const items = [...container.querySelectorAll(optSel)].filter(el => isVis(el) && (!selectorEl || el !== selectorEl));
+      if (items.length > 0) return true;
+    }
+    return false;
+  }
+
+  function resolvePresetInjectionDecision(params) {
+    const p = params || {};
+    const targetConfig = p.targetConfig || {};
+    const desiredName = targetConfig.profileName || targetConfig.exactName || '';
+    if (p.forceNew) {
+      return { action: 'create', chosenName: desiredName, writeFresh: true, reason: 'force_new' };
+    }
+    const currentName = String(p.currentName || '').trim();
+    const selectedName = String(p.selectedName || '').trim();
+    const currentText = String(p.currentText || '');
+    const effectiveName = selectedName || currentName;
+    const match = doesInstructionMatchConfig(currentText, effectiveName, targetConfig);
+    if (match.matches) {
+      return { action: 'update', chosenName: desiredName || effectiveName, writeFresh: false, reason: match.reason };
+    }
+    const candidates = [targetConfig.profileName, targetConfig.exactName, targetConfig.legacyName]
+      .filter(Boolean)
+      .map(normalizeInstructionName);
+    const normEffective = normalizeInstructionName(effectiveName);
+    const nameMatchesTarget = Boolean(normEffective && candidates.includes(normEffective));
+    const isReboundNamed = /^rebound\s*\u00b7/i.test(normEffective);
+    if (nameMatchesTarget && (match.hasReboundBlock || !currentText.trim() || isReboundNamed)) {
+      // Strictly idempotent: update the existing Rebound preset in place instead of creating a duplicate with the same name.
+      return { action: 'update', chosenName: desiredName || effectiveName, writeFresh: false, reason: 'same_name_rebound_update' };
+    }
+    if (selectedName && nameMatchesTarget) {
+      return { action: 'collision_non_rebound', chosenName: targetConfig.exactName || desiredName, writeFresh: true, reason: 'non_rebound_same_name' };
+    }
+    if (match.reason === 'empty') {
+      return { action: 'select_or_create_in_empty', chosenName: desiredName, writeFresh: true, reason: 'empty' };
+    }
+    return { action: 'select_or_create', chosenName: desiredName, writeFresh: true, reason: match.reason };
   }
 
   function buildSystemInstructions(opts) {
@@ -1516,6 +1765,17 @@
     doesInstructionMatchConfig,
     filterSelectedProjects,
     planInstructionAction,
+    normalizeInstructionName,
+    stripMaterialIconTokens,
+    extractCleanElementLabel,
+    isCreateInstructionText,
+    itemMatchesCandidateName,
+    findProfileNameInput,
+    findProfileSelector,
+    readCurrentInstructionProfileName,
+    findInstructionMenuItems,
+    isProfileDropdownOpen,
+    resolvePresetInjectionDecision,
     mergeSystemInstructions,
     isDisallowedRunButtonMeta,
     isNewAiStudioChatSaveTransition,
