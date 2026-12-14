@@ -305,6 +305,11 @@ function killProc(p) {
     await cdp.send('Runtime.enable');
     await cdp.send('Page.enable');
     await cdp.send('Network.enable');
+    // Force prefers-reduced-motion: no-preference so headless Windows Server / macOS CI runners
+    // (which inherit OS reduced-motion defaults) still exercise live Studio typing animations.
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+    });
 
     cdp.on('Runtime.exceptionThrown', params => {
       const d = params.exceptionDetails || {};
