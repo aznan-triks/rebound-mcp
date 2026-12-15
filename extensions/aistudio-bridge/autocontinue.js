@@ -205,8 +205,9 @@
 
   /**
    * Returns a preference score (0 = not an allow button, 1..5 = higher preferred)
-   * for tool / MCP permission buttons. Prefers "Always allow" / "Toujours autoriser"
-   * by default so long autonomous sessions do not stall on repetitive prompts.
+   * for tool / MCP permission buttons. Prefers the narrowest scope ("Allow once" /
+   * "Autoriser une fois") over session-scoped and durable ("Always allow") options,
+   * and requires tool/refusal context for bare or durable labels.
    */
   function isAllowButtonLabel(rawText, hasContextOrNegativeSibling) {
     const raw = String(rawText || '').replace(/\s+/g, ' ').trim();
@@ -216,20 +217,26 @@
     if (/^(?:don['’]?t|do\s+not|never|ne\s+pas|ne\s+jamais|disallow|deny|decline|reject|cancel|refuser|rejeter|annuler|ignorer|bloquer)\b/i.test(ascii)) {
       return 0;
     }
-    // Priority 5: "Always allow" / "Toujours autoriser" (preferred for uninterrupted autonomous runs)
-    if (/^(?:always\s+allow|allow\s+always|toujours\s+autoriser|autoriser\s+toujours|always\s+approve|toujours\s+approuver)(?:\s+(?:for\s+this\s+\w+|this\s+\w+|pour\s+cet\s+\w+|pour\s+cette\s+\w+|cet\s+\w+|cette\s+\w+))?$/i.test(ascii)) {
+    // Priority 5: single-use allow ("Allow once" / "Autoriser une fois") — narrowest scope preferred
+    if (/^(?:allow|autoriser|approve|approuver)\s+(?:once|this\s+time|for\s+now|une\s+fois|cette\s+fois(?:-ci)?|pour\s+l['’]instant)$/i.test(ascii)) {
       return 5;
     }
     // Priority 4: chat/session-scoped allow
     if (/^(?:allow|autoriser)\s+(?:for\s+this\s+(?:chat|conversation|session|thread)|in\s+this\s+(?:chat|conversation)|this\s+(?:chat|conversation|session)|pour\s+(?:cette\s+(?:discussion|conversation|session)|ce\s+chat)|cette\s+discussion)$/i.test(ascii)) {
       return 4;
     }
-    // Priority 3: bare permission verbs ("Allow" / "Autoriser" / "Approve")
-    if (/^(?:allow|autoriser|approve|approuver|authorize|authorise|permit|grant(?:\s+access)?|accorder(?:\s+l['’]?acces)?)$/i.test(ascii)) {
+    // Priority 3: bare permission verbs ("Allow" / "Autoriser" / "Approve") — require tool/refusal context
+    if (
+      hasContextOrNegativeSibling &&
+      /^(?:allow|autoriser|approve|approuver|authorize|authorise|permit|grant(?:\s+access)?|accorder(?:\s+l['’]?acces)?)$/i.test(ascii)
+    ) {
       return 3;
     }
-    // Priority 2: single-use allow ("Allow once" / "Autoriser une fois")
-    if (/^(?:allow|autoriser|approve|approuver)\s+(?:once|this\s+time|for\s+now|une\s+fois|cette\s+fois(?:-ci)?|pour\s+l['’]instant)$/i.test(ascii)) {
+    // Priority 2: durable allow ("Always allow" / "Toujours autoriser") — lower priority than scoped options, context required
+    if (
+      hasContextOrNegativeSibling &&
+      /^(?:always\s+allow|allow\s+always|toujours\s+autoriser|autoriser\s+toujours|always\s+approve|toujours\s+approuver)(?:\s+(?:for\s+this\s+\w+|this\s+\w+|pour\s+cet\s+\w+|pour\s+cette\s+\w+|cet\s+\w+|cette\s+\w+))?$/i.test(ascii)
+    ) {
       return 2;
     }
     // Priority 1: generic confirmation/execution labels — ONLY when paired with a refusal sibling or tool context
@@ -249,6 +256,7 @@
     return (
       /\b(cookies?|privacy\s+policy|politique\s+de\s+confidentialite|terms\s+of\s+service|conditions\s+d['’]utilisation|gdpr|rgpd|consentement\s+aux\s+cookies)\b/i.test(ascii) ||
       /\b(microphone|camera|webcam|notifications?|geolocation|localisation)\b/i.test(ascii) ||
+      /\b(oauth|google\s+(?:account|workspace|drive|calendar|docs|photos|maps)|compte\s+google|gmail|web\s*&?\s*app\s+activity|activite\s+sur\s+le\s+web|gemini\s+apps?\s+activity|activite\s+dans\s+les\s+applications\s+gemini|share\s+your\s+data|partager\s+vos\s+donnees|third[\s-]party\s+(?:access|apps?)|acces\s+a\s+votre\s+compte|access\s+your\s+google)\b/i.test(ascii) ||
       /\b(delete\s+(?:this\s+|the\s+)?(?:chat|conversation|account|history|gem)|supprimer\s+(?:cette\s+|ce\s+|le\s+|la\s+)?(?:discussion|conversation|compte|historique)|sign\s+out|log\s+out|se\s+deconnecter|deconnexion|clear\s+(?:all\s+)?history|effacer\s+l['’]?historique|permanently\s+delete|supprimer\s+definitivement)\b/i.test(ascii)
     );
   }
@@ -1901,10 +1909,8 @@
       const composer = this.findComposer(root);
       const composerWrap = composer && composer.closest ? composer.closest('form, footer, .input-area, .bottom-container, [class*="input-area"]') : null;
       if (composerWrap) scopes.push(composerWrap);
-      // 4. Main content fallback
-      const mainEl = root.querySelector('main');
-      if (mainEl) scopes.push(mainEl);
-      if (!scopes.length) scopes.push(root);
+      // Do NOT fall back to <main> or document root to avoid auto-clicking unrelated page buttons.
+      if (!scopes.length) return null;
 
       const seen = new Set();
       let bestBtn = null;
@@ -3935,7 +3941,7 @@
       });
       const allowTxt = document.createElement('span');
       allowTxt.className = 'muted';
-      allowTxt.textContent = 'Auto-accept prompts (prefers Always allow)';
+      allowTxt.textContent = 'Auto-accept tool prompts (prefers Allow once)';
       allowLbl.append(allowCb, allowTxt);
       const allowCnt = document.createElement('span');
       allowCnt.className = 'muted';

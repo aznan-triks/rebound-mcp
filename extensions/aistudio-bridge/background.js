@@ -617,9 +617,11 @@ async function handleMessage(msg, sender) {
       try {
         const calls = Array.isArray(msg.calls) ? msg.calls : [];
         const turnId = String(msg.turnId || Date.now());
+        const userApproved = Boolean(msg.userApproved);
         const { projects, settings: storedSettings } = await loadStore();
         const sessionPatch = tabSessionSettings.get(tabKey);
         const settings = sessionPatch ? Object.assign({}, storedSettings, sessionPatch) : storedSettings;
+        const effectiveMode = String(settings.mode || 'auto').trim();
         const allReadOnly = calls.every(c => c.valid && !ReboundProtocol.isWriteTool(c.tool));
 
         const execOne = async (call, idx) => {
@@ -632,6 +634,28 @@ async function handleMessage(msg, sender) {
               text: '',
               error: call.error || 'Invalid call',
             };
+          }
+          if (!userApproved) {
+            if (effectiveMode === 'manual') {
+              return {
+                ok: false,
+                tool: call.tool,
+                project: call.project || '',
+                ms: 0,
+                text: '',
+                error: `Blocked by backend mode 'manual': '${call.tool}' requires explicit user approval`,
+              };
+            }
+            if (effectiveMode === 'read_auto' && ReboundProtocol.isWriteTool(call.tool)) {
+              return {
+                ok: false,
+                tool: call.tool,
+                project: call.project || '',
+                ms: 0,
+                text: '',
+                error: `Blocked by backend mode 'read_auto': side-effect tool '${call.tool}' requires explicit user approval`,
+              };
+            }
           }
           const allowPartial = !ReboundProtocol.isWriteTool(call.tool);
           const resolved = resolveTargetProject(projects, call.project, allowPartial);

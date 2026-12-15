@@ -2169,14 +2169,19 @@
       if (parsed) onTelemetry(parsed);
     };
 
+    const expectedOrigin = (window.location && window.location.origin) ? window.location.origin : '';
     if (typeof window.addEventListener === 'function') {
       window.addEventListener('message', ev => {
         if (!ev || ev.source !== window || !ev.data || ev.data.__reboundTelemetryBridge !== 1) return;
+        if (expectedOrigin && ev.origin && ev.origin !== expectedOrigin) return;
         emitFromRaw(ev.data.rawText);
       });
     }
 
-    if (typeof window.fetch !== 'function' || window.__reboundTelemetryMainInstalled) return true;
+    // In MV3 Extension mode, telemetry-main.js runs in the MAIN world and bridges via postMessage;
+    // installing an isolated-world window.fetch hook would be dead code.
+    const isMv3IsolatedWorld = typeof chrome !== 'undefined' && Boolean(chrome && chrome.runtime && chrome.runtime.id);
+    if (isMv3IsolatedWorld || typeof window.fetch !== 'function' || window.__reboundTelemetryMainInstalled) return true;
 
     const MAX_CAPTURE_CHARS = 512 * 1024;
     const origFetch = window.fetch.bind(window);
@@ -2348,13 +2353,23 @@
     return { matched: false, kind: '', reason: '', waitSec: 0 };
   }
 
-  function pickNextFallbackModel(activeModel, triedModels) {
-    const curLow = String(activeModel || '').trim().toLowerCase();
-    const tried = new Set((Array.isArray(triedModels) ? triedModels : []).map(s => String(s || '').trim().toLowerCase()));
-    for (const candidate of SAFE_MODEL_FALLBACK_CHAIN) {
-      const cLow = candidate.toLowerCase();
-      if (tried.has(cLow)) continue;
-      if (curLow && (curLow.includes(cLow) || (cLow.includes('neon') && curLow.includes('neon')) || (cLow.includes('hydrogen') && curLow.includes('hydrogen')) || (cLow.includes('3.8 flash') && curLow.includes('3.8 flash')))) {
+  function normalizeModelMatchKey(name) {
+    return String(name || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9.]+/g, ' ')
+      .trim();
+  }
+
+  function pickNextFallbackModel(activeModel, triedModels, customChain) {
+    const chain = (Array.isArray(customChain) && customChain.length)
+      ? customChain.map(s => String(s || '').trim()).filter(Boolean)
+      : SAFE_MODEL_FALLBACK_CHAIN;
+    const curNorm = normalizeModelMatchKey(activeModel);
+    const tried = new Set((Array.isArray(triedModels) ? triedModels : []).map(normalizeModelMatchKey));
+    for (const candidate of chain) {
+      const cNorm = normalizeModelMatchKey(candidate);
+      if (!cNorm || tried.has(cNorm)) continue;
+      if (curNorm && (curNorm === cNorm || curNorm.includes(cNorm) || cNorm.includes(curNorm))) {
         continue;
       }
       return candidate;

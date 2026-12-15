@@ -431,59 +431,21 @@ fn enrich_ground_truth_servers(gt: &mut Value, projects_meta: &[Value]) {
 const LOOPBACK_SCHEME: &str = "http";
 const LOOPBACK_HOST: &str = "127.0.0.1";
 
-const WRITE_TOOLS: &[&str] = &[
-    "write_file",
-    "write_files",
-    "edit_file",
-    "apply_patch",
-    "move_path",
-    "delete_path",
-    "undo_change",
-    "execute_command",
-    "start_job",
-    "interact_job",
-    "stop_job",
-    "git_commit",
-    "git_push",
-    "run_task",
-    "ext_call",
-    "batch",
-    "set_project",
-    "virtual_mouse",
-    "fetch_url",
-    "manage_worktree",
-    "plan_manage",
-    "request_access",
-];
-
-const IDEMPOTENT_TOOLS: &[&str] = &[
-    "batch",
-    "write_file",
-    "write_files",
-    "edit_file",
-    "apply_patch",
-    "move_path",
-    "delete_path",
-    "git_commit",
-    "run_task",
-    "ext_call",
-];
-
 /// Determines whether a failed MCP tool call is safe to reconnect & retry.
-/// - Read-only tools can always retry.
+/// - Pure read-only tools can always retry.
 /// - Idempotent write tools (protected by `idempotency_key`) can retry except on timeout.
 /// - Non-idempotent side-effect tools (`execute_command`, `git_push`, `undo_change`, `start_job`,
 ///   `virtual_mouse`, etc.) may ONLY retry when the server rejected the session before executing.
 fn should_retry_mcp_error(tool_name: &str, err_msg: &str) -> bool {
     let low = err_msg.to_ascii_lowercase();
     let is_timeout = low.contains("timed out") || low.contains("timeout");
-    if !WRITE_TOOLS.contains(&tool_name) {
+    if !crate::tools::is_side_effect_tool(tool_name) {
         return true;
     }
     if is_timeout {
         return false;
     }
-    if IDEMPOTENT_TOOLS.contains(&tool_name) {
+    if crate::tools::is_idempotent_tool(tool_name) {
         return true;
     }
     low.contains("http 404")
@@ -491,6 +453,27 @@ fn should_retry_mcp_error(tool_name: &str, err_msg: &str) -> bool {
         || low.contains("invalid session")
         || low.contains("not initialized")
         || low.contains("unknown session")
+}
+
+/// Backend enforcement of bridge execution mode (`auto` | `read_auto` | `manual`).
+/// Prevents any side-effect tool from running in `read_auto` or any tool in `manual`
+/// unless `user_approved` is explicitly set.
+fn check_backend_mode_gate(mode: &str, tool_name: &str, user_approved: bool) -> Result<(), String> {
+    if user_approved {
+        return Ok(());
+    }
+    let m = mode.trim();
+    if m == "manual" {
+        return Err(format!(
+            "Blocked by backend mode 'manual': '{tool_name}' requires explicit user approval"
+        ));
+    }
+    if m == "read_auto" && crate::tools::is_side_effect_tool(tool_name) {
+        return Err(format!(
+            "Blocked by backend mode 'read_auto': side-effect tool '{tool_name}' requires explicit user approval"
+        ));
+    }
+    Ok(())
 }
 
 fn loopback_url(port: u16, path: &str) -> String {
@@ -2245,21 +2228,27 @@ async fn execute_calls_concurrent(
         .unwrap_or("0")
         .to_string();
 
+    let user_approved = msg
+        .get("userApproved")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
     let all_read_only = calls.len() > 1
         && calls.iter().all(|c| {
             let valid = c["valid"].as_bool().unwrap_or(false);
             let tool = c["tool"].as_str().unwrap_or("").trim();
-            valid && !tool.is_empty() && !WRITE_TOOLS.contains(&tool)
+            valid && !tool.is_empty() && !crate::tools::is_side_effect_tool(tool)
         });
 
     let mut slots: Vec<Option<(Value, Vec<Value>)>> = vec![None; calls.len()];
     let mut prepared: Vec<PreparedCall> = Vec::with_capacity(calls.len());
     let (client, seq, total_calls, result_budget) = {
         let mut b = bridge.lock().await;
+        let effective_mode = b.effective_settings_for_tab(&cdp_sid).mode.clone();
         b.refresh_projects_if_stale(Duration::from_secs(10)).await;
         let needs_fresh = calls.iter().any(|c| {
             let t = c["tool"].as_str().unwrap_or("").trim();
-            let allow_partial = !WRITE_TOOLS.contains(&t);
+            let allow_partial = !crate::tools::is_side_effect_tool(t);
             c["valid"].as_bool().unwrap_or(false)
                 && b.resolve_project_id_for_tool(c["project"].as_str().unwrap_or(""), allow_partial).is_err()
         });
@@ -2284,7 +2273,21 @@ async fn execute_calls_concurrent(
                 ));
                 continue;
             }
-            let allow_partial = !WRITE_TOOLS.contains(&tool.as_str());
+            if let Err(gate_err) = check_backend_mode_gate(&effective_mode, &tool, user_approved) {
+                slots[idx] = Some((
+                    json!({
+                        "ok": false,
+                        "tool": tool,
+                        "project": req_proj,
+                        "ms": 0,
+                        "text": "",
+                        "error": gate_err,
+                    }),
+                    Vec::new(),
+                ));
+                continue;
+            }
+            let allow_partial = !crate::tools::is_side_effect_tool(&tool);
             let (pid, pname) = match b.resolve_project_id_for_tool(&req_proj, allow_partial) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2341,7 +2344,7 @@ async fn execute_calls_concurrent(
             let (sid, sess_mode) = b.effective_session_id(&cdp_sid, &pid);
             let mut args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
             if let Some(obj) = args.as_object_mut() {
-                if IDEMPOTENT_TOOLS.contains(&tool.as_str()) && !obj.contains_key("idempotency_key") {
+                if crate::tools::is_idempotent_tool(&tool) && !obj.contains_key("idempotency_key") {
                     let key = format!("aistudio-{turn_id}-{idx}");
                     obj.insert("idempotency_key".to_string(), Value::String(key));
                 }

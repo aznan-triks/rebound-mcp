@@ -2472,7 +2472,7 @@
     return makeRes(false, '', `Unknown AI Studio meta-tool: ${tool}`);
   }
 
-  async function executeAndReply(calls, turnId, turnSig) {
+  async function executeAndReply(calls, turnId, turnSig, userApproved = false) {
     if (!isOwnerActive() || executing) return;
     const myExecSeq = ++execSeq;
     executing = true;
@@ -2520,6 +2520,7 @@
           type: 'EXECUTE_CALLS',
           calls: mcpCalls,
           turnId,
+          userApproved: Boolean(userApproved),
           compactResults: !hasMetaCalls && !hasNativeWidgets,
         });
       }
@@ -3611,7 +3612,7 @@
         consecutiveAutoTurns = 0;
         sessionWrapUpSent = false;
         turnLimitWrapUpSent = false;
-        executeAndReply(pm.calls, pm.turnId, pm.turnSig);
+        executeAndReply(pm.calls, pm.turnId, pm.turnSig, true);
       });
       const bSkip = Object.assign(document.createElement('button'), { className: 'btn sm', textContent: 'Skip' });
       bSkip.addEventListener('click', () => {

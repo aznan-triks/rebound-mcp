@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.39.2] - 2026-12-15 — Canonical Tool Side-Effect Gate, Scoped Auto-Allow & Configurable Model Fallback
+
+### Fixed
+
+**Plain** :
+- **Single-source-of-truth tool classification & backend `Read Auto` enforcement**: side-effecting tools (`virtual_mouse`, `fetch_url`, `manage_worktree`, `plan_manage`, `request_access`, and unknown tools fail-closed) now require explicit approval under `Read Auto` and `Manual` modes in both the Rust CDP bridge and the extension background worker.
+- **Safer Gemini Web permission auto-approval**: Auto-Continue now prioritizes single-use `Allow once` / `Autoriser une fois` over session or `Always allow` prompts, requires tool/refusal context, skips broad page/main fallbacks, and blocks OAuth, Google account/Workspace/Drive/Gmail, and activity prompts.
+- **Hardened server imports, Windows CDP approver, passive telemetry & fallback models**: remote `http://` MCP URLs are rejected (loopback only), the Windows CDP approver resolves `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` explicitly, isolated-world MV3 telemetry skips dead `window.fetch` hooks and verifies `event.origin`, and model fallback accepts configurable chains.
+
+**Technical** :
+- `rust/src/tools.rs`, `rust/src/aistudio.rs`, `extensions/aistudio-bridge/{content,background}.js`: added canonical `PURE_READ_TOOLS` / `SIDE_EFFECT_TOOLS` and `is_side_effect_tool()` / `is_idempotent_tool()` in `tools.rs` with an exhaustive test; enforced `check_backend_mode_gate` (`manual` / `read_auto`) in Rust and `background.js` with explicit `userApproved` propagation from `content.js`.
+- `extensions/aistudio-bridge/autocontinue.js`: prioritized `Allow once` / `Autoriser une fois` over scoped/durable allow labels, expanded `isNonToolPermissionContext` to block OAuth/Google Workspace/Drive/Gmail/activity prompts, and removed `main`/root fallback scopes in `findAllowButton`.
+- `extensions/aistudio-bridge/{protocol,power}.js`, `rust/src/aistudio/windows_cdp.rs`: restricted `normalizeMcpUrl` `http://` to loopback hosts, resolved `windows_powershell_exe()` to `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` while verifying `auto_approve_cdp_prompt == false` by default, enforced same-origin telemetry and skipped dead MV3 isolated-world `window.fetch` hooks, and added `customChain` support with generic normalized matching in `pickNextFallbackModel`.
+
 ## [3.39.1] - 2026-12-14 — AI Studio Bridge Hardening & Gemini Web Stale-Plan Auto-Continue Fix
 
 ### Fixed

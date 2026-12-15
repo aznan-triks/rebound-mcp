@@ -570,7 +570,62 @@ const UNDOABLE_JAILED_TOOLS: &[&str] = &[
     "run_task",
 ];
 
-const IDEMPOTENT_TOOLS: &[&str] = &[
+pub const PURE_READ_TOOLS: &[&str] = &[
+    "read_file",
+    "read_files",
+    "batch_read",
+    "list_changes",
+    "get_recent_calls",
+    "set_session_title",
+    "find_files",
+    "list_directory",
+    "search_files",
+    "get_file_info",
+    "code_intel",
+    "job_status",
+    "list_jobs",
+    "git_status",
+    "git_diff",
+    "get_current_project",
+    "list_skills",
+    "use_skill",
+    "list_tasks",
+    "ext_search",
+    "check_access_request",
+];
+
+pub const SIDE_EFFECT_TOOLS: &[&str] = &[
+    "batch",
+    "write_file",
+    "write_files",
+    "edit_file",
+    "apply_patch",
+    "move_path",
+    "delete_path",
+    "undo_change",
+    "plan_manage",
+    "execute_command",
+    "start_job",
+    "interact_job",
+    "stop_job",
+    "git_commit",
+    "git_push",
+    "fetch_url",
+    "manage_worktree",
+    "run_task",
+    "ext_call",
+    "virtual_mouse",
+    "request_access",
+    "set_project",
+];
+
+/// Canonical single source of truth for side-effect classification (fail-closed:
+/// any tool not explicitly listed in `PURE_READ_TOOLS` is treated as side-effecting).
+pub fn is_side_effect_tool(name: &str) -> bool {
+    !PURE_READ_TOOLS.contains(&name.trim())
+}
+
+pub const IDEMPOTENT_TOOLS: &[&str] = &[
     "batch",
     "write_file",
     "write_files",
@@ -582,6 +637,10 @@ const IDEMPOTENT_TOOLS: &[&str] = &[
     "run_task",
     "ext_call",
 ];
+
+pub fn is_idempotent_tool(name: &str) -> bool {
+    IDEMPOTENT_TOOLS.contains(&name.trim())
+}
 
 pub fn tool_definitions(skip_jail: bool, sandbox: bool, allow_private_network: bool, trust_mode: &str) -> Vec<Value> {
     let tm = crate::config::normalize_trust_mode(trust_mode);

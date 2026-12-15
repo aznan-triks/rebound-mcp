@@ -358,13 +358,19 @@
     }
   }
 
+  function isLoopbackHost(hostname) {
+    const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0:0:0:0:0:0:0:1';
+  }
+
   function normalizeMcpUrl(raw) {
     const trimmed = String(raw || '').trim();
     if (!trimmed) return '';
     try {
       const u = new URL(trimmed);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-      return u.toString();
+      if (u.protocol === 'https:') return u.toString();
+      if (u.protocol === 'http:' && isLoopbackHost(u.hostname)) return u.toString();
+      return '';
     } catch {
       return '';
     }

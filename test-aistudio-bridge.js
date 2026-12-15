@@ -526,16 +526,18 @@ function freePort() {
       AC.isConfirmButtonLabel('Yes', false) === false &&
       AC.isConfirmButtonLabel('Yes', true) === true &&
       AC.isConfirmButtonLabel('No', true) === false &&
-      AC.isAllowButtonLabel('Always allow', false) === 5 &&
-      AC.isAllowButtonLabel('Toujours autoriser', false) === 5 &&
-      AC.isAllowButtonLabel('Always allow for this tool', false) === 5 &&
+      AC.isAllowButtonLabel('Allow once', false) === 5 &&
+      AC.isAllowButtonLabel('Autoriser une fois', false) === 5 &&
       AC.isAllowButtonLabel('Allow for this chat', false) === 4 &&
       AC.isAllowButtonLabel('Autoriser pour cette discussion', false) === 4 &&
-      AC.isAllowButtonLabel('Allow', false) === 3 &&
-      AC.isAllowButtonLabel('Autoriser', false) === 3 &&
-      AC.isAllowButtonLabel('Approuver', false) === 3 &&
-      AC.isAllowButtonLabel('Allow once', false) === 2 &&
-      AC.isAllowButtonLabel('Autoriser une fois', false) === 2 &&
+      AC.isAllowButtonLabel('Allow', false) === 0 &&
+      AC.isAllowButtonLabel('Allow', true) === 3 &&
+      AC.isAllowButtonLabel('Autoriser', true) === 3 &&
+      AC.isAllowButtonLabel('Approuver', true) === 3 &&
+      AC.isAllowButtonLabel('Always allow', false) === 0 &&
+      AC.isAllowButtonLabel('Always allow', true) === 2 &&
+      AC.isAllowButtonLabel('Toujours autoriser', true) === 2 &&
+      AC.isAllowButtonLabel('Always allow for this tool', true) === 2 &&
       AC.isAllowButtonLabel('Confirm', false) === 0 &&
       AC.isAllowButtonLabel('Confirm', true) === 1 &&
       AC.isAllowButtonLabel('Accepter', false) === 0 &&
@@ -547,6 +549,8 @@ function freePort() {
       AC.isNonToolPermissionContext('Accept cookies to continue using Google services') === true &&
       AC.isNonToolPermissionContext('Supprimer cette discussion d\u00e9finitivement ?') === true &&
       AC.isNonToolPermissionContext('Allow camera and microphone access') === true &&
+      AC.isNonToolPermissionContext('Sign in with OAuth to access your Google Drive and Gmail') === true &&
+      AC.isNonToolPermissionContext('Activer votre activit\u00e9 dans les applications Gemini ?') === true &&
       AC.isNonToolPermissionContext('Autoriser Rebound MCP \u00e0 ex\u00e9cuter write_file ?') === false &&
       AC.isNewChatUrlTransition('https://gemini.google.com/app', 'https://gemini.google.com/app/abc123') === true &&
       AC.isNewChatUrlTransition('https://gemini.google.com/app/abc123', 'https://gemini.google.com/app/def456') === false &&
@@ -2649,6 +2653,51 @@ function freePort() {
           svgMedia[0].mimeType === 'image/svg+xml' &&
           decodedSvg.includes('R\u00e9sum\u00e9 \u00e9\u00e0\u00e7'),
         JSON.stringify({ prose429, proseQuestion, realMarker, realNotice, svgCount: svgMedia.length })
+      );
+    }
+
+    // 62. S6 remote http rejection, F2 custom fallback model chain, and R6 telemetry origin check
+    {
+      const urlHttps = P.normalizeMcpUrl('https://demo.ts.net/mcp/tok');
+      const urlLocal127 = P.normalizeMcpUrl('http://127.0.0.1:9494/mcp/tok');
+      const urlLocalhost = P.normalizeMcpUrl('http://localhost:9494/mcp/tok');
+      const urlRemoteHttp = P.normalizeMcpUrl('http://evil.example.com/mcp/tok');
+
+      const customFb1 = PWR.pickNextFallbackModel('Alpha v2', [], ['Alpha v2', 'Beta v1', 'Gamma v1']);
+      const customFb2 = PWR.pickNextFallbackModel('Alpha v2', ['Beta v1'], ['Alpha v2', 'Beta v1', 'Gamma v1']);
+      const customFbNone = PWR.pickNextFallbackModel('Alpha v2', ['Beta v1', 'Gamma v1'], ['Alpha v2', 'Beta v1', 'Gamma v1']);
+
+      const prevWin = global.window;
+      let msgHandler = null;
+      const receivedTelemetry = [];
+      try {
+        global.window = {
+          location: { origin: 'https://aistudio.google.com' },
+          addEventListener: (evt, fn) => { if (evt === 'message') msgHandler = fn; },
+        };
+        PWR.installPassiveNetworkTelemetry(t => receivedTelemetry.push(t));
+        const sample = '{"usageMetadata":{"promptTokenCount":1200,"candidatesTokenCount":300,"totalTokenCount":1500}}';
+        // Cross-origin message must be ignored
+        msgHandler({ source: global.window, origin: 'https://attacker.example', data: { __reboundTelemetryBridge: 1, rawText: sample } });
+        // Same-origin message must be accepted
+        msgHandler({ source: global.window, origin: 'https://aistudio.google.com', data: { __reboundTelemetryBridge: 1, rawText: sample } });
+      } finally {
+        if (prevWin === undefined) delete global.window;
+        else global.window = prevWin;
+      }
+
+      ok(
+        'S6 rejects non-loopback http:// MCP URLs, F2 supports configurable fallback chains, and R6 enforces same-origin telemetry',
+        urlHttps === 'https://demo.ts.net/mcp/tok' &&
+          urlLocal127 === 'http://127.0.0.1:9494/mcp/tok' &&
+          urlLocalhost === 'http://localhost:9494/mcp/tok' &&
+          urlRemoteHttp === '' &&
+          customFb1 === 'Beta v1' &&
+          customFb2 === 'Gamma v1' &&
+          customFbNone === '' &&
+          receivedTelemetry.length === 1 &&
+          receivedTelemetry[0].totalTokens === 1500,
+        JSON.stringify({ urlHttps, urlLocal127, urlLocalhost, urlRemoteHttp, customFb1, customFb2, customFbNone, receivedTelemetry })
       );
     }
   }

@@ -42,8 +42,8 @@ fn tool_images_are_extracted_for_the_page() {
 
 #[test]
 fn write_tools_list_and_xml_formatter_work() {
-    assert!(WRITE_TOOLS.contains(&"edit_file"));
-    assert!(!WRITE_TOOLS.contains(&"read_file"));
+    assert!(crate::tools::is_side_effect_tool("edit_file"));
+    assert!(!crate::tools::is_side_effect_tool("read_file"));
     let xml = format_tool_results_xml(&[json!({
         "ok": true,
         "tool": "read_file",
@@ -1480,7 +1480,7 @@ async fn ws_reader_preserves_fragmented_message_across_interleaved_ping() {
 #[test]
 fn write_classification_strict_retry_and_write_routing_guard_side_effects() {
     for tool in ["virtual_mouse", "fetch_url", "manage_worktree", "plan_manage", "request_access"] {
-        assert!(WRITE_TOOLS.contains(&tool), "expected {tool} in WRITE_TOOLS");
+        assert!(crate::tools::is_side_effect_tool(tool), "expected {tool} to be classified as side-effecting");
     }
     assert!(should_retry_mcp_error("read_file", "HTTP 503 Service Unavailable"));
     assert!(should_retry_mcp_error("read_file", "request timed out"));
@@ -1575,4 +1575,51 @@ async fn per_tab_session_settings_active_account_prefix_and_plan_updated_at_ms()
     let summary = store.summary_json();
     assert!(summary["updatedAtMs"].as_u64().unwrap_or(0) > 0);
     assert!(!summary["updatedAt"].as_str().unwrap_or("").is_empty());
+}
+
+#[test]
+fn s2_d4_canonical_tool_classification_is_exhaustive_and_backend_mode_gate_enforced() {
+    use std::collections::HashSet;
+    let pure: HashSet<&str> = crate::tools::PURE_READ_TOOLS.iter().copied().collect();
+    let effects: HashSet<&str> = crate::tools::SIDE_EFFECT_TOOLS.iter().copied().collect();
+    // Disjointness: no tool can be both pure-read and side-effecting
+    let overlap: Vec<&&str> = pure.intersection(&effects).collect();
+    assert!(overlap.is_empty(), "Tools in both PURE_READ_TOOLS and SIDE_EFFECT_TOOLS: {overlap:?}");
+
+    // Exhaustiveness: every tool exposed by tool_definitions must be explicitly classified
+    let defs = crate::tools::tool_definitions(true, false, true, "standard");
+    for d in &defs {
+        let name = d["name"].as_str().unwrap_or("");
+        assert!(
+            pure.contains(name) || effects.contains(name),
+            "Unclassified server tool '{name}' must be added to PURE_READ_TOOLS or SIDE_EFFECT_TOOLS"
+        );
+    }
+
+    // Fail-closed: unknown tool name is treated as side-effecting
+    assert!(crate::tools::is_side_effect_tool("unknown_future_tool"));
+    assert!(!crate::tools::is_side_effect_tool("read_file"));
+    assert!(crate::tools::is_side_effect_tool("virtual_mouse"));
+    assert!(crate::tools::is_side_effect_tool("fetch_url"));
+    assert!(crate::tools::is_side_effect_tool("plan_manage"));
+    assert!(crate::tools::is_side_effect_tool("request_access"));
+    assert!(crate::tools::is_side_effect_tool("manage_worktree"));
+
+    // Backend mode gate enforcement (S2)
+    assert!(check_backend_mode_gate("auto", "write_file", false).is_ok());
+    assert!(check_backend_mode_gate("read_auto", "read_file", false).is_ok());
+    assert!(check_backend_mode_gate("read_auto", "write_file", false).is_err());
+    assert!(check_backend_mode_gate("read_auto", "virtual_mouse", false).is_err());
+    assert!(check_backend_mode_gate("read_auto", "fetch_url", false).is_err());
+    assert!(check_backend_mode_gate("read_auto", "write_file", true).is_ok());
+    assert!(check_backend_mode_gate("manual", "read_file", false).is_err());
+    assert!(check_backend_mode_gate("manual", "read_file", true).is_ok());
+
+    // S7: Windows CDP approver is opt-in by default and uses an absolute PowerShell path
+    assert!(!AiStudioPrefs::default().auto_approve_cdp_prompt);
+    let ps_exe = windows_powershell_exe();
+    assert!(
+        ps_exe.to_ascii_lowercase().ends_with(r"\system32\windowspowershell\v1.0\powershell.exe"),
+        "Expected absolute System32 PowerShell path, got: {ps_exe}"
+    );
 }

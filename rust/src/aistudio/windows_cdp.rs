@@ -152,6 +152,15 @@ impl Drop for CdpApproverGuard {
 #[cfg(not(target_os = "windows"))]
 pub(super) struct CdpApproverGuard;
 
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn windows_powershell_exe() -> String {
+    let sys_root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| r"C:\Windows".to_string());
+    let root = sys_root.trim_end_matches(['\\', '/']);
+    format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
 #[cfg(target_os = "windows")]
 pub(super) fn spawn_cdp_prompt_auto_approver(browser_hint: &str) -> Option<CdpApproverGuard> {
     use std::io::Read;
@@ -164,7 +173,7 @@ pub(super) fn spawn_cdp_prompt_auto_approver(browser_hint: &str) -> Option<CdpAp
         utf16.extend_from_slice(&u.to_le_bytes());
     }
     let encoded = base64_encode(&utf16);
-    let mut spawned = match StdCommand::new("powershell.exe")
+    let mut spawned = match StdCommand::new(windows_powershell_exe())
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -359,7 +368,7 @@ pub fn discover_open_browser_windows(endpoints: &[CdpEndpoint]) -> Vec<OpenBrows
         utf16.extend_from_slice(&u.to_le_bytes());
     }
     let encoded = base64_encode(&utf16);
-    let Ok(out) = StdCommand::new("powershell.exe")
+    let Ok(out) = StdCommand::new(windows_powershell_exe())
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -468,7 +477,7 @@ pub fn focus_browser_window_blocking(hwnd: Option<u64>, pid: Option<u32>, browse
         utf16.extend_from_slice(&u.to_le_bytes());
     }
     let encoded = base64_encode(&utf16);
-    let out = StdCommand::new("powershell.exe")
+    let out = StdCommand::new(windows_powershell_exe())
         .args([
             "-NoProfile",
             "-NonInteractive",
