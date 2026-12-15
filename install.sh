@@ -182,17 +182,27 @@ fi
 if [ "$OS" = "linux" ]; then
   APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
   mkdir -p "$APP_DIR"
+  DESKTOP_ICON="utilities-terminal"
+  if [ -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps/rebound-mcp.png" ]; then
+    DESKTOP_ICON="rebound-mcp"
+  fi
   cat > "${APP_DIR}/rebound-mcp.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=rebound-mcp
-Comment=Connect local project folders to web AI clients via MCP
+Comment=Connect local project folders to web and desktop AI clients via MCP
 Exec="${INSTALL_DIR}/rebound-mcp"
-Icon=rebound-mcp
+Icon=${DESKTOP_ICON}
 StartupWMClass=rebound-mcp
 Terminal=false
 Categories=Development;Utility;
 EOF
+fi
+
+# Verify shared libraries on Linux (GTK3 / WebKitGTK 4.1) before claiming success
+MISSING_LIBS=""
+if [ "$OS" = "linux" ] && command -v ldd >/dev/null 2>&1; then
+  MISSING_LIBS="$(ldd "${INSTALL_DIR}/rebound-mcp" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ' | sed 's/ *$//')"
 fi
 
 # Environment detection report (works with or without Docker)
@@ -200,20 +210,43 @@ HAS_DOCKER=0
 HAS_PODMAN=0
 HAS_NERDCTL=0
 HAS_BWRAP=0
+BWRAP_READY=0
 HAS_TAILSCALE=0
 command -v docker >/dev/null 2>&1 && HAS_DOCKER=1
 command -v podman >/dev/null 2>&1 && HAS_PODMAN=1
 command -v nerdctl >/dev/null 2>&1 && HAS_NERDCTL=1
-command -v bwrap >/dev/null 2>&1 && HAS_BWRAP=1
+if command -v bwrap >/dev/null 2>&1; then
+  HAS_BWRAP=1
+  if bwrap --ro-bind / / true >/dev/null 2>&1; then
+    BWRAP_READY=1
+  fi
+fi
 command -v tailscale >/dev/null 2>&1 && HAS_TAILSCALE=1
 
 echo ""
 msg "Installed rebound-mcp to ${INSTALL_DIR}/rebound-mcp" "rebound-mcp installe dans ${INSTALL_DIR}/rebound-mcp"
+if [ -n "$MISSING_LIBS" ]; then
+  echo ""
+  msg \
+    "  [WARN] Missing Linux runtime libraries (${MISSING_LIBS}). Install them before running rebound-mcp:" \
+    "  [ATTENTION] Bibliotheques Linux manquantes (${MISSING_LIBS}). Installe-les avant de lancer rebound-mcp :"
+  echo "    Debian/Ubuntu: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0"
+  echo "    Fedora:        sudo dnf install -y webkit2gtk4.1 gtk3"
+  echo "    Arch:          sudo pacman -S webkit2gtk-4.1 gtk3"
+fi
 msg "Detected runtimes on this machine:" "Moteurs detectes sur cette machine :"
 [ "$HAS_DOCKER" = "1" ]    && echo "  [OK] Docker (Docker / OrbStack / Colima)"
 [ "$HAS_PODMAN" = "1" ]    && echo "  [OK] Podman"
 [ "$HAS_NERDCTL" = "1" ]   && echo "  [OK] nerdctl (Rancher Desktop / Lima)"
-[ "$HAS_BWRAP" = "1" ]     && echo "  [OK] bubblewrap (lightweight Linux sandbox, no Docker)"
+if [ "$HAS_BWRAP" = "1" ]; then
+  if [ "$BWRAP_READY" = "1" ]; then
+    echo "  [OK] bubblewrap (lightweight Linux sandbox, ready)"
+  else
+    msg \
+      "  [WARN] bubblewrap installed, but user namespaces are restricted on this host (Direct mode works without it)." \
+      "  [ATTENTION] bubblewrap est installe, mais les user namespaces sont restreints sur cet hote (le mode direct fonctionne sans)."
+  fi
+fi
 [ "$HAS_TAILSCALE" = "1" ] && echo "  [OK] Tailscale Funnel"
 if [ "$HAS_DOCKER" = "0" ] && [ "$HAS_PODMAN" = "0" ] && [ "$HAS_NERDCTL" = "0" ] && [ "$HAS_BWRAP" = "0" ]; then
   msg \

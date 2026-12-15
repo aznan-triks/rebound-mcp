@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.39.1';
+  const BRIDGE_VERSION = '3.40.0';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -1252,14 +1252,14 @@
       toolCount: bundle.toolCount,
     };
 
-    if (silent && openedPanel) {
+    if ((silent || verified) && openedPanel) {
       await new Promise(r => setTimeout(r, 120));
       const closeBtn = document.querySelector(
-        'mat-dialog-container button[aria-label*="Close" i], mat-dialog-container button[aria-label*="Fermer" i], ms-system-instructions button[aria-label*="Close" i], ms-system-instructions button[aria-label*="Collapse" i]'
+        'mat-dialog-container button[aria-label*="Close" i], mat-dialog-container button[aria-label*="Fermer" i], ms-system-instructions button[aria-label*="Close" i], ms-system-instructions button[aria-label*="Collapse" i], .cdk-overlay-pane button[aria-label*="Close" i], .cdk-overlay-pane button[aria-label*="Fermer" i]'
       );
       if (closeBtn && isVisible(closeBtn)) {
         await clickAiElement(closeBtn);
-      } else if (ta.closest('mat-dialog-container')) {
+      } else {
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
       }
     }
@@ -2472,6 +2472,16 @@
     return makeRes(false, '', `Unknown AI Studio meta-tool: ${tool}`);
   }
 
+  function hasActiveWebTools() {
+    try {
+      const st = getLiveAiStudioStateMeta(0);
+      const tools = st && st.tools;
+      return Boolean(tools && (tools.googleSearch || tools.urlContext || tools.googleMaps));
+    } catch {
+      return false;
+    }
+  }
+
   async function executeAndReply(calls, turnId, turnSig, userApproved = false) {
     if (!isOwnerActive() || executing) return;
     const myExecSeq = ++execSeq;
@@ -2521,6 +2531,7 @@
           calls: mcpCalls,
           turnId,
           userApproved: Boolean(userApproved),
+          webToolsActive: hasActiveWebTools(),
           compactResults: !hasMetaCalls && !hasNativeWidgets,
         });
       }
@@ -3076,14 +3087,16 @@
     }
 
     const mode = bridgeState.settings.mode || 'full_auto';
+    const webToolsActive = hasActiveWebTools();
+    const effectiveMode = (webToolsActive && mode !== 'manual') ? 'read_auto' : mode;
     const maxTurns = getTurnCap(); // 0 = unlimited
     const turnLimitHit = maxTurns > 0 && consecutiveAutoTurns >= maxTurns;
     const hasWrite = calls.some(c => c.isWrite);
 
     if (
       turnLimitHit &&
-      mode !== 'manual' &&
-      !(mode === 'read_auto' && hasWrite) &&
+      effectiveMode !== 'manual' &&
+      !(effectiveMode === 'read_auto' && hasWrite) &&
       !turnLimitWrapUpSent &&
       typeof P.buildTurnLimitWrapUpNotice === 'function'
     ) {
@@ -3115,7 +3128,7 @@
       }
     }
 
-    if (mode === 'manual' || (mode === 'read_auto' && hasWrite) || turnLimitHit) {
+    if (effectiveMode === 'manual' || (effectiveMode === 'read_auto' && hasWrite) || turnLimitHit) {
       pendingManual = {
         calls,
         turnId: `${lastIdx}-${P.fnv1aHex(txt)}`,
@@ -3124,7 +3137,9 @@
         maxTurns,
         reason: turnLimitHit
           ? `Turn limit reached (${maxTurns}/${maxTurns}) — session complete, wrap up for next session`
-          : (mode === 'read_auto' ? 'Write tool requires approval' : 'Manual approval mode'),
+          : (webToolsActive && mode !== 'read_auto' && mode !== 'manual'
+            ? 'Web tool active (Search/URL Context/Maps) — write tool requires approval'
+            : (effectiveMode === 'read_auto' ? 'Write tool requires approval' : 'Manual approval mode')),
       };
       lastProcessedTurnEl = lastTurn;
       lastProcessedRaw = rawText;
@@ -3434,9 +3449,11 @@
 
   function renderPill() {
     const connectedProjects = bridgeState.projects.filter(p => p.enabled && p.connected);
+    const selectedProjects = getSelectedProjects(connectedProjects);
+    const displayProjs = selectedProjects.length ? selectedProjects : connectedProjects;
     const targetConfig = getTargetInstructionConfig();
     const instStatus = getInstructionStatus(targetConfig);
-    const shortNames = connectedProjects.map(p => p.name).slice(0, 2).join(' + ') + (connectedProjects.length > 2 ? ' (+' + (connectedProjects.length - 2) + ')' : '');
+    const shortNames = displayProjs.map(p => p.name).slice(0, 2).join(' + ') + (displayProjs.length > 2 ? ' (+' + (displayProjs.length - 2) + ')' : '');
 
     // Pill
     const retryWaitSec = transientRetryState.nextAt > Date.now()
@@ -3472,7 +3489,7 @@
     const dot = document.createElement('span');
     dot.className = 'dot ' + dotCls;
     pill.append(dot);
-    const pillProjs = connectedProjects.length ? connectedProjects.slice(0, 3) : [null];
+    const pillProjs = displayProjs.length ? displayProjs.slice(0, 3) : [null];
     const pillIcos = document.createElement('span');
     pillIcos.className = 'pill-icos';
     for (const p of pillProjs) {

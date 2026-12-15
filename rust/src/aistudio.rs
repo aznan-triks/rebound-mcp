@@ -455,10 +455,15 @@ fn should_retry_mcp_error(tool_name: &str, err_msg: &str) -> bool {
         || low.contains("unknown session")
 }
 
-/// Backend enforcement of bridge execution mode (`auto` | `read_auto` | `manual`).
-/// Prevents any side-effect tool from running in `read_auto` or any tool in `manual`
-/// unless `user_approved` is explicitly set.
-fn check_backend_mode_gate(mode: &str, tool_name: &str, user_approved: bool) -> Result<(), String> {
+/// Backend enforcement of bridge execution mode (`auto` | `read_auto` | `manual`)
+/// and D-0006 web-tool safety guard (when Google Search / URL Context / Maps is active,
+/// side-effect tools require explicit user approval even in `auto` / `full_auto` mode).
+fn check_backend_mode_gate(
+    mode: &str,
+    tool_name: &str,
+    user_approved: bool,
+    web_tools_active: bool,
+) -> Result<(), String> {
     if user_approved {
         return Ok(());
     }
@@ -473,7 +478,36 @@ fn check_backend_mode_gate(mode: &str, tool_name: &str, user_approved: bool) -> 
             "Blocked by backend mode 'read_auto': side-effect tool '{tool_name}' requires explicit user approval"
         ));
     }
+    if web_tools_active && crate::tools::is_side_effect_tool(tool_name) {
+        return Err(format!(
+            "Blocked by web-tool safety guard: side-effect tool '{tool_name}' requires explicit user approval while Search/URL Context/Maps is active"
+        ));
+    }
     Ok(())
+}
+
+/// Resolves the OS default Downloads directory for CDP `Browser.setDownloadBehavior`
+/// so multi-file downloads are automatically allowed without blocking browser prompts.
+fn default_downloads_dir() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let p = PathBuf::from(profile).join("Downloads");
+            if p.is_dir() {
+                return p.to_string_lossy().to_string();
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let p = PathBuf::from(home).join("Downloads");
+            if p.is_dir() {
+                return p.to_string_lossy().to_string();
+            }
+        }
+    }
+    std::env::temp_dir().to_string_lossy().to_string()
 }
 
 fn loopback_url(port: u16, path: &str) -> String {
@@ -2233,6 +2267,11 @@ async fn execute_calls_concurrent(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    let web_tools_active = msg
+        .get("webToolsActive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
     let all_read_only = calls.len() > 1
         && calls.iter().all(|c| {
             let valid = c["valid"].as_bool().unwrap_or(false);
@@ -2273,7 +2312,9 @@ async fn execute_calls_concurrent(
                 ));
                 continue;
             }
-            if let Err(gate_err) = check_backend_mode_gate(&effective_mode, &tool, user_approved) {
+            if let Err(gate_err) =
+                check_backend_mode_gate(&effective_mode, &tool, user_approved, web_tools_active)
+            {
                 slots[idx] = Some((
                     json!({
                         "ok": false,
@@ -4062,8 +4103,21 @@ async fn run_cdp_bridge_loop(
         }
     }
 
-    // Always enable live discovery of new or navigated AI Studio / Gemini Web tabs so multiple concurrent tabs attach automatically
+    // Always enable live discovery of new or navigated AI Studio / Gemini Web tabs so multiple concurrent tabs attach automatically,
+    // and allow automatic multi-file downloads at browser level so downloads never stall on Chromium's confirmation prompt.
     {
+        let dl_id = next_id();
+        let _ = ws_tx
+            .send_text(&json!({
+                "id": dl_id,
+                "method": "Browser.setDownloadBehavior",
+                "params": {
+                    "behavior": "allow",
+                    "downloadPath": default_downloads_dir(),
+                    "eventsEnabled": false
+                }
+            }).to_string())
+            .await;
         let disc_id = next_id();
         let _ = ws_tx
             .send_text(&json!({ "id": disc_id, "method": "Target.setDiscoverTargets", "params": { "discover": true } }).to_string())
@@ -4701,6 +4755,7 @@ async fn run_cdp_bridge_loop(
                                         let down2_id = next_id();
                                         let up2_id = next_id();
                                         let eval_id = next_id();
+                                        let browser_hint = ep.browser.clone();
                                         tokio::spawn(async move {
                                             if show_cursor {
                                                 if let (Some(cx), Some(cy)) = (sx, sy) {
@@ -4710,6 +4765,7 @@ async fn run_cdp_bridge_loop(
                                                         "aistudio",
                                                         true,
                                                         button == "right",
+                                                        Some(browser_hint.as_str()),
                                                     );
                                                 }
                                             }
@@ -4783,10 +4839,11 @@ async fn run_cdp_bridge_loop(
                                         let tx = out_tx.clone();
                                         let move_id = next_id();
                                         let eval_id = next_id();
+                                        let browser_hint = ep.browser.clone();
                                         tokio::spawn(async move {
                                             if show_cursor {
                                                 if let (Some(cx), Some(cy)) = (sx, sy) {
-                                                    crate::virtual_mouse::animate_overlay_at(cx, cy, "aistudio", false, false);
+                                                    crate::virtual_mouse::animate_overlay_at(cx, cy, "aistudio", false, false, Some(browser_hint.as_str()));
                                                 }
                                             }
                                             let mv = json!({
@@ -4822,10 +4879,11 @@ async fn run_cdp_bridge_loop(
                                         let tx = out_tx.clone();
                                         let wheel_id = next_id();
                                         let eval_id = next_id();
+                                        let browser_hint = ep.browser.clone();
                                         tokio::spawn(async move {
                                             if show_cursor {
                                                 if let (Some(cx), Some(cy)) = (sx, sy) {
-                                                    crate::virtual_mouse::animate_overlay_at(cx, cy, "aistudio", false, false);
+                                                    crate::virtual_mouse::animate_overlay_at(cx, cy, "aistudio", false, false, Some(browser_hint.as_str()));
                                                 }
                                             }
                                             let wheel = json!({

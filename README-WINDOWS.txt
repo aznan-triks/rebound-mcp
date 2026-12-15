@@ -1,10 +1,10 @@
-rebound-mcp -- WINDOWS QUICK GUIDE (v3.22.0)
+rebound-mcp -- WINDOWS QUICK GUIDE (v3.40.0)
 ============================================
 
 What rebound-mcp does
 ---------------------
-Connects local folders to web and desktop AIs (Claude, Gemini Web, Google AI Studio,
-ChatGPT, Mistral Le Chat, Cursor, VS Code...) with a live Studio and 1-click Undo.
+Connects local folders to any web or desktop AI (Claude, Grok, ChatGPT, Mistral Le Chat,
+Perplexity, Gemini Web, Google AI Studio, Cursor, VS Code, Codex...) with a live Studio and 1-click Undo.
 - Direct mode (no Docker): works on any Windows 10/11 64-bit PC (read, write, Git,
   images/audio/video/PDF, allowlisted tasks, external MCPs; host shell off by default).
 - Sandbox mode (optional): isolated Linux shell blocked from your PC and LAN via Docker,
@@ -14,7 +14,7 @@ Start in 3 minutes
 ------------------
 1. Standalone app (fastest): download `rebound-mcp-windows-x64.exe` from GitHub Releases
    and double-click it. The built-in 4-step Setup Guide opens automatically (replayable
-   anytime via "Guide" in the top bar).
+   anytime via "Settings -> Guide" or Ctrl+K).
 2. OR Guided installer: extract the zip and run `INSTALLER.cmd` (bilingual EN/FR, SHA-256
    verified, custom install/config folder; `INSTALLER.cmd -Verifier` runs read-only checks).
 3. OR With an AI agent (Claude Code, Codex, Gemini CLI, Cursor): point it to `LLM-GUIDE.md`
@@ -22,7 +22,7 @@ Start in 3 minutes
 
 Connect your AI
 ---------------
-A. Standard MCP connector (Claude.ai, Gemini Web, ChatGPT, Cursor, VS Code...)
+A. Standard MCP connector (Claude.ai, Grok, ChatGPT, Gemini Web, Le Chat, Cursor, VS Code...)
    1. In the "Projects" tab, start your folder and wait for the green tunnel pill:
       - Cloudflare: zero account (new URL on each restart).
       - Tailscale Funnel: free account, permanent URL per project (first DNS setup: up to 10 min).

@@ -1,10 +1,10 @@
-rebound-mcp — GUIDE WINDOWS RAPIDE (v3.22.0)
+rebound-mcp — GUIDE WINDOWS RAPIDE (v3.40.0)
 ============================================
 
 Ce que fait rebound-mcp
 -----------------------
-Relie tes dossiers locaux à tes IA web ou bureau (Claude, Gemini Web, Google AI Studio,
-ChatGPT, Mistral Le Chat, Cursor, VS Code…) avec Studio temps réel et annulation en 1 clic.
+Relie tes dossiers locaux à n'importe quelle IA web ou bureau (Claude, Grok, ChatGPT,
+Mistral Le Chat, Perplexity, Gemini Web, Google AI Studio, Cursor, VS Code, Codex…) avec Studio temps réel et annulation en 1 clic.
 - Mode direct (sans Docker) : fonctionne sur tout PC Windows 10/11 64 bits (lecture, écriture,
   Git, images/audio/vidéo/PDF, tâches autorisées, MCP externes ; shell local coupé par défaut).
 - Mode bac à sable (facultatif) : shell Linux isolé du PC et du réseau local via Docker, Podman,
@@ -14,7 +14,7 @@ Démarrer en 3 minutes
 ---------------------
 1. Application autonome (le plus simple) : télécharge `rebound-mcp-windows-x64.exe` depuis les
    GitHub Releases et double-clique dessus. Le Guide intégré en 4 étapes s'ouvre tout seul
-   (rejouable via « Guide » en haut à droite).
+   (rejouable via « Réglages → Guide » ou Ctrl+K).
 2. OU Installateur guidé : extrais le zip et lance `INSTALLER.cmd` (bilingue FR/EN, vérifie
    SHA-256, choisit le dossier d'install/config ; `INSTALLER.cmd -Verifier` fait un diagnostic seul).
 3. OU Via une IA (Claude Code, Codex, Gemini CLI, Cursor) : montre-lui `LLM-GUIDE.md` et
@@ -22,7 +22,7 @@ Démarrer en 3 minutes
 
 Brancher ton IA
 ---------------
-A. Connecteur MCP classique (Claude.ai, Gemini Web, ChatGPT, Cursor, VS Code…)
+A. Connecteur MCP classique (Claude.ai, Grok, ChatGPT, Gemini Web, Le Chat, Cursor, VS Code…)
    1. Dans l'onglet « Projets », démarre ton dossier et attends le voyant tunnel vert :
       - Cloudflare : zéro compte (lien renouvelé à chaque lancement).
       - Tailscale Funnel : compte gratuit, lien fixe permanent par projet (1re propagation : jusqu'à 10 min).

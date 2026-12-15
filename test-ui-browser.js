@@ -879,6 +879,39 @@ function killProc(p) {
       JSON.stringify({ settingsRes, settingsCatsRes, modalsRes })
     );
 
+    // 6b. 4-Step Setup Guide opens visibly (opacity=1 even when unfocused), walks all 4 steps & shows Tailscale guidance
+    const guideRes = await cdp.evalJson(`(async () => {
+      document.querySelector('[data-onglet="reglages"]')?.click();
+      await new Promise(r => setTimeout(r, 120));
+      document.querySelector('#btn-nav-guide')?.click();
+      await new Promise(r => setTimeout(r, 250));
+      const modal = document.querySelector('#modal-guide');
+      const opened = modal?.hidden === false;
+      const opacity = modal ? Number(getComputedStyle(modal).opacity) : 0;
+      document.querySelector('[data-guide-step="2"]')?.click();
+      await new Promise(r => setTimeout(r, 120));
+      document.querySelector('[data-guide-tunnel="funnel"]')?.click();
+      await new Promise(r => setTimeout(r, 120));
+      const tsVisible = document.querySelector('#guide-ts-opts')?.hidden === false;
+      document.querySelector('[data-guide-step="3"]')?.click();
+      await new Promise(r => setTimeout(r, 120));
+      const step4Visible = document.querySelector('[data-guide-page="3"]')?.hidden === false;
+      document.querySelector('#guide-fermer')?.click();
+      await new Promise(r => setTimeout(r, 100));
+      return {
+        opened,
+        opacity,
+        tsVisible,
+        step4Visible,
+        closed: modal?.hidden === true,
+      };
+    })()`);
+    ok(
+      '6b. 4-Step Setup Guide renders visibly (opacity=1), navigates steps, shows Tailscale checklist, and closes cleanly',
+      guideRes.opened && guideRes.opacity >= 0.99 && guideRes.tsVisible && guideRes.step4Visible && guideRes.closed,
+      JSON.stringify(guideRes)
+    );
+
     // 7. Zero uncaught exceptions, console errors, or failed HTTP requests
     ok(
       '7. Zero uncaught JS exceptions, console errors, or failed local HTTP requests across entire session',

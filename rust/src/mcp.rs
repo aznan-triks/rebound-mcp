@@ -114,17 +114,38 @@ fn readable_client_name(raw: &str) -> String {
     if low.contains("chatgpt") || low.contains("openai") {
         return "ChatGPT".to_string();
     }
+    if low.contains("grok") || low.contains("xai") || low.contains("x.ai") {
+        return "Grok".to_string();
+    }
+    if low.contains("mistral") || low.contains("le chat") || low.contains("lechat") {
+        return "Le Chat".to_string();
+    }
+    if low.contains("perplexity") {
+        return "Perplexity".to_string();
+    }
     if low.contains("codex") {
         return "Codex".to_string();
     }
     if low.contains("cursor") {
         return "Cursor".to_string();
     }
+    if low.contains("vscode") || low.contains("vs code") || low.contains("visual studio code") {
+        return "VS Code".to_string();
+    }
     if low.contains("windsurf") || low.contains("codeium") {
         return "Windsurf".to_string();
     }
     if low.contains("cline") {
         return "Cline".to_string();
+    }
+    if low.contains("roo") {
+        return "Roo Code".to_string();
+    }
+    if low.contains("opencode") {
+        return "OpenCode".to_string();
+    }
+    if low.contains("zed") {
+        return "Zed".to_string();
     }
     if low.contains("copilot") {
         return "Copilot".to_string();

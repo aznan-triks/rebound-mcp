@@ -618,10 +618,12 @@ async function handleMessage(msg, sender) {
         const calls = Array.isArray(msg.calls) ? msg.calls : [];
         const turnId = String(msg.turnId || Date.now());
         const userApproved = Boolean(msg.userApproved);
+        const webToolsActive = Boolean(msg.webToolsActive);
         const { projects, settings: storedSettings } = await loadStore();
         const sessionPatch = tabSessionSettings.get(tabKey);
         const settings = sessionPatch ? Object.assign({}, storedSettings, sessionPatch) : storedSettings;
-        const effectiveMode = String(settings.mode || 'auto').trim();
+        const rawMode = String(settings.mode || 'auto').trim();
+        const effectiveMode = (webToolsActive && rawMode !== 'manual') ? 'read_auto' : rawMode;
         const allReadOnly = calls.every(c => c.valid && !ReboundProtocol.isWriteTool(c.tool));
 
         const execOne = async (call, idx) => {
@@ -647,13 +649,16 @@ async function handleMessage(msg, sender) {
               };
             }
             if (effectiveMode === 'read_auto' && ReboundProtocol.isWriteTool(call.tool)) {
+              const reason = (webToolsActive && rawMode !== 'read_auto')
+                ? `Blocked by web-tool safety guard: side-effect tool '${call.tool}' requires explicit user approval while Search/URL Context/Maps is active`
+                : `Blocked by backend mode 'read_auto': side-effect tool '${call.tool}' requires explicit user approval`;
               return {
                 ok: false,
                 tool: call.tool,
                 project: call.project || '',
                 ms: 0,
                 text: '',
-                error: `Blocked by backend mode 'read_auto': side-effect tool '${call.tool}' requires explicit user approval`,
+                error: reason,
               };
             }
           }
@@ -945,9 +950,34 @@ if (chrome.alarms && chrome.alarms.onAlarm) {
   });
 }
 
+const AUTO_MULTI_DOWNLOAD_PATTERNS = [
+  'https://aistudio.google.com/*',
+  'https://gemini.google.com/*',
+  'https://claude.ai/*',
+  'https://chatgpt.com/*',
+  'https://grok.com/*',
+  'https://chat.mistral.ai/*',
+  'https://www.perplexity.ai/*',
+  'http://127.0.0.1/*',
+  'http://localhost/*',
+];
+
+function ensureAutoMultiDownloadsAllowed() {
+  try {
+    const cs = typeof chrome !== 'undefined' && chrome.contentSettings && chrome.contentSettings.automaticDownloads;
+    if (!cs || typeof cs.set !== 'function') return;
+    for (const primaryPattern of AUTO_MULTI_DOWNLOAD_PATTERNS) {
+      try {
+        cs.set({ primaryPattern, setting: 'allow' }, () => { void chrome.runtime?.lastError; });
+      } catch { /* ignore unsupported pattern */ }
+    }
+  } catch { /* ignore */ }
+}
+
 if (chrome.runtime && chrome.runtime.onInstalled) {
   chrome.runtime.onInstalled.addListener(() => {
     ensureAutoUpdateAlarm();
+    ensureAutoMultiDownloadsAllowed();
     reinjectSupportedTabs().catch(() => {});
   });
 }
@@ -955,12 +985,14 @@ if (chrome.runtime && chrome.runtime.onInstalled) {
 if (chrome.runtime && chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
     ensureAutoUpdateAlarm();
+    ensureAutoMultiDownloadsAllowed();
     checkForExtensionUpdate('').catch(() => {});
     reinjectSupportedTabs().catch(() => {});
   });
 }
 
 ensureAutoUpdateAlarm();
+ensureAutoMultiDownloadsAllowed();
 checkForExtensionUpdate('').catch(() => {});
 
 if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {

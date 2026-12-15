@@ -3,6 +3,24 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.40.0] - 2026-12-15 — Redesigned Integrate UI, Auto Multi-File Downloads, Web-Tool Guard & Low-Spec Perf
+
+### Added
+
+**Plain** :
+- **Automatic multi-file downloads**: Chromium's "Download multiple files?" confirmation prompt no longer blocks downloads in CDP sessions or supported web AI sites (AI Studio, Gemini, Claude, ChatGPT, Grok, Mistral Le Chat, Perplexity, and localhost).
+- **Web-tool safety guard (D-0006)**: when Google Search, URL Context, or Google Maps is enabled on Google AI Studio, side-effect tools automatically switch to confirmation mode (`Read Auto`) while keeping reads automatic.
+- **Faster file reading & searching (Desktop Commander-inspired)**: `read_file` now supports negative `offset` values (e.g. `offset: -50` to tail the last 50 lines of a log), and `search_files` adds `files_only: true` plus configurable `max_results` (`1..1000`).
+- **Redesigned Integrate tab & Setup Guide**: clean project switcher, hero MCP URL card with direct Web AI links, tabbed 1-client-at-a-time snippets (including **Claude Desktop / Antigravity / Cursor**, Claude Code CLI, Codex CLI, VS Code, Gemini CLI), collapsible AI Studio & Server sections, fixed widget theme selector, and a 30-second Tailscale checklist in Step 3 of the Setup Guide.
+- **Smoother UI on low-spec PCs (zero visual regression)**: CSS layout containment on high-churn feeds, background timer pausing when hidden, and automatic disabling of GPU-heavy `backdrop-filter` blurs/transitions in Reduced Motion mode.
+- **Real showcase visuals & streamlined README**: added real live-edit GIF/MP4 demos and Studio / Multi-Project / Integrate / Setup Guide screenshots directly to the README.
+
+**Technical** :
+- `rust/src/aistudio.rs`, `extensions/aistudio-bridge/{manifest.json,background.js,content.js}`, `rust/src/aistudio/tests.rs`, `test-aistudio-bridge.js`: sent CDP `Browser.setDownloadBehavior` (`behavior: "allow"`, OS Downloads dir via `default_downloads_dir()`), added `contentSettings` permission + `chrome.contentSettings.automaticDownloads.set` for AI/local hosts, and enforced `webToolsActive` in `check_backend_mode_gate` and `background.js`/`content.js`.
+- `rust/src/tools.rs`: added negative-offset tail slicing to `read_file` and `files_only` / `max_results` parameters to `search_files`.
+- `interface/modules/integrate.js`, `interface/app.css`, `interface/app.js`, `interface/index.html`, `interface/textes.json`: rebuilt the Integrate panel layout, fixed `#theme` lookup in the Widget Builder, added Tailscale 30s steps and Antigravity hints, added `contain: layout style` + reduced-motion blur stripping, and guarded `reflexionTic` with `!document.hidden`.
+- `scripts/capture-showcase.js`, `medias/showcase-*`, `README.md`, `publish.json`: captured real release-binary showcase media (PNG/GIF/MP4), rewrote `README.md` for fast scanning, and published all showcase assets.
+
 ## [3.39.2] - 2026-12-15 — Canonical Tool Side-Effect Gate, Scoped Auto-Allow & Configurable Model Fallback
 
 ### Fixed

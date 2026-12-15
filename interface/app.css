@@ -6641,6 +6641,74 @@ body.widget-compose .panneau { display: none !important; }
 
 /* Modular Integration Builder modal */
 .modal-integrer-lg { max-width: 920px; width: min(920px, calc(100vw - 20px)); max-height: 90dvh; overflow: auto; }
+.integrer-head-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  border-bottom: 1px solid var(--carte-bord);
+  padding-bottom: 8px;
+  margin-bottom: 4px;
+}
+.integrer-head-bar .integrer-cat-tabs {
+  border-bottom: 0;
+  padding-bottom: 0;
+  margin-bottom: 0;
+}
+.integrer-proj-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.integrer-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.integrer-hero {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--carte-bord));
+  background: color-mix(in srgb, var(--accent) 6%, var(--champ-fond));
+}
+.integrer-pre-url {
+  user-select: all;
+  white-space: nowrap;
+  overflow-x: auto;
+}
+.integrer-details {
+  border: 1px solid var(--carte-bord);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--champ-fond) 45%, transparent);
+  padding: 8px 10px;
+}
+.integrer-details-sum {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--texte);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.integrer-details-sum::-webkit-details-marker { display: none; }
+.integrer-details-sum::before {
+  content: '▸';
+  display: inline-block;
+  color: var(--doux);
+  transition: transform 0.12s ease;
+}
+.integrer-details[open] > .integrer-details-sum::before {
+  transform: rotate(90deg);
+}
+.integrer-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--carte-bord);
+}
 .integrer-cat-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; border-bottom: 1px solid var(--carte-bord); padding-bottom: 8px; }
 .integrer-cat-btn {
   padding: 6px 12px;
@@ -8396,4 +8464,57 @@ body.en-veille *,
 body.en-veille *::before,
 body.en-veille *::after {
   animation-play-state: paused !important;
+}
+/* Never trap one-shot modal/toast entrance animations at opacity:0 when unfocused */
+body.hors-focus .film-modal-fond,
+body.hors-focus .film-modal,
+body.hors-focus .palette-fond,
+body.hors-focus .palette-box,
+body.hors-focus .toast,
+body.en-veille .film-modal-fond,
+body.en-veille .film-modal,
+body.en-veille .palette-fond,
+body.en-veille .palette-box,
+body.en-veille .toast {
+  animation: none !important;
+  opacity: 1 !important;
+}
+
+/* Performance (low-spec / integrated GPU): isolate layout/style on high-churn containers with zero visual change,
+   and strip expensive backdrop-filter blur & transitions when Reduced Motion mode is active */
+.journal,
+#mcp-direct,
+.grille-projets {
+  contain: layout style;
+}
+body.animations-reduites .barre,
+body.animations-reduites .carte,
+body.animations-reduites .studio-barre,
+body.animations-reduites .studio-popover,
+body.animations-reduites .inst-menu-pop,
+body.animations-reduites .modale-fond,
+body.animations-reduites .palette-fond,
+body.animations-reduites .toast {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+body.animations-reduites *,
+body.animations-reduites *::before,
+body.animations-reduites *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .barre,
+  .carte,
+  .studio-barre,
+  .studio-popover,
+  .inst-menu-pop,
+  .modale-fond,
+  .palette-fond {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
 }

@@ -648,7 +648,7 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, allow_private_network: b
         tool_def_with_trust(name, description, input_schema, read_only_hint, destructive_hint, sandbox, &tm)
     };
     let all = vec![
-        def("read_file", "Read a UTF-8 text file from the project folder. Returns line-numbered content. For big files, pass offset (first line, 1-based) and limit (number of lines). Images (png, jpg, gif, webp), audio (mp3, wav, ogg, m4a, flac), video (mp4, webm, mov), and PDF files are returned as multimodal attachments.",
+        def("read_file", "Read a UTF-8 text file from the project folder. Returns line-numbered content. For big files, pass offset (1-based line number, or negative like -50 to read the last 50 lines) and limit (number of lines). Images (png, jpg, gif, webp), audio (mp3, wav, ogg, m4a, flac), video (mp4, webm, mov), and PDF files are returned as multimodal attachments.",
             json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"number"}},"required":["path"]}), true, false),
         def("read_files", "Read several text files at once.",
             json!({"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}}},"required":["paths"]}), true, false),
@@ -682,8 +682,8 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, allow_private_network: b
             json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}), true, false),
         def("list_directory", "List files and folders in a project directory.",
             json!({"type":"object","properties":{"path":{"type":"string"}}}), true, false),
-        def("search_files", "Search file contents for a text or regex query across the project.",
-            json!({"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"regex":{"type":"boolean"},"ignore_case":{"type":"boolean"}},"required":["query"]}), true, false),
+        def("search_files", "Search file contents for a text or regex query across the project. Pass files_only=true for fast matching file paths, or max_results (1..1000, default 200) to cap output.",
+            json!({"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"regex":{"type":"boolean"},"ignore_case":{"type":"boolean"},"files_only":{"type":"boolean"},"max_results":{"type":"number"}},"required":["query"]}), true, false),
         def("get_file_info", "Get size, type, and timestamps for a file or folder.",
             json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}), true, false),
         def("code_intel", "Semantic code intelligence via persistent Language Server Protocol (LSP) servers. Actions: status, diagnostics, definition, references, hover, symbols, workspace_symbols, restart. Positions (line, character) are 1-based.",
@@ -1801,18 +1801,18 @@ async fn execute_single_tool(
                 .with_context(|| format!("Failed to read {p}"))?;
             let lines: Vec<&str> = content.lines().collect();
             let total = lines.len();
-            let offset = args
-                .get("offset")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1)
-                .max(1) as usize;
+            let raw_offset = args.get("offset").and_then(|v| v.as_i64());
             let limit = args
                 .get("limit")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize)
                 .unwrap_or(total);
-            let start = (offset - 1).min(total);
-            let end = (start + limit).min(total);
+            let start = match raw_offset {
+                Some(n) if n < 0 => total.saturating_sub(n.unsigned_abs() as usize),
+                Some(n) => (n.max(1) as usize - 1).min(total),
+                None => 0,
+            };
+            let end = start.saturating_add(limit).min(total);
             let warn = read_rule_warning(&rules, &rel, &abs);
             let mut out = format!("File: {rel} ({total} lines");
             if start > 0 || end < total {
@@ -2621,6 +2621,12 @@ async fn execute_single_tool(
             let sub = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             let is_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
             let ignore_case = args.get("ignore_case").and_then(|v| v.as_bool()).unwrap_or(false);
+            let files_only = args.get("files_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let max_results = args
+                .get("max_results")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 1000))
+                .unwrap_or(200);
             let glob_opt = args
                 .get("glob")
                 .and_then(|v| v.as_str())
@@ -2657,7 +2663,7 @@ async fn execute_single_tool(
                 .build();
 
             for entry in walker {
-                if Instant::now() >= deadline || hits.len() >= 200 {
+                if Instant::now() >= deadline || hits.len() >= max_results {
                     break;
                 }
                 let Ok(ent) = entry else { continue };
@@ -2689,11 +2695,17 @@ async fn execute_single_tool(
                     continue;
                 }
                 let text = String::from_utf8_lossy(&bytes);
-                for (idx, line) in text.lines().enumerate() {
-                    if re.is_match(line) {
-                        hits.push(format!("{rel}:{}: {}", idx + 1, line.trim()));
-                        if hits.len() >= 200 {
-                            break;
+                if files_only {
+                    if text.lines().any(|line| re.is_match(line)) {
+                        hits.push(rel);
+                    }
+                } else {
+                    for (idx, line) in text.lines().enumerate() {
+                        if re.is_match(line) {
+                            hits.push(format!("{rel}:{}: {}", idx + 1, line.trim()));
+                            if hits.len() >= max_results {
+                                break;
+                            }
                         }
                     }
                 }
