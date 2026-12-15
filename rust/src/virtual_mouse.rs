@@ -141,10 +141,11 @@ mod win_impl {
     use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC};
     use windows::Win32::UI::WindowsAndMessaging::{
         ChildWindowFromPointEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows,
-        GetClassNameW, GetClientRect, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PeekMessageW, PostMessageW,
-        RegisterClassW, ShowWindow, TranslateMessage, UpdateLayeredWindow, CWP_SKIPDISABLED,
-        CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, MSG, PM_REMOVE, SW_HIDE, SW_SHOWNOACTIVATE,
+        GetAncestor, GetClassNameW, GetClientRect, GetWindow, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        PeekMessageW, PostMessageW, RegisterClassW, ShowWindow, TranslateMessage,
+        UpdateLayeredWindow, WindowFromPoint, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE,
+        CWP_SKIPTRANSPARENT, GA_ROOT, GW_OWNER, MSG, PM_REMOVE, SW_HIDE, SW_SHOWNOACTIVATE,
         ULW_ALPHA, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
         WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
         WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -156,7 +157,7 @@ mod win_impl {
     const OVERLAY_H: i32 = 128;
     const HOTSPOT_X: i32 = 40;
     const HOTSPOT_Y: i32 = 40;
-    const IDLE_HIDE_MS: u64 = 6500;
+    const IDLE_HIDE_MS: u64 = 2500;
     const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 
     #[derive(Debug, Clone)]
@@ -176,6 +177,13 @@ mod win_impl {
     }
 
     #[derive(Debug, Clone)]
+    pub enum OverlayTarget {
+        Any,
+        Hwnd(u64),
+        BrowserHint(String),
+    }
+
+    #[derive(Debug, Clone)]
     enum OverlayCmd {
         Move {
             x: i32,
@@ -183,8 +191,119 @@ mod win_impl {
             rgb: (u8, u8, u8),
             click_ripple: bool,
             right_click: bool,
+            target: OverlayTarget,
         },
         Hide,
+    }
+
+    fn process_matches_browser_hint(proc_name: &str, hint: &str) -> bool {
+        let p = proc_name.trim().to_ascii_lowercase();
+        let h = hint.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            return false;
+        }
+        if h.is_empty() || h == "auto" {
+            return matches!(
+                p.as_str(),
+                "chrome.exe" | "brave.exe" | "msedge.exe" | "vivaldi.exe" | "chromium.exe" | "opera.exe"
+            );
+        }
+        if h.contains("edge") {
+            return p.contains("msedge");
+        }
+        if h.contains("brave") {
+            return p.contains("brave");
+        }
+        if h.contains("vivaldi") {
+            return p.contains("vivaldi");
+        }
+        if h.contains("chromium") {
+            return p.contains("chromium") || p.contains("chrome");
+        }
+        if h.contains("chrome") {
+            return p.contains("chrome");
+        }
+        p.contains(&h)
+    }
+
+    fn lookup_pid_name(pid: u32, cache: &mut std::collections::HashMap<u32, String>) -> String {
+        if pid == 0 {
+            return String::new();
+        }
+        if let Some(name) = cache.get(&pid) {
+            return name.clone();
+        }
+        let mut sys = System::new();
+        sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
+        let name = sys
+            .process(Pid::from_u32(pid))
+            .map(|p| p.name().to_string_lossy().to_string())
+            .unwrap_or_default();
+        if cache.len() > 128 {
+            cache.clear();
+        }
+        cache.insert(pid, name.clone());
+        name
+    }
+
+    /// Returns true only when `(x, y)` is visibly uncovered on the intended target window/browser.
+    /// Because the overlay uses `WS_EX_TRANSPARENT`, `WindowFromPoint` hits the real window beneath it.
+    fn is_point_visible_on_target(
+        x: i32,
+        y: i32,
+        target: &OverlayTarget,
+        overlay_hwnd: HWND,
+        pid_cache: &mut std::collections::HashMap<u32, String>,
+    ) -> bool {
+        match target {
+            OverlayTarget::Any => true,
+            OverlayTarget::Hwnd(raw) => {
+                if *raw == 0 {
+                    return false;
+                }
+                let target_hwnd = HWND(*raw as *mut core::ffi::c_void);
+                unsafe {
+                    if !IsWindow(Some(target_hwnd)).as_bool()
+                        || !IsWindowVisible(target_hwnd).as_bool()
+                        || IsIconic(target_hwnd).as_bool()
+                    {
+                        return false;
+                    }
+                    let hit = WindowFromPoint(POINT { x, y });
+                    if hit.0.is_null() || hit == overlay_hwnd {
+                        return false;
+                    }
+                    let root = GetAncestor(hit, GA_ROOT);
+                    if root == target_hwnd {
+                        return true;
+                    }
+                    if let Ok(owner) = GetWindow(root, GW_OWNER) {
+                        if owner == target_hwnd {
+                            return true;
+                        }
+                    }
+                    false
+                }
+            }
+            OverlayTarget::BrowserHint(hint) => unsafe {
+                let hit = WindowFromPoint(POINT { x, y });
+                if hit.0.is_null() || hit == overlay_hwnd {
+                    return false;
+                }
+                let root = GetAncestor(hit, GA_ROOT);
+                if root.0.is_null()
+                    || root == overlay_hwnd
+                    || !IsWindowVisible(root).as_bool()
+                    || IsIconic(root).as_bool()
+                {
+                    return false;
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(root, Some(&mut pid));
+                let proc_name = lookup_pid_name(pid, pid_cache);
+                process_matches_browser_hint(&proc_name, hint)
+            },
+        }
     }
 
     fn overlay_sender() -> Option<&'static Mutex<Sender<OverlayCmd>>> {
@@ -205,7 +324,14 @@ mod win_impl {
         .as_ref()
     }
 
-    pub fn send_overlay_move(x: i32, y: i32, session_id: &str, click_ripple: bool, right_click: bool) {
+    pub fn send_overlay_move(
+        x: i32,
+        y: i32,
+        session_id: &str,
+        click_ripple: bool,
+        right_click: bool,
+        target: OverlayTarget,
+    ) {
         let rgb = session_cursor_rgb(session_id);
         if let Ok(mut s) = cursor_snapshot().lock() {
             s.visible = true;
@@ -231,6 +357,7 @@ mod win_impl {
                     rgb,
                     click_ripple,
                     right_click,
+                    target,
                 });
             }
         }
@@ -584,6 +711,8 @@ mod win_impl {
         let mut visible = false;
         let mut cur_x: f32 = 160.0;
         let mut cur_y: f32 = 160.0;
+        let mut cur_target = OverlayTarget::Any;
+        let mut pid_cache: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
         let mut last_activity = Instant::now();
 
         loop {
@@ -608,7 +737,23 @@ mod win_impl {
                     rgb,
                     click_ripple,
                     right_click,
+                    target,
                 }) => {
+                    cur_target = target;
+                    if !is_point_visible_on_target(x, y, &cur_target, hwnd, &mut pid_cache) {
+                        if visible {
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                            }
+                            visible = false;
+                        }
+                        cur_x = x as f32;
+                        cur_y = y as f32;
+                        if let Ok(mut s) = cursor_snapshot().lock() {
+                            s.visible = false;
+                        }
+                        continue;
+                    }
                     let start_x = if visible { cur_x } else { (x - 42) as f32 };
                     let start_y = if visible { cur_y } else { (y - 24) as f32 };
                     let dst_x = x as f32;
@@ -623,12 +768,17 @@ mod win_impl {
                     // Smooth 10-step ease-out glide (~140 ms total)
                     let dist = ((dst_x - start_x).powi(2) + (dst_y - start_y).powi(2)).sqrt();
                     let steps = if dist > 12.0 { 10 } else { 1 };
+                    let mut occluded_mid_anim = false;
                     for step in 1..=steps {
                         let t = step as f32 / steps as f32;
                         let ease = 1.0 - (1.0 - t).powi(3);
-                        let gx = start_x + (dst_x - start_x) * ease;
-                        let gy = start_y + (dst_y - start_y) * ease;
-                        update_overlay_frame(hwnd, gx.round() as i32, gy.round() as i32, rgb, None, false, &mut pixels);
+                        let gx = (start_x + (dst_x - start_x) * ease).round() as i32;
+                        let gy = (start_y + (dst_y - start_y) * ease).round() as i32;
+                        if !is_point_visible_on_target(gx, gy, &cur_target, hwnd, &mut pid_cache) {
+                            occluded_mid_anim = true;
+                            break;
+                        }
+                        update_overlay_frame(hwnd, gx, gy, rgb, None, false, &mut pixels);
                         pump_messages();
                         if steps > 1 {
                             thread::sleep(Duration::from_millis(14));
@@ -637,8 +787,25 @@ mod win_impl {
                     cur_x = dst_x;
                     cur_y = dst_y;
 
+                    if occluded_mid_anim {
+                        if visible {
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                            }
+                            visible = false;
+                        }
+                        if let Ok(mut s) = cursor_snapshot().lock() {
+                            s.visible = false;
+                        }
+                        continue;
+                    }
+
                     if click_ripple {
                         for frame in 0..=8 {
+                            if !is_point_visible_on_target(x, y, &cur_target, hwnd, &mut pid_cache) {
+                                occluded_mid_anim = true;
+                                break;
+                            }
                             let rt = frame as f32 / 8.0;
                             update_overlay_frame(
                                 hwnd,
@@ -652,12 +819,33 @@ mod win_impl {
                             pump_messages();
                             thread::sleep(Duration::from_millis(24));
                         }
+                        if occluded_mid_anim {
+                            if visible {
+                                unsafe {
+                                    let _ = ShowWindow(hwnd, SW_HIDE);
+                                }
+                                visible = false;
+                            }
+                            if let Ok(mut s) = cursor_snapshot().lock() {
+                                s.visible = false;
+                            }
+                            continue;
+                        }
                         update_overlay_frame(hwnd, x, y, rgb, None, false, &mut pixels);
                     }
                     last_activity = Instant::now();
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if visible && last_activity.elapsed() >= Duration::from_millis(IDLE_HIDE_MS) {
+                    if visible
+                        && (last_activity.elapsed() >= Duration::from_millis(IDLE_HIDE_MS)
+                            || !is_point_visible_on_target(
+                                cur_x.round() as i32,
+                                cur_y.round() as i32,
+                                &cur_target,
+                                hwnd,
+                                &mut pid_cache,
+                            ))
+                    {
                         unsafe {
                             let _ = ShowWindow(hwnd, SW_HIDE);
                         }
@@ -1523,13 +1711,18 @@ pub async fn execute_virtual_mouse(
             "move" => {
                 let x = x_opt.context("Missing x coordinate for virtual_mouse move")?;
                 let y = y_opt.context("Missing y coordinate for virtual_mouse move")?;
-                let (sx, sy, win_meta) = if hwnd_opt.is_some() || pid_opt.is_some() || title_opt.is_some() {
+                let (sx, sy, win_meta, target) = if hwnd_opt.is_some() || pid_opt.is_some() || title_opt.is_some() {
                     let win = win_impl::resolve_target_window(hwnd_opt, pid_opt, title_opt)?;
-                    (win.x + x, win.y + y, Some(json!({ "hwnd": win.hwnd, "title": win.title })))
+                    (
+                        win.x + x,
+                        win.y + y,
+                        Some(json!({ "hwnd": win.hwnd, "title": win.title })),
+                        win_impl::OverlayTarget::Hwnd(win.hwnd),
+                    )
                 } else {
-                    (x, y, None)
+                    (x, y, None, win_impl::OverlayTarget::Any)
                 };
-                win_impl::send_overlay_move(sx, sy, session_id, false, false);
+                win_impl::send_overlay_move(sx, sy, session_id, false, false, target);
                 Ok(VirtualMouseOutput {
                     text: json!({
                         "ok": true,
@@ -1555,7 +1748,7 @@ pub async fn execute_virtual_mouse(
                     if let Some((route, sx, sy, matched)) =
                         win_impl::try_uia_activate(&win, element_name, automation_id, None, budget).await
                     {
-                        win_impl::send_overlay_move(sx, sy, session_id, true, false);
+                        win_impl::send_overlay_move(sx, sy, session_id, true, false, win_impl::OverlayTarget::Hwnd(win.hwnd));
                         return Ok(VirtualMouseOutput {
                             text: json!({
                                 "ok": true,
@@ -1587,7 +1780,7 @@ pub async fn execute_virtual_mouse(
                     if let Some((route, usx, usy, matched)) =
                         win_impl::try_uia_activate(&win, None, None, Some((sx, sy)), budget.min(Duration::from_millis(2500))).await
                     {
-                        win_impl::send_overlay_move(usx, usy, session_id, true, false);
+                        win_impl::send_overlay_move(usx, usy, session_id, true, false, win_impl::OverlayTarget::Hwnd(win.hwnd));
                         return Ok(VirtualMouseOutput {
                             text: json!({
                                 "ok": true,
@@ -1612,7 +1805,7 @@ pub async fn execute_virtual_mouse(
                 }
 
                 // Priority 2: Background PostMessageW directly to target child control (zero physical cursor movement, zero focus steal)
-                win_impl::send_overlay_move(sx, sy, session_id, true, is_right);
+                win_impl::send_overlay_move(sx, sy, session_id, true, is_right, win_impl::OverlayTarget::Hwnd(win.hwnd));
                 let (child_hwnd, cx, cy) = win_impl::post_background_click(&win, wx, wy, &action)?;
                 let mut res = json!({
                     "ok": true,
@@ -1650,7 +1843,7 @@ pub async fn execute_virtual_mouse(
                 let delta_x = args.get("delta_x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 let sx = win.x + wx;
                 let sy = win.y + wy;
-                win_impl::send_overlay_move(sx, sy, session_id, false, false);
+                win_impl::send_overlay_move(sx, sy, session_id, false, false, win_impl::OverlayTarget::Hwnd(win.hwnd));
                 win_impl::post_background_scroll(&win, wx, wy, delta_y, delta_x)?;
                 Ok(VirtualMouseOutput {
                     text: json!({
@@ -1680,7 +1873,7 @@ pub async fn execute_virtual_mouse(
                     if let Some((sx, sy, matched)) =
                         win_impl::try_uia_set_value(&win, element_name, automation_id, text, budget).await
                     {
-                        win_impl::send_overlay_move(sx, sy, session_id, false, false);
+                        win_impl::send_overlay_move(sx, sy, session_id, false, false, win_impl::OverlayTarget::Hwnd(win.hwnd));
                         return Ok(VirtualMouseOutput {
                             text: json!({
                                 "ok": true,
@@ -1699,7 +1892,7 @@ pub async fn execute_virtual_mouse(
                     }
                 }
                 if let (Some(wx), Some(wy)) = (x_opt, y_opt) {
-                    win_impl::send_overlay_move(win.x + wx, win.y + wy, session_id, false, false);
+                    win_impl::send_overlay_move(win.x + wx, win.y + wy, session_id, false, false, win_impl::OverlayTarget::Hwnd(win.hwnd));
                 }
                 let sent = win_impl::post_background_text(&win, text, x_opt, y_opt)?;
                 Ok(VirtualMouseOutput {
@@ -1726,7 +1919,7 @@ pub async fn execute_virtual_mouse(
                 let vk = map_key_name_to_vk(key)
                     .with_context(|| format!("Unsupported key name '{key}'. Supported: enter, tab, escape, space, backspace, delete, arrows, home, end, pageup, pagedown, f1-f12, a-z, 0-9."))?;
                 if let (Some(wx), Some(wy)) = (x_opt, y_opt) {
-                    win_impl::send_overlay_move(win.x + wx, win.y + wy, session_id, false, false);
+                    win_impl::send_overlay_move(win.x + wx, win.y + wy, session_id, false, false, win_impl::OverlayTarget::Hwnd(win.hwnd));
                 }
                 win_impl::post_background_key(&win, vk, x_opt, y_opt)?;
                 Ok(VirtualMouseOutput {
@@ -1761,14 +1954,19 @@ pub fn animate_overlay_at(
     session_id: &str,
     click_ripple: bool,
     right_click: bool,
+    browser_hint: Option<&str>,
 ) {
     #[cfg(target_os = "windows")]
     {
-        win_impl::send_overlay_move(screen_x, screen_y, session_id, click_ripple, right_click);
+        let target = match browser_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(hint) => win_impl::OverlayTarget::BrowserHint(hint.to_string()),
+            None => win_impl::OverlayTarget::BrowserHint("auto".to_string()),
+        };
+        win_impl::send_overlay_move(screen_x, screen_y, session_id, click_ripple, right_click, target);
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (screen_x, screen_y, session_id, click_ripple, right_click);
+        let _ = (screen_x, screen_y, session_id, click_ripple, right_click, browser_hint);
     }
 }
 
@@ -1815,7 +2013,7 @@ mod tests {
 
         let wins = win_impl::list_windows(None, None);
         // Move overlay cursor without touching OS cursor
-        win_impl::send_overlay_move(before.x + 123, before.y + 77, "test-session", false, false);
+        win_impl::send_overlay_move(before.x + 123, before.y + 77, "test-session", false, false, win_impl::OverlayTarget::Any);
         std::thread::sleep(Duration::from_millis(60));
         win_impl::send_overlay_hide();
 

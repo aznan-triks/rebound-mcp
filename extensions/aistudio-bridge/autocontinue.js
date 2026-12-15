@@ -13,7 +13,27 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.39.1';
+  const AUTOCONTINUE_VERSION = '3.40.0';
+
+  const TURN_CAP_PRESETS = [
+    { value: 8, label: '8 turns' },
+    { value: 15, label: '15 turns' },
+    { value: 25, label: '25 turns' },
+    { value: 50, label: '50 turns' },
+    { value: 100, label: '100 turns' },
+    { value: 0, label: 'Unlimited (∞)' },
+  ];
+
+  function normalizeTurnCap(raw, fallback) {
+    if (raw === 0 || raw === '0') return 0;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 0) return Math.min(5000, Math.round(n));
+    return fallback;
+  }
+
+  function formatTurnCap(cap) {
+    return Number(cap) === 0 ? '∞' : String(cap);
+  }
 
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
@@ -664,7 +684,7 @@
   function classifyTurnState(snapshot, history) {
     const snap = snapshot || {};
     const hist = history || {};
-    const maxConsecutive = Number(hist.maxConsecutive || DEFAULT_CONFIG.maxConsecutive);
+    const maxConsecutive = normalizeTurnCap(hist.maxConsecutive, DEFAULT_CONFIG.maxConsecutive);
     const maxRetries = Number(hist.maxRetries != null ? hist.maxRetries : DEFAULT_CONFIG.maxRetries);
     const maxAutoAllows = Number(hist.maxAutoAllows != null ? hist.maxAutoAllows : DEFAULT_CONFIG.maxAutoAllows);
     const count = Number(hist.consecutiveCount || 0);
@@ -790,7 +810,7 @@
       };
     }
 
-    if (count >= maxConsecutive) {
+    if (maxConsecutive > 0 && count >= maxConsecutive) {
       return { state: 'limit_reached', action: 'stop', reason: `max_consecutive_reached (${maxConsecutive})` };
     }
 
@@ -1145,7 +1165,7 @@
     }
 
     const stepNum = Number(nextIndex || 1);
-    const maxCons = Number((config && config.maxConsecutive) || DEFAULT_CONFIG.maxConsecutive) || 0;
+    const maxCons = normalizeTurnCap(config && config.maxConsecutive, DEFAULT_CONFIG.maxConsecutive);
     const wrapEnabled = !(config && config.autoWrapUpEnabled === false);
     const wrapThreshold = Math.max(50, Math.min(99, Number((config && config.autoWrapUpPct) || DEFAULT_CONFIG.autoWrapUpPct) || 90));
     const turnQuotaPct = maxCons > 0 ? Math.round((stepNum / maxCons) * 100) : 0;
@@ -2299,7 +2319,8 @@
 
   function formatPillSummary(st) {
     const s = st || {};
-    const max = Number(s.maxConsecutive || DEFAULT_CONFIG.maxConsecutive);
+    const max = normalizeTurnCap(s.maxConsecutive, DEFAULT_CONFIG.maxConsecutive);
+    const maxLbl = formatTurnCap(max);
     const count = Number(s.consecutiveCount || 0);
     if (!s.enabled) {
       if (s.pausedByManualStop || s.status === 'paused_manual_stop') {
@@ -2350,12 +2371,12 @@
                       : 'Idle')
                   : 'Watch';
     return {
-      label: `Rebound · Auto (${count}/${max})`,
+      label: `Rebound · Auto (${count}/${maxLbl})`,
       shortState,
       quickAction: 'STOP',
       tooltip: s.statusReason
-        ? `Auto-Continue ON (${count}/${max}) — ${s.statusReason}`
-        : `Auto-Continue ON (${count}/${max})`,
+        ? `Auto-Continue ON (${count}/${maxLbl}) — ${s.statusReason}`
+        : `Auto-Continue ON (${count}/${maxLbl})`,
     };
   }
 
@@ -4072,20 +4093,35 @@
       maxRow.className = 'row';
       const maxLbl = document.createElement('span');
       maxLbl.className = 'muted';
-      maxLbl.textContent = 'Max consecutive auto-continues';
-      const maxInp = Object.assign(document.createElement('input'), {
-        type: 'number',
-        min: '1',
-        max: '30',
-        value: String(state.maxConsecutive),
-      });
-      maxInp.addEventListener('change', () => {
-        const v = Math.max(1, Math.min(30, parseInt(maxInp.value, 10) || DEFAULT_CONFIG.maxConsecutive));
-        state.maxConsecutive = v;
-        maxInp.value = String(v);
+      maxLbl.textContent = 'Max consecutive turns';
+      const maxSel = document.createElement('select');
+      maxSel.title = 'Consecutive auto-continue turns before pausing (0 = unlimited)';
+      const curCap = normalizeTurnCap(state.maxConsecutive, DEFAULT_CONFIG.maxConsecutive);
+      let hasCurCap = false;
+      for (const pr of TURN_CAP_PRESETS) {
+        const isSel = pr.value === curCap;
+        if (isSel) hasCurCap = true;
+        maxSel.add(new Option(pr.label, String(pr.value), isSel, isSel));
+      }
+      if (!hasCurCap) {
+        maxSel.add(new Option(`${curCap} turns (custom)`, String(curCap), true, true));
+      }
+      maxSel.add(new Option('Custom...', '__custom__', false, false));
+      maxSel.addEventListener('change', () => {
+        if (maxSel.value === '__custom__') {
+          const entered = typeof window.prompt === 'function'
+            ? window.prompt('Max consecutive auto-continues (0 = unlimited, 1..5000):', String(curCap))
+            : '';
+          if (entered == null || entered.trim() === '') { render(); return; }
+          const parsed = Number(entered);
+          if (!Number.isFinite(parsed) || parsed < 0) { render(); return; }
+          state.maxConsecutive = Math.min(5000, Math.round(parsed));
+        } else {
+          state.maxConsecutive = normalizeTurnCap(maxSel.value, DEFAULT_CONFIG.maxConsecutive);
+        }
         render();
       });
-      maxRow.append(maxLbl, maxInp);
+      maxRow.append(maxLbl, maxSel);
       ctrl.append(maxRow);
 
       const delayRow = document.createElement('div');

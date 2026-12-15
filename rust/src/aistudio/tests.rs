@@ -144,18 +144,22 @@ async fn cdp_bridge_attaches_injects_and_replies_to_binding_call() {
         )
         .await;
 
-        // Read 7 setup commands (Page.enable, Runtime.enable, Emulation.setFocusEmulationEnabled, Runtime.addBinding, addScript, evaluate, Target.setDiscoverTargets)
+        // Read 8 setup commands (Page.enable, Runtime.enable, Emulation.setFocusEmulationEnabled, Runtime.addBinding, addScript, evaluate, Browser.setDownloadBehavior, Target.setDiscoverTargets)
         let mut saw_binding = false;
         let mut saw_inject = false;
         let mut saw_focus = false;
+        let mut saw_download = false;
         let mut saw_discover = false;
-        for _ in 0..7 {
+        for _ in 0..8 {
             let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
             if m["method"] == "Emulation.setFocusEmulationEnabled" && m["params"]["enabled"] == true {
                 saw_focus = true;
             }
             if m["method"] == "Runtime.addBinding" && m["params"]["name"] == "__reboundCdpCall" {
                 saw_binding = true;
+            }
+            if m["method"] == "Browser.setDownloadBehavior" && m["params"]["behavior"] == "allow" {
+                saw_download = true;
             }
             if m["method"] == "Target.setDiscoverTargets" && m["params"]["discover"] == true {
                 saw_discover = true;
@@ -169,7 +173,7 @@ async fn cdp_bridge_attaches_injects_and_replies_to_binding_call() {
                 saw_inject = true;
             }
         }
-        assert!(saw_focus && saw_binding && saw_inject && saw_discover);
+        assert!(saw_focus && saw_binding && saw_inject && saw_download && saw_discover);
 
         // Simulate page invoking __reboundCdpCall with GET_STATE
         write_ws_server_text(
@@ -324,9 +328,9 @@ async fn cdp_bridge_persistent_attaches_second_tab_dynamically() {
         )
         .await;
 
-        // 3. Read 6 setup commands + Target.setDiscoverTargets
+        // 3. Read 6 setup commands + Browser.setDownloadBehavior + Target.setDiscoverTargets
         let mut saw_discover = false;
-        for _ in 0..7 {
+        for _ in 0..8 {
             let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
             if m["method"] == "Target.setDiscoverTargets" && m["params"]["discover"] == true {
                 saw_discover = true;
@@ -793,12 +797,12 @@ async fn cdp_bridge_injects_autocontinue_into_gemini_web_tab() {
         )
         .await;
 
-        // Expect 7 commands (Page.enable, Runtime.enable, Emulation.setFocusEmulationEnabled, Runtime.addBinding, Page.addScriptToEvaluateOnNewDocument, Runtime.evaluate, Target.setDiscoverTargets)
+        // Expect 8 commands (Page.enable, Runtime.enable, Emulation.setFocusEmulationEnabled, Runtime.addBinding, Page.addScriptToEvaluateOnNewDocument, Runtime.evaluate, Browser.setDownloadBehavior, Target.setDiscoverTargets)
         let mut saw_autocontinue = false;
         let mut saw_binding = false;
         let mut saw_focus = false;
         let mut saw_discover = false;
-        for _ in 0..7 {
+        for _ in 0..8 {
             let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
             if m["method"] == "Emulation.setFocusEmulationEnabled" && m["params"]["enabled"] == true {
                 saw_focus = true;
@@ -1605,15 +1609,21 @@ fn s2_d4_canonical_tool_classification_is_exhaustive_and_backend_mode_gate_enfor
     assert!(crate::tools::is_side_effect_tool("request_access"));
     assert!(crate::tools::is_side_effect_tool("manage_worktree"));
 
-    // Backend mode gate enforcement (S2)
-    assert!(check_backend_mode_gate("auto", "write_file", false).is_ok());
-    assert!(check_backend_mode_gate("read_auto", "read_file", false).is_ok());
-    assert!(check_backend_mode_gate("read_auto", "write_file", false).is_err());
-    assert!(check_backend_mode_gate("read_auto", "virtual_mouse", false).is_err());
-    assert!(check_backend_mode_gate("read_auto", "fetch_url", false).is_err());
-    assert!(check_backend_mode_gate("read_auto", "write_file", true).is_ok());
-    assert!(check_backend_mode_gate("manual", "read_file", false).is_err());
-    assert!(check_backend_mode_gate("manual", "read_file", true).is_ok());
+    // Backend mode gate enforcement (S2 + D-0006 web-tool safety guard)
+    assert!(check_backend_mode_gate("auto", "write_file", false, false).is_ok());
+    assert!(check_backend_mode_gate("auto", "read_file", false, true).is_ok());
+    assert!(check_backend_mode_gate("auto", "write_file", false, true).is_err());
+    assert!(check_backend_mode_gate("auto", "write_file", true, true).is_ok());
+    assert!(check_backend_mode_gate("read_auto", "read_file", false, false).is_ok());
+    assert!(check_backend_mode_gate("read_auto", "write_file", false, false).is_err());
+    assert!(check_backend_mode_gate("read_auto", "virtual_mouse", false, false).is_err());
+    assert!(check_backend_mode_gate("read_auto", "fetch_url", false, false).is_err());
+    assert!(check_backend_mode_gate("read_auto", "write_file", true, false).is_ok());
+    assert!(check_backend_mode_gate("manual", "read_file", false, false).is_err());
+    assert!(check_backend_mode_gate("manual", "read_file", true, false).is_ok());
+
+    // Multi-file download helper always yields a non-empty directory path
+    assert!(!default_downloads_dir().trim().is_empty());
 
     // S7: Windows CDP approver is opt-in by default and uses an absolute PowerShell path
     assert!(!AiStudioPrefs::default().auto_approve_cdp_prompt);

@@ -794,7 +794,7 @@ function demarrerReflexion(type = derniereAction.type) {
   }
   majReflexionUI();
   clearInterval(reflexionTic);
-  reflexionTic = setInterval(majReflexionUI, 1000);
+  reflexionTic = setInterval(() => { if (!document.hidden) majReflexionUI(); }, 1000);
 }
 function arreterReflexion(reposer = false) {
   enReflexion = false;

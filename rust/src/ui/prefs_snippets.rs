@@ -233,6 +233,16 @@ pub(super) async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, 
         }))
         .unwrap_or_default()
     };
+    let claude_code_cli = if local_or_mcp.is_empty() {
+        String::new()
+    } else {
+        format!("claude mcp add --transport http rebound-mcp \"{local_or_mcp}\"")
+    };
+    let codex_toml = if local_or_mcp.is_empty() {
+        String::new()
+    } else {
+        format!("[mcp_servers.rebound-mcp]\nurl = \"{local_or_mcp}\"")
+    };
     let claude_code_permissions = serde_json::to_string_pretty(&json!({
         "permissions": {
             "allow": [
@@ -249,6 +259,8 @@ pub(super) async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, 
         "linkValid": !mcp_url.is_empty(),
         "linkError": link_error,
         "claudeDesktop": claude_json,
+        "claudeCodeCli": claude_code_cli,
+        "codexToml": codex_toml,
         "cursor": claude_json,
         "vscode": vscode_json,
         "geminiCli": gemini_cli_json,

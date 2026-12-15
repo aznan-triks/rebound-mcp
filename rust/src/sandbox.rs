@@ -713,7 +713,7 @@ pub async fn build_doctor_report() -> Value {
 
     let mut next_steps: Vec<String> = Vec::new();
     if configured_trust == "standard" {
-        next_steps.push("Tip: set trustMode=undoable (`rebound-mcp init --trust undoable`) for sticky \"Always allow\" in Gemini/Claude while keeping all server guards active.".into());
+        next_steps.push("Tip: set trustMode=undoable (`rebound-mcp init --trust undoable`) for sticky \"Always allow\" in Claude, Grok, ChatGPT, Gemini, and other web MCP clients while keeping all server guards active.".into());
     }
     if !env.shortcut_exists {
         next_steps.push("Create a Desktop launcher with `rebound-mcp init --shortcut` (or in the built-in Guide).".into());

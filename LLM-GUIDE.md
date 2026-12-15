@@ -1,4 +1,4 @@
-# LLM Guide — Installing, Configuring, and Operating `rebound-mcp` (v3.22.0)
+# LLM Guide — Installing, Configuring, and Operating `rebound-mcp` (v3.40.0)
 
 Authoritative reference for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) delegated setup, configuration, verification, or project work through **`rebound-mcp`** (hardened MIT fork of `mrkaylabs/easy-mcp`). Compact index: [llms.txt](llms.txt).
 
@@ -26,7 +26,6 @@ Verify every **Done when** check from real command output, never by assumption.
 | Full container + firewall guard | Docker / Podman / nerdctl / Custom CLI | `rebound-mcp sandbox start` (set `moteur` in Settings or `sandbox.json`) |
 | Google AI Studio (zero API key/proxy) | Direct CDP bridge + Power Suite | `Integrate -> Google AI Studio` or `rebound-mcp aistudio` |
 | Local MCP client (Cursor, VS Code, tests) | Local HTTP only | `rebound-mcp serve <dir> --no-tunnel` |
-| No native binary / Rust toolchain | Node.js 18+ fallback | `node easy-mcp.js <dir>` |
 
 ---
 
@@ -34,11 +33,11 @@ Verify every **Done when** check from real command output, never by assumption.
 
 ### Step 1 — Install Binary (or Build From Source)
 
-- **Linux / macOS:** `curl -fsSL https://raw.githubusercontent.com/aznan-triks/rebound-mcp/main/install.sh | sh` (verifies `SHA256SUMS.txt`, supports `INSTALL_DIR`, `CONFIG_DIR`, `VERSION`).
+- **Linux / macOS:** `curl -fsSL https://raw.githubusercontent.com/aznan-triks/rebound-mcp/main/install.sh | sh` (verifies `SHA256SUMS.txt`, supports `INSTALL_DIR`, `CONFIG_DIR`, `VERSION`). Linux runtime libraries (Debian/Ubuntu): `sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0`.
 - **Windows:** download `rebound-mcp-windows-x64.exe` + `SHA256SUMS.txt` from GitHub Releases (or run `INSTALLER.cmd`).
-- **Build from source:** `cd rust && cargo build --release` (Debian/Ubuntu deps: `pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev bubblewrap`).
+- **Build from source:** `cd rust && cargo build --release` (Debian/Ubuntu deps: `pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev bubblewrap`).
 
-**Done when:** `rebound-mcp --version` prints `rebound-mcp 3.22.0` (or `node --version` >= 18).
+**Done when:** `rebound-mcp --version` prints `rebound-mcp 3.40.0`.
 
 ### Step 2 — Golden One-Shot Setup (`doctor` + `init`)
 
@@ -78,7 +77,7 @@ rebound-mcp init \
 
 ### Step 4 — Client Attachment & Smoke Test
 
-- **Supported MCP clients:** Claude.ai, Claude Desktop, Claude Code, Gemini Web, Google AI Studio, Gemini CLI, ChatGPT, Mistral Le Chat, Perplexity, Cursor, VS Code, Codex (Streamable HTTP `2025-11-25`, `HEAD` probes, `POST` SSE, `x-api-key`, legacy `/sse/<token>`).
+- **Supported MCP clients:** Claude.ai, Claude Desktop, Claude Code, Grok, ChatGPT, Mistral Le Chat, Perplexity, Gemini Web, Google AI Studio, Gemini CLI, Cursor, VS Code, Codex (Streamable HTTP `2025-11-25`, `HEAD` probes, `POST` SSE, `x-api-key`, legacy `/sse/<token>`).
 - **Gemini Web eligibility:** personal Google account, 18+, English language (`myaccount.google.com/language`), Gemini activity enabled (`myactivity.google.com/product/gemini`), and "Add custom app" visible at `gemini.google.com/customize/connectors`.
 - **Tailscale Funnel:** owner signs in (`tailscale up`), enables Funnel + HTTPS on first `tailscale funnel --bg 9494`, then cleans up with `tailscale funnel reset`. Use `--path-slug` (or permanent projects in the **Projects** tab) so multiple folders share port 443 cleanly (`https://<host>.ts.net/<slug>/mcp/<token>`). First `.ts.net` propagation can take up to 10 min.
 - **Attach:** start the project in **Projects**, wait for the green tunnel badge, click **Copy MCP link** (or **Integrate**), paste with **Authentication = None**, then create and `undo_change` a test file.

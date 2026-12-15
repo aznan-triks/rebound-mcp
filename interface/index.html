@@ -1465,7 +1465,7 @@
       <!-- Step 3: Tunnel & confirmation comfort -->
       <div class="guide-page" data-guide-page="2" hidden>
         <h3 data-t="ui.guide.s3_title">AI connection &amp; confirmation comfort</h3>
-        <p class="doux" data-t="ui.guide.s3_desc">Choose how your AI (Gemini, Claude, ChatGPT, Cursor...) connects to this computer.</p>
+        <p class="doux" data-t="ui.guide.s3_desc">Choose how your AI (Claude, Grok, ChatGPT, Gemini, Cursor, VS Code...) connects to this computer.</p>
         <div class="guide-cards" id="guide-tunnel-cards">
           <button type="button" class="guide-card" data-guide-tunnel="cloudflare">
             <strong data-t="ui.guide.tun_cf_title">Cloudflare (no account)</strong>
@@ -1481,6 +1481,7 @@
           </button>
         </div>
         <div class="guide-sub-opts" id="guide-ts-opts" hidden>
+          <p class="doux" data-t="ui.guide.ts_steps_hint">Tailscale in 30s: 1) Install &amp; sign in to Tailscale · 2) Enable HTTPS + Funnel in Tailscale Admin -&gt; DNS · 3) Click "Check Tailscale Funnel".</p>
           <div class="guide-sub-row">
             <span id="guide-ts-status" class="doux"></span>
             <div class="mini-actions">
@@ -1516,9 +1517,11 @@
           <strong data-t="ui.guide.s4_connect_title">Where to paste your MCP link next:</strong>
           <div class="guide-connect-links">
             <a class="mini-btn" href="https://claude.ai/settings/connectors" target="_blank" rel="noopener">Claude.ai ↗</a>
-            <a class="mini-btn" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener">Gemini Web ↗</a>
+            <a class="mini-btn" href="https://grok.com" target="_blank" rel="noopener">Grok ↗</a>
             <a class="mini-btn" href="https://chatgpt.com/#settings/Connectors" target="_blank" rel="noopener">ChatGPT ↗</a>
-            <span class="doux" data-t="ui.guide.s4_connect_gemini">Web AI clients (Claude.ai, Gemini Web, ChatGPT, Le Chat — Auth: None)</span>
+            <a class="mini-btn" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener">Gemini Web ↗</a>
+            <a class="mini-btn" href="https://chat.mistral.ai" target="_blank" rel="noopener">Mistral Le Chat ↗</a>
+            <span class="doux" data-t="ui.guide.s4_connect_gemini">Web AI clients (Claude.ai, Grok, ChatGPT, Gemini Web, Le Chat, Perplexity — Auth: None)</span>
           </div>
           <p class="doux" data-t="ui.guide.s4_connect_other">Claude Desktop, Claude Code, Cursor, VS Code, Codex: click "Integrate" in the top bar for ready-to-paste JSON snippets.</p>
         </div>

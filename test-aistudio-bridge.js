@@ -2699,6 +2699,20 @@ function freePort() {
           receivedTelemetry[0].totalTokens === 1500,
         JSON.stringify({ urlHttps, urlLocal127, urlLocalhost, urlRemoteHttp, customFb1, customFb2, customFbNone, receivedTelemetry })
       );
+
+      // D-0006 web-tool safety guard + automatic multi-file downloads permission & setup
+      const bgSrc = fs.readFileSync(path.join(EXT_DIR, 'background.js'), 'utf8');
+      const contentSrc = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
+      ok(
+        'Extension enables automatic multi-file downloads (contentSettings) and enforces D-0006 webToolsActive guard',
+        manifest.permissions.includes('contentSettings') &&
+          bgSrc.includes('ensureAutoMultiDownloadsAllowed') &&
+          bgSrc.includes('chrome.contentSettings.automaticDownloads') &&
+          bgSrc.includes('const webToolsActive = Boolean(msg.webToolsActive)') &&
+          contentSrc.includes('function hasActiveWebTools()') &&
+          contentSrc.includes('webToolsActive: hasActiveWebTools()'),
+        'manifest/background/content missing multi-download or webToolsActive guard'
+      );
     }
   }
 
