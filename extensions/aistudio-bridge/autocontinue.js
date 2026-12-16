@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.45.4';
+  const AUTOCONTINUE_VERSION = '3.45.5';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -1844,6 +1844,7 @@
     '.thoughts-container',
     '.thought-panel',
     'message-actions',
+    '[role="toolbar"]',
     '.response-footer',
     '.buttons-container',
     'mat-icon',
@@ -1855,10 +1856,44 @@
     '.thoughts-container',
     '.thought-panel',
     'message-actions',
+    '[role="toolbar"]',
     '.response-footer',
     '.buttons-container',
     'mat-icon',
   ].join(', ');
+
+  const GEMINI_RESPONSE_ACTIONS_QUERY = [
+    'message-actions',
+    '[data-test-id="message-actions"]',
+    '.response-footer',
+    '.buttons-container',
+    'thumb-up-button',
+    '[role="toolbar"][aria-label*="Response actions" i]',
+    '[role="toolbar"][aria-label*="Actions sur la r\u00e9ponse" i]',
+    '[role="toolbar"][aria-label*="Actions de r\u00e9ponse" i]',
+    'button[aria-label*="Good response" i]',
+    'button[aria-label*="Bonne r\u00e9ponse" i]',
+    'button[aria-label*="Bad response" i]',
+    'button[aria-label*="Mauvaise r\u00e9ponse" i]',
+    'button[aria-label*="Copy response" i]',
+    'button[aria-label*="Copier la r\u00e9ponse" i]',
+  ].join(', ');
+
+  const GEMINI_MODEL_TURN_LABEL_RE = /^(?:gemini|model|assistant)\s*\((?:turn|tour)\s+\d+\)/i;
+  const GEMINI_USER_TURN_LABEL_RE = /^(?:you|vous|user|utilisateur)\s*\((?:turn|tour)\s+\d+\)/i;
+
+  function isGeminiTurnAncestor(el, turns, lastTurn) {
+    if (!el || !lastTurn || !Array.isArray(turns) || turns.length <= 1) return false;
+    if (lastTurn === el || (typeof lastTurn.contains === 'function' && lastTurn.contains(el))) return false;
+    for (let i = 0; i < turns.length - 1; i++) {
+      const t = turns[i];
+      if (t && (t === el || (typeof t.contains === 'function' && t.contains(el)))) return true;
+    }
+    const ownerTurn = typeof el.closest === 'function'
+      ? el.closest('model-response, message-content.model-response-text, .model-response-text, [data-message-author-role="model"], [data-turn-role="model"], [data-message-author-role="assistant"], [data-turn-role="assistant"]')
+      : null;
+    return Boolean(ownerTurn && ownerTurn !== lastTurn && !(typeof lastTurn.contains === 'function' && lastTurn.contains(ownerTurn)));
+  }
 
   function collectNodeTextWithShadow(node, stripSelector) {
     if (!node) return '';
@@ -1978,16 +2013,11 @@
       if (this.findStopButton(root)) return true;
       const turns = this.findModelTurns(root);
       const lastTurn = turns.length ? turns[turns.length - 1] : null;
-      const isInEarlierTurn = el => {
-        if (!lastTurn || turns.length <= 1) return false;
-        const ownerTurn = el.closest('model-response, message-content.model-response-text, .model-response-text, [data-message-author-role="model"], [data-turn-role="model"]');
-        return Boolean(ownerTurn && ownerTurn !== lastTurn && !lastTurn.contains(ownerTurn));
-      };
+      const isInEarlierTurn = el => isGeminiTurnAncestor(el, turns, lastTurn);
       const lastTurnHasActions = Boolean(
         lastTurn &&
-        [...lastTurn.querySelectorAll(
-          'message-actions, [data-test-id="message-actions"], .response-footer, .buttons-container, thumb-up-button, button[aria-label*="Good response" i], button[aria-label*="Bonne r\u00e9ponse" i], button[aria-label*="Bad response" i], button[aria-label*="Mauvaise r\u00e9ponse" i]'
-        )].some(isVisible)
+        typeof lastTurn.querySelectorAll === 'function' &&
+        [...lastTurn.querySelectorAll(GEMINI_RESPONSE_ACTIONS_QUERY)].some(isVisible)
       );
       // Once there is no Stop button and the finished response toolbar (thumbs/copy/redo) is visible,
       // any leftover aria-busy, progress bar, bard-avatar[is-loading], or .response-streaming node is stale.
@@ -2010,11 +2040,33 @@
       const strategies = [
         () => [...root.querySelectorAll('model-response')],
         () => [...root.querySelectorAll('message-content.model-response-text, .model-response-text')],
-        () => [...root.querySelectorAll('[data-message-author-role="model"], [data-turn-role="model"]')],
+        () => [...root.querySelectorAll('[data-message-author-role="model"], [data-turn-role="model"], [data-message-author-role="assistant"], [data-turn-role="assistant"]')],
+        // React / Base UI Gemini Web (e.g. Google Pro AI accounts): ARIA turn groups like "Gemini (turn 7)"
+        () => [...root.querySelectorAll('[aria-label]')].filter(el => {
+          const lbl = String((el && el.getAttribute && el.getAttribute('aria-label')) || '').trim();
+          return GEMINI_MODEL_TURN_LABEL_RE.test(lbl);
+        }),
         () => [...root.querySelectorAll('structured-content-container, .response-container-content')],
+        // Structural fallback: anchor on visible Response actions toolbars when turn wrapper labels change
+        () => {
+          const bars = [...root.querySelectorAll('[role="toolbar"][aria-label*="Response actions" i], [role="toolbar"][aria-label*="Actions sur la r\u00e9ponse" i], [role="toolbar"][aria-label*="Actions de r\u00e9ponse" i]')];
+          const found = [];
+          for (const bar of bars) {
+            if (!bar || (bar.closest && bar.closest('#rebound-autocontinue-host'))) continue;
+            const turn = (bar.closest && bar.closest('[role="group"], article, section, [data-turn-id], [data-message-id]')) || bar.parentElement;
+            if (turn && !found.includes(turn)) found.push(turn);
+          }
+          return found;
+        },
       ];
       for (const fn of strategies) {
-        let list = fn().filter(el => el && el.isConnected && !(el.closest && el.closest('#rebound-autocontinue-host, user-query')));
+        let list = fn().filter(el => {
+          if (!el || !el.isConnected) return false;
+          if (el.closest && el.closest('#rebound-autocontinue-host, user-query')) return false;
+          const lbl = String((el.getAttribute && el.getAttribute('aria-label')) || '').trim();
+          if (GEMINI_USER_TURN_LABEL_RE.test(lbl)) return false;
+          return true;
+        });
         if (list.length > 1) {
           list = list.filter(el => !list.some(other => other !== el && other.contains && other.contains(el)));
         }
@@ -2053,6 +2105,11 @@
       const strategies = [
         () => [...root.querySelectorAll('user-query')],
         () => [...root.querySelectorAll('[data-message-author-role="user"], [data-turn-role="user"], .user-query-container')],
+        // React / Base UI Gemini Web: ARIA turn groups like "You (turn 8)"
+        () => [...root.querySelectorAll('[aria-label]')].filter(el => {
+          const lbl = String((el && el.getAttribute && el.getAttribute('aria-label')) || '').trim();
+          return GEMINI_USER_TURN_LABEL_RE.test(lbl);
+        }),
       ];
       for (const fn of strategies) {
         const list = fn().filter(el => el && el.isConnected && !(el.closest && el.closest('#rebound-autocontinue-host')));
@@ -2078,8 +2135,10 @@
       }
       const lastText = this.extractTurnText(lastModel);
       if (!lastText) {
-        const hasActions = [...lastModel.querySelectorAll('message-actions, .response-footer, .buttons-container')].some(isVisible);
-        const hasMedia = [...lastModel.querySelectorAll('img, video, audio, canvas')].some(isVisible);
+        const hasActions = typeof lastModel.querySelectorAll === 'function' &&
+          [...lastModel.querySelectorAll(GEMINI_RESPONSE_ACTIONS_QUERY)].some(isVisible);
+        const hasMedia = typeof lastModel.querySelectorAll === 'function' &&
+          [...lastModel.querySelectorAll('img, video, audio, canvas')].some(isVisible);
         const hasErr = Boolean(this.detectErrorText(root)) || Boolean(this.detectRateLimit(root));
         if (!hasActions && !hasMedia && !hasErr && !this.findRetryButton(root)) {
           return true;
@@ -2244,11 +2303,7 @@
       const turns = this.findModelTurns(root);
       const lastTurn = turns.length ? turns[turns.length - 1] : null;
       const excluded = '#rebound-autocontinue-host, [role="dialog"], mat-dialog-container, [class*="consent"], [class*="cookie"], nav, header, aside';
-      const isInEarlierTurn = el => {
-        if (!lastTurn || turns.length <= 1) return false;
-        const ownerTurn = el.closest('model-response, message-content.model-response-text, .model-response-text, [data-message-author-role="model"], [data-turn-role="model"]');
-        return Boolean(ownerTurn && ownerTurn !== lastTurn && !lastTurn.contains(ownerTurn));
-      };
+      const isInEarlierTurn = el => isGeminiTurnAncestor(el, turns, lastTurn);
       const scopes = [];
       if (lastTurn) {
         scopes.push(lastTurn);
@@ -2279,11 +2334,7 @@
       const turns = this.findModelTurns(root);
       const lastTurn = turns.length ? turns[turns.length - 1] : null;
       const excluded = '#rebound-autocontinue-host, [role="dialog"], mat-dialog-container, [class*="feedback"], [class*="rating"], [class*="thumbs"], [class*="consent"], [class*="cookie"], nav, header, aside, message-actions';
-      const isInEarlierTurn = el => {
-        if (!lastTurn || turns.length <= 1) return false;
-        const ownerTurn = el.closest('model-response, message-content.model-response-text, .model-response-text, [data-message-author-role="model"], [data-turn-role="model"]');
-        return Boolean(ownerTurn && ownerTurn !== lastTurn && !lastTurn.contains(ownerTurn));
-      };
+      const isInEarlierTurn = el => isGeminiTurnAncestor(el, turns, lastTurn);
       const scopes = [];
       if (lastTurn) {
         scopes.push(lastTurn);
@@ -2316,11 +2367,7 @@
       const turns = this.findModelTurns(root);
       const lastTurn = turns.length ? turns[turns.length - 1] : null;
       const excluded = '#rebound-autocontinue-host, [class*="feedback"], [class*="rating"], [class*="thumbs"], [class*="consent"], [class*="cookie"], [id*="consent"], [id*="cookie"], nav, header, aside, message-actions, pre, code';
-      const isInEarlierTurn = el => {
-        if (!lastTurn || turns.length <= 1) return false;
-        const ownerTurn = el.closest('model-response, message-content.model-response-text, .model-response-text, [data-message-author-role="model"], [data-turn-role="model"]');
-        return Boolean(ownerTurn && ownerTurn !== lastTurn && !lastTurn.contains(ownerTurn));
-      };
+      const isInEarlierTurn = el => isGeminiTurnAncestor(el, turns, lastTurn);
       const scopes = [];
       // 1. Active dialogs / Material overlays (tool-call approval modals)
       const dialogs = [...root.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-overlay-pane')].filter(el => {
@@ -2394,8 +2441,14 @@
     },
     detectRateLimit(doc) {
       const root = doc || document;
+      const modelTurns = this.findModelTurns(root);
+      const userTurns = this.findUserTurns(root);
       const inTurn = el => Boolean(
-        el && el.closest && el.closest('model-response, user-query, message-content, .model-response-text, .response-content, #rebound-autocontinue-host')
+        el && (
+          (el.closest && el.closest('model-response, user-query, message-content, .model-response-text, .response-content, #rebound-autocontinue-host')) ||
+          modelTurns.some(t => t && (t === el || (typeof t.contains === 'function' && t.contains(el)))) ||
+          userTurns.some(t => t && (t === el || (typeof t.contains === 'function' && t.contains(el))))
+        )
       );
       const tryEl = el => {
         if (!el || inTurn(el) || !isVisible(el)) return null;
@@ -2457,13 +2510,19 @@
     detectConnectorHints(doc) {
       const root = doc || document;
       const hints = [];
-      const nodes = root.querySelectorAll(
-        '[class*="tool"], [class*="connector"], [class*="mcp"], [data-test-id*="tool" i], model-response'
-      );
+      const seenNodes = new Set();
+      const nodes = [
+        ...root.querySelectorAll(
+          '[class*="tool"], [class*="connector"], [class*="mcp"], [data-test-id*="tool" i], model-response'
+        ),
+        ...this.findModelTurns(root).slice(-4),
+        ...this.findUserTurns(root).slice(-4),
+      ];
       let checked = 0;
       for (const el of nodes) {
-        if (checked > 80) break;
-        if (el.closest('#rebound-autocontinue-host')) continue;
+        if (checked > 90) break;
+        if (!el || seenNodes.has(el) || (el.closest && el.closest('#rebound-autocontinue-host'))) continue;
+        seenNodes.add(el);
         checked += 1;
         const txt = String(el.textContent || '');
         const matches = txt.match(/(?:@?Rebound[- ]Mcp\/[A-Za-z0-9_.-]+|Connecting to Rebound Mcp\/[A-Za-z0-9_.-]+)/gi);
@@ -2481,9 +2540,14 @@
         'rich-textarea .ql-editor[contenteditable="true"]',
         '.ql-editor[contenteditable="true"][role="textbox"]',
         'div[contenteditable="true"][role="textbox"]',
-        'div[contenteditable="true"][aria-label*="prompt" i]',
-        'div[contenteditable="true"][aria-label*="Gemini" i]',
+        '[role="textbox"][contenteditable="true"]',
+        '[contenteditable="true"][aria-label*="prompt" i]',
+        '[contenteditable="true"][aria-label*="Gemini" i]',
+        '[contenteditable="true"][aria-label*="Ask" i]',
+        'textarea[aria-label*="Gemini" i]',
         'textarea[aria-label*="prompt" i]',
+        'textarea[aria-label*="Ask" i]',
+        'textarea[placeholder*="Gemini" i]',
       ];
       for (const sel of selectors) {
         const el = [...root.querySelectorAll(sel)].find(e => !e.closest('#rebound-autocontinue-host') && isVisible(e));
@@ -2507,8 +2571,9 @@
       const selectors = [
         'button.send-button:not([disabled])',
         'button[aria-label*="Send message" i]:not([disabled])',
+        'button[aria-label*="Send prompt" i]:not([disabled])',
         'button[aria-label*="Envoyer" i]:not([disabled])',
-        'button[aria-label="Send"]:not([disabled])',
+        'button[aria-label="Send" i]:not([disabled])',
         'button[aria-label*="Submit" i]:not([disabled])',
       ];
       for (const sel of selectors) {

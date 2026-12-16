@@ -3,6 +3,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.45.5] - 2026-12-16 — Gemini Web React / Base UI Auto-Continue Fix
+
+### Fixed
+
+**Plain** :
+- **Gemini Web Auto-Continue on new React / Base UI accounts (Google Pro AI)**: detects model/user turns, response toolbars, composer inputs, and MCP connector hints on Gemini's new React frontend instead of stalling in `Watch` (`no_turn_text`).
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: added React/Base UI ARIA turn group selectors (`Gemini (turn N)` / `You (turn N)` + localized equivalents) and structural `Response actions` toolbar fallback to `gemini.findModelTurns()` / `findUserTurns()`, unified earlier-turn detection (`isGeminiTurnAncestor`) across `isGenerating()` / `findContinueButton()` / `findConfirmButton()` / `findAllowButton()`, expanded `GEMINI_RESPONSE_ACTIONS_QUERY` / `GEMINI_CHROME_STRIP` (`[role="toolbar"]`), `findComposer()` (`Ask Gemini` / `textarea`), `detectRateLimit()` and `detectConnectorHints()`, bumped `AUTOCONTINUE_VERSION` to `3.45.5`, and added DOM test #70.
+
 ## [3.45.4] - 2026-12-16 — Gemini Web Auto-Continue `no_turn_text` Fix
 
 ### Fixed
