@@ -3158,6 +3158,100 @@ function freePort() {
           turnsPending.length === 2,
         JSON.stringify({ trimmedLen: turnsTrimmed.length, trimmedText, shadowExtracted, pendingLen: turnsPending.length })
       );
+
+      // 70. Gemini Web React + Base UI frontend (e.g. Google Pro AI accounts): ARIA turn groups "Gemini (turn N)" / "You (turn N)", Response actions toolbar, Ask Gemini composer & connector hints
+      const prevWinReact = global.window;
+      global.window = { innerWidth: 1280, innerHeight: 800, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) };
+      const reactToolbar = Object.assign(mkVisEl('div', {
+        role: 'toolbar',
+        'aria-label': 'Response actions',
+        textContent: 'Good response Bad response Copy response',
+      }), {
+        querySelectorAll: () => [],
+      });
+      const reactModelTurn7 = Object.assign(mkVisEl('div', {
+        role: 'group',
+        'aria-label': 'Gemini (turn 7)',
+        textContent: 'Suite imm\u00e9diate : \u00e9crire le dossier TikTok-of-Trois/previs/v4-bench/ (@Rebound Mcp/video-of-trois).',
+      }), {
+        cloneNode: () => ({
+          querySelectorAll: sel => (String(sel || '').includes('[role="toolbar"]') ? [{ remove() {} }] : []),
+          textContent: 'Suite imm\u00e9diate : \u00e9crire le dossier TikTok-of-Trois/previs/v4-bench/ (@Rebound Mcp/video-of-trois).',
+        }),
+        querySelectorAll: sel => (String(sel || '').includes('Response actions') || String(sel || '').includes('toolbar') ? [reactToolbar] : []),
+        compareDocumentPosition: () => 2, // user precedes model
+        contains: child => child === reactToolbar,
+      });
+      const reactUserTurn7 = Object.assign(mkVisEl('div', {
+        role: 'group',
+        'aria-label': 'You (turn 7)',
+        textContent: 'Lance B3 sur la branche prototype/v4-bench.',
+      }), {
+        querySelectorAll: () => [],
+        compareDocumentPosition: () => 4,
+      });
+      const reactComposer = Object.assign(mkVisEl('textarea', {
+        'aria-label': 'Ask Gemini',
+        textContent: '',
+      }), {
+        tagName: 'TEXTAREA',
+      });
+      const reactDoc = {
+        querySelectorAll: sel => {
+          if (sel === '[aria-label]') return [reactUserTurn7, reactModelTurn7];
+          if (sel.includes('textarea[aria-label*="Gemini" i]')) return [reactComposer];
+          return [];
+        },
+      };
+      const reactModels = gemAd ? gemAd.findModelTurns(reactDoc) : [];
+      const reactUsers = gemAd ? gemAd.findUserTurns(reactDoc) : [];
+      const reactText = reactModels.length ? gemAd.extractTurnText(reactModels[reactModels.length - 1]) : '';
+      const reactGen = gemAd ? gemAd.isGenerating(reactDoc) : true;
+      const reactPending = gemAd ? gemAd.hasPendingUnansweredUserTurn(reactDoc) : true;
+      const reactComp = gemAd ? gemAd.findComposer(reactDoc) : null;
+      const reactHints = gemAd ? gemAd.detectConnectorHints(reactDoc) : '';
+      // Structural toolbar fallback when aria-label does not follow "Gemini (turn N)"
+      const fallbackTurn = Object.assign(mkVisEl('article', {
+        textContent: 'G\u00e9n\u00e9rer maintenant les scripts B3 ? Suite imm\u00e9diate.',
+      }), {
+        cloneNode: () => ({ querySelectorAll: () => [], textContent: 'G\u00e9n\u00e9rer maintenant les scripts B3 ? Suite imm\u00e9diate.' }),
+        querySelectorAll: () => [],
+      });
+      const fallbackBar = Object.assign(mkVisEl('div', {
+        role: 'toolbar',
+        'aria-label': 'Response actions',
+      }), {
+        closest: s => (String(s || '').includes('article') ? fallbackTurn : null),
+      });
+      const fallbackDoc = {
+        querySelectorAll: sel => (String(sel || '').includes('Response actions') ? [fallbackBar] : []),
+      };
+      const fallbackModels = gemAd ? gemAd.findModelTurns(fallbackDoc) : [];
+      if (prevWinReact === undefined) delete global.window; else global.window = prevWinReact;
+      ok(
+        'Gemini Web React + Base UI DOM: detects Gemini/You ARIA turn groups, Response actions toolbar, Ask Gemini composer, connector hints, and structural fallback',
+        reactModels.length === 1 &&
+          reactModels[0] === reactModelTurn7 &&
+          reactUsers.length === 1 &&
+          reactUsers[0] === reactUserTurn7 &&
+          reactText.includes('Suite imm\u00e9diate') &&
+          reactGen === false &&
+          reactPending === false &&
+          reactComp === reactComposer &&
+          reactHints.includes('Rebound Mcp/video-of-trois') &&
+          fallbackModels.length === 1 &&
+          fallbackModels[0] === fallbackTurn,
+        JSON.stringify({
+          models: reactModels.length,
+          users: reactUsers.length,
+          reactText,
+          reactGen,
+          reactPending,
+          hasComp: Boolean(reactComp),
+          reactHints,
+          fallbackModels: fallbackModels.length,
+        })
+      );
     }
   }
 
