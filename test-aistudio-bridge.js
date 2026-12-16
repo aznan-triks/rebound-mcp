@@ -2991,8 +2991,109 @@ function freePort() {
         acSrc.includes('const remTypingMs = Math.max(250, 2600 - (Date.now() - state.lastComposerInputAt));') &&
           acSrc.includes("if (hasDraft && (state.status === 'composer_draft' || state.status === 'composer_attachment'))") &&
           acSrc.includes('hasExplicitCompletionCue(lastAttTxt)') &&
-          acSrc.includes('/\\b(?:add|upload|attach|ajouter|importer|joindre)\\b/i.test(lbl)'),
+          acSrc.includes('ajouter|importer|joindre'),
         'Draft release guards missing in autocontinue.js'
+      );
+
+      // 66. AI Studio pill hides empty shell, renders immediately before GET_STATE, and clears right-hand Run Settings sidebar
+      ok(
+        'AI Studio pill hides when empty, renders Connecting state on mount, and avoids right-hand Run Settings sidebar',
+        contentSrc.includes('.pill:empty { display: none; }') &&
+          contentSrc.includes('let initialStateLoaded = false;') &&
+          contentSrc.includes("? 'Rebound · Connecting...'") &&
+          /renderPill\(\);\r?\n\s*positionWrapAboveChatBar\(true\);/.test(contentSrc) &&
+          contentSrc.includes('ms-right-side-panel, [class*="right-side-panel"], [class*="run-settings"], [class*="right-panel"], aside'),
+        'AI Studio pill empty/sidebar overlap guards missing in content.js'
+      );
+
+      // 67. Gemini Web Auto-Continue never stays stuck in Live (generating) once response actions are visible or after generating flips false
+      const gemAd = AC.ADAPTERS && typeof AC.ADAPTERS.get === 'function' ? AC.ADAPTERS.get('gemini') : null;
+      const mkVisEl = (tag, attrs) => Object.assign({
+        tagName: tag.toUpperCase(),
+        isConnected: true,
+        getAttribute: k => (attrs && attrs[k]) || null,
+        closest: () => null,
+        getBoundingClientRect: () => ({ width: 24, height: 24, top: 10, left: 10, right: 34, bottom: 34 }),
+        getClientRects: () => [{ width: 24, height: 24 }],
+      }, attrs || {});
+      const staleAvatar = mkVisEl('bard-avatar', { 'is-loading': 'true' });
+      const msgActions = mkVisEl('message-actions');
+      const finishedTurn = {
+        isConnected: true,
+        textContent: 'Reste \u00e0 ex\u00e9cuter d\u00e8s la reprise\n1. Finaliser git commit.\nR\u00e9ponds \u00ab continue \u00bb pour encha\u00eener imm\u00e9diatement.',
+        cloneNode: () => ({ querySelectorAll: () => [], textContent: 'Reste \u00e0 ex\u00e9cuter d\u00e8s la reprise\nR\u00e9ponds \u00ab continue \u00bb pour encha\u00eener imm\u00e9diatement.' }),
+        contains: el => el === staleAvatar || el === msgActions,
+        querySelectorAll: sel => {
+          if (sel.includes('message-actions')) return [msgActions];
+          if (sel.includes('bard-avatar')) return [staleAvatar];
+          return [];
+        },
+      };
+      const fakeFinishedDoc = {
+        querySelectorAll: sel => (sel === 'model-response' ? [finishedTurn] : []),
+      };
+      const prevWinSt = global.window;
+      global.window = { getComputedStyle: () => ({ display: 'flex', visibility: 'visible', opacity: '1' }) };
+      const stillGenWhenActionsVisible = gemAd ? gemAd.isGenerating(fakeFinishedDoc) : true;
+      if (prevWinSt === undefined) delete global.window; else global.window = prevWinSt;
+      const decResumeCue = AC.classifyTurnState(
+        {
+          isGenerating: false,
+          lastTurnText: 'A2 \u2014 Amorce lanc\u00e9e : carnet-ask.py veille d\u00e9marr\u00e9 en t\u00e2che de fond (job-9).\nReste \u00e0 ex\u00e9cuter d\u00e8s la reprise\n1. Finaliser git commit + git push.\nR\u00e9ponds \u00ab continue \u00bb pour encha\u00eener imm\u00e9diatement sur le commit/push et la fin du Sous-plan A.',
+        },
+        { previousTexts: [], consecutiveCount: 0, maxConsecutive: 8, continueMode: 'cues_only' }
+      );
+      ok(
+        'Gemini Web Auto-Continue exits Live when response actions are visible despite stale loading avatar and clears generating in O(1) skip',
+        stillGenWhenActionsVisible === false &&
+          decResumeCue && decResumeCue.action === 'send_prompt' &&
+          (acSrc.match(/state\.status !== 'generating' &&/g) || []).length >= 2 &&
+          acSrc.includes('if (lastTurnHasActions) return false;'),
+        JSON.stringify({ stillGenWhenActionsVisible, decResumeCue })
+      );
+
+      // 68. Gemini Web Draft attachment DOM test: empty preview shells & add/icon-only buttons never trigger Draft, real preview does, and post-submit grace protects transition
+      const prevWinDr = global.window;
+      global.window = { innerWidth: 1280, innerHeight: 800, getComputedStyle: () => ({ display: 'flex', visibility: 'visible', opacity: '1' }) };
+      const mkDraftZone = (previewNodes, blobImgs) => {
+        const comp = {
+          isConnected: true,
+          closest: s => (String(s || '').includes('input-container') ? zone : null),
+          getBoundingClientRect: () => ({ width: 500, height: 48, top: 700, left: 200, right: 700, bottom: 748 }),
+          getClientRects: () => [{ width: 500, height: 48 }],
+        };
+        const zone = {
+          querySelectorAll: sel => {
+            if (sel.includes('blob:') || sel.includes('data:image/')) return blobImgs || [];
+            if (sel.includes('uploader-file-preview') || sel.includes('file-preview')) return previewNodes || [];
+            return [];
+          },
+        };
+        return {
+          querySelector: sel => (sel.includes('contenteditable') || sel.includes('rich-textarea') ? comp : null),
+          querySelectorAll: sel => (sel.includes('contenteditable') || sel.includes('rich-textarea') ? [comp] : []),
+        };
+      };
+      const addIconBtn = mkVisEl('button', { 'aria-label': 'Add file', textContent: 'add_2' });
+      const blankIconBtn = mkVisEl('button', { textContent: '' });
+      const emptyShellPreview = Object.assign(mkVisEl('uploader-file-preview', { textContent: '' }), {
+        getBoundingClientRect: () => ({ width: 320, height: 44, top: 650, left: 200, right: 520, bottom: 694 }),
+        querySelectorAll: sel => (sel === 'button' ? [addIconBtn, blankIconBtn] : []),
+      });
+      const realBlobImg = Object.assign(mkVisEl('img', { src: 'blob:https://gemini.google.com/abc-123', className: 'thumb', alt: 'upload' }), {
+        getBoundingClientRect: () => ({ width: 64, height: 64, top: 650, left: 200, right: 264, bottom: 714 }),
+      });
+      const falseDraftOnEmptyShell = gemAd ? gemAd.hasComposerAttachment(mkDraftZone([emptyShellPreview], [])) : true;
+      const realDraftOnBlobImg = gemAd ? gemAd.hasComposerAttachment(mkDraftZone([], [realBlobImg])) : false;
+      if (prevWinDr === undefined) delete global.window; else global.window = prevWinDr;
+      ok(
+        'Gemini Web Draft attachment detection ignores empty preview shells/icon-only add buttons, detects real staged images, and guards post-submit grace',
+        falseDraftOnEmptyShell === false &&
+          realDraftOnBlobImg === true &&
+          acSrc.includes('const inPostSubmitGrace = Boolean(state.lastUserSubmitAt && (Date.now() - state.lastUserSubmitAt < 2200));') &&
+          fs.readFileSync(path.join(ROOT, 'interface', 'app.css'), 'utf8').includes('.studio-binary-notice') &&
+          fs.readFileSync(path.join(ROOT, 'interface', 'app.css'), 'utf8').includes('allow-discrete'),
+        JSON.stringify({ falseDraftOnEmptyShell, realDraftOnBlobImg })
       );
     }
   }
