@@ -18,6 +18,7 @@ mod sandbox;
 mod scene;
 mod security;
 mod server;
+mod sessions_archive;
 mod skills;
 mod supervisor;
 mod tools;

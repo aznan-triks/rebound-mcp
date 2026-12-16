@@ -288,3 +288,105 @@ fn multi_sync_query_parsers_ignore_invalid_tokens() {
     assert!(ports.contains(&9494));
     assert!(ports.contains(&9495));
 }
+
+#[test]
+fn ffmpeg_progress_and_ffprobe_parsers_handle_valid_and_edge_cases() {
+    assert_eq!(parse_ffmpeg_progress_line("out_time_us=12500000"), Some(12.5));
+    assert_eq!(parse_ffmpeg_progress_line("out_time_us=N/A"), None);
+    assert_eq!(parse_ffmpeg_progress_line("out_time_us=-500"), None);
+    assert_eq!(parse_ffmpeg_progress_line("out_time=00:01:30.500000"), Some(90.5));
+    assert_eq!(parse_ffmpeg_progress_line("frame=120"), None);
+
+    assert_eq!(compute_progress_pct(0.0, 10.0), 0);
+    assert_eq!(compute_progress_pct(5.0, 10.0), 50);
+    assert_eq!(compute_progress_pct(15.0, 10.0), 99);
+    assert_eq!(compute_progress_pct(3.0, 0.0), 0);
+
+    let probe_ok = br#"{"streams":[{"width":1920,"height":1080}],"format":{"duration":"14.250000"}}"#;
+    assert_eq!(parse_ffprobe_json(probe_ok).unwrap(), (1920, 1080, Some(14.25)));
+
+    let probe_na = br#"{"streams":[{"width":1280,"height":720}],"format":{"duration":"N/A"}}"#;
+    assert_eq!(parse_ffprobe_json(probe_na).unwrap(), (1280, 720, None));
+
+    let probe_bad = br#"{"streams":[{"width":0,"height":720}]}"#;
+    assert!(parse_ffprobe_json(probe_bad).is_err());
+}
+
+#[test]
+fn http_byte_range_parser_handles_standard_ranges() {
+    assert_eq!(parse_http_byte_range("bytes=0-99", 1000), Some((0, 99)));
+    assert_eq!(parse_http_byte_range("bytes=500-", 1000), Some((500, 999)));
+    assert_eq!(parse_http_byte_range("bytes=-100", 1000), Some((900, 999)));
+    assert_eq!(parse_http_byte_range("bytes=0-5000", 1000), Some((0, 999)));
+    assert_eq!(parse_http_byte_range("bytes=1000-", 1000), None);
+    assert_eq!(parse_http_byte_range("bytes=200-100", 1000), None);
+    assert_eq!(parse_http_byte_range("bytes=0-10,20-30", 1000), None);
+}
+
+#[test]
+fn recordings_persistence_recovery_variants_and_retention_respect_pinned() {
+    let root = std::env::temp_dir().join(format!("rebound-rec-test-{}", crate::config::random_hex(6)));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let mk = |id: &str, created_at: &str, status: &str, pinned: bool, raw_sz: usize, mp4_sz: usize| {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("raw.webm"), vec![1u8; raw_sz]).unwrap();
+        if mp4_sz > 0 {
+            fs::write(dir.join("film.mp4"), vec![2u8; mp4_sz]).unwrap();
+        }
+        let meta = RecordingMeta {
+            id: id.to_string(),
+            title: format!("Rec {id}"),
+            project: "demo".to_string(),
+            mode: "live".to_string(),
+            created_at: created_at.to_string(),
+            duration_ms: 4000,
+            raw_ext: "webm".to_string(),
+            raw_bytes: raw_sz as u64,
+            mp4_bytes: mp4_sz as u64,
+            status: status.to_string(),
+            progress_pct: if status == "ready" { 100 } else { 40 },
+            encoded_sec: 1.5,
+            encoder: if mp4_sz > 0 { "libx264".into() } else { String::new() },
+            pinned,
+            error: String::new(),
+        };
+        save_recording_meta(&dir, &meta).unwrap();
+        meta
+    };
+
+    let m1 = mk("rec-000001", "2026-12-16T10:00:00Z", "ready", true, 1000, 400);
+    let m2 = mk("rec-000002", "2026-12-16T10:01:00Z", "encoding", false, 1000, 0);
+    let _m3 = mk("rec-000003", "2026-12-16T10:02:00Z", "ready", false, 1000, 300);
+
+    // Variant resolution: encoding item must NOT serve raw when mp4 is requested, but serves raw when requested explicitly.
+    assert!(film_file_path_for_variant(&root.join(&m2.id), &m2, "mp4").is_none());
+    assert_eq!(
+        film_file_path_for_variant(&root.join(&m2.id), &m2, "raw").unwrap().2,
+        "webm"
+    );
+    assert_eq!(
+        film_file_path_for_variant(&root.join(&m1.id), &m1, "mp4").unwrap().2,
+        "mp4"
+    );
+    // Repeated lookups never delete files.
+    assert!(root.join(&m1.id).join("film.mp4").is_file());
+    assert!(root.join(&m1.id).join("raw.webm").is_file());
+
+    // Loading from disk recovers stale mid-encode recording to "error" with raw intact.
+    let loaded = load_recordings_from_disk(&root);
+    assert_eq!(loaded.len(), 3);
+    assert_eq!(loaded["rec-000002"].status, "error");
+    assert_eq!(loaded["rec-000002"].raw_bytes, 1000);
+
+    // Retention with max_count = 2 must keep pinned rec-000001 and newest rec-000003, evicting rec-000002.
+    let removed = enforce_retention_in(&root, &std::collections::HashSet::new(), 2, 10_000_000);
+    assert_eq!(removed, vec!["rec-000002".to_string()]);
+    assert!(root.join("rec-000001").is_dir());
+    assert!(!root.join("rec-000002").exists());
+    assert!(root.join("rec-000003").is_dir());
+
+    let _ = fs::remove_dir_all(&root);
+}

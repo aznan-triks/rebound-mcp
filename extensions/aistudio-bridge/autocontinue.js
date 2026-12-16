@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.45.5';
+  const AUTOCONTINUE_VERSION = '3.46.0';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -846,13 +846,17 @@
     const raw = String(text || '').replace(/\s+/g, ' ').trim();
     if (!raw || raw.length > 320) return null;
     const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    // Weekly / 7-day quota banners are informational only and must never trigger session wrap-up.
+    const mentionsWeekly = /\b(?:weekly|hebdomadaire|7[\s-]*day|7\s*jours?)\b/i.test(ascii);
+    const mentionsShortWindow = /\b(?:5[\s-]*hour|5\s*heures?|session)\b/i.test(ascii);
+    if (mentionsWeekly && !mentionsShortWindow) return null;
     // 1. Explicit percentage usage warning (EN & FR):
     // e.g. "You've used 90% of your session limit", "90% of your usage limit", "Vous avez utilise 90 % de votre limite"
-    const pctMatch = ascii.match(/\b(\d{2,3})\s*%\s*(?:of\s+(?:your\s+)?(?:(?:5[\s-]*hour|weekly|daily|session|usage|message|claude|plan)\s+)*limit|de\s+(?:votre\s+|la\s+)?(?:limite|quota)(?:\s+d['’]utilisation|\s+de\s+(?:session|messages|5\s*heures))?)/i)
+    const pctMatch = ascii.match(/\b(\d{2,3})\s*%\s*(?:of\s+(?:your\s+)?(?:(?:5[\s-]*hour|daily|session|usage|message|claude|plan)\s+)*limit|de\s+(?:votre\s+|la\s+)?(?:limite|quota)(?:\s+d['’]utilisation|\s+de\s+(?:session|messages|5\s*heures))?)/i)
       || ascii.match(/\b(?:used|atteint|utilise|consomme)\s+(\d{2,3})\s*%\b/i);
     if (pctMatch) {
       const pct = Math.min(100, Math.max(0, parseInt(pctMatch[1], 10)));
-      if (pct >= 80 && /\b(limit|limite|quota|usage|utilisation|session|message|messages|claude|5[\s-]*hour|weekly|hebdomadaire)\b/i.test(ascii)) {
+      if (pct >= 80 && /\b(limit|limite|quota|usage|utilisation|session|message|messages|claude|5[\s-]*hour)\b/i.test(ascii)) {
         return {
           matched: true,
           pct,
@@ -862,7 +866,7 @@
       }
     }
     // 2. Qualitative near-limit / approaching-limit banners (EN & FR):
-    const nearLimitRe = /\b(?:approaching\s+(?:your\s+)?(?:usage|session|message|weekly|5[\s-]*hour)?\s*limit|near\s+(?:your\s+)?(?:usage|session|message)\s*limit|only\s+\d+\s+messages?\s+(?:left|remaining)|few\s+messages?\s+(?:left|remaining)|vous\s+approchez\s+de\s+(?:votre|la)\s+limite(?:\s+d['’]utilisation|\s+de\s+session)?|plus\s+que\s+(?:\d+|quelques)\s+messages?\s+restants?)\b/i;
+    const nearLimitRe = /\b(?:approaching\s+(?:your\s+)?(?:usage|session|message|5[\s-]*hour)?\s*limit|near\s+(?:your\s+)?(?:usage|session|message)\s*limit|only\s+\d+\s+messages?\s+(?:left|remaining)|few\s+messages?\s+(?:left|remaining)|vous\s+approchez\s+de\s+(?:votre|la)\s+limite(?:\s+d['’]utilisation|\s+de\s+session)?|plus\s+que\s+(?:\d+|quelques)\s+messages?\s+restants?)\b/i;
     if (nearLimitRe.test(ascii)) {
       return {
         matched: true,
@@ -884,7 +888,10 @@
     const turnPct = maxCons > 0 ? Math.round((stepNum / maxCons) * 100) : 0;
     const ctxPct = Number(snap.contextPct || 0) || 0;
     const uq = snap.usageQuota && typeof snap.usageQuota === 'object' ? snap.usageQuota : null;
-    const uqPct = uq && Number.isFinite(Number(uq.pct)) ? Math.round(Number(uq.pct)) : 0;
+    const uqSource = uq ? String(uq.source || 'usage_quota') : '';
+    // Weekly / 7d quotas are displayed for visibility only — never trigger session wrap-up.
+    const isWeeklyOnlyQuota = uqSource === 'gemini_7d' || uqSource === 'weekly' || Boolean(uq && uq.isWeekly);
+    const uqPct = (!isWeeklyOnlyQuota && uq && Number.isFinite(Number(uq.pct))) ? Math.round(Number(uq.pct)) : 0;
 
     let pct = 0;
     let source = 'none';
@@ -892,7 +899,7 @@
 
     if (uqPct > 0 && uqPct >= ctxPct && uqPct >= turnPct) {
       pct = uqPct;
-      source = String(uq.source || 'usage_quota');
+      source = uqSource || 'usage_quota';
       detail = String(uq.detail || uq.rawText || '');
     } else if (ctxPct > 0 && ctxPct >= turnPct) {
       pct = ctxPct;
@@ -3251,13 +3258,13 @@
         updatedAtMs: Date.now(),
       };
       geminiUsageFailCount = 0;
-      const topPct = Math.max(Number(state.geminiUsage.pct5h || 0), Number(state.geminiUsage.pct7d || 0));
+      const pct5h = Number(state.geminiUsage.pct5h || 0);
       const threshold = Math.max(50, Math.min(99, Number(state.autoWrapUpPct || 90)));
-      if (topPct >= threshold) {
-        const alertKey = `gemini:${state.geminiUsage.pct5h}:${state.geminiUsage.pct7d}`;
+      if (state.geminiUsage.pct5h != null && pct5h >= threshold) {
+        const alertKey = `gemini5h:${state.geminiUsage.pct5h}`;
         if (state.quotaAlertLoggedKey !== alertKey) {
           state.quotaAlertLoggedKey = alertKey;
-          addLog('info', `Gemini usage alert: 5h=${state.geminiUsage.pct5h ?? '--'}% · 7d=${state.geminiUsage.pct7d ?? '--'}% (>= ${threshold}% wrap-up threshold)`, false);
+          addLog('info', `Gemini usage alert: 5h=${state.geminiUsage.pct5h}% · 7d=${state.geminiUsage.pct7d ?? '--'}% (>= ${threshold}% wrap-up threshold)`, false);
         }
       }
       render();
@@ -3407,12 +3414,9 @@
       if (adapter && adapter.id === 'gemini' && state.geminiUsage) {
         const p5 = state.geminiUsage.pct5h;
         const p7 = state.geminiUsage.pct7d;
-        if (p5 != null || p7 != null) {
+        // Only the rolling 5h session quota triggers wrap-up; 7d weekly quota is informational only.
+        if (p5 != null) {
           const n5 = Number(p5 || 0);
-          const n7 = Number(p7 || 0);
-          if (n7 > n5) {
-            return { pct: n7, source: 'gemini_7d', detail: `7d=${n7}% (5h=${p5 ?? '--'}%)` };
-          }
           return { pct: n5, source: 'gemini_5h', detail: `5h=${n5}% (7d=${p7 ?? '--'}%)` };
         }
       }
@@ -5126,7 +5130,7 @@
           const r5 = g.resetTime5h ? ` (resets ${formatUsageResetCountdown(g.resetTime5h)})` : '';
           const r7 = g.resetTime7d ? ` (resets ${formatUsageResetCountdown(g.resetTime7d)})` : '';
           uLine.textContent = `5h: ${g.pct5h != null ? g.pct5h + '%' : '--'}${r5} · 7d: ${g.pct7d != null ? g.pct7d + '%' : '--'}${r7}`;
-          if (Math.max(Number(g.pct5h || 0), Number(g.pct7d || 0)) >= (state.autoWrapUpPct || 90)) {
+          if (g.pct5h != null && Number(g.pct5h) >= (state.autoWrapUpPct || 90)) {
             uLine.style.color = '#f59e0b';
             uLine.style.fontWeight = '600';
           }

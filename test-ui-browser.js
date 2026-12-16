@@ -2201,6 +2201,168 @@ function killProc(p) {
       JSON.stringify(radarRes)
     );
 
+    // 6f. Recordings Library Dock (no forced modal on stop, close != delete), Saved Sessions Archive Mode & Record Replay
+    const videoSessionsRes = await cdp.evalJson(`(async () => {
+      const origGdm = navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia;
+      const origMR = window.MediaRecorder;
+      const origFfmpeg = aFfmpeg;
+      const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+      try {
+        // Disable FFmpeg for mock dummy blob bytes so server stores raw cleanly without FFmpeg error
+        aFfmpeg = false;
+        const fakeTrack = {
+          kind: 'video',
+          stop() {},
+          getSettings() { return { width: 1280, height: 720 }; },
+          addEventListener() {},
+        };
+        const fakeStream = { getVideoTracks: () => [fakeTrack], getTracks: () => [fakeTrack] };
+        if (!navigator.mediaDevices) navigator.mediaDevices = {};
+        navigator.mediaDevices.getDisplayMedia = async () => fakeStream;
+        class FakeMediaRecorder {
+          constructor(stream, opts) {
+            this.state = 'inactive';
+            this.mimeType = (opts && opts.mimeType) || 'video/webm';
+            this.ondataavailable = null;
+            this.onstop = null;
+            this.onerror = null;
+          }
+          start() {
+            this.state = 'recording';
+            setTimeout(() => {
+              if (this.ondataavailable) this.ondataavailable({ data: new Blob(['mock-video-bytes-123456'], { type: this.mimeType }) });
+            }, 30);
+          }
+          stop() {
+            if (this.state === 'inactive') return;
+            this.state = 'inactive';
+            if (this.ondataavailable) this.ondataavailable({ data: new Blob(['mock-video-tail-789'], { type: this.mimeType }) });
+            if (this.onstop) this.onstop();
+          }
+          pause() { this.state = 'paused'; }
+          resume() { this.state = 'recording'; }
+          static isTypeSupported() { return true; }
+        }
+        window.MediaRecorder = FakeMediaRecorder;
+
+        // 1) Start and stop a live recording -> must NOT force #film-modal, must appear in Recordings library
+        document.getElementById('filmer').click();
+        await sleepMs(120);
+        const recRunning = !!document.body.classList.contains('filme');
+        document.getElementById('filmer-stop').click();
+        await sleepMs(450);
+        const modalForcedOnStop = !document.getElementById('film-modal').hidden;
+        document.getElementById('btn-enregistrements').click();
+        await sleepMs(250);
+        const dockVisible = !document.getElementById('recordings-dock').hidden;
+        const cardsBeforeClose = document.querySelectorAll('#recordings-list .rec-card').length;
+        const firstId = document.querySelector('#recordings-list .rec-card')?.dataset?.recId || '';
+
+        // 2) Open preview modal explicitly, click backdrop -> closes modal WITHOUT deleting the recording
+        if (firstId) ouvrirModalFilmParId(firstId);
+        await sleepMs(100);
+        const modalOpenedExplicit = !document.getElementById('film-modal').hidden;
+        document.getElementById('film-modal').click();
+        await sleepMs(150);
+        const modalClosedByBackdrop = document.getElementById('film-modal').hidden;
+        await chargerEnregistrements();
+        const stillExistsAfterBackdrop = recordingsList.some(r => r.id === firstId);
+        // Close dock too
+        ouvrirDockEnregistrements(false);
+
+        // 3) Saved sessions: save current session, enter Archive mode, return to Live without loss
+        document.getElementById('btn-sessions-archive').click();
+        await sleepMs(250);
+        document.getElementById('sessions-save-title').value = 'QA Archive Check';
+        document.getElementById('sessions-save-go').click();
+        await sleepMs(350);
+        const savedCount = savedSessionsList.length;
+        const savedId = savedSessionsList[0]?.id || '';
+        const loadBtn = document.querySelector('#sessions-archive-list .session-arch-item .principal');
+        if (loadBtn) loadBtn.click();
+        await sleepMs(350);
+        const inArchiveMode = document.getElementById('studio-timeline')?.dataset?.mode === 'archive';
+        const archiveBadgeVisible = !document.getElementById('tl-archive-badge')?.hidden;
+        const liveBtnTxtInArchive = (document.getElementById('tl-live')?.textContent || '').trim();
+
+        // 4) Record replay from Archive mode (speed 4x) -> auto-stops at end and adds replay recording to library
+        const recCountBeforeReplay = recordingsList.length;
+        document.getElementById('filmer-replay').click();
+        await sleepMs(100);
+        const replayPopOpen = !document.getElementById('replay-rec-pop').hidden;
+        document.getElementById('replay-rec-speed').value = '4';
+        document.getElementById('filmer-replay-go').click();
+        const deadline = Date.now() + 9000;
+        while (Date.now() < deadline) {
+          if (recordingsList.length > recCountBeforeReplay && !film) break;
+          await sleepMs(150);
+        }
+        const replayRecAdded = recordingsList.length > recCountBeforeReplay;
+        const replayRecMode = recordingsList[0]?.mode || '';
+        const modalForcedOnReplay = !document.getElementById('film-modal').hidden;
+
+        // 5) Return to Live from Archive mode cleanly
+        document.getElementById('tl-live').click();
+        await sleepMs(200);
+        const backToLiveMode = document.getElementById('studio-timeline')?.dataset?.mode === 'live';
+        const archiveBadgeHiddenAfter = !!document.getElementById('tl-archive-badge')?.hidden;
+
+        // Cleanup created recordings and saved session
+        for (const r of recordingsList.slice()) {
+          await actionEnregistrement('delete', r.id);
+        }
+        if (savedId) await actionSessionArchive('delete', savedId);
+
+        return {
+          ok: true,
+          recRunning,
+          modalForcedOnStop,
+          dockVisible,
+          cardsBeforeClose,
+          modalOpenedExplicit,
+          modalClosedByBackdrop,
+          stillExistsAfterBackdrop,
+          savedCount,
+          inArchiveMode,
+          archiveBadgeVisible,
+          liveBtnTxtInArchive,
+          replayPopOpen,
+          replayRecAdded,
+          replayRecMode,
+          modalForcedOnReplay,
+          backToLiveMode,
+          archiveBadgeHiddenAfter,
+        };
+      } finally {
+        aFfmpeg = origFfmpeg;
+        if (navigator.mediaDevices) navigator.mediaDevices.getDisplayMedia = origGdm;
+        window.MediaRecorder = origMR;
+      }
+    })()`);
+    ok(
+      '6f. Recordings library dock (no forced modal, close != delete), Saved Sessions Archive mode & synchronized Record Replay',
+      Boolean(
+        videoSessionsRes.ok &&
+        videoSessionsRes.recRunning &&
+        !videoSessionsRes.modalForcedOnStop &&
+        videoSessionsRes.dockVisible &&
+        videoSessionsRes.cardsBeforeClose >= 1 &&
+        videoSessionsRes.modalOpenedExplicit &&
+        videoSessionsRes.modalClosedByBackdrop &&
+        videoSessionsRes.stillExistsAfterBackdrop &&
+        videoSessionsRes.savedCount >= 1 &&
+        videoSessionsRes.inArchiveMode &&
+        videoSessionsRes.archiveBadgeVisible &&
+        videoSessionsRes.replayPopOpen &&
+        videoSessionsRes.replayRecAdded &&
+        videoSessionsRes.replayRecMode === 'replay' &&
+        !videoSessionsRes.modalForcedOnReplay &&
+        videoSessionsRes.backToLiveMode &&
+        videoSessionsRes.archiveBadgeHiddenAfter
+      ),
+      JSON.stringify(videoSessionsRes)
+    );
+
     // 7. Zero uncaught exceptions, console errors, or failed HTTP requests
     ok(
       '7. Zero uncaught JS exceptions, console errors, or failed local HTTP requests across entire session',

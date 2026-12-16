@@ -231,4 +231,78 @@ async fn scene_feed_tree_events_and_local_preview_hardening() {
         .await
         .unwrap();
     assert!(matches!(unauth.status().as_u16(), 401 | 403));
+
+    // 6. Saved sessions archive API: save, list, load (pre-rendered), pin, rename, import, delete
+    let save_res: Value = srv
+        .client
+        .post(format!("{}/api/sessions-save", srv.base_url))
+        .header("X-Easy-Mcp-Admin", &adm)
+        .json(&json!({ "title": "Milestone snapshot" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(save_res["ok"], true, "save_res={save_res}");
+    let arch_id = save_res["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(save_res["session"]["title"], "Milestone snapshot");
+    assert!(save_res["session"]["eventCount"].as_u64().unwrap_or(0) >= 2);
+
+    let list_res: Value = srv
+        .client
+        .get(format!("{}/api/sessions-saved", srv.base_url))
+        .header("X-Easy-Mcp-Admin", &adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_res["ok"], true);
+    assert!(list_res["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == arch_id));
+
+    let load_res: Value = srv
+        .client
+        .get(format!("{}/api/sessions-saved?id={arch_id}&pre=1", srv.base_url))
+        .header("X-Easy-Mcp-Admin", &adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(load_res["ok"], true);
+    assert_eq!(load_res["archive"]["title"], "Milestone snapshot");
+    assert!(!load_res["archive"]["events"].as_array().unwrap().is_empty());
+
+    let pin_res: Value = srv
+        .client
+        .post(format!("{}/api/sessions-saved/action", srv.base_url))
+        .header("X-Easy-Mcp-Admin", &adm)
+        .json(&json!({ "action": "pin", "id": arch_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pin_res["ok"], true);
+    assert_eq!(pin_res["session"]["pinned"], true);
+
+    let del_res: Value = srv
+        .client
+        .delete(format!("{}/api/sessions-saved?id={arch_id}", srv.base_url))
+        .header("X-Easy-Mcp-Admin", &adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_res["ok"], true);
 }

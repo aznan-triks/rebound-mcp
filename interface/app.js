@@ -515,6 +515,7 @@ function resetVueStudio() {
   if ($('#chg-liste')) $('#chg-liste').replaceChildren();
   if ($('#chg-compte')) $('#chg-compte').textContent = '0';
   if (typeof arreterReplay === 'function') arreterReplay(false);
+  if (typeof archiveMode !== 'undefined') archiveMode = null;
   historiqueScene.length = 0; timelineIdx = -1;
   if (typeof majBarreTimeline === 'function') majBarreTimeline();
   apercuBase = ''; apercuPage = '';
@@ -1573,6 +1574,17 @@ function fermerTousMenus(sauf = '') {
   if (sauf !== 'seance-drawer' && $('#studio-seance-drawer') && !$('#studio-seance-drawer').hidden) {
     ouvrirSeanceTiroir(false);
   }
+  if (sauf !== 'sessions-archive' && $('#sessions-archive-pop') && !$('#sessions-archive-pop').hidden) {
+    $('#sessions-archive-pop').hidden = true;
+    $('#btn-sessions-archive')?.setAttribute('aria-expanded', 'false');
+  }
+  if (sauf !== 'replay-rec' && $('#replay-rec-pop') && !$('#replay-rec-pop').hidden) {
+    $('#replay-rec-pop').hidden = true;
+    $('#filmer-replay')?.setAttribute('aria-expanded', 'false');
+  }
+  if (sauf !== 'recordings-dock' && $('#recordings-dock') && !$('#recordings-dock').hidden) {
+    if (typeof ouvrirDockEnregistrements === 'function') ouvrirDockEnregistrements(false);
+  }
 }
 function creerMenuOverflow(scope, items) {
   const wrap = document.createElement('div');
@@ -1712,6 +1724,9 @@ addEventListener('keydown', e => {
     if (agPop && !agPop.hidden) { fermerTousMenus(); $('#sessions-pilules .sessions-menu-btn')?.focus(); return; }
     if ($('#studio-menu-pop') && !$('#studio-menu-pop').hidden) { fermerTousMenus(); $('#studio-menu-btn')?.focus(); return; }
     if ($('#live-plan-pop') && !$('#live-plan-pop').hidden) { fermerTousMenus(); $('#live-plan-pill')?.focus(); return; }
+    if ($('#sessions-archive-pop') && !$('#sessions-archive-pop').hidden) { fermerTousMenus(); $('#btn-sessions-archive')?.focus(); return; }
+    if ($('#replay-rec-pop') && !$('#replay-rec-pop').hidden) { fermerTousMenus(); $('#filmer-replay')?.focus(); return; }
+    if ($('#recordings-dock') && !$('#recordings-dock').hidden) { ouvrirDockEnregistrements(false); $('#btn-enregistrements')?.focus(); return; }
     if (!$('#film-modal').hidden) { fermerModalFilm(); return; }
     if (!$('#ed-recherche').hidden) { fermerRechercheEditeur(); return; }
     if (document.querySelector('.multi-tile-plan-pop:not([hidden])')) { fermerPlansTuilesMulti(0); return; }
@@ -1973,6 +1988,12 @@ document.addEventListener('click', ev => {
   if (!ev.target.closest('#sessions-pilules')) {
     const agPop = $('#sessions-pilules .sessions-menu-pop');
     if (agPop && !agPop.hidden) { agPop.hidden = true; $('#sessions-pilules .sessions-menu-btn')?.setAttribute('aria-expanded', 'false'); }
+  }
+  if (!ev.target.closest('.tl-pop-anchor')) {
+    const saPop = $('#sessions-archive-pop');
+    if (saPop && !saPop.hidden) { saPop.hidden = true; $('#btn-sessions-archive')?.setAttribute('aria-expanded', 'false'); }
+    const rrPop = $('#replay-rec-pop');
+    if (rrPop && !rrPop.hidden) { rrPop.hidden = true; $('#filmer-replay')?.setAttribute('aria-expanded', 'false'); }
   }
 });
 window.addEventListener('resize', () => {
@@ -2493,22 +2514,34 @@ brancherPoignee($('#poignee-terminal'), '--term-h', 'studio_term_h', 'terminalHe
   return Math.round(Math.max(100, Math.min(r.height * 0.62, r.bottom - e.clientY))) + 'px';
 });
 
-// ---- Recording (Region Capture + codec fallback + live HUD + pause/resume + preview modal) ----
+// ---- Recording (Region Capture + persistent library dock + live FFmpeg progress + replay capture) ----
 let film = null, compression = false, aFfmpeg = false;
 let recDebut = 0, recPauseDebut = 0, recPauseTotal = 0, recOctets = 0, recChronoId = null;
-let priseActuelle = null; // { blob, ext, url, duree, compresse }
+let recModeActuel = 'live', filmerReplayActif = false;
+let recordingsList = [];
+let recordingsMeta = { totalBytes: 0, maxRecordings: 20, maxRecordingsMb: 500 };
+let recordingsPollTimer = null;
+let uploadingCount = 0;
+let modalFilmId = null, dockPreviewId = null;
+let lastFinishedRecId = null;
 
 const formaterDuree = ms => {
-  const s = Math.max(0, Math.floor(ms / 1000));
+  const s = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
   return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
 };
+const formaterMo = bytes => ((Number(bytes) || 0) / 1048576).toFixed(1);
+const filmUrlFor = (id, variant = 'mp4', download = false) =>
+  `./api/film-fichier?id=${encodeURIComponent(id)}&variant=${encodeURIComponent(variant)}${download ? '&download=1' : ''}&t=${encodeURIComponent(JETON)}`;
+const estRecActif = rec => rec && ['uploading', 'probing', 'encoding'].includes(rec.status);
+
 function majHudFilm() {
   const enCours = !!film;
   const enPause = enCours && film.state === 'paused';
   const hud = $('#rec-hud');
-  if (hud) hud.hidden = !enCours && !compression;
+  if (hud) hud.hidden = !enCours;
   if ($('#filmer')) {
-    $('#filmer').hidden = enCours || compression;
+    $('#filmer').hidden = enCours;
+    $('#filmer').disabled = false;
   }
   if ($('#rec-pill')) {
     $('#rec-pill').hidden = !enCours;
@@ -2520,9 +2553,9 @@ function majHudFilm() {
     $('#filmer-pause').dataset.tooltip = enPause ? t('ui.studio.resume_record_title') : t('ui.studio.pause_record_title');
   }
   if ($('#filmer-stop')) {
-    $('#filmer-stop').hidden = !enCours && !compression;
-    $('#filmer-stop').disabled = compression;
-    $('#filmer-stop').textContent = compression ? t('ui.studio.compressing') : t('ui.studio.stop_record');
+    $('#filmer-stop').hidden = !enCours;
+    $('#filmer-stop').disabled = false;
+    $('#filmer-stop').textContent = t('ui.studio.stop_record');
     $('#filmer-stop').dataset.tooltip = t('ui.studio.stop_record_title');
   }
   if (enCours) {
@@ -2533,106 +2566,503 @@ function majHudFilm() {
 }
 function libelleFilm() {
   if ($('#filmer')) {
-    $('#filmer').textContent = film ? t('ui.studio.stop_record') : compression ? t('ui.studio.compressing') : t('ui.studio.record');
-    $('#filmer').disabled = compression;
+    $('#filmer').textContent = film ? t('ui.studio.stop_record') : t('ui.studio.record');
+    $('#filmer').disabled = false;
     $('#filmer').dataset.tooltip = t('ui.studio.record_title');
     $('#filmer').removeAttribute('title');
   }
   majHudFilm();
+  majBarreStatutEnregistrements();
 }
-function telecharger(video, ext) {
-  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(video), download: `rebound-mcp-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-')}.${ext}` });
-  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+
+function telechargerEnregistrement(rec, variant = 'mp4') {
+  if (!rec || !rec.id) return;
+  const ext = variant === 'mp4' ? 'mp4' : (rec.rawExt || 'webm');
+  const safeBase = String(rec.title || rec.id).replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || rec.id;
+  const a = Object.assign(document.createElement('a'), {
+    href: filmUrlFor(rec.id, variant, true),
+    download: `${safeBase}.${ext}`,
+  });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  toast(t('ui.studio.record_saved'));
 }
-async function compresser(prise) {
-  const headers = { 'X-Token': JETON };
-  const envoi = await fetch('./api/film', { method: 'POST', headers, body: prise });
-  if (!envoi.ok) throw new Error((await envoi.json().catch(() => ({}))).erreur || envoi.statusText || `HTTP ${envoi.status}`);
-  const { id } = await envoi.json();
-  let etat; do { await pause(900); etat = await api('film-etat', { id }); } while (!etat.fini);
-  if (!etat.ok) throw new Error(etat.erreur);
-  const r = await fetch('./api/film-fichier?id=' + id, { headers });
-  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).erreur || r.statusText || `HTTP ${r.status}`);
-  return { video: await r.blob(), encodeur: etat.encodeur };
-}
-function fermerModalFilm() {
-  const v = $('#film-video');
-  v.pause(); v.removeAttribute('src'); v.load();
-  if (priseActuelle && priseActuelle.url) URL.revokeObjectURL(priseActuelle.url);
-  priseActuelle = null;
-  $('#film-modal').hidden = true;
-}
-async function lancerCompressionPrise() {
-  if (!priseActuelle || compression) return;
-  const ciblePrise = priseActuelle;
-  const avantTaille = ciblePrise.blob.size;
-  const avantMo = (avantTaille / 1048576).toFixed(1);
-  const btn = $('#film-compresser'), fp = $('#film-progress'), fpTxt = $('#film-progress-txt');
-  compression = true; btn.disabled = true; btn.hidden = false; btn.textContent = t('ui.studio.compressing'); libelleFilm();
-  majGlobalProgress();
-  const compStart = Date.now();
-  if (fp) fp.hidden = false;
-  if (fpTxt) fpTxt.textContent = t('ui.studio.compress_progress', { sec: 0 });
-  const compTic = setInterval(() => {
-    if (fpTxt) fpTxt.textContent = t('ui.studio.compress_progress', { sec: Math.floor((Date.now() - compStart) / 1000) });
-  }, 500);
-  try {
-    const { video, encodeur } = await compresser(ciblePrise.blob);
-    if (priseActuelle !== ciblePrise || !video.size) return;
-    if (video.size < avantTaille || ciblePrise.ext !== 'mp4') {
-      URL.revokeObjectURL(priseActuelle.url);
-      priseActuelle.blob = video;
-      priseActuelle.ext = 'mp4';
-      priseActuelle.url = URL.createObjectURL(video);
-      priseActuelle.compresse = true;
-      const v = $('#film-video');
-      v.src = priseActuelle.url;
-      v.load();
-      const apresMo = (video.size / 1048576).toFixed(1);
-      if (video.size < avantTaille) {
-        $('#film-modal-meta').textContent = t('ui.studio.modal_compressed', { size: apresMo, before: avantMo, encoder: encodeur });
-        toast(t('ui.studio.record_compressed', { size: apresMo, before: avantMo, encoder: encodeur }));
-      } else {
-        $('#film-modal-meta').textContent = t('ui.studio.modal_meta', { dur: priseActuelle.duree, size: apresMo, fmt: `MP4 (${encodeur})` });
-      }
+
+function majBarreStatutEnregistrements() {
+  const badge = $('#recordings-count');
+  if (badge) {
+    badge.textContent = String(recordingsList.length);
+    badge.hidden = recordingsList.length === 0;
+  }
+  const pill = $('#rec-status-pill');
+  if (!pill) return;
+  if (uploadingCount > 0) {
+    pill.hidden = false;
+    pill.className = 'mini-btn rec-status-pill';
+    pill.textContent = t('ui.studio.rec_uploading');
+    pill.dataset.recId = '';
+    return;
+  }
+  const active = recordingsList.find(estRecActif);
+  if (active) {
+    pill.hidden = false;
+    pill.className = 'mini-btn rec-status-pill';
+    pill.textContent = active.status === 'probing'
+      ? t('ui.studio.rec_probing')
+      : t('ui.studio.rec_encoding_pct', { pct: active.progressPct || 0, sec: (active.encodedSec || 0).toFixed(1) });
+    pill.dataset.recId = active.id;
+    return;
+  }
+  const recent = lastFinishedRecId ? recordingsList.find(r => r.id === lastFinishedRecId) : null;
+  if (recent) {
+    pill.hidden = false;
+    pill.dataset.recId = recent.id;
+    if (recent.status === 'error') {
+      pill.className = 'mini-btn rec-status-pill error';
+      pill.textContent = t('ui.studio.rec_error_pill');
     } else {
-      priseActuelle.compresse = true;
-      $('#film-modal-meta').textContent = t('ui.studio.modal_meta', { dur: priseActuelle.duree, size: avantMo, fmt: ciblePrise.ext.toUpperCase() });
+      const sz = recent.mp4Bytes > 0 ? recent.mp4Bytes : recent.rawBytes;
+      pill.className = 'mini-btn rec-status-pill ready';
+      pill.textContent = t('ui.studio.rec_ready_pill', { size: formaterMo(sz) });
     }
-    btn.hidden = true;
-  } catch (e) {
-    if (priseActuelle === ciblePrise) {
-      btn.disabled = false; btn.hidden = false; btn.textContent = t('ui.studio.modal_compress');
-      toast(t('ui.studio.compress_failed', { err: e.message }), true);
+    return;
+  }
+  pill.hidden = true;
+  pill.dataset.recId = '';
+}
+
+function syncModalFilmEtat() {
+  const modal = $('#film-modal');
+  if (!modal || modal.hidden || !modalFilmId) return;
+  const rec = recordingsList.find(r => r.id === modalFilmId);
+  if (!rec) { fermerModalFilm(); return; }
+  const active = estRecActif(rec);
+  const hasMp4 = rec.status === 'ready' && rec.mp4Bytes > 0;
+  const hasRaw = rec.rawBytes > 0;
+  const rawExt = (rec.rawExt || 'webm').toUpperCase();
+  const dur = formaterDuree(rec.durationMs);
+
+  const titreEl = $('#film-modal-titre');
+  if (titreEl) titreEl.textContent = rec.title || t('ui.studio.modal_title');
+
+  const metaEl = $('#film-modal-meta');
+  if (metaEl) {
+    if (hasMp4 && hasRaw && rec.mp4Bytes < rec.rawBytes) {
+      metaEl.textContent = t('ui.studio.modal_compressed', {
+        size: formaterMo(rec.mp4Bytes),
+        before: formaterMo(rec.rawBytes),
+        encoder: rec.encoder || 'h264',
+      });
+    } else if (hasMp4) {
+      metaEl.textContent = t('ui.studio.modal_meta', { dur, size: formaterMo(rec.mp4Bytes), fmt: `MP4 (${rec.encoder || 'h264'})` });
+    } else {
+      metaEl.textContent = t('ui.studio.modal_meta', { dur, size: formaterMo(rec.rawBytes), fmt: rawExt });
     }
-  } finally {
-    clearInterval(compTic);
-    if (fp) fp.hidden = true;
-    compression = false; libelleFilm(); majGlobalProgress();
+  }
+
+  const fp = $('#film-progress'), fpTxt = $('#film-progress-txt'), fpFill = $('#film-progress-fill');
+  if (fp) fp.hidden = !active;
+  if (active) {
+    if (fpTxt) {
+      fpTxt.textContent = rec.status === 'probing'
+        ? t('ui.studio.rec_probing')
+        : t('ui.studio.rec_encoding_pct', { pct: rec.progressPct || 0, sec: (rec.encodedSec || 0).toFixed(1) });
+    }
+    if (fpFill) fpFill.style.width = `${Math.max(4, rec.progressPct || 0)}%`;
+  }
+
+  const btnDl = $('#film-telecharger');
+  const btnRaw = $('#film-telecharger-brut');
+  const btnComp = $('#film-compresser');
+  if (btnDl) {
+    if (active) {
+      btnDl.disabled = true;
+      btnDl.textContent = t('ui.studio.rec_encoding_wait', { pct: rec.progressPct || 0 });
+    } else if (hasMp4) {
+      btnDl.disabled = false;
+      btnDl.textContent = t('ui.studio.rec_download_mp4', { size: formaterMo(rec.mp4Bytes) });
+    } else if (hasRaw) {
+      btnDl.disabled = false;
+      btnDl.textContent = t('ui.studio.rec_download_raw_full', { ext: rec.rawExt || 'webm' });
+    } else {
+      btnDl.disabled = true;
+      btnDl.textContent = t('ui.studio.modal_download');
+    }
+  }
+  if (btnRaw) {
+    btnRaw.hidden = !(hasRaw && (active || hasMp4));
+    btnRaw.textContent = t('ui.studio.rec_download_raw_full', { ext: rec.rawExt || 'webm' });
+  }
+  if (btnComp) {
+    btnComp.hidden = !aFfmpeg || active || hasMp4 || !hasRaw;
+    btnComp.disabled = active;
+    btnComp.textContent = rec.status === 'error' ? t('ui.studio.rec_retry') : t('ui.studio.modal_compress');
+  }
+
+  const v = $('#film-video');
+  const wantSrc = filmUrlFor(rec.id, hasMp4 ? 'mp4' : 'raw', false);
+  if (v && v.dataset.loadedVariant !== (hasMp4 ? 'mp4' : 'raw')) {
+    const curTime = v.currentTime || 0;
+    v.src = wantSrc;
+    v.dataset.loadedVariant = hasMp4 ? 'mp4' : 'raw';
+    if (curTime > 0) {
+      v.addEventListener('loadedmetadata', () => { try { v.currentTime = Math.min(curTime, v.duration || curTime); } catch {} }, { once: true });
+    }
   }
 }
-function ouvrirModalFilm(blob, ext, dureeMs) {
-  if (priseActuelle && priseActuelle.url) URL.revokeObjectURL(priseActuelle.url);
-  const url = URL.createObjectURL(blob);
-  priseActuelle = { blob, ext, url, duree: formaterDuree(dureeMs), compresse: false };
-  $('#film-video').src = url;
-  $('#film-modal-meta').textContent = t('ui.studio.modal_meta', { dur: priseActuelle.duree, size: (blob.size / 1048576).toFixed(1), fmt: ext.toUpperCase() });
-  const btnComp = $('#film-compresser');
-  btnComp.hidden = !aFfmpeg;
-  btnComp.disabled = false;
-  btnComp.textContent = t('ui.studio.modal_compress');
-  $('#film-modal').hidden = false;
-  if (aFfmpeg) lancerCompressionPrise();
+
+function rendreDockEnregistrements() {
+  const usageEl = $('#recordings-usage');
+  if (usageEl) {
+    usageEl.textContent = t('ui.studio.recordings_usage', {
+      count: recordingsList.length,
+      max: recordingsMeta.maxRecordings || 20,
+      used: formaterMo(recordingsMeta.totalBytes || 0),
+      limit: recordingsMeta.maxRecordingsMb || 500,
+    });
+  }
+  const listEl = $('#recordings-list');
+  if (!listEl) return;
+  if (!recordingsList.length) {
+    listEl.replaceChildren(Object.assign(document.createElement('p'), {
+      className: 'doux',
+      textContent: t('ui.studio.recordings_empty'),
+    }));
+    return;
+  }
+  listEl.replaceChildren(...recordingsList.map(rec => {
+    const active = estRecActif(rec);
+    const hasMp4 = rec.status === 'ready' && rec.mp4Bytes > 0;
+    const hasRaw = rec.rawBytes > 0;
+    const rawExt = rec.rawExt || 'webm';
+
+    const card = Object.assign(document.createElement('div'), {
+      className: 'rec-card' + (active ? ' is-encoding' : rec.status === 'error' ? ' is-error' : ''),
+    });
+    card.dataset.recId = rec.id;
+
+    const top = Object.assign(document.createElement('div'), { className: 'rec-card-top' });
+    const titleEl = Object.assign(document.createElement('span'), {
+      className: 'rec-card-title',
+      textContent: `${rec.pinned ? '📌 ' : ''}${rec.title || rec.id}`,
+      title: rec.title || rec.id,
+    });
+    const badges = Object.assign(document.createElement('span'), { className: 'rec-card-badges' });
+    badges.append(Object.assign(document.createElement('span'), {
+      className: 'rec-tag' + (rec.mode === 'replay' ? ' replay' : ''),
+      textContent: rec.mode === 'replay' ? t('ui.studio.rec_mode_replay') : t('ui.studio.rec_mode_live'),
+    }));
+    if (hasMp4 && hasRaw && rec.mp4Bytes < rec.rawBytes) {
+      const gain = Math.round((1 - rec.mp4Bytes / rec.rawBytes) * 100);
+      if (gain > 0) {
+        badges.append(Object.assign(document.createElement('span'), {
+          className: 'rec-tag gain',
+          textContent: `-${gain}%`,
+        }));
+      }
+    }
+    top.append(titleEl, badges);
+    card.append(top);
+
+    const meta = Object.assign(document.createElement('div'), { className: 'rec-card-meta' });
+    const when = rec.createdAt ? new Date(rec.createdAt).toLocaleTimeString().slice(0, 5) : '';
+    const parts = [formaterDuree(rec.durationMs)];
+    if (hasMp4) parts.push(`MP4 ${formaterMo(rec.mp4Bytes)} MB`);
+    else if (hasRaw) parts.push(`${rawExt.toUpperCase()} ${formaterMo(rec.rawBytes)} MB`);
+    if (rec.encoder) parts.push(rec.encoder);
+    if (rec.project) parts.push(rec.project);
+    if (when) parts.push(when);
+    meta.textContent = parts.join(' · ');
+    card.append(meta);
+
+    if (active) {
+      const progRow = Object.assign(document.createElement('div'), { className: 'rec-card-meta' });
+      progRow.textContent = rec.status === 'probing'
+        ? t('ui.studio.rec_probing')
+        : t('ui.studio.rec_encoding_pct', { pct: rec.progressPct || 0, sec: (rec.encodedSec || 0).toFixed(1) });
+      const track = Object.assign(document.createElement('div'), { className: 'film-progress-track' });
+      const fill = Object.assign(document.createElement('div'), { className: 'film-progress-fill' });
+      fill.style.width = `${Math.max(4, rec.progressPct || 0)}%`;
+      track.append(fill);
+      card.append(progRow, track);
+    } else if (rec.status === 'error' && rec.error) {
+      card.append(Object.assign(document.createElement('div'), {
+        className: 'rec-card-meta',
+        textContent: rec.error,
+      }));
+    }
+
+    const actions = Object.assign(document.createElement('div'), { className: 'rec-card-actions' });
+    const btnPlay = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn',
+      textContent: t('ui.studio.rec_play'),
+    });
+    btnPlay.addEventListener('click', () => ouvrirApercuDockEnregistrement(rec));
+    actions.append(btnPlay);
+
+    const btnMainDl = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn principal',
+    });
+    if (active) {
+      btnMainDl.disabled = true;
+      btnMainDl.textContent = t('ui.studio.rec_encoding_wait', { pct: rec.progressPct || 0 });
+    } else if (hasMp4) {
+      btnMainDl.textContent = t('ui.studio.rec_download_mp4', { size: formaterMo(rec.mp4Bytes) });
+      btnMainDl.addEventListener('click', () => telechargerEnregistrement(rec, 'mp4'));
+    } else {
+      btnMainDl.disabled = !hasRaw;
+      btnMainDl.textContent = t('ui.studio.rec_download_raw_full', { ext: rawExt });
+      btnMainDl.addEventListener('click', () => telechargerEnregistrement(rec, 'raw'));
+    }
+    actions.append(btnMainDl);
+
+    if (hasRaw && (active || hasMp4)) {
+      const btnRaw = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: 'mini-btn',
+        textContent: t('ui.studio.rec_download_raw', { ext: rawExt }),
+      });
+      btnRaw.addEventListener('click', () => telechargerEnregistrement(rec, 'raw'));
+      actions.append(btnRaw);
+    }
+
+    if (aFfmpeg && !active && !hasMp4 && hasRaw) {
+      const btnRetry = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: 'mini-btn',
+        textContent: rec.status === 'error' ? t('ui.studio.rec_retry') : t('ui.studio.modal_compress'),
+      });
+      btnRetry.addEventListener('click', () => actionEnregistrement('retry-compress', rec.id));
+      actions.append(btnRetry);
+    }
+
+    const btnPin = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn',
+      textContent: rec.pinned ? t('ui.studio.rec_unpin') : t('ui.studio.rec_pin'),
+    });
+    btnPin.addEventListener('click', () => actionEnregistrement(rec.pinned ? 'unpin' : 'pin', rec.id));
+    actions.append(btnPin);
+
+    const btnRename = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn',
+      textContent: t('ui.studio.rec_rename'),
+    });
+    btnRename.addEventListener('click', () => {
+      const next = window.prompt(t('ui.studio.rec_rename_prompt'), rec.title || rec.id);
+      if (next && next.trim()) actionEnregistrement('rename', rec.id, { title: next.trim() });
+    });
+    actions.append(btnRename);
+
+    const btnDel = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn danger',
+      textContent: t('ui.studio.modal_discard'),
+    });
+    btnDel.addEventListener('click', () => demanderSuppressionEnregistrement(rec));
+    actions.append(btnDel);
+
+    card.append(actions);
+    return card;
+  }));
 }
-$('#film-modal-fermer').addEventListener('click', fermerModalFilm);
-$('#film-supprimer').addEventListener('click', fermerModalFilm);
-$('#film-modal').addEventListener('click', ev => { if (ev.target === $('#film-modal')) fermerModalFilm(); });
-$('#film-telecharger').addEventListener('click', () => {
-  if (!priseActuelle) return;
-  telecharger(priseActuelle.blob, priseActuelle.ext);
-  toast(t('ui.studio.record_saved'));
+
+function ouvrirApercuDockEnregistrement(rec) {
+  if (!rec) return;
+  dockPreviewId = rec.id;
+  const wrap = $('#recordings-preview'), v = $('#recordings-dock-video'), tit = $('#recordings-preview-title');
+  if (tit) tit.textContent = rec.title || rec.id;
+  if (wrap) wrap.hidden = false;
+  if (v) {
+    v.src = filmUrlFor(rec.id, rec.status === 'ready' && rec.mp4Bytes > 0 ? 'mp4' : 'raw', false);
+    v.play().catch(() => {});
+  }
+}
+
+function fermerApercuDockEnregistrement() {
+  dockPreviewId = null;
+  const wrap = $('#recordings-preview'), v = $('#recordings-dock-video');
+  if (v) { v.pause(); v.removeAttribute('src'); v.load(); }
+  if (wrap) wrap.hidden = true;
+}
+
+function ouvrirDockEnregistrements(open, previewId = null) {
+  const dock = $('#recordings-dock');
+  const btn = $('#btn-enregistrements');
+  if (!dock) return;
+  const show = !!open;
+  if (show) fermerTousMenus('recordings-dock');
+  dock.hidden = !show;
+  if (btn) btn.setAttribute('aria-expanded', String(show));
+  if (show) {
+    chargerEnregistrements().then(() => {
+      if (previewId) {
+        const found = recordingsList.find(r => r.id === previewId);
+        if (found) ouvrirApercuDockEnregistrement(found);
+      }
+    });
+  } else {
+    // Closing the dock NEVER deletes any recording.
+    fermerApercuDockEnregistrement();
+  }
+}
+
+async function chargerEnregistrements() {
+  try {
+    const r = await api('films');
+    if (r && r.ok && Array.isArray(r.recordings)) {
+      const prevActive = new Set(recordingsList.filter(estRecActif).map(x => x.id));
+      recordingsList = r.recordings;
+      recordingsMeta = {
+        totalBytes: r.totalBytes || 0,
+        maxRecordings: r.maxRecordings || 20,
+        maxRecordingsMb: r.maxRecordingsMb || 500,
+      };
+      if (typeof r.hasFfmpeg === 'boolean') aFfmpeg = r.hasFfmpeg;
+      for (const rec of recordingsList) {
+        if (prevActive.has(rec.id) && !estRecActif(rec)) {
+          lastFinishedRecId = rec.id;
+          if (rec.status === 'ready' && rec.mp4Bytes > 0 && rec.rawBytes > 0 && rec.mp4Bytes < rec.rawBytes) {
+            toast(t('ui.studio.record_compressed', {
+              size: formaterMo(rec.mp4Bytes),
+              before: formaterMo(rec.rawBytes),
+              encoder: rec.encoder || 'h264',
+            }));
+          } else if (rec.status === 'error') {
+            toast(t('ui.studio.compress_failed', { err: rec.error || 'error' }), true);
+          }
+        }
+      }
+      compression = uploadingCount > 0 || recordingsList.some(estRecActif);
+      majGlobalProgress();
+      majBarreStatutEnregistrements();
+      rendreDockEnregistrements();
+      syncModalFilmEtat();
+      if (recordingsList.some(estRecActif)) {
+        if (!recordingsPollTimer) {
+          recordingsPollTimer = setTimeout(() => {
+            recordingsPollTimer = null;
+            chargerEnregistrements();
+          }, 900);
+        }
+      }
+    }
+  } catch {}
+}
+
+async function actionEnregistrement(action, id = '', extra = {}) {
+  try {
+    const r = await api('film-action', { action, id, ...extra });
+    if (!r || !r.ok) {
+      toast((r && r.erreur) || 'error', true);
+      return;
+    }
+    if (action === 'delete') {
+      if (modalFilmId === id) fermerModalFilm();
+      if (dockPreviewId === id) fermerApercuDockEnregistrement();
+      if (lastFinishedRecId === id) lastFinishedRecId = null;
+      toast(t('ui.studio.rec_deleted'));
+    }
+    await chargerEnregistrements();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function demanderSuppressionEnregistrement(rec) {
+  if (!rec) return;
+  confirmerAction(t('ui.studio.rec_delete_confirm', { title: rec.title || rec.id }), () => actionEnregistrement('delete', rec.id));
+}
+
+function fermerModalFilm() {
+  // Closing the preview modal NEVER deletes the recording; it stays in the library.
+  const v = $('#film-video');
+  if (v) { v.pause(); v.removeAttribute('src'); delete v.dataset.loadedVariant; v.load(); }
+  modalFilmId = null;
+  if ($('#film-modal')) $('#film-modal').hidden = true;
+}
+
+function ouvrirModalFilmParId(id) {
+  const rec = recordingsList.find(r => r.id === id);
+  if (!rec) return;
+  fermerApercuDockEnregistrement();
+  modalFilmId = rec.id;
+  if ($('#film-modal')) $('#film-modal').hidden = false;
+  const v = $('#film-video');
+  if (v) delete v.dataset.loadedVariant;
+  syncModalFilmEtat();
+}
+
+async function envoyerPriseServeur(blob, ext, dureeMs, mode = 'live') {
+  uploadingCount += 1;
+  compression = true;
+  majGlobalProgress();
+  majBarreStatutEnregistrements();
+  try {
+    const projName = (dernierMcp && dernierMcp.dossier) ? nomDossier(dernierMcp.dossier) : '';
+    const headers = {
+      'X-Token': JETON,
+      'X-Film-Project': encodeURIComponent(projName),
+      'X-Film-Mode': mode === 'replay' ? 'replay' : 'live',
+      'X-Film-Duration-Ms': String(Math.max(0, Math.round(dureeMs || 0))),
+      'X-Film-Ext': ext || 'webm',
+      'X-Film-Compress': aFfmpeg ? '1' : '0',
+    };
+    const envoi = await fetch('./api/film', { method: 'POST', headers, body: blob });
+    if (!envoi.ok) throw new Error((await envoi.json().catch(() => ({}))).erreur || envoi.statusText || `HTTP ${envoi.status}`);
+    const data = await envoi.json();
+    if (data && data.id) lastFinishedRecId = data.id;
+    toast(mode === 'replay'
+      ? t('ui.studio.rec_replay_done')
+      : (aFfmpeg ? t('ui.studio.rec_encoding_bg') : t('ui.studio.rec_saved_dock')));
+  } catch (e) {
+    toast(t('ui.studio.rec_error', { err: e.message }), true);
+  } finally {
+    uploadingCount = Math.max(0, uploadingCount - 1);
+    await chargerEnregistrements();
+  }
+}
+
+$('#film-modal-fermer')?.addEventListener('click', fermerModalFilm);
+$('#film-supprimer')?.addEventListener('click', () => {
+  const rec = recordingsList.find(r => r.id === modalFilmId);
+  if (rec) demanderSuppressionEnregistrement(rec);
 });
-$('#film-compresser').addEventListener('click', lancerCompressionPrise);
+// Clicking outside the modal closes preview only — NEVER discards the recording.
+$('#film-modal')?.addEventListener('click', ev => { if (ev.target === $('#film-modal')) fermerModalFilm(); });
+$('#film-telecharger')?.addEventListener('click', () => {
+  const rec = recordingsList.find(r => r.id === modalFilmId);
+  if (!rec || estRecActif(rec)) return;
+  const variant = (rec.status === 'ready' && rec.mp4Bytes > 0) ? 'mp4' : 'raw';
+  telechargerEnregistrement(rec, variant);
+});
+$('#film-telecharger-brut')?.addEventListener('click', () => {
+  const rec = recordingsList.find(r => r.id === modalFilmId);
+  if (rec) telechargerEnregistrement(rec, 'raw');
+});
+$('#film-compresser')?.addEventListener('click', () => {
+  if (modalFilmId) actionEnregistrement('retry-compress', modalFilmId);
+});
+$('#btn-enregistrements')?.addEventListener('click', ev => {
+  ev.stopPropagation();
+  const dock = $('#recordings-dock');
+  ouvrirDockEnregistrements(dock ? dock.hidden : true);
+});
+$('#rec-status-pill')?.addEventListener('click', ev => {
+  ev.stopPropagation();
+  const rid = ev.currentTarget.dataset.recId || null;
+  ouvrirDockEnregistrements(true, rid);
+});
+$('#recordings-dock-fermer')?.addEventListener('click', () => ouvrirDockEnregistrements(false));
+$('#recordings-prune')?.addEventListener('click', () => actionEnregistrement('prune'));
+$('#recordings-preview-close')?.addEventListener('click', fermerApercuDockEnregistrement);
+$('#recordings-preview-expand')?.addEventListener('click', () => {
+  if (dockPreviewId) ouvrirModalFilmParId(dockPreviewId);
+});
 
 function creerEnregistreur(flux, format) {
   const essais = [
@@ -2655,11 +3085,15 @@ function creerEnregistreur(flux, format) {
   throw new Error('MediaRecorder unavailable');
 }
 
-addEventListener('beforeunload', e => { if (film || compression) e.preventDefault(); });
-async function filmer() {
+addEventListener('beforeunload', e => { if (film || uploadingCount > 0) e.preventDefault(); });
+async function filmer(opts = {}) {
   if (film) {
     try { if (film.state !== 'inactive') film.stop(); } catch {}
     return;
+  }
+  const mode = opts.mode === 'replay' ? 'replay' : 'live';
+  if (mode === 'replay' && (historiqueScene.length < 2 || vueMultiActive)) {
+    return toast(t('ui.studio.rec_replay_need_steps'), true);
   }
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
     return toast(t('ui.studio.rec_error', { err: 'Screen capture API unavailable in this window' }), true);
@@ -2676,16 +3110,16 @@ async function filmer() {
   } catch (e) { return toast(t('ui.studio.record_cancelled', { err: e.message }), true); }
 
   const piste = flux.getVideoTracks()[0];
-  if ('contentHint' in piste) { try { piste.contentHint = 'motion'; } catch {} }
+  if (piste && 'contentHint' in piste) { try { piste.contentHint = 'motion'; } catch {} }
   // Region Capture API: crop cleanly to the Studio workspace when recording the current tab
   try {
-    if (typeof window.CropTarget !== 'undefined' && typeof piste.cropTo === 'function') {
+    if (piste && typeof window.CropTarget !== 'undefined' && typeof piste.cropTo === 'function') {
       const cible = await window.CropTarget.fromElement($('#zone-studio'));
       await piste.cropTo(cible);
     }
   } catch {}
 
-  const { width = 1920, height = 1080 } = piste.getSettings();
+  const { width = 1920, height = 1080 } = (piste && typeof piste.getSettings === 'function') ? piste.getSettings() : {};
   const pref = choisirFilm(m => MediaRecorder.isTypeSupported(m), aFfmpeg, width, height);
   let recObj;
   try { recObj = creerEnregistreur(flux, pref); }
@@ -2693,39 +3127,71 @@ async function filmer() {
 
   const morceaux = [];
   recDebut = Date.now(); recPauseDebut = 0; recPauseTotal = 0; recOctets = 0;
+  recModeActuel = mode;
+  filmerReplayActif = mode === 'replay';
   film = recObj.rec;
   film.ondataavailable = e => { if (e.data && e.data.size) { morceaux.push(e.data); recOctets += e.data.size; } };
   film.onerror = e => { toast(t('ui.studio.rec_error', { err: (e.error && e.error.message) || 'error' }), true); };
   film.onstop = () => {
     clearInterval(recChronoId); recChronoId = null;
     const dureeMs = (recPauseDebut ? recPauseDebut : Date.now()) - recDebut - recPauseTotal;
+    const stopMode = recModeActuel;
+    const wasReplayRec = filmerReplayActif;
+    filmerReplayActif = false;
+    recModeActuel = 'live';
     flux.getTracks().forEach(tr => tr.stop());
     film = null;
     document.body.classList.remove('filme');
+    if (wasReplayRec && typeof arreterReplay === 'function') arreterReplay(true);
     libelleFilm();
+    if (typeof majBarreTimeline === 'function') majBarreTimeline();
     const blob = new Blob(morceaux, { type: recObj.type });
     if (!blob.size) return toast(t('ui.studio.rec_empty'), true);
-    ouvrirModalFilm(blob, recObj.ext, dureeMs);
+    // Upload in background to persistent library — NEVER force fullscreen modal.
+    envoyerPriseServeur(blob, recObj.ext, dureeMs, stopMode);
   };
-  piste.addEventListener('ended', () => { if (film && film.state !== 'inactive') film.stop(); });
+  if (piste) piste.addEventListener('ended', () => { if (film && film.state !== 'inactive') film.stop(); });
   try {
     film.start(1000);
   } catch (e) {
     flux.getTracks().forEach(tr => tr.stop());
     film = null;
+    filmerReplayActif = false;
     return toast(t('ui.studio.rec_error', { err: e.message }), true);
   }
   document.body.classList.add('filme');
   libelleFilm();
+  if (typeof majBarreTimeline === 'function') majBarreTimeline();
   recChronoId = setInterval(majHudFilm, 500);
+
+  if (mode === 'replay') {
+    const startIdx = Number.isInteger(opts.startIdx) ? opts.startIdx : 0;
+    const speed = Number(opts.speed) > 0 ? Number(opts.speed) : tlReplayVitesse;
+    tlReplayVitesse = speed;
+    if ($('#tl-speed')) $('#tl-speed').value = String(speed);
+    toast(t('ui.studio.rec_replay_running'));
+    const recRef = film;
+    await pause(300);
+    if (!film || film !== recRef || film.state === 'inactive') return;
+    allerTimeline(startIdx);
+    demarrerReplay({
+      startIdx,
+      onFinish: async () => {
+        await pause(600);
+        if (film && film === recRef && film.state !== 'inactive') {
+          try { film.stop(); } catch {}
+        }
+      },
+    });
+  }
 }
 $('#filmer')?.addEventListener('click', () => {
   if ($('#studio-menu-pop')) $('#studio-menu-pop').hidden = true;
   $('#studio-menu-btn')?.setAttribute('aria-expanded', 'false');
-  filmer();
+  filmer({ mode: 'live' });
 });
-$('#filmer-stop')?.addEventListener('click', filmer);
-$('#filmer-pause').addEventListener('click', () => {
+$('#filmer-stop')?.addEventListener('click', () => filmer());
+$('#filmer-pause')?.addEventListener('click', () => {
   if (!film) return;
   if (film.state === 'recording') { recPauseDebut = Date.now(); film.pause(); }
   else if (film.state === 'paused') { recPauseTotal += Date.now() - recPauseDebut; recPauseDebut = 0; film.resume(); }
@@ -4310,6 +4776,8 @@ let tlReplayTimer = null;
 let tlReplayActif = false;
 let tlReplayVitesse = 1;
 let tlReplayGen = 0;
+let archiveMode = null; // { id, title, createdAt, endedAt, liveBackup }
+let savedSessionsList = [];
 
 function majBarreTimeline() {
   const bar = $('#studio-timeline');
@@ -4320,11 +4788,14 @@ function majBarreTimeline() {
   const btnPrev = $('#tl-prev');
   const btnNext = $('#tl-next');
   const selSpeed = $('#tl-speed');
+  const btnRecReplay = $('#filmer-replay');
+  const archBadge = $('#tl-archive-badge');
   if (!bar) return;
   const total = historiqueScene.length;
   const canScrub = total >= 2;
   const curIdx = total > 0 ? Math.max(0, Math.min(total - 1, timelineIdx < 0 ? total - 1 : timelineIdx)) : -1;
   const isLast = total === 0 || curIdx >= total - 1;
+  const inArchive = !!archiveMode;
 
   if (rng) {
     rng.max = String(Math.max(0, total - 1));
@@ -4343,11 +4814,22 @@ function majBarreTimeline() {
   if (btnPrev) btnPrev.disabled = !canScrub || curIdx <= 0;
   if (btnNext) btnNext.disabled = !canScrub || curIdx >= total - 1;
   if (selSpeed) selSpeed.disabled = !canScrub;
+  if (btnRecReplay) btnRecReplay.disabled = !canScrub || !!film || vueMultiActive;
 
-  const mode = tlReplayActif ? 'playing' : (isLast ? 'live' : 'replay');
+  if (archBadge) {
+    archBadge.hidden = !inArchive;
+    if (inArchive) {
+      const dt = archiveMode.endedAt ? new Date(archiveMode.endedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+      archBadge.textContent = t('ui.studio.archive_badge', { title: archiveMode.title || archiveMode.id }) + (dt ? ` (${dt})` : '');
+      archBadge.title = archBadge.textContent;
+    }
+  }
+
+  const mode = tlReplayActif ? 'playing' : (inArchive ? 'archive' : (isLast ? 'live' : 'replay'));
   bar.dataset.mode = mode;
   bar.classList.toggle('is-replay', mode !== 'live');
   bar.classList.toggle('is-playing', tlReplayActif);
+  bar.classList.toggle('is-archive', inArchive);
 
   if (info) {
     if (total === 0) {
@@ -4358,10 +4840,12 @@ function majBarreTimeline() {
     }
   }
   if (btnLive) {
-    btnLive.setAttribute('aria-pressed', String(isLast && !tlReplayActif));
-    btnLive.textContent = tlReplayActif
-      ? t('ui.studio.timeline_playing')
-      : (isLast ? t('ui.studio.timeline_live') : t('ui.studio.timeline_replay'));
+    btnLive.setAttribute('aria-pressed', String(!inArchive && isLast && !tlReplayActif));
+    btnLive.textContent = inArchive
+      ? t('ui.studio.archive_back_live')
+      : (tlReplayActif
+        ? t('ui.studio.timeline_playing')
+        : (isLast ? t('ui.studio.timeline_live') : t('ui.studio.timeline_replay')));
   }
 }
 
@@ -4374,6 +4858,10 @@ function arreterReplay(majUi = true) {
   const etaitActif = tlReplayActif;
   tlReplayActif = false;
   if (etaitActif) setCurseurClasse('', 'tape', false);
+  if (filmerReplayActif && film && film.state !== 'inactive') {
+    filmerReplayActif = false;
+    try { film.stop(); } catch {}
+  }
   if (majUi && (etaitActif || $('#studio-timeline'))) majBarreTimeline();
 }
 
@@ -4575,7 +5063,7 @@ async function rejouerEtapeAnimee(snap, gen) {
   }
 }
 
-async function boucleReplay(gen, startIdx) {
+async function boucleReplay(gen, startIdx, onFinish = null) {
   for (let i = startIdx; i < historiqueScene.length; i++) {
     if (!tlReplayActif || gen !== tlReplayGen || vueMultiActive) return;
     timelineIdx = i;
@@ -4592,15 +5080,20 @@ async function boucleReplay(gen, startIdx) {
   if (gen === tlReplayGen && tlReplayActif) {
     tlReplayActif = false;
     timelineIdx = historiqueScene.length - 1;
-    suivreDirect = true;
+    suivreDirect = !archiveMode;
     majBoutonSuivre();
     majBarreTimeline();
+    if (typeof onFinish === 'function') {
+      await onFinish();
+    }
   }
 }
 
-function demarrerReplay() {
+function demarrerReplay(opts = {}) {
   if (historiqueScene.length < 2 || vueMultiActive) return;
-  const startIdx = (timelineIdx < 0 || timelineIdx >= historiqueScene.length - 1) ? 0 : timelineIdx;
+  const startIdx = Number.isInteger(opts.startIdx)
+    ? Math.max(0, Math.min(historiqueScene.length - 1, opts.startIdx))
+    : ((timelineIdx < 0 || timelineIdx >= historiqueScene.length - 1) ? 0 : timelineIdx);
   tlReplayGen += 1;
   const gen = tlReplayGen;
   tlReplayActif = true;
@@ -4608,23 +5101,24 @@ function demarrerReplay() {
   suivreDirect = false;
   majBoutonSuivre();
   majBarreTimeline();
-  boucleReplay(gen, startIdx).catch(() => {
+  boucleReplay(gen, startIdx, opts.onFinish || null).catch(() => {
     if (gen === tlReplayGen) arreterReplay(true);
   });
 }
 
 function pousserTimeline(snap) {
   historiqueScene.push(snap);
-  if (historiqueScene.length > TIMELINE_MAX) {
+  const maxSteps = archiveMode ? 500 : TIMELINE_MAX;
+  if (historiqueScene.length > maxSteps) {
     historiqueScene.shift();
     if (timelineIdx > 0) timelineIdx -= 1;
   }
-  // Retain full diff snapshots on the latest 30 entries; older ones resolve via fichiersTouches by chemin
-  if (historiqueScene.length > 30) {
+  // Retain full diff snapshots on the latest 30 entries in live mode (keep all in archive mode)
+  if (!archiveMode && historiqueScene.length > 30) {
     const old = historiqueScene[historiqueScene.length - 31];
     if (old && old.entree) { old.chemin = old.entree.chemin; old.entree = null; }
   }
-  if (suivreDirect && !tlReplayActif) {
+  if (suivreDirect && !tlReplayActif && !archiveMode) {
     timelineIdx = historiqueScene.length - 1;
   }
   majBarreTimeline();
@@ -4636,7 +5130,7 @@ function allerTimeline(idx, opts = {}) {
   timelineIdx = clamped;
   const snap = historiqueScene[clamped];
   const isLast = clamped === historiqueScene.length - 1;
-  suivreDirect = isLast && !tlReplayActif;
+  suivreDirect = !archiveMode && isLast && !tlReplayActif;
   majBoutonSuivre();
   majBarreTimeline();
   const cibleEntree = snap.entree || (snap.chemin ? fichiersTouches.get(snap.chemin) : null);
@@ -4654,10 +5148,326 @@ if ($('#tl-range')) $('#tl-range').addEventListener('input', ev => allerTimeline
 if ($('#tl-prev')) $('#tl-prev').addEventListener('click', () => allerTimeline((timelineIdx < 0 ? historiqueScene.length - 1 : timelineIdx) - 1));
 if ($('#tl-next')) $('#tl-next').addEventListener('click', () => allerTimeline((timelineIdx < 0 ? 0 : timelineIdx) + 1));
 if ($('#tl-live')) $('#tl-live').addEventListener('click', () => {
+  if (archiveMode) {
+    quitterModeArchive();
+    return;
+  }
   arreterReplay(false);
   if (historiqueScene.length) allerTimeline(historiqueScene.length - 1);
   else majBarreTimeline();
 });
+
+// ---- Saved Sessions & Archive Mode + Synchronized Replay Recording ----
+function rendreListeSessionsArchive() {
+  const cont = $('#sessions-archive-list');
+  if (!cont) return;
+  if (!savedSessionsList.length) {
+    cont.replaceChildren(Object.assign(document.createElement('p'), {
+      className: 'doux',
+      textContent: t('ui.studio.sessions_empty'),
+    }));
+    return;
+  }
+  cont.replaceChildren(...savedSessionsList.map(sess => {
+    const isLoaded = !!(archiveMode && archiveMode.id === sess.id);
+    const item = Object.assign(document.createElement('div'), {
+      className: 'session-arch-item' + (isLoaded ? ' active' : ''),
+    });
+    const top = Object.assign(document.createElement('div'), { className: 'session-arch-top' });
+    top.append(Object.assign(document.createElement('span'), {
+      className: 'session-arch-title',
+      textContent: `${sess.pinned ? '📌 ' : ''}${sess.title || sess.id}`,
+      title: sess.title || sess.id,
+    }));
+    if (sess.auto) {
+      top.append(Object.assign(document.createElement('span'), {
+        className: 'rec-tag',
+        textContent: t('ui.studio.sessions_auto'),
+      }));
+    }
+    const meta = Object.assign(document.createElement('div'), { className: 'session-arch-meta' });
+    const dt = sess.endedAt ? new Date(sess.endedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+    meta.textContent = [t('ui.studio.sessions_steps', { count: sess.eventCount || 0 }), dt].filter(Boolean).join(' · ');
+
+    const acts = Object.assign(document.createElement('div'), { className: 'session-arch-actions' });
+    const bLoad = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn principal',
+      textContent: t('ui.studio.sessions_load'),
+    });
+    bLoad.addEventListener('click', () => chargerSessionArchive(sess.id));
+    acts.append(bLoad);
+
+    const bExp = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn',
+      textContent: t('ui.studio.sessions_export'),
+    });
+    bExp.addEventListener('click', () => exporterSessionArchive(sess.id, sess.title));
+    acts.append(bExp);
+
+    const bPin = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn',
+      textContent: sess.pinned ? t('ui.studio.rec_unpin') : t('ui.studio.rec_pin'),
+    });
+    bPin.addEventListener('click', () => actionSessionArchive(sess.pinned ? 'unpin' : 'pin', sess.id));
+    acts.append(bPin);
+
+    const bDel = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn danger',
+      textContent: t('ui.studio.modal_discard'),
+    });
+    bDel.addEventListener('click', () => {
+      confirmerAction(t('ui.studio.sessions_delete_confirm', { title: sess.title || sess.id }), () => actionSessionArchive('delete', sess.id));
+    });
+    acts.append(bDel);
+
+    item.append(top, meta, acts);
+    return item;
+  }));
+}
+
+async function chargerListeSessionsArchive() {
+  try {
+    const r = await api('sessions-saved' + mcpQuery(''));
+    savedSessionsList = (r && r.ok && Array.isArray(r.sessions)) ? r.sessions : [];
+    rendreListeSessionsArchive();
+  } catch {}
+}
+
+async function sauvegarderSessionCourante(title = '') {
+  try {
+    const r = await api('sessions-save', { port: instancePort, title: String(title || '').trim() });
+    if (!r || !r.ok) {
+      toast((r && r.error) || 'error', true);
+      return;
+    }
+    toast(t('ui.studio.sessions_saved_ok', { title: (r.session && r.session.title) || title || 'Session' }));
+    if ($('#sessions-save-title')) $('#sessions-save-title').value = '';
+    await chargerListeSessionsArchive();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function actionSessionArchive(action, id, extra = {}) {
+  try {
+    const r = await api('sessions-saved-action', { port: instancePort, action, id, ...extra });
+    if (!r || !r.ok) {
+      toast((r && r.error) || 'error', true);
+      return;
+    }
+    if (action === 'delete') {
+      if (archiveMode && archiveMode.id === id) quitterModeArchive();
+      toast(t('ui.studio.sessions_deleted'));
+    }
+    await chargerListeSessionsArchive();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function exporterSessionArchive(id, title = '') {
+  try {
+    const r = await api('sessions-saved' + mcpQuery(`id=${encodeURIComponent(id)}&pre=0`));
+    if (!r || !r.ok || !r.archive) {
+      toast((r && r.error) || 'error', true);
+      return;
+    }
+    const blob = new Blob([JSON.stringify(r.archive, null, 2)], { type: 'application/json' });
+    const safe = String(title || id).replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || id;
+    const a = Object.assign(document.createElement('a'), {
+      href: URL.createObjectURL(blob),
+      download: `${safe}.rebound-session.json`,
+    });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function importerSessionArchiveFichier(file) {
+  if (!file) return;
+  try {
+    const txt = await file.text();
+    const parsed = JSON.parse(txt);
+    const r = await api('sessions-save', { port: instancePort, import: parsed });
+    if (!r || !r.ok) {
+      toast((r && r.error) || 'error', true);
+      return;
+    }
+    toast(t('ui.studio.sessions_imported_ok', { title: (r.session && r.session.title) || file.name }));
+    await chargerListeSessionsArchive();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function viderAffichagePourArchive() {
+  arreterReplay(false);
+  fichiersTouches.clear();
+  ordreOngletsEd.length = 0;
+  fichierAffiche = null;
+  historiqueScene.length = 0;
+  timelineIdx = -1;
+  $('#ed-onglets').replaceChildren();
+  $('#ed-code').replaceChildren();
+  $('#ed-vide').hidden = false;
+  $('#fil-liste').replaceChildren();
+  nbFil = 0; $('#fil-compte').textContent = '0';
+  nbTours = 0; dernierTourTs = 0; tourCourantEl = null; tourCourantCount = 0;
+  dernierFilSig = ''; dernierFilTs = 0; dernierFilEl = null; dernierFilCount = 1;
+  $('#terminal').replaceChildren();
+  nbCmds = 0; $('#term-compte').textContent = '';
+}
+
+async function chargerSessionArchive(id) {
+  try {
+    const r = await api('sessions-saved' + mcpQuery(`id=${encodeURIComponent(id)}&pre=1`));
+    if (!r || !r.ok || !r.archive) {
+      toast((r && r.error) || 'error', true);
+      return;
+    }
+    const arch = r.archive;
+    const liveBackup = archiveMode ? archiveMode.liveBackup : {
+      historiqueScene: historiqueScene.slice(),
+      timelineIdx,
+      fichiersTouches: new Map(fichiersTouches),
+      ordreOngletsEd: ordreOngletsEd.slice(),
+      fichierAffiche,
+      nbCmds,
+      nbFil,
+      nbTours,
+      termNodes: [...$('#terminal').childNodes].map(n => n.cloneNode(true)),
+      filNodes: [...$('#fil-liste').childNodes].map(n => n.cloneNode(true)),
+      bufferedEvents: [],
+    };
+    archiveMode = {
+      id: arch.id,
+      title: arch.title || arch.id,
+      createdAt: arch.createdAt || '',
+      endedAt: arch.endedAt || '',
+      liveBackup,
+    };
+    viderAffichagePourArchive();
+    suivreDirect = false;
+    hydraterScene(Array.isArray(arch.events) ? arch.events : [], { archive: true });
+    if (historiqueScene.length) allerTimeline(0);
+    else majBarreTimeline();
+    fermerTousMenus();
+    rendreListeSessionsArchive();
+    toast(t('ui.studio.archive_loaded', { title: archiveMode.title }));
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function quitterModeArchive() {
+  if (!archiveMode) return;
+  arreterReplay(false);
+  const backup = archiveMode.liveBackup;
+  archiveMode = null;
+  const buffered = (backup && Array.isArray(backup.bufferedEvents)) ? backup.bufferedEvents.slice() : [];
+  fichiersTouches.clear();
+  if (backup && backup.fichiersTouches) {
+    for (const [k, v] of backup.fichiersTouches.entries()) fichiersTouches.set(k, v);
+  }
+  ordreOngletsEd.length = 0;
+  if (backup && backup.ordreOngletsEd) ordreOngletsEd.push(...backup.ordreOngletsEd);
+  historiqueScene.length = 0;
+  if (backup && backup.historiqueScene) historiqueScene.push(...backup.historiqueScene);
+  timelineIdx = (backup && typeof backup.timelineIdx === 'number') ? backup.timelineIdx : historiqueScene.length - 1;
+  nbCmds = (backup && backup.nbCmds) || 0;
+  nbFil = (backup && backup.nbFil) || 0;
+  nbTours = (backup && backup.nbTours) || 0;
+  $('#fil-compte').textContent = String(nbFil);
+  $('#term-compte').textContent = nbCmds ? t('ui.studio.cmd_count', { count: nbCmds }) : '';
+  $('#stat-cmds').textContent = String(nbCmds);
+  $('#terminal').replaceChildren(...((backup && backup.termNodes) || []));
+  $('#fil-liste').replaceChildren(...((backup && backup.filNodes) || []));
+  tourCourantEl = $('#fil-liste .fil-tour') || null;
+  suivreDirect = true;
+  if (backup && backup.fichierAffiche) {
+    afficherFichierEditeur(backup.fichierAffiche, false);
+  } else if (ordreOngletsEd.length && fichiersTouches.has(ordreOngletsEd[0])) {
+    afficherFichierEditeur(fichiersTouches.get(ordreOngletsEd[0]), false);
+  } else {
+    $('#ed-onglets').replaceChildren();
+    $('#ed-code').replaceChildren();
+    $('#ed-vide').hidden = false;
+  }
+  majListeChangements();
+  if (buffered.length) {
+    hydraterScene(buffered);
+  }
+  majBoutonSuivre();
+  majBarreTimeline();
+  rendreListeSessionsArchive();
+  toast(t('ui.studio.archive_restored', { count: buffered.length }));
+}
+
+$('#btn-sessions-archive')?.addEventListener('click', ev => {
+  ev.stopPropagation();
+  const pop = $('#sessions-archive-pop');
+  if (!pop) return;
+  const ouvert = !pop.hidden;
+  fermerTousMenus('sessions-archive');
+  pop.hidden = ouvert;
+  $('#btn-sessions-archive').setAttribute('aria-expanded', String(!ouvert));
+  if (!ouvert) chargerListeSessionsArchive();
+});
+$('#sessions-archive-fermer')?.addEventListener('click', () => {
+  if ($('#sessions-archive-pop')) $('#sessions-archive-pop').hidden = true;
+  $('#btn-sessions-archive')?.setAttribute('aria-expanded', 'false');
+});
+$('#sessions-save-form')?.addEventListener('submit', ev => {
+  ev.preventDefault();
+  sauvegarderSessionCourante($('#sessions-save-title')?.value || '');
+});
+$('#sessions-import-btn')?.addEventListener('click', () => $('#sessions-import-input')?.click());
+$('#sessions-import-input')?.addEventListener('change', ev => {
+  const f = ev.target.files && ev.target.files[0];
+  ev.target.value = '';
+  if (f) importerSessionArchiveFichier(f);
+});
+
+$('#filmer-replay')?.addEventListener('click', ev => {
+  ev.stopPropagation();
+  const pop = $('#replay-rec-pop');
+  if (!pop) return;
+  const ouvert = !pop.hidden;
+  fermerTousMenus('replay-rec');
+  pop.hidden = ouvert;
+  $('#filmer-replay').setAttribute('aria-expanded', String(!ouvert));
+  if (!ouvert) {
+    const total = historiqueScene.length;
+    const cur = total > 0 ? Math.max(0, Math.min(total - 1, timelineIdx < 0 ? total - 1 : timelineIdx)) + 1 : 1;
+    const lbl = $('#replay-rec-cur-lbl');
+    if (lbl) lbl.textContent = t('ui.studio.rec_replay_from_current', { cur, total });
+    const spd = $('#replay-rec-speed');
+    if (spd) spd.value = ['1', '2', '4'].includes(String(tlReplayVitesse)) ? String(tlReplayVitesse) : '1';
+  }
+});
+$('#replay-rec-fermer')?.addEventListener('click', () => {
+  if ($('#replay-rec-pop')) $('#replay-rec-pop').hidden = true;
+  $('#filmer-replay')?.setAttribute('aria-expanded', 'false');
+});
+$('#filmer-replay-go')?.addEventListener('click', () => {
+  const rangeVal = document.querySelector('input[name="replay-rec-range"]:checked')?.value || 'start';
+  const speedVal = Number($('#replay-rec-speed')?.value) || 1;
+  const startIdx = rangeVal === 'current'
+    ? Math.max(0, Math.min(historiqueScene.length - 1, timelineIdx < 0 ? 0 : timelineIdx))
+    : 0;
+  if ($('#replay-rec-pop')) $('#replay-rec-pop').hidden = true;
+  $('#filmer-replay')?.setAttribute('aria-expanded', 'false');
+  filmer({ mode: 'replay', startIdx, speed: speedVal });
+});
+
 majBarreTimeline();
 
 function construireEntreeEcrit(e) {
@@ -5146,12 +5956,13 @@ async function jouerScene() {
     majStatutLive(false);
   }
 }
-function hydraterScene(events) {
+function hydraterScene(events, opts = {}) {
   let dernierEntree = null;
   let dernierHtml = '';
   const term = $('#terminal');
   const termFrag = document.createDocumentFragment();
-  for (const e of events.slice(-50)) {
+  const sliceEvents = opts.archive ? events.slice(-500) : events.slice(-50);
+  for (const e of sliceEvents) {
     if (e.type === 'lu') {
       const nomCourt = e.chemin === '.' ? '.' : e.chemin.split('/').pop();
       const plageTxt = e.debut ? `:${e.debut}${e.fin ? '-' + e.fin : '+'}` : '';
@@ -5603,6 +6414,12 @@ async function sonderScene() {
     apercuBase = s.apercu;
   }
   sceneDepuis = s.seq;
+  if (archiveMode) {
+    if (s.evenements && s.evenements.length && archiveMode.liveBackup) {
+      archiveMode.liveBackup.bufferedEvents.push(...s.evenements);
+    }
+    return;
+  }
   if (!sceneVue) {
     sceneVue = true;
     // Hydrate Studio immediately after page refresh (F5) in one fast batch (no freeze, no speed mutation)
@@ -15730,6 +16547,7 @@ async function chargerConfig() {
 
     TEXTES = await fetch('./textes.json').then(r => r.json());
     await chargerConfig();
+    chargerEnregistrements();
     appliquerModeEmbedModulaire();
     brancherPostMessageEmbed();
     await sonder();
