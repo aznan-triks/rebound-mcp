@@ -684,14 +684,17 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 if !target_id.is_empty() && inst.id != target_id {
                     continue;
                 }
-                if running_ports.contains(&inst.port)
-                    && effective_tunnel_mode_for_folder(&inst.folder) == "funnel"
-                    && cycle_funnel_path(inst.port, &inst.slug).await
-                {
+                if !running_ports.contains(&inst.port) {
+                    continue;
+                }
+                let mode = effective_tunnel_mode_for_folder(&inst.folder);
+                if mode == "funnel" && cycle_funnel_path(inst.port, &inst.slug).await {
                     repaired += 1;
                     if !host.is_empty() {
                         sync_served_public_url(state, inst.port, &format!("https://{host}/{}", inst.slug)).await;
                     }
+                } else if mode == "cloudflare" && !target_id.is_empty() {
+                    repaired += refresh_cloudflare_instances_filtered(state, Some(inst.port)).await;
                 }
             }
             if target_id.is_empty() {
@@ -1761,6 +1764,40 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 Ok(res) => Json(json!({ "ok": res["ok"].as_bool().unwrap_or(true), "result": res, "status": state.aistudio.status_json().await })).into_response(),
                 Err(e) => Json(json!({ "ok": false, "error": e.to_string(), "status": state.aistudio.status_json().await })).into_response(),
             }
+        }
+        "restaurer" => {
+            let cfg_p = config_file();
+            let bac_p = crate::config::sandbox_config_file();
+            let snap = &state.initial_config_snapshot;
+            if let Some(ref bytes) = snap.easy_bytes {
+                if let Some(parent) = cfg_p.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Err(e) = write_atomic(&cfg_p, bytes, false) {
+                    return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
+                }
+            } else if cfg_p.is_file() {
+                let _ = write_atomic(&cfg_p, b"{}\n", false);
+            }
+            if let Some(ref bytes) = snap.bac_bytes {
+                if let Some(parent) = bac_p.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Err(e) = write_atomic(&bac_p, bytes, false) {
+                    return Json(json!({ "ok": false, "message": e.to_string() })).into_response();
+                }
+            } else if bac_p.is_file() {
+                let _ = write_atomic(&bac_p, b"{}\n", false);
+            }
+            crate::config::invalidate_config_caches();
+            notify_native_ui(NativeUiCommand::SyncTray);
+            sync_live_project_settings(state, None).await;
+            Json(json!({
+                "ok": true,
+                "recharger": true,
+                "message": state.t("srv.act.restored", &[])
+            }))
+            .into_response()
         }
         "aistudio-swarm-stop" => {
             let res = state.aistudio.stop_swarm();

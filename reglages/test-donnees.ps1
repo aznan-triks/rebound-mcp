@@ -76,8 +76,7 @@ Set-Interface 'langue' 'en'
 Ok 'language: stored en read back' ((Get-Langue) -eq 'en')
 Ok 'Get-Texte en with vars' ((Get-Texte 'srv.detail.free_mem' @{ gb = 8 }) -eq $txObj.en.'srv.detail.free_mem'.Replace('{gb}', '8'))
 Set-Interface 'langue' 'zz'
-$expectedDefault = if ((Get-Culture).TwoLetterISOLanguageName -eq 'fr') { 'fr' } else { 'en' }
-Ok 'language: invalid value falls back to Windows culture' ((Get-Langue) -eq $expectedDefault)
+Ok 'language: invalid value falls back to English' ((Get-Langue) -eq 'en')
 
 # Window memory: folder, bounds and theme kept together, absurd values ignored.
 Set-Interface 'dernierDossier' "$tmp\b"; Set-Interface 'fenetre' ([ordered]@{ largeur = 900; hauteur = 700; x = 10; y = 20 })
@@ -87,7 +86,7 @@ Set-Interface 'fenetre' ([ordered]@{ largeur = 5; hauteur = 5; x = 0; y = 0 })
 Ok 'memory: tiny window ignored' ($null -eq (Get-FenetreMemorisee))
 'not json' | Set-Content $ThemeChoixFichier
 Ok 'memory: damaged file -> empty without crashing' ($null -eq (Get-Interface).dernierDossier)
-Ok 'language: absent file falls back to Windows culture' ((Get-Langue) -eq $expectedDefault)
+Ok 'language: absent file falls back to English' ((Get-Langue) -eq 'en')
 
 # Dynamic external read-only folders list (easy:lecture).
 $ext1 = Join-Path $tmp 'ext1'; $ext2 = Join-Path $tmp 'ext2'; New-Item -ItemType Directory $ext1, $ext2 | Out-Null

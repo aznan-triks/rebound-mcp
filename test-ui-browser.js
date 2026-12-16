@@ -267,11 +267,13 @@ function killProc(p) {
   const homeDir = path.join(tmpRoot, 'home');
   const projA = path.join(tmpRoot, 'proj-alpha');
   const projB = path.join(tmpRoot, 'proj-beta');
+  const projC = path.join(tmpRoot, 'proj-gamma');
   const profileDir = path.join(tmpRoot, 'browser-profile');
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(homeDir, { recursive: true });
   fs.mkdirSync(projA, { recursive: true });
   fs.mkdirSync(projB, { recursive: true });
+  fs.mkdirSync(projC, { recursive: true });
   fs.mkdirSync(profileDir, { recursive: true });
 
   // Copy release binary into an isolated folder with NO interface/ directory on disk,
@@ -349,7 +351,7 @@ function killProc(p) {
     );
 
     // Dismiss onboarding guide if shown
-    await cdp.evalJson(`(() => { const b = document.querySelector('#guide-skip'); if (b && !document.querySelector('#modal-guide')?.hidden) b.click(); return true; })()`);
+    await cdp.evalJson(`(() => { if (typeof fermerGuide === 'function') fermerGuide(true); else { const b = document.querySelector('#guide-skip'); if (b && !document.querySelector('#modal-guide')?.hidden) b.click(); } return true; })()`);
     await sleep(120);
 
     // 2. Direct boot with deep-link query params (every tab + embed) to catch any TDZ/startup bug
@@ -379,7 +381,7 @@ function killProc(p) {
     // Return to normal dashboard URL
     await cdp.send('Page.navigate', { url: ui.url });
     await waitFor(async () => cdp.evalJson(`typeof instancesConnues !== 'undefined' && instancesConnues.length >= 2 && typeof TEXTES !== 'undefined' && Object.keys(TEXTES.en || {}).length > 50`), 10000, 150);
-    await cdp.evalJson(`(() => { const b = document.querySelector('#guide-skip'); if (b && !document.querySelector('#modal-guide')?.hidden) b.click(); return true; })()`);
+    await cdp.evalJson(`(() => { if (typeof fermerGuide === 'function') fermerGuide(true); else { const b = document.querySelector('#guide-skip'); if (b && !document.querySelector('#modal-guide')?.hidden) b.click(); } return true; })()`);
     await sleep(100);
 
     // 3. Studio Solo + live MCP edit_file verifying Rust pre-computed intra-line diff (hm -> diff-seg-add)
@@ -743,6 +745,295 @@ function killProc(p) {
       JSON.stringify(multiToolbarRes)
     );
 
+    // 4b2. Vague 3B: Studio Multi Controls target switcher, isolated permissions/KPIs/Copy URL, and tile parity controls
+    await callMcpTool(mcpB.port, mcpB.token, 'plan_manage', {
+      action: 'set',
+      goal: 'Ship Multi parity',
+      steps: [
+        { id: 's1', title: 'Audit controls', status: 'done' },
+        { id: 's2', title: 'Verify copy URL', status: 'in_progress' }
+      ]
+    });
+    await waitFor(async () => {
+      return await cdp.evalJson(`(() => {
+        const tileB = document.querySelector('#studio-multi-grid .multi-tile[data-port="${mcpB.port}"]');
+        const btn = tileB?.querySelector('.multi-tile-plan');
+        return Boolean(btn && !btn.hidden && (btn.textContent || '').includes('1/2'));
+      })()`);
+    }, 10000, 150);
+
+    const multiControlsRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const portA = ${mcpA.port};
+      const portB = ${mcpB.port};
+      const origWriteText = navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText.bind(navigator.clipboard) : null;
+      const copiedLog = [];
+      if (navigator.clipboard) {
+        Object.defineProperty(navigator.clipboard, 'writeText', {
+          configurable: true,
+          value: async txt => { copiedLog.push(String(txt)); }
+        });
+      }
+      try {
+        // Open Controls drawer in Multi mode
+        document.querySelector('#studio-seance-btn')?.click();
+        await wait(140);
+        const multiBarVisible = document.querySelector('#seance-multi-bar')?.hidden === false;
+        const chipsCount = document.querySelectorAll('#seance-multi-chips .seance-target-chip').length;
+
+        // Target proj-alpha explicitly
+        document.querySelector('#seance-multi-chips .seance-target-chip[data-target-port="' + portA + '"]')?.click();
+        await wait(150);
+        const alphaFolder = document.querySelector('#kpi-dossier')?.textContent?.trim() || '';
+        const alphaMode = document.querySelector('#kpi-mode')?.textContent?.trim() || '';
+        const alphaPermsTitle = document.querySelector('#seance-perms-titre')?.textContent?.trim() || '';
+        const alphaCopyBtn = document.querySelector('#kpi-copier-lien');
+        const alphaCopyLabel = alphaCopyBtn?.textContent?.trim() || '';
+        const alphaCopyTitle = alphaCopyBtn?.title || '';
+        const alphaCopyUrl = alphaCopyBtn?.dataset?.copyUrl || '';
+        alphaCopyBtn?.click();
+        await wait(180);
+        const copiedAlpha = copiedLog[copiedLog.length - 1] || '';
+
+        // Toggle Read-only ON for proj-alpha only
+        const roCheck = document.querySelector('#mcp-lecture');
+        if (roCheck && !roCheck.checked) {
+          roCheck.click();
+          await wait(350);
+        }
+        const alphaRoAfter = Boolean(document.querySelector('#mcp-lecture')?.checked);
+
+        // Switch target to proj-beta -> KPIs, permissions, and Copy URL must switch cleanly
+        document.querySelector('#seance-multi-chips .seance-target-chip[data-target-port="' + portB + '"]')?.click();
+        await wait(180);
+        const betaFolder = document.querySelector('#kpi-dossier')?.textContent?.trim() || '';
+        const betaMode = document.querySelector('#kpi-mode')?.textContent?.trim() || '';
+        const betaPermsTitle = document.querySelector('#seance-perms-titre')?.textContent?.trim() || '';
+        const betaRoState = Boolean(document.querySelector('#mcp-lecture')?.checked);
+        const betaCopyBtn = document.querySelector('#kpi-copier-lien');
+        const betaCopyLabel = betaCopyBtn?.textContent?.trim() || '';
+        const betaCopyTitle = betaCopyBtn?.title || '';
+        const betaCopyUrl = betaCopyBtn?.dataset?.copyUrl || '';
+        betaCopyBtn?.click();
+        await wait(180);
+        const copiedBeta = copiedLog[copiedLog.length - 1] || '';
+
+        // Copy all links button
+        document.querySelector('#kpi-copier-tous-liens')?.click();
+        await wait(140);
+        const copiedAll = copiedLog[copiedLog.length - 1] || '';
+
+        // Restore proj-alpha readOnly back to false
+        document.querySelector('#seance-multi-chips .seance-target-chip[data-target-port="' + portA + '"]')?.click();
+        await wait(150);
+        const alphaRoPersisted = Boolean(document.querySelector('#mcp-lecture')?.checked);
+        if (document.querySelector('#mcp-lecture')?.checked) {
+          document.querySelector('#mcp-lecture').click();
+          await wait(300);
+        }
+        document.querySelector('#studio-seance-fermer')?.click();
+        await wait(100);
+
+        // Tile parity: quick Controls button on proj-beta opens drawer directly on proj-beta
+        const tileB = document.querySelector('#studio-multi-grid .multi-tile[data-port="' + portB + '"]');
+        const tileA = document.querySelector('#studio-multi-grid .multi-tile[data-port="' + portA + '"]');
+        tileB?.querySelector('.multi-controls-btn')?.click();
+        await wait(140);
+        const quickCtrlOpenedBeta = document.querySelector('#studio-seance-drawer')?.hidden === false &&
+          (document.querySelector('#kpi-dossier')?.textContent?.trim() || '') === 'proj-beta';
+        document.querySelector('#studio-seance-fermer')?.click();
+        await wait(100);
+
+        // Tile parity: interactive plan popover on proj-beta
+        tileB?.querySelector('.multi-tile-plan')?.click();
+        await wait(80);
+        const planPop = tileB?.querySelector('.multi-tile-plan-pop');
+        const tilePlanPopOk = Boolean(planPop && !planPop.hidden && (planPop.textContent || '').includes('Verify copy URL'));
+        window.__escDbg = ['#bandeau-confirm','#modal-factory-reset','#modal-palette','#modal-renommer','#modal-supprimer-projet','#modal-doctor','#modal-changelog','#modal-guide','#modal-sans-bac','#modal-raccourcis','#studio-seance-drawer','.perm-more-pop:not([hidden])','#proj-regles-pop','#instances-menu-pop','#sessions-pilules .sessions-menu-pop','#studio-menu-pop','#film-modal','#ed-recherche'].filter(s => { const el = document.querySelector(s); return el && !el.hidden; });
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await wait(60);
+        const tilePlanClosedEsc = Boolean(planPop && planPop.hidden);
+
+        // Tile parity: temporary zoom focus + Escape exit
+        tileB?.querySelector('.multi-zoom-btn')?.click();
+        await wait(100);
+        const grid = document.querySelector('#studio-multi-grid');
+        const zoomedOn = Boolean(grid?.classList.contains('multi-zoomed') && tileB?.classList.contains('tile-zoomed') && tileA?.offsetWidth === 0);
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await wait(100);
+        const zoomedOff = Boolean(!grid?.classList.contains('multi-zoomed') && !tileB?.classList.contains('tile-zoomed') && tileA?.offsetWidth > 0);
+
+        // Tile parity: quick tile filter input
+        const filterInp = document.querySelector('#studio-multi-filter');
+        filterInp.value = 'beta';
+        filterInp.dispatchEvent(new Event('input', { bubbles: true }));
+        await wait(80);
+        const filterBetaTiles = grid.querySelectorAll(':scope > .multi-tile').length;
+        const filterBetaOnly = (grid.textContent || '').includes('proj-beta') && !(grid.textContent || '').includes('proj-alpha');
+        filterInp.value = '';
+        filterInp.dispatchEvent(new Event('input', { bubbles: true }));
+        await wait(80);
+        const filterRestoredTiles = grid.querySelectorAll(':scope > .multi-tile').length;
+
+        return {
+          multiBarVisible, chipsCount,
+          alphaFolder, alphaMode, alphaPermsTitle, alphaCopyLabel, alphaCopyTitle, alphaCopyUrl, copiedAlpha, alphaRoAfter, alphaRoPersisted,
+          betaFolder, betaMode, betaPermsTitle, betaRoState, betaCopyLabel, betaCopyTitle, betaCopyUrl, copiedBeta,
+          copiedAll,
+          quickCtrlOpenedBeta, tilePlanPopOk, tilePlanClosedEsc,
+          zoomedOn, zoomedOff,
+          filterBetaTiles, filterBetaOnly, filterRestoredTiles
+        };
+      } finally {
+        if (navigator.clipboard && origWriteText) {
+          Object.defineProperty(navigator.clipboard, 'writeText', { configurable: true, value: origWriteText });
+        }
+      }
+    })()`);
+      const checks4b2 = {
+        multiBarVisible: multiControlsRes.multiBarVisible,
+        chipsCount: multiControlsRes.chipsCount === 2,
+        alphaFolder: multiControlsRes.alphaFolder === 'proj-alpha',
+        alphaMode: multiControlsRes.alphaMode.includes(`:${mcpA.port}`),
+        alphaPermsTitle: multiControlsRes.alphaPermsTitle.includes('proj-alpha'),
+        alphaCopyLabel: multiControlsRes.alphaCopyLabel.includes('proj-alpha'),
+        alphaCopyUrl: multiControlsRes.alphaCopyUrl.includes(`:${mcpA.port}/`) && !multiControlsRes.alphaCopyUrl.includes(`:${mcpB.port}/`),
+        copiedAlpha: multiControlsRes.copiedAlpha.includes(`:${mcpA.port}/`),
+        alphaRoAfter: multiControlsRes.alphaRoAfter === true,
+        alphaRoPersisted: multiControlsRes.alphaRoPersisted === true,
+        betaFolder: multiControlsRes.betaFolder === 'proj-beta',
+        betaMode: multiControlsRes.betaMode.includes(`:${mcpB.port}`),
+        betaPermsTitle: multiControlsRes.betaPermsTitle.includes('proj-beta'),
+        betaRoState: multiControlsRes.betaRoState === false,
+        betaCopyLabel: multiControlsRes.betaCopyLabel.includes('proj-beta'),
+        betaCopyUrl: multiControlsRes.betaCopyUrl.includes(`:${mcpB.port}/`) && !multiControlsRes.betaCopyUrl.includes(`:${mcpA.port}/`),
+        copiedBeta: multiControlsRes.copiedBeta.includes(`:${mcpB.port}/`),
+        copiedAll: multiControlsRes.copiedAll.includes(`:${mcpA.port}/`) && multiControlsRes.copiedAll.includes(`:${mcpB.port}/`),
+        quickCtrlOpenedBeta: multiControlsRes.quickCtrlOpenedBeta,
+        tilePlanPopOk: multiControlsRes.tilePlanPopOk,
+        tilePlanClosedEsc: multiControlsRes.tilePlanClosedEsc,
+        zoomedOn: multiControlsRes.zoomedOn,
+        zoomedOff: multiControlsRes.zoomedOff,
+        filterBetaTiles: multiControlsRes.filterBetaTiles === 1,
+        filterBetaOnly: multiControlsRes.filterBetaOnly,
+        filterRestoredTiles: multiControlsRes.filterRestoredTiles === 2,
+      };
+      const failed4b2 = Object.entries(checks4b2).filter(([, v]) => !v).map(([k]) => k);
+    ok(
+      '4b2. Studio Multi Controls target switcher (proj-alpha <-> proj-beta), isolated permissions/KPIs/Copy URL, Copy all links & tile parity controls work end-to-end',
+      failed4b2.length === 0,
+      failed4b2.length ? `failed=${JSON.stringify(failed4b2)} vals=${JSON.stringify(Object.fromEntries(failed4b2.map(k => [k, multiControlsRes[k]])))} dbg=${JSON.stringify(await cdp.evalJson('window.__escDbg'))}` : 'ok'
+    );
+
+    // 4b3. Vague 3B parity gaps: tile Undo all, Multi keyboard shortcuts target the tile, drawer session rename/filter target the
+    // selected project, IDE toggle from Multi opens the selected project in Solo.
+    await callMcpTool(mcpB.port, mcpB.token, 'write_file', { path: 'undo-a.txt', content: 'a\n' });
+    await callMcpTool(mcpB.port, mcpB.token, 'write_file', { path: 'undo-b.txt', content: 'b\n' });
+    await waitFor(async () => cdp.evalJson(`(() => {
+      const st = multiStates.get(${mcpB.port});
+      return Boolean(st && [...st.files.values()].filter(f => f.etat !== 'r' && f.changeId).length >= 2);
+    })()`), 10000, 150);
+    const parityRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const portA = ${mcpA.port}, portB = ${mcpB.port};
+      const out = {};
+      const tileA = document.querySelector('#studio-multi-grid .multi-tile[data-port="' + portA + '"]');
+      const tileB = document.querySelector('#studio-multi-grid .multi-tile[data-port="' + portB + '"]');
+      // Undo all from tile B (confirmation banner, then files reverted on disk)
+      const undoAll = tileB?.querySelector('.multi-undo-all-btn');
+      out.undoAllVisible = Boolean(undoAll && !undoAll.hidden && !undoAll.disabled);
+      undoAll?.click();
+      await wait(80);
+      out.undoAllConfirmShown = document.querySelector('#bandeau-confirm')?.hidden === false;
+      document.querySelector('#btn-confirm-ok')?.click();
+      await wait(900);
+      // Keyboard shortcuts in Multi target the selected tile (A), not the hidden Solo editor
+      tileA?.click();
+      await wait(80);
+      const refsA = multiTileEls.get(portA), refsB = multiTileEls.get(portB);
+      const stA = multiStates.get(portA);
+      const soloModeBefore = modeEditeur;
+      let nextHunkClicks = 0;
+      refsA.bNextHunk.addEventListener('click', () => { nextHunkClicks++; });
+      const key = (k, o = {}) => window.dispatchEvent(new KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, o)));
+      key('f', { ctrlKey: true });
+      await wait(60);
+      out.ctrlFOpensTileFind = refsA.edFindBar.hidden === false && refsB.edFindBar.hidden === true && document.querySelector('#ed-recherche').hidden === true;
+      refsA.edFindBar.hidden = true;
+      // Hunk navigation only exists in diff mode: run Alt+Down before toggling the mode
+      if (stA.editorMode === 'code') refsA.bDiff.click();
+      await wait(60);
+      out.tileHunkBtnEnabled = !refsA.bNextHunk.disabled;
+      key('ArrowDown', { altKey: true });
+      await wait(40);
+      out.altDownTileHunk = nextHunkClicks === 1;
+      const modeBeforeAltD = stA.editorMode || 'diff';
+      key('d', { altKey: true });
+      await wait(60);
+      out.altDTogglesTile = (stA.editorMode || 'diff') !== modeBeforeAltD && modeEditeur === soloModeBefore;
+      key('d', { altKey: true });
+      await wait(40);
+      // Drawer sessions target the selected project (B): rename sends B's port, filter opens B in Solo filtered
+      const sentBodies = [];
+      const origFetch = window.fetch;
+      window.fetch = (u, o) => { if (String(u).includes('session-title')) sentBodies.push(o && o.body ? JSON.parse(o.body) : {}); return origFetch(u, o); };
+      const origPrompt = window.prompt;
+      window.prompt = () => 'Beta chat';
+      try {
+        selectionnerCibleSeanceMulti(portB, { openDrawer: true });
+        await wait(500);
+        const row = document.querySelector('#mcp-sessions .session-row');
+        out.drawerHasSessions = Boolean(row);
+        row?.querySelector('.session-row-actions .mini-ico')?.click();
+        await wait(60);
+        out.renameTargetsB = sentBodies.length === 1 && sentBodies[0].port === portB;
+        const filterBtn = row?.querySelector('.session-row-filter');
+        out.filterLabelSolo = Boolean(filterBtn) && (filterBtn.textContent || '').trim() === t('ui.session.filter_in_solo');
+        filterBtn?.click();
+        await wait(250);
+        out.filterOpensSoloB = !vueMultiActive && instancePort === portB && Boolean(sessionFiltre);
+      } finally {
+        window.fetch = origFetch;
+        window.prompt = origPrompt;
+      }
+      sessionFiltre = '';
+      resetVueStudio();
+      document.querySelector('#studio-seance-fermer')?.click();
+      // IDE toggle from Multi: enabled, opens the selected project (A) in Solo with IDE on
+      document.querySelector('#studio-vue-multi')?.click();
+      await wait(400);
+      selectionnerCibleSeanceMulti(portA);
+      const ideCb = document.querySelector('#toggle-ide-mode');
+      out.ideEnabledInMulti = Boolean(ideCb) && !ideCb.disabled;
+      if (ideCb && !ideCb.disabled) { ideCb.checked = true; ideCb.dispatchEvent(new Event('change', { bubbles: true })); }
+      await wait(300);
+      out.ideOpensSoloA = !vueMultiActive && instancePort === portA && document.querySelector('#zone-studio')?.classList.contains('ide-actif');
+      if (ideCb && ideCb.checked) { ideCb.checked = false; ideCb.dispatchEvent(new Event('change', { bubbles: true })); }
+      await wait(150);
+      return out;
+    })()`);
+    parityRes.undoAllFilesReverted = !fs.existsSync(path.join(projB, 'undo-a.txt')) && !fs.existsSync(path.join(projB, 'undo-b.txt'));
+    const failed4b3 = Object.entries(parityRes).filter(([, v]) => !v).map(([k]) => k);
+    ok(
+      '4b3. Studio Multi parity: tile Undo all, Ctrl+F/Alt+D/Alt+Down on selected tile, drawer session rename/filter on selected project, IDE from Multi',
+      failed4b3.length === 0,
+      failed4b3.length ? `failed=${JSON.stringify(failed4b3)}` : 'ok'
+    );
+    // Opt-in visual proof: Multi view with the Controls drawer open on proj-beta, saved at half scale.
+    if (process.env.QA_CAPTURE_DIR) {
+      await cdp.evalJson(`(async () => {
+        document.querySelector('#studio-vue-multi')?.click();
+        await new Promise(r => setTimeout(r, 500));
+        selectionnerCibleSeanceMulti(${mcpB.port}, { openDrawer: true });
+        await new Promise(r => setTimeout(r, 500));
+        return true;
+      })()`);
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png', clip: { x: 0, y: 0, width: 1280, height: 860, scale: 0.5 } });
+      fs.mkdirSync(process.env.QA_CAPTURE_DIR, { recursive: true });
+      fs.writeFileSync(path.join(process.env.QA_CAPTURE_DIR, 'multi-controles.png'), Buffer.from(shot.data, 'base64'));
+      await cdp.evalJson(`(() => { document.querySelector('#studio-seance-fermer')?.click(); return true; })()`);
+    }
+
     await cdp.evalJson(`(() => { document.querySelector('#studio-vue-solo')?.click(); return true; })()`);
     await sleep(150);
 
@@ -805,6 +1096,59 @@ function killProc(p) {
       JSON.stringify(soloControlsRes)
     );
 
+    // 4d. Strict geometric anchor stability: Solo <-> Multi, Controls & Display must NOT move key buttons (> 1px)
+    const anchorRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const ids = ['#studio-vue-solo', '#studio-vue-multi', '#studio-seance-btn', '#studio-menu-btn'];
+      const snap = () => Object.fromEntries(ids.map(sel => {
+        const el = document.querySelector(sel);
+        const r = el ? el.getBoundingClientRect() : null;
+        return [sel, r ? { x: r.x, y: r.y, w: r.width, h: r.height } : null];
+      }));
+      const diffs = (a, b) => ids.map(sel => {
+        const ra = a[sel], rb = b[sel];
+        if (!ra || !rb || ra.w <= 0 || rb.w <= 0) return { sel, ok: false, dx: 999, dy: 999 };
+        const dx = Math.abs(ra.x - rb.x);
+        const dy = Math.abs(ra.y - rb.y);
+        return { sel, ok: dx <= 1 && dy <= 1, dx: Number(dx.toFixed(2)), dy: Number(dy.toFixed(2)) };
+      });
+      document.querySelector('#studio-vue-solo')?.click();
+      await wait(160);
+      const beforeSolo = snap();
+      document.querySelector('#studio-vue-multi')?.click();
+      await wait(180);
+      const inMulti = snap();
+      const soloToMulti = diffs(beforeSolo, inMulti);
+      document.querySelector('#studio-vue-solo')?.click();
+      await wait(180);
+      const backSolo = snap();
+      const multiToSolo = diffs(inMulti, backSolo);
+      document.querySelector('#studio-seance-btn')?.click();
+      await wait(120);
+      const withControls = snap();
+      const controlsDiff = diffs(backSolo, withControls);
+      document.querySelector('#studio-seance-btn')?.click();
+      await wait(100);
+      document.querySelector('#studio-menu-btn')?.click();
+      await wait(120);
+      const withDisplay = snap();
+      const displayDiff = diffs(backSolo, withDisplay);
+      document.querySelector('#studio-menu-btn')?.click();
+      await wait(80);
+      return {
+        allOk: [...soloToMulti, ...multiToSolo, ...controlsDiff, ...displayDiff].every(d => d.ok),
+        soloToMulti,
+        multiToSolo,
+        controlsDiff,
+        displayDiff,
+      };
+    })()`);
+    ok(
+      '4d. Studio topbar key buttons (#studio-vue-solo, #studio-vue-multi, #studio-seance-btn, #studio-menu-btn) never shift (>1px) on Solo <-> Multi, Controls or Display',
+      anchorRes.allOk,
+      JSON.stringify(anchorRes)
+    );
+
     // 5. Integrate tab (lazy ES module /modules/integrate.js) + 4 sub-tabs + translated labels
     await cdp.evalJson(`(() => { document.querySelector('[data-onglet="integrer"]')?.click(); return true; })()`);
     const integrateRes = await waitFor(async () => {
@@ -826,6 +1170,96 @@ function killProc(p) {
       '5. Integrate tab lazy-loads /modules/integrate.js and renders all 4 sub-tabs with translated labels',
       integrateRes >= 4 && subTabCounts.every(s => s.selected === 'true' && s.bodyLen > 40 && !s.hasRawKey),
       JSON.stringify({ integrateRes, subTabCounts })
+    );
+
+    // 5b. AI Studio & Gemini Web 4-step layout + editable Max Consecutive Turns (custom 37, presets 50 & ∞, persistence via aistudio-prefs)
+    const maxTurnsRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const catBtns = [...document.querySelectorAll('#integrer-blocs .integrer-cat-btn')];
+      catBtns[1]?.click();
+      await wait(220);
+
+      const stepsCount = document.querySelectorAll('#integrer-blocs .ais-step[data-ais-step]').length;
+      const surfaceCards = document.querySelectorAll('#integrer-blocs .ais-launch-card').length;
+      const surfacePts = document.querySelectorAll('#integrer-blocs .ais-surface-pts li').length;
+      const advDetailsClosed = [...document.querySelectorAll('#integrer-blocs [data-ais-step="4"] details')].every(d => !d.open);
+      const presetVals = [...document.querySelectorAll('#integrer-blocs [data-turns-preset]')].map(b => b.dataset.turnsPreset);
+
+      const getStatusTurns = async () => { const j = await api('aistudio/status'); return j && j.bridgeSettings ? j.bridgeSettings.maxConsecutiveTurns : null; };
+
+      const inp = document.querySelector('#integrer-blocs input[data-role="max-turns-input"]');
+      if (!inp) return { ok: false, reason: 'missing max-turns-input' };
+
+      // 1. Direct custom entry: 37 + Enter
+      inp.focus();
+      inp.value = '37';
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      inp.dispatchEvent(new Event('blur', { bubbles: true }));
+      await wait(260);
+      const afterCustomUi = inp.value;
+      const afterCustomApi = await getStatusTurns();
+
+      // 2. Quick preset click: 50
+      document.querySelector('#integrer-blocs [data-turns-preset="50"]')?.click();
+      await wait(260);
+      const after50Ui = inp.value;
+      const after50Pressed = document.querySelector('#integrer-blocs [data-turns-preset="50"]')?.getAttribute('aria-pressed');
+      const after50Api = await getStatusTurns();
+
+      // 3. Quick preset click: ∞ (0)
+      document.querySelector('#integrer-blocs [data-turns-preset="0"]')?.click();
+      await wait(260);
+      const afterInfUi = inp.value;
+      const afterInfPressed = document.querySelector('#integrer-blocs [data-turns-preset="0"]')?.getAttribute('aria-pressed');
+      const afterInfApi = await getStatusTurns();
+
+      // 4. Set custom 37 again and verify persistence across sub-tab reload
+      inp.focus();
+      inp.value = '37';
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      inp.dispatchEvent(new Event('blur', { bubbles: true }));
+      await wait(260);
+      catBtns[0]?.click();
+      await wait(140);
+      catBtns[1]?.click();
+      await wait(320);
+      const reloadedInp = document.querySelector('#integrer-blocs input[data-role="max-turns-input"]');
+      const persistedUi = reloadedInp ? reloadedInp.value : null;
+
+      return {
+        stepsCount,
+        surfaceCards,
+        surfacePts,
+        advDetailsClosed,
+        presetVals,
+        afterCustomUi,
+        afterCustomApi,
+        after50Ui,
+        after50Pressed,
+        after50Api,
+        afterInfUi,
+        afterInfPressed,
+        afterInfApi,
+        persistedUi,
+      };
+    })()`);
+    ok(
+      '5b. AI Studio & Gemini Web 4-step layout + editable Max Consecutive Turns (37, presets 50/∞, aistudio-prefs persistence)',
+      maxTurnsRes.stepsCount === 4 &&
+        maxTurnsRes.surfaceCards === 2 &&
+        maxTurnsRes.surfacePts >= 6 &&
+        maxTurnsRes.advDetailsClosed === true &&
+        JSON.stringify(maxTurnsRes.presetVals) === JSON.stringify(['8', '15', '25', '50', '100', '0']) &&
+        maxTurnsRes.afterCustomUi === '37' &&
+        maxTurnsRes.afterCustomApi === 37 &&
+        maxTurnsRes.after50Ui === '50' &&
+        maxTurnsRes.after50Pressed === 'true' &&
+        maxTurnsRes.after50Api === 50 &&
+        maxTurnsRes.afterInfUi === '∞' &&
+        maxTurnsRes.afterInfPressed === 'true' &&
+        maxTurnsRes.afterInfApi === 0 &&
+        maxTurnsRes.persistedUi === '37',
+      JSON.stringify(maxTurnsRes)
     );
 
     // 6. Settings tab, Projects tab, Command Palette
@@ -879,7 +1313,7 @@ function killProc(p) {
       JSON.stringify({ settingsRes, settingsCatsRes, modalsRes })
     );
 
-    // 6b. 4-Step Setup Guide opens visibly (opacity=1 even when unfocused), walks all 4 steps & shows Tailscale guidance
+    // 6b. 4-Step Setup Guide opens visibly (opacity=1 even when unfocused), walks all 4 steps & shows Cloudflare + Tailscale guidance (FR/EN)
     const guideRes = await cdp.evalJson(`(async () => {
       document.querySelector('[data-onglet="reglages"]')?.click();
       await new Promise(r => setTimeout(r, 120));
@@ -890,9 +1324,40 @@ function killProc(p) {
       const opacity = modal ? Number(getComputedStyle(modal).opacity) : 0;
       document.querySelector('[data-guide-step="2"]')?.click();
       await new Promise(r => setTimeout(r, 120));
+      // Cloudflare Quick Tunnel guidance panel
+      document.querySelector('[data-guide-tunnel="cloudflare"]')?.click();
+      await new Promise(r => setTimeout(r, 120));
+      const cfVisible = document.querySelector('#guide-cf-opts')?.hidden === false;
+      const tsHiddenWhenCf = document.querySelector('#guide-ts-opts')?.hidden === true;
+      const cfStepsCount = [...document.querySelectorAll('#guide-cf-opts .guide-cf-steps li')].filter(li => li.textContent.trim().length > 10).length;
+      const cfStatusText = (document.querySelector('#guide-cf-status')?.textContent || '').trim();
+      const cfTitleBefore = (document.querySelector('#guide-cf-opts strong')?.textContent || '').trim();
+      // Switch language inside guide (Step 1) and verify Cloudflare guide text translates
+      document.querySelector('[data-guide-step="0"]')?.click();
+      await new Promise(r => setTimeout(r, 100));
+      const curLang = document.documentElement.lang === 'fr' ? 'fr' : 'en';
+      const altLang = curLang === 'fr' ? 'en' : 'fr';
+      document.querySelector('[data-guide-lang="' + altLang + '"]')?.click();
+      await new Promise(r => setTimeout(r, 200));
+      document.querySelector('[data-guide-step="2"]')?.click();
+      await new Promise(r => setTimeout(r, 100));
+      const cfTitleAfter = (document.querySelector('#guide-cf-opts strong')?.textContent || '').trim();
+      // Restore initial language
+      document.querySelector('[data-guide-step="0"]')?.click();
+      await new Promise(r => setTimeout(r, 80));
+      document.querySelector('[data-guide-lang="' + curLang + '"]')?.click();
+      await new Promise(r => setTimeout(r, 160));
+      document.querySelector('[data-guide-step="2"]')?.click();
+      await new Promise(r => setTimeout(r, 100));
+      // Switch to Tailscale Funnel -> Cloudflare hides, Tailscale shows
       document.querySelector('[data-guide-tunnel="funnel"]')?.click();
       await new Promise(r => setTimeout(r, 120));
       const tsVisible = document.querySelector('#guide-ts-opts')?.hidden === false;
+      const cfHiddenWhenTs = document.querySelector('#guide-cf-opts')?.hidden === true;
+      // Switch to Local only -> both hide
+      document.querySelector('[data-guide-tunnel="none"]')?.click();
+      await new Promise(r => setTimeout(r, 100));
+      const bothHiddenWhenNone = document.querySelector('#guide-cf-opts')?.hidden === true && document.querySelector('#guide-ts-opts')?.hidden === true;
       document.querySelector('[data-guide-step="3"]')?.click();
       await new Promise(r => setTimeout(r, 120));
       const step4Visible = document.querySelector('[data-guide-page="3"]')?.hidden === false;
@@ -901,15 +1366,792 @@ function killProc(p) {
       return {
         opened,
         opacity,
+        cfVisible,
+        tsHiddenWhenCf,
+        cfStepsCount,
+        cfStatusNonEmpty: cfStatusText.length > 0,
+        cfTranslated: cfTitleBefore.length > 0 && cfTitleAfter.length > 0 && cfTitleBefore !== cfTitleAfter,
         tsVisible,
+        cfHiddenWhenTs,
+        bothHiddenWhenNone,
         step4Visible,
         closed: modal?.hidden === true,
       };
     })()`);
     ok(
-      '6b. 4-Step Setup Guide renders visibly (opacity=1), navigates steps, shows Tailscale checklist, and closes cleanly',
-      guideRes.opened && guideRes.opacity >= 0.99 && guideRes.tsVisible && guideRes.step4Visible && guideRes.closed,
+      '6b. 4-Step Setup Guide renders Cloudflare + Tailscale guidance (FR/EN), toggles panels cleanly, and closes',
+      guideRes.opened && guideRes.opacity >= 0.99 && guideRes.cfVisible && guideRes.tsHiddenWhenCf && guideRes.cfStepsCount === 4 && guideRes.cfStatusNonEmpty && guideRes.cfTranslated && guideRes.tsVisible && guideRes.cfHiddenWhenTs && guideRes.bothHiddenWhenNone && guideRes.step4Visible && guideRes.closed,
       JSON.stringify(guideRes)
+    );
+
+    // 6c. Changelog modal: technical details unchecked by default, tech block hidden, summaries present,
+    // no internal decision IDs (D-0xxx) in non-technical view, pagination & < 100ms open/filter perf on 50 releases
+    const changelogRes = await cdp.evalJson(`(async () => {
+      localStorage.removeItem('changelog_tech');
+      const releases = [];
+      for (let i = 0; i < 50; i++) {
+        const minor = 40 - Math.floor(i / 2);
+        const patch = i % 2 === 0 ? 1 : 0;
+        const ver = '3.' + minor + '.' + patch;
+        releases.push({
+          version: ver,
+          tag: 'v' + ver,
+          publishedAt: '2026-12-15T10:00:00Z',
+          prerelease: false,
+          url: 'https://github.com/aznan-triks/rebound-mcp/releases/tag/v' + ver,
+          notes: i === 0
+            ? '### Added\\n\\n**Plain** :\\n- **Web-tool safety guard (D-0006)**: switches side-effect tools to confirmation mode automatically.\\n- **Faster startup**: lighter dashboard rendering on low-spec hardware.\\n\\n**Technical** :\\n- \`rust/src/aistudio.rs\`: enforced D-0006 check_backend_mode_gate.\\n'
+            : '### Changed\\n\\n**Plain** :\\n- **Release highlight ' + i + '**: smoother workflow and cleaner interface for version ' + ver + '.\\n\\n**Technical** :\\n- \`interface/app.js\`: internal refactor #' + i + ' (D-000' + ((i % 9) + 1) + ').\\n',
+        });
+      }
+      const fakeUpd = {
+        currentVersion: '3.37.0',
+        latestVersion: releases[0].version,
+        updateAvailable: true,
+        releasesBehind: 6,
+        releaseUrl: releases[0].url,
+        releaseNotes: releases[0].notes,
+        releases,
+      };
+      if (typeof window.majAffichageUpdate === 'function') window.majAffichageUpdate(fakeUpd);
+
+      const updTechDefaultUnchecked = document.querySelector('#upd-notes-tech')?.checked === false;
+      const modalTechDefaultUnchecked = document.querySelector('#changelog-tech')?.checked === false;
+
+      const tOpen0 = performance.now();
+      if (typeof window.ouvrirModalChangelog === 'function') window.ouvrirModalChangelog();
+      await new Promise(r => requestAnimationFrame(() => r()));
+      const openMs = Math.round((performance.now() - tOpen0) * 100) / 100;
+
+      const modal = document.querySelector('#modal-changelog');
+      const body = document.querySelector('#changelog-body');
+      const opened = modal?.hidden === false;
+      const techStillUnchecked = document.querySelector('#changelog-tech')?.checked === false;
+      const techBlocks = [...(body?.querySelectorAll('.cl-subblock-tech') || [])];
+      const techReallyHidden = techBlocks.length > 0 && techBlocks.every(el => getComputedStyle(el).display === 'none');
+
+      const perVersionSummaries = body?.querySelectorAll('.cl-summary').length || 0;
+      const consolidatedSummary = !!body?.querySelector('.cl-consolidated-summary');
+      const initialCards = body?.querySelectorAll('.cl-release').length || 0;
+      const loadMoreBtn = body?.querySelector('.cl-load-more-btn');
+      const hasLoadMore = !!loadMoreBtn;
+
+      const visibleText = [...(body?.querySelectorAll('.cl-consolidated-summary, .cl-summary, .cl-subblock-plain') || [])]
+        .filter(el => getComputedStyle(el).display !== 'none')
+        .map(el => el.textContent || '')
+        .join(' ');
+      const hasDecisionIdInVisible = /D-0\\d{3}/i.test(visibleText);
+
+      if (loadMoreBtn) loadMoreBtn.click();
+      const cardsAfterMore = body?.querySelectorAll('.cl-release').length || 0;
+
+      const searchEl = document.querySelector('#changelog-search');
+      const tFilter0 = performance.now();
+      if (searchEl) {
+        searchEl.value = 'highlight 42';
+        if (typeof window.majModalChangelog === 'function') window.majModalChangelog();
+      }
+      await new Promise(r => requestAnimationFrame(() => r()));
+      const filterMs = Math.round((performance.now() - tFilter0) * 100) / 100;
+      const filteredCards = body?.querySelectorAll('.cl-release').length || 0;
+
+      if (searchEl) {
+        searchEl.value = '';
+        if (typeof window.majModalChangelog === 'function') window.majModalChangelog();
+      }
+      const cb = document.querySelector('#changelog-tech');
+      if (cb) { cb.checked = true; cb.dispatchEvent(new Event('change', { bubbles: true })); }
+      const techVisibleAfterToggle = [...(body?.querySelectorAll('.cl-subblock-tech') || [])]
+        .some(el => getComputedStyle(el).display !== 'none');
+      if (cb) { cb.checked = false; cb.dispatchEvent(new Event('change', { bubbles: true })); }
+      localStorage.removeItem('changelog_tech');
+
+      document.querySelector('#changelog-fermer')?.click();
+      await new Promise(r => setTimeout(r, 60));
+      return {
+        updTechDefaultUnchecked,
+        modalTechDefaultUnchecked,
+        opened,
+        techStillUnchecked,
+        techReallyHidden,
+        perVersionSummaries,
+        consolidatedSummary,
+        initialCards,
+        hasLoadMore,
+        cardsAfterMore,
+        hasDecisionIdInVisible,
+        openMs,
+        filterMs,
+        filteredCards,
+        techVisibleAfterToggle,
+        closed: modal?.hidden === true,
+      };
+    })()`);
+    ok(
+      '6c. Changelog modal: tech unchecked by default, hidden tech block, summaries, zero D-0xxx leak, pagination & <100ms perf',
+      changelogRes.updTechDefaultUnchecked &&
+        changelogRes.modalTechDefaultUnchecked &&
+        changelogRes.opened &&
+        changelogRes.techStillUnchecked &&
+        changelogRes.techReallyHidden &&
+        changelogRes.perVersionSummaries >= 8 &&
+        changelogRes.consolidatedSummary &&
+        changelogRes.initialCards <= 10 &&
+        changelogRes.hasLoadMore &&
+        changelogRes.cardsAfterMore > changelogRes.initialCards &&
+        !changelogRes.hasDecisionIdInVisible &&
+        changelogRes.openMs < 100 &&
+        changelogRes.filterMs < 100 &&
+        changelogRes.filteredCards === 1 &&
+        changelogRes.techVisibleAfterToggle &&
+        changelogRes.closed,
+      JSON.stringify(changelogRes)
+    );
+
+    // 6d. Command Palette (Ctrl+K) executes real commands with concrete effects + data-action="restaurer" reverts settings
+    const cmdAuditRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const runPaletteByQuery = async q => {
+        window.ouvrirPalette('cmd');
+        await wait(120);
+        const inp = document.querySelector('#palette-input');
+        inp.value = q;
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        await wait(120);
+        const first = document.querySelector('#palette-list .palette-item');
+        if (!first) return false;
+        first.click();
+        await wait(220);
+        return true;
+      };
+
+      // Palette count check
+      window.ouvrirPalette('cmd');
+      await wait(120);
+      const totalItems = document.querySelectorAll('#palette-list .palette-item').length;
+      window.fermerPalette();
+      await wait(80);
+
+      // 1) Execute Doctor command from palette -> #modal-doctor opens
+      const docRan = await runPaletteByQuery('Doctor');
+      const docOpened = document.querySelector('#modal-doctor')?.hidden === false;
+      document.querySelector('#doctor-fermer')?.click();
+      await wait(100);
+
+      // 2) Execute Guide command from palette -> #modal-guide opens
+      const guideRan = await runPaletteByQuery('Guide');
+      const guideOpened = document.querySelector('#modal-guide')?.hidden === false;
+      document.querySelector('#guide-fermer')?.click();
+      await wait(100);
+
+      // 3) Execute Integrate tab command from palette -> integrer panel visible
+      const intRan = await runPaletteByQuery('Integr');
+      const intOpened = document.querySelector('[data-panneau="integrer"]')?.hidden === false;
+
+      // 4) Execute data-action="restaurer" in Settings -> actually reverts modified setting
+      document.querySelector('[data-onglet="reglages"]')?.click();
+      await wait(160);
+      const tunSel = document.querySelector('#c-easy_tunnel');
+      const initialTun = tunSel ? tunSel.value : '';
+      const targetTun = initialTun === 'none' ? 'cloudflare' : 'none';
+      if (tunSel) {
+        tunSel.value = targetTun;
+        tunSel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      await wait(450);
+      const afterEditTun = document.querySelector('#c-easy_tunnel')?.value || '';
+      document.querySelector('#btn-restaurer-global')?.click();
+      await wait(150);
+      const confirmShown = document.querySelector('#bandeau-confirm')?.hidden === false;
+      document.querySelector('#btn-confirm-ok')?.click();
+      await wait(600);
+      const afterRestoreTun = document.querySelector('#c-easy_tunnel')?.value || '';
+
+      return {
+        totalItems,
+        docRan,
+        docOpened,
+        guideRan,
+        guideOpened,
+        intRan,
+        intOpened,
+        initialTun,
+        afterEditTun,
+        confirmShown,
+        afterRestoreTun,
+        restoredOk: initialTun.length > 0 && afterEditTun === targetTun && afterRestoreTun === initialTun,
+      };
+    })()`);
+    ok(
+      '6d. Command Palette (Ctrl+K) executes real commands (Doctor, Guide, Integrate) & data-action="restaurer" reverts settings',
+      cmdAuditRes.totalItems >= 5 && cmdAuditRes.docRan && cmdAuditRes.docOpened && cmdAuditRes.guideRan && cmdAuditRes.guideOpened && cmdAuditRes.intRan && cmdAuditRes.intOpened && cmdAuditRes.confirmShown && cmdAuditRes.restoredOk,
+      JSON.stringify(cmdAuditRes)
+    );
+
+    // 6c. Universal responsive multi-viewport QA: zero horizontal overflow, anchored buttons, centered/contained SVG icons & tooltips
+    const viewports = [
+      { name: 'small', width: 760, height: 620 },
+      { name: 'square', width: 860, height: 860 },
+      { name: 'portrait', width: 640, height: 960 },
+      { name: 'standard', width: 1280, height: 800 },
+      { name: 'large', width: 1920, height: 1080 },
+      { name: 'ultrawide', width: 2560, height: 1080 },
+    ];
+    const vpReport = [];
+    await cdp.evalJson(`(() => { document.querySelector('[data-onglet="studio"]')?.click(); return true; })()`);
+    await sleep(150);
+    for (const vp of viewports) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: vp.width,
+        height: vp.height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await sleep(160);
+      const check = await cdp.evalJson(`(async () => {
+        const wait = ms => new Promise(r => setTimeout(r, ms));
+        const ids = ['#studio-vue-solo', '#studio-vue-multi', '#studio-seance-btn', '#studio-menu-btn'];
+        const snap = () => Object.fromEntries(ids.map(sel => {
+          const el = document.querySelector(sel);
+          const r = el ? el.getBoundingClientRect() : null;
+          return [sel, r ? { x: r.x, y: r.y, right: r.right, w: r.width, h: r.height } : null];
+        }));
+        document.querySelector('#studio-vue-solo')?.click();
+        await wait(140);
+        const soloRects = snap();
+        const soloOverflow = document.documentElement.scrollWidth - window.innerWidth;
+        const offscreenSolo = ids.filter(sel => !soloRects[sel] || soloRects[sel].x < -1 || soloRects[sel].right > window.innerWidth + 1);
+
+        const badIcons = [];
+        for (const svg of document.querySelectorAll('button .ui-ico, a.mini-btn .ui-ico')) {
+          const btn = svg.closest('button, a');
+          if (!btn) continue;
+          const br = btn.getBoundingClientRect();
+          const sr = svg.getBoundingClientRect();
+          if (br.width <= 0 || br.height <= 0 || sr.width <= 0 || sr.height <= 0) continue;
+          const overflows = sr.left < br.left - 1.5 || sr.right > br.right + 1.5 || sr.top < br.top - 1.5 || sr.bottom > br.bottom + 1.5;
+          let offCenter = false;
+          if (btn.classList.contains('mini-ico')) {
+            const dx = Math.abs((sr.left + sr.width / 2) - (br.left + br.width / 2));
+            const dy = Math.abs((sr.top + sr.height / 2) - (br.top + br.height / 2));
+            offCenter = dx > 1.5 || dy > 1.5;
+          }
+          if (overflows || offCenter) {
+            badIcons.push({ id: btn.id || btn.className, overflows, offCenter });
+          }
+        }
+
+        document.querySelector('#studio-vue-multi')?.click();
+        await wait(160);
+        const multiRects = snap();
+        const multiOverflow = document.documentElement.scrollWidth - window.innerWidth;
+        const anchorShift = ids.filter(sel => {
+          const a = soloRects[sel], b = multiRects[sel];
+          return !a || !b || Math.abs(a.x - b.x) > 1 || Math.abs(a.y - b.y) > 1;
+        });
+
+        const tipBtn = document.querySelector('#studio-seance-btn');
+        tipBtn?.focus();
+        await wait(60);
+        const tipEl = document.querySelector('#ui-tooltip');
+        const tipRect = tipEl && !tipEl.hidden ? tipEl.getBoundingClientRect() : null;
+        const tipOk = !!(tipEl && !tipEl.hidden && tipEl.textContent.trim().length > 3 && tipRect && tipRect.left >= 0 && tipRect.right <= window.innerWidth + 1);
+        tipBtn?.blur();
+
+        document.querySelector('#studio-vue-solo')?.click();
+        await wait(100);
+        return {
+          soloOverflow,
+          multiOverflow,
+          offscreenSolo,
+          anchorShift,
+          badIcons: badIcons.slice(0, 5),
+          tipOk,
+        };
+      })()`);
+      vpReport.push({ ...vp, ...check });
+    }
+    await cdp.send('Emulation.clearDeviceMetricsOverride');
+    ok(
+      '6c. Universal responsive multi-viewport (small/square/portrait/standard/large/ultrawide): zero overflow, anchored Solo<->Multi, centered/contained SVG icons & tooltips',
+      vpReport.every(v => v.soloOverflow <= 1 && v.multiOverflow <= 1 && v.offscreenSolo.length === 0 && v.anchorShift.length === 0 && v.badIcons.length === 0 && v.tipOk),
+      JSON.stringify(vpReport)
+    );
+
+    // 6f. Projects page (Vague 2B): view modes (comfort/compact/list), adaptive columns, all sort modes,
+    // favorite pinning, manual reorder (move buttons + drag & drop), display rules, and persistence across reload.
+    const projCJson = JSON.stringify(projC);
+    const projLayoutSetup = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      document.querySelector('[data-onglet="lancer"]')?.click();
+      await wait(150);
+      const addDrawer = document.querySelector('#carte-ajout-projet');
+      if (addDrawer?.hidden) {
+        document.querySelector('#btn-toggle-ajout-projet')?.click();
+        await wait(80);
+      }
+      const inp = document.querySelector('#perm-dos');
+      if (inp) {
+        inp.value = ${projCJson};
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      document.querySelector('#btn-ajouter-perm')?.click();
+      return true;
+    })()`);
+    await waitFor(async () => {
+      const cnt = await cdp.evalJson(`document.querySelectorAll('#liste-permanentes .perm-card').length`);
+      return cnt >= 3 ? cnt : null;
+    }, 10000, 150);
+
+    const proj2bRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const getNames = () => [...document.querySelectorAll('#liste-permanentes .perm-card .perm-card-nom')].map(el => el.textContent.trim());
+      const getKeys = () => [...document.querySelectorAll('#liste-permanentes .perm-card')].map(el => el.dataset.projKey);
+      const list = document.querySelector('#liste-permanentes');
+      const triSel = document.querySelector('#tri-projets');
+      const colsSel = document.querySelector('#cols-projets');
+
+      // 1) View switcher: confort -> compact -> liste + columns selector
+      document.querySelector('#vue-projets [data-proj-vue="compact"]')?.click();
+      await wait(80);
+      const compactOk = list?.dataset.projVue === 'compact' && colsSel?.hidden === false;
+      if (colsSel) {
+        colsSel.value = '3';
+        colsSel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      await wait(80);
+      const cols3Ok = list?.dataset.projCols === '3';
+      document.querySelector('#vue-projets [data-proj-vue="liste"]')?.click();
+      await wait(80);
+      const firstCardDir = document.querySelector('#liste-permanentes .perm-card')
+        ? getComputedStyle(document.querySelector('#liste-permanentes .perm-card')).flexDirection
+        : '';
+      const listOk = list?.dataset.projVue === 'liste' && colsSel?.hidden === true && firstCardDir === 'row';
+      document.querySelector('#vue-projets [data-proj-vue="confort"]')?.click();
+      await wait(80);
+      const confortOk = list?.dataset.projVue === 'confort';
+
+      // 2) Test all sort modes on real projects (alpha active, beta active, gamma stopped)
+      const sortResults = {};
+      for (const mode of ['nom-asc', 'nom-desc', 'actif', 'port', 'ajout', 'recent', 'alertes', 'manuel']) {
+        triSel.value = mode;
+        triSel.dispatchEvent(new Event('change', { bubbles: true }));
+        await wait(60);
+        sortResults[mode] = getNames();
+      }
+      const sortAscOk = JSON.stringify(sortResults['nom-asc']) === JSON.stringify(['proj-alpha', 'proj-beta', 'proj-gamma']);
+      const sortDescOk = JSON.stringify(sortResults['nom-desc']) === JSON.stringify(['proj-gamma', 'proj-beta', 'proj-alpha']);
+      const sortActifOk = sortResults['actif'][2] === 'proj-gamma';
+      const sortAllValid = Object.values(sortResults).every(arr => arr.length === 3);
+
+      // 3) Favorite pinning keeps pinned project first (even under nom-asc)
+      triSel.value = 'nom-asc';
+      triSel.dispatchEvent(new Event('change', { bubbles: true }));
+      await wait(60);
+      const gammaCard = [...document.querySelectorAll('#liste-permanentes .perm-card')]
+        .find(c => c.querySelector('.perm-card-nom')?.textContent.trim() === 'proj-gamma');
+      gammaCard?.querySelector('.perm-pin-btn')?.click();
+      await wait(80);
+      const pinnedFirstOk = getNames()[0] === 'proj-gamma';
+      // Unpin gamma so manual reorder tests are clean
+      document.querySelector('#liste-permanentes .perm-card .perm-pin-btn')?.click();
+      await wait(80);
+      const unpinnedOk = getNames()[0] === 'proj-alpha';
+
+      // 4) Manual reorder via accessible Move Up button + HTML5 Drag & Drop
+      const beforeMove = getNames();
+      const cardsBefore = [...document.querySelectorAll('#liste-permanentes .perm-card')];
+      cardsBefore[1]?.querySelector('[data-proj-move="up"]')?.click();
+      await wait(80);
+      const afterMoveBtn = getNames();
+      const moveBtnOk = afterMoveBtn[0] === beforeMove[1] && afterMoveBtn[1] === beforeMove[0] && triSel.value === 'manuel';
+
+      // Drag card[2] onto card[0] (before half -> becomes index 0)
+      const cardsDrag = [...document.querySelectorAll('#liste-permanentes .perm-card')];
+      const srcCard = cardsDrag[2];
+      const dstCard = cardsDrag[0];
+      const dstRect = dstCard.getBoundingClientRect();
+      const dt = new DataTransfer();
+      srcCard.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      dstCard.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: dstRect.left + 2, clientY: dstRect.top + 2 }));
+      dstCard.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: dstRect.left + 2, clientY: dstRect.top + 2 }));
+      srcCard.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      await wait(80);
+      const afterDragNames = getNames();
+      const afterDragKeys = getKeys();
+      const dragOk = afterDragNames[0] === afterMoveBtn[2];
+
+      // 5) Display rules popover: showPath, showUrl, showMetrics, groupByState, hideStopped
+      document.querySelector('#btn-proj-regles')?.click();
+      await wait(80);
+      const popOpen = document.querySelector('#proj-regles-pop')?.hidden === false;
+
+      const setRule = async (id, val) => {
+        const el = document.querySelector(id);
+        if (el && el.checked !== val) {
+          el.checked = val;
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          await wait(60);
+        }
+      };
+      await setRule('#rule-proj-path', false);
+      const pathHiddenOk = document.querySelectorAll('#liste-permanentes .instance-card-path').length === 0;
+      await setRule('#rule-proj-url', false);
+      const urlHiddenOk = document.querySelectorAll('#liste-permanentes .perm-link-preview').length === 0;
+      await setRule('#rule-proj-metrics', false);
+      const metricsHiddenOk = document.querySelectorAll('#liste-permanentes .perm-metrics-badge').length === 0;
+      await setRule('#rule-proj-group', true);
+      const groupsOk = document.querySelectorAll('#liste-permanentes .perm-group-header').length === 2;
+      await setRule('#rule-proj-hide-stopped', true);
+      const hideStoppedOk = getNames().length === 2 && !getNames().includes('proj-gamma');
+
+      // Leave compact + 2 cols + hideStopped=false + groupByState=true + showPath=false to verify persistence after reload
+      await setRule('#rule-proj-hide-stopped', false);
+      document.querySelector('#vue-projets [data-proj-vue="compact"]')?.click();
+      await wait(60);
+      if (colsSel) {
+        colsSel.value = '2';
+        colsSel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      await wait(80);
+      const expectedAfterReload = getNames();
+      return {
+        compactOk, cols3Ok, listOk, confortOk,
+        sortAscOk, sortDescOk, sortActifOk, sortAllValid,
+        pinnedFirstOk, unpinnedOk,
+        moveBtnOk, dragOk,
+        popOpen, pathHiddenOk, urlHiddenOk, metricsHiddenOk, groupsOk, hideStoppedOk,
+        expectedAfterReload, afterDragKeys
+      };
+    })()`);
+
+    // Reload page to verify persistence of view, columns, manual order, and display rules
+    await cdp.send('Page.reload', { ignoreCache: false });
+    await waitFor(async () => {
+      const okReady = await cdp.evalJson(`document.querySelectorAll('#liste-permanentes .perm-card').length >= 3`);
+      return okReady || null;
+    }, 15000, 150);
+
+    const projReloadRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      document.querySelector('[data-onglet="lancer"]')?.click();
+      await wait(120);
+      const list = document.querySelector('#liste-permanentes');
+      const names = [...document.querySelectorAll('#liste-permanentes .perm-card .perm-card-nom')].map(el => el.textContent.trim());
+      const tri = document.querySelector('#tri-projets')?.value;
+      const vue = list?.dataset.projVue;
+      const cols = list?.dataset.projCols;
+      const pathCount = document.querySelectorAll('#liste-permanentes .instance-card-path').length;
+      const groupCount = document.querySelectorAll('#liste-permanentes .perm-group-header').length;
+      // Reset rules & manual order cleanly
+      document.querySelector('#btn-proj-regles')?.click();
+      await wait(60);
+      document.querySelector('#btn-proj-rules-reset')?.click();
+      await wait(60);
+      document.querySelector('#btn-proj-order-reset')?.click();
+      await wait(60);
+      const resetPathCount = document.querySelectorAll('#liste-permanentes .instance-card-path').length;
+      return { names, tri, vue, cols, pathCount, groupCount, resetPathCount };
+    })()`);
+
+    const reloadPersistedOk =
+      projReloadRes.vue === 'compact' &&
+      projReloadRes.cols === '2' &&
+      projReloadRes.tri === 'manuel' &&
+      projReloadRes.pathCount === 0 &&
+      projReloadRes.groupCount === 2 &&
+      projReloadRes.resetPathCount >= 3 &&
+      JSON.stringify(projReloadRes.names) === JSON.stringify(proj2bRes.expectedAfterReload);
+
+    ok(
+      '6c. Projects page (views, adaptive cols, 8 sort modes, favorite pinning, drag&drop/buttons reorder + reload persistence, display rules)',
+      projLayoutSetup &&
+        proj2bRes.compactOk && proj2bRes.cols3Ok && proj2bRes.listOk && proj2bRes.confortOk &&
+        proj2bRes.sortAscOk && proj2bRes.sortDescOk && proj2bRes.sortActifOk && proj2bRes.sortAllValid &&
+        proj2bRes.pinnedFirstOk && proj2bRes.unpinnedOk &&
+        proj2bRes.moveBtnOk && proj2bRes.dragOk &&
+        proj2bRes.popOpen && proj2bRes.pathHiddenOk && proj2bRes.urlHiddenOk && proj2bRes.metricsHiddenOk && proj2bRes.groupsOk && proj2bRes.hideStoppedOk &&
+        reloadPersistedOk,
+      JSON.stringify({ proj2bRes, projReloadRes })
+    );
+
+    // 6d. Studio Bottom Bar: auto-replay step-by-step from step 1, direct #filmer in bottom bar, and revamped Plan pill/popover
+    await cdp.evalJson(`(async () => {
+      document.querySelector('[data-onglet="studio"]')?.click();
+      await new Promise(r => setTimeout(r, 150));
+      if (document.querySelector('#zone-studio')?.classList.contains('vue-multi')) {
+        document.querySelector('#studio-vue-solo')?.click();
+        await new Promise(r => setTimeout(r, 150));
+      }
+      const speedSel = document.querySelector('#studio-vitesse');
+      if (speedSel) {
+        speedSel.value = '0';
+        speedSel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      return true;
+    })()`);
+
+    await callMcpTool(mcpA.port, mcpA.token, 'write_file', { path: 'replay_step_1.js', content: 'export const step = 1;\n' });
+    await sleep(220);
+    await callMcpTool(mcpA.port, mcpA.token, 'write_file', { path: 'replay_step_2.js', content: 'export const step = 2;\n' });
+    await sleep(220);
+    await callMcpTool(mcpA.port, mcpA.token, 'write_file', { path: 'replay_step_3.js', content: 'export const step = 3;\n' });
+    await sleep(220);
+
+    await waitFor(async () => {
+      const ready = await cdp.evalJson(`(() => {
+        const rng = document.querySelector('#tl-range');
+        const max = Number(rng?.max || 0);
+        const has3 = typeof historiqueScene !== 'undefined' && historiqueScene.some(s => String(s.chemin || s.label || '').includes('replay_step_3.js'));
+        return max >= 2 && has3 ? { max, len: historiqueScene.length } : null;
+      })()`);
+      return ready;
+    }, 15000, 150);
+
+    // Verify #filmer is directly visible in #studio-timeline without opening #studio-menu-pop
+    const filmerBarCheck = await cdp.evalJson(`(() => {
+      const btn = document.querySelector('#filmer');
+      const menuPop = document.querySelector('#studio-menu-pop');
+      const rect = btn ? btn.getBoundingClientRect() : null;
+      return {
+        exists: Boolean(btn),
+        inTimeline: Boolean(btn && btn.closest('#studio-timeline')),
+        notInDisplayMenu: Boolean(btn && !btn.closest('#studio-menu-pop')),
+        menuClosed: Boolean(menuPop && menuPop.hidden),
+        visible: Boolean(btn && !btn.hidden && rect && rect.width > 10 && rect.height > 10),
+        hasTooltip: Boolean(btn && (btn.dataset.tooltip || btn.getAttribute('title'))),
+      };
+    })()`);
+
+    // Position scrubber at step 1 (index 0), start auto-replay at 4x, and observe every step advance until the end
+    const replayRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const rng = document.querySelector('#tl-range');
+      const playBtn = document.querySelector('#tl-play');
+      const speedSel = document.querySelector('#tl-speed');
+      const bar = document.querySelector('#studio-timeline');
+      const liveBtn = document.querySelector('#tl-live');
+      const total = Number(rng.max) + 1;
+
+      // Scrub to step 1 (index 0)
+      rng.value = '0';
+      rng.dispatchEvent(new Event('input', { bubbles: true }));
+      await wait(60);
+      const atStep1 = {
+        val: Number(rng.value),
+        mode: bar.dataset.mode,
+        livePressed: liveBtn.getAttribute('aria-pressed'),
+        file: document.querySelector('#ed-titre')?.textContent.trim() || '',
+        info: document.querySelector('#tl-info')?.textContent.trim() || '',
+      };
+
+      // Set 4x speed and start auto-replay
+      speedSel.value = '4';
+      speedSel.dispatchEvent(new Event('change', { bubbles: true }));
+      playBtn.click();
+      await wait(40);
+      const startedPlaying = {
+        pressed: playBtn.getAttribute('aria-pressed'),
+        label: playBtn.textContent.trim(),
+        mode: bar.dataset.mode,
+      };
+
+      const seenSteps = [{ idx: Number(rng.value), file: document.querySelector('#ed-titre')?.textContent.trim() || '' }];
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        await wait(60);
+        const cur = Number(rng.value);
+        const file = document.querySelector('#ed-titre')?.textContent.trim() || '';
+        if (seenSteps[seenSteps.length - 1].idx !== cur) {
+          seenSteps.push({ idx: cur, file });
+        }
+        if (cur >= total - 1 && playBtn.getAttribute('aria-pressed') === 'false') break;
+      }
+
+      const atEnd = {
+        val: Number(rng.value),
+        max: Number(rng.max),
+        mode: bar.dataset.mode,
+        playPressed: playBtn.getAttribute('aria-pressed'),
+        livePressed: liveBtn.getAttribute('aria-pressed'),
+        file: document.querySelector('#ed-titre')?.textContent.trim() || '',
+      };
+      const distinctFiles = [...new Set(seenSteps.map(s => s.file).filter(Boolean))];
+      return { total, atStep1, startedPlaying, seenSteps, distinctFiles, atEnd };
+    })()`);
+
+    // Auto-replay from a middle step (step 2): must start there, never go back to step 1, and stop on live
+    const replayMidRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const rng = document.querySelector('#tl-range');
+      const playBtn = document.querySelector('#tl-play');
+      const bar = document.querySelector('#studio-timeline');
+      rng.value = '1';
+      rng.dispatchEvent(new Event('input', { bubbles: true }));
+      await wait(60);
+      const startIdx = Number(rng.value);
+      const startMode = bar.dataset.mode;
+      playBtn.click();
+      const seen = [Number(rng.value)];
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        await wait(50);
+        const cur = Number(rng.value);
+        if (seen[seen.length - 1] !== cur) seen.push(cur);
+        if (playBtn.getAttribute('aria-pressed') === 'false') break;
+      }
+      return { startIdx, startMode, seen, max: Number(rng.max), endMode: bar.dataset.mode };
+    })()`);
+
+    // Verify Plan system: rich active plan via real MCP plan_manage vs detail-less plan (static/non-clickable)
+    await callMcpTool(mcpA.port, mcpA.token, 'plan_manage', {
+      action: 'set',
+      goal: 'Verify Studio Vague 3A controls',
+      steps: [
+        { id: 's1', title: 'Write replay_step_1.js', status: 'done', note: 'Completed first edit' },
+        { id: 's2', title: 'Verify replay_step_2.js', status: 'in_progress', note: 'Active verification step' },
+        { id: 's3', title: 'Finalize replay_step_3.js', status: 'pending' },
+      ],
+    });
+
+    await waitFor(async () => {
+      const okPlan = await cdp.evalJson(`(() => {
+        const wrap = document.querySelector('#live-plan-wrap');
+        const pill = document.querySelector('#live-plan-pill');
+        return wrap && !wrap.hidden && pill && !pill.disabled && (pill.textContent || '').includes('1/3');
+      })()`);
+      return okPlan || null;
+    }, 15000, 150);
+
+    const planRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const pill = document.querySelector('#live-plan-pill');
+      const pop = document.querySelector('#live-plan-pop');
+      pill.click();
+      await wait(80);
+      const popRect = pop.getBoundingClientRect();
+      const openOk = !pop.hidden && pill.getAttribute('aria-expanded') === 'true' && popRect.width > 180 && popRect.height > 80 && popRect.top >= 0 && popRect.bottom <= window.innerHeight + 2;
+      const allCount = pop.querySelectorAll('.plan-step-row').length;
+
+      // Filter to Remaining (should show 2 steps: in_progress + pending)
+      pop.querySelector('[data-plan-filter="remaining"]')?.click();
+      await wait(40);
+      const remCount = pop.querySelectorAll('.plan-step-row').length;
+
+      // Filter to Done (should show 1 step)
+      pop.querySelector('[data-plan-filter="done"]')?.click();
+      await wait(40);
+      const doneCount = pop.querySelectorAll('.plan-step-row').length;
+
+      // Back to All & verify Copy + Focus active + file link buttons exist
+      pop.querySelector('[data-plan-filter="all"]')?.click();
+      await wait(40);
+      const hasFocusBtn = Boolean(pop.querySelector('#plan-focus-active'));
+      const hasCopyBtn = Boolean(pop.querySelector('#plan-copy-md'));
+      const hasFileLink = Boolean(pop.querySelector('.plan-step-link'));
+
+      // Now simulate a summary-only plan with NO goals/steps: pill must be static & non-clickable
+      majPlanStudio({ hasPlan: true, totalSteps: 2, doneSteps: 1, goals: [], steps: [] });
+      await wait(40);
+      const staticDisabled = pill.disabled === true;
+      const staticClass = pill.classList.contains('statique');
+      const staticCursor = getComputedStyle(pill).cursor === 'default';
+      pill.click();
+      await wait(40);
+      const staticStaysClosed = pop.hidden === true && pill.getAttribute('aria-expanded') === 'false';
+
+      // Clean up
+      majPlanStudio(null);
+      return { openOk, allCount, remCount, doneCount, hasFocusBtn, hasCopyBtn, hasFileLink, staticDisabled, staticClass, staticCursor, staticStaysClosed };
+    })()`);
+
+    const replayOk =
+      replayRes.total >= 3 &&
+      replayRes.atStep1.val === 0 &&
+      replayRes.atStep1.mode === 'replay' &&
+      replayRes.atStep1.livePressed === 'false' &&
+      replayRes.startedPlaying.pressed === 'true' &&
+      replayRes.startedPlaying.label === '⏸' &&
+      replayRes.startedPlaying.mode === 'playing' &&
+      replayRes.seenSteps.length >= 3 &&
+      replayRes.seenSteps[0].idx === 0 &&
+      replayRes.seenSteps[replayRes.seenSteps.length - 1].idx === replayRes.atEnd.max &&
+      replayRes.distinctFiles.length >= 3 &&
+      replayRes.atEnd.val === replayRes.atEnd.max &&
+      replayRes.atEnd.mode === 'live' &&
+      replayRes.atEnd.playPressed === 'false' &&
+      replayRes.atEnd.livePressed === 'true' &&
+      replayMidRes.startIdx === 1 &&
+      replayMidRes.startMode === 'replay' &&
+      replayMidRes.seen[0] === 1 &&
+      !replayMidRes.seen.includes(0) &&
+      replayMidRes.seen[replayMidRes.seen.length - 1] === replayMidRes.max &&
+      replayMidRes.endMode === 'live';
+
+    const filmerOk =
+      filmerBarCheck.exists &&
+      filmerBarCheck.inTimeline &&
+      filmerBarCheck.notInDisplayMenu &&
+      filmerBarCheck.menuClosed &&
+      filmerBarCheck.visible &&
+      filmerBarCheck.hasTooltip;
+
+    const planOk =
+      planRes.openOk &&
+      planRes.allCount === 3 &&
+      planRes.remCount === 2 &&
+      planRes.doneCount === 1 &&
+      planRes.hasFocusBtn &&
+      planRes.hasCopyBtn &&
+      planRes.hasFileLink &&
+      planRes.staticDisabled &&
+      planRes.staticClass &&
+      planRes.staticCursor &&
+      planRes.staticStaysClosed;
+
+    ok(
+      '6d. Studio bottom bar (auto-replay step-by-step from step 1, direct #filmer button, revamped Plan popover & non-clickable empty state)',
+      replayOk && filmerOk && planOk,
+      JSON.stringify({ filmerBarCheck, replayRes, replayMidRes, planRes })
+    );
+
+    // 6e. Exploration Radar fallback + Anti-stagnation search cursor + UI animations
+    const radarRes = await cdp.evalJson(`(() => {
+      if (typeof majRadarApercu !== 'function' || typeof synchroniserCurseursActifs !== 'function') {
+        return { ok: false, reason: 'helpers_missing' };
+      }
+      // Ensure preview tab is open in Studio Solo
+      const btnApercu = document.querySelector('.insp-tab[data-insp="apercu"]');
+      if (btnApercu) btnApercu.click();
+      // Simulate active search_files call
+      synchroniserCurseursActifs([{ id: 9001, outil: 'search_files', cible: 'src/main.rs', ms: 3200, sessionId: 'sess-radar' }]);
+      const vide = document.getElementById('apercu-vide');
+      const liveTxt = (document.getElementById('apercu-radar-live')?.textContent || '').trim();
+      const hasScanCls = !!vide?.classList.contains('en-scan');
+      const treeSearching = !!document.getElementById('pane-arbre')?.classList.contains('en-recherche');
+      const curScrute = !!document.querySelector('.agent-curseur.scrute');
+      const actBtn = document.getElementById('apercu-radar-activite');
+      if (actBtn) actBtn.click();
+      const switchedToActivity = document.querySelector('.insp-tab[data-insp="activite"]')?.getAttribute('aria-selected') === 'true';
+      // Clear active search
+      synchroniserCurseursActifs([]);
+      const clearedScan = !vide?.classList.contains('en-scan');
+      const clearedTree = !document.getElementById('pane-arbre')?.classList.contains('en-recherche');
+      return { ok: true, hasScanCls, liveTxt, treeSearching, curScrute, switchedToActivity, clearedScan, clearedTree };
+    })()`);
+    ok(
+      '6e. Studio Exploration Radar fallback, anti-stagnation search cursor & tree scan highlight',
+      Boolean(
+        radarRes.ok &&
+        radarRes.hasScanCls &&
+        radarRes.liveTxt.includes('search_files') &&
+        radarRes.treeSearching &&
+        radarRes.switchedToActivity &&
+        radarRes.clearedScan &&
+        radarRes.clearedTree
+      ),
+      JSON.stringify(radarRes)
     );
 
     // 7. Zero uncaught exceptions, console errors, or failed HTTP requests

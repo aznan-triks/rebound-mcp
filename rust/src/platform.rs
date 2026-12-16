@@ -789,6 +789,7 @@ pub fn pick_path_native(kind: &str, start_dir: &str, title: &str) -> String {
 }
 
 /// Detects system UI language ("fr" or "en").
+#[allow(dead_code)]
 pub fn detect_system_language() -> &'static str {
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(val) = std::env::var(var) {

@@ -26,7 +26,7 @@ $script:TextesCache = $null
 function Get-Langue {
   $l = (Get-Interface).langue
   if ($l -in 'fr', 'en') { return $l }
-  if ((Get-Culture).TwoLetterISOLanguageName -eq 'fr') { 'fr' } else { 'en' }
+  'en'
 }
 
 function Get-Texte([string]$Cle, [hashtable]$Vars = @{}) {
@@ -105,6 +105,8 @@ $Champs = @(
      Aide = 'cfg.mcp_config_files.help' }
   @{ Fichier = 'easy'; Cle = 'rules.protectUserMouse'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.protect_user_mouse.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
      Aide = 'cfg.protect_user_mouse.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.protectUserKeyboard'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.protect_user_keyboard.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
+     Aide = 'cfg.protect_user_keyboard.help' }
   @{ Fichier = 'easy'; Cle = 'rules.ocrExternalImages'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.ocr_ext_images.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
      Aide = 'cfg.ocr_ext_images.help' }
   @{ Fichier = 'easy'; Cle = 'rules.passExternalImages'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.pass_ext_images.label'; Type = 'oui-non'; Requis = $true; Defaut = $false

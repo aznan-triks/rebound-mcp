@@ -1,8 +1,13 @@
 //! Independent virtual mouse engine for background GUI automation.
 //!
 //! Guarantees:
-//! - NEVER calls `SetCursorPos`, `SendInput`, `mouse_event`, `SetForegroundWindow`,
-//!   or `AttachThreadInput`. The user's physical mouse and active focus stay untouched.
+//! - NEVER calls `SetCursorPos`, `SendInput`, `mouse_event`, `keybd_event`, `SetKeyboardState`,
+//!   `SetFocus`, `SetForegroundWindow`, or `AttachThreadInput`. The user's physical mouse, physical
+//!   keyboard, modifier/lock key state, and active focus stay untouched (guarded by `repo_guards`).
+//! - Virtual keyboard: key chords and sequences are resolved to background routes before anything is
+//!   sent (plain key = posted key messages, chord = the app's own menu command or a documented
+//!   Edit/RichEdit message); a chord with no background route fails explicitly instead of typing the
+//!   bare key. Keystrokes are shown in a session-tinted banner under the virtual cursor.
 //! - Renders an independent, click-through, non-activating visual cursor overlay
 //!   (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST`)
 //!   with smooth glide animation, session-tinted pointer, and click ripples.
@@ -14,9 +19,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use anyhow::{bail, Result};
-#[cfg(target_os = "windows")]
-use anyhow::Context;
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone)]
@@ -33,6 +36,7 @@ struct CursorSnapshot {
     y: i32,
     label: String,
     last_action: String,
+    last_keys: String,
 }
 
 fn cursor_snapshot() -> &'static Mutex<CursorSnapshot> {
@@ -49,7 +53,7 @@ pub fn map_key_name_to_vk(key: &str) -> Option<u32> {
         "esc" | "escape" => Some(0x1B),
         "space" | " " => Some(0x20),
         "backspace" | "bs" | "back" => Some(0x08),
-        "delete" | "del" => Some(0x2E),
+        "delete" | "del" | "suppr" => Some(0x2E),
         "insert" | "ins" => Some(0x2D),
         "home" => Some(0x24),
         "end" => Some(0x23),
@@ -80,6 +84,122 @@ pub fn map_key_name_to_vk(key: &str) -> Option<u32> {
             }
             None
         }
+    }
+}
+
+/// A parsed keyboard chord such as `ctrl+shift+t`: modifiers plus exactly one main key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyChord {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub win: bool,
+    pub vk: u32,
+    pub key: String,
+}
+
+impl KeyChord {
+    pub fn has_modifiers(&self) -> bool {
+        self.ctrl || self.shift || self.alt || self.win
+    }
+
+    /// Same physical keys (ignores the spelling of the key name, e.g. `del` vs `suppr`).
+    pub fn same_keys(&self, other: &KeyChord) -> bool {
+        self.ctrl == other.ctrl
+            && self.shift == other.shift
+            && self.alt == other.alt
+            && self.win == other.win
+            && self.vk == other.vk
+    }
+
+    /// Human label shown in the keystroke banner, e.g. `Ctrl + Shift + T`.
+    pub fn label(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (on, name) in [(self.ctrl, "Ctrl"), (self.shift, "Shift"), (self.alt, "Alt"), (self.win, "Win")] {
+            if on {
+                parts.push(name.to_string());
+            }
+        }
+        let mut chars = self.key.chars();
+        let main = match (chars.next(), chars.clone().next()) {
+            (Some(c), None) => c.to_ascii_uppercase().to_string(),
+            (Some(c), Some(_)) if c == 'f' && self.key[1..].chars().all(|d| d.is_ascii_digit()) => self.key.to_ascii_uppercase(),
+            (Some(c), Some(_)) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+            _ => String::new(),
+        };
+        parts.push(main);
+        parts.join(" + ")
+    }
+}
+
+/// Parses `ctrl+a`, `Ctrl+Shift+T`, `alt+f4`, or a localized menu accelerator such as
+/// `Ctrl+Maj+N` (French) or `Strg+S` (German).
+pub fn parse_key_chord(spec: &str) -> Result<KeyChord> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        bail!("Empty key name");
+    }
+    let mut chord = KeyChord { ctrl: false, shift: false, alt: false, win: false, vk: 0, key: String::new() };
+    let mut main: Option<&str> = None;
+    for tok in spec.split('+').map(str::trim) {
+        match tok.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "ctl" | "strg" => chord.ctrl = true,
+            "shift" | "maj" | "umschalt" => chord.shift = true,
+            "alt" | "option" => chord.alt = true,
+            "win" | "windows" | "meta" | "cmd" | "super" => chord.win = true,
+            _ => {
+                if main.is_some() {
+                    bail!("Key chord '{spec}' has more than one main key (use `keys` for a sequence)");
+                }
+                main = Some(tok);
+            }
+        }
+    }
+    let key = main.with_context(|| format!("Key chord '{spec}' has no main key, only modifiers"))?;
+    chord.vk = map_key_name_to_vk(key).with_context(|| {
+        format!("Unsupported key name '{key}' in '{spec}'. Supported: enter, tab, escape, space, backspace, delete, insert, arrows, home, end, pageup, pagedown, f1-f12, a-z, 0-9, with ctrl/shift/alt/win modifiers (e.g. ctrl+shift+t).")
+    })?;
+    chord.key = key.to_ascii_lowercase();
+    Ok(chord)
+}
+
+/// Reads the shortcut shown after the tab in a menu item label (`Select &All\tCtrl+A`).
+pub fn menu_accelerator_chord(item_text: &str) -> Option<KeyChord> {
+    let (_, acc) = item_text.split_once('\t')?;
+    parse_key_chord(acc).ok()
+}
+
+/// Documented Edit/RichEdit messages equivalent to the common Ctrl shortcuts. They act on the
+/// control directly, so they work in the background without any modifier key state.
+pub fn edit_message_for_chord(chord: &KeyChord) -> Option<(u32, usize, isize, &'static str)> {
+    if !chord.ctrl || chord.shift || chord.alt || chord.win {
+        return None;
+    }
+    match chord.vk {
+        0x41 => Some((0x00B1, 0, -1, "EM_SETSEL")),
+        0x43 => Some((0x0301, 0, 0, "WM_COPY")),
+        0x58 => Some((0x0300, 0, 0, "WM_CUT")),
+        0x56 => Some((0x0302, 0, 0, "WM_PASTE")),
+        0x5A => Some((0x0304, 0, 0, "WM_UNDO")),
+        _ => None,
+    }
+}
+
+/// Classic Win32 text controls that understand the messages of `edit_message_for_chord`.
+pub fn is_edit_window_class(class_name: &str) -> bool {
+    let low = class_name.to_ascii_lowercase();
+    low == "edit" || low.starts_with("richedit")
+}
+
+/// Banner label for typed text: the text itself, single-line and shortened.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn typed_banner_label(text: &str) -> String {
+    let flat: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let flat = flat.trim();
+    if flat.chars().count() > 40 {
+        format!("\"{}...\"", flat.chars().take(40).collect::<String>())
+    } else {
+        format!("\"{flat}\"")
     }
 }
 
@@ -132,17 +252,21 @@ mod win_impl {
     use windows::core::{w, BOOL};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-        SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-        BLENDFUNCTION, DIB_RGB_COLORS,
+        CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
+        GdiFlush, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA,
+        AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS,
+        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, OUT_DEFAULT_PRECIS, TRANSPARENT,
     };
     use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC};
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChildWindowFromPointEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows,
-        GetAncestor, GetClassNameW, GetClientRect, GetWindow, GetWindowRect, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        ChildWindowFromPointEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumChildWindows,
+        EnumWindows, GetAncestor, GetClassNameW, GetClientRect, GetGUIThreadInfo, GetMenu,
+        GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetSubMenu, GetWindow, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic,
+        IsWindow, IsWindowVisible, GUITHREADINFO, HMENU, MF_BYPOSITION, WM_COMMAND,
         PeekMessageW, PostMessageW, RegisterClassW, ShowWindow, TranslateMessage,
         UpdateLayeredWindow, WindowFromPoint, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE,
         CWP_SKIPTRANSPARENT, GA_ROOT, GW_OWNER, MSG, PM_REMOVE, SW_HIDE, SW_SHOWNOACTIVATE,
@@ -153,8 +277,13 @@ mod win_impl {
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const OVERLAY_W: i32 = 128;
-    const OVERLAY_H: i32 = 128;
+    // Wide enough for the keystroke banner; the window is click-through, so extra width is harmless.
+    pub(crate) const OVERLAY_W: i32 = 360;
+    pub(crate) const OVERLAY_H: i32 = 128;
+    pub(crate) const BANNER_X: i32 = HOTSPOT_X + 14;
+    pub(crate) const BANNER_Y: i32 = HOTSPOT_Y + 38;
+    pub(crate) const BANNER_H: i32 = 26;
+    const BANNER_PAD_X: i32 = 10;
     const HOTSPOT_X: i32 = 40;
     const HOTSPOT_Y: i32 = 40;
     const IDLE_HIDE_MS: u64 = 2500;
@@ -192,6 +321,7 @@ mod win_impl {
             click_ripple: bool,
             right_click: bool,
             target: OverlayTarget,
+            keys: Option<String>,
         },
         Hide,
     }
@@ -332,6 +462,23 @@ mod win_impl {
         right_click: bool,
         target: OverlayTarget,
     ) {
+        send_overlay(x, y, session_id, click_ripple, right_click, target, None);
+    }
+
+    /// Moves the virtual cursor and shows the keystroke banner (`Ctrl + A`) under it.
+    pub fn send_overlay_keys(x: i32, y: i32, session_id: &str, label: &str, target: OverlayTarget) {
+        send_overlay(x, y, session_id, false, false, target, Some(label.to_string()));
+    }
+
+    fn send_overlay(
+        x: i32,
+        y: i32,
+        session_id: &str,
+        click_ripple: bool,
+        right_click: bool,
+        target: OverlayTarget,
+        keys: Option<String>,
+    ) {
         let rgb = session_cursor_rgb(session_id);
         if let Ok(mut s) = cursor_snapshot().lock() {
             s.visible = true;
@@ -342,12 +489,17 @@ mod win_impl {
             } else {
                 session_id.chars().take(16).collect()
             };
-            s.last_action = if click_ripple {
+            s.last_action = if keys.is_some() {
+                "keys"
+            } else if click_ripple {
                 if right_click { "right_click" } else { "click" }
             } else {
                 "move"
             }
             .to_string();
+            if let Some(k) = &keys {
+                s.last_keys = k.clone();
+            }
         }
         if let Some(tx) = overlay_sender() {
             if let Ok(g) = tx.lock() {
@@ -358,6 +510,7 @@ mod win_impl {
                     click_ripple,
                     right_click,
                     target,
+                    keys,
                 });
             }
         }
@@ -590,14 +743,65 @@ mod win_impl {
         }
     }
 
-    fn update_overlay_frame(
-        hwnd: HWND,
-        screen_x: i32,
-        screen_y: i32,
+    /// Draws the keystroke banner (opaque pill with a session-tinted border + label) under the
+    /// pointer into the selected 32-bit DIB `bits`.
+    unsafe fn draw_key_banner(mem_dc: HDC, bits: *mut u8, rgb: (u8, u8, u8), label: &str) {
+        let mut text: Vec<u16> = label.encode_utf16().collect();
+        if text.is_empty() {
+            return;
+        }
+        unsafe {
+            let font = CreateFontW(
+                -15, 0, 0, 0, 600, 0, 0, 0,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0,
+                w!("Segoe UI"),
+            );
+            let old_font = SelectObject(mem_dc, font.into());
+            let mut calc = RECT::default();
+            DrawTextW(mem_dc, &mut text, &mut calc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            let (x0, y0, h) = (BANNER_X, BANNER_Y, BANNER_H);
+            let w = (calc.right - calc.left + 2 * BANNER_PAD_X).clamp(2 * BANNER_PAD_X, OVERLAY_W - x0 - 2);
+            let buf = std::slice::from_raw_parts_mut(bits, (OVERLAY_W * OVERLAY_H * 4) as usize);
+            for py in y0..y0 + h {
+                for px in x0..x0 + w {
+                    let (rx, ry) = (px - x0, py - y0);
+                    if rx.min(w - 1 - rx) + ry.min(h - 1 - ry) < 3 {
+                        continue; // rounded corners
+                    }
+                    let border = rx < 2 || rx >= w - 2 || ry < 2 || ry >= h - 2;
+                    let (r, g, b) = if border { rgb } else { (14, 19, 29) };
+                    let i = ((py * OVERLAY_W + px) * 4) as usize;
+                    buf[i] = b;
+                    buf[i + 1] = g;
+                    buf[i + 2] = r;
+                    buf[i + 3] = 255;
+                }
+            }
+            SetBkMode(mem_dc, TRANSPARENT);
+            SetTextColor(mem_dc, windows::Win32::Foundation::COLORREF(0x00F9_F5F1));
+            let mut rc = RECT { left: x0 + BANNER_PAD_X, top: y0, right: x0 + w - BANNER_PAD_X, bottom: y0 + h };
+            DrawTextW(mem_dc, &mut text, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            let _ = GdiFlush();
+            // GDI text writes alpha = 0; the pill interior is opaque, so restore it.
+            for py in y0 + 2..y0 + h - 2 {
+                for px in x0 + 2..x0 + w - 2 {
+                    buf[((py * OVERLAY_W + px) * 4 + 3) as usize] = 255;
+                }
+            }
+            let _ = SelectObject(mem_dc, old_font);
+            let _ = DeleteObject(font.into());
+        }
+    }
+
+    /// Renders one overlay frame (cursor + optional ripple + optional keystroke banner) into a DIB
+    /// and hands the memory DC and its pixels to `present`.
+    fn compose_overlay<F: FnOnce(HDC, *const u8)>(
+        pixels: &mut [u8],
         rgb: (u8, u8, u8),
         ripple_t: Option<f32>,
         right_click: bool,
-        pixels: &mut [u8],
+        banner: Option<&str>,
+        present: F,
     ) {
         render_cursor_bitmap(pixels, OVERLAY_W, OVERLAY_H, rgb, ripple_t, right_click);
         unsafe {
@@ -626,40 +830,70 @@ mod win_impl {
             if let Ok(hbmp) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
                 if !bits.is_null() {
                     std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
+                    let old = SelectObject(mem_dc, hbmp.into());
+                    if let Some(label) = banner {
+                        draw_key_banner(mem_dc, bits as *mut u8, rgb, label);
+                    }
+                    present(mem_dc, bits as *const u8);
+                    let _ = SelectObject(mem_dc, old);
                 }
-                let old = SelectObject(mem_dc, hbmp.into());
-                let dst_pt = POINT {
-                    x: screen_x - HOTSPOT_X,
-                    y: screen_y - HOTSPOT_Y,
-                };
-                let sz = SIZE {
-                    cx: OVERLAY_W,
-                    cy: OVERLAY_H,
-                };
-                let src_pt = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                let _ = UpdateLayeredWindow(
-                    hwnd,
-                    Some(screen_dc),
-                    Some(&dst_pt),
-                    Some(&sz),
-                    Some(mem_dc),
-                    Some(&src_pt),
-                    windows::Win32::Foundation::COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                );
-                let _ = SelectObject(mem_dc, old);
                 let _ = DeleteObject(hbmp.into());
             }
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_overlay_frame(
+        hwnd: HWND,
+        screen_x: i32,
+        screen_y: i32,
+        rgb: (u8, u8, u8),
+        ripple_t: Option<f32>,
+        right_click: bool,
+        banner: Option<&str>,
+        pixels: &mut [u8],
+    ) {
+        compose_overlay(pixels, rgb, ripple_t, right_click, banner, |mem_dc, _| unsafe {
+            let dst_pt = POINT {
+                x: screen_x - HOTSPOT_X,
+                y: screen_y - HOTSPOT_Y,
+            };
+            let sz = SIZE {
+                cx: OVERLAY_W,
+                cy: OVERLAY_H,
+            };
+            let src_pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&dst_pt),
+                Some(&sz),
+                Some(mem_dc),
+                Some(&src_pt),
+                windows::Win32::Foundation::COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        });
+    }
+
+    /// Off-screen render of one overlay frame as top-down BGRA (tests and visual previews).
+    #[cfg(test)]
+    pub fn render_overlay_bgra(rgb: (u8, u8, u8), banner: Option<&str>) -> Vec<u8> {
+        let mut pixels = vec![0u8; (OVERLAY_W * OVERLAY_H * 4) as usize];
+        let mut out = Vec::new();
+        compose_overlay(&mut pixels, rgb, None, false, banner, |_, bits| unsafe {
+            out = std::slice::from_raw_parts(bits, (OVERLAY_W * OVERLAY_H * 4) as usize).to_vec();
+        });
+        out
     }
 
     fn pump_messages() {
@@ -712,6 +946,7 @@ mod win_impl {
         let mut cur_x: f32 = 160.0;
         let mut cur_y: f32 = 160.0;
         let mut cur_target = OverlayTarget::Any;
+        let mut banner: Option<String>;
         let mut pid_cache: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
         let mut last_activity = Instant::now();
 
@@ -738,8 +973,10 @@ mod win_impl {
                     click_ripple,
                     right_click,
                     target,
+                    keys,
                 }) => {
                     cur_target = target;
+                    banner = keys;
                     if !is_point_visible_on_target(x, y, &cur_target, hwnd, &mut pid_cache) {
                         if visible {
                             unsafe {
@@ -759,7 +996,7 @@ mod win_impl {
                     let dst_x = x as f32;
                     let dst_y = y as f32;
                     if !visible {
-                        update_overlay_frame(hwnd, start_x as i32, start_y as i32, rgb, None, false, &mut pixels);
+                        update_overlay_frame(hwnd, start_x as i32, start_y as i32, rgb, None, false, banner.as_deref(), &mut pixels);
                         unsafe {
                             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         }
@@ -778,7 +1015,7 @@ mod win_impl {
                             occluded_mid_anim = true;
                             break;
                         }
-                        update_overlay_frame(hwnd, gx, gy, rgb, None, false, &mut pixels);
+                        update_overlay_frame(hwnd, gx, gy, rgb, None, false, banner.as_deref(), &mut pixels);
                         pump_messages();
                         if steps > 1 {
                             thread::sleep(Duration::from_millis(14));
@@ -814,6 +1051,7 @@ mod win_impl {
                                 rgb,
                                 Some(rt),
                                 right_click,
+                                banner.as_deref(),
                                 &mut pixels,
                             );
                             pump_messages();
@@ -831,7 +1069,7 @@ mod win_impl {
                             }
                             continue;
                         }
-                        update_overlay_frame(hwnd, x, y, rgb, None, false, &mut pixels);
+                        update_overlay_frame(hwnd, x, y, rgb, None, false, banner.as_deref(), &mut pixels);
                     }
                     last_activity = Instant::now();
                 }
@@ -1448,13 +1686,8 @@ Write-Output (([ordered]@{ sx=$sx; sy=$sy; name=[string]$target.Current.Name }) 
         text: &str,
         win_x: Option<i32>,
         win_y: Option<i32>,
-    ) -> Result<usize> {
-        let top = HWND(win.hwnd as usize as *mut std::ffi::c_void);
-        let target = if let (Some(x), Some(y)) = (win_x, win_y) {
-            resolve_child_at_point(top, x, y).0
-        } else {
-            top
-        };
+    ) -> Result<(usize, u64)> {
+        let target = resolve_key_target(win, win_x, win_y);
         let mut count = 0usize;
         for unit in text.encode_utf16() {
             unsafe {
@@ -1462,29 +1695,156 @@ Write-Output (([ordered]@{ sx=$sx; sy=$sy; name=[string]$target.Current.Name }) 
             }
             count += 1;
         }
-        Ok(count)
+        Ok((count, target.0 as usize as u64))
     }
 
-    pub fn post_background_key(
+    unsafe extern "system" fn find_edit_child_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let found = unsafe { &mut *(lparam.0 as *mut isize) };
+        if is_edit_window_class(&hwnd_class(hwnd)) && unsafe { IsWindowVisible(hwnd).as_bool() } {
+            *found = hwnd.0 as isize;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    /// Control that receives background keystrokes, chosen without touching any focus:
+    /// explicit point > the target thread's own focus (read-only `GetGUIThreadInfo`) >
+    /// first visible Edit/RichEdit child > the top window.
+    fn resolve_key_target(win: &WinWindowInfo, win_x: Option<i32>, win_y: Option<i32>) -> HWND {
+        let top = HWND(win.hwnd as usize as *mut std::ffi::c_void);
+        if let (Some(x), Some(y)) = (win_x, win_y) {
+            return resolve_child_at_point(top, x, y).0;
+        }
+        unsafe {
+            let tid = GetWindowThreadProcessId(top, None);
+            let mut gui = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if tid != 0
+                && GetGUIThreadInfo(tid, &mut gui).is_ok()
+                && !gui.hwndFocus.0.is_null()
+                && (gui.hwndFocus == top || IsChild(top, gui.hwndFocus).as_bool())
+            {
+                return gui.hwndFocus;
+            }
+            let mut found: isize = 0;
+            let _ = EnumChildWindows(Some(top), Some(find_edit_child_cb), LPARAM(&mut found as *mut isize as isize));
+            if found != 0 {
+                return HWND(found as *mut std::ffi::c_void);
+            }
+        }
+        top
+    }
+
+    /// Finds the app's own menu command bound to `chord` (shortcut text after the tab in a menu item).
+    fn find_menu_command(menu: HMENU, chord: &KeyChord, depth: u32) -> Option<(u32, String)> {
+        if menu.0.is_null() || depth > 3 {
+            return None;
+        }
+        let count = unsafe { GetMenuItemCount(Some(menu)) };
+        for i in 0..count.max(0) {
+            let sub = unsafe { GetSubMenu(menu, i) };
+            if !sub.0.is_null() {
+                if let Some(hit) = find_menu_command(sub, chord, depth + 1) {
+                    return Some(hit);
+                }
+                continue;
+            }
+            let id = unsafe { GetMenuItemID(menu, i) };
+            if id == 0 || id == u32::MAX {
+                continue;
+            }
+            let mut buf = [0u16; 256];
+            let n = unsafe { GetMenuStringW(menu, i as u32, Some(&mut buf), MF_BYPOSITION) };
+            if n <= 0 {
+                continue;
+            }
+            let text = String::from_utf16_lossy(&buf[..n as usize]);
+            if menu_accelerator_chord(&text).is_some_and(|acc| acc.same_keys(chord)) {
+                let item = text.split('\t').next().unwrap_or("").replace('&', "");
+                return Some((id, item));
+            }
+        }
+        None
+    }
+
+    /// One resolved keystroke: the messages posted to one window, and how they were chosen.
+    pub struct KeyStep {
+        pub label: String,
+        pub route: &'static str,
+        pub detail: String,
+        target: u64,
+        msgs: Vec<(u32, usize, isize)>,
+    }
+
+    /// Resolves every chord to a background route BEFORE anything is sent, so a sequence never
+    /// runs half-way. Returns the steps and the control that receives plain keys.
+    pub fn plan_key_steps(
         win: &WinWindowInfo,
-        vk: u32,
+        chords: &[KeyChord],
         win_x: Option<i32>,
         win_y: Option<i32>,
-    ) -> Result<()> {
+    ) -> Result<(Vec<KeyStep>, u64)> {
         let top = HWND(win.hwnd as usize as *mut std::ffi::c_void);
-        let target = if let (Some(x), Some(y)) = (win_x, win_y) {
-            resolve_child_at_point(top, x, y).0
-        } else {
-            top
-        };
-        let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) } as usize;
-        let lp_down = LPARAM((1usize | (scan << 16)) as isize);
-        let lp_up = LPARAM((1usize | (scan << 16) | (1usize << 30) | (1usize << 31)) as isize);
-        unsafe {
-            let _ = PostMessageW(Some(target), WM_KEYDOWN, WPARAM(vk as usize), lp_down);
-            let _ = PostMessageW(Some(target), WM_KEYUP, WPARAM(vk as usize), lp_up);
+        let target = resolve_key_target(win, win_x, win_y);
+        let target_raw = target.0 as usize as u64;
+        let target_is_edit = is_edit_window_class(&hwnd_class(target));
+        let menu = unsafe { GetMenu(top) };
+        let mut steps = Vec::with_capacity(chords.len());
+        for chord in chords {
+            let label = chord.label();
+            if !chord.has_modifiers() {
+                let scan = unsafe { MapVirtualKeyW(chord.vk, MAPVK_VK_TO_VSC) } as usize;
+                let down = (1usize | (scan << 16)) as isize;
+                let up = (1usize | (scan << 16) | (1usize << 30) | (1usize << 31)) as isize;
+                let vk = chord.vk as usize;
+                steps.push(KeyStep { label, route: "post_message_key", detail: String::new(), target: target_raw, msgs: vec![(WM_KEYDOWN, vk, down), (WM_KEYUP, vk, up)] });
+                continue;
+            }
+            if let Some((id, item)) = find_menu_command(menu, chord, 0) {
+                steps.push(KeyStep { label, route: "menu_command", detail: item, target: win.hwnd, msgs: vec![(WM_COMMAND, id as usize, 0)] });
+                continue;
+            }
+            if target_is_edit {
+                if let Some((msg, wp, lp, name)) = edit_message_for_chord(chord) {
+                    steps.push(KeyStep { label, route: "edit_message", detail: name.to_string(), target: target_raw, msgs: vec![(msg, wp, lp)] });
+                    continue;
+                }
+            }
+            if win.is_chromium {
+                bail!(
+                    "Nothing was sent: '{label}' targets a Chromium/Electron window, where background key chords need CDP. Use a CDP browser tool instead (playwright or chrome-devtools press_key, cua-driver browser tools), which dispatch modifiers without touching the user's keyboard."
+                );
+            }
+            bail!(
+                "Nothing was sent: no background route for '{label}' in this window (no menu command bound to it, and the target is not a standard text field). Posting the bare key would type it without the modifier, because apps read the user's real modifier state. Use type_text for text, click with element_name / automation_id for a named button (UI Automation), or pass x/y over a text field."
+            );
+        }
+        Ok((steps, target_raw))
+    }
+
+    /// Posts the planned messages in order (one thread queue keeps them ordered).
+    pub fn run_key_steps(steps: &[KeyStep]) -> Result<()> {
+        for step in steps {
+            let hwnd = HWND(step.target as usize as *mut std::ffi::c_void);
+            for &(msg, wp, lp) in &step.msgs {
+                unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wp), LPARAM(lp)) }
+                    .with_context(|| format!("Could not post '{}' to window {}", step.label, step.target))?;
+            }
         }
         Ok(())
+    }
+
+    /// Screen point for the keystroke banner: the given window-local point, else inside the target control.
+    pub fn key_overlay_point(win: &WinWindowInfo, target: u64, win_x: Option<i32>, win_y: Option<i32>) -> (i32, i32) {
+        if let (Some(x), Some(y)) = (win_x, win_y) {
+            return (win.x + x, win.y + y);
+        }
+        match hwnd_rect(HWND(target as usize as *mut std::ffi::c_void)) {
+            Some(r) => (r.left + 24, r.top + 24),
+            None => (win.x + 24, win.y + 48),
+        }
     }
 }
 
@@ -1492,6 +1852,7 @@ pub async fn execute_virtual_mouse(
     args: &Value,
     session_id: &str,
     protect_user_mouse: bool,
+    protect_user_keyboard: bool,
     ocr_images: bool,
     pass_images: bool,
     capture_root: &Path,
@@ -1525,13 +1886,16 @@ pub async fn execute_virtual_mouse(
             "neverMovesPhysicalMouse": true,
             "neverStealsFocus": true,
             "protectUserMouse": protect_user_mouse,
+            "protectUserKeyboard": protect_user_keyboard,
+            "neverTouchesPhysicalKeyboard": true,
             "interactiveDesktop": crate::platform::has_interactive_desktop(),
             "cursor": {
                 "visible": snap.visible,
                 "x": snap.x,
                 "y": snap.y,
                 "label": snap.label,
-                "lastAction": snap.last_action
+                "lastAction": snap.last_action,
+                "lastKeys": snap.last_keys
             },
             "companions": {
                 "cuaDriverConfigured": has_cua,
@@ -1873,7 +2237,7 @@ pub async fn execute_virtual_mouse(
                     if let Some((sx, sy, matched)) =
                         win_impl::try_uia_set_value(&win, element_name, automation_id, text, budget).await
                     {
-                        win_impl::send_overlay_move(sx, sy, session_id, false, false, win_impl::OverlayTarget::Hwnd(win.hwnd));
+                        win_impl::send_overlay_keys(sx, sy, session_id, &typed_banner_label(text), win_impl::OverlayTarget::Hwnd(win.hwnd));
                         return Ok(VirtualMouseOutput {
                             text: json!({
                                 "ok": true,
@@ -1891,16 +2255,16 @@ pub async fn execute_virtual_mouse(
                         });
                     }
                 }
-                if let (Some(wx), Some(wy)) = (x_opt, y_opt) {
-                    win_impl::send_overlay_move(win.x + wx, win.y + wy, session_id, false, false, win_impl::OverlayTarget::Hwnd(win.hwnd));
-                }
-                let sent = win_impl::post_background_text(&win, text, x_opt, y_opt)?;
+                let (sent, target) = win_impl::post_background_text(&win, text, x_opt, y_opt)?;
+                let (sx, sy) = win_impl::key_overlay_point(&win, target, x_opt, y_opt);
+                win_impl::send_overlay_keys(sx, sy, session_id, &typed_banner_label(text), win_impl::OverlayTarget::Hwnd(win.hwnd));
                 Ok(VirtualMouseOutput {
                     text: json!({
                         "ok": true,
                         "action": "type_text",
                         "route": "post_message_char",
                         "hwnd": win.hwnd,
+                        "targetHwnd": target,
                         "utf16Units": sent,
                         "physicalMouseMoved": false,
                         "focusStolen": false
@@ -1910,26 +2274,41 @@ pub async fn execute_virtual_mouse(
                     saved_captures: Vec::new(),
                 })
             }
-            "press_key" => {
+            "press_key" | "hotkey" => {
                 let win = win_impl::resolve_target_window(hwnd_opt, pid_opt, title_opt)?;
-                let key = args
-                    .get("key")
-                    .and_then(|v| v.as_str())
-                    .context("Missing key for virtual_mouse press_key")?;
-                let vk = map_key_name_to_vk(key)
-                    .with_context(|| format!("Unsupported key name '{key}'. Supported: enter, tab, escape, space, backspace, delete, arrows, home, end, pageup, pagedown, f1-f12, a-z, 0-9."))?;
-                if let (Some(wx), Some(wy)) = (x_opt, y_opt) {
-                    win_impl::send_overlay_move(win.x + wx, win.y + wy, session_id, false, false, win_impl::OverlayTarget::Hwnd(win.hwnd));
+                let specs: Vec<String> = match args.get("keys").and_then(|v| v.as_array()) {
+                    Some(arr) => arr
+                        .iter()
+                        .map(|v| v.as_str().map(str::to_string).context("Every entry of `keys` must be a string such as \"ctrl+a\""))
+                        .collect::<Result<_>>()?,
+                    None => vec![args
+                        .get("key")
+                        .and_then(|v| v.as_str())
+                        .with_context(|| format!("Missing key (or keys) for virtual_mouse {action}"))?
+                        .to_string()],
+                };
+                if specs.is_empty() || specs.len() > 64 {
+                    bail!("`keys` must hold 1 to 64 entries (got {})", specs.len());
                 }
-                win_impl::post_background_key(&win, vk, x_opt, y_opt)?;
+                let chords = specs.iter().map(|s| parse_key_chord(s)).collect::<Result<Vec<_>>>()?;
+                let (steps, target) = win_impl::plan_key_steps(&win, &chords, x_opt, y_opt)?;
+                let label = steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>().join("   ");
+                let (sx, sy) = win_impl::key_overlay_point(&win, target, x_opt, y_opt);
+                win_impl::send_overlay_keys(sx, sy, session_id, &label, win_impl::OverlayTarget::Hwnd(win.hwnd));
+                win_impl::run_key_steps(&steps)?;
+                let routes: Vec<Value> = steps
+                    .iter()
+                    .map(|s| json!({ "keys": s.label, "route": s.route, "detail": s.detail }))
+                    .collect();
                 Ok(VirtualMouseOutput {
                     text: json!({
                         "ok": true,
-                        "action": "press_key",
-                        "route": "post_message_key",
+                        "action": action,
                         "hwnd": win.hwnd,
-                        "key": key,
-                        "vk": vk,
+                        "targetHwnd": target,
+                        "steps": routes,
+                        "physicalKeyboardTouched": false,
+                        "modifierStateTouched": false,
                         "physicalMouseMoved": false,
                         "focusStolen": false
                     })
@@ -1939,7 +2318,7 @@ pub async fn execute_virtual_mouse(
                 })
             }
             other => bail!(
-                "Unknown virtual_mouse action '{other}'. Supported: status, list_windows, inspect, screenshot, move, click, double_click, right_click, scroll, type_text, press_key, hide."
+                "Unknown virtual_mouse action '{other}'. Supported: status, list_windows, inspect, screenshot, move, click, double_click, right_click, scroll, type_text, press_key, hotkey, hide."
             ),
         }
     }
@@ -2001,6 +2380,77 @@ mod tests {
         assert!(is_read_only_virtual_mouse_action("list_windows"));
         assert!(is_read_only_virtual_mouse_action("screenshot"));
         assert!(!is_read_only_virtual_mouse_action("click"));
+    }
+
+    #[test]
+    fn key_chords_parse_combinations_menu_accelerators_and_edit_routes() {
+        let c = parse_key_chord("ctrl+shift+t").unwrap();
+        assert!(c.ctrl && c.shift && !c.alt && !c.win);
+        assert_eq!(c.vk, 0x54);
+        assert_eq!(c.label(), "Ctrl + Shift + T");
+        assert_eq!(parse_key_chord(" Alt + F4 ").unwrap().label(), "Alt + F4");
+        assert_eq!(parse_key_chord("enter").unwrap().label(), "Enter");
+        assert!(!parse_key_chord("enter").unwrap().has_modifiers());
+        // Localized menu spellings map to the same physical keys.
+        assert!(parse_key_chord("Ctrl+Maj+N").unwrap().same_keys(&parse_key_chord("ctrl+shift+n").unwrap()));
+        assert!(parse_key_chord("Strg+S").unwrap().same_keys(&parse_key_chord("ctrl+s").unwrap()));
+        assert!(parse_key_chord("suppr").unwrap().same_keys(&parse_key_chord("delete").unwrap()));
+        assert!(!parse_key_chord("ctrl+s").unwrap().same_keys(&parse_key_chord("ctrl+shift+s").unwrap()));
+        // Malformed chords fail instead of guessing.
+        assert!(parse_key_chord("").is_err());
+        assert!(parse_key_chord("ctrl+shift").is_err());
+        assert!(parse_key_chord("ctrl+a+b").is_err());
+        assert!(parse_key_chord("ctrl+unknownkey").is_err());
+        // Shortcut text after the tab of a menu item (Windows Notepad, French UI).
+        assert_eq!(menu_accelerator_chord("S\u{e9}lectionner &tout\tCtrl+A").unwrap().vk, 0x41);
+        assert!(menu_accelerator_chord("&Nouvelle fen\u{ea}tre\tCtrl+Maj+N").unwrap().shift);
+        assert_eq!(menu_accelerator_chord("&Supprimer\tSuppr").unwrap().vk, 0x2E);
+        assert!(menu_accelerator_chord("&Ouvrir...").is_none());
+        // Edit/RichEdit fallbacks only for plain Ctrl+A/C/X/V/Z.
+        let msg = |s: &str| edit_message_for_chord(&parse_key_chord(s).unwrap()).map(|m| m.3);
+        assert_eq!(msg("ctrl+a"), Some("EM_SETSEL"));
+        assert_eq!(msg("ctrl+z"), Some("WM_UNDO"));
+        assert_eq!(msg("ctrl+shift+a"), None);
+        assert_eq!(msg("ctrl+s"), None);
+        assert_eq!(msg("a"), None);
+        assert!(is_edit_window_class("Edit") && is_edit_window_class("RICHEDIT50W"));
+        assert!(!is_edit_window_class("Chrome_WidgetWin_1"));
+        // Keyboard actions are side effects (canonical fail-closed table).
+        assert!(!is_read_only_virtual_mouse_action("hotkey"));
+        assert!(!is_read_only_virtual_mouse_action("press_key"));
+        assert_eq!(typed_banner_label("a\nb"), "\"a b\"");
+        assert!(typed_banner_label(&"x".repeat(60)).ends_with("...\""));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn key_banner_renders_opaque_session_tinted_pill_with_text() {
+        use win_impl::{BANNER_H, BANNER_X, BANNER_Y, OVERLAY_H, OVERLAY_W};
+        let rgb = session_cursor_rgb("kb-test");
+        let plain = win_impl::render_overlay_bgra(rgb, None);
+        let with = win_impl::render_overlay_bgra(rgb, Some("Ctrl + A"));
+        assert_eq!(with.len(), (OVERLAY_W * OVERLAY_H * 4) as usize);
+        let px = |buf: &[u8], x: i32, y: i32| {
+            let i = ((y * OVERLAY_W + x) * 4) as usize;
+            (buf[i + 2], buf[i + 1], buf[i], buf[i + 3])
+        };
+        // Pill exists only with a banner, is opaque, and its border carries the session tint.
+        let inner = (BANNER_X + 4, BANNER_Y + 4);
+        assert_eq!(px(&plain, inner.0, inner.1).3, 0);
+        assert_eq!(px(&with, inner.0, inner.1).3, 255);
+        let border = px(&with, BANNER_X + 6, BANNER_Y);
+        assert_eq!((border.0, border.1, border.2), rgb);
+        // GDI drew light label pixels inside the pill.
+        let light = (BANNER_X..BANNER_X + 120)
+            .flat_map(|x| (BANNER_Y + 3..BANNER_Y + BANNER_H - 3).map(move |y| (x, y)))
+            .filter(|&(x, y)| { let (r, g, b, a) = px(&with, x, y); a == 255 && r > 180 && g > 180 && b > 180 })
+            .count();
+        assert!(light > 20, "expected label pixels in the banner, got {light}");
+        // Optional visual preview for the work notes.
+        if let Ok(path) = std::env::var("REBOUND_KB_BANNER_PNG") {
+            let rgba: Vec<u8> = with.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+            image::RgbaImage::from_raw(OVERLAY_W as u32, OVERLAY_H as u32, rgba).unwrap().save(path).unwrap();
+        }
     }
 
     #[cfg(target_os = "windows")]

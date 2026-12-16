@@ -105,6 +105,12 @@ struct CachedAsset {
     bytes: Bytes,
 }
 
+#[derive(Clone, Default)]
+struct InitialConfigSnapshot {
+    easy_bytes: Option<Vec<u8>>,
+    bac_bytes: Option<Vec<u8>>,
+}
+
 #[derive(Clone)]
 struct UiState {
     port: u16,
@@ -140,6 +146,7 @@ struct UiState {
     force_network_check: Arc<tokio::sync::Notify>,
     root_route_blocked_target: Arc<RwLock<String>>,
     root_route_fail_streak: Arc<Mutex<(String, u8)>>,
+    initial_config_snapshot: Arc<InitialConfigSnapshot>,
 }
 
 impl UiState {
@@ -520,6 +527,10 @@ async fn run_ui_server_inner(
         force_network_check: Arc::new(tokio::sync::Notify::new()),
         root_route_blocked_target: Arc::new(RwLock::new(String::new())),
         root_route_fail_streak: Arc::new(Mutex::new((String::new(), 0))),
+        initial_config_snapshot: Arc::new(InitialConfigSnapshot {
+            easy_bytes: fs::read(config_file()).ok(),
+            bac_bytes: fs::read(crate::config::sandbox_config_file()).ok(),
+        }),
     };
 
     // Periodic ETag-aware update check & optional background pre-staging.
@@ -1610,6 +1621,7 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
         field("easy:rules.autoInjectProjectContext", "cfg.group.rules", "cfg.auto_project_context.label", &state.t("cfg.auto_project_context.help", &[]), "oui-non", with_default(get_val(&easy, "rules.autoInjectProjectContext"), "True"), Some(with_default(get_val(&global_easy, "rules.autoInjectProjectContext"), "True")), "essentiel", json!({})),
         field("easy:rules.autoDiscoverMcp", "cfg.group.rules", "cfg.auto_mcp.label", &state.t("cfg.auto_mcp.help", &[]), "oui-non", with_default(get_val(&easy, "rules.autoDiscoverMcp"), "True"), Some(with_default(get_val(&global_easy, "rules.autoDiscoverMcp"), "True")), "essentiel", json!({})),
         field("easy:rules.protectUserMouse", "cfg.group.rules", "cfg.protect_user_mouse.label", &state.t("cfg.protect_user_mouse.help", &[]), "oui-non", with_default(get_val(&easy, "rules.protectUserMouse"), "True"), Some(with_default(get_val(&global_easy, "rules.protectUserMouse"), "True")), "essentiel", json!({})),
+        field("easy:rules.protectUserKeyboard", "cfg.group.rules", "cfg.protect_user_keyboard.label", &state.t("cfg.protect_user_keyboard.help", &[]), "oui-non", with_default(get_val(&easy, "rules.protectUserKeyboard"), "True"), Some(with_default(get_val(&global_easy, "rules.protectUserKeyboard"), "True")), "essentiel", json!({})),
         field("easy:rules.ocrExternalImages", "cfg.group.rules", "cfg.ocr_ext_images.label", &state.t("cfg.ocr_ext_images.help", &[]), "oui-non", with_default(get_val(&easy, "rules.ocrExternalImages"), "True"), Some(with_default(get_val(&global_easy, "rules.ocrExternalImages"), "True")), "essentiel", json!({})),
         field("easy:rules.passExternalImages", "cfg.group.rules", "cfg.pass_ext_images.label", &state.t("cfg.pass_ext_images.help", &[]), "oui-non", with_default(get_val(&easy, "rules.passExternalImages"), "False"), Some(with_default(get_val(&global_easy, "rules.passExternalImages"), "False")), "avance", json!({})),
         field("easy:rules.blockedPaths", "cfg.group.rules", "cfg.blocked_paths.label", &state.t("cfg.blocked_paths.help", &[]), "liste", get_val(&easy, "rules.blockedPaths"), Some(get_val(&global_easy, "rules.blockedPaths")), "avance", json!({})),

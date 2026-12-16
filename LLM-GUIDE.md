@@ -1,4 +1,4 @@
-# LLM Guide — Installing, Configuring, and Operating `rebound-mcp` (v3.40.0)
+# LLM Guide — Installing, Configuring, and Operating `rebound-mcp` (v3.45.0)
 
 Authoritative reference for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) delegated setup, configuration, verification, or project work through **`rebound-mcp`** (hardened MIT fork of `mrkaylabs/easy-mcp`). Compact index: [llms.txt](llms.txt).
 
@@ -37,7 +37,7 @@ Verify every **Done when** check from real command output, never by assumption.
 - **Windows:** download `rebound-mcp-windows-x64.exe` + `SHA256SUMS.txt` from GitHub Releases (or run `INSTALLER.cmd`).
 - **Build from source:** `cd rust && cargo build --release` (Debian/Ubuntu deps: `pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev bubblewrap`).
 
-**Done when:** `rebound-mcp --version` prints `rebound-mcp 3.40.0`.
+**Done when:** `rebound-mcp --version` prints `rebound-mcp 3.45.0`.
 
 ### Step 2 — Golden One-Shot Setup (`doctor` + `init`)
 
@@ -198,7 +198,7 @@ pwsh -NoProfile -File interface/test-serveur.ps1
 2. **Batching & prompts:** always bundle multiple reads into `batch_read` (up to 50 parallel, zero write prompts — never use `batch` for pure reads). Bundle writes via `write_files`, multi-edit `edit_file`, atomic `apply_patch`, or one `batch`.
 3. **15 s reply budget & retries:** web clients drop calls past ~20 s. Long commands/tasks detach into background jobs (`job_status`, `interact_job`, `list_jobs`). Always pass a unique `idempotency_key` on write/commit/task/`ext_call` tools, and inspect `get_recent_calls`, `list_changes`, `git_status`, or `list_jobs` after any timeout before retrying.
 4. **Multimodal `read_file`:** supports `.png`/`.jpg`/`.gif`/`.webp` (MCP `image`), `.mp3`/`.wav`/`.ogg`/`.m4a`/`.flac` (`audio`), `.mp4`/`.webm`/`.mov` & `.pdf` (binary `resource`).
-5. **Harness & LSP:** use `plan_manage` for persistent plans, `list_tasks`/`run_task` instead of host shell, `code_intel` for persistent LSP diagnostics/definitions/references, `ext_search`/`ext_call` for external MCPs (pass `include_schema: true` only for chosen tools), `request_access`/`check_access_request` when blocked, MCP Resources (`rebound://project/overview`, `rebound://session/*`, `rebound://jobs/list`), and `undo_change` to revert mistakes.
+5. **Harness, LSP & Background Browser Upload:** use `plan_manage` for persistent plans, `list_tasks`/`run_task` instead of host shell, `code_intel` for persistent LSP diagnostics/definitions/references, `ext_search`/`ext_call` for external MCPs (pass `include_schema: true` only for chosen tools), `browser_upload` to attach project files to open Chromium tabs (Google Colab, Google Drive, web forms) in the background via CDP without OS file dialogs or focus stealing (supports static `selector` and dynamic `trigger_selector`/`trigger_text`), `request_access`/`check_access_request` when blocked, MCP Resources (`rebound://project/overview`, `rebound://session/*`, `rebound://jobs/list`), and `undo_change` to revert mistakes.
 6. **Boundaries:** folder jail, case-insensitive `.git/*`, `.gitmodules`, sensitive `.gitattributes`, secret files (`.env`, keys, tokens), `blockUnsafeGit`, no host git hooks on `git_commit`, and SSRF-blocked `fetch_url` (hidden in sandbox mode).
 
 ---

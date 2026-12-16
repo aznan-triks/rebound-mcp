@@ -1,4 +1,5 @@
 mod aistudio;
+mod browser_upload;
 mod config;
 mod debug_log;
 mod harness;

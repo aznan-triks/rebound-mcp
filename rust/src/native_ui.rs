@@ -22,7 +22,7 @@ use crate::config::{
     display_path, easy_mcp_home, load_config, load_json_object, local_state_dir, save_config_patch,
     ui_server_file,
 };
-use crate::platform::{confirm_yes_no, detect_system_language, send_os_notification};
+use crate::platform::{confirm_yes_no, send_os_notification};
 use crate::supervisor::read_box_state;
 use crate::ui::{
     clear_native_ui_handler, copy_active_mcp_link, list_running_instances, poll_background_alerts,
@@ -459,7 +459,7 @@ fn detect_ui_lang() -> String {
             return l.to_string();
         }
     }
-    detect_system_language().to_string()
+    "en".to_string()
 }
 
 fn is_tray_enabled() -> bool {

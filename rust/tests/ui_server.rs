@@ -482,3 +482,65 @@ async fn ui_server_core_settings_ide_mode_and_permanent_folders() {
         Value::Bool(true)
     );
 }
+
+#[tokio::test]
+async fn ui_action_restaurer_and_reparer_tunnel_work_cleanly() {
+    let home = TempDir::new("easymcp-ui-restore");
+    let cfg_dir = home.path.join(".easy-mcp");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.json"),
+        serde_json::to_string_pretty(&json!({ "tunnel": "cloudflare", "trustMode": "undoable" })).unwrap(),
+    )
+    .unwrap();
+
+    let ui = TestUiServer::start(&home.path);
+
+    // Modify tunnel setting from cloudflare -> none
+    let save_res = ui
+        .post_json("/api/reglages", json!({ "easy:tunnel": "none" }))
+        .await;
+    assert_eq!(save_res["ok"], Value::Bool(true));
+
+    let cfg_after_edit = ui.get_json("/api/config").await;
+    let tunnel_edited = cfg_after_edit["champs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["k"] == "easy:tunnel")
+        .and_then(|c| c["valeur"].as_str());
+    assert_eq!(tunnel_edited, Some("none"));
+
+    // Click "Restore initial settings" (`data-action="restaurer"`)
+    let restore_res = ui
+        .post_json("/api/action", json!({ "nom": "restaurer" }))
+        .await;
+    assert_eq!(restore_res["ok"], Value::Bool(true), "restaurer failed: {restore_res}");
+    assert_eq!(restore_res["recharger"], Value::Bool(true));
+
+    let cfg_restored = ui.get_json("/api/config").await;
+    let tunnel_restored = cfg_restored["champs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["k"] == "easy:tunnel")
+        .and_then(|c| c["valeur"].as_str());
+    assert_eq!(tunnel_restored, Some("cloudflare"));
+
+    // `reparer-tunnel` (global and targeted) returns structured response, never unknown_action
+    let rep_all = ui
+        .post_json("/api/action", json!({ "nom": "reparer-tunnel" }))
+        .await;
+    assert_eq!(rep_all["ok"], Value::Bool(false));
+    assert_eq!(rep_all["repaired"], json!(0));
+    assert!(
+        !rep_all["message"].as_str().unwrap_or("").to_lowercase().contains("unknown"),
+        "unexpected unknown action response: {rep_all}"
+    );
+
+    let rep_id = ui
+        .post_json("/api/action", json!({ "nom": "reparer-tunnel", "id": "missing-id" }))
+        .await;
+    assert_eq!(rep_id["ok"], Value::Bool(false));
+    assert_eq!(rep_id["repaired"], json!(0));
+}

@@ -167,6 +167,26 @@ fn layer_isolation_server_modules_do_not_import_ui_or_supervisor() {
 }
 
 #[test]
+fn virtual_input_module_never_calls_physical_input_or_focus_apis() {
+    let forbidden = Regex::new(
+        r"\b(SendInput|keybd_event|mouse_event|SetCursorPos|SetKeyboardState|BlockInput|SetFocus|SetActiveWindow|SetForegroundWindow|AttachThreadInput)\b",
+    )
+    .unwrap();
+    // Self-checks: catches a real call or import, ignores the module's own doc comments.
+    assert_eq!(find_violations("let _ = SendInput(&inputs, size);", &forbidden).len(), 1);
+    assert_eq!(find_violations("    SetFocus, SetForegroundWindow, WM_CHAR,", &forbidden).len(), 1);
+    assert_eq!(find_violations("//! - NEVER calls `keybd_event`", &forbidden).len(), 0);
+    let path = repo_root().join("rust/src/virtual_mouse.rs");
+    let content = fs::read_to_string(&path).expect("failed to read virtual_mouse.rs");
+    let hits = find_violations(&content, &forbidden);
+    assert!(
+        hits.is_empty(),
+        "virtual_mouse.rs must never touch the user's physical input or focus:\n{}",
+        hits.iter().map(|(n, l)| format!("{n}: {l}")).collect::<Vec<_>>().join("\n")
+    );
+}
+
+#[test]
 fn version_parity_across_manifests() {
     let root = repo_root();
 
@@ -215,7 +235,7 @@ fn published_files_contain_no_stray_french_characters() {
     let allowed_fr: BTreeSet<&str> = ["interface/textes.json", "LISEZ-MOI.txt"]
         .into_iter()
         .collect();
-    let binary_re = Regex::new(r"(?i)\.(png|ico|gif|mp4|jpg|webp)$").unwrap();
+    let binary_re = Regex::new(r"(?i)\.(png|ico|gif|mp4|webm|jpg|webp)$").unwrap();
     let fr_chars = Regex::new(
         r"[\u{00e9}\u{00e8}\u{00e0}\u{00f9}\u{00e7}\u{00ea}\u{00e2}\u{00ee}\u{00f4}\u{00fb}\u{0153}\u{00ef}\u{00eb}\u{00fc}\u{00c9}\u{00c8}\u{00c0}\u{00d9}\u{00c7}\u{00ca}\u{00c2}\u{00ce}\u{00d4}\u{00db}\u{0152}\u{00cf}\u{00cb}\u{00dc}\u{00ab}\u{00bb}]",
     )
@@ -376,6 +396,43 @@ fn code_i18n_key_references_exist_in_textes_json() {
     assert!(
         errors.is_empty(),
         "Missing i18n key references ({} error(s)):\n{}",
+        errors.len(),
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn public_changelog_contains_no_internal_decision_ids_or_harness_jargon() {
+    let root = repo_root();
+    let cl_path = root.join("CHANGELOG.md");
+    let raw = fs::read_to_string(&cl_path).expect("failed to read CHANGELOG.md");
+    let decision_re = Regex::new(r"\bD-0\d{3}\b").unwrap();
+    let harness_re = Regex::new(r"\b(?:DECISIONS\.md|KANBAN\.md|hook-gardes\.py)\b").unwrap();
+
+    let mut errors = Vec::new();
+    let mut in_plain = false;
+    for (idx, line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if decision_re.is_match(line) {
+            errors.push(format!(
+                "CHANGELOG.md:{line_no}: internal decision ID leaked in public changelog: {trimmed}"
+            ));
+        }
+        if trimmed.starts_with("## ") || trimmed.starts_with("### ") || trimmed.starts_with("**Technical") {
+            in_plain = false;
+        } else if trimmed.starts_with("**Plain") {
+            in_plain = true;
+        } else if in_plain && harness_re.is_match(line) {
+            errors.push(format!(
+                "CHANGELOG.md:{line_no}: internal harness file leaked in Plain section: {trimmed}"
+            ));
+        }
+    }
+
+    assert!(
+        errors.is_empty(),
+        "Public CHANGELOG.md contains internal jargon ({} error(s)):\n{}",
         errors.len(),
         errors.join("\n")
     );

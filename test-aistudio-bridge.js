@@ -2713,6 +2713,277 @@ function freePort() {
           contentSrc.includes('webToolsActive: hasActiveWebTools()'),
         'manifest/background/content missing multi-download or webToolsActive guard'
       );
+
+      // 63. Direct-editable Max Consecutive Turns + quick presets (8, 15, 25, 50, 100, ∞) in both cockpits
+      const acSrc = fs.readFileSync(path.join(EXT_DIR, 'autocontinue.js'), 'utf8');
+      const hasContentEditableTurns =
+        contentSrc.includes("turnInput.dataset.role = 'max-turns-input'") &&
+        contentSrc.includes('quickTurnPresets') &&
+        contentSrc.includes("{ value: 8, label: '8' }") &&
+        contentSrc.includes("{ value: 15, label: '15' }") &&
+        contentSrc.includes("{ value: 25, label: '25' }") &&
+        contentSrc.includes("{ value: 50, label: '50' }") &&
+        contentSrc.includes("{ value: 100, label: '100' }") &&
+        contentSrc.includes("{ value: 0, label: '∞' }") &&
+        !contentSrc.includes("window.prompt('Max consecutive auto turns");
+      const hasAcEditableTurns =
+        acSrc.includes("maxInp.dataset.role = 'max-turns-input'") &&
+        acSrc.includes('quickPresets') &&
+        acSrc.includes("{ value: 8, label: '8' }") &&
+        acSrc.includes("{ value: 15, label: '15' }") &&
+        acSrc.includes("{ value: 25, label: '25' }") &&
+        acSrc.includes("{ value: 50, label: '50' }") &&
+        acSrc.includes("{ value: 100, label: '100' }") &&
+        acSrc.includes("{ value: 0, label: '∞' }") &&
+        !acSrc.includes("window.prompt('Max consecutive auto-continues");
+      const capChecks =
+        AC.normalizeTurnCap(37, 8) === 37 &&
+        AC.normalizeTurnCap(50, 8) === 50 &&
+        AC.normalizeTurnCap(0, 8) === 0 &&
+        AC.normalizeTurnCap(9999, 8) === 5000 &&
+        AC.formatTurnCap(0) === '∞' &&
+        AC.formatTurnCap(37) === '37';
+      ok(
+        'Both AI Studio & Gemini Web cockpits use direct-editable max-turns input (0..5000, 0=∞) with quick presets row underneath',
+        hasContentEditableTurns && hasAcEditableTurns && capChecks,
+        JSON.stringify({ hasContentEditableTurns, hasAcEditableTurns, capChecks })
+      );
+    }
+
+    // 63. Vague 1A: Native Gemini Usage Tracker (jSf9Qc), Claude.ai 90% detector (EN/FR), per-profile promptPreset, & no AI Studio project selector on Gemini Web
+    {
+      const acSrc = fs.readFileSync(path.join(EXT_DIR, 'autocontinue.js'), 'utf8');
+      const usageMainSrc = fs.readFileSync(path.join(EXT_DIR, 'gemini-usage-main.js'), 'utf8');
+      const contentSrc = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
+
+      // 63a. Manifest declares gemini-usage-main.js (MAIN world) & claude.ai support, side-by-side non-colliding keys
+      const hasGeminiMainCs = manifest.content_scripts.some(
+        cs => cs.world === 'MAIN' && cs.run_at === 'document_start' && (cs.js || []).includes('gemini-usage-main.js') && (cs.matches || []).includes('https://gemini.google.com/*')
+      );
+      const hasClaudeCs = manifest.content_scripts.some(
+        cs => (cs.matches || []).includes('https://claude.ai/*') && (cs.js || []).includes('autocontinue.js')
+      );
+      const hasClaudeHostPerm = (manifest.host_permissions || []).includes('https://claude.ai/*');
+
+      // Realistic batchexecute jSf9Qc multi-chunk payload (same shape as Gemini /usage)
+      const innerPayload = JSON.stringify([
+        null,
+        [
+          [42, 0.92, 1, [[1797400000]]],
+          [120, 0.45, 2, [[1797900000]]],
+          [5, 0.1, 4, [[1797500000]]],
+        ],
+      ]);
+      const rawBatchResp = `)]}'\n\n123\n${JSON.stringify([['wrb.fr', 'jSf9Qc', innerPayload, null, null, null, 'generic']])}\n55\n[["di",12]]`;
+      const parsedGemini = AC.parseGeminiUsageResponse(rawBatchResp);
+      const acct0 = AC.getGeminiAccountContext('/app/abc');
+      const acct2 = AC.getGeminiAccountContext('/u/2/app/xyz');
+      const gemWrapEn = AC.buildContinuationPrompt(
+        { lastTurnText: 'Step 2 complete.', usageQuota: { pct: 92, source: 'gemini_5h' }, contextPct: 92 },
+        { maxConsecutive: 0, autoWrapUpEnabled: true, autoWrapUpPct: 90 },
+        3
+      );
+      const gemWrapFr = AC.buildContinuationPrompt(
+        { lastTurnText: '\u00c9tape 2 termin\u00e9e.', usageQuota: { pct: 92, source: 'gemini_5h' }, contextPct: 92 },
+        { maxConsecutive: 0, autoWrapUpEnabled: true, autoWrapUpPct: 90 },
+        3
+      );
+
+      ok(
+        'Vague 1A (1/4): Native Gemini usage tracker parses jSf9Qc 5h/7d quotas, isolates /u/N accounts, runs side-by-side, and triggers 90% wrap-up',
+        hasGeminiMainCs &&
+          hasClaudeCs &&
+          hasClaudeHostPerm &&
+          usageMainSrc.includes('__reboundGeminiUsageToken') &&
+          !usageMainSrc.includes('GEMINI_AT_TOKEN') &&
+          parsedGemini &&
+          parsedGemini.pct5h === 92 &&
+          parsedGemini.pct7d === 45 &&
+          parsedGemini.resetTime5h === 1797400000 &&
+          parsedGemini.resetTime7d === 1797900000 &&
+          acct0.accountId === '0' &&
+          acct0.accountPrefix === '' &&
+          acct0.apiUrl.endsWith('/_/BardChatUi/data/batchexecute?rpcids=jSf9Qc&source-path=/usage') &&
+          acct2.accountId === '2' &&
+          acct2.accountPrefix === '/u/2' &&
+          acct2.apiUrl.includes('/u/2/_/BardChatUi/data/batchexecute?rpcids=jSf9Qc&source-path=/usage') &&
+          acct2.dataKey === 'reboundGeminiUsageData_u2' &&
+          /Gemini 5h usage quota 92% >= 90%/i.test(gemWrapEn) &&
+          /quota Gemini 5h 92% >= 90%/i.test(gemWrapFr),
+        JSON.stringify({ hasGeminiMainCs, hasClaudeCs, parsedGemini, acct0, acct2, gemWrapEn, gemWrapFr })
+      );
+
+      // 63b. Realistic Claude.ai DOM fixtures (EN 90%, FR 90%, near-limit, rate-limit, and conversational prose rejection)
+      const makeDomNode = (tag, attrs, text, parent) => {
+        const node = {
+          tagName: String(tag || 'DIV').toUpperCase(),
+          isConnected: true,
+          attrs: Object.assign({}, attrs || {}),
+          textContent: String(text || ''),
+          children: [],
+          parentElement: parent || null,
+          disabled: false,
+          getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+          getBoundingClientRect() { return { width: 240, height: 32 }; },
+          getClientRects() { return [{ width: 240, height: 32 }]; },
+          closest(sel) {
+            let cur = this;
+            while (cur) {
+              const parts = String(sel).split(',').map(s => s.trim());
+              for (const p of parts) {
+                if (p === '#rebound-autocontinue-host' && cur.attrs.id === 'rebound-autocontinue-host') return cur;
+                if (p === '[data-testid="assistant-message"]' && cur.attrs['data-testid'] === 'assistant-message') return cur;
+                if (p === '[data-testid="user-message"]' && cur.attrs['data-testid'] === 'user-message') return cur;
+                if (p === '.font-claude-message' && String(cur.attrs.class || '').includes('font-claude-message')) return cur;
+              }
+              cur = cur.parentElement;
+            }
+            return null;
+          },
+        };
+        if (parent) parent.children.push(node);
+        return node;
+      };
+      const makeClaudeDoc = (nodesBySel) => ({
+        title: 'Refactor API - Claude',
+        querySelectorAll(sel) { return nodesBySel[sel] || []; },
+        querySelector(sel) { const arr = nodesBySel[sel] || []; return arr[0] || null; },
+      });
+
+      const claudeAdapter = AC.getAdapterForHost('claude.ai');
+      const enBanner = makeDomNode('div', { role: 'status' }, "You've used 90% of your session limit. Resets in 2 hours.");
+      const frBanner = makeDomNode('div', { role: 'alert' }, 'Vous avez utilis\u00e9 90 % de votre limite de session.');
+      const proseTurn = makeDomNode('div', { 'data-testid': 'assistant-message' }, '');
+      const proseBannerInsideTurn = makeDomNode('div', { role: 'alert' }, "Example: You've used 90% of your session limit.", proseTurn);
+      const rlBanner = makeDomNode('div', { role: 'alert' }, '5-hour limit reached · resets at 21:30');
+
+      const claudeHitEn = claudeAdapter.detectUsageWarning(makeClaudeDoc({ '[role="status"]': [enBanner] }));
+      const claudeHitFr = claudeAdapter.detectUsageWarning(makeClaudeDoc({ '[role="alert"]': [frBanner] }));
+      const claudeIgnoredProse = claudeAdapter.detectUsageWarning(makeClaudeDoc({ '[role="alert"]': [proseBannerInsideTurn] }));
+      const claudeRateLimit = claudeAdapter.detectRateLimit(makeClaudeDoc({ '[role="alert"]': [rlBanner] }), new Date(2026, 11, 15, 19, 0, 0).getTime());
+
+      const claudeWrapEn = AC.buildContinuationPrompt(
+        { lastTurnText: 'Finished module A.', usageQuota: claudeHitEn, contextPct: claudeHitEn ? claudeHitEn.pct : 0 },
+        { maxConsecutive: 0, autoWrapUpEnabled: true, autoWrapUpPct: 90 },
+        2
+      );
+      const claudeWrapFr = AC.buildContinuationPrompt(
+        { lastTurnText: 'Module A termin\u00e9.', usageQuota: claudeHitFr, contextPct: claudeHitFr ? claudeHitFr.pct : 0 },
+        { maxConsecutive: 0, autoWrapUpEnabled: true, autoWrapUpPct: 90 },
+        2
+      );
+      const frTokParsed = PWR.parseDomTokenCounter('950\u202f000 / 1\u202f048\u202f576 jetons');
+
+      ok(
+        'Vague 1A (2/4): Claude.ai adapter detects 90% EN/FR banners & rate-limit, ignores assistant prose, triggers wrap-up, and UI declares supported platforms',
+        Boolean(claudeAdapter) &&
+          claudeAdapter.id === 'claude' &&
+          claudeHitEn && claudeHitEn.matched && claudeHitEn.pct === 90 &&
+          claudeHitFr && claudeHitFr.matched && claudeHitFr.pct === 90 &&
+          claudeIgnoredProse === null &&
+          claudeRateLimit && claudeRateLimit.limited && claudeRateLimit.resetLabel === '21:30' &&
+          /Claude usage alert 90% >= 90%/i.test(claudeWrapEn) &&
+          /alerte quota Claude 90% >= 90%/i.test(claudeWrapFr) &&
+          Array.isArray(AC.SUPPORTED_QUOTA_PLATFORMS) &&
+          AC.SUPPORTED_QUOTA_PLATFORMS.length === 2 &&
+          acSrc.includes('Supported: Gemini Web · Claude.ai') &&
+          frTokParsed && frTokParsed.totalTokens === 950000 && frTokParsed.contextWindow === 1048576 &&
+          contentSrc.includes('const domTokNow = PWR.readDomTokenCount(document)'),
+        JSON.stringify({ claudeHitEn, claudeHitFr, claudeIgnoredProse, claudeRateLimit, frTokParsed })
+      );
+
+      // 63c. Default prompt style persisted and isolated per Chrome profile (chrome.storage.local + CDP fallback)
+      const mkProfileStorage = () => {
+        const bag = {};
+        return {
+          get(keys, cb) {
+            const out = {};
+            for (const k of keys) if (Object.prototype.hasOwnProperty.call(bag, k)) out[k] = bag[k];
+            if (cb) cb(out);
+            return Promise.resolve(out);
+          },
+          set(obj, cb) {
+            Object.assign(bag, obj);
+            if (cb) cb();
+            return Promise.resolve();
+          },
+        };
+      };
+      const profileA = mkProfileStorage();
+      const profileB = mkProfileStorage();
+      await AC.savePromptPresetForProfile('dev', { chromeStorage: profileA, hostname: 'gemini.google.com', accountId: '0' });
+      await AC.savePromptPresetForProfile('general', { chromeStorage: profileB, hostname: 'gemini.google.com', accountId: '0' });
+      const loadedA = await AC.loadPromptPresetForProfile({ chromeStorage: profileA, hostname: 'gemini.google.com', accountId: '0' });
+      const loadedB = await AC.loadPromptPresetForProfile({ chromeStorage: profileB, hostname: 'gemini.google.com', accountId: '0' });
+
+      const cdpStore = {};
+      const mockCdpSend = async msg => {
+        if (msg.type === 'SET_AUTOCONTINUE_PROFILE_PREFS') {
+          cdpStore[msg.profileKey] = msg.promptPreset;
+          return { ok: true, profileKey: msg.profileKey, promptPreset: msg.promptPreset };
+        }
+        if (msg.type === 'GET_AUTOCONTINUE_PROFILE_PREFS') {
+          return { ok: true, profileKey: msg.profileKey, promptPreset: cdpStore[msg.profileKey] || 'general' };
+        }
+        return { ok: false };
+      };
+      await AC.savePromptPresetForProfile('dev', { cdpSend: mockCdpSend, profileName: 'Profile 1' });
+      const loadedCdp1 = await AC.loadPromptPresetForProfile({ cdpSend: mockCdpSend, profileName: 'Profile 1' });
+      const loadedCdp2 = await AC.loadPromptPresetForProfile({ cdpSend: mockCdpSend, profileName: 'Profile 2' });
+
+      ok(
+        'Vague 1A (3/4): Default prompt style (promptPreset) persists and stays isolated per Chrome profile (extension storage + CDP fallback)',
+        loadedA.preset === 'dev' &&
+          loadedA.source === 'chrome.storage.local' &&
+          loadedB.preset === 'general' &&
+          loadedB.source === 'chrome.storage.local' &&
+          loadedCdp1.preset === 'dev' &&
+          loadedCdp1.source === 'cdp_profile_prefs' &&
+          loadedCdp2.preset === 'general',
+        JSON.stringify({ loadedA, loadedB, loadedCdp1, loadedCdp2 })
+      );
+
+      // 63d. No AI Studio project selector on Gemini Web (or Claude.ai)
+      const gemAdapter2 = AC.getAdapterForHost('gemini.google.com');
+      ok(
+        'Vague 1A (4/4): Gemini Web & Claude.ai disable the AI Studio project selector strip',
+        gemAdapter2 && gemAdapter2.supportsProjectSelector === false &&
+          claudeAdapter && claudeAdapter.supportsProjectSelector === false &&
+          acSrc.includes('const allowProjectSelector = adapter.supportsProjectSelector !== false;') &&
+          acSrc.includes('if (allowProjectSelector && activeProjs.length)'),
+        JSON.stringify({ gemSupportsProj: gemAdapter2 && gemAdapter2.supportsProjectSelector, claudeSupportsProj: claudeAdapter && claudeAdapter.supportsProjectSelector })
+      );
+
+      // 64. Full Trust mode prefers "Always allow" / "Toujours autoriser" over "Allow once" / "Autoriser une fois"
+      const fullOpts = { trustMode: 'full' };
+      const stdOpts = { trustMode: 'standard' };
+      const fullAlwaysEn = AC.isAllowButtonLabel('Always allow', true, fullOpts);
+      const fullAlwaysFr = AC.isAllowButtonLabel('Toujours autoriser', true, fullOpts);
+      const fullOnceEn = AC.isAllowButtonLabel('Allow once', true, fullOpts);
+      const fullOnceFr = AC.isAllowButtonLabel('Autoriser une fois', true, fullOpts);
+      const stdAlwaysEn = AC.isAllowButtonLabel('Always allow', true, stdOpts);
+      const stdOnceEn = AC.isAllowButtonLabel('Allow once', true, stdOpts);
+      const fullAlwaysNoCtx = AC.isAllowButtonLabel('Always allow', false, fullOpts);
+      const fullDeny = AC.isAllowButtonLabel('Ne pas autoriser', true, fullOpts);
+      const scopedFull = AC.resolveScopedGroundTruth(
+        { trustMode: 'standard', servers: [{ port: 9511, name: 'rebound-mcp', folder: 'D:/p/rebound-mcp', trustMode: 'full' }] },
+        { projectScope: 'rebound-mcp' }
+      );
+      ok(
+        'Full Trust (trustMode=full) prefers Always allow / Toujours autoriser over Allow once and propagates via groundTruth',
+        fullAlwaysEn === 6 &&
+          fullAlwaysFr === 6 &&
+          fullAlwaysEn > fullOnceEn &&
+          fullAlwaysFr > fullOnceFr &&
+          stdOnceEn === 5 &&
+          stdAlwaysEn === 2 &&
+          stdOnceEn > stdAlwaysEn &&
+          fullAlwaysNoCtx === 0 &&
+          fullDeny === 0 &&
+          scopedFull && scopedFull.trustMode === 'full' &&
+          acSrc.includes('adapter.findAllowButton(document, getAllowButtonOpts())'),
+        JSON.stringify({ fullAlwaysEn, fullAlwaysFr, fullOnceEn, fullOnceFr, stdOnceEn, stdAlwaysEn, fullAlwaysNoCtx, fullDeny, scopedTrust: scopedFull && scopedFull.trustMode })
+      );
     }
   }
 

@@ -28,6 +28,7 @@ const EMBED_EXTENSION_FILES: &[(&str, &[u8])] = &[
     ("manifest.json", include_bytes!("../../extensions/aistudio-bridge/manifest.json")),
     ("background.js", include_bytes!("../../extensions/aistudio-bridge/background.js")),
     ("telemetry-main.js", include_bytes!("../../extensions/aistudio-bridge/telemetry-main.js")),
+    ("gemini-usage-main.js", include_bytes!("../../extensions/aistudio-bridge/gemini-usage-main.js")),
     ("protocol.js", include_bytes!("../../extensions/aistudio-bridge/protocol.js")),
     ("power.js", include_bytes!("../../extensions/aistudio-bridge/power.js")),
     ("content.js", include_bytes!("../../extensions/aistudio-bridge/content.js")),
@@ -86,6 +87,7 @@ pub fn sync_unpacked_extension_dir() -> PathBuf {
 
 const AISTUDIO_HOST: &str = "aistudio.google.com";
 const GEMINI_WEB_HOST: &str = "gemini.google.com";
+const CLAUDE_WEB_HOST: &str = "claude.ai";
 const DEFAULT_LAUNCH_CDP_PORT: u16 = 9229;
 static AISTUDIO_PREFS_REV: AtomicU64 = AtomicU64::new(0);
 
@@ -93,6 +95,7 @@ static AISTUDIO_PREFS_REV: AtomicU64 = AtomicU64::new(0);
 enum CdpTargetKind {
     AiStudio,
     GeminiWeb,
+    ClaudeWeb,
 }
 
 fn classify_cdp_target_url(url: &str) -> Option<CdpTargetKind> {
@@ -101,6 +104,8 @@ fn classify_cdp_target_url(url: &str) -> Option<CdpTargetKind> {
         Some(CdpTargetKind::AiStudio)
     } else if low.contains(GEMINI_WEB_HOST) {
         Some(CdpTargetKind::GeminiWeb)
+    } else if low.contains(CLAUDE_WEB_HOST) {
+        Some(CdpTargetKind::ClaudeWeb)
     } else {
         None
     }
@@ -355,11 +360,17 @@ async fn fetch_autocontinue_ground_truth(
             .unwrap_or("")
             .to_string();
         let srv_port = dash.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+        let srv_trust_mode = dash
+            .get("trustMode")
+            .and_then(|v| v.as_str())
+            .map(crate::config::normalize_trust_mode)
+            .unwrap_or_else(crate::config::current_trust_mode);
 
         servers.push(json!({
             "port": srv_port,
             "name": srv_name,
             "folder": srv_folder,
+            "trustMode": srv_trust_mode,
             "runningJobs": srv_jobs,
             "activeCalls": srv_calls,
             "pendingAccessCount": srv_pending_count,
@@ -378,9 +389,11 @@ async fn fetch_autocontinue_ground_truth(
     }
 
     servers.sort_by_key(|s| s.get("port").and_then(|v| v.as_u64()).unwrap_or(0));
+    let global_trust_mode = crate::config::current_trust_mode();
 
     json!({
         "connectedServers": connected_servers,
+        "trustMode": global_trust_mode,
         "runningJobs": running_jobs,
         "activeCalls": active_calls,
         "pendingAccessCount": pending_access_count,
@@ -582,7 +595,7 @@ fn build_aistudio_surface_url(surface: &str, account_prefix: &str, model: Option
     }
 }
 
-mod ws;
+pub(crate) mod ws;
 use ws::*;
 
 mod discovery;
@@ -3921,6 +3934,7 @@ async fn run_cdp_bridge_loop(
                                         let default_title = match kind {
                                             CdpTargetKind::AiStudio => "Google AI Studio",
                                             CdpTargetKind::GeminiWeb => "Gemini Web",
+                                            CdpTargetKind::ClaudeWeb => "Claude.ai",
                                         };
                                         let title = t["title"].as_str().unwrap_or(default_title).to_string();
                                         if !tid.is_empty() {
@@ -4062,7 +4076,7 @@ async fn run_cdp_bridge_loop(
         // 3. Enable Page + Runtime + Focus Emulation (background tab reliability), register RPC binding, persist across reloads, and inject live script
         let target_script = match first_kind {
             CdpTargetKind::AiStudio => &script,
-            CdpTargetKind::GeminiWeb => &gemini_script,
+            CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
         };
         let setup_cmds = vec![
             json!({ "id": next_id(), "sessionId": first_session_id, "method": "Page.enable", "params": {} }),
@@ -4394,7 +4408,7 @@ async fn run_cdp_bridge_loop(
                                     );
                                     let target_script = match kind {
                                         CdpTargetKind::AiStudio => &script,
-                                        CdpTargetKind::GeminiWeb => &gemini_script,
+                                        CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
                                     };
                                     let mut cmds = vec![
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Page.enable", "params": {} }),
@@ -4539,6 +4553,7 @@ async fn run_cdp_bridge_loop(
                                     let default_title = match kind {
                                         CdpTargetKind::AiStudio => "Google AI Studio",
                                         CdpTargetKind::GeminiWeb => "Gemini Web",
+                                        CdpTargetKind::ClaudeWeb => "Claude.ai",
                                     };
                                     let title = info["title"].as_str().unwrap_or(default_title).to_string();
                                     if !tid.is_empty() && !attached_targets.contains(&tid) {
@@ -5057,10 +5072,23 @@ async fn run_cdp_bridge_loop(
                                     let tx = out_tx.clone();
                                     let eval_id = next_id();
                                     pending_eval_replies.insert(eval_id, (ev_sid.clone(), req_id.clone(), false));
+                                    let ep_browser = ep.browser.clone();
+                                    let ep_profiles = ep.profiles.clone();
                                     tokio::spawn(async move {
                                         let msg_kind = msg.get("type").and_then(|t| t.as_str()).unwrap_or("");
                                         let resp = if msg_kind == "GET_AUTOCONTINUE_GROUND_TRUTH" {
                                             handle_ground_truth_unlocked(gt_c).await
+                                        } else if msg_kind == "GET_AUTOCONTINUE_PROFILE_PREFS" {
+                                            let req_key = msg.get("profileKey").and_then(|v| v.as_str()).unwrap_or("default");
+                                            let resolved_key = resolve_cdp_profile_key(&ep_browser, &ep_profiles, req_key);
+                                            let preset = get_prompt_preset_for_profile(&resolved_key);
+                                            json!({ "ok": true, "profileKey": resolved_key, "promptPreset": preset })
+                                        } else if msg_kind == "SET_AUTOCONTINUE_PROFILE_PREFS" {
+                                            let req_key = msg.get("profileKey").and_then(|v| v.as_str()).unwrap_or("default");
+                                            let raw_preset = msg.get("promptPreset").and_then(|v| v.as_str()).unwrap_or("general");
+                                            let resolved_key = resolve_cdp_profile_key(&ep_browser, &ep_profiles, req_key);
+                                            let (saved_key, saved_preset) = set_prompt_preset_for_profile(&resolved_key, raw_preset);
+                                            json!({ "ok": true, "profileKey": saved_key, "promptPreset": saved_preset })
                                         } else if msg_kind == "ACK_PENDING_ATTACHMENTS" {
                                             handle_ack_pending_attachments_unlocked(gt_c, msg).await
                                         } else if msg_kind == "EXECUTE_CALLS" {

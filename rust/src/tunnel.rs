@@ -1372,7 +1372,7 @@ pub async fn start_tunnel(
 
     // Cloudflare quick tunnel
     let bin = ensure_cloudflared().await?;
-    let mut child = Command::new(&bin)
+    let mut child = cloudflared_cmd_async(&bin)
         .args(["tunnel", "--url", &format!("http://127.0.0.1:{port}")])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1395,27 +1395,31 @@ pub async fn start_tunnel(
         g.generation
     };
 
-    let url_re = Regex::new(r"https://([a-z0-9-]+)\.trycloudflare\.com").unwrap();
+    let last_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let spawn_reader = |stream: Option<tokio::process::ChildStdout>,
                         err_stream: Option<tokio::process::ChildStderr>,
                         st: Arc<Mutex<TunnelState>>,
-                        re: Regex,
                         tok: String,
                         slug: Option<String>,
-                        expected_gen: u64| {
+                        expected_gen: u64,
+                        err_buf: Arc<Mutex<Option<String>>>,
+                        mark_exit_on_eof: bool| {
         tokio::spawn(async move {
             let handle_line = |line: &str| {
-                if let Some(m) = re.find(line) {
-                    let found = m.as_str();
-                    if !found.starts_with("https://api.") {
-                        let mut g = st.lock().unwrap();
-                        if g.generation == expected_gen && g.public_url.is_empty() {
-                            g.public_url = match slug {
-                                Some(ref s) => format!("{found}/{s}"),
-                                None => found.to_string(),
-                            };
-                            println!("MCP link:  {}/mcp/{tok}", g.public_url);
-                        }
+                if let Some(full_url) = extract_trycloudflare_url(line, slug.as_deref()) {
+                    let mut g = st.lock().unwrap();
+                    if g.generation == expected_gen && g.public_url.is_empty() {
+                        g.public_url = full_url;
+                        g.error.clear();
+                        println!("MCP link:  {}/mcp/{tok}", g.public_url);
+                    }
+                    return;
+                }
+                if let Some(err_msg) = classify_cloudflared_error_line(line) {
+                    *err_buf.lock().unwrap() = Some(err_msg.clone());
+                    let mut g = st.lock().unwrap();
+                    if g.generation == expected_gen && g.public_url.is_empty() {
+                        g.error = format!("Cloudflare: {err_msg}");
                     }
                 }
             };
@@ -1431,12 +1435,83 @@ pub async fn start_tunnel(
                     handle_line(&l);
                 }
             }
+            if mark_exit_on_eof {
+                let mut g = st.lock().unwrap();
+                if g.generation == expected_gen && g.public_url.is_empty() && g.error.is_empty() {
+                    let detail = err_buf.lock().unwrap().clone();
+                    g.error = match detail {
+                        Some(msg) => format!("Cloudflare: {msg}"),
+                        None => "Cloudflare Quick Tunnel exited before providing a public URL. Check internet access or click the tunnel pill to reconnect.".to_string(),
+                    };
+                }
+            }
         });
     };
 
-    spawn_reader(stdout, None, state.clone(), url_re.clone(), token.clone(), clean_slug.clone(), tunnel_gen);
-    spawn_reader(None, stderr, state, url_re, token, clean_slug, tunnel_gen);
+    spawn_reader(stdout, None, state.clone(), token.clone(), clean_slug.clone(), tunnel_gen, last_err.clone(), false);
+    spawn_reader(None, stderr, state, token, clean_slug, tunnel_gen, last_err, true);
     Ok(())
+}
+
+fn cloudflared_cmd_async(bin: &Path) -> Command {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut cmd = Command::new(bin);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+/// Extracts a public `https://<sub-domain>.trycloudflare.com` URL from a `cloudflared` output line,
+/// ignoring `https://api.trycloudflare.com` control endpoints and appending `/<slug>` when configured.
+pub fn extract_trycloudflare_url(line: &str, slug: Option<&str>) -> Option<String> {
+    let url_re = Regex::new(r"https://([a-z0-9-]+)\.trycloudflare\.com").ok()?;
+    let found = url_re.find(line)?.as_str();
+    if found.starts_with("https://api.") {
+        return None;
+    }
+    let clean_slug = slug
+        .map(|s| s.trim().trim_matches('/'))
+        .filter(|s| !s.is_empty());
+    Some(match clean_slug {
+        Some(s) => format!("{found}/{s}"),
+        None => found.to_string(),
+    })
+}
+
+/// Extracts a concise diagnostic error message from a `cloudflared` stderr/stdout line when present.
+pub fn classify_cloudflared_error_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_err = lower.contains(" err ")
+        || lower.starts_with("err ")
+        || lower.contains("failed to request quick tunnel")
+        || lower.contains("failed to create new quic connection")
+        || lower.contains("unable to reach the origin")
+        || lower.contains("lookup api.trycloudflare.com")
+        || lower.contains("no such host")
+        || lower.contains("connection refused")
+        || lower.contains("x509:")
+        || lower.contains("context deadline exceeded");
+    if !is_err {
+        return None;
+    }
+    // Trim leading RFC3339 timestamp + "ERR " prefix if present for cleaner UI tooltips.
+    let cleaned = if let Some(idx) = trimmed.find(" ERR ") {
+        trimmed[idx + 5..].trim()
+    } else {
+        trimmed
+    };
+    let short: String = cleaned.chars().take(240).collect();
+    if short.is_empty() {
+        None
+    } else {
+        Some(short)
+    }
 }
 
 #[cfg(test)]
@@ -1626,5 +1701,55 @@ mod tests {
         assert!(!is_local_target_in_ports("http://127.0.0.1:8083", &ports));
         assert!(!is_local_target_in_ports("http://192.0.2.23:8083", &ports));
         assert!(!is_local_target_in_ports("", &ports));
+    }
+
+    #[test]
+    fn extract_trycloudflare_url_handles_slug_and_ignores_api_endpoint() {
+        let banner = "2026-12-15T20:00:00Z INF |  https://gentle-river-1234.trycloudflare.com  |";
+        assert_eq!(
+            extract_trycloudflare_url(banner, None).as_deref(),
+            Some("https://gentle-river-1234.trycloudflare.com")
+        );
+        assert_eq!(
+            extract_trycloudflare_url(banner, Some("/mon-projet/")).as_deref(),
+            Some("https://gentle-river-1234.trycloudflare.com/mon-projet")
+        );
+        assert_eq!(
+            extract_trycloudflare_url("POST https://api.trycloudflare.com/tunnel", None),
+            None
+        );
+        assert_eq!(
+            extract_trycloudflare_url("2026-12-15T20:00:00Z INF Starting tunnel", None),
+            None
+        );
+    }
+
+    #[test]
+    fn classify_cloudflared_error_line_extracts_actionable_errors() {
+        let err_line = "2026-12-15T20:00:01Z ERR failed to request quick Tunnel: Post \"https://api.trycloudflare.com/tunnel\": dial tcp: lookup api.trycloudflare.com: no such host";
+        let classified = classify_cloudflared_error_line(err_line).expect("should classify ERR line");
+        assert!(classified.starts_with("failed to request quick Tunnel"));
+        assert!(classified.contains("no such host"));
+
+        let inf_line = "2026-12-15T20:00:00Z INF Requesting new quick Tunnel on trycloudflare.com...";
+        assert_eq!(classify_cloudflared_error_line(inf_line), None);
+        assert_eq!(classify_cloudflared_error_line("   "), None);
+    }
+
+    #[test]
+    fn stop_tunnel_bumps_generation_and_clears_public_url() {
+        let st = Arc::new(Mutex::new(TunnelState {
+            mode: "cloudflare".to_string(),
+            public_url: "https://old-link.trycloudflare.com".to_string(),
+            error: String::new(),
+            child: None,
+            funnel_port: None,
+            funnel_path: None,
+            generation: 4,
+        }));
+        stop_tunnel(&st);
+        let g = st.lock().unwrap();
+        assert_eq!(g.generation, 5);
+        assert!(g.public_url.is_empty());
     }
 }

@@ -2086,7 +2086,7 @@ pub fn guard_virtual_mouse_ext_call(
         if let Some(dm) = obj.get("delivery_mode").and_then(|v| v.as_str()) {
             if dm.trim().eq_ignore_ascii_case("foreground") {
                 bail!(
-                    "Blocked by rules.protectUserMouse: cua-driver/{tool_name} with delivery_mode='foreground' uses SendInput and steals the user's physical mouse and focus. Use delivery_mode='background' with element_token, virtual_mouse, browser_click (CDP), or an isolated Anode child session instead."
+                    "Blocked by rules.protectUserMouse: cua-driver/{tool_name} with delivery_mode='foreground' uses SendInput and steals the user's physical mouse and focus. Use delivery_mode='background' with element_token, virtual_mouse, browser_upload (CDP), browser_click (CDP), or an isolated Anode child session instead."
                 );
             }
         } else if is_input_action {
@@ -2150,11 +2150,78 @@ pub fn guard_virtual_mouse_ext_call(
             || tool_low == "info";
         if !is_read_only_tool {
             bail!(
-                "Blocked by rules.protectUserMouse: '{server_name}/{tool_name}' moves or clicks the user's physical mouse cursor. Use the built-in virtual_mouse tool (independent overlay cursor + background UIA/PostMessage), cua-driver (delivery_mode='background'), playwright/chrome-devtools (CDP), or anode (isolated Windows child session). Disable rules.protectUserMouse in Settings only if you explicitly want the AI to take over your physical mouse."
+                "Blocked by rules.protectUserMouse: '{server_name}/{tool_name}' moves or clicks the user's physical mouse cursor. Use the built-in virtual_mouse tool (independent overlay cursor + background UIA/PostMessage), browser_upload (background CDP file upload without OS file dialogs), cua-driver (delivery_mode='background'), playwright/chrome-devtools (CDP), or anode (isolated Windows child session). Disable rules.protectUserMouse in Settings only if you explicitly want the AI to take over your physical mouse."
             );
         }
     }
 
+    Ok(arguments)
+}
+
+/// True for an external MCP tool name that types or sends key presses (`type-tool`,
+/// `shortcut-tool`, `press_key`, `hotkey`, `send_keys`, `keyboard_write`...).
+fn is_keyboard_tool_name(tool_low: &str) -> bool {
+    ["type", "key", "shortcut", "hotkey", "press", "write", "typewrite"]
+        .iter()
+        .any(|k| tool_low.contains(k))
+        && !tool_low.starts_with("get")
+        && !tool_low.starts_with("list")
+        && !tool_low.starts_with("read")
+}
+
+/// Enforces `rules.protectUserKeyboard` on external MCP tool calls:
+/// - `cua-driver`: refuses keystroke tools (`type_text`, `press_key`, `hotkey`) with
+///   `delivery_mode="foreground"` (physical keyboard injection into the active window) and forces
+///   `delivery_mode="background"` when it is missing.
+/// - Physical-input MCP servers (`windows-mcp`, `pyautogui`, `xdotool`, `ydotool`, `keyboard`...):
+///   blocks typing / shortcut / key-press tools, which inject into the user's real keyboard stream.
+pub fn guard_virtual_keyboard_ext_call(
+    server_name: &str,
+    cfg: &ExternalMcpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+    protect_user_keyboard: bool,
+) -> Result<Value> {
+    if !protect_user_keyboard {
+        return Ok(arguments);
+    }
+    let srv_low = server_name.trim().to_ascii_lowercase();
+    let cmd_low = cfg.command.trim().to_ascii_lowercase();
+    let args_low = cfg.args.join(" ").to_ascii_lowercase();
+    let tool_low = tool_name.trim().to_ascii_lowercase();
+    let is_cua = srv_low.contains("cua-driver")
+        || srv_low == "cua"
+        || cmd_low.contains("cua-driver")
+        || args_low.contains("cua-driver");
+    if is_cua {
+        if !matches!(tool_low.as_str(), "type_text" | "press_key" | "hotkey") {
+            return Ok(arguments);
+        }
+        let mut obj = match arguments {
+            Value::Object(m) => m,
+            Value::Null => Map::new(),
+            other => return Ok(other),
+        };
+        let foreground = obj
+            .get("delivery_mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|dm| dm.trim().eq_ignore_ascii_case("foreground"));
+        if foreground {
+            bail!(
+                "Blocked by rules.protectUserKeyboard: cua-driver/{tool_name} with delivery_mode='foreground' types through the user's real keyboard stream into the active window. Use delivery_mode='background', or the built-in virtual_mouse press_key / hotkey / type_text (independent virtual keyboard)."
+            );
+        }
+        obj.insert("delivery_mode".to_string(), json!("background"));
+        return Ok(Value::Object(obj));
+    }
+    let is_physical_input_server = ["windows-mcp", "pyautogui", "xdotool", "ydotool", "cliclick", "pynput", "keyboard"]
+        .iter()
+        .any(|k| srv_low.contains(k) || cmd_low.contains(k) || args_low.contains(k));
+    if is_physical_input_server && is_keyboard_tool_name(&tool_low) {
+        bail!(
+            "Blocked by rules.protectUserKeyboard: '{server_name}/{tool_name}' types into the user's physical keyboard stream (active window, held Ctrl/Shift/Alt and Caps Lock state). Use the built-in virtual_mouse press_key / hotkey / type_text (independent virtual keyboard: background messages to a chosen window, keystroke banner), cua-driver (delivery_mode='background'), or playwright/chrome-devtools (CDP) for web pages. Disable rules.protectUserKeyboard in Settings only if you explicitly want the AI to type with your physical keyboard."
+        );
+    }
     Ok(arguments)
 }
 
@@ -2680,6 +2747,43 @@ other_section:
         };
         assert!(guard_virtual_mouse_ext_call("windows-mcp", &winmcp_cfg, "click-tool", json!({"x": 1, "y": 2}), "s", true).is_err());
         assert!(guard_virtual_mouse_ext_call("windows-mcp", &winmcp_cfg, "state-tool", json!({}), "s", true).is_ok());
+    }
+
+    #[test]
+    fn protect_user_keyboard_guards_cua_driver_and_physical_keyboard_mcps() {
+        let cua_cfg = computer_use_preset_config("cua-driver").unwrap();
+        let typed = guard_virtual_keyboard_ext_call("cua-driver", &cua_cfg, "type_text", json!({ "pid": 1, "text": "hi" }), true).unwrap();
+        assert_eq!(typed["delivery_mode"], "background");
+        assert!(guard_virtual_keyboard_ext_call("cua-driver", &cua_cfg, "hotkey", json!({ "keys": ["ctrl", "s"], "delivery_mode": "foreground" }), true).is_err());
+        assert!(guard_virtual_keyboard_ext_call("cua-driver", &cua_cfg, "press_key", json!({ "key": "enter", "delivery_mode": "Foreground" }), true).is_err());
+        // Pointer tools are the mouse guard's business, untouched here.
+        let click = guard_virtual_keyboard_ext_call("cua-driver", &cua_cfg, "click", json!({ "x": 1 }), true).unwrap();
+        assert!(click.get("delivery_mode").is_none());
+        // Rule OFF: arguments pass through unchanged.
+        let raw = guard_virtual_keyboard_ext_call("cua-driver", &cua_cfg, "hotkey", json!({ "delivery_mode": "foreground" }), false).unwrap();
+        assert_eq!(raw["delivery_mode"], "foreground");
+
+        let winmcp_cfg = ExternalMcpServerConfig {
+            enabled: true,
+            command: "uvx".into(),
+            args: vec!["windows-mcp".into()],
+            env: HashMap::new(),
+            cwd: String::new(),
+            url: String::new(),
+            headers: HashMap::new(),
+            policy: "ask".into(),
+            allow_tools: vec![],
+            deny_tools: vec![],
+            auto_tools: vec![],
+            timeout_ms: 20_000,
+        };
+        for tool in ["Type-Tool", "Shortcut-Tool", "Key-Tool", "press_keys", "hotkey"] {
+            assert!(guard_virtual_keyboard_ext_call("windows-mcp", &winmcp_cfg, tool, json!({}), true).is_err(), "{tool} must be blocked");
+        }
+        for tool in ["State-Tool", "Click-Tool", "get_keyboard_layout"] {
+            assert!(guard_virtual_keyboard_ext_call("windows-mcp", &winmcp_cfg, tool, json!({}), true).is_ok(), "{tool} must pass the keyboard guard");
+        }
+        assert!(guard_virtual_keyboard_ext_call("windows-mcp", &winmcp_cfg, "Type-Tool", json!({}), false).is_ok());
     }
 
     #[test]

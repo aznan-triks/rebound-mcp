@@ -6,9 +6,9 @@ Works with **Claude Desktop**, **Antigravity**, **Claude.ai**, **Claude Code**, 
 Bilingual app (English / French, auto-detected). Hardened Rust fork of [mrkaylabs/easy-mcp](https://github.com/mrkaylabs/easy-mcp) (MIT).
 
 <p align="center">
-  <img src="medias/showcase-demo.gif" alt="rebound-mcp Live Studio editing app.ts in real time" width="900">
+  <img src="medias/showcase-demo.webp" alt="rebound-mcp Live Studio editing app.ts in real time" width="900">
   <br>
-  <sub>Real live capture: AI edits a local file over MCP with instant diff highlighting and 1-click Undo (<a href="medias/showcase-demo.mp4">watch HD MP4</a>).</sub>
+  <sub>Real live capture: AI edits a local file over MCP with instant diff highlighting and 1-click Undo (<a href="medias/showcase-demo.gif">GIF</a> · <a href="medias/showcase-demo.webm">WebM</a> · <a href="medias/showcase-demo.mp4">MP4</a>).</sub>
 </p>
 
 ---

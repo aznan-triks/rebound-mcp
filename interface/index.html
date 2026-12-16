@@ -46,22 +46,22 @@
     </div>
 
     <nav class="onglets" role="tablist">
-      <button type="button" role="tab" data-onglet="lancer" aria-selected="false">
-        <span class="tab-ico" aria-hidden="true">📁</span>
+      <button type="button" role="tab" data-onglet="lancer" aria-selected="false" data-t-title="ui.tab.projects_title" title="Manage, start, and stop your project folders">
+        <span class="tab-ico" aria-hidden="true"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3.5a1.5 1.5 0 0 1 1.5-1.5h3.1l1.5 1.6H13a1.5 1.5 0 0 1 1.5 1.5v7.4A1.5 1.5 0 0 1 13 14H3a1.5 1.5 0 0 1-1.5-1.5V3.5z"/></svg></span>
         <span data-t="ui.tab.projects">Projects</span>
         <span class="tab-badge tab-badge-ok" id="badge-projets" hidden>0</span>
       </button>
-      <button type="button" role="tab" data-onglet="studio" aria-selected="false">
-        <span class="tab-ico" aria-hidden="true">✦</span>
+      <button type="button" role="tab" data-onglet="studio" aria-selected="false" data-t-title="ui.tab.studio_title" title="Watch agents code live (Solo and Multi-project views)">
+        <span class="tab-ico" aria-hidden="true"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.2 9.7 6.3 14.8 8 9.7 9.7 8 14.8 6.3 9.7 1.2 8 6.3 6.3 8 1.2z"/></svg></span>
         <span data-t="ui.tab.studio">Studio</span>
         <span class="tab-dot" id="badge-studio" hidden></span>
       </button>
       <button type="button" role="tab" data-onglet="integrer" aria-selected="false" data-t-title="ui.bar.integrate_title" title="MCP client snippets &amp; iframe embedding">
-        <span class="tab-ico" aria-hidden="true">🔌</span>
+        <span class="tab-ico" aria-hidden="true"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5v3.2M10 1.5v3.2M3.5 4.7h9v2.5a4.5 4.5 0 0 1-9 0V4.7zM8 11.7v2.8"/></svg></span>
         <span data-t="ui.bar.integrate">Integrate</span>
       </button>
-      <button type="button" role="tab" data-onglet="reglages" aria-selected="false">
-        <span class="tab-ico" aria-hidden="true">⚙</span>
+      <button type="button" role="tab" data-onglet="reglages" aria-selected="false" data-t-title="ui.tab.settings_title" title="Configure security, appearance, tunnels, and updates">
+        <span class="tab-ico" aria-hidden="true"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.4"/><path d="M8 1.4v1.5M8 13.1v1.5M1.4 8h1.5M13.1 8h1.5M3.3 3.3l1.1 1.1M11.6 11.6l1.1 1.1M12.7 3.3l-1.1 1.1M4.4 11.6l-1.1 1.1"/></svg></span>
         <span data-t="ui.tab.settings">Settings</span>
         <span class="tab-badge tab-badge-proj" id="badge-reglages-proj" hidden></span>
       </button>
@@ -70,7 +70,7 @@
     <div class="barre-droite">
       <span class="sr-only" id="mcp-resume" data-t="ui.bar.mcp_stopped">rebound-mcp is not running.</span>
 
-      <button type="button" class="barre-statut-pill si-mcp" id="barre-tunnel-pill" hidden>
+      <button type="button" class="barre-statut-pill si-mcp" id="barre-tunnel-pill" hidden data-t-title="ui.bar.tunnel_title" title="Public gateway status (click for details)">
         <span class="pill-dot" aria-hidden="true"></span>
         <span id="barre-tunnel-txt"></span>
       </button>
@@ -82,17 +82,17 @@
           <button type="button" class="inst-menu-btn" id="btn-instances-menu" aria-expanded="false" aria-haspopup="true" data-t-title="ui.bar.projects_menu_title" title="Switch active project or copy an MCP link">
             <span class="inst-dot" id="inst-active-dot" aria-hidden="true"></span>
             <img class="proj-ico inst-btn-ico" id="inst-active-ico" alt="" width="16" height="16" hidden>
-            <span class="inst-sb-badge" id="inst-active-sb" hidden aria-hidden="true">🛡</span>
+            <span class="inst-sb-badge" id="inst-active-sb" hidden aria-hidden="true"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.4 2.5 3.6v4.1c0 3.4 2.3 5.8 5.5 6.9 3.2-1.1 5.5-3.5 5.5-6.9V3.6L8 1.4z"/></svg></span>
             <span class="inst-single-label" id="inst-single-label"></span>
             <span class="inst-count-pill" id="inst-count-pill" hidden></span>
             <span class="inst-caret" aria-hidden="true">▾</span>
           </button>
-          <button type="button" class="inst-split-copy" id="btn-inst-active-copy" data-action="lien" data-t-title="ui.btn.copy_link" title="Copy MCP link" data-t-aria-label="ui.btn.copy_link" aria-label="Copy MCP link"><span aria-hidden="true">🔗</span></button>
+          <button type="button" class="inst-split-copy" id="btn-inst-active-copy" data-action="lien" data-t-title="ui.btn.copy_link" title="Copy MCP link" data-t-aria-label="ui.btn.copy_link" aria-label="Copy MCP link"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.6 9.4 9.4 6.6M5.4 10.6l-1.3 1.3a2.4 2.4 0 1 1-3.4-3.4l2.1-2.1a2.4 2.4 0 0 1 3.4 0M10.6 5.4l1.3-1.3a2.4 2.4 0 0 1 3.4 3.4l-2.1 2.1a2.4 2.4 0 0 1-3.4 0"/></svg></button>
         </div>
         <div class="inst-menu-pop" id="instances-menu-pop" hidden role="menu"></div>
       </div>
 
-      <button type="button" class="mini-btn btn-palette-top" id="btn-palette" data-t-title="ui.palette.open_title" title="Command palette (Ctrl+K)"><span aria-hidden="true">⌘</span> <kbd>Ctrl+K</kbd></button>
+      <button type="button" class="mini-btn btn-palette-top" id="btn-palette" data-t-title="ui.palette.open_title" title="Command palette (Ctrl+K)"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 5.5h5v5h-5zM5.5 5.5V3.4a1.9 1.9 0 1 0-1.9 1.9h1.9zm5 0V3.4a1.9 1.9 0 1 1 1.9 1.9h-1.9zm-5 5v2.1a1.9 1.9 0 1 1-1.9-1.9h1.9zm5 0v2.1a1.9 1.9 0 1 0 1.9-1.9h-1.9z"/></svg> <kbd>Ctrl+K</kbd></button>
     </div>
   </header>
 
@@ -100,7 +100,7 @@
   <div id="bandeau-updated-ok" class="bandeau-updated-ok" hidden role="status" aria-live="polite">
     <span id="updated-ok-txt"></span>
     <div class="bandeau-actions">
-      <button type="button" class="mini-btn" id="btn-updated-ok-close" aria-label="Close">✕</button>
+      <button type="button" class="mini-btn mini-ico" id="btn-updated-ok-close" data-t-title="ui.studio.close_btn_title" title="Close" aria-label="Close"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg></button>
     </div>
   </div>
   <div id="bandeau-confirm" class="bandeau-confirm" hidden role="alertdialog" aria-live="assertive">
@@ -130,7 +130,7 @@
     </div>
     <div class="embed-mini-right">
       <select id="embed-mini-select" class="select-compact" hidden data-t-aria-label="ui.proj.select_active" aria-label="Active project"></select>
-      <a class="mini-btn mini-ico" id="embed-mini-open" target="_blank" rel="noopener" data-t-title="ui.integrate.open_preview" title="Open full Studio">↗</a>
+      <a class="mini-btn mini-ico" id="embed-mini-open" target="_blank" rel="noopener" data-t-title="ui.integrate.open_preview" title="Open full Studio" aria-label="Open full Studio"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 2H14v4.5M14 2 7.2 8.8M12 9.2V13a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3.8"/></svg></a>
     </div>
   </div>
 
@@ -154,25 +154,62 @@
           <div class="proj-header-primary">
             <button type="button" class="mini-btn" id="btn-reconnect-tailscale" hidden data-t="ui.proj.reconnect_ts" data-t-title="ui.proj.reconnect_ts_title" title="Reconnect Tailscale and refresh all active Funnel routes">↻ Tailscale</button>
             <button type="button" class="mini-btn" id="btn-proj-multi" hidden data-t="ui.proj.open_multi" data-t-title="ui.proj.open_multi_title" title="Open all running projects side by side in Studio (Ctrl+M)">✦ Multi Studio</button>
-            <button type="button" class="mini-btn" id="btn-perm-all" data-action="demarrer-toutes-permanentes" data-t="ui.perm.start_all" hidden>Start all</button>
-            <button type="button" class="mini-btn danger" id="btn-perm-stop-all" data-action="arreter-toutes-permanentes" data-t="ui.perm.stop_all" hidden>Stop all</button>
-            <button type="button" class="mini-btn principal" id="btn-toggle-ajout-projet" aria-expanded="false" aria-controls="carte-ajout-projet" data-t="ui.proj.add_toggle_btn">+ Add project</button>
+            <button type="button" class="mini-btn" id="btn-perm-all" data-action="demarrer-toutes-permanentes" data-t="ui.perm.start_all" data-t-title="ui.proj.start_all_title" title="Start all stopped permanent projects" hidden>Start all</button>
+            <button type="button" class="mini-btn danger" id="btn-perm-stop-all" data-action="arreter-toutes-permanentes" data-t="ui.perm.stop_all" data-t-title="ui.proj.stop_all_title" title="Stop all currently running projects" hidden>Stop all</button>
+            <button type="button" class="mini-btn principal" id="btn-toggle-ajout-projet" aria-expanded="false" aria-controls="carte-ajout-projet" data-t="ui.proj.add_toggle_btn" data-t-title="ui.proj.add_toggle_title" title="Open or close the drawer to add a project folder">+ Add project</button>
           </div>
         </div>
         <div class="proj-toolbar" id="proj-toolbar">
           <input type="search" id="filtre-projets" class="input-compact proj-search" hidden data-t-placeholder="ui.proj.filter_placeholder" placeholder="Filter projects…" autocomplete="off">
           <div class="seg-group" id="filtre-projets-etat" hidden role="group">
-            <button type="button" class="mini-btn seg-btn" data-proj-filtre="tous" aria-pressed="true" data-t="ui.proj.filter_all">All</button>
-            <button type="button" class="mini-btn seg-btn" data-proj-filtre="actifs" aria-pressed="false" data-t="ui.proj.filter_running">Active</button>
-            <button type="button" class="mini-btn seg-btn" data-proj-filtre="arretes" aria-pressed="false" data-t="ui.proj.filter_stopped">Stopped</button>
+            <button type="button" class="mini-btn seg-btn" data-proj-filtre="tous" aria-pressed="true" data-t="ui.proj.filter_all" data-t-title="ui.proj.filter_all_title" title="Show all configured projects">All</button>
+            <button type="button" class="mini-btn seg-btn" data-proj-filtre="actifs" aria-pressed="false" data-t="ui.proj.filter_running" data-t-title="ui.proj.filter_running_title" title="Show only currently running projects">Active</button>
+            <button type="button" class="mini-btn seg-btn" data-proj-filtre="arretes" aria-pressed="false" data-t="ui.proj.filter_stopped" data-t-title="ui.proj.filter_stopped_title" title="Show only stopped projects">Stopped</button>
           </div>
-          <select id="tri-projets" class="select-compact" hidden data-t-aria-label="ui.proj.sort_label" aria-label="Sort projects">
-            <option value="actif" data-t="ui.proj.sort_active">Sort: Active first</option>
-            <option value="nom-asc" data-t="ui.proj.sort_name_asc">Sort: Name A - Z</option>
-            <option value="nom-desc" data-t="ui.proj.sort_name_desc">Sort: Name Z - A</option>
-            <option value="port" data-t="ui.proj.sort_port">Sort: Port</option>
-            <option value="ajout" data-t="ui.proj.sort_added">Sort: Added order</option>
-          </select>
+          <div class="proj-toolbar-right">
+            <select id="tri-projets" class="select-compact" hidden data-t-aria-label="ui.proj.sort_label" data-t-title="ui.proj.sort_title" title="Change the sort order of the project list" aria-label="Sort projects">
+              <option value="manuel" data-t="ui.proj.sort_manual">Sort: Manual order</option>
+              <option value="actif" data-t="ui.proj.sort_active">Sort: Active first</option>
+              <option value="recent" data-t="ui.proj.sort_recent">Sort: Recent activity</option>
+              <option value="nom-asc" data-t="ui.proj.sort_name_asc">Sort: Name A - Z</option>
+              <option value="nom-desc" data-t="ui.proj.sort_name_desc">Sort: Name Z - A</option>
+              <option value="port" data-t="ui.proj.sort_port">Sort: Port</option>
+              <option value="alertes" data-t="ui.proj.sort_alerts">Sort: Errors / alerts first</option>
+              <option value="ajout" data-t="ui.proj.sort_added">Sort: Added order</option>
+            </select>
+            <div class="seg-group proj-view-switch" id="vue-projets" role="group" data-t-aria-label="ui.proj.view_label" aria-label="Projects view">
+              <button type="button" class="mini-btn seg-btn" data-proj-vue="confort" aria-pressed="true" data-t-title="ui.proj.view_comfort_title" title="Comfortable grid (full cards)"><span aria-hidden="true">▦</span> <span data-t="ui.proj.view_comfort">Comfort</span></button>
+              <button type="button" class="mini-btn seg-btn" data-proj-vue="compact" aria-pressed="false" data-t-title="ui.proj.view_compact_title" title="Compact grid (more cards visible)"><span aria-hidden="true">⊞</span> <span data-t="ui.proj.view_compact">Compact</span></button>
+              <button type="button" class="mini-btn seg-btn" data-proj-vue="liste" aria-pressed="false" data-t-title="ui.proj.view_list_title" title="Dense list (one row per project)"><span aria-hidden="true">☰</span> <span data-t="ui.proj.view_list">List</span></button>
+            </div>
+            <select id="cols-projets" class="select-compact proj-cols-select" data-t-aria-label="ui.proj.cols_label" aria-label="Grid columns">
+              <option value="auto" data-t="ui.proj.cols_auto">Cols: Auto</option>
+              <option value="2" data-t="ui.proj.cols_2">2 columns</option>
+              <option value="3" data-t="ui.proj.cols_3">3 columns</option>
+              <option value="4" data-t="ui.proj.cols_4">4 columns</option>
+            </select>
+            <div class="proj-rules-wrap" id="proj-rules-wrap">
+              <button type="button" class="mini-btn proj-rules-btn" id="btn-proj-regles" aria-expanded="false" aria-haspopup="dialog" aria-controls="proj-regles-pop" data-t-title="ui.proj.rules_title" title="Project display rules">
+                <span aria-hidden="true">⚙</span>
+                <span data-t="ui.proj.rules_btn">Display</span>
+                <span class="proj-rules-badge" id="proj-regles-badge" hidden>0</span>
+              </button>
+              <div class="proj-rules-pop" id="proj-regles-pop" hidden role="dialog" data-t-aria-label="ui.proj.rules_title" aria-label="Project display rules">
+                <div class="proj-rules-head" data-t="ui.proj.rules_title">Project display rules</div>
+                <label class="proj-rule-item"><input type="checkbox" id="rule-proj-path" data-proj-rule="showPath" checked><span data-t="ui.proj.rule_path">Show full folder path</span></label>
+                <label class="proj-rule-item"><input type="checkbox" id="rule-proj-url" data-proj-rule="showUrl" checked><span data-t="ui.proj.rule_url">Show tunnel URL preview</span></label>
+                <label class="proj-rule-item"><input type="checkbox" id="rule-proj-metrics" data-proj-rule="showMetrics" checked><span data-t="ui.proj.rule_metrics">Show call / error metrics</span></label>
+                <div class="perm-more-sep" role="separator"></div>
+                <label class="proj-rule-item"><input type="checkbox" id="rule-proj-group" data-proj-rule="groupByState"><span data-t="ui.proj.rule_group">Group active vs stopped</span></label>
+                <label class="proj-rule-item"><input type="checkbox" id="rule-proj-hide-stopped" data-proj-rule="hideStopped"><span data-t="ui.proj.rule_hide_stopped">Hide stopped projects</span></label>
+                <label class="proj-rule-item"><input type="checkbox" id="rule-proj-pins-first" data-proj-rule="pinsFirst" checked><span data-t="ui.proj.rule_pins_first">Pinned favorites always first</span></label>
+                <div class="proj-rules-actions">
+                  <button type="button" class="mini-btn" id="btn-proj-order-reset" hidden data-t="ui.proj.order_reset">Reset manual order</button>
+                  <button type="button" class="mini-btn" id="btn-proj-rules-reset" data-t="ui.proj.rules_reset">Reset display rules</button>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -182,7 +219,7 @@
             <h3 data-t="ui.proj.add_title">Add or launch a folder</h3>
             <p class="aide doux instances-aide" data-t="ui.proj.add_hint">Add a folder to your projects (permanent MCP link …/name/mcp/…) or launch it once without saving it.</p>
           </div>
-          <button type="button" class="mini-btn mini-ico" id="btn-fermer-ajout-projet" aria-label="Close">✕</button>
+          <button type="button" class="mini-btn mini-ico" id="btn-fermer-ajout-projet" data-t-title="ui.studio.close_btn_title" title="Close" aria-label="Close"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg></button>
         </div>
         <div class="perm-form perm-form-inputs">
           <input id="perm-dos" type="text" autocomplete="off" data-t-placeholder="ui.perm.folder_placeholder" placeholder="Project folder path…">
@@ -236,7 +273,7 @@
   <!-- Studio: live AI coding workspace -->
   <section class="panneau" data-panneau="studio" hidden>
     <div class="sans-mcp carte vide-carte">
-      <div class="vide-ico" aria-hidden="true">✦</div>
+      <div class="vide-ico" aria-hidden="true"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.2 9.7 6.3 14.8 8 9.7 9.7 8 14.8 6.3 9.7 1.2 8 6.3 6.3 8 1.2z"/></svg></div>
       <h2 data-t="ui.empty.title">rebound-mcp is stopped</h2>
       <p class="doux" data-t="ui.studio.no_mcp">No active project: start one in the "Projects" tab.</p>
       <div class="vide-quick-wrap" data-vide-quick hidden>
@@ -250,8 +287,8 @@
       <!-- Studio command bar: live status + multi-session filter + pane & camera controls -->
       <div class="studio-topbar">
         <div class="studio-topbar-gauche">
-          <div class="live-statut" id="live-statut">
-            <span class="etoile" aria-hidden="true">✦</span>
+          <div class="live-statut" id="live-statut" data-t-title="ui.studio.status_live_title" title="Real-time agent activity on the active project">
+            <span class="etoile" aria-hidden="true"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.2 9.7 6.3 14.8 8 9.7 9.7 8 14.8 6.3 9.7 1.2 8 6.3 6.3 8 1.2z"/></svg></span>
             <span class="live-agents-dots" id="live-agents-dots" aria-hidden="true"></span>
             <span class="live-texte" id="live-texte" data-t="ui.studio.status_idle">Idle</span>
             <span class="live-chrono" id="live-chrono" hidden></span>
@@ -262,10 +299,11 @@
             <span class="mini-progress-track"><span class="mini-progress-fill" id="live-queue-fill"></span></span>
           </div>
           <div class="live-plan-wrap" id="live-plan-wrap" hidden>
-            <button type="button" class="live-plan-pill" id="live-plan-pill" aria-expanded="false" aria-controls="live-plan-pop">
-              <span class="live-plan-ico" aria-hidden="true">🗺</span>
+            <button type="button" class="live-plan-pill" id="live-plan-pill" aria-expanded="false" aria-controls="live-plan-pop" data-t-title="ui.studio.plan_pill_title" title="View the current session task plan">
+              <span class="live-plan-ico" aria-hidden="true"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3.3 5.8 1.8l4.4 1.5 4.3-1.5v10.9l-4.3 1.5-4.4-1.5-4.3 1.5V3.3zM5.8 1.8v10.9M10.2 3.3v10.9"/></svg></span>
               <span id="live-plan-txt"></span>
               <span class="mini-progress-track"><span class="mini-progress-fill" id="live-plan-fill"></span></span>
+              <span class="live-plan-chev" id="live-plan-chev" aria-hidden="true">▾</span>
             </button>
             <div class="studio-popover live-plan-pop" id="live-plan-pop" hidden></div>
           </div>
@@ -273,8 +311,8 @@
         </div>
 
         <div class="seg-group studio-vue-switch" id="studio-vue-switch" hidden role="group" data-t-aria-label="ui.studio.multi_switch_label" aria-label="Studio view mode">
-          <button type="button" class="mini-btn seg-btn" id="studio-vue-solo" aria-pressed="true" data-t="ui.studio.view_solo">Solo</button>
-          <button type="button" class="mini-btn seg-btn" id="studio-vue-multi" aria-pressed="false">
+          <button type="button" class="mini-btn seg-btn" id="studio-vue-solo" aria-pressed="true" data-t="ui.studio.view_solo" data-t-title="ui.studio.view_solo_title" title="Solo view: code, file tree, terminal, and inspector for the active project">Solo</button>
+          <button type="button" class="mini-btn seg-btn" id="studio-vue-multi" aria-pressed="false" data-t-title="ui.studio.view_multi_title" title="Multi view: monitor all running projects side by side (Ctrl+M)">
             <span data-t="ui.studio.view_multi">Multi</span>
             <span class="multi-count" id="studio-multi-count">0</span>
             <span class="multi-alert-dot" id="studio-multi-dot" hidden aria-hidden="true"></span>
@@ -282,54 +320,21 @@
         </div>
 
         <div class="studio-controles">
-          <div class="studio-multi-controls" id="studio-multi-controls" hidden>
-            <div class="seg-group" role="group" data-t-aria-label="ui.studio.multi_layout_label" aria-label="Grid layout">
-              <button type="button" class="mini-btn seg-btn mini-ico" data-multi-layout="grid" aria-pressed="true" data-t-title="ui.studio.multi_layout_grid_title" data-t-aria-label="ui.studio.multi_layout_grid" title="Smart adaptive grid" aria-label="Auto">
-                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>
-              </button>
-              <button type="button" class="mini-btn seg-btn mini-ico" data-multi-layout="cols" aria-pressed="false" data-t-title="ui.studio.multi_layout_cols_title" data-t-aria-label="ui.studio.multi_layout_cols" title="Side-by-side columns" aria-label="Columns">
-                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2" width="3.2" height="12" rx="0.8"/><rect x="6.4" y="2" width="3.2" height="12" rx="0.8"/><rect x="10.8" y="2" width="3.2" height="12" rx="0.8"/></svg>
-              </button>
-              <button type="button" class="mini-btn seg-btn mini-ico" data-multi-layout="rows" aria-pressed="false" data-t-title="ui.studio.multi_layout_rows_title" data-t-aria-label="ui.studio.multi_layout_rows" title="Stacked rows" aria-label="Rows">
-                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2" width="12" height="3.2" rx="0.8"/><rect x="2" y="6.4" width="12" height="3.2" rx="0.8"/><rect x="2" y="10.8" width="12" height="3.2" rx="0.8"/></svg>
-              </button>
-            </div>
-            <div class="seg-group multi-cols-picker" id="multi-cols-picker" role="group">
-              <button type="button" class="mini-btn seg-btn" data-multi-cols="auto" aria-pressed="true" data-t="ui.studio.multi_cols_auto">Auto</button>
-              <button type="button" class="mini-btn seg-btn" data-multi-cols="1" aria-pressed="false">1</button>
-              <button type="button" class="mini-btn seg-btn" data-multi-cols="2" aria-pressed="false">2</button>
-              <button type="button" class="mini-btn seg-btn" data-multi-cols="3" aria-pressed="false">3</button>
-              <button type="button" class="mini-btn seg-btn" data-multi-cols="4" aria-pressed="false">4</button>
-            </div>
-            <button type="button" class="btn-toggle" id="studio-multi-actifs" aria-pressed="false" data-t="ui.studio.multi_only_active" data-t-title="ui.studio.multi_only_active_title" title="Show only projects with live activity">Active</button>
-            <button type="button" class="mini-btn" id="studio-multi-reset" hidden data-t="ui.studio.multi_reset_layout" data-t-title="ui.studio.multi_reset_layout_title" title="Reset cell order and columns">↺ Layout</button>
-          </div>
-
-          <div class="rec-hud" id="rec-hud" hidden>
-            <span class="rec-pill" id="rec-pill">
-              <span class="rec-dot"></span>
-              <span id="rec-chrono">00:00</span>
-              <small id="rec-taille">0.0 MB</small>
-            </span>
-            <button type="button" id="filmer-pause" hidden data-t="ui.studio.pause_record">Pause</button>
-            <button type="button" id="filmer-stop" class="danger" data-t="ui.studio.stop_record">Stop</button>
-          </div>
-
           <button type="button" class="btn-toggle studio-seance-btn" id="studio-seance-btn" aria-expanded="false" aria-controls="studio-seance-drawer" data-t-title="ui.studio.session_drawer_title" title="Live permissions, session KPIs &amp; running jobs">
-            <span aria-hidden="true">⚡</span>
-            <span data-t="ui.studio.session_btn">Controls</span>
+            <svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.1 1.4 2.6 9h4.6l-.3 5.6L13.4 7H8.8l.3-5.6z"/></svg>
+            <span class="studio-btn-label" data-t="ui.studio.session_btn">Controls</span>
             <span class="seance-btn-dot" id="studio-seance-dot" hidden aria-hidden="true"></span>
           </button>
 
           <div class="studio-menu-wrap">
-            <button type="button" class="btn-toggle" id="studio-menu-btn" aria-expanded="false" aria-haspopup="true" data-t="ui.studio.display_btn" data-t-title="ui.studio.display_menu" title="Display &amp; camera">⚙ Display</button>
+            <button type="button" class="btn-toggle studio-display-btn" id="studio-menu-btn" aria-expanded="false" aria-haspopup="true" data-t-title="ui.studio.display_menu" title="Display &amp; camera"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.4"/><path d="M8 1.4v1.5M8 13.1v1.5M1.4 8h1.5M13.1 8h1.5M3.3 3.3l1.1 1.1M11.6 11.6l1.1 1.1M12.7 3.3l-1.1 1.1M4.4 11.6l-1.1 1.1"/></svg><span class="studio-btn-label" data-t="ui.studio.display_btn">Display</span></button>
             <div class="studio-popover" id="studio-menu-pop" hidden>
               <div class="pop-row pop-row-col pop-row-panes">
                 <span data-t="ui.studio.panes_label">Panes</span>
                 <div class="pane-toggles" role="group">
-                  <button type="button" class="mini-btn btn-toggle" id="toggle-arbre" aria-pressed="true" data-t="ui.studio.toggle_tree" title="Ctrl+B">Files</button>
-                  <button type="button" class="mini-btn btn-toggle" id="toggle-terminal" aria-pressed="true" data-t="ui.studio.toggle_terminal" title="Ctrl+J">Terminal</button>
-                  <button type="button" class="mini-btn btn-toggle" id="toggle-fil" aria-pressed="true" data-t="ui.studio.toggle_inspector">Inspector</button>
+                  <button type="button" class="mini-btn btn-toggle" id="toggle-arbre" aria-pressed="true" data-t="ui.studio.toggle_tree" data-t-title="ui.studio.toggle_tree_title" title="Show or hide the file tree (Ctrl+B)">Files</button>
+                  <button type="button" class="mini-btn btn-toggle" id="toggle-terminal" aria-pressed="true" data-t="ui.studio.toggle_terminal" data-t-title="ui.studio.toggle_terminal_title" title="Show or hide the terminal (Ctrl+J)">Terminal</button>
+                  <button type="button" class="mini-btn btn-toggle" id="toggle-fil" aria-pressed="true" data-t="ui.studio.toggle_inspector" data-t-title="ui.studio.toggle_inspector_title" title="Show or hide the right Inspector pane">Inspector</button>
                 </div>
               </div>
               <label class="pop-row pop-check" id="pop-row-ide-mode">
@@ -379,14 +384,29 @@
                   <button type="button" class="mini-btn seg-btn" data-ratio="9:16" aria-pressed="false">9:16</button>
                 </div>
               </div>
-              <div class="pop-row">
-                <span data-t="ui.studio.record_label">Video recording</span>
-                <button type="button" class="mini-btn" id="filmer" data-t="ui.studio.record" data-t-title="ui.studio.record_title" title="Record Studio as video">Record</button>
-              </div>
               <button type="button" class="mini-btn pop-reset-btn" id="studio-reset-panes" data-t="ui.studio.reset_panes">Reset panes</button>
             </div>
           </div>
         </div>
+      </div>
+
+      <!-- Contextual Multi-project controls bar (below anchored topbar so Solo/Multi/Controls/Display never shift) -->
+      <div class="studio-multi-controls studio-multi-bar" id="studio-multi-controls" hidden>
+        <div class="seg-group" role="group" data-t-aria-label="ui.studio.multi_layout_label" aria-label="Grid layout">
+          <button type="button" class="mini-btn seg-btn mini-ico" data-multi-layout="grid" aria-pressed="true" data-t-title="ui.studio.multi_layout_grid_title" data-t-aria-label="ui.studio.multi_layout_grid" title="Smart adaptive grid" aria-label="Auto"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="5.4" height="5.4" rx="1.1"/><rect x="9.1" y="1.5" width="5.4" height="5.4" rx="1.1"/><rect x="1.5" y="9.1" width="5.4" height="5.4" rx="1.1"/><rect x="9.1" y="9.1" width="5.4" height="5.4" rx="1.1"/></svg></button>
+          <button type="button" class="mini-btn seg-btn mini-ico" data-multi-layout="cols" aria-pressed="false" data-t-title="ui.studio.multi_layout_cols_title" data-t-aria-label="ui.studio.multi_layout_cols" title="Side-by-side columns" aria-label="Columns"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="3.5" height="13" rx="0.9"/><rect x="6.25" y="1.5" width="3.5" height="13" rx="0.9"/><rect x="11" y="1.5" width="3.5" height="13" rx="0.9"/></svg></button>
+          <button type="button" class="mini-btn seg-btn mini-ico" data-multi-layout="rows" aria-pressed="false" data-t-title="ui.studio.multi_layout_rows_title" data-t-aria-label="ui.studio.multi_layout_rows" title="Stacked rows" aria-label="Rows"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="3.5" rx="0.9"/><rect x="1.5" y="6.25" width="13" height="3.5" rx="0.9"/><rect x="1.5" y="11" width="13" height="3.5" rx="0.9"/></svg></button>
+        </div>
+        <div class="seg-group multi-cols-picker" id="multi-cols-picker" role="group">
+          <button type="button" class="mini-btn seg-btn" data-multi-cols="auto" aria-pressed="true" data-t="ui.studio.multi_cols_auto" data-t-title="ui.studio.multi_cols_auto_title" title="Automatic column count based on window width">Auto</button>
+          <button type="button" class="mini-btn seg-btn" data-multi-cols="1" aria-pressed="false" data-t-title="ui.studio.multi_cols_1_title" title="Force 1 column in the Multi grid">1</button>
+          <button type="button" class="mini-btn seg-btn" data-multi-cols="2" aria-pressed="false" data-t-title="ui.studio.multi_cols_2_title" title="Force 2 columns in the Multi grid">2</button>
+          <button type="button" class="mini-btn seg-btn" data-multi-cols="3" aria-pressed="false" data-t-title="ui.studio.multi_cols_3_title" title="Force 3 columns in the Multi grid">3</button>
+          <button type="button" class="mini-btn seg-btn" data-multi-cols="4" aria-pressed="false" data-t-title="ui.studio.multi_cols_4_title" title="Force 4 columns in the Multi grid">4</button>
+        </div>
+        <button type="button" class="btn-toggle" id="studio-multi-actifs" aria-pressed="false" data-t="ui.studio.multi_only_active" data-t-title="ui.studio.multi_only_active_title" title="Show only projects with live activity">Active</button>
+        <input type="search" class="studio-multi-filter" id="studio-multi-filter" autocomplete="off" data-t-placeholder="ui.studio.multi_filter_placeholder" data-t-title="ui.studio.multi_filter_title" placeholder="Filter tiles…" title="Filter visible projects by name or port">
+        <button type="button" class="mini-btn" id="studio-multi-reset" hidden data-t-title="ui.studio.multi_reset_layout_title" title="Reset cell order and columns"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 6.8A6 6 0 1 1 3.7 12M2.2 2.4v4.4h4.4"/></svg><span data-t="ui.studio.multi_reset_layout">Layout</span></button>
       </div>
 
       <!-- Multi-session live roster strip (shown automatically whenever 2+ sessions share this project) -->
@@ -426,7 +446,7 @@
         <div class="studio-map-trail">
           <span class="map-crossing-pill" id="studio-map-crossing" hidden data-t="ui.studio.zone_crossing">Outside project</span>
           <span class="map-target" id="studio-map-target"></span>
-          <button type="button" class="mini-btn mini-ico" id="studio-map-close" data-t-title="ui.studio.map_toggle_title" title="Show or hide the spatial zone minimap">×</button>
+          <button type="button" class="mini-btn mini-ico" id="studio-map-close" data-t-title="ui.studio.map_toggle_title" title="Show or hide the spatial zone minimap" aria-label="Close"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg></button>
         </div>
       </div>
 
@@ -446,18 +466,18 @@
             <div class="onglet onglet-arbre">
               <input type="search" id="filtre-arbre" data-t-placeholder="ui.studio.filter_files" placeholder="Filter files..." autocomplete="off">
               <div class="seg-group" role="group">
-                <button type="button" class="mini-btn seg-btn" id="arbre-tous" aria-pressed="true" data-t="ui.studio.tree_all">All</button>
+                <button type="button" class="mini-btn seg-btn" id="arbre-tous" aria-pressed="true" data-t="ui.studio.tree_all" data-t-title="ui.studio.tree_all_title" title="Show all files in the project">All</button>
                 <button type="button" class="mini-btn seg-btn" id="arbre-modifies" aria-pressed="false" data-t="ui.studio.only_touched" data-t-title="ui.studio.only_touched_title" title="Show only files touched in this session">Modified</button>
               </div>
             </div>
             <div class="arbre-meta">
               <span class="compte-pill" id="arbre-compte"></span>
               <div class="mini-actions">
-                <button type="button" class="mini-btn mini-ico ide-only" id="ide-new-file" hidden data-t-title="ui.studio.ide_new_file_title" title="New file in project">+📄</button>
-                <button type="button" class="mini-btn mini-ico ide-only" id="ide-rename-file" hidden disabled data-t-title="ui.studio.ide_rename_title" title="Rename active file">✎</button>
-                <button type="button" class="mini-btn mini-ico ide-only danger" id="ide-delete-file" hidden disabled data-t-title="ui.studio.ide_delete_title" title="Delete active file">🗑</button>
-                <button type="button" class="mini-btn mini-ico" id="arbre-deplier" data-t-title="ui.studio.expand_all" title="Expand all">+</button>
-                <button type="button" class="mini-btn mini-ico" id="arbre-replier" data-t-title="ui.studio.collapse_all" title="Collapse all">-</button>
+                <button type="button" class="mini-btn mini-ico ide-only" id="ide-new-file" hidden data-t-title="ui.studio.ide_new_file_title" title="New file in project" aria-label="New file in project"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.8h6.4L13 5.4v8.8H3V1.8zM9.4 1.8v3.6H13M8 7.6v4.4M5.8 9.8h4.4"/></svg></button>
+                <button type="button" class="mini-btn mini-ico ide-only" id="ide-rename-file" hidden disabled data-t-title="ui.studio.ide_rename_title" title="Rename active file" aria-label="Rename active file"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 13.8h2.6l8.3-8.3-2.6-2.6-8.3 8.3v2.6zM9.2 4.2l2.6 2.6"/></svg></button>
+                <button type="button" class="mini-btn mini-ico ide-only danger" id="ide-delete-file" hidden disabled data-t-title="ui.studio.ide_delete_title" title="Delete active file" aria-label="Delete active file"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 4h11.6M5.8 4V2.3h4.4V4M3.8 4l.8 10.2h6.8L12.2 4M6.6 6.8v4.8M9.4 6.8v4.8"/></svg></button>
+                <button type="button" class="mini-btn mini-ico" id="arbre-deplier" data-t-title="ui.studio.expand_all" title="Expand all" aria-label="Expand all"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.4v11.2M2.4 8h11.2"/></svg></button>
+                <button type="button" class="mini-btn mini-ico" id="arbre-replier" data-t-title="ui.studio.collapse_all" title="Collapse all" aria-label="Collapse all"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.4 8h11.2"/></svg></button>
               </div>
             </div>
             <div class="arbre" id="arbre" data-t-aria-label="ui.studio.tree_label" aria-label="Project files"></div>
@@ -477,22 +497,22 @@
               </div>
               <div class="mini-actions ed-outils">
                 <div class="seg-group" role="group">
-                  <button type="button" class="mini-btn seg-btn" id="mode-diff" aria-pressed="true" data-t="ui.studio.view_diff">Diff</button>
-                  <button type="button" class="mini-btn seg-btn" id="mode-code" aria-pressed="false" data-t="ui.studio.view_code">Code</button>
+                  <button type="button" class="mini-btn seg-btn" id="mode-diff" aria-pressed="true" data-t="ui.studio.view_diff" data-t-title="ui.studio.view_diff_title" title="Diff view: highlight added and removed lines">Diff</button>
+                  <button type="button" class="mini-btn seg-btn" id="mode-code" aria-pressed="false" data-t="ui.studio.view_code" data-t-title="ui.studio.view_code_title" title="Code view: show the full file with syntax highlighting">Code</button>
                 </div>
                 <button type="button" class="mini-btn ide-only" id="ide-switch-edit" hidden data-t="ui.studio.ide_edit_btn" data-t-title="ui.studio.ide_edit_title" title="Switch to Code view to edit this file">✎ Edit</button>
                 <button type="button" class="mini-btn principal ide-only" id="ide-save-btn" hidden disabled data-t="ui.studio.ide_save" data-t-title="ui.studio.ide_save_title" title="Save file (Ctrl+S)">Save</button>
-                <button type="button" class="mini-btn mini-ico ide-only" id="ide-revert-btn" hidden data-t-title="ui.studio.ide_revert_title" title="Discard unsaved local edits">↺</button>
+                <button type="button" class="mini-btn mini-ico ide-only" id="ide-revert-btn" hidden data-t-title="ui.studio.ide_revert_title" title="Discard unsaved local edits" aria-label="Discard unsaved local edits"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 6.8A6 6 0 1 1 3.7 12M2.2 2.4v4.4h4.4"/></svg></button>
                 <div class="ui-more-wrap" data-more-scope="solo-ed">
-                  <button type="button" class="mini-btn mini-ico ui-more-btn" aria-expanded="false" aria-haspopup="true" data-t-title="ui.studio.more_actions" title="More actions">⋯</button>
+                  <button type="button" class="mini-btn mini-ico ui-more-btn" aria-expanded="false" aria-haspopup="true" data-t-title="ui.studio.more_actions" title="More actions" aria-label="More actions"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.2" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="12.8" cy="8" r="1.2" fill="currentColor" stroke="none"/></svg></button>
                   <div class="ui-more-menu">
-                    <button type="button" class="mini-btn mini-ico" id="ed-prev-hunk" disabled data-t-title="ui.studio.prev_change" title="Previous change">↑</button>
-                    <button type="button" class="mini-btn mini-ico" id="ed-next-hunk" disabled data-t-title="ui.studio.next_change" title="Next change">↓</button>
-                    <button type="button" class="mini-btn mini-ico" id="ed-chercher" data-t-title="ui.studio.find_title" title="Find in file (Ctrl+F)">🔎</button>
+                    <button type="button" class="mini-btn mini-ico" id="ed-prev-hunk" disabled data-t-title="ui.studio.prev_change" title="Previous change" aria-label="Previous change"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13.4V2.6M3.6 7 8 2.6 12.4 7"/></svg></button>
+                    <button type="button" class="mini-btn mini-ico" id="ed-next-hunk" disabled data-t-title="ui.studio.next_change" title="Next change" aria-label="Next change"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.6v10.8M3.6 9 8 13.4 12.4 9"/></svg></button>
+                    <button type="button" class="mini-btn mini-ico" id="ed-chercher" data-t-title="ui.studio.find_title" title="Find in file (Ctrl+F)" aria-label="Find in file"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.8"/><path d="M10.7 10.7 14.3 14.3"/></svg></button>
                     <button type="button" class="mini-btn" id="ed-annuler" hidden data-t="ui.studio.undo_file" data-t-title="ui.studio.undo_file_title" title="Undo this file change">↩ Undo</button>
-                    <button type="button" class="mini-btn mini-ico" id="ed-copier-chemin" disabled data-t-title="ui.studio.copy_path_title" title="Copy file path">📋</button>
-                    <button type="button" class="mini-btn mini-ico" id="ed-ouvrir-os" disabled data-t-title="ui.studio.open_in_editor_title" title="Open in system editor">↗</button>
-                    <button type="button" class="mini-btn" id="ed-copier" data-t="ui.studio.copy_code" disabled>Copy</button>
+                    <button type="button" class="mini-btn mini-ico" id="ed-copier-chemin" disabled data-t-title="ui.studio.copy_path_title" title="Copy file path" aria-label="Copy file path"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.2" y="5.2" width="9" height="9" rx="1.4"/><path d="M10.8 5.2V3.2A1.4 1.4 0 0 0 9.4 1.8H3.2A1.4 1.4 0 0 0 1.8 3.2v6.2a1.4 1.4 0 0 0 1.4 1.4h2"/></svg></button>
+                    <button type="button" class="mini-btn mini-ico" id="ed-ouvrir-os" disabled data-t-title="ui.studio.open_in_editor_title" title="Open in system editor" aria-label="Open in system editor"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 2H14v4.5M14 2 7.2 8.8M12 9.2V13a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3.8"/></svg></button>
+                    <button type="button" class="mini-btn" id="ed-copier" data-t="ui.studio.copy_code" data-t-title="ui.studio.copy_code_title" title="Copy the displayed file content" disabled>Copy</button>
                   </div>
                 </div>
                 <button type="button" class="mini-btn btn-suivre" id="ed-suivre" aria-pressed="true" data-t="ui.studio.follow_live" data-t-title="ui.studio.follow_live_title" title="Follow live">Follow</button>
@@ -501,22 +521,22 @@
             <div class="ed-recherche" id="ed-recherche" hidden>
               <input type="search" id="ed-recherche-input" data-t-placeholder="ui.studio.find_placeholder" placeholder="Find in file..." autocomplete="off">
               <span class="doux ed-recherche-compte" id="ed-recherche-compte">0/0</span>
-              <button type="button" class="mini-btn mini-ico" id="ed-recherche-prev" title="Previous">↑</button>
-              <button type="button" class="mini-btn mini-ico" id="ed-recherche-next" title="Next">↓</button>
-              <button type="button" class="mini-btn mini-ico" id="ed-recherche-fermer" title="Close (Esc)">✕</button>
+              <button type="button" class="mini-btn mini-ico" id="ed-recherche-prev" data-t-title="ui.studio.find_prev_title" title="Previous match (Shift+Enter)" aria-label="Previous"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13.4V2.6M3.6 7 8 2.6 12.4 7"/></svg></button>
+              <button type="button" class="mini-btn mini-ico" id="ed-recherche-next" data-t-title="ui.studio.find_next_title" title="Next match (Enter)" aria-label="Next"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.6v10.8M3.6 9 8 13.4 12.4 9"/></svg></button>
+              <button type="button" class="mini-btn mini-ico" id="ed-recherche-fermer" data-t-title="ui.studio.find_close_title" title="Close search (Esc)" aria-label="Close"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg></button>
             </div>
             <div class="ide-conflict-bar" id="ide-conflict-bar" hidden role="alert">
               <span class="ide-conflict-txt" id="ide-conflict-txt" data-t="ui.studio.ide_conflict_msg">This file changed on disk since you opened it (by an agent or external tool).</span>
               <div class="mini-actions">
                 <button type="button" class="mini-btn" id="ide-conflict-reload" data-t="ui.studio.ide_conflict_reload">Reload from disk</button>
                 <button type="button" class="mini-btn danger" id="ide-conflict-overwrite" data-t="ui.studio.ide_conflict_overwrite">Overwrite anyway</button>
-                <button type="button" class="mini-btn mini-ico" id="ide-conflict-close" title="Close">✕</button>
+                <button type="button" class="mini-btn mini-ico" id="ide-conflict-close" data-t-title="ui.studio.close_btn_title" title="Close" aria-label="Close"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg></button>
               </div>
             </div>
             <div class="editeur-corps">
               <div class="editeur" id="editeur">
                 <div class="ed-vide" id="ed-vide">
-                  <div class="ed-vide-ico" aria-hidden="true">✦</div>
+                  <div class="ed-vide-ico" aria-hidden="true"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.2 9.7 6.3 14.8 8 9.7 9.7 8 14.8 6.3 9.7 1.2 8 6.3 6.3 8 1.2z"/></svg></div>
                   <p class="doux" data-t="ui.studio.editor_empty_hint">When the agent reads, creates, or edits a file, changes will stream live here with tabbed session history.</p>
                   <div class="ed-vide-stats">
                     <div class="mini-stat"><strong id="stat-fichiers">0</strong><span data-t="ui.studio.stat_files">Files</span></div>
@@ -567,27 +587,37 @@
 
             <div class="insp-panneau" data-insp-panneau="apercu" hidden>
               <div class="apercu-modes" id="apercu-modes" role="tablist">
-                <button type="button" class="mini-btn seg-btn" data-apercu-mode="auto" aria-pressed="true" data-t="ui.studio.preview_mode_auto">Auto</button>
-                <button type="button" class="mini-btn seg-btn" data-apercu-mode="capture" aria-pressed="false" data-t="ui.studio.preview_mode_capture">Capture</button>
-                <button type="button" class="mini-btn seg-btn" data-apercu-mode="server" aria-pressed="false" data-t="ui.studio.preview_mode_server">Server</button>
-                <button type="button" class="mini-btn seg-btn" data-apercu-mode="file" aria-pressed="false" data-t="ui.studio.preview_mode_file">File</button>
-                <button type="button" class="mini-btn seg-btn" data-apercu-mode="html" aria-pressed="false" data-t="ui.studio.preview_mode_html">HTML</button>
+                <button type="button" class="mini-btn seg-btn" data-apercu-mode="auto" aria-pressed="true" data-t="ui.studio.preview_mode_auto" data-t-title="ui.studio.preview_mode_auto_title" title="Automatically select the best available preview">Auto</button>
+                <button type="button" class="mini-btn seg-btn" data-apercu-mode="capture" aria-pressed="false" data-t="ui.studio.preview_mode_capture" data-t-title="ui.studio.preview_mode_capture_title" title="Show virtual mouse screenshots">Capture</button>
+                <button type="button" class="mini-btn seg-btn" data-apercu-mode="server" aria-pressed="false" data-t="ui.studio.preview_mode_server" data-t-title="ui.studio.preview_mode_server_title" title="Show detected local dev server">Server</button>
+                <button type="button" class="mini-btn seg-btn" data-apercu-mode="file" aria-pressed="false" data-t="ui.studio.preview_mode_file" data-t-title="ui.studio.preview_mode_file_title" title="Show rich preview of the active file">File</button>
+                <button type="button" class="mini-btn seg-btn" data-apercu-mode="html" aria-pressed="false" data-t="ui.studio.preview_mode_html" data-t-title="ui.studio.preview_mode_html_title" title="Show the project HTML page in the preview">HTML</button>
               </div>
               <div class="apercu-barre">
                 <span class="apercu-nom doux" id="apercu-nom" data-t="ui.studio.preview">Preview</span>
                 <span class="apercu-statut" id="apercu-statut" hidden></span>
                 <div class="mini-actions">
                   <div class="seg-group" id="apercu-vp-group" role="group">
-                    <button type="button" class="mini-btn seg-btn mini-ico" data-vp="desktop" aria-pressed="true" data-t-title="ui.studio.viewport_desktop" title="Desktop">🖥</button>
-                    <button type="button" class="mini-btn seg-btn mini-ico" data-vp="tablet" aria-pressed="false" data-t-title="ui.studio.viewport_tablet" title="Tablet">▭</button>
-                    <button type="button" class="mini-btn seg-btn mini-ico" data-vp="mobile" aria-pressed="false" data-t-title="ui.studio.viewport_mobile" title="Mobile">▯</button>
+                    <button type="button" class="mini-btn seg-btn mini-ico" data-vp="desktop" aria-pressed="true" data-t-title="ui.studio.viewport_desktop" title="Desktop" aria-label="Desktop"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.2" width="13" height="8.8" rx="1.2"/><path d="M5.2 13.8h5.6M8 11v2.8"/></svg></button>
+                    <button type="button" class="mini-btn seg-btn mini-ico" data-vp="tablet" aria-pressed="false" data-t-title="ui.studio.viewport_tablet" title="Tablet" aria-label="Tablet"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.6" y="1.5" width="10.8" height="13" rx="1.4"/><path d="M7.2 12.3h1.6"/></svg></button>
+                    <button type="button" class="mini-btn seg-btn mini-ico" data-vp="mobile" aria-pressed="false" data-t-title="ui.studio.viewport_mobile" title="Mobile" aria-label="Mobile"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="4.2" y="1.5" width="7.6" height="13" rx="1.4"/><path d="M7.2 12.3h1.6"/></svg></button>
                   </div>
-                  <button type="button" class="mini-btn mini-ico" id="apercu-recharger" data-t-title="ui.studio.reload_preview" title="Reload preview">↻</button>
-                  <a class="mini-btn mini-ico" id="apercu-ouvrir" target="_blank" rel="noopener" hidden data-t-title="ui.studio.open_preview" title="Open in new tab">↗</a>
+                  <button type="button" class="mini-btn mini-ico" id="apercu-recharger" data-t-title="ui.studio.reload_preview" title="Reload preview" aria-label="Reload preview"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.8 6.8A6 6 0 1 0 12.3 12M13.8 2.4v4.4H9.4"/></svg></button>
+                  <a class="mini-btn mini-ico" id="apercu-ouvrir" target="_blank" rel="noopener" hidden data-t-title="ui.studio.open_preview" title="Open in new tab" aria-label="Open in new tab"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 2H14v4.5M14 2 7.2 8.8M12 9.2V13a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3.8"/></svg></a>
                 </div>
               </div>
               <div class="apercu-corps" id="apercu-corps">
-                <p class="doux apercu-vide" id="apercu-vide" data-t="ui.studio.preview_empty_adaptive">No active capture, local server, renderable file, or HTML page yet.</p>
+                <div class="apercu-vide apercu-radar" id="apercu-vide">
+                  <div class="apercu-radar-head">
+                    <span class="apercu-radar-pulse" aria-hidden="true"></span>
+                    <strong data-t="ui.studio.radar_title">Exploration radar</strong>
+                    <button type="button" class="mini-btn" id="apercu-radar-activite" data-t="ui.studio.radar_open_activity">Open Activity</button>
+                  </div>
+                  <div class="apercu-radar-live" id="apercu-radar-live">
+                    <span class="doux" data-t="ui.studio.radar_idle">Waiting for activity — preview switches automatically as soon as an HTML page, capture, or local dev server appears.</span>
+                  </div>
+                  <div class="apercu-radar-files" id="apercu-radar-files" hidden></div>
+                </div>
                 <div class="apercu-capture-wrap" id="apercu-capture-wrap" hidden>
                   <div class="apercu-capture-stage" id="apercu-capture-stage">
                     <img class="apercu-capture-img" id="apercu-capture-img" alt="">
@@ -603,8 +633,8 @@
             <div class="insp-panneau" data-insp-panneau="activite">
               <div class="insp-subbar">
                 <div class="seg-group" role="group">
-                  <button type="button" class="mini-btn seg-btn" id="activite-vue-fil" aria-pressed="true" data-t="ui.studio.activity_feed">Feed</button>
-                  <button type="button" class="mini-btn seg-btn" id="activite-vue-appels" aria-pressed="false">
+                  <button type="button" class="mini-btn seg-btn" id="activite-vue-fil" aria-pressed="true" data-t="ui.studio.activity_feed" data-t-title="ui.studio.activity_feed_title" title="Chronological feed grouped by agent turn">Feed</button>
+                  <button type="button" class="mini-btn seg-btn" id="activite-vue-appels" aria-pressed="false" data-t-title="ui.studio.activity_calls_title" title="Detailed filterable log of all MCP tool calls">
                     <span data-t="ui.studio.activity_calls">Calls</span>
                     <span class="compte-pill" id="appels-compte">0</span>
                   </button>
@@ -614,10 +644,10 @@
               <div class="seance-bloc-appels insp-appels-wrap" id="bloc-seance-appels" hidden>
                 <div class="filtre-appels-barre">
                   <div class="seg-group" role="group">
-                    <button type="button" class="mini-btn seg-btn" id="appels-tous" aria-pressed="true" data-t="ui.session.filter_all">All</button>
-                    <button type="button" class="mini-btn seg-btn" id="appels-erreurs" aria-pressed="false" data-t="ui.session.filter_errors">Errors</button>
-                    <button type="button" class="mini-btn seg-btn" id="appels-lecture" aria-pressed="false" data-t="ui.session.filter_read">Read</button>
-                    <button type="button" class="mini-btn seg-btn" id="appels-ecriture" aria-pressed="false" data-t="ui.session.filter_write">Write</button>
+                    <button type="button" class="mini-btn seg-btn" id="appels-tous" aria-pressed="true" data-t="ui.session.filter_all" data-t-title="ui.session.filter_all_title" title="Show all MCP tool calls">All</button>
+                    <button type="button" class="mini-btn seg-btn" id="appels-erreurs" aria-pressed="false" data-t="ui.session.filter_errors" data-t-title="ui.session.filter_errors_title" title="Filter failed tool calls only">Errors</button>
+                    <button type="button" class="mini-btn seg-btn" id="appels-lecture" aria-pressed="false" data-t="ui.session.filter_read" data-t-title="ui.session.filter_read_title" title="Filter read-only operations">Read</button>
+                    <button type="button" class="mini-btn seg-btn" id="appels-ecriture" aria-pressed="false" data-t="ui.session.filter_write" data-t-title="ui.session.filter_write_title" title="Filter file edits and commands">Write</button>
                   </div>
                   <div class="filtre-appels-row2">
                     <input type="search" id="filtre-appels" class="input-compact" data-t-placeholder="ui.session.filter_placeholder" placeholder="Tool or path..." autocomplete="off">
@@ -651,8 +681,8 @@
             <div class="mini-actions">
               <input type="search" id="filtre-terminal" class="input-compact term-filter-input" data-t-placeholder="ui.studio.term_filter_ph" placeholder="Filter output…" autocomplete="off">
               <button type="button" class="mini-btn btn-toggle" id="term-erreurs" aria-pressed="false" data-t="ui.studio.term_only_err" data-t-title="ui.studio.term_only_err_title" title="Show failed commands only">Errors</button>
-              <button type="button" class="mini-btn" id="copier-terminal" data-t="ui.studio.copy_terminal">Copy</button>
-              <button type="button" class="mini-btn" id="vider-terminal" data-t="ui.studio.clear_terminal">Clear</button>
+              <button type="button" class="mini-btn" id="copier-terminal" data-t="ui.studio.copy_terminal" data-t-title="ui.studio.copy_terminal_title" title="Copy all terminal output">Copy</button>
+              <button type="button" class="mini-btn" id="vider-terminal" data-t="ui.studio.clear_terminal" data-t-title="ui.studio.clear_terminal_title" title="Clear the local terminal display">Clear</button>
             </div>
           </div>
           <div class="terminal" id="terminal" data-t-aria-label="ui.studio.terminal_label" aria-label="Agent commands"></div>
@@ -663,18 +693,41 @@
             <button type="button" class="mini-btn danger" id="ide-term-stop" hidden data-t="ui.studio.ide_term_stop">Stop</button>
           </form>
         </div>
-        <!-- Session Timeline / Replay Scrubber -->
-        <div class="studio-timeline" id="studio-timeline" hidden>
-          <button type="button" class="mini-btn mini-ico" id="tl-prev" title="Previous step">◀</button>
-          <input type="range" id="tl-range" min="0" max="0" value="0" aria-label="Session timeline">
-          <button type="button" class="mini-btn mini-ico" id="tl-next" title="Next step">▶</button>
-          <span class="tl-info" id="tl-info"></span>
-          <button type="button" class="mini-btn tl-live" id="tl-live" aria-pressed="true" data-t="ui.studio.timeline_live">● Live</button>
-        </div>
       </div>
 
       <!-- Multi-project live Studio grid -->
       <div class="studio-multi-grid" id="studio-multi-grid" hidden aria-live="polite"></div>
+
+      <!-- Studio Bottom Bar: Session Timeline / Auto-Replay + Direct Video Recording -->
+      <div class="studio-timeline" id="studio-timeline" data-mode="live">
+        <div class="tl-scrub-group" id="tl-scrub-group">
+          <button type="button" class="mini-btn mini-ico tl-play" id="tl-play" aria-pressed="false" disabled data-t-title="ui.studio.timeline_play_title" title="Auto-replay from the selected step" aria-label="Auto-replay">▶</button>
+          <button type="button" class="mini-btn mini-ico" id="tl-prev" disabled data-t-title="ui.studio.timeline_prev_title" title="Previous step in session timeline" aria-label="Previous step"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.4 2.6 5 8l5.4 5.4"/></svg></button>
+          <input type="range" id="tl-range" min="0" max="0" value="0" disabled aria-label="Session timeline">
+          <button type="button" class="mini-btn mini-ico" id="tl-next" disabled data-t-title="ui.studio.timeline_next_title" title="Next step in session timeline" aria-label="Next step"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.6 2.6 11 8l-5.4 5.4"/></svg></button>
+          <select id="tl-speed" class="select-compact tl-speed" disabled data-t-title="ui.studio.timeline_speed_title" data-t-aria-label="ui.studio.timeline_speed_title" title="Auto-replay speed" aria-label="Auto-replay speed">
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1x</option>
+            <option value="2">2x</option>
+            <option value="4">4x</option>
+          </select>
+          <span class="tl-info" id="tl-info" data-t="ui.studio.timeline_idle">No steps yet</span>
+          <button type="button" class="mini-btn tl-live" id="tl-live" aria-pressed="true" data-t="ui.studio.timeline_live" data-t-title="ui.studio.timeline_live_title" title="Jump back to live stream">● Live</button>
+        </div>
+        <div class="tl-rec-group" id="tl-rec-group">
+          <div class="rec-hud" id="rec-hud" hidden>
+            <span class="rec-pill" id="rec-pill">
+              <span class="rec-dot"></span>
+              <span class="rec-badge">REC</span>
+              <span id="rec-chrono">00:00</span>
+              <small id="rec-taille">0.0 MB</small>
+            </span>
+            <button type="button" class="mini-btn" id="filmer-pause" hidden data-t="ui.studio.pause_record" data-t-title="ui.studio.pause_record_title" title="Pause video recording">Pause</button>
+            <button type="button" class="mini-btn danger" id="filmer-stop" data-t="ui.studio.stop_record" data-t-title="ui.studio.stop_record_title" title="Stop recording and open preview">Stop</button>
+          </div>
+          <button type="button" class="mini-btn tl-rec-btn" id="filmer" data-t="ui.studio.record" data-t-title="ui.studio.record_title" title="Record Studio as video">Record</button>
+        </div>
+      </div>
 
       <!-- Autonomous multi-agent cursors & click ripples (living Studio) -->
       <div class="agent-curseurs" id="agent-curseurs" aria-hidden="true"></div>
@@ -691,14 +744,25 @@
               <span id="seance-health-txt">-</span>
             </span>
           </div>
-          <button type="button" class="mini-btn mini-ico" id="studio-seance-fermer" aria-label="Close">✕</button>
+          <button type="button" class="mini-btn mini-ico" id="studio-seance-fermer" data-t-title="ui.studio.close_drawer_title" title="Close controls drawer (Esc)" aria-label="Close"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg></button>
         </div>
         <div class="studio-seance-body">
+          <div class="seance-multi-bar" id="seance-multi-bar" hidden>
+            <div class="seance-multi-head">
+              <span class="seance-scope-badge" id="seance-scope-badge" data-t="ui.session.multi_target_label">Target project</span>
+              <span class="seance-scope-hint doux" id="seance-scope-hint" data-t="ui.session.multi_scope_hint">KPIs and permissions apply to this project only</span>
+            </div>
+            <div class="seance-multi-chips" id="seance-multi-chips" role="tablist" data-t-aria-label="ui.session.multi_target_label" aria-label="Target project"></div>
+            <div class="seance-multi-global-row">
+              <span class="seance-global-label doux" data-t="ui.session.multi_global_actions">All projects</span>
+              <button type="button" class="mini-btn" id="kpi-copier-tous-liens" data-t="ui.session.copy_all_links" data-t-title="ui.session.copy_all_links_title" title="Copy MCP links for all active projects">Copy all links</button>
+            </div>
+          </div>
           <div class="kpi-grille kpi-grille-compact" id="mcp-kpis">
             <div class="kpi-carte">
               <div class="kpi-top-row">
                 <span class="kpi-label doux" data-t="ui.session.kpi_folder">Active folder</span>
-                <button type="button" class="mini-btn mini-ico" id="kpi-ouvrir-dos" data-t-title="ui.launch.open_folder" title="Open folder">📂</button>
+                <button type="button" class="mini-btn mini-ico" id="kpi-ouvrir-dos" data-t-title="ui.launch.open_folder" title="Open folder" aria-label="Open folder"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 12.5V3.5A1.5 1.5 0 0 1 3 2h3l1.4 1.6H12.5A1.5 1.5 0 0 1 14 5.1V6"/><path d="M1.5 12.5 3.2 7h11.3l-1.7 5.5a1.2 1.2 0 0 1-1.15.85H2.65a1.15 1.15 0 0 1-1.15-.85z"/></svg></button>
               </div>
               <div class="kpi-val-row">
                 <img class="proj-ico kpi-proj-ico" id="kpi-dossier-ico" alt="" width="18" height="18" hidden>
@@ -709,7 +773,7 @@
             <div class="kpi-carte" id="kpi-carte-tunnel">
               <div class="kpi-top-row">
                 <span class="kpi-label doux" data-t="ui.session.kpi_tunnel">Tunnel</span>
-                <button type="button" class="mini-btn" id="kpi-copier-lien" data-action="lien" data-t="ui.integrate.copy" hidden>Copy</button>
+                <button type="button" class="mini-btn" id="kpi-copier-lien" data-t="ui.integrate.copy" hidden>Copy</button>
               </div>
               <strong class="kpi-val" id="kpi-tunnel">-</strong>
               <small class="kpi-sub doux" id="kpi-lien"></small>
@@ -730,7 +794,7 @@
           </div>
 
           <div class="carte studio-seance-perms-card" id="carte-seance-perms">
-            <h3 data-t="ui.session.permissions">Live permissions</h3>
+            <h3 id="seance-perms-titre" data-t="ui.session.permissions">Live permissions</h3>
             <div class="ligne ligne-toggle ligne-info" id="ligne-lecture">
               <label for="mcp-lecture" data-t="ui.session.read_only">Read-only</label>
               <input type="checkbox" class="interrupteur" id="mcp-lecture" data-mcp="readOnly">
@@ -1237,7 +1301,7 @@
               <span class="upd-notes-title" id="upd-notes-title" data-t="ui.upd.changelog_title">Release Notes</span>
               <div class="upd-notes-tools">
                 <label class="upd-tech-toggle">
-                  <input type="checkbox" id="upd-notes-tech" checked>
+                  <input type="checkbox" id="upd-notes-tech">
                   <span data-t="ui.upd.show_technical">Technical details</span>
                 </label>
                 <button type="button" class="mini-btn" id="btn-upd-notes-expand" data-t="ui.upd.expand_changelog" data-t-title="ui.upd.expand_changelog">⤢ Expand</button>
@@ -1480,6 +1544,18 @@
             <span class="doux" data-t="ui.guide.tun_none_desc">No Internet tunnel: ideal for Claude Desktop, Cursor, VS Code, or local clients.</span>
           </button>
         </div>
+        <div class="guide-sub-opts" id="guide-cf-opts" hidden>
+          <div class="guide-sub-row">
+            <strong data-t="ui.guide.cf_box_title">How Cloudflare Quick Tunnel works</strong>
+            <span id="guide-cf-status" class="doux"></span>
+          </div>
+          <ol class="guide-cf-steps doux">
+            <li data-t="ui.guide.cf_step1">Zero account required: rebound-mcp automatically downloads and verifies the official cloudflared binary on first launch.</li>
+            <li data-t="ui.guide.cf_step2">Temporary URL (*.trycloudflare.com): ready in seconds, but the public address changes every time you restart.</li>
+            <li data-t="ui.guide.cf_step3">When to prefer Tailscale Funnel: choose Tailscale if you want permanent project links (.../my-project/mcp/...) that never change.</li>
+            <li data-t="ui.guide.cf_step4">If it fails or stalls: click the tunnel pill in the top bar (or Ctrl+K -> Reconnect tunnel) to request a fresh Cloudflare URL.</li>
+          </ol>
+        </div>
         <div class="guide-sub-opts" id="guide-ts-opts" hidden>
           <p class="doux" data-t="ui.guide.ts_steps_hint">Tailscale in 30s: 1) Install &amp; sign in to Tailscale · 2) Enable HTTPS + Funnel in Tailscale Admin -&gt; DNS · 3) Click "Check Tailscale Funnel".</p>
           <div class="guide-sub-row">
@@ -1640,14 +1716,14 @@
       <div class="mini-actions">
         <button type="button" class="mini-btn principal" id="changelog-install-btn" hidden data-t="ui.upd.install">Install now</button>
         <a id="changelog-github-link" class="mini-btn" href="#" target="_blank" rel="noopener" hidden data-t="ui.upd.open_github">GitHub ↗</a>
-        <button type="button" class="mini-btn" id="changelog-fullscreen" data-t-title="ui.upd.fullscreen" title="Fullscreen">⤢</button>
+        <button type="button" class="mini-btn mini-ico" id="changelog-fullscreen" data-t-title="ui.upd.fullscreen" title="Fullscreen" aria-label="Fullscreen"><svg class="ui-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 2h4v4M14 2 9.4 6.6M6 14H2v-4M2 14l4.6-4.6"/></svg></button>
         <button type="button" class="mini-btn" id="changelog-fermer" aria-label="Close">✕</button>
       </div>
     </div>
     <div class="changelog-controls">
       <input type="search" id="changelog-search" class="changelog-search" data-t-placeholder="ui.upd.search_placeholder" placeholder="Filter changelog…" autocomplete="off" spellcheck="false">
       <label class="upd-tech-toggle">
-        <input type="checkbox" id="changelog-tech" checked>
+        <input type="checkbox" id="changelog-tech">
         <span data-t="ui.upd.show_technical">Technical details</span>
       </label>
     </div>

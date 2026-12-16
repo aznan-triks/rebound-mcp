@@ -78,6 +78,11 @@ function makeDetailsCard(summaryText, open = false) {
   return { det, body };
 }
 
+const WEB_AI_META={'Claude.ai':{badge:'C',color:'#d97757',subKey:'ui.integrate.web_claude_sub'},'ChatGPT':{badge:'G',color:'#10a37f',subKey:'ui.integrate.web_chatgpt_sub'},'Gemini Web':{badge:'✦',color:'#38bdf8',subKey:'ui.integrate.web_gemini_sub',hasBridge:true},'Grok':{badge:'X',color:'#a1a1aa',subKey:'ui.integrate.web_grok_sub'},'Mistral Le Chat':{badge:'M',color:'#f59e0b',subKey:'ui.integrate.web_mistral_sub'},'Perplexity':{badge:'P',color:'#22d3ee',subKey:'ui.integrate.web_perplexity_sub'}};
+function makeStepHeader(num,title,desc=''){const head=Object.assign(document.createElement('div'),{className:'ais-step-head'});const badge=Object.assign(document.createElement('span'),{className:'ais-step-num',textContent:String(num),'aria-hidden':'true'});const txt=Object.assign(document.createElement('div'),{className:'ais-step-txt'});txt.append(Object.assign(document.createElement('strong'),{textContent:title}));if(desc)txt.append(Object.assign(document.createElement('p'),{className:'aide doux',textContent:desc}));head.append(badge,txt);return head;}
+const MAX_TURNS_PRESETS=[[8,'8'],[15,'15'],[25,'25'],[50,'50'],[100,'100'],[0,'∞']];
+function parseMaxTurnsValue(raw,fallback){const v=String(raw==null?'':raw).trim().toLowerCase();if(!v)return fallback;if(v==='∞'||v==='inf'||v==='infinity'||v==='unlimited'||v==='illimite'||v==='illimit\\u00e9')return 0;if(!/^\d+$/.test(v))return null;const n=Number(v);return Number.isFinite(n)?Math.max(0,Math.min(5000,Math.round(n))):null;}
+
 export async function rendrePanneauIntegrer(ctx) {
   const { $, api, t, toast, animerCopie, creerIconeProjet, nomDossier, JETON, instancePort, dernierMcp } = ctx;
   const cont = $('#integrer-blocs');
@@ -161,61 +166,50 @@ export async function rendrePanneauIntegrer(ctx) {
     t('ui.integrate.cat_servers'),
   ];
 
-  // ---- TAB 0: MCP Clients (Hero URL + Web AI quick links + Focused Client Snippet Picker) ----
+  // ---- TAB 0: MCP Clients (Guided 3-Step Flow) ----
   const renderMcpPane = () => {
-    const wrap = Object.assign(document.createElement('div'), { className: 'integrer-stack' });
+    const wrap = Object.assign(document.createElement('div'), { className: 'integrer-stack ais-flow' });
     const linkFallbackMsg = (snips && snips.linkError) || t('ui.session.link_pending');
     const hasLink = Boolean(snips && snips.mcpUrl);
-
-    // 1. Hero MCP URL Card + Web AI quick links
+    const step1Mcp = Object.assign(document.createElement('section'), { className: 'ais-step' });
+    step1Mcp.append(makeStepHeader(1, t('ui.integrate.mcp_hero_title'), hasLink ? t('ui.integrate.mcp_step1_sub') : linkFallbackMsg));
     const heroCard = Object.assign(document.createElement('div'), { className: 'integrer-item integrer-hero' });
     const heroTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-    heroTop.append(Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.tab_mcp') }));
+    const heroLeft = Object.assign(document.createElement('div'), { className: 'ais-title-row' });
+    heroLeft.append(Object.assign(document.createElement('span'), { className: 'ais-dot ' + (hasLink ? 'on' : 'idle') }), Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.mcp_hero_title') }));
+    heroTop.append(heroLeft);
     if (hasLink) {
-      const bCopyUrl = Object.assign(document.createElement('button'), {
-        type: 'button',
-        className: 'mini-btn principal',
-        textContent: t('ui.integrate.copy'),
-      });
+      const bCopyUrl = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy') });
       bCopyUrl.addEventListener('click', () => copyText(snips.mcpUrl, bCopyUrl));
       heroTop.append(bCopyUrl);
     } else {
-      const bGoProj = Object.assign(document.createElement('button'), {
-        type: 'button',
-        className: 'mini-btn principal',
-        textContent: t('ui.tab.projects'),
-      });
-      bGoProj.addEventListener('click', () => {
-        document.querySelector('[data-onglet="lancer"]')?.click();
-      });
+      const bGoProj = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.tab.projects') });
+      bGoProj.addEventListener('click', () => { document.querySelector('[data-onglet="lancer"]')?.click(); });
       heroTop.append(bGoProj);
     }
-    const heroHint = Object.assign(document.createElement('p'), {
-      className: 'aide doux',
-      textContent: hasLink ? t('ui.integrate.web_ai_hint') : linkFallbackMsg,
-    });
-    heroCard.append(heroTop, heroHint);
-    if (hasLink) {
-      heroCard.append(Object.assign(document.createElement('pre'), {
-        className: 'integrer-pre integrer-pre-url',
-        textContent: snips.mcpUrl,
-      }));
-    }
-
-    const webLinksRow = Object.assign(document.createElement('div'), { className: 'guide-connect-links' });
+    heroCard.append(heroTop, Object.assign(document.createElement('p'), { className: 'aide doux', textContent: hasLink ? t('ui.integrate.web_ai_hint') : linkFallbackMsg }));
+    if (hasLink) heroCard.append(Object.assign(document.createElement('pre'), { className: 'integrer-pre integrer-pre-url', textContent: snips.mcpUrl }));
+    step1Mcp.append(heroCard); wrap.append(step1Mcp);
+    const webSection = Object.assign(document.createElement('section'), { className: 'ais-step' });
+    webSection.append(makeStepHeader(2, t('ui.integrate.mcp_web_section'), t('ui.integrate.mcp_step2_sub')));
+    const webGrid = Object.assign(document.createElement('div'), { className: 'integrer-web-grid' });
     for (const cli of WEB_AI_CLIENTS) {
-      webLinksRow.append(Object.assign(document.createElement('a'), {
-        className: 'mini-btn',
-        href: cli.url,
-        target: '_blank',
-        rel: 'noopener',
-        textContent: `${cli.label} ↗`,
-      }));
+      const m = WEB_AI_META[cli.label] || { badge: cli.label.slice(0, 1), color: '#60a5fa', subKey: '' };
+      const card = Object.assign(document.createElement('div'), { className: 'integrer-web-card' });
+      const badge = Object.assign(document.createElement('span'), { className: 'integrer-web-badge', textContent: m.badge });
+      badge.style.setProperty('--cli-c', m.color);
+      const meta = Object.assign(document.createElement('div'), { className: 'integrer-web-meta' });
+      meta.append(Object.assign(document.createElement('strong'), { textContent: cli.label }), Object.assign(document.createElement('span'), { className: 'doux', textContent: m.subKey ? t(m.subKey) : '' }));
+      const acts = Object.assign(document.createElement('div'), { className: 'integrer-web-acts' });
+      if (m.hasBridge) {
+        const bBridge = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.open_bridge_btn') });
+        bBridge.addEventListener('click', () => showCat(1)); acts.append(bBridge);
+      }
+      const openA = Object.assign(document.createElement('a'), { className: 'mini-btn', href: cli.url, target: '_blank', rel: 'noopener', textContent: '↗', title: cli.label });
+      if (hasLink) openA.addEventListener('click', () => { navigator.clipboard.writeText(snips.mcpUrl).then(() => toast(t('ui.session.connect_copied'))).catch(() => {}); });
+      acts.append(openA); card.append(badge, meta, acts); webGrid.append(card);
     }
-    heroCard.append(webLinksRow);
-    wrap.append(heroCard);
-
-    // 2. Desktop & CLI Client Snippet Picker (1 focused snippet at a time — zero wall of 7 boxes)
+    webSection.append(webGrid); wrap.append(webSection);
     const clientSections = [
       { id: 'claude', titre: t('ui.integrate.tab_claude'), val: snips.claudeDesktop || '', aide: t('ui.integrate.claude_desktop_hint') },
       { id: 'claude_code', titre: t('ui.integrate.tab_claude_code'), val: snips.claudeCodeCli || '', aide: t('ui.integrate.claude_code_hint') },
@@ -224,20 +218,16 @@ export async function rendrePanneauIntegrer(ctx) {
       { id: 'gemini_cli', titre: t('ui.integrate.tab_gemini_cli'), val: snips.geminiCli || '', aide: t('ui.integrate.gemini_cli_hint') },
       { id: 'sse', titre: t('ui.integrate.tab_sse'), val: snips.sseUrl || '', aide: '' },
     ];
-
+    const step3Mcp = Object.assign(document.createElement('section'), { className: 'ais-step' });
+    step3Mcp.append(makeStepHeader(3, t('ui.integrate.mcp_desktop_section'), t('ui.integrate.mcp_step3_sub')));
     const cliCard = Object.assign(document.createElement('div'), { className: 'integrer-item' });
     const cliTabs = Object.assign(document.createElement('div'), { className: 'integrer-tabs', role: 'tablist' });
     const cliHead = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
     const cliTitle = document.createElement('strong');
-    const bCopyCli = Object.assign(document.createElement('button'), {
-      type: 'button',
-      className: 'mini-btn principal',
-      textContent: t('ui.integrate.copy'),
-    });
+    const bCopyCli = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.copy') });
     const cliHint = Object.assign(document.createElement('p'), { className: 'aide doux' });
     const cliPre = Object.assign(document.createElement('pre'), { className: 'integrer-pre' });
     cliHead.append(cliTitle, bCopyCli);
-
     const showClient = idx => {
       if (idx < 0 || idx >= clientSections.length) idx = 0;
       integrerMcpTab = idx;
@@ -250,102 +240,239 @@ export async function rendrePanneauIntegrer(ctx) {
       cliPre.textContent = empty ? linkFallbackMsg : sec.val;
       bCopyCli.disabled = empty;
     };
-
-    bCopyCli.addEventListener('click', () => {
-      const sec = clientSections[integrerMcpTab];
-      if (sec && sec.val) copyText(sec.val, bCopyCli);
-    });
-
+    bCopyCli.addEventListener('click', () => { const sec = clientSections[integrerMcpTab]; if (sec && sec.val) copyText(sec.val, bCopyCli); });
     cliTabs.replaceChildren(...clientSections.map((sec, idx) => {
-      const b = Object.assign(document.createElement('button'), {
-        type: 'button',
-        role: 'tab',
-        className: 'integrer-tab-btn',
-        textContent: sec.titre,
-      });
+      const b = Object.assign(document.createElement('button'), { type: 'button', role: 'tab', className: 'integrer-tab-btn', textContent: sec.titre });
       b.addEventListener('click', () => showClient(idx));
       return b;
     }));
-
     cliCard.append(cliTabs, cliHead, cliHint, cliPre);
-    wrap.append(cliCard);
+    step3Mcp.append(cliCard);
+    wrap.append(step3Mcp);
     showClient(integrerMcpTab);
     catBody.replaceChildren(wrap);
   };
 
-  // ---- TAB 1: Google AI Studio & Gemini Web (Clean Connection Card + Collapsible Presets/Swarm/Extension) ----
+  // ---- TAB 1: Google AI Studio & Gemini Web (Guided 4-Step Ergonomic Layout) ----
   const renderAiStudioPane = () => {
     const linkFallbackMsg = (snips && snips.linkError) || t('ui.session.link_pending');
     const aiStudioHint = t('ui.integrate.aistudio_hint', { dir: (snips && snips.aiStudioExtDir) || 'extensions/aistudio-bridge' });
     const aiStudioVal = (snips && (snips.aiStudioBundle || snips.localMcpUrl || snips.mcpUrl)) || '';
+    const AIS_ORIGIN = 'https://' + 'aistudio.google.com';
+    const GEM_ORIGIN = 'https://' + 'gemini.google.com';
+    const wrap = Object.assign(document.createElement('div'), { className: 'integrer-stack ais-flow' });
+    let lastStatus = null;
 
-    const wrap = Object.assign(document.createElement('div'), { className: 'integrer-stack' });
-
-    // Card 1: Direct zero-extension connection + browser list + attached tabs
-    const directCard = Object.assign(document.createElement('div'), { className: 'integrer-item' });
-    const dTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-    const dTitle = Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.aistudio_direct_title') });
-    const dState = Object.assign(document.createElement('span'), { className: 'aistudio-cdp-pill off', textContent: '...' });
-    dTop.append(dTitle, dState);
-    const dDesc = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: t('ui.integrate.aistudio_direct_desc') });
-
-    const dActions = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
+    // STEP 1: Browser Status & Connection
+    const step1 = Object.assign(document.createElement('section'), { className: 'ais-step' });
+    step1.dataset.aisStep = '1';
+    step1.append(makeStepHeader(1, t('ui.integrate.ais_step1_title'), t('ui.integrate.ais_step1_desc')));
+    const heroCard = Object.assign(document.createElement('div'), { className: 'integrer-item ais-hero-card' });
+    const heroMain = Object.assign(document.createElement('div'), { className: 'ais-hero-main' });
+    const heroInfo = Object.assign(document.createElement('div'), { className: 'ais-hero-info' });
+    const heroTitleRow = Object.assign(document.createElement('div'), { className: 'ais-title-row' });
+    const heroDot = Object.assign(document.createElement('span'), { className: 'ais-dot idle' });
+    const heroTitle = Object.assign(document.createElement('strong'), { className: 'ais-hero-title', textContent: t('ui.integrate.ais_hero_title') });
+    const dState = Object.assign(document.createElement('span'), { className: 'aistudio-cdp-pill off', textContent: t('ui.integrate.aistudio_status_idle') });
+    heroTitleRow.append(heroDot, heroTitle, dState);
+    const heroSub = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: t('ui.integrate.ais_hero_sub_idle') });
+    heroInfo.append(heroTitleRow, heroSub);
+    const heroActs = Object.assign(document.createElement('div'), { className: 'ais-hero-acts' });
     const bSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_browser_label') });
     bSel.add(new Option(t('ui.integrate.aistudio_browser_auto'), 'auto'));
-    const bRefWins = Object.assign(document.createElement('button'), {
-      type: 'button',
-      className: 'mini-btn',
-      textContent: '↻',
-      title: t('ui.integrate.aistudio_refresh_btn'),
-    });
-    const bAttach = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.aistudio_attach_btn') });
+    const bRefWins = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: '↻', title: t('ui.integrate.aistudio_refresh_btn') });
+    const bAttach = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.ais_connect_btn') });
     const bLaunch = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.aistudio_launch_btn') });
     const bDisc = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn danger', hidden: true, textContent: t('ui.integrate.aistudio_disconnect_btn') });
-    dActions.append(bSel, bRefWins, bAttach, bLaunch, bDisc);
+    heroActs.append(bSel, bRefWins, bAttach, bLaunch, bDisc);
+    heroMain.append(heroInfo, heroActs);
+    const dWins = Object.assign(document.createElement('div'), { className: 'ais-attached-strip', hidden: true });
+    const dErr = Object.assign(document.createElement('p'), { className: 'aide ais-err', hidden: true });
+    const browsersBlock = Object.assign(document.createElement('div'), { className: 'ais-browsers-inline' });
+    browsersBlock.append(Object.assign(document.createElement('div'), { className: 'integrer-sec-lbl', textContent: t('ui.integrate.ais_browsers_sub') }));
+    const dDiag = Object.assign(document.createElement('div'), { className: 'ais-browsers-body' });
+    browsersBlock.append(dDiag);
+    heroCard.append(heroMain, dWins, dErr, browsersBlock);
+    step1.append(heroCard);
 
-    const dDiag = Object.assign(document.createElement('div'), { className: 'aistudio-wins aistudio-diag', hidden: true });
-    const dWins = Object.assign(document.createElement('div'), { className: 'aistudio-wins', hidden: true });
-    const dErr = Object.assign(document.createElement('p'), { className: 'aide', hidden: true });
-    directCard.append(dTop, dDesc, dActions, dDiag, dWins, dErr);
+    // STEP 2: Choose Your Surface
+    const step2 = Object.assign(document.createElement('section'), { className: 'ais-step' });
+    step2.dataset.aisStep = '2';
+    step2.append(makeStepHeader(2, t('ui.integrate.ais_step2_title'), t('ui.integrate.ais_step2_desc')));
+    const launchGrid = Object.assign(document.createElement('div'), { className: 'ais-launch-grid' });
+    const mkLaunchCard = (cls, badgeTxt, titleKey, descKey, ptsKey, ctaKey, surfName, fallbackUrl) => {
+      const card = Object.assign(document.createElement('div'), { className: 'ais-launch-card ' + cls });
+      const top = Object.assign(document.createElement('div'), { className: 'ais-launch-top' });
+      top.append(Object.assign(document.createElement('span'), { className: 'ais-launch-badge', textContent: badgeTxt }), Object.assign(document.createElement('strong'), { textContent: t(titleKey) }));
+      const desc = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: t(descKey) });
+      const ptsList = Object.assign(document.createElement('ul'), { className: 'ais-surface-pts' });
+      for (const pt of String(t(ptsKey) || '').split('|').map(s => s.trim()).filter(Boolean)) ptsList.append(Object.assign(document.createElement('li'), { textContent: pt }));
+      const btn = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn ' + (cls === 'aistudio' ? 'principal' : ''), textContent: t(ctaKey) + ' ↗' });
+      btn.addEventListener('click', async () => {
+        if (lastStatus && lastStatus.connected && surfName) {
+          btn.disabled = true;
+          try {
+            const r = await api('action', { nom: 'aistudio-open-surface', surface: surfName });
+            if (r && r.status) paintStatus(r.status);
+            toast(r && r.ok ? t('ui.integrate.aistudio_surface_opened') : ((r && r.error) || 'Error'), !(r && r.ok));
+          } finally { btn.disabled = false; }
+        } else { window.open(fallbackUrl, '_blank', 'noopener'); }
+      });
+      card.append(top, desc, ptsList, btn);
+      return card;
+    };
+    launchGrid.append(
+      mkLaunchCard('aistudio', '✦ AI Studio', 'ui.integrate.ais_card_aistudio_title', 'ui.integrate.ais_card_aistudio_desc', 'ui.integrate.ais_card_aistudio_pts', 'ui.integrate.ais_card_aistudio_cta', '', AIS_ORIGIN + '/prompts/new_chat'),
+      mkLaunchCard('gemini', '◈ Gemini', 'ui.integrate.ais_card_gemini_title', 'ui.integrate.ais_card_gemini_desc', 'ui.integrate.ais_card_gemini_pts', 'ui.integrate.ais_card_gemini_cta', 'gemini', GEM_ORIGIN + '/app')
+    );
+    step2.append(launchGrid);
 
-    // Card 2: Live Actions & Surfaces (only shown when connected)
-    const pwrBox = Object.assign(document.createElement('div'), { className: 'integrer-item', hidden: true });
-    const pwrTop = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
-    const pwrTitle = Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.aistudio_power_title') });
-    const pwrTel = Object.assign(document.createElement('span'), { className: 'doux', textContent: '' });
-    pwrTop.append(pwrTitle, pwrTel);
+    // STEP 3: Essential Autopilot & Editable Max Turns
+    const step3 = Object.assign(document.createElement('section'), { className: 'ais-step' });
+    step3.dataset.aisStep = '3';
+    step3.append(makeStepHeader(3, t('ui.integrate.ais_step3_title'), t('ui.integrate.ais_step3_desc')));
+    const pilotCard = Object.assign(document.createElement('div'), { className: 'integrer-item ais-card ais-pilot-card' });
+    const pilotHead = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
+    pilotHead.append(Object.assign(document.createElement('div'), { className: 'integrer-sec-lbl', textContent: t('ui.integrate.ais_pilot_title') }));
+    const pwrTel = Object.assign(document.createElement('span'), { className: 'doux ais-tel-pill', textContent: '' });
+    pilotHead.append(pwrTel);
     const pwrCtxTrack = Object.assign(document.createElement('div'), { className: 'aistudio-ctx-track', hidden: true });
     const pwrCtxFill = Object.assign(document.createElement('span'), { className: 'aistudio-ctx-fill' });
     pwrCtxTrack.append(pwrCtxFill);
 
-    const pwrSurfs = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
-    const mkSurfBtn = (surf, key) => {
+    let currentMode = 'full_auto';
+    const modeDefs = [
+      { id: 'full_auto', label: t('ui.integrate.aistudio_mode_full'), sub: t('ui.integrate.ais_mode_full_sub') },
+      { id: 'read_auto', label: 'Read Auto', sub: t('ui.integrate.ais_mode_read_sub') },
+      { id: 'manual', label: t('ui.integrate.aistudio_mode_manual'), sub: t('ui.integrate.ais_mode_manual_sub') },
+    ];
+    const modeGrid = Object.assign(document.createElement('div'), { className: 'ais-mode-grid', role: 'group', 'aria-label': t('ui.integrate.aistudio_mode_label') });
+    const modeBtns = new Map();
+    const setModeUi = (m) => {
+      currentMode = m || 'full_auto';
+      for (const [id, b] of modeBtns.entries()) b.setAttribute('aria-pressed', String(id === currentMode));
+    };
+    for (const md of modeDefs) {
+      const b = Object.assign(document.createElement('button'), { type: 'button', className: 'ais-mode-card' });
+      b.append(Object.assign(document.createElement('strong'), { textContent: md.label }), Object.assign(document.createElement('span'), { className: 'doux', textContent: md.sub }));
+      b.addEventListener('click', () => { setModeUi(md.id); saveBridgePresets(); });
+      modeBtns.set(md.id, b);
+      modeGrid.append(b);
+    }
+    setModeUi('full_auto');
+
+    let currentTurns = 25;
+    const turnsBox = Object.assign(document.createElement('div'), { className: 'ais-turns-box' });
+    const turnsTop = Object.assign(document.createElement('div'), { className: 'ais-turns-top' });
+    const turnsMeta = Object.assign(document.createElement('div'), { className: 'ais-turns-meta' });
+    turnsMeta.append(Object.assign(document.createElement('strong'), { textContent: t('ui.integrate.ais_turns_title') }), Object.assign(document.createElement('span'), { className: 'doux', textContent: t('ui.integrate.ais_turns_hint') }));
+    const turnsInput = Object.assign(document.createElement('input'), { type: 'text', inputMode: 'numeric', className: 'ais-turns-input', value: '25', title: t('ui.integrate.ais_turns_hint'), 'aria-label': t('ui.integrate.ais_turns_input_aria') });
+    turnsInput.dataset.role = 'max-turns-input';
+    turnsTop.append(turnsMeta, turnsInput);
+    const turnsPresetsRow = Object.assign(document.createElement('div'), { className: 'ais-turns-presets seg-group', role: 'group', 'aria-label': t('ui.integrate.ais_turns_title') });
+    const turnBtns = new Map();
+    const formatTurnsDisplay = (val) => (Number(val) === 0 ? '∞' : String(Number(val)));
+    const setTurnsUi = (val, forceInput = false) => {
+      const clamped = Math.max(0, Math.min(5000, Math.round(Number(val) || 0)));
+      currentTurns = clamped;
+      if (forceInput || document.activeElement !== turnsInput) turnsInput.value = formatTurnsDisplay(clamped);
+      turnsInput.dataset.value = String(clamped);
+      for (const [v, b] of turnBtns.entries()) b.setAttribute('aria-pressed', String(v === clamped));
+    };
+    const commitTurnsInput = () => {
+      const parsed = parseMaxTurnsValue(turnsInput.value, currentTurns);
+      if (parsed === null) { turnsInput.value = formatTurnsDisplay(currentTurns); return; }
+      const changed = parsed !== currentTurns;
+      setTurnsUi(parsed, true);
+      if (changed) saveBridgePresets();
+    };
+    turnsInput.addEventListener('focus', () => { if (turnsInput.value === '∞') turnsInput.value = '0'; turnsInput.select(); });
+    turnsInput.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); commitTurnsInput(); turnsInput.blur(); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); turnsInput.value = formatTurnsDisplay(currentTurns); turnsInput.blur(); }
+    });
+    turnsInput.addEventListener('blur', () => { commitTurnsInput(); });
+    for (const [val, lbl] of MAX_TURNS_PRESETS) {
+      const b = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn seg-btn ais-turns-preset-btn', textContent: lbl });
+      b.dataset.turnsPreset = String(val);
+      b.addEventListener('click', () => { setTurnsUi(val, true); saveBridgePresets(); });
+      turnBtns.set(val, b);
+      turnsPresetsRow.append(b);
+    }
+    setTurnsUi(25, true);
+    turnsBox.append(turnsTop, turnsPresetsRow);
+
+    const mkSw = (key, titleKey, defVal) => {
+      const lbl = Object.assign(document.createElement('label'), { className: 'ais-sw-chip', title: t(titleKey) });
+      const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: defVal });
+      lbl.append(cb, Object.assign(document.createElement('span'), { textContent: t(key) }));
+      return { lbl, cb };
+    };
+    const vcOpt = mkSw('ui.integrate.ais_sw_vcursor', 'ui.integrate.aistudio_vcursor_label', true);
+    const apOpt = mkSw('ui.integrate.ais_sw_autopilot', 'ui.integrate.aistudio_autopilot_label', true);
+    const autoRetryOpt = mkSw('ui.integrate.ais_sw_autoretry', 'ui.integrate.aistudio_autoretry_label', true);
+    const autoWrapOpt = mkSw('ui.integrate.ais_sw_autowrap', 'ui.integrate.aistudio_autowrap_label', true);
+    const swGrid = Object.assign(document.createElement('div'), { className: 'ais-sw-grid' });
+    swGrid.append(vcOpt.lbl, apOpt.lbl, autoRetryOpt.lbl, autoWrapOpt.lbl);
+    pilotCard.append(pilotHead, pwrCtxTrack, modeGrid, turnsBox, swGrid);
+    step3.append(pilotCard);
+
+    // STEP 4: Advanced Tools (All collapsed)
+    const step4 = Object.assign(document.createElement('section'), { className: 'ais-step' });
+    step4.dataset.aisStep = '4';
+    step4.append(makeStepHeader(4, t('ui.integrate.ais_step4_title'), t('ui.integrate.ais_step4_desc')));
+    const advStack = Object.assign(document.createElement('div'), { className: 'ais-adv-stack' });
+
+    const surfDet = makeDetailsCard(t('ui.integrate.ais_adv_surfaces_sum'), false);
+    const surfBtnsRow = Object.assign(document.createElement('div'), { className: 'ais-surf-chips' });
+    const mkSurfBtn = (surf, key, fallbackUrl) => {
       const b = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t(key) });
       b.addEventListener('click', async () => {
-        b.disabled = true;
-        try {
-          const r = await api('action', { nom: 'aistudio-open-surface', surface: surf });
-          if (r && r.status) paintStatus(r.status);
-          toast(r && r.ok ? t('ui.integrate.aistudio_surface_opened') : ((r && r.error) || 'Error'), !(r && r.ok));
-        } finally { b.disabled = false; }
+        if (lastStatus && lastStatus.connected) {
+          b.disabled = true;
+          try {
+            const r = await api('action', { nom: 'aistudio-open-surface', surface: surf });
+            if (r && r.status) paintStatus(r.status);
+            toast(r && r.ok ? t('ui.integrate.aistudio_surface_opened') : ((r && r.error) || 'Error'), !(r && r.ok));
+          } finally { b.disabled = false; }
+        } else { window.open(fallbackUrl, '_blank', 'noopener'); }
       });
       return b;
     };
-    pwrSurfs.append(
-      mkSurfBtn('gemini', 'ui.integrate.aistudio_open_gemini'),
-      mkSurfBtn('compare', 'ui.integrate.aistudio_open_compare'),
-      mkSurfBtn('build', 'ui.integrate.aistudio_open_build'),
-      mkSurfBtn('live', 'ui.integrate.aistudio_open_live'),
-      mkSurfBtn('speech', 'ui.integrate.aistudio_open_speech'),
-      mkSurfBtn('agents', 'ui.integrate.aistudio_open_agents')
+    surfBtnsRow.append(
+      mkSurfBtn('compare', 'ui.integrate.aistudio_open_compare', AIS_ORIGIN + '/prompts/new_chat'),
+      mkSurfBtn('build', 'ui.integrate.aistudio_open_build', AIS_ORIGIN + '/apps'),
+      mkSurfBtn('live', 'ui.integrate.aistudio_open_live', AIS_ORIGIN + '/live'),
+      mkSurfBtn('speech', 'ui.integrate.aistudio_open_speech', AIS_ORIGIN + '/generate-speech'),
+      mkSurfBtn('agents', 'ui.integrate.aistudio_open_agents', AIS_ORIGIN + '/prompts/new_chat')
     );
+    surfDet.body.append(surfBtnsRow);
 
-    const swarmDet = makeDetailsCard(t('ui.integrate.aistudio_swarm_launch'), false);
-    const swTa = Object.assign(document.createElement('textarea'), {
-      className: 'aistudio-swarm-ta',
-      rows: 2,
-      placeholder: t('ui.integrate.aistudio_swarm_ph'),
-    });
+    const advDet = makeDetailsCard(t('ui.integrate.ais_adv_tuning_sum'), false);
+    const delaySel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_delay_label') });
+    for (const ms of [0, 120, 400, 1000]) delaySel.add(new Option(t('ui.integrate.aistudio_delay_label') + ': ' + ms + 'ms', String(ms)));
+    const budgetSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_budget_label') });
+    for (const [val, lbl] of [['120000', '120k'], ['220000', '220k'], ['400000', '400k'], ['650000', '650k']]) budgetSel.add(new Option(t('ui.integrate.aistudio_budget_label') + ': ' + lbl, val));
+    const advRow1 = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
+    advRow1.append(delaySel, budgetSel);
+    const mkAdvCb = (key, defVal) => {
+      const lbl = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
+      const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: defVal });
+      lbl.append(cb, Object.assign(document.createElement('span'), { textContent: t(key) }));
+      return { lbl, cb };
+    };
+    const pOpt = mkAdvCb('ui.integrate.aistudio_persistent_label', false);
+    const aaOpt = mkAdvCb('ui.integrate.aistudio_auto_approve_label', false);
+    const asOpt = mkAdvCb('ui.integrate.aistudio_autosubmit_label', true);
+    const autoMaxOpt = mkAdvCb('ui.integrate.aistudio_automax_label', true);
+    const pCb = pOpt.cb;
+    const aaCb = aaOpt.cb;
+    const advRow2 = Object.assign(document.createElement('div'), { className: 'ais-adv-checks' });
+    advRow2.append(pOpt.lbl, aaOpt.lbl, asOpt.lbl, autoMaxOpt.lbl);
+    advDet.body.append(advRow1, advRow2);
+
+    const swarmDet = makeDetailsCard(t('ui.integrate.ais_swarm_title'), false);
+    const swTa = Object.assign(document.createElement('textarea'), { className: 'aistudio-swarm-ta', rows: 2, placeholder: t('ui.integrate.aistudio_swarm_ph') });
     const swCtrl = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
     const swWtLbl = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
     const swWtCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: true });
@@ -358,109 +485,32 @@ export async function rendrePanneauIntegrer(ctx) {
     swCtrl.append(swWtLbl, swCmpLbl, bSwarmGo, bSwarmStop);
     const swList = Object.assign(document.createElement('div'), { className: 'doux aistudio-win-note', hidden: true });
     swarmDet.body.append(swTa, swCtrl, swList);
-    pwrBox.append(pwrTop, pwrCtxTrack, pwrSurfs, swarmDet.det);
-
     bSwarmGo.addEventListener('click', async () => {
       const tasks = swTa.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       if (!tasks.length) { toast(t('ui.integrate.aistudio_swarm_empty'), true); return; }
       bSwarmGo.disabled = true;
       try {
-        const r = await api('action', {
-          nom: 'aistudio-swarm-spawn',
-          project: activeProjDir ? nomDossier(activeProjDir) : '',
-          tasks,
-          useWorktrees: !!swWtCb.checked,
-          openCompare: !!swCmpCb.checked,
-        });
+        const r = await api('action', { nom: 'aistudio-swarm-spawn', project: activeProjDir ? nomDossier(activeProjDir) : '', tasks, useWorktrees: !!swWtCb.checked, openCompare: !!swCmpCb.checked });
         if (r && r.status) paintStatus(r.status);
         toast(r && r.ok ? t('ui.integrate.aistudio_swarm_ok', { count: String((r.result && r.result.count) || tasks.length) }) : ((r && r.error) || 'Error'), !(r && r.ok));
       } finally { bSwarmGo.disabled = false; }
     });
     bSwarmStop.addEventListener('click', async () => {
       bSwarmStop.disabled = true;
-      try {
-        const r = await api('action', { nom: 'aistudio-swarm-stop' });
-        if (r && r.status) paintStatus(r.status);
-        toast(t('ui.integrate.aistudio_swarm_stopped'));
-      } finally { bSwarmStop.disabled = false; }
+      try { const r = await api('action', { nom: 'aistudio-swarm-stop' }); if (r && r.status) paintStatus(r.status); toast(t('ui.integrate.aistudio_swarm_stopped')); }
+      finally { bSwarmStop.disabled = false; }
     });
-
-    // Collapsible 1: Bridge Presets & Options (clean by default)
-    const presetDet = makeDetailsCard(t('ui.integrate.aistudio_presets_title'), false);
-    const prConnRow = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
-    const pWrap = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
-    const pCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: false });
-    pWrap.append(pCb, Object.assign(document.createElement('span'), { textContent: t('ui.integrate.aistudio_persistent_label') }));
-    const aaWrap = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
-    const aaCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: false });
-    aaWrap.append(aaCb, Object.assign(document.createElement('span'), { textContent: t('ui.integrate.aistudio_auto_approve_label') }));
-    prConnRow.append(pWrap, aaWrap);
-
-    const prRow1 = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
-    const modeSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_mode_label') });
-    modeSel.add(new Option(t('ui.integrate.aistudio_mode_full'), 'full_auto'));
-    modeSel.add(new Option(t('ui.integrate.aistudio_mode_read'), 'read_auto'));
-    modeSel.add(new Option(t('ui.integrate.aistudio_mode_manual'), 'manual'));
-    const turnSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_turns_label') });
-    for (const [val, lbl] of [['10', '10'], ['25', '25'], ['50', '50'], ['100', '100'], ['0', t('ui.integrate.aistudio_turns_unlimited')]]) {
-      turnSel.add(new Option(`${t('ui.integrate.aistudio_turns_label')}: ${lbl}`, val));
-    }
-    const delaySel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_delay_label') });
-    for (const ms of [0, 120, 400, 1000]) delaySel.add(new Option(`${t('ui.integrate.aistudio_delay_label')}: ${ms}ms`, String(ms)));
-    const budgetSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_budget_label') });
-    for (const [val, lbl] of [['120000', '120k'], ['220000', '220k'], ['400000', '400k'], ['650000', '650k']]) {
-      budgetSel.add(new Option(`${t('ui.integrate.aistudio_budget_label')}: ${lbl}`, val));
-    }
-    prRow1.append(modeSel, turnSel, delaySel, budgetSel);
-
-    const prRow2 = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
-    const mkPrCb = (key, defVal) => {
-      const lbl = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
-      const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: defVal });
-      lbl.append(cb, Object.assign(document.createElement('span'), { textContent: t(key) }));
-      return { lbl, cb };
-    };
-    const vcOpt = mkPrCb('ui.integrate.aistudio_vcursor_label', true);
-    const asOpt = mkPrCb('ui.integrate.aistudio_autosubmit_label', true);
-    const apOpt = mkPrCb('ui.integrate.aistudio_autopilot_label', true);
-    const autoMaxOpt = mkPrCb('ui.integrate.aistudio_automax_label', true);
-    const autoRetryOpt = mkPrCb('ui.integrate.aistudio_autoretry_label', true);
-    const autoWrapOpt = mkPrCb('ui.integrate.aistudio_autowrap_label', true);
-    prRow2.append(vcOpt.lbl, asOpt.lbl, apOpt.lbl, autoMaxOpt.lbl, autoRetryOpt.lbl, autoWrapOpt.lbl);
-    presetDet.body.append(prConnRow, prRow1, prRow2);
 
     const saveBridgePresets = async () => {
       try {
-        const r = await api('action', {
-          nom: 'aistudio-prefs',
-          bridgeSettings: {
-            mode: modeSel.value || 'full_auto',
-            maxConsecutiveTurns: Number(turnSel.value),
-            turnDelayMs: Number(delaySel.value),
-            resultBudgetChars: Number(budgetSel.value),
-            virtualCursor: !!vcOpt.cb.checked,
-            autoSubmitSeed: !!asOpt.cb.checked,
-            autoPilot: !!apOpt.cb.checked,
-            autoMaxOutput: !!autoMaxOpt.cb.checked,
-            autoRetryErrors: !!autoRetryOpt.cb.checked,
-            autoWrapUpEnabled: !!autoWrapOpt.cb.checked,
-          },
-        });
+        const r = await api('action', { nom: 'aistudio-prefs', bridgeSettings: { mode: currentMode || 'full_auto', maxConsecutiveTurns: Number(currentTurns), turnDelayMs: Number(delaySel.value), resultBudgetChars: Number(budgetSel.value), virtualCursor: !!vcOpt.cb.checked, autoSubmitSeed: !!asOpt.cb.checked, autoPilot: !!apOpt.cb.checked, autoMaxOutput: !!autoMaxOpt.cb.checked, autoRetryErrors: !!autoRetryOpt.cb.checked, autoWrapUpEnabled: !!autoWrapOpt.cb.checked } });
         if (r && r.status) paintStatus(r.status);
         toast(t('ui.integrate.aistudio_presets_saved'));
       } catch { /* ignore */ }
     };
-    for (const el of [modeSel, turnSel, delaySel, budgetSel, vcOpt.cb, asOpt.cb, apOpt.cb, autoMaxOpt.cb, autoRetryOpt.cb, autoWrapOpt.cb]) {
-      el.addEventListener('change', saveBridgePresets);
-    }
+    for (const el of [delaySel, budgetSel, vcOpt.cb, asOpt.cb, apOpt.cb, autoMaxOpt.cb, autoRetryOpt.cb, autoWrapOpt.cb]) el.addEventListener('change', saveBridgePresets);
 
-    const inspectUrlForBrowser = (fam) => {
-      if (fam === 'brave') return 'brave://inspect/#remote-debugging';
-      if (fam === 'edge') return 'edge://inspect/#remote-debugging';
-      if (fam === 'vivaldi') return 'vivaldi://inspect/#remote-debugging';
-      return 'chrome://inspect/#remote-debugging';
-    };
-
+    const inspectUrlForBrowser = (fam) => fam === 'brave' ? 'brave://inspect/#remote-debugging' : fam === 'edge' ? 'edge://inspect/#remote-debugging' : fam === 'vivaldi' ? 'vivaldi://inspect/#remote-debugging' : 'chrome://inspect/#remote-debugging';
     const normalizeBrowserFamily = (name) => {
       const low = String(name || '').trim().toLowerCase();
       if (!low) return '';
@@ -471,7 +521,6 @@ export async function rendrePanneauIntegrer(ctx) {
       if (low.includes('chrome')) return 'chrome';
       return low;
     };
-
     let currentAutoLink = [];
 
     const renderBrowserDiag = (st) => {
@@ -488,144 +537,66 @@ export async function rendrePanneauIntegrer(ctx) {
         seenFam.add(fam);
         const liveHit = det.find(d => normalizeBrowserFamily(d.browser) === fam);
         const connHit = conns.find(c => normalizeBrowserFamily(c.family || c.browser) === fam && (c.connected || c.running));
-        rows.push({
-          name: b.name || fam, fam, ready: Boolean(liveHit),
-          port: (connHit && connHit.cdpPort) || (liveHit ? liveHit.port : 0),
-          connected: Boolean(connHit && connHit.connected),
-          connTabs: connHit ? Number(connHit.attachedTabs || 0) : 0,
-          connKey: connHit ? connHit.key : '',
-          inspectUrl: inspectUrlForBrowser(fam),
-        });
+        rows.push({ name: b.name || fam, fam, ready: Boolean(liveHit), port: (connHit && connHit.cdpPort) || (liveHit ? liveHit.port : 0), connected: Boolean(connHit && connHit.connected), connTabs: connHit ? Number(connHit.attachedTabs || 0) : 0, connKey: connHit ? connHit.key : '', inspectUrl: inspectUrlForBrowser(fam) });
       }
       for (const d of det) {
         const fam = normalizeBrowserFamily(d.browser);
         if (fam && seenFam.has(fam)) continue;
         if (fam) seenFam.add(fam);
         const connHit = conns.find(c => normalizeBrowserFamily(c.family || c.browser) === fam && (c.connected || c.running));
-        rows.push({
-          name: d.browser || 'Browser', fam: fam || 'chrome', ready: true,
-          port: d.port || 0, connected: Boolean(connHit && connHit.connected),
-          connTabs: connHit ? Number(connHit.attachedTabs || 0) : 0,
-          connKey: connHit ? connHit.key : '',
-          inspectUrl: inspectUrlForBrowser(fam || 'chrome'),
-        });
+        rows.push({ name: d.browser || 'Browser', fam: fam || 'chrome', ready: true, port: d.port || 0, connected: Boolean(connHit && connHit.connected), connTabs: connHit ? Number(connHit.attachedTabs || 0) : 0, connKey: connHit ? connHit.key : '', inspectUrl: inspectUrlForBrowser(fam || 'chrome') });
       }
-      dDiag.hidden = false;
       dDiag.replaceChildren();
-      dDiag.append(Object.assign(document.createElement('div'), {
-        className: 'aistudio-wins-hdr',
-        textContent: t('ui.integrate.aistudio_diag_title'),
-      }));
-      if (!rows.length) {
-        dDiag.append(Object.assign(document.createElement('p'), {
-          className: 'aide doux aistudio-win-note',
-          textContent: t('ui.integrate.aistudio_diag_none'),
-        }));
-        return;
-      }
+      if (!rows.length) { dDiag.append(Object.assign(document.createElement('p'), { className: 'aide doux aistudio-win-note', textContent: t('ui.integrate.aistudio_diag_none') })); return; }
       let hasInactive = false;
       for (const row of rows) {
-        const line = Object.assign(document.createElement('div'), { className: 'aistudio-win-row' });
-        const info = Object.assign(document.createElement('div'), { className: 'aistudio-win-info' });
-        const alLbl = Object.assign(document.createElement('label'), {
-          className: 'perm-auto-lbl',
-          title: t('ui.integrate.aistudio_autolink_tip', { browser: row.name }),
-        });
+        const line = Object.assign(document.createElement('div'), { className: 'ais-browser-row' });
+        const left = Object.assign(document.createElement('div'), { className: 'aistudio-win-info' });
+        left.append(Object.assign(document.createElement('span'), { className: 'ais-dot ' + (row.connected ? 'on' : row.ready ? 'ready' : 'idle') }), Object.assign(document.createElement('strong'), { className: 'aistudio-win-title', textContent: row.name }), Object.assign(document.createElement('span'), { className: 'aistudio-cdp-pill ' + (row.connected || row.ready ? 'ready' : 'off'), textContent: row.connected ? t('ui.integrate.aistudio_browser_linked', { tabs: String(row.connTabs) }) : row.ready ? t('ui.integrate.aistudio_cdp_ready') : t('ui.integrate.aistudio_cdp_off') }));
+        const right = Object.assign(document.createElement('div'), { className: 'ais-browser-acts' });
+        const alLbl = Object.assign(document.createElement('label'), { className: 'ais-auto-pill', title: t('ui.integrate.aistudio_autolink_tip', { browser: row.name }) });
         const alCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: autoLinkSet.has(row.fam) });
         alCb.addEventListener('change', async () => {
           const next = new Set(currentAutoLink);
-          if (alCb.checked) next.add(row.fam);
-          else next.delete(row.fam);
+          if (alCb.checked) next.add(row.fam); else next.delete(row.fam);
           currentAutoLink = [...next];
           try {
-            const r = await api('action', {
-              nom: 'aistudio-prefs',
-              browser: bSel.value || 'auto',
-              persistent: !!pCb.checked,
-              autoApproveCdpPrompt: !!aaCb.checked,
-              autoLinkBrowsers: currentAutoLink,
-            });
+            const r = await api('action', { nom: 'aistudio-prefs', browser: bSel.value || 'auto', persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked, autoLinkBrowsers: currentAutoLink });
             if (r && r.status) paintStatus(r.status);
-            if (alCb.checked && row.ready && !row.connected) {
-              const cr = await api('action', {
-                nom: 'aistudio-connect', browser: row.fam, autoOpen: false, persistent: true, autoApproveCdpPrompt: !!aaCb.checked,
-              });
-              if (cr && cr.status) paintStatus(cr.status);
-            }
+            if (alCb.checked && row.ready && !row.connected) { const cr = await api('action', { nom: 'aistudio-connect', browser: row.fam, autoOpen: false, persistent: true, autoApproveCdpPrompt: !!aaCb.checked }); if (cr && cr.status) paintStatus(cr.status); }
           } catch { /* ignore */ }
         });
-        alLbl.append(alCb, Object.assign(document.createElement('strong'), { className: 'aistudio-win-title', textContent: row.name }));
-        const badge = Object.assign(document.createElement('span'), {
-          className: 'aistudio-cdp-pill ' + (row.connected || row.ready ? 'ready' : 'off'),
-          textContent: row.connected
-            ? t('ui.integrate.aistudio_browser_linked', { tabs: String(row.connTabs) })
-            : row.ready ? t('ui.integrate.aistudio_cdp_ready') + (row.port ? ' :' + row.port : '') : t('ui.integrate.aistudio_cdp_off'),
-        });
-        info.append(alLbl, badge);
-        line.append(info);
+        alLbl.append(alCb, Object.assign(document.createElement('span'), { textContent: t('ui.integrate.ais_browser_auto_short') }));
+        right.append(alLbl);
         if (row.connected) {
           const bDiscOne = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.aistudio_disconnect_one') });
-          bDiscOne.addEventListener('click', async () => {
-            bDiscOne.disabled = true;
-            try {
-              const r = await api('action', { nom: 'aistudio-disconnect', browser: row.connKey || row.fam });
-              if (r && r.status) paintStatus(r.status);
-            } finally { bDiscOne.disabled = false; }
-          });
-          line.append(bDiscOne);
+          bDiscOne.addEventListener('click', async () => { bDiscOne.disabled = true; try { const r = await api('action', { nom: 'aistudio-disconnect', browser: row.connKey || row.fam }); if (r && r.status) paintStatus(r.status); } finally { bDiscOne.disabled = false; } });
+          right.append(bDiscOne);
         } else if (row.ready) {
           const bConnOne = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.aistudio_connect_one') });
-          bConnOne.addEventListener('click', async () => {
-            bConnOne.disabled = true;
-            try {
-              const r = await api('action', {
-                nom: 'aistudio-connect', browser: row.fam, autoOpen: false,
-                persistent: !!pCb.checked || autoLinkSet.has(row.fam), autoApproveCdpPrompt: !!aaCb.checked,
-              });
-              if (r && r.status) paintStatus(r.status);
-              if (r && !r.ok) toast((r && r.error) || 'Connection failed', true);
-            } finally { bConnOne.disabled = false; }
-          });
-          line.append(bConnOne);
+          bConnOne.addEventListener('click', async () => { bConnOne.disabled = true; try { const r = await api('action', { nom: 'aistudio-connect', browser: row.fam, autoOpen: false, persistent: !!pCb.checked || autoLinkSet.has(row.fam), autoApproveCdpPrompt: !!aaCb.checked }); if (r && r.status) paintStatus(r.status); if (r && !r.ok) toast((r && r.error) || 'Connection failed', true); } finally { bConnOne.disabled = false; } });
+          right.append(bConnOne);
         } else {
           hasInactive = true;
-          const urlCode = Object.assign(document.createElement('code'), { className: 'aistudio-inspect-url', textContent: row.inspectUrl });
-          const bCopyUrl = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.aistudio_copy_inspect') });
+          const bCopyUrl = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.ais_browser_activate'), title: row.inspectUrl });
           bCopyUrl.addEventListener('click', () => copyText(row.inspectUrl, bCopyUrl));
-          line.append(urlCode, bCopyUrl);
+          right.append(bCopyUrl);
         }
-        dDiag.append(line);
+        line.append(left, right); dDiag.append(line);
       }
-      dDiag.append(Object.assign(document.createElement('p'), {
-        className: 'aide doux aistudio-win-note',
-        textContent: hasInactive ? t('ui.integrate.aistudio_diag_help') : t('ui.integrate.aistudio_autolink_help'),
-      }));
+      if (hasInactive) dDiag.append(Object.assign(document.createElement('p'), { className: 'aide doux aistudio-win-note', textContent: t('ui.integrate.ais_browser_activate_hint') }));
     };
 
     const renderAttachedTabs = (st) => {
       const tabs = Array.isArray(st.attachedTabList) ? st.attachedTabList : [];
       if (!st.connected) { dWins.hidden = true; dWins.replaceChildren(); return; }
-      dWins.hidden = false;
-      dWins.replaceChildren();
-      if (!tabs.length) {
-        dWins.append(Object.assign(document.createElement('p'), { className: 'aide doux aistudio-win-note', textContent: t('ui.integrate.aistudio_no_tabs_hint') }));
-        return;
-      }
-      dWins.append(Object.assign(document.createElement('div'), { className: 'aistudio-wins-hdr', textContent: t('ui.integrate.aistudio_attached_tabs_label') }));
+      dWins.hidden = false; dWins.replaceChildren();
+      if (!tabs.length) { dWins.append(Object.assign(document.createElement('p'), { className: 'aide doux aistudio-win-note', textContent: t('ui.integrate.aistudio_no_tabs_hint') })); return; }
       const list = Object.assign(document.createElement('div'), { className: 'aistudio-tab-chips' });
       for (const tab of tabs) {
         const isGemini = /gemini\.google\.com/i.test(String(tab.url || ''));
         const chip = Object.assign(document.createElement('span'), { className: 'aistudio-tab-chip' });
-        chip.append(
-          Object.assign(document.createElement('span'), {
-            className: 'aistudio-win-prof ' + (isGemini ? 'gemini' : 'aistudio'),
-            textContent: (tab.browser ? tab.browser + ' · ' : '') + (isGemini ? 'Gemini Web' : 'AI Studio'),
-          }),
-          Object.assign(document.createElement('span'), {
-            className: 'aistudio-win-title',
-            textContent: tab.title || (isGemini ? 'Gemini Web' : 'Google AI Studio'),
-          })
-        );
+        chip.append(Object.assign(document.createElement('span'), { className: 'aistudio-win-prof ' + (isGemini ? 'gemini' : 'aistudio'), textContent: (tab.browser ? tab.browser + ' · ' : '') + (isGemini ? 'Gemini Web' : 'AI Studio') }), Object.assign(document.createElement('span'), { className: 'aistudio-win-title', textContent: tab.title || (isGemini ? 'Gemini Web' : 'Google AI Studio') }));
         list.append(chip);
       }
       dWins.append(list);
@@ -635,54 +606,34 @@ export async function rendrePanneauIntegrer(ctx) {
       const installed = Array.isArray(st.installedBrowsers) ? st.installedBrowsers : [];
       const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
       const wanted = st.selectedBrowser || bSel.value || 'auto';
-      const seenIds = new Set(['auto']);
-      const seenFamilies = new Set();
+      const seenIds = new Set(['auto']); const seenFamilies = new Set();
       const opts = [{ v: 'auto', l: t('ui.integrate.aistudio_browser_auto') }];
       const readyLbl = t('ui.integrate.aistudio_cdp_ready');
       for (const b of installed) {
-        const id = String(b.id || '').toLowerCase();
-        const fam = normalizeBrowserFamily(id || b.name);
+        const id = String(b.id || '').toLowerCase(); const fam = normalizeBrowserFamily(id || b.name);
         if (!id || seenIds.has(id) || (fam && seenFamilies.has(fam))) continue;
-        seenIds.add(id);
-        if (fam) seenFamilies.add(fam);
+        seenIds.add(id); if (fam) seenFamilies.add(fam);
         const liveHit = det.find(d => normalizeBrowserFamily(d.browser) === fam);
         opts.push({ v: id, l: liveHit ? b.name + ' (' + readyLbl + ')' : b.name });
       }
       for (const d of det) {
         const fam = normalizeBrowserFamily(d.browser);
         if (fam && seenFamilies.has(fam)) continue;
-        const val = 'port:' + d.port;
-        if (seenIds.has(val)) continue;
-        seenIds.add(val);
-        if (fam) seenFamilies.add(fam);
+        const val = 'port:' + d.port; if (seenIds.has(val)) continue;
+        seenIds.add(val); if (fam) seenFamilies.add(fam);
         opts.push({ v: val, l: (d.browser || 'Browser') + ' (' + readyLbl + ')' });
       }
       const sig = opts.map(o => o.v + ':' + o.l).join('|');
-      if (bSel.dataset.sig !== sig) {
-        bSel.dataset.sig = sig;
-        bSel.replaceChildren(...opts.map(o => new Option(o.l, o.v)));
-      }
+      if (bSel.dataset.sig !== sig) { bSel.dataset.sig = sig; bSel.replaceChildren(...opts.map(o => new Option(o.l, o.v))); }
       if ([...bSel.options].some(o => o.value === wanted)) bSel.value = wanted;
       if (typeof st.persistent === 'boolean' && document.activeElement !== pCb) pCb.checked = st.persistent;
       if (typeof st.autoApproveCdpPrompt === 'boolean' && document.activeElement !== aaCb) aaCb.checked = st.autoApproveCdpPrompt;
       const bs = st.bridgeSettings;
       if (bs && typeof bs === 'object') {
-        if (bs.mode && document.activeElement !== modeSel && [...modeSel.options].some(o => o.value === bs.mode)) modeSel.value = bs.mode;
-        if (typeof bs.maxConsecutiveTurns === 'number' && document.activeElement !== turnSel) {
-          const vStr = String(bs.maxConsecutiveTurns);
-          if (![...turnSel.options].some(o => o.value === vStr)) turnSel.add(new Option(`${t('ui.integrate.aistudio_turns_label')}: ${vStr}`, vStr));
-          turnSel.value = vStr;
-        }
-        if (typeof bs.turnDelayMs === 'number' && document.activeElement !== delaySel) {
-          const dStr = String(bs.turnDelayMs);
-          if (![...delaySel.options].some(o => o.value === dStr)) delaySel.add(new Option(`${t('ui.integrate.aistudio_delay_label')}: ${dStr}ms`, dStr));
-          delaySel.value = dStr;
-        }
-        if (typeof bs.resultBudgetChars === 'number' && document.activeElement !== budgetSel) {
-          const bStr = String(bs.resultBudgetChars);
-          if (![...budgetSel.options].some(o => o.value === bStr)) budgetSel.add(new Option(`${t('ui.integrate.aistudio_budget_label')}: ${Math.round(bs.resultBudgetChars / 1000)}k`, bStr));
-          budgetSel.value = bStr;
-        }
+        if (bs.mode) setModeUi(bs.mode);
+        if (typeof bs.maxConsecutiveTurns === 'number') setTurnsUi(bs.maxConsecutiveTurns);
+        if (typeof bs.turnDelayMs === 'number' && document.activeElement !== delaySel) { const dStr = String(bs.turnDelayMs); if (![...delaySel.options].some(o => o.value === dStr)) delaySel.add(new Option(t('ui.integrate.aistudio_delay_label') + ': ' + dStr + 'ms', dStr)); delaySel.value = dStr; }
+        if (typeof bs.resultBudgetChars === 'number' && document.activeElement !== budgetSel) { const bStr = String(bs.resultBudgetChars); if (![...budgetSel.options].some(o => o.value === bStr)) budgetSel.add(new Option(t('ui.integrate.aistudio_budget_label') + ': ' + Math.round(bs.resultBudgetChars / 1000) + 'k', bStr)); budgetSel.value = bStr; }
         if (typeof bs.virtualCursor === 'boolean' && document.activeElement !== vcOpt.cb) vcOpt.cb.checked = bs.virtualCursor;
         if (typeof bs.autoSubmitSeed === 'boolean' && document.activeElement !== asOpt.cb) asOpt.cb.checked = bs.autoSubmitSeed;
         if (typeof bs.autoPilot === 'boolean' && document.activeElement !== apOpt.cb) apOpt.cb.checked = bs.autoPilot;
@@ -694,113 +645,70 @@ export async function rendrePanneauIntegrer(ctx) {
 
     const paintStatus = (st) => {
       if (!st) return;
-      syncBrowserSelect(st);
-      renderBrowserDiag(st);
-      renderAttachedTabs(st);
-      pwrBox.hidden = !st.connected;
+      lastStatus = st;
+      syncBrowserSelect(st); renderBrowserDiag(st); renderAttachedTabs(st);
       if (st.connected) {
         const tel = st.telemetry || {};
         const used = Number(tel.totalTokens || 0);
         const win = Number(tel.contextWindow || 1048576) || 1048576;
         const pct = used > 0 ? Math.round((used / win) * 1000) / 10 : 0;
-        pwrTel.textContent = used > 0
-          ? `${used.toLocaleString()} / ${Math.round(win / 1000)}k (${pct}%)${tel.finishReason ? ' · ' + tel.finishReason : ''}`
-          : t('ui.integrate.aistudio_tel_idle');
+        pwrTel.textContent = used > 0 ? used.toLocaleString() + ' / ' + Math.round(win / 1000) + 'k (' + pct + '%)' + (tel.finishReason ? ' · ' + tel.finishReason : '') : '';
         pwrCtxTrack.hidden = used <= 0;
-        if (used > 0) {
-          pwrCtxFill.style.width = `${Math.min(100, pct)}%`;
-          pwrCtxFill.className = 'aistudio-ctx-fill' + (pct >= 80 ? ' crit' : pct >= 60 ? ' warn' : '');
-        }
+        if (used > 0) { pwrCtxFill.style.width = Math.min(100, pct) + '%'; pwrCtxFill.className = 'aistudio-ctx-fill' + (pct >= 80 ? ' crit' : pct >= 60 ? ' warn' : ''); }
         const workers = Array.isArray(st.swarmWorkers) ? st.swarmWorkers : [];
-        bSwarmStop.hidden = workers.length === 0;
-        swList.hidden = workers.length === 0;
-        if (workers.length) swList.textContent = workers.map(w => `${w.role}${w.branch ? ' [' + w.branch + ']' : ''}`).join(' · ');
-      }
+        bSwarmStop.hidden = workers.length === 0; swList.hidden = workers.length === 0;
+        if (workers.length) swList.textContent = workers.map(w => w.role + (w.branch ? ' [' + w.branch + ']' : '')).join(' · ');
+      } else { pwrTel.textContent = ''; pwrCtxTrack.hidden = true; }
       const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
       const uniqDetNames = [...new Set(det.map(b => b.browser || 'Browser'))];
       if (st.connected) {
-        const baseTab = st.tabTitle || 'Google AI Studio';
-        const extraTabs = (Number(st.attachedTabs) || 1) > 1 ? ' (+' + (Number(st.attachedTabs) - 1) + ')' : '';
-        dState.className = 'aistudio-cdp-pill ready';
-        dState.textContent = t('ui.integrate.aistudio_status_connected', {
-          browser: st.browser || 'Browser',
-          tab: baseTab + extraTabs,
-          calls: String(st.totalCalls || 0),
-        });
-        bDisc.hidden = false;
+        heroDot.className = 'ais-dot on'; dState.className = 'aistudio-cdp-pill ready';
+        dState.textContent = t('ui.integrate.aistudio_browser_linked', { tabs: String(Number(st.attachedTabs) || 0) });
+        heroSub.textContent = t('ui.integrate.ais_hero_sub_conn', { browser: st.browser || 'Browser', tabs: String(Number(st.attachedTabs) || 0), calls: String(st.totalCalls || 0) });
+        bAttach.hidden = true; bDisc.hidden = false;
       } else if (st.phase === 'reconnecting') {
-        dState.className = 'aistudio-cdp-pill off';
+        heroDot.className = 'ais-dot ready'; dState.className = 'aistudio-cdp-pill off';
         dState.textContent = t('ui.integrate.aistudio_status_reconnecting', { browser: st.browser || st.selectedBrowser || 'Browser' });
-        bDisc.hidden = false;
+        heroSub.textContent = t('ui.integrate.ais_hero_sub_idle'); bAttach.hidden = false; bDisc.hidden = false;
       } else if (uniqDetNames.length) {
-        dState.className = 'aistudio-cdp-pill ready';
+        heroDot.className = 'ais-dot ready'; dState.className = 'aistudio-cdp-pill ready';
         dState.textContent = t('ui.integrate.aistudio_status_ready', { browser: uniqDetNames.join(', ') });
-        bDisc.hidden = true;
+        heroSub.textContent = t('ui.integrate.ais_hero_sub_ready', { browser: uniqDetNames[0] }); bAttach.hidden = false; bDisc.hidden = true;
       } else {
-        dState.className = 'aistudio-cdp-pill off';
-        dState.textContent = t('ui.integrate.aistudio_status_idle');
-        bDisc.hidden = true;
+        heroDot.className = 'ais-dot idle'; dState.className = 'aistudio-cdp-pill off';
+        dState.textContent = t('ui.integrate.aistudio_status_idle'); heroSub.textContent = t('ui.integrate.ais_hero_sub_idle'); bAttach.hidden = false; bDisc.hidden = true;
       }
-      dErr.textContent = st.error || '';
-      dErr.hidden = !st.error;
+      dErr.textContent = st.error || ''; dErr.hidden = !st.error;
     };
-
-    const refreshDirect = async () => {
-      try { paintStatus(await api('aistudio/status')); }
-      catch { dState.textContent = t('ui.integrate.aistudio_status_idle'); }
-    };
-
-    const savePrefsOnly = () => {
-      api('action', {
-        nom: 'aistudio-prefs',
-        browser: bSel.value || 'auto',
-        persistent: !!pCb.checked,
-        autoApproveCdpPrompt: !!aaCb.checked,
-        autoLinkBrowsers: currentAutoLink,
-      }).catch(() => {});
-    };
-    bSel.addEventListener('change', savePrefsOnly);
-    bRefWins.addEventListener('click', () => refreshDirect());
-    pCb.addEventListener('change', savePrefsOnly);
-    aaCb.addEventListener('change', savePrefsOnly);
-
+    const refreshDirect = async () => { try { paintStatus(await api('aistudio/status')); } catch { dState.textContent = t('ui.integrate.aistudio_status_idle'); } };
+    const savePrefsOnly = () => { api('action', { nom: 'aistudio-prefs', browser: bSel.value || 'auto', persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked, autoLinkBrowsers: currentAutoLink }).catch(() => {}); };
+    bSel.addEventListener('change', savePrefsOnly); bRefWins.addEventListener('click', () => refreshDirect()); pCb.addEventListener('change', savePrefsOnly); aaCb.addEventListener('change', savePrefsOnly);
     const runDirectAction = async (nom) => {
-      bAttach.disabled = true; bLaunch.disabled = true; bDisc.disabled = true;
-      dErr.hidden = true;
+      bAttach.disabled = true; bLaunch.disabled = true; bDisc.disabled = true; dErr.hidden = true;
       try {
-        const r = await api('action', {
-          nom, browser: bSel.value || 'auto', persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked,
-        });
+        const r = await api('action', { nom, browser: bSel.value || 'auto', persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked });
         if (r && r.status) paintStatus(r.status);
-        if (r && r.ok) {
-          toast(nom === 'aistudio-disconnect' ? t('ui.integrate.aistudio_disconnected_toast') : t('ui.integrate.aistudio_connected_toast'));
-        } else {
-          const errMsg = (r && (r.error || r.message)) || 'Connection failed';
-          dErr.textContent = errMsg; dErr.hidden = false; toast(errMsg, true);
-        }
-      } catch (e) {
-        const errMsg = e && e.message ? e.message : String(e);
-        dErr.textContent = errMsg; dErr.hidden = false; toast(errMsg, true);
-      } finally {
-        bAttach.disabled = false; bLaunch.disabled = false; bDisc.disabled = false;
-      }
+        if (r && r.ok) toast(nom === 'aistudio-disconnect' ? t('ui.integrate.aistudio_disconnected_toast') : t('ui.integrate.aistudio_connected_toast'));
+        else { const errMsg = (r && (r.error || r.message)) || 'Connection failed'; dErr.textContent = errMsg; dErr.hidden = false; toast(errMsg, true); }
+      } catch (e) { const errMsg = e && e.message ? e.message : String(e); dErr.textContent = errMsg; dErr.hidden = false; toast(errMsg, true); }
+      finally { bAttach.disabled = false; bLaunch.disabled = false; bDisc.disabled = false; }
     };
     bAttach.addEventListener('click', () => runDirectAction('aistudio-connect'));
     bLaunch.addEventListener('click', () => runDirectAction('aistudio-launch'));
     bDisc.addEventListener('click', () => runDirectAction('aistudio-disconnect'));
     refreshDirect();
 
-    // Collapsible 2: Alternative MV3 Extension
     const extDet = makeDetailsCard(t('ui.integrate.aistudio_ext_title'), false);
     const eHead = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
     const eHint = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: aiStudioHint });
     const eCopy = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.copy'), disabled: !aiStudioVal });
     const ePre = Object.assign(document.createElement('pre'), { className: 'integrer-pre', textContent: aiStudioVal || linkFallbackMsg });
     eCopy.addEventListener('click', () => { if (aiStudioVal) copyText(aiStudioVal, eCopy); });
-    eHead.append(eHint, eCopy);
-    extDet.body.append(eHead, ePre);
+    eHead.append(eHint, eCopy); extDet.body.append(eHead, ePre);
 
-    wrap.append(directCard, pwrBox, presetDet.det, extDet.det);
+    advStack.append(surfDet.det, advDet.det, swarmDet.det, extDet.det);
+    step4.append(advStack);
+    wrap.append(step1, step2, step3, step4);
     catBody.replaceChildren(wrap);
   };
 
@@ -1231,3 +1139,4 @@ export async function rendrePanneauIntegrer(ctx) {
   cont.replaceChildren(headBar, catBody);
   showCat(integrerCatActive);
 }
+

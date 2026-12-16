@@ -615,6 +615,7 @@ pub const SIDE_EFFECT_TOOLS: &[&str] = &[
     "run_task",
     "ext_call",
     "virtual_mouse",
+    "browser_upload",
     "request_access",
     "set_project",
 ];
@@ -726,8 +727,10 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, allow_private_network: b
             json!({"type":"object","properties":{"query":{"type":"string"},"server":{"type":"string"},"include_schema":{"type":"boolean"},"refresh":{"type":"boolean"}}}), true, false),
         def("ext_call", "Call a tool on an external MCP server (policy-gated: auto, ask via UI approval, or deny). Supports optional idempotency_key.",
             json!({"type":"object","properties":{"server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},"idempotency_key":{"type":"string"}},"required":["server","tool"]}), false, false),
-        def("virtual_mouse", "Control an independent virtual mouse with its own visual overlay cursor and background window input (UIA Invoke/Value + PostMessage + PrintWindow). NEVER moves the user's physical mouse cursor or steals window focus. Actions: status, list_windows, inspect, screenshot, move, click, double_click, right_click, scroll, type_text, press_key, hide.",
-            json!({"type":"object","properties":{"action":{"type":"string","enum":["status","list_windows","inspect","screenshot","move","click","double_click","right_click","scroll","type_text","press_key","hide"]},"hwnd":{"type":"integer","description":"Target window handle from list_windows"},"pid":{"type":"integer","description":"Optional target process ID"},"title":{"type":"string","description":"Optional case-insensitive window title/process filter"},"query":{"type":"string","description":"Optional filter for list_windows or inspect"},"x":{"type":"number","description":"Window-local X pixel (or screen X for move without window)"},"y":{"type":"number","description":"Window-local Y pixel (or screen Y for move without window)"},"element_name":{"type":"string","description":"UI Automation element Name for background Invoke/Value"},"automation_id":{"type":"string","description":"UI Automation AutomationId for background Invoke/Value"},"text":{"type":"string","description":"Text to write via background UIA ValuePattern or WM_CHAR"},"key":{"type":"string","description":"Key name for press_key (enter, tab, escape, space, arrows, f1-f12, a-z, 0-9)"},"delta_y":{"type":"integer","description":"Vertical wheel delta (default -120 = scroll down)"},"delta_x":{"type":"integer","description":"Horizontal wheel delta"},"max_elements":{"type":"integer","description":"Max UIA elements returned by inspect (default 100)"}},"required":["action"]}), false, false),
+        def("virtual_mouse", "Control an independent virtual mouse AND virtual keyboard with their own visual overlay (session-tinted cursor + keystroke banner) and background window input (UIA Invoke/Value + PostMessage + menu commands + PrintWindow). NEVER moves the user's physical mouse, never touches the physical keyboard or its Ctrl/Shift/Alt/Caps Lock state, never steals window focus. Actions: status, list_windows, inspect, screenshot, move, click, double_click, right_click, scroll, type_text, press_key (one key, a chord like ctrl+shift+t, or a sequence via keys), hotkey (alias of press_key), hide. A chord with no background route in the target window fails explicitly and sends nothing.",
+            json!({"type":"object","properties":{"action":{"type":"string","enum":["status","list_windows","inspect","screenshot","move","click","double_click","right_click","scroll","type_text","press_key","hotkey","hide"]},"hwnd":{"type":"integer","description":"Target window handle from list_windows"},"pid":{"type":"integer","description":"Optional target process ID"},"title":{"type":"string","description":"Optional case-insensitive window title/process filter"},"query":{"type":"string","description":"Optional filter for list_windows or inspect"},"x":{"type":"number","description":"Window-local X pixel (or screen X for move without window)"},"y":{"type":"number","description":"Window-local Y pixel (or screen Y for move without window)"},"element_name":{"type":"string","description":"UI Automation element Name for background Invoke/Value"},"automation_id":{"type":"string","description":"UI Automation AutomationId for background Invoke/Value"},"text":{"type":"string","description":"Text to write via background UIA ValuePattern or WM_CHAR"},"key":{"type":"string","description":"Key or chord for press_key/hotkey: enter, tab, escape, space, backspace, delete, arrows, home, end, pageup, pagedown, f1-f12, a-z, 0-9, with ctrl/shift/alt/win (e.g. ctrl+a, ctrl+shift+t)"},"keys":{"type":"array","items":{"type":"string"},"description":"Sequence of keys/chords sent in order, all resolved before anything is sent (e.g. [\"ctrl+a\", \"delete\", \"enter\"])"},"delta_y":{"type":"integer","description":"Vertical wheel delta (default -120 = scroll down)"},"delta_x":{"type":"integer","description":"Horizontal wheel delta"},"max_elements":{"type":"integer","description":"Max UIA elements returned by inspect (default 100)"}},"required":["action"]}), false, false),
+        def("browser_upload", "Upload one or more project files to an open Chromium browser tab (Google Colab, Google Drive, web forms, etc.) in the background via CDP — NEVER opens an OS file picker dialog, NEVER moves the user's physical mouse, and NEVER steals window focus. Supports static <input type=\"file\"> (selector) and dynamic file choosers (trigger_selector or trigger_text). Enforces project folder jail and secret-file rules.",
+            json!({"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"Project-relative file paths to upload"},"path":{"type":"string","description":"Single project-relative file path (shorthand for paths)"},"url_contains":{"type":"string","description":"Case-insensitive substring of the target browser tab URL"},"title":{"type":"string","description":"Case-insensitive substring of the target browser tab title"},"selector":{"type":"string","description":"CSS selector for <input type=\"file\"> (default) or clickable upload trigger"},"trigger_selector":{"type":"string","description":"CSS selector of a button that dynamically opens a file chooser (e.g. Colab/Drive)"},"trigger_text":{"type":"string","description":"Visible text or aria-label of a button that dynamically opens a file chooser"},"cdp_port":{"type":"integer","description":"Optional explicit Chromium CDP port (auto-discovers if omitted)"},"timeout_ms":{"type":"integer","description":"Timeout in ms waiting for dynamic file chooser (500-12000, default 5000)"}}}), false, false),
         def("request_access", "Ask the user (via the rebound-mcp UI) to grant access to an extra folder, a host task, a read-only file override, a discovered external MCP server (ext_server), or an external MCP tool (ext_tool).",
             json!({"type":"object","properties":{"kind":{"type":"string","enum":["folder","task","read_only_override","ext_tool","ext_server"]},"target":{"type":"string"},"reason":{"type":"string"},"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["kind","target","reason"]}), true, false),
         def("check_access_request", "Check the user's decision on a pending access request created by request_access or run_task.",
@@ -867,6 +870,25 @@ pub fn extract_target(name: &str, args: &Value) -> String {
             act.to_string()
         } else {
             format!("{act} {tgt}")
+        };
+    }
+    if name == "browser_upload" {
+        let tab = args
+            .get("url_contains")
+            .and_then(|v| v.as_str())
+            .or_else(|| args.get("title").and_then(|v| v.as_str()))
+            .unwrap_or("tab");
+        let first = args
+            .get("paths")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .or_else(|| args.get("path").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        return if first.is_empty() {
+            tab.to_string()
+        } else {
+            format!("{first} -> {tab}")
         };
     }
     if matches!(name, "interact_job" | "job_status" | "stop_job") {
@@ -1170,6 +1192,29 @@ fn record_scene_call(
         if let Some(click) = extract_click_coords(args) {
             ev.insert("click".into(), click);
         }
+        let summary: String = text.chars().take(260).collect();
+        ev.insert("summary".into(), json!(summary));
+        if !session_id.is_empty() {
+            ev.insert("sessionId".into(), json!(session_id));
+            ctx.hub
+                .lock()
+                .unwrap()
+                .set_session_activity(session_id, name, &target_lbl, "ext");
+        }
+        ctx.scene.lock().unwrap().push(ev);
+        return;
+    }
+
+    if name == "browser_upload" {
+        let target_lbl = extract_target(name, args);
+        let mut ev = Map::new();
+        ev.insert("type".into(), json!("ext"));
+        ev.insert("zone".into(), json!("ext"));
+        ev.insert("outil".into(), json!(name));
+        ev.insert("server".into(), json!("browser-cdp"));
+        ev.insert("tool".into(), json!("upload"));
+        ev.insert("cible".into(), json!(target_lbl));
+        ev.insert("ok".into(), json!(ok));
         let summary: String = text.chars().take(260).collect();
         ev.insert("summary".into(), json!(summary));
         if !session_id.is_empty() {
@@ -3556,6 +3601,13 @@ async fn execute_single_tool(
                     .to_string());
                 }
             }
+            let call_args = crate::mcp_hub::guard_virtual_keyboard_ext_call(
+                server_name,
+                &cfg,
+                tool_name,
+                call_args,
+                rules.protect_user_keyboard,
+            )?;
             let call_args = crate::mcp_hub::guard_virtual_mouse_ext_call(
                 server_name,
                 &cfg,
@@ -3617,6 +3669,7 @@ async fn execute_single_tool(
                 &args,
                 session_id,
                 rules.protect_user_mouse,
+                rules.protect_user_keyboard,
                 rules.ocr_external_images,
                 rules.pass_external_images,
                 &crate::config::captures_dir(),
@@ -3634,6 +3687,26 @@ async fn execute_single_tool(
                 }
             }
             Ok(with_hook_note(out.text, hook_note))
+        }
+        "browser_upload" => {
+            let hook_note = run_pre_tool_hook(
+                &rules,
+                "browser_upload",
+                args.clone(),
+                &root,
+                session_id,
+            )
+            .await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let out = Box::pin(crate::browser_upload::execute_browser_upload(
+                &args,
+                &root,
+                &rules,
+                skip_jail,
+                remaining,
+            ))
+            .await?;
+            Ok(with_hook_note(out, hook_note))
         }
         "code_intel" => {
             let action = args
