@@ -3,6 +3,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.45.4] - 2026-12-16 — Gemini Web Auto-Continue `no_turn_text` Fix
+
+### Fixed
+
+**Plain** :
+- **Gemini Web Auto-Continue (`Watch` / `no_turn_text`)**: no longer gets stuck on `Watch` when a trailing hidden/empty `model-response` shell sits at the bottom of the chat or when turn text lives inside a nested content container or shadow root.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: updated `gemini.findModelTurns()` to add `structured-content-container, .response-container-content` fallback selectors and trim trailing invisible or stray empty `model-response` shells (while preserving genuine pending unanswered user turns), hardened `gemini.extractTurnText()` with dedicated content-container, open `shadowRoot` (`collectNodeTextWithShadow`), and `innerText` fallbacks, bumped `AUTOCONTINUE_VERSION` to `3.45.4`, and added DOM test #69.
+
 ## [3.45.3] - 2026-12-16 — Full Animated Studio Timeline Replay & AI Studio Pill Fix
 
 ### Changed

@@ -3095,6 +3095,69 @@ function freePort() {
           fs.readFileSync(path.join(ROOT, 'interface', 'app.css'), 'utf8').includes('allow-discrete'),
         JSON.stringify({ falseDraftOnEmptyShell, realDraftOnBlobImg })
       );
+
+      // 69. Gemini Web no_turn_text fix: trims trailing empty/hidden model-response shells without hiding pending user turns, and falls back to shadowRoot/content nodes
+      const prevWinNt = global.window;
+      global.window = { innerWidth: 1280, innerHeight: 800, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) };
+      const realTurnNt = Object.assign(mkVisEl('model-response', {
+        textContent: 'R\u00e9ponds \u00ab continue \u00bb pour lire les 2 derniers onglets.',
+      }), {
+        cloneNode: () => ({ querySelectorAll: () => [], textContent: 'R\u00e9ponds \u00ab continue \u00bb pour lire les 2 derniers onglets.' }),
+        querySelectorAll: () => [],
+        compareDocumentPosition: () => 2, // user turn precedes realTurnNt
+      });
+      const strayEmptyTail = Object.assign(mkVisEl('model-response', { textContent: '' }), {
+        cloneNode: () => ({ querySelectorAll: () => [], textContent: '' }),
+        querySelectorAll: () => [],
+      });
+      const prevUserTurn = Object.assign(mkVisEl('user-query', { textContent: 'continue' }), {
+        querySelectorAll: () => [],
+      });
+      const docWithStrayTail = {
+        querySelectorAll: sel => {
+          if (sel === 'model-response') return [realTurnNt, strayEmptyTail];
+          if (sel === 'user-query') return [prevUserTurn];
+          return [];
+        },
+      };
+      const turnsTrimmed = gemAd ? gemAd.findModelTurns(docWithStrayTail) : [];
+      const trimmedText = gemAd && turnsTrimmed.length ? gemAd.extractTurnText(turnsTrimmed[turnsTrimmed.length - 1]) : '';
+      // Shadow DOM fallback when cloneNode yields empty text
+      const shadowTurn = {
+        isConnected: true,
+        nodeType: 1,
+        tagName: 'MODEL-RESPONSE',
+        cloneNode: () => ({ querySelectorAll: () => [], textContent: '' }),
+        querySelectorAll: () => [],
+        shadowRoot: {
+          childNodes: [{ nodeType: 3, nodeValue: 'R\u00e9ponds \u00ab continue \u00bb pour livrer le fichier.' }],
+        },
+      };
+      const shadowExtracted = gemAd ? gemAd.extractTurnText(shadowTurn) : '';
+      // Pending unanswered user turn must still be preserved when user-query follows previous model turn
+      const olderTurn = Object.assign(mkVisEl('model-response', { textContent: '\u00c9tape 1 faite.' }), {
+        cloneNode: () => ({ querySelectorAll: () => [], textContent: '\u00c9tape 1 faite.' }),
+        querySelectorAll: () => [],
+        compareDocumentPosition: () => 4, // newer user turn follows olderTurn
+      });
+      const docPending = {
+        querySelectorAll: sel => {
+          if (sel === 'model-response') return [olderTurn, strayEmptyTail];
+          if (sel === 'user-query') return [prevUserTurn];
+          return [];
+        },
+      };
+      const turnsPending = gemAd ? gemAd.findModelTurns(docPending) : [];
+      if (prevWinNt === undefined) delete global.window; else global.window = prevWinNt;
+      ok(
+        'Gemini Web findModelTurns trims stray empty trailing shells, preserves pending turns, and extractTurnText reads shadowRoot fallback',
+        turnsTrimmed.length === 1 &&
+          turnsTrimmed[0] === realTurnNt &&
+          trimmedText.includes('continue') &&
+          shadowExtracted.includes('continue') &&
+          turnsPending.length === 2,
+        JSON.stringify({ trimmedLen: turnsTrimmed.length, trimmedText, shadowExtracted, pendingLen: turnsPending.length })
+      );
     }
   }
 

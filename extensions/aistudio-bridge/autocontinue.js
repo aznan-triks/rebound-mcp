@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.45.3';
+  const AUTOCONTINUE_VERSION = '3.45.4';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -1850,6 +1850,43 @@
     'button',
   ].join(', ');
 
+  const GEMINI_CONTENT_CHROME_STRIP = [
+    'model-thoughts',
+    '.thoughts-container',
+    '.thought-panel',
+    'message-actions',
+    '.response-footer',
+    '.buttons-container',
+    'mat-icon',
+  ].join(', ');
+
+  function collectNodeTextWithShadow(node, stripSelector) {
+    if (!node) return '';
+    if (node.nodeType === 3) return String(node.nodeValue || '');
+    if (node.nodeType === 1) {
+      if (stripSelector && typeof node.matches === 'function') {
+        try {
+          if (node.matches(stripSelector)) return '';
+        } catch {
+          // ignore selector errors
+        }
+      }
+      if (node.tagName === 'BR') return '\n';
+    }
+    let out = '';
+    if (node.shadowRoot && node.shadowRoot.childNodes) {
+      for (const ch of node.shadowRoot.childNodes) {
+        out += collectNodeTextWithShadow(ch, stripSelector);
+      }
+    }
+    if (node.childNodes) {
+      for (const ch of node.childNodes) {
+        out += collectNodeTextWithShadow(ch, stripSelector);
+      }
+    }
+    return out;
+  }
+
   function cleanButtonLabel(btn) {
     if (!btn) return '';
     try {
@@ -1974,10 +2011,40 @@
         () => [...root.querySelectorAll('model-response')],
         () => [...root.querySelectorAll('message-content.model-response-text, .model-response-text')],
         () => [...root.querySelectorAll('[data-message-author-role="model"], [data-turn-role="model"]')],
+        () => [...root.querySelectorAll('structured-content-container, .response-container-content')],
       ];
       for (const fn of strategies) {
-        const list = fn().filter(el => el && el.isConnected);
-        if (list.length) return list;
+        let list = fn().filter(el => el && el.isConnected && !(el.closest && el.closest('#rebound-autocontinue-host, user-query')));
+        if (list.length > 1) {
+          list = list.filter(el => !list.some(other => other !== el && other.contains && other.contains(el)));
+        }
+        if (!list.length) continue;
+        // Trim trailing hidden or stray empty model-response shells when an earlier turn has text
+        // and no newer user-query sits between them (preserves pending unanswered turns).
+        if (list.length > 1) {
+          const userTurns = this.findUserTurns(root);
+          const lastUser = userTurns.length ? userTurns[userTurns.length - 1] : null;
+          while (list.length > 1) {
+            const tail = list[list.length - 1];
+            const prev = list[list.length - 2];
+            const tailVisible = isVisible(tail);
+            const tailText = this.extractTurnText(tail);
+            if (tailVisible && tailText) break;
+            const userBetween = Boolean(
+              lastUser &&
+              prev &&
+              typeof prev.compareDocumentPosition === 'function' &&
+              (prev.compareDocumentPosition(lastUser) & 4)
+            );
+            if (userBetween && tailVisible) break;
+            if (!tailVisible || (!tailText && this.extractTurnText(prev))) {
+              list.pop();
+            } else {
+              break;
+            }
+          }
+        }
+        return list;
       }
       return [];
     },
@@ -2134,10 +2201,43 @@
     },
     extractTurnText(turnEl) {
       if (!turnEl) return '';
-      const clone = turnEl.cloneNode(true);
-      clone.querySelectorAll(GEMINI_CHROME_STRIP).forEach(n => n.remove());
-      clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
-      return (clone.textContent || '').trim();
+      if (typeof turnEl.cloneNode === 'function') {
+        const clone = turnEl.cloneNode(true);
+        if (typeof clone.querySelectorAll === 'function') {
+          clone.querySelectorAll(GEMINI_CHROME_STRIP).forEach(n => n.remove());
+          clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+        }
+        const direct = (clone.textContent || '').trim();
+        if (direct) return direct;
+      }
+      // Fallback 1: dedicated Gemini response content containers (protects against outer wrapper chrome classes)
+      if (typeof turnEl.querySelectorAll === 'function') {
+        const contentNodes = [...turnEl.querySelectorAll(
+          'message-content, .model-response-text, .markdown, .response-content, structured-content-container'
+        )];
+        const parts = [];
+        for (const node of contentNodes) {
+          if (contentNodes.some(other => other !== node && other.contains && other.contains(node))) continue;
+          if (typeof node.cloneNode === 'function') {
+            const c = node.cloneNode(true);
+            if (typeof c.querySelectorAll === 'function') {
+              c.querySelectorAll(GEMINI_CONTENT_CHROME_STRIP).forEach(n => n.remove());
+              c.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+            }
+            const t = (c.textContent || '').trim();
+            if (t) parts.push(t);
+          }
+        }
+        if (parts.length) return parts.join('\n').trim();
+      }
+      // Fallback 2: traverse open shadowRoot trees (cloneNode does not clone shadow DOM)
+      const shadowTxt = collectNodeTextWithShadow(turnEl, GEMINI_CHROME_STRIP).trim();
+      if (shadowTxt) return shadowTxt;
+      // Fallback 3: rendered innerText if present
+      if (typeof turnEl.innerText === 'string' && turnEl.innerText.trim()) {
+        return turnEl.innerText.trim();
+      }
+      return '';
     },
     findContinueButton(doc) {
       const root = doc || document;
