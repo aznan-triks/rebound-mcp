@@ -1698,15 +1698,18 @@ async fn handle_admin(
                 return Json(json!({ "success": false, "error": format!("Unknown tunnel mode: {mode}") })).into_response();
             }
             stop_tunnel(&state.tunnel);
+            let persist = b.get("persist").and_then(|v| v.as_bool()).unwrap_or(true);
             let proj_root = state.tool_ctx.project_root.read().unwrap().clone();
-            if b.get("scope").and_then(|x| x.as_str()) == Some("global") {
-                let mut patch = Map::new();
-                patch.insert("tunnel".into(), json!(mode));
-                let _ = save_config_patch(patch);
-            } else {
-                let _ = crate::config::update_project_overrides(&proj_root, |m| {
-                    m.insert("tunnel".into(), json!(mode));
-                });
+            if persist {
+                if b.get("scope").and_then(|x| x.as_str()) == Some("global") {
+                    let mut patch = Map::new();
+                    patch.insert("tunnel".into(), json!(mode));
+                    let _ = save_config_patch(patch);
+                } else {
+                    let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                        m.insert("tunnel".into(), json!(mode));
+                    });
+                }
             }
             let res = start_tunnel(
                 state.tunnel.clone(),

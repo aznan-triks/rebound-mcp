@@ -1904,6 +1904,36 @@ fn set_nested(obj: &mut Map<String, Value>, dotted: &str, val: Value) {
     }
 }
 
+async fn sync_live_tunnel_mode(state: &UiState, target_project: Option<&Path>) {
+    let target_norm = target_project.map(crate::config::normalize_project_key);
+    let mut touched_funnel = false;
+    for rec in state.list_instances() {
+        if rec.project.is_empty() {
+            continue;
+        }
+        let rec_path = Path::new(&rec.project);
+        if let Some(ref tn) = target_norm {
+            if crate::config::normalize_project_key(rec_path) != *tn {
+                continue;
+            }
+        }
+        let mode = crate::config::effective_tunnel_mode_for_folder(&rec.project);
+        if mode == "funnel" {
+            touched_funnel = true;
+        }
+        let _ = state
+            .call_mcp_admin(
+                "set-tunnel",
+                Some(json!({ "mode": mode, "persist": false })),
+                rec.port,
+            )
+            .await;
+    }
+    if touched_funnel {
+        refresh_funnel_routes(state).await;
+    }
+}
+
 async fn sync_live_project_settings(state: &UiState, target_project: Option<&Path>) {
     let target_norm = target_project.map(crate::config::normalize_project_key);
     let bac_global = load_json_object(&crate::config::sandbox_config_file());
@@ -1974,6 +2004,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
         if payload.get("_resetAll").and_then(|v| v.as_bool()) == Some(true) {
             let _ = crate::config::update_project_overrides(proj_p, |m| m.clear());
             sync_live_project_settings(state, Some(proj_p)).await;
+            sync_live_tunnel_mode(state, Some(proj_p)).await;
             return Json(json!({
                 "ok": true,
                 "recharger": true,
@@ -1987,10 +2018,11 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let (nested_key, need_sync) = if let Some(rest) = reset_key.strip_prefix("bac:") {
+            let (nested_key, need_sync, need_tunnel_sync) = if let Some(rest) = reset_key.strip_prefix("bac:") {
                 (
                     format!("sandbox.{rest}"),
                     matches!(rest, "worktreeParSeance" | "autoriserReseauLocal"),
+                    false,
                 )
             } else {
                 let rest = reset_key.strip_prefix("easy:").unwrap_or(reset_key);
@@ -2006,6 +2038,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                             | "worktreeIsolation"
                             | "rules.autoApproveRequests"
                     ),
+                    rest == "tunnel",
                 )
             };
             let _ = crate::config::update_project_overrides(proj_p, |m| {
@@ -2013,6 +2046,9 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             });
             if need_sync {
                 sync_live_project_settings(state, Some(proj_p)).await;
+            }
+            if need_tunnel_sync {
+                sync_live_tunnel_mode(state, Some(proj_p)).await;
             }
             return Json(json!({
                 "ok": true,
@@ -2061,6 +2097,9 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                 _ => {}
             });
             sync_live_project_settings(state, Some(proj_p)).await;
+            if preset == "inherit" {
+                sync_live_tunnel_mode(state, Some(proj_p)).await;
+            }
             return Json(json!({
                 "ok": true,
                 "recharger": true,
@@ -2080,6 +2119,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                 *m = src_ov;
             });
             sync_live_project_settings(state, Some(proj_p)).await;
+            sync_live_tunnel_mode(state, Some(proj_p)).await;
             return Json(json!({
                 "ok": true,
                 "recharger": true,
@@ -2150,6 +2190,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
     let mut touched_easy = false;
     let mut touched_bac = false;
     let mut live_sync_needed = false;
+    let mut tunnel_sync_needed = false;
     let mut tray_setting_touched = false;
     let mut startup_extra = String::new();
 
@@ -2235,6 +2276,9 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                     | "rules.autoApproveRequests"
             ) {
                 live_sync_needed = true;
+            }
+            if rest == "tunnel" {
+                tunnel_sync_needed = true;
             }
             let val_to_write = if matches!(
                 rest,
@@ -2495,6 +2539,9 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
     }
     if live_sync_needed {
         sync_live_project_settings(state, project_path.as_deref()).await;
+    }
+    if tunnel_sync_needed {
+        sync_live_tunnel_mode(state, project_path.as_deref()).await;
     }
 
     Json(json!({

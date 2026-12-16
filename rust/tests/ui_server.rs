@@ -544,3 +544,44 @@ async fn ui_action_restaurer_and_reparer_tunnel_work_cleanly() {
     assert_eq!(rep_id["ok"], Value::Bool(false));
     assert_eq!(rep_id["repaired"], json!(0));
 }
+
+#[tokio::test]
+async fn ui_project_tunnel_override_and_reset_work_cleanly() {
+    let home = TempDir::new("easymcp-ui-tunnel-proj");
+    let proj = TempDir::new("easymcp-ui-tunnel-target");
+    let cfg_dir = home.path.join(".easy-mcp");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.json"),
+        serde_json::to_string_pretty(&json!({ "tunnel": "funnel" })).unwrap(),
+    )
+    .unwrap();
+
+    let ui = TestUiServer::start(&home.path);
+    let proj_str = proj.path.to_string_lossy().to_string();
+
+    let save_res = ui
+        .post_json(
+            "/api/reglages",
+            json!({ "_project": proj_str, "easy:tunnel": "none" }),
+        )
+        .await;
+    assert_eq!(save_res["ok"], Value::Bool(true));
+
+    let reset_key = ui
+        .post_json(
+            "/api/reglages",
+            json!({ "_project": proj_str, "_resetKey": "easy:tunnel" }),
+        )
+        .await;
+    assert_eq!(reset_key["ok"], Value::Bool(true));
+    assert_eq!(reset_key["recharger"], Value::Bool(true));
+
+    let reset_all = ui
+        .post_json(
+            "/api/reglages",
+            json!({ "_project": proj_str, "_resetAll": true }),
+        )
+        .await;
+    assert_eq!(reset_all["ok"], Value::Bool(true));
+}
