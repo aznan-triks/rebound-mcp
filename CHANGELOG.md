@@ -3,6 +3,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.45.3] - 2026-12-16 — Full Animated Studio Timeline Replay & AI Studio Pill Fix
+
+### Changed
+
+**Plain** :
+- **Full animations during Studio timeline replay**: pressing Play now replays every step with full live animations—tree opening, agent cursor, diff erase/typing, read-scan, terminal streaming, and minimap—at the chosen speed (0.5x–4x).
+- **Studio binary notices & menu transitions**: binary file previews now animate on entry with a subtle scan sweep, and Studio menus/popovers/drawers animate smoothly on both open and close.
+- **AI Studio floating pill**: no longer renders as an empty dark capsule on startup or overlaps the right-hand Run Settings sidebar (*Safety settings* → *Edit*).
+- **Gemini Web Auto-Continue (`Live` & `Draft`)**: exits `Live` immediately once the response toolbar is visible even with a stale loading avatar, ignores icon-only/blank buttons in empty attachment shells, and adds a 2.2s post-submit grace window so `Draft` does not re-trigger while Angular clears the composer.
+
+**Technical** :
+- `interface/app.js`, `interface/app.css`, `test-ui-browser.js`: enriched `pousserTimeline` snapshots (retaining up to 30 full diff snapshots plus read/cmd/ext/web/meta metadata), added `rejouerEtapeAnimee` / `rejouerCmdAnimee` / `boucleReplay` with generation-based cancellation and speed scaling across `afficherFichierEditeur` and `animerLectureEditeur`, added `.studio-binary-notice` entry/scan animations for binary files in Solo & Multi, added `@starting-style` + `allow-discrete` open/close transitions on popovers, menus, and the Session drawer, and asserted live DOM animations during replay in test `6d`.
+- `extensions/aistudio-bridge/content.js`, `test-aistudio-bridge.js`: added `.pill:empty { display: none; }`, immediate `renderPill()` (`Rebound · Connecting...`) + `positionWrapAboveChatBar(true)` on mount before `GET_STATE`, `input` fallback and right-hand sidebar clearance (`ms-right-side-panel`, `[class*="run-settings"]`, `aside`) in `positionWrapAboveChatBar()`, and bumped `BRIDGE_VERSION` to `3.45.3`.
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: returned `false` in `gemini.isGenerating()` as soon as no Stop button is present and response actions are visible, excluded `state.status === 'generating'` from `evaluatePage()` O(1) idle skips, filtered icon-only/blank buttons in `hasComposerAttachment()`, added `lastUserSubmitAt` 2.2s post-submit grace against transient `Draft` re-entry, bumped `AUTOCONTINUE_VERSION` to `3.45.3`, and added DOM behavioral tests #67 and #68.
+
 ## [3.45.2] - 2026-12-16 — Topbar Un-Compact Fix After Window Resize
 
 ### Fixed

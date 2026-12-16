@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.45.0';
+  const AUTOCONTINUE_VERSION = '3.45.3';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -1948,9 +1948,14 @@
       };
       const lastTurnHasActions = Boolean(
         lastTurn &&
-        [...lastTurn.querySelectorAll('message-actions, .response-footer, .buttons-container')].some(isVisible)
+        [...lastTurn.querySelectorAll(
+          'message-actions, [data-test-id="message-actions"], .response-footer, .buttons-container, thumb-up-button, button[aria-label*="Good response" i], button[aria-label*="Bonne r\u00e9ponse" i], button[aria-label*="Bad response" i], button[aria-label*="Mauvaise r\u00e9ponse" i]'
+        )].some(isVisible)
       );
-      if (!lastTurnHasActions && lastTurn && isMcpConnectingText(this.extractTurnText(lastTurn))) {
+      // Once there is no Stop button and the finished response toolbar (thumbs/copy/redo) is visible,
+      // any leftover aria-busy, progress bar, bard-avatar[is-loading], or .response-streaming node is stale.
+      if (lastTurnHasActions) return false;
+      if (lastTurn && isMcpConnectingText(this.extractTurnText(lastTurn))) {
         return true;
       }
       const busyScope = lastTurn || root;
@@ -1959,8 +1964,6 @@
       );
       for (const n of busyNodes) {
         if (n.closest('#rebound-autocontinue-host') || isInEarlierTurn(n) || !isVisible(n)) continue;
-        // After a tool-call limit cutoff, Gemini can leave a stale aria-busy or progress bar on a finished turn that already rendered message-actions.
-        if (lastTurnHasActions && n.matches('[aria-busy="true"], mat-progress-bar')) continue;
         return true;
       }
       return false;
@@ -2118,7 +2121,8 @@
             [...n.querySelectorAll('button')].some(b => {
               if (ignore(b) || !hasRealArea(b, 8, 8)) return false;
               const lbl = `${(b.getAttribute && b.getAttribute('aria-label')) || ''} ${b.textContent || ''}`.trim();
-              if (/\b(?:add|upload|attach|ajouter|importer|joindre)\b/i.test(lbl)) return false;
+              if (/\b(?:add|add_2|upload|attach|attach_file|image|photo|mic|send|expand_more|keyboard_arrow_down|ajouter|importer|joindre)\b/i.test(lbl)) return false;
+              if (!lbl) return false;
               return true;
             });
           if (hasBtn) return true;
@@ -3565,7 +3569,8 @@
         return;
       }
 
-      if (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document)) {
+      const inPostSubmitGrace = Boolean(state.lastUserSubmitAt && (Date.now() - state.lastUserSubmitAt < 2200));
+      if (!inPostSubmitGrace && typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document)) {
         const turnsAtt = adapter.findModelTurns(document);
         const lastAttTxt = turnsAtt.length ? adapter.extractTurnText(turnsAtt[turnsAtt.length - 1]) : '';
         const isTerminalTurn = hasExplicitAskTag(lastAttTxt) ||
@@ -3592,7 +3597,7 @@
 
       const compLive = adapter.findComposer(document);
       const liveDraftText = compLive ? getEditableText(compLive) : '';
-      const hasLiveUserDraft = Boolean(liveDraftText && !isStaleAutoContinueText(liveDraftText, '', state.lastSubmittedPrompt));
+      const hasLiveUserDraft = Boolean(!inPostSubmitGrace && liveDraftText && !isStaleAutoContinueText(liveDraftText, '', state.lastSubmittedPrompt));
       const isActivelyTypingDraft = Boolean(hasLiveUserDraft && state.lastComposerInputAt && (Date.now() - state.lastComposerInputAt < 2500));
       if (hasLiveUserDraft && (isActivelyTypingDraft || state.status === 'mcp_busy')) {
         const turnsDraft = adapter.findModelTurns(document);
@@ -3689,6 +3694,7 @@
 
       // O(1) idle skip when nothing changed and no continue/confirm/retry control, busy MCP job, queued attachment, or armed draft is pending
       if (
+        state.status !== 'generating' &&
         state.status !== 'mcp_busy' &&
         state.status !== 'composer_attachment' &&
         state.status !== 'composer_draft' &&
@@ -3709,6 +3715,7 @@
       const turnKey = `${lastIdx}:${fnv1aHex(cleanText)}`;
 
       if (
+        state.status !== 'generating' &&
         state.status !== 'mcp_busy' &&
         state.status !== 'composer_attachment' &&
         state.status !== 'composer_draft' &&
@@ -4438,6 +4445,7 @@
       );
       state.composerDraftArmed = false;
       state.lastComposerInputAt = 0;
+      if (hasDraft) state.lastUserSubmitAt = Date.now();
       state.consecutiveCount = 0;
       state.consecutiveRetries = 0;
       state.allowCount = 0;
@@ -4480,6 +4488,7 @@
         );
         state.composerDraftArmed = false;
         state.lastComposerInputAt = 0;
+        if (hasDraft) state.lastUserSubmitAt = Date.now();
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
         state.allowCount = 0;

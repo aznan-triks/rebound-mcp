@@ -1989,9 +1989,23 @@ function killProc(p) {
       };
 
       const seenSteps = [{ idx: Number(rng.value), file: document.querySelector('#ed-titre')?.textContent.trim() || '' }];
-      const deadline = Date.now() + 8000;
+      let sawAnimDuringReplay = false;
+      const animObs = new MutationObserver(() => {
+        if (
+          document.querySelector('#ed-code.en-frappe') ||
+          document.querySelector('#ed-code .curseur') ||
+          document.querySelector('#ed-code .ligne-ecrite') ||
+          document.querySelector('#ed-code .efface') ||
+          document.querySelector('#ed-code .ligne-scan-lu')
+        ) {
+          sawAnimDuringReplay = true;
+        }
+      });
+      const edCodeEl = document.querySelector('#ed-code');
+      if (edCodeEl) animObs.observe(edCodeEl, { attributes: true, childList: true, subtree: true });
+      const deadline = Date.now() + 10000;
       while (Date.now() < deadline) {
-        await wait(60);
+        await wait(45);
         const cur = Number(rng.value);
         const file = document.querySelector('#ed-titre')?.textContent.trim() || '';
         if (seenSteps[seenSteps.length - 1].idx !== cur) {
@@ -1999,6 +2013,7 @@ function killProc(p) {
         }
         if (cur >= total - 1 && playBtn.getAttribute('aria-pressed') === 'false') break;
       }
+      animObs.disconnect();
 
       const atEnd = {
         val: Number(rng.value),
@@ -2009,7 +2024,7 @@ function killProc(p) {
         file: document.querySelector('#ed-titre')?.textContent.trim() || '',
       };
       const distinctFiles = [...new Set(seenSteps.map(s => s.file).filter(Boolean))];
-      return { total, atStep1, startedPlaying, seenSteps, distinctFiles, atEnd };
+      return { total, atStep1, startedPlaying, seenSteps, distinctFiles, sawAnimDuringReplay, atEnd };
     })()`);
 
     // Auto-replay from a middle step (step 2): must start there, never go back to step 1, and stop on live
@@ -2109,6 +2124,7 @@ function killProc(p) {
       replayRes.seenSteps[0].idx === 0 &&
       replayRes.seenSteps[replayRes.seenSteps.length - 1].idx === replayRes.atEnd.max &&
       replayRes.distinctFiles.length >= 3 &&
+      replayRes.sawAnimDuringReplay &&
       replayRes.atEnd.val === replayRes.atEnd.max &&
       replayRes.atEnd.mode === 'live' &&
       replayRes.atEnd.playPressed === 'false' &&

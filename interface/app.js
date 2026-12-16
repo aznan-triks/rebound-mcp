@@ -4005,7 +4005,10 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
       majStatsDiff(0, 0);
       $('#reperes').replaceChildren();
       $('#ed-copier').disabled = true;
-      code.replaceChildren(Object.assign(document.createElement('div'), { className: 'l saut', textContent: raisonTexteStudio(e) }));
+      code.replaceChildren(Object.assign(document.createElement('div'), {
+        className: 'l saut' + (e.raison === 'binary' ? ' studio-binary-notice' : ''),
+        textContent: raisonTexteStudio(e)
+      }));
       return;
     }
   }
@@ -4082,7 +4085,9 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
     enrichirOpsDiffIntra(ops);
     e._intraDone = true;
   }
-  const vite = !animer || vitesseStudio === 0;
+  const replaySpeed = Number(opts && opts.replaySpeed) > 0 ? Number(opts.replaySpeed) : 0;
+  const isCancelled = typeof (opts && opts.isCancelled) === 'function' ? opts.isCancelled : null;
+  const vite = !animer || (vitesseStudio === 0 && !replaySpeed);
   const lignes = ops.map(o => ({ o, type: opType(o), text: opText(o), el: ligneCode(o, ext) }));
   const fragOps = document.createDocumentFragment();
   for (const l of lignes) {
@@ -4105,25 +4110,28 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
     return ajouts[0] ? ajouts[0].el : premier;
   }
   const totalChars = ajouts.reduce((s, l) => s + l.text.length + 1, 0);
-  const queueLen = attente.length;
+  const queueLen = replaySpeed ? 0 : attente.length;
   const queueFactor = queueLen >= 8 ? 0.25 : queueLen >= 4 ? 0.48 : queueLen >= 2 ? 0.72 : 1;
-  const speedMult = vitesseStudio === 2 ? 0.48 : 1;
+  const speedMult = replaySpeed ? Math.max(0.18, Math.min(2, 1 / replaySpeed)) : (vitesseStudio === 2 ? 0.48 : 1);
   const rawBudget = Math.min(1350, Math.max(240, 180 + totalChars * 2.8)) * queueFactor * speedMult;
-  const duree = Math.max(160, Math.min(1350, rawBudget));
+  const duree = Math.max(replaySpeed ? 80 : 160, Math.min(1800, rawBudget));
   if (retirees.length) {
     if (e.sessionId !== undefined) {
       await deplacerCurseurVers(retirees[0], `${t('ui.studio.cursor_edit', { file: e.chemin.split('/').pop() })} -${retirees.length}`, false, true, e.sessionId || '', 0.28, true, true, 'edit');
     }
-    const delPause = Math.max(35, Math.round((vitesseStudio === 2 ? 50 : 120) * queueFactor));
+    if (fichierAffiche !== e || (isCancelled && isCancelled())) return null;
+    const delPause = Math.max(20, Math.round(120 * queueFactor * speedMult));
     await pause(delPause);
-    const effaceDur = Math.max(110, Math.round((vitesseStudio === 2 ? 140 : 250) * queueFactor));
-    const stagger = retirees.length > 1 ? Math.min(20, Math.round(130 / retirees.length)) : 0;
+    if (fichierAffiche !== e || (isCancelled && isCancelled())) return null;
+    const effaceDur = Math.max(60, Math.round(250 * queueFactor * speedMult));
+    const stagger = retirees.length > 1 ? Math.min(20, Math.round((130 * speedMult) / retirees.length)) : 0;
     retirees.forEach((l, i) => {
       l.style.setProperty('--efface-dur', effaceDur + 'ms');
       l.style.setProperty('--efface-delay', (i * stagger) + 'ms');
       l.classList.add('efface');
     });
     await pause(effaceDur + (retirees.length - 1) * stagger + 24);
+    if (fichierAffiche !== e || (isCancelled && isCancelled())) return null;
     retirees.forEach(l => l.remove());
   }
   // Frame-rate independent typing speed (chars/ms), identical on 60Hz, 144Hz, and 240Hz displays
@@ -4141,13 +4149,13 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
   try {
     for (let idx = 0; idx < ajouts.length; idx++) {
       const { o, text, el } = ajouts[idx];
-      if (fichierAffiche !== e) { curseur.remove(); el.classList.remove('ligne-active'); return; }
+      if (fichierAffiche !== e || (isCancelled && isCancelled())) { curseur.remove(); el.classList.remove('ligne-active'); return; }
       const htmlLigne = htmlLigneDiff(o, ext, '+');
-      if (performance.now() - animStart > duree + 160 || attente.length >= RATTRAPAGE) {
+      if (performance.now() - animStart > duree + 160 || (!replaySpeed && attente.length >= RATTRAPAGE)) {
         const restant = ajouts.length - idx;
         const parFrame = Math.max(3, Math.ceil(restant / 4));
         for (let k = idx; k < ajouts.length; k += parFrame) {
-          if (fichierAffiche !== e) { curseur.remove(); return; }
+          if (fichierAffiche !== e || (isCancelled && isCancelled())) { curseur.remove(); return; }
           const finLot = Math.min(ajouts.length, k + parFrame);
           for (let j = k; j < finLot; j++) {
             const it = ajouts[j];
@@ -4175,7 +4183,7 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
         let lastFrame = performance.now();
         while (pos < stepper.total) {
           await new Promise(requestAnimationFrame);
-          if (fichierAffiche !== e) { curseur.remove(); el.classList.remove('ligne-active'); return; }
+          if (fichierAffiche !== e || (isCancelled && isCancelled())) { curseur.remove(); el.classList.remove('ligne-active'); return; }
           const now = performance.now();
           // Read cursor geometry at the start of rAF (before mutating DOM) to avoid forced synchronous layout
           if ((needTrack || now - lastCaretTrack >= 95) && e.sessionId !== undefined) {
@@ -4301,6 +4309,7 @@ function majListeChangements() {
 let tlReplayTimer = null;
 let tlReplayActif = false;
 let tlReplayVitesse = 1;
+let tlReplayGen = 0;
 
 function majBarreTimeline() {
   const bar = $('#studio-timeline');
@@ -4357,51 +4366,251 @@ function majBarreTimeline() {
 }
 
 function arreterReplay(majUi = true) {
+  tlReplayGen += 1;
   if (tlReplayTimer) {
     clearTimeout(tlReplayTimer);
     tlReplayTimer = null;
   }
   const etaitActif = tlReplayActif;
   tlReplayActif = false;
+  if (etaitActif) setCurseurClasse('', 'tape', false);
   if (majUi && (etaitActif || $('#studio-timeline'))) majBarreTimeline();
 }
 
-function planifierProchainPasReplay() {
-  if (tlReplayTimer) {
-    clearTimeout(tlReplayTimer);
-    tlReplayTimer = null;
-  }
-  if (!tlReplayActif) return;
+async function pauseReplay(ms, gen) {
   const speed = Number(tlReplayVitesse) > 0 ? Number(tlReplayVitesse) : 1;
-  const delay = Math.max(120, Math.round(900 / speed));
-  tlReplayTimer = setTimeout(() => {
-    tlReplayTimer = null;
-    if (!tlReplayActif || historiqueScene.length < 2 || vueMultiActive) {
-      arreterReplay(true);
-      return;
+  const end = Date.now() + Math.max(25, Math.round(ms / speed));
+  while (Date.now() < end) {
+    if (!tlReplayActif || gen !== tlReplayGen || vueMultiActive) return false;
+    await pause(Math.min(40, end - Date.now()));
+  }
+  return tlReplayActif && gen === tlReplayGen && !vueMultiActive;
+}
+
+async function rejouerCmdAnimee(snap, gen) {
+  const estAnnule = () => !tlReplayActif || gen !== tlReplayGen || vueMultiActive;
+  const speed = Number(tlReplayVitesse) > 0 ? Number(tlReplayVitesse) : 1;
+  const sid = snap.sessionId || '';
+  const commande = snap.commande || snap.label || '';
+  const okCmd = snap.ok !== false;
+  majCarteSpatiale('project', commande, sid);
+  if (!voirTerminal) $('#toggle-terminal')?.click();
+  const term = $('#terminal');
+  if (!term) return;
+  focusPanneau($('#pane-terminal'), sid);
+  const fullCmd = '$ ' + commande;
+  const blocs = [...term.querySelectorAll('.term-bloc')];
+  let bloc = blocs.find(b => {
+    const inv = b.querySelector('.invite');
+    return inv && inv.textContent === fullCmd;
+  }) || null;
+  if (!bloc) {
+    bloc = Object.assign(document.createElement('div'), { className: 'term-bloc' });
+    bloc.dataset.ok = okCmd ? '1' : '0';
+    const entete = Object.assign(document.createElement('div'), { className: 'term-entete' });
+    const invite = Object.assign(document.createElement('span'), { className: 'invite' + (okCmd ? '' : ' rate'), textContent: fullCmd });
+    const badge = Object.assign(document.createElement('span'), { className: 'term-badge ' + (okCmd ? 'ok' : 'ko'), textContent: okCmd ? 'OK' : 'ERR' });
+    const corps = Object.assign(document.createElement('div'), { className: 'term-sortie' });
+    entete.append(invite, badge);
+    bloc.append(entete, corps);
+    term.append(bloc);
+  }
+  const invite = bloc.querySelector('.invite');
+  const corps = bloc.querySelector('.term-sortie');
+  bloc.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  pulseElement(bloc, 'term-entree', 260);
+  await deplacerCurseurVers(bloc, `${t('ui.studio.cursor_cmd')} · ${commande.slice(0, 28)}`, false, false, sid, 0.25, true, false, 'cmd');
+  if (estAnnule()) return;
+  setCurseurClasse(sid, 'tape', true);
+  try {
+    if (invite) {
+      invite.classList.add('en-saisie');
+      const step = Math.max(2, Math.ceil(fullCmd.length / 18));
+      const dChar = Math.max(3, Math.round(9 / speed));
+      for (let i = 1; i <= fullCmd.length; i += step) {
+        if (estAnnule()) { invite.textContent = fullCmd; break; }
+        invite.textContent = fullCmd.slice(0, i);
+        await pause(dChar);
+      }
+      invite.textContent = fullCmd;
+      invite.classList.remove('en-saisie');
     }
-    const nextIdx = (timelineIdx < 0 ? 0 : timelineIdx) + 1;
-    if (nextIdx >= historiqueScene.length - 1) {
-      tlReplayActif = false;
-      allerTimeline(historiqueScene.length - 1, { depuisReplay: true });
-      arreterReplay(true);
-    } else {
-      allerTimeline(nextIdx, { depuisReplay: true });
-      planifierProchainPasReplay();
+    if (estAnnule()) return;
+    if (corps && snap.sortie !== undefined) {
+      const sortie = String(snap.sortie || '').replace(/\s+$/, '').split('\n');
+      corps.replaceChildren();
+      if (sortie.length > 35) {
+        const frag = document.createDocumentFragment();
+        for (const l of sortie) frag.append(Object.assign(document.createElement('div'), { textContent: l }));
+        corps.append(frag);
+      } else {
+        const delai = Math.max(4, Math.round(Math.min(16, 260 / Math.max(1, sortie.length)) / speed));
+        for (const l of sortie) {
+          if (estAnnule()) break;
+          corps.append(Object.assign(document.createElement('div'), { className: 'neuf', textContent: l }));
+          term.scrollTop = term.scrollHeight;
+          await pause(delai);
+        }
+      }
+      term.scrollTop = term.scrollHeight;
     }
-  }, delay);
+    pulseElement(bloc, okCmd ? 'term-ok' : 'term-ko', 660);
+    if (snap.devUrl) {
+      apercuDevUrl = snap.devUrl;
+      rendreApercuAdaptatif(true);
+    }
+    setCurseurMode(sid, 'cmd', okCmd ? '✓' : '✗', okCmd ? 'ok' : 'ko');
+  } finally {
+    setCurseurClasse(sid, 'tape', false);
+  }
+}
+
+async function rejouerEtapeAnimee(snap, gen) {
+  const estAnnule = () => !tlReplayActif || gen !== tlReplayGen || vueMultiActive;
+  if (!snap || estAnnule()) return;
+  const speed = Number(tlReplayVitesse) > 0 ? Number(tlReplayVitesse) : 1;
+  const sid = snap.sessionId || '';
+
+  if (snap.type === 'ecrit') {
+    const cibleEntree = snap.entree || (snap.chemin ? fichiersTouches.get(snap.chemin) : null);
+    if (!cibleEntree) return;
+    const chemin = snap.chemin || cibleEntree.chemin;
+    const nomCourt = chemin.split('/').pop();
+    const existe = snap.existe !== undefined ? snap.existe : cibleEntree.existe !== false;
+    const lbl = !existe ? t('ui.studio.cursor_delete', { file: nomCourt })
+      : cibleEntree.etat === 'n' ? t('ui.studio.cursor_create', { file: nomCourt })
+      : t('ui.studio.cursor_edit', { file: nomCourt });
+    majCarteSpatiale(snap.zone || zonePourChemin(chemin), chemin, sid);
+    if (!trouver(chemin) && existe) ajouterFichier(chemin, true);
+    await ouvrirCheminVivant(chemin, lbl, false, sid);
+    if (estAnnule()) return;
+    marquer(chemin, existe ? 'ecrit' : 'parti');
+    focusPanneau($('#cadre-editeur'), sid);
+    const flashCls = !existe ? 'ed-flash-delete'
+      : cibleEntree.outil === 'undo_change' ? 'ed-flash-undo'
+      : cibleEntree.outil === 'move_path' ? 'ed-flash-move'
+      : cibleEntree.etat === 'n' ? 'ed-flash-create' : '';
+    if (flashCls) pulseElement($('#cadre-editeur'), flashCls, 900);
+    await deplacerCurseurVers($('#ed-titre'), lbl, false, false, sid, 0.35, true, false, 'edit');
+    if (estAnnule()) return;
+    setCurseurClasse(sid, 'tape', true);
+    try {
+      await afficherFichierEditeur(cibleEntree, true, { replaySpeed: speed, isCancelled: estAnnule });
+    } finally {
+      setCurseurClasse(sid, 'tape', false);
+    }
+    if (estAnnule()) return;
+    if (cibleEntree.plus || cibleEntree.moins) {
+      setCurseurMode(sid, 'edit', `+${cibleEntree.plus}/-${cibleEntree.moins}`, 'diff');
+    }
+    return;
+  }
+
+  if (snap.type === 'lu') {
+    const cibleEntree = snap.entree || (snap.chemin ? fichiersTouches.get(snap.chemin) : null);
+    const chemin = snap.chemin || (cibleEntree && cibleEntree.chemin) || '';
+    const nomCourt = chemin === '.' ? '.' : chemin.split('/').pop();
+    const plageTxt = snap.debut ? `:${snap.debut}${snap.fin ? '-' + snap.fin : '+'}` : '';
+    const lblLu = snap.motif
+      ? `${snap.outil === 'find_files' ? '🧭' : '🔎'} ${snap.motif.slice(0, 22)}`
+      : t('ui.studio.cursor_read', { file: `${nomCourt}${plageTxt}` });
+    majCarteSpatiale(snap.zone || zonePourChemin(chemin), chemin, sid);
+    setCurseurMode(sid, snap.motif ? 'search' : 'read');
+    if (chemin) {
+      const noeudLu = await ouvrirCheminVivant(chemin, lblLu, false, sid, !!snap.isDir);
+      if (estAnnule()) return;
+      if (snap.motif && noeudLu) pulseElement(noeudLu, 'arbre-match-pulse', 950);
+      marquer(chemin, 'lu');
+    }
+    if (cibleEntree) {
+      focusPanneau($('#cadre-editeur'), sid);
+      const ligneCible = await afficherFichierEditeur(cibleEntree, false, { differeLecture: true, pourLecture: true });
+      if (estAnnule()) return;
+      await animerLectureEditeur(ligneCible, false, sid, lblLu, { replaySpeed: speed, isCancelled: estAnnule });
+    }
+    return;
+  }
+
+  if (snap.type === 'cmd') {
+    await rejouerCmdAnimee(snap, gen);
+    return;
+  }
+
+  if (snap.type === 'ext') {
+    const cible = snap.cible || snap.label || 'mcp';
+    majCarteSpatiale('ext', cible, sid);
+    if (snap.capture) {
+      apercuCapture = {
+        name: snap.capture,
+        dims: snap.dims || '',
+        click: snap.click || null,
+        url: snap.url || '',
+        label: cible,
+        server: snap.server || '',
+        tool: snap.tool || ''
+      };
+      rendreApercuAdaptatif(true);
+    }
+    const mapNode = $('#studio-map [data-map-zone="ext"]');
+    if (mapNode) await deplacerCurseurVers(mapNode, cible.slice(0, 32), true, false, sid, 0.5, true, false, 'nav');
+    return;
+  }
+
+  if (snap.type === 'web') {
+    const cible = snap.url || snap.label || 'web';
+    majCarteSpatiale('web', cible, sid);
+    const mapNode = $('#studio-map [data-map-zone="web"]');
+    if (mapNode) await deplacerCurseurVers(mapNode, cible.slice(0, 32), true, false, sid, 0.5, true, false, 'search');
+    return;
+  }
+
+  if (snap.type === 'meta') {
+    const zone = snap.zone || 'project';
+    const cible = snap.cible || snap.label || zone;
+    if (zone === 'host') {
+      majCarteSpatiale('host', cible, sid);
+      const mapNode = $('#studio-map [data-map-zone="host"]');
+      if (mapNode) await deplacerCurseurVers(mapNode, cible.slice(0, 32), true, false, sid, 0.5, true, false, 'nav');
+    }
+  }
+}
+
+async function boucleReplay(gen, startIdx) {
+  for (let i = startIdx; i < historiqueScene.length; i++) {
+    if (!tlReplayActif || gen !== tlReplayGen || vueMultiActive) return;
+    timelineIdx = i;
+    suivreDirect = false;
+    majBoutonSuivre();
+    majBarreTimeline();
+    await rejouerEtapeAnimee(historiqueScene[i], gen);
+    if (!tlReplayActif || gen !== tlReplayGen || vueMultiActive) return;
+    if (i < historiqueScene.length - 1) {
+      const ok = await pauseReplay(320, gen);
+      if (!ok) return;
+    }
+  }
+  if (gen === tlReplayGen && tlReplayActif) {
+    tlReplayActif = false;
+    timelineIdx = historiqueScene.length - 1;
+    suivreDirect = true;
+    majBoutonSuivre();
+    majBarreTimeline();
+  }
 }
 
 function demarrerReplay() {
   if (historiqueScene.length < 2 || vueMultiActive) return;
-  if (timelineIdx < 0 || timelineIdx >= historiqueScene.length - 1) {
-    allerTimeline(0, { depuisReplay: true });
-  }
+  const startIdx = (timelineIdx < 0 || timelineIdx >= historiqueScene.length - 1) ? 0 : timelineIdx;
+  tlReplayGen += 1;
+  const gen = tlReplayGen;
   tlReplayActif = true;
+  timelineIdx = startIdx;
   suivreDirect = false;
   majBoutonSuivre();
   majBarreTimeline();
-  planifierProchainPasReplay();
+  boucleReplay(gen, startIdx).catch(() => {
+    if (gen === tlReplayGen) arreterReplay(true);
+  });
 }
 
 function pousserTimeline(snap) {
@@ -4410,9 +4619,9 @@ function pousserTimeline(snap) {
     historiqueScene.shift();
     if (timelineIdx > 0) timelineIdx -= 1;
   }
-  // Retain full diff snapshots only on the latest 12 entries; older ones resolve via fichiersTouches by chemin
-  if (historiqueScene.length > 12) {
-    const old = historiqueScene[historiqueScene.length - 13];
+  // Retain full diff snapshots on the latest 30 entries; older ones resolve via fichiersTouches by chemin
+  if (historiqueScene.length > 30) {
+    const old = historiqueScene[historiqueScene.length - 31];
     if (old && old.entree) { old.chemin = old.entree.chemin; old.entree = null; }
   }
   if (suivreDirect && !tlReplayActif) {
@@ -4440,7 +4649,6 @@ if ($('#tl-play')) $('#tl-play').addEventListener('click', () => {
 });
 if ($('#tl-speed')) $('#tl-speed').addEventListener('change', ev => {
   tlReplayVitesse = Number(ev.target.value) || 1;
-  if (tlReplayActif) planifierProchainPasReplay();
 });
 if ($('#tl-range')) $('#tl-range').addEventListener('input', ev => allerTimeline(Number(ev.target.value)));
 if ($('#tl-prev')) $('#tl-prev').addEventListener('click', () => allerTimeline((timelineIdx < 0 ? historiqueScene.length - 1 : timelineIdx) - 1));
@@ -4494,7 +4702,7 @@ async function jouerEcrit(e, vite) {
   }
   $('#stat-modifies').textContent = String([...fichiersTouches.values()].filter(f => f.etat !== 'r').length);
   majListeChangements();
-  pousserTimeline({ type: 'ecrit', label: e.chemin.split('/').pop(), chemin: e.chemin, entree });
+  pousserTimeline({ type: 'ecrit', label: e.chemin.split('/').pop(), chemin: e.chemin, entree, sessionId: e.sessionId || '', outil: e.outil || '', zone: e.zone || zonePourChemin(e.chemin), existe: e.existe !== false });
   if (apercuBase && /\.(html?|css|js|svg|json)$/i.test(e.chemin)) {
     const cibleHtml = /\.html?$/i.test(e.chemin) && e.existe ? e.chemin : apercuPage;
     if (cibleHtml) chargerApercu(apercuBase, cibleHtml, true);
@@ -4633,10 +4841,12 @@ async function jouerCmd(e, vite) {
   }
   if (voirTerminal) setCurseurMode(e.sessionId || '', 'cmd', e.ok ? '✓' : '✗', e.ok ? 'ok' : 'ko');
 }
-async function animerLectureEditeur(ligneDebut, vite, sessionId, lbl) {
+async function animerLectureEditeur(ligneDebut, vite, sessionId, lbl, opts = {}) {
+  const replaySpeed = Number(opts && opts.replaySpeed) > 0 ? Number(opts.replaySpeed) : 0;
+  const isCancelled = typeof (opts && opts.isCancelled) === 'function' ? opts.isCancelled : null;
   const code = $('#ed-code');
   const scrollBox = $('#editeur');
-  if (!code || !scrollBox || vite || !ANIME || vitesseStudio === 0 || attente.length >= RATTRAPAGE || vueMultiActive) {
+  if (!code || !scrollBox || vite || !ANIME || (vitesseStudio === 0 && !replaySpeed) || (!replaySpeed && attente.length >= RATTRAPAGE) || vueMultiActive) {
     revelerLignesALire(code);
     await deplacerCurseurVers(ligneDebut || $('#ed-titre'), lbl, false, vite, sessionId, 0.25, true, false, 'read');
     return;
@@ -4673,13 +4883,13 @@ async function animerLectureEditeur(ligneDebut, vite, sessionId, lbl) {
     revelerLignesALire(code);
     return;
   }
-  const qFactor = attente.length >= 4 ? 0.35 : attente.length >= 2 ? 0.65 : 1;
-  const speedMult = vitesseStudio === 2 ? 0.52 : 1;
+  const qFactor = replaySpeed ? 1 : (attente.length >= 4 ? 0.35 : attente.length >= 2 ? 0.65 : 1);
+  const speedMult = replaySpeed ? Math.max(0.18, Math.min(2, 1 / replaySpeed)) : (vitesseStudio === 2 ? 0.52 : 1);
   await animerDefilementLecture(scrollBox, code, cibleLines, {
     speedMult,
     qFactor,
     revealRead: aLire.length > 0,
-    isCancelled: () => attente.length >= RATTRAPAGE || vueMultiActive || ongletActuel !== 'studio',
+    isCancelled: () => (!replaySpeed && attente.length >= RATTRAPAGE) || vueMultiActive || ongletActuel !== 'studio' || Boolean(isCancelled && isCancelled()),
     onLine: lineEl => {
       deplacerCurseurVers(lineEl, lbl, false, true, sessionId, 0.22, true, false, 'read');
     }
@@ -4754,7 +4964,7 @@ async function animerEventailLectures(lot, vite) {
     ajouterFil(e.motif ? '🔎' : (zone !== 'project' ? '💻' : '📖'), `${cheminLu}${plageTxt}`, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span>${echappeHtml(e.motif || e.outil || 'read')}</span>`, entreeLu ? () => ouvrirFichierParChemin(cheminLu) : null);
     if (entreeLu) {
       const nomCourt = e.chemin === '.' ? '.' : e.chemin.split('/').pop();
-      pousserTimeline({ type: 'lu', label: `${nomCourt}${plageTxt}`, chemin: cheminLu, entree: entreeLu });
+      pousserTimeline({ type: 'lu', label: `${nomCourt}${plageTxt}`, chemin: cheminLu, entree: entreeLu, sessionId: e.sessionId || '', outil: e.outil || 'read', motif: e.motif || '', isDir: !!e.isDir || e.outil === 'list_directory', zone: e.zone || zonePourChemin(e.chemin), debut: e.debut || 0, fin: e.fin || 0 });
       dernierEntree = entreeLu;
       dernierEvt = e;
     }
@@ -4789,7 +4999,7 @@ async function jouerExtEvent(e, vite) {
       rendreApercuAdaptatif(true);
     }
   });
-  pousserTimeline({ type: 'ext', label: cible.slice(0, 32) });
+  pousserTimeline({ type: 'ext', label: cible.slice(0, 32), cible, sessionId: e.sessionId || '', ok: e.ok !== false, capture: e.capture || '', dims: e.dims || '', click: e.click || null, url: e.url || '', server: e.server || '', tool: e.tool || '' });
   if (e.capture) {
     apercuCapture = {
       name: e.capture,
@@ -4815,7 +5025,7 @@ async function jouerWebEvent(e, vite) {
   const cible = e.url || 'web';
   majCarteSpatiale('web', cible, e.sessionId || '');
   ajouterFil('🌐', cible, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span>${echappeHtml(e.method || 'GET')}</span><span class="term-badge ${e.ok ? 'ok' : 'ko'}">${e.ok ? 'OK' : 'ERR'}</span>`, null);
-  pousserTimeline({ type: 'web', label: cible.slice(0, 32) });
+  pousserTimeline({ type: 'web', label: cible.slice(0, 32), url: cible, method: e.method || 'GET', ok: e.ok !== false, sessionId: e.sessionId || '' });
   const mapNode = $('#studio-map [data-map-zone="web"]');
   if (mapNode && !vite && ANIME && vitesseStudio !== 0) {
     await deplacerCurseurVers(mapNode, cible.slice(0, 32), true, vite, e.sessionId || '', 0.5, true, false, 'search');
@@ -4828,7 +5038,7 @@ async function jouerMetaEvent(e, vite) {
   const cible = e.cible || e.outil || zone;
   if (zone === 'host') majCarteSpatiale('host', cible, e.sessionId || '');
   ajouterFil(ico, cible, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span>${echappeHtml(e.outil || zone)}</span><span class="term-badge ${e.ok ? 'ok' : 'ko'}">${e.ok ? 'OK' : 'ERR'}</span>`, null);
-  pousserTimeline({ type: 'meta', label: cible.slice(0, 32) });
+  pousserTimeline({ type: 'meta', label: cible.slice(0, 32), zone, cible, outil: e.outil || zone, ok: e.ok !== false, sessionId: e.sessionId || '' });
   if (!vite && ANIME && vitesseStudio !== 0 && zone === 'host') {
     const mapNode = $('#studio-map [data-map-zone="host"]');
     if (mapNode) await deplacerCurseurVers(mapNode, cible.slice(0, 32), true, vite, e.sessionId || '', 0.5, true, false, 'nav');
@@ -4893,7 +5103,7 @@ async function jouerScene() {
         const cheminLu = e.chemin;
         ajouterFil(e.motif ? '🔎' : (zoneLu !== 'project' ? '💻' : '📖'), `${cheminLu}${plageTxt}`, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span>${echappeHtml(e.motif || e.outil || 'read')}</span>`, entreeLu ? () => ouvrirFichierParChemin(cheminLu) : null);
         if (entreeLu) {
-          pousserTimeline({ type: 'lu', label: `${nomCourt}${plageTxt}`, chemin: cheminLu, entree: entreeLu });
+          pousserTimeline({ type: 'lu', label: `${nomCourt}${plageTxt}`, chemin: cheminLu, entree: entreeLu, sessionId: e.sessionId || '', outil: e.outil || 'read', motif: e.motif || '', isDir: estDir, zone: zoneLu, debut: e.debut || 0, fin: e.fin || 0 });
           if (suivreDirect) {
             focusPanneau($('#cadre-editeur'), e.sessionId || '');
             const differeLecture = !vite && ANIME && vitesseStudio !== 0 && attente.length < RATTRAPAGE && !vueMultiActive;
@@ -4911,7 +5121,7 @@ async function jouerScene() {
       else if (e.type === 'cmd') {
         derniereAction = { type: 'cmd', cible: e.commande, sessionId: e.sessionId || '' };
         majCarteSpatiale('project', e.commande, e.sessionId || '');
-        pousserTimeline({ type: 'cmd', label: e.commande.slice(0, 32) });
+        pousserTimeline({ type: 'cmd', label: e.commande.slice(0, 32), commande: e.commande, sortie: e.sortie || '', ok: e.ok !== false, sessionId: e.sessionId || '', source: e.source || '', devUrl: e.devUrl || '' });
         await jouerCmd(e, vite);
         setCurseurClasse(e.sessionId || '', 'tape', false);
       }
@@ -4970,7 +5180,7 @@ function hydraterScene(events) {
       const cheminLu = e.chemin;
       ajouterFil('📖', `${cheminLu}${plageTxt}`, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span>${e.motif || e.outil || 'read'}</span>`, entreeLu ? () => ouvrirFichierParChemin(cheminLu) : null);
       if (entreeLu) {
-        pousserTimeline({ type: 'lu', label: `${nomCourt}${plageTxt}`, chemin: cheminLu, entree: entreeLu });
+        pousserTimeline({ type: 'lu', label: `${nomCourt}${plageTxt}`, chemin: cheminLu, entree: entreeLu, sessionId: e.sessionId || '', outil: e.outil || 'read', motif: e.motif || '', isDir: !!e.isDir || e.outil === 'list_directory', zone: e.zone || zonePourChemin(e.chemin), debut: e.debut || 0, fin: e.fin || 0 });
         dernierEntree = entreeLu;
       }
     } else if (e.type === 'ecrit') {
@@ -4985,7 +5195,7 @@ function hydraterScene(events) {
       const metaDiff = sessBadge + ((entree.plus || entree.moins) ? `<span class="diff-plus">+${entree.plus}</span><span class="diff-moins">−${entree.moins}</span><span>${e.outil}</span>` : `<span>${e.outil}</span>`);
       const cheminFil = e.chemin;
       ajouterFil(e.existe ? (entree.etat === 'n' ? '✨' : '✏️') : '🗑️', cheminFil, metaDiff, () => ouvrirFichierParChemin(cheminFil));
-      pousserTimeline({ type: 'ecrit', label: e.chemin.split('/').pop(), chemin: cheminFil, entree });
+      pousserTimeline({ type: 'ecrit', label: e.chemin.split('/').pop(), chemin: cheminFil, entree, sessionId: e.sessionId || '', outil: e.outil || '', zone: e.zone || zonePourChemin(e.chemin), existe: e.existe !== false });
       if (!trouver(e.chemin) && e.existe) ajouterFichier(e.chemin, false);
       if (apercuBase && /\.(html?|css|js|svg|json)$/i.test(e.chemin)) {
         dernierHtml = /\.html?$/i.test(e.chemin) && e.existe ? e.chemin : (dernierHtml || apercuPage);
@@ -4997,7 +5207,7 @@ function hydraterScene(events) {
         if (!voirTerminal) $('#toggle-terminal').click();
         $('#terminal').scrollTop = $('#terminal').scrollHeight;
       });
-      pousserTimeline({ type: 'cmd', label: e.commande.slice(0, 32) });
+      pousserTimeline({ type: 'cmd', label: e.commande.slice(0, 32), commande: e.commande, sortie: e.sortie || '', ok: e.ok !== false, sessionId: e.sessionId || '', source: e.source || '', devUrl: e.devUrl || '' });
       const bloc = Object.assign(document.createElement('div'), { className: 'term-bloc' });
       bloc.dataset.ok = e.ok ? '1' : '0';
       const entete = Object.assign(document.createElement('div'), { className: 'term-entete' });
@@ -7685,7 +7895,7 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
         return;
       }
       code.replaceChildren(refs.codePin, Object.assign(document.createElement('div'), {
-        className: 'multi-code-vide',
+        className: 'multi-code-vide' + (info.raison === 'binary' ? ' studio-binary-notice' : ''),
         textContent: raisonTexteStudio(info)
       }));
       majPinTuileMulti(refs, st);

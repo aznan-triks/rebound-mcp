@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.45.0';
+  const BRIDGE_VERSION = '3.45.3';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -3246,6 +3246,7 @@
     .seg-mode-btn.active { background: #2563eb; color: #fff; }
     .pill { display: inline-flex; align-items: center; gap: 8px; padding: 8px 13px; border-radius: 999px; background: #141923; border: 1px solid #2b3547; color: #e6edf3; font-size: 12.5px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.42); transition: transform .12s, border-color .15s; user-select: none; }
     .pill:hover { border-color: #4f8cff; transform: translateY(-1px); }
+    .pill:empty { display: none; }
     .pill-icos { display: inline-flex; align-items: center; }
     .pill-ico { width: 17px; height: 17px; border-radius: 4px; object-fit: contain; flex-shrink: 0; background: rgba(255,255,255,0.06); }
     .pill-ico + .pill-ico { margin-left: -4px; box-shadow: 0 0 0 1.5px #141923; }
@@ -3392,13 +3393,24 @@
     try {
       const input = findPromptInput();
       const bar = (input && input.closest && input.closest('ms-prompt-input-wrapper, ms-prompt-box, .prompt-input-wrapper, footer, form'))
-        || document.querySelector('ms-prompt-input-wrapper, ms-prompt-box');
+        || document.querySelector('ms-prompt-input-wrapper, ms-prompt-box')
+        || input;
       if (bar && typeof bar.getBoundingClientRect === 'function') {
         const rect = bar.getBoundingClientRect();
         if (rect && rect.width > 120 && rect.height > 20 && rect.top > 70 && rect.bottom <= vh + 48) {
           bottomPx = Math.max(18, Math.round(vh - rect.top + 8));
           rightPx = Math.max(18, Math.min(Math.round(vw - rect.right), Math.max(18, vw - 260)));
           maxDrawerH = Math.max(220, Math.min(Math.round(vh * 0.76), Math.round(rect.top - 58)));
+        }
+      }
+      // Never overlap the right-hand Run Settings sidebar (e.g. Safety settings -> Edit).
+      const sidebars = document.querySelectorAll('ms-right-side-panel, [class*="right-side-panel"], [class*="run-settings"], [class*="right-panel"], aside');
+      for (const sb of sidebars) {
+        if (!isVisible(sb) || typeof sb.getBoundingClientRect !== 'function') continue;
+        const r = sb.getBoundingClientRect();
+        if (r && r.width >= 160 && r.height >= 200 && r.right >= vw - 24 && r.left > vw * 0.45 && r.left < vw - 120) {
+          const minRight = Math.min(Math.round(vw - r.left + 16), Math.max(18, vw - 260));
+          if (minRight > rightPx) rightPx = minRight;
         }
       }
     } catch { /* fallback to default above-bar offset */ }
@@ -3465,6 +3477,8 @@
     return img;
   }
 
+  let initialStateLoaded = false;
+
   function renderPill() {
     const connectedProjects = bridgeState.projects.filter(p => p.enabled && p.connected);
     const selectedProjects = getSelectedProjects(connectedProjects);
@@ -3480,14 +3494,16 @@
     const execElapsed = executing && executingStartedAt > 0
       ? ((Date.now() - executingStartedAt) / 1000).toFixed(1) + 's'
       : '';
-    const dotCls = executing || transientRetryState.inProgress
+    const dotCls = executing || transientRetryState.inProgress || !initialStateLoaded
       ? 'busy'
       : pausedByManualStop || retryWaitSec > 0 || pendingManual || instStatus === 'outdated'
         ? 'warn'
         : connectedProjects.length
           ? 'ok'
           : '';
-    const statusText = executing
+    const statusText = !initialStateLoaded
+      ? 'Rebound · Connecting...'
+      : executing
       ? `Rebound · Running tools${execElapsed ? ' (' + execElapsed + ')' : '...'}`
       : pausedByManualStop
         ? 'Rebound · Auto PAUSE (Stop)'
@@ -4623,6 +4639,8 @@
       });
     }
     mountHost();
+    renderPill();
+    positionWrapAboveChatBar(true);
     snapshotExistingHistory();
     if (PWR && typeof PWR.installPassiveNetworkTelemetry === 'function') {
       PWR.installPassiveNetworkTelemetry(updateTelemetry);
@@ -4631,6 +4649,7 @@
       PWR.setHumanActor(sendBg, { showVirtualCursor: true });
     }
     const r = await sendBg({ type: 'GET_STATE', autoConnect: true });
+    initialStateLoaded = true;
     if (r && r.state) {
       bridgeState = r.state;
       syncRuntimeFromBridgeSettings();
