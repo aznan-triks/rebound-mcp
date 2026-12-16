@@ -1678,6 +1678,37 @@ function killProc(p) {
       JSON.stringify(vpReport)
     );
 
+    // 6c2. Topbar un-compacts cleanly after wide -> narrow -> wide resize (tab labels restored, compact-tabs cleared)
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    await sleep(180);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 520, height: 800, deviceScaleFactor: 1, mobile: false });
+    await sleep(220);
+    const narrowCompact = await cdp.evalJson(`(() => {
+      if (typeof window.ajusterModeInstancesBarre === 'function') window.ajusterModeInstancesBarre();
+      const b = document.querySelector('.barre');
+      return { hasCompactTabs: Boolean(b && b.classList.contains('compact-tabs')), width: b ? b.clientWidth : 0 };
+    })()`);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    await sleep(220);
+    const wideRestored = await cdp.evalJson(`(() => {
+      if (typeof window.ajusterModeInstancesBarre === 'function') window.ajusterModeInstancesBarre();
+      const b = document.querySelector('.barre');
+      const lbl = document.querySelector('.onglets button > span[data-t]');
+      const lblDisplay = lbl ? getComputedStyle(lbl).display : 'none';
+      return {
+        hasCompactTabs: Boolean(b && b.classList.contains('compact-tabs')),
+        hasCompactTitre: Boolean(b && b.classList.contains('compact-titre')),
+        lblDisplay,
+        width: b ? b.clientWidth : 0,
+      };
+    })()`);
+    await cdp.send('Emulation.clearDeviceMetricsOverride');
+    ok(
+      '6c2. Topbar un-compacts cleanly after wide -> narrow -> wide resize (compact-tabs cleared & tab labels visible)',
+      narrowCompact.hasCompactTabs && !wideRestored.hasCompactTabs && wideRestored.lblDisplay !== 'none',
+      JSON.stringify({ narrowCompact, wideRestored })
+    );
+
     // 6f. Projects page (Vague 2B): view modes (comfort/compact/list), adaptive columns, all sort modes,
     // favorite pinning, manual reorder (move buttons + drag & drop), display rules, and persistence across reload.
     const projCJson = JSON.stringify(projC);

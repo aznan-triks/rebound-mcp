@@ -3,6 +3,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.45.2] - 2026-12-16 — Topbar Un-Compact Fix After Window Resize
+
+### Fixed
+
+**Plain** :
+- **Topbar navigation labels restore after resizing**: shrinking then enlarging the window now reliably restores full navigation tab labels, the app title, funnel status text, and the Command Palette button instead of staying stuck in icon-only mode.
+
+**Technical** :
+- `interface/app.js`, `test-ui-browser.js`: removed the erroneous `extraMargin` subtraction on the fixed 8px grid column gap between `.onglets` and `.barre-droite` in `barreDeborde()` (which latched `lastTopbarCompactLevel` upward forever since `uncompactMargin >= 8`), while keeping hysteresis on `droite.clientWidth - margin`, and added regression test `6c2`.
+
 ## [3.45.1] - 2026-12-16 — Live Tunnel Sync, Multi Filter Bar & Auto-Continue Draft Fix
 
 ### Fixed

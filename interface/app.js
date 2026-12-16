@@ -13626,7 +13626,7 @@ async function chargerConfig() {
         if (dRect.right > bRect.right - 2) return true;
         if (onglets) {
           const oRect = onglets.getBoundingClientRect();
-          if (oRect.right > dRect.left - 2 - Math.max(0, extraMargin)) return true;
+          if (oRect.right > dRect.left - 2) return true;
         }
         const style = getComputedStyle(droite);
         const gap = parseFloat(style.columnGap || style.gap) || 0;
