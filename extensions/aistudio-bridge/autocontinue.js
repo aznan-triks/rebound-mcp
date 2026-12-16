@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.46.0';
+  const AUTOCONTINUE_VERSION = '3.46.1';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -1038,13 +1038,13 @@
       const runningJobs = Number(gt.runningJobs || 0);
       const activeCalls = Number(gt.activeCalls || 0);
       if (runningJobs > 0 || activeCalls > 0) {
-        if (snap.hasUserDraft && !explicitAskEarly && !explicitDoneEarly) {
-          return { state: 'composer_draft', action: 'wait', reason: 'user_draft_in_composer' };
-        }
         mcpBusyReason = runningJobs > 0 ? `mcp_jobs_running (${runningJobs})` : `mcp_calls_active (${activeCalls})`;
         const busyElapsedMs = Math.max(0, Number(hist.mcpBusyElapsedMs || 0) || 0);
         const busyFallbackMs = Math.max(5000, Number(hist.mcpBusyFallbackMs || 18000) || 18000);
         if (busyElapsedMs < busyFallbackMs) {
+          if (snap.hasUserDraft && !explicitAskEarly && !explicitDoneEarly) {
+            return { state: 'composer_draft', action: 'wait', reason: 'user_draft_in_composer' };
+          }
           return {
             state: 'mcp_busy',
             action: 'wait',
@@ -2244,9 +2244,11 @@
         '[class*="file-chip"]',
         '[class*="image-preview"]',
       ];
+      const composerEl = this.findComposer(root);
       for (const sel of containerSelectors) {
         for (const n of [...zone.querySelectorAll(sel)]) {
           if (ignore(n) || !hasRealArea(n, 16, 16)) continue;
+          if (composerEl && (n === composerEl || (typeof n.contains === 'function' && n.contains(composerEl)))) continue;
           const hasImg = typeof n.querySelectorAll === 'function' &&
             [...n.querySelectorAll('img')].some(isValidPreviewImg);
           if (hasImg) return true;
@@ -2259,8 +2261,17 @@
               return true;
             });
           if (hasBtn) return true;
-          const txt = String(n.textContent || '').trim();
-          if (txt.length > 0 && hasRealArea(n, 24, 16)) return true;
+          let txt = String(n.textContent || '').trim();
+          if (txt && typeof n.cloneNode === 'function') {
+            try {
+              const cl = n.cloneNode(true);
+              if (typeof cl.querySelectorAll === 'function') {
+                cl.querySelectorAll('mat-icon, .google-symbols, .material-symbols-outlined, .material-icons, .cdk-visually-hidden, .sr-only').forEach(el => el.remove());
+              }
+              txt = String(cl.textContent || '').trim();
+            } catch { /* ignore */ }
+          }
+          if (txt.length > 0 && !/^(?:add|add_2|upload|attach|attach_file|close|cancel|drop\s+files?\s+here|glissez[- ]d[e\u00e9]posez.*)$/i.test(txt) && hasRealArea(n, 24, 16)) return true;
         }
       }
       return false;
@@ -3919,7 +3930,7 @@
         if (settleTimer) clearTimeout(settleTimer);
         pendingSettleSig = currentSig;
         pendingSettleDueAt = Date.now() + state.settleMs;
-        if (state.status !== 'mcp_busy') {
+        if (state.status !== 'mcp_busy' && state.status !== 'composer_draft' && state.status !== 'composer_attachment') {
           state.status = 'waiting';
           state.statusReason = 'Checking turn state...';
           render();
@@ -4716,13 +4727,16 @@
       .pill { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 999px; background: #141923; border: 1px solid #2b3547; color: #e6edf3; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.42); user-select: none; }
       .pill:hover { border-color: #4f8cff; }
       .pill-icos { display: inline-flex; align-items: center; }
-      .pill-ico { width: 16px; height: 16px; border-radius: 4px; object-fit: contain; flex-shrink: 0; background: rgba(255,255,255,0.06); }
+      .pill-ico { width: 17px; height: 17px; border-radius: 4px; object-fit: contain; flex-shrink: 0; background: rgba(255,255,255,0.06); }
+      .pill-ico.custom { width: 22px; height: 22px; border-radius: 6px; padding: 1.5px; background: rgba(255,255,255,0.12); border: 1px solid rgba(96,165,250,0.62); box-shadow: 0 2px 8px rgba(37,99,235,0.34); }
       .pill-ico + .pill-ico { margin-left: -4px; box-shadow: 0 0 0 1.5px #141923; }
+      .pill-ico.custom + .pill-ico.custom { margin-left: -3px; box-shadow: 0 0 0 1.5px #141923, 0 2px 8px rgba(37,99,235,0.34); }
       .proj-strip { display: flex; flex-wrap: wrap; gap: 5px; }
       .proj-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; background: #0e131d; border: 1px solid #243044; font-size: 11px; color: #e2e8f0; max-width: 100%; cursor: pointer; }
       .proj-chip:hover { border-color: #4f8cff; }
       .proj-chip.active { background: #1d3557; border-color: #60a5fa; color: #eff6ff; }
       .proj-chip-ico { width: 14px; height: 14px; border-radius: 3px; object-fit: contain; flex-shrink: 0; }
+      .proj-chip-ico.custom { width: 18px; height: 18px; border-radius: 5px; padding: 1px; background: rgba(255,255,255,0.1); border: 1px solid rgba(96,165,250,0.52); }
       .proj-chip-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
       .dot { width: 8px; height: 8px; border-radius: 50%; background: #64748b; flex-shrink: 0; }
       .dot.on { background: #22c55e; box-shadow: 0 0 0 3px rgba(34,197,94,0.22); }
@@ -4825,6 +4839,28 @@
       return '';
     }
 
+    function isCustomIconProj(p) {
+      if (!p) return false;
+      if (p.hasCustomIcon === true) return true;
+      const def = getDefaultIconSrc();
+      return Boolean(typeof p.iconDataUrl === 'string' && p.iconDataUrl && def && p.iconDataUrl !== def);
+    }
+
+    function getPillProjectsMeta(allowProjectSelector) {
+      const all = getActiveProjectsMeta();
+      if (allowProjectSelector) return all;
+      const gt = state.groundTruth;
+      if (gt && gt.scopeMatched) {
+        const hit = all.find(p =>
+          (gt.matchedPort && p.port && Number(p.port) === Number(gt.matchedPort)) ||
+          (gt.matchedProject && p.name && p.name.toLowerCase() === String(gt.matchedProject).toLowerCase())
+        );
+        if (hit) return [hit];
+      }
+      if (all.length === 1 && isCustomIconProj(all[0])) return [all[0]];
+      return [];
+    }
+
     function render() {
       const dotCls = !state.enabled
         ? (state.pausedByManualStop || state.status === 'paused_manual_stop' ? 'warn' : '')
@@ -4836,7 +4872,8 @@
       const summary = formatPillSummary(state);
       const allowProjectSelector = adapter.supportsProjectSelector !== false;
       const activeProjs = allowProjectSelector ? getActiveProjectsMeta() : [];
-      const projNamesTooltip = activeProjs.length ? ` [${activeProjs.map(p => p.name).join(', ')}]` : '';
+      const pillProjs = getPillProjectsMeta(allowProjectSelector);
+      const projNamesTooltip = pillProjs.length ? ` [${pillProjs.map(p => p.name).join(', ')}]` : '';
       const liveUsage = getLiveUsageQuotaSnapshot(document);
       const usagePillSuffix = liveUsage && liveUsage.pct >= (state.autoWrapUpPct || 90)
         ? ` · ${liveUsage.pct}%!`
@@ -4850,13 +4887,14 @@
       pill.append(dot);
       const pillIcos = document.createElement('span');
       pillIcos.className = 'pill-icos';
-      if (activeProjs.length) {
-        for (const p of activeProjs.slice(0, 3)) {
-          const img = makeIconImg(p.iconDataUrl || getDefaultIconSrc(), 'pill-ico', 16, p.folder || p.name);
+      if (pillProjs.length) {
+        for (const p of pillProjs.slice(0, 3)) {
+          const custom = isCustomIconProj(p);
+          const img = makeIconImg(p.iconDataUrl || getDefaultIconSrc(), custom ? 'pill-ico custom' : 'pill-ico', custom ? 22 : 17, p.folder || p.name);
           if (img) pillIcos.append(img);
         }
       } else {
-        const defImg = makeIconImg(getDefaultIconSrc(), 'pill-ico', 16, 'rebound-mcp');
+        const defImg = makeIconImg(getDefaultIconSrc(), 'pill-ico', 17, 'rebound-mcp');
         if (defImg) pillIcos.append(defImg);
       }
       if (pillIcos.childElementCount) pill.append(pillIcos);
@@ -4916,10 +4954,12 @@
       head.className = 'head';
       const title = document.createElement('div');
       title.className = 'title';
-      const headSrc = activeProjs.length === 1
-        ? (activeProjs[0].iconDataUrl || getDefaultIconSrc())
+      const headProj = pillProjs.length === 1 ? pillProjs[0] : null;
+      const headCustom = isCustomIconProj(headProj);
+      const headSrc = headProj
+        ? (headProj.iconDataUrl || getDefaultIconSrc())
         : getDefaultIconSrc();
-      const headImg = makeIconImg(headSrc, 'pill-ico', 17, activeProjs.length === 1 ? activeProjs[0].name : 'rebound-mcp');
+      const headImg = makeIconImg(headSrc, headCustom ? 'pill-ico custom' : 'pill-ico', headCustom ? 22 : 17, headProj ? headProj.name : 'rebound-mcp');
       if (headImg) title.append(headImg);
       const tSpan = document.createElement('span');
       tSpan.textContent = 'Rebound Auto-Continue';
@@ -5076,13 +5116,13 @@
       if (allowProjectSelector && activeProjs.length) {
         const strip = document.createElement('div');
         strip.className = 'proj-strip';
-        const makeScopeBtn = (label, scopeKey, title, active, iconUrl) => {
+        const makeScopeBtn = (label, scopeKey, title, active, iconUrl, isCustom) => {
           const chip = document.createElement('button');
           chip.type = 'button';
           chip.className = `proj-chip${active ? ' active' : ''}`;
           chip.title = title;
           if (iconUrl) {
-            const img = makeIconImg(iconUrl, 'proj-chip-ico', 14, label);
+            const img = makeIconImg(iconUrl, isCustom ? 'proj-chip-ico custom' : 'proj-chip-ico', isCustom ? 18 : 14, label);
             if (img) chip.append(img);
           }
           const nm = document.createElement('span');
@@ -5093,13 +5133,13 @@
           return chip;
         };
         strip.append(
-          makeScopeBtn('Auto', 'auto', 'Auto-match this chat to its MCP project (DOM-only if unrelated)', state.projectScope === 'auto', ''),
-          makeScopeBtn('DOM only', 'none', 'Ignore MCP plans/jobs on this tab (pure DOM + protocol tags)', state.projectScope === 'none', '')
+          makeScopeBtn('Auto', 'auto', 'Auto-match this chat to its MCP project (DOM-only if unrelated)', state.projectScope === 'auto', '', false),
+          makeScopeBtn('DOM only', 'none', 'Ignore MCP plans/jobs on this tab (pure DOM + protocol tags)', state.projectScope === 'none', '', false)
         );
         for (const p of activeProjs) {
           const key = p.port ? String(p.port) : String(p.folder || p.name || '');
           const isSelected = state.projectScope === key || (state.projectScope === 'auto' && gt && gt.scopeMatched && gt.matchedProject === p.name);
-          strip.append(makeScopeBtn(p.name, key, `Pin this tab to ${p.folder || p.name}`, Boolean(isSelected), p.iconDataUrl || getDefaultIconSrc()));
+          strip.append(makeScopeBtn(p.name, key, `Pin this tab to ${p.folder || p.name}`, Boolean(isSelected), p.iconDataUrl || getDefaultIconSrc(), isCustomIconProj(p)));
         }
         ctrl.append(strip);
       }

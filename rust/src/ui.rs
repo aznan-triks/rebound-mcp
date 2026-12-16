@@ -2691,6 +2691,8 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>, read_on
                 } else {
                     read_git_branch(Path::new(&r.project))
                 };
+                let has_custom_icon = !r.project.is_empty()
+                    && crate::icon::has_project_icon(Path::new(&r.project));
                 json!({
                     "port": r.port,
                     "dossier": r.project,
@@ -2699,6 +2701,7 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>, read_on
                     "overrideCount": ov_count,
                     "overrideBadges": ov_badges,
                     "gitBranch": git_branch,
+                    "hasCustomIcon": has_custom_icon,
                 })
             })
             .collect()
@@ -2899,6 +2902,7 @@ fn format_ui_mcp_json(
         "permanentes": permanentes_out,
         "sessions": d["sessions"],
         "dossier": d["project"],
+        "hasCustomIcon": !target.project.is_empty() && crate::icon::has_project_icon(Path::new(&target.project)),
         "lien": if read_only_auth { Value::Null } else { effective_lien },
         "lienSse": if read_only_auth { Value::Null } else { effective_sse },
         "lienValide": lien_valide,
@@ -3380,6 +3384,7 @@ fn handle_ui_project_icon(state: &UiState, query: &HashMap<String, String>) -> R
                 [
                     (header::CONTENT_TYPE, icon.mime),
                     (header::CACHE_CONTROL, "private, max-age=120"),
+                    (header::HeaderName::from_static("x-rebound-icon-kind"), "project"),
                 ],
                 Bytes::from(icon.bytes),
             )
@@ -3391,6 +3396,7 @@ fn handle_ui_project_icon(state: &UiState, query: &HashMap<String, String>) -> R
         [
             (header::CONTENT_TYPE, "image/png"),
             (header::CACHE_CONTROL, "private, max-age=300"),
+            (header::HeaderName::from_static("x-rebound-icon-kind"), "default"),
         ],
         Bytes::from_static(EMBED_ICONE_PNG),
     )

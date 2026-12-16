@@ -6,8 +6,11 @@
 //! 2. Conventional icon files inside the project folder (`favicon.*`, `icon.*`, `icone.*`, `logo.*`, `apple-touch-icon.png`).
 //! 3. Fallback to the embedded default `rebound-mcp` logo (`rust/icone.ico` and its embedded PNG frames).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -652,14 +655,42 @@ pub fn default_icon_data_url() -> String {
     format!("data:image/x-icon;base64,{}", base64_encode(DEFAULT_ICO))
 }
 
-/// Resolve a project folder's icon as an inline `data:` URI (falling back to the default logo).
-pub fn project_icon_data_url_or_default(project_root: &Path) -> String {
-    if let Some(proj) = resolve_project_icon(project_root) {
-        if let Some((uri, _, _)) = resolved_icon_to_data_url(&proj, MAX_SITE_OVERLAY_DATA_URI_BYTES) {
-            return uri;
+/// Fast TTL-cached check telling whether a project folder has a custom folder/project icon
+/// (vs falling back to the generic `rebound-mcp` logo).
+pub fn has_project_icon(project_root: &Path) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, bool)>>> = OnceLock::new();
+    const TTL: Duration = Duration::from_secs(30);
+    if project_root.as_os_str().is_empty() {
+        return false;
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = project_root.to_path_buf();
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, val)) = guard.get(&key) {
+            if ts.elapsed() < TTL {
+                return *val;
+            }
         }
     }
-    default_icon_data_url()
+    let found = resolve_project_icon(project_root).is_some();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.retain(|_, (ts, _)| ts.elapsed() < TTL);
+        }
+        guard.insert(key, (Instant::now(), found));
+    }
+    found
+}
+
+/// Resolve a project folder's icon as an inline `data:` URI plus whether it came from a custom
+/// folder/project icon (`true`) rather than the default `rebound-mcp` logo (`false`).
+pub fn project_icon_data_url_with_flag(project_root: &Path) -> (String, bool) {
+    if let Some(proj) = resolve_project_icon(project_root) {
+        if let Some((uri, _, _)) = resolved_icon_to_data_url(&proj, MAX_SITE_OVERLAY_DATA_URI_BYTES) {
+            return (uri, true);
+        }
+    }
+    (default_icon_data_url(), false)
 }
 
 /// Build the MCP `serverInfo.icons` array (2025-11-25 spec) for `initialize`.
@@ -866,8 +897,16 @@ mod tests {
         let ic = resolve_project_icon(&dir).expect("HTML link icon should resolve");
         assert_eq!(ic.ext, "svg");
         assert_eq!(ic.bytes, svg);
-        let data_url = project_icon_data_url_or_default(&dir);
+        let (data_url, is_custom) = project_icon_data_url_with_flag(&dir);
         assert!(data_url.starts_with("data:image/svg+xml;base64,"));
+        assert!(is_custom);
+        assert!(has_project_icon(&dir));
+        let empty_dir = temp_dir("empty-flag");
+        let (def_url, def_custom) = project_icon_data_url_with_flag(&empty_dir);
+        assert!(def_url.starts_with("data:image/"));
+        assert!(!def_custom);
+        assert!(!has_project_icon(&empty_dir));
+        let _ = fs::remove_dir_all(&empty_dir);
         let _ = fs::remove_dir_all(&dir);
 
         // Windows-1252 encoded desktop.ini with accented filename

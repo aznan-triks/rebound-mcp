@@ -3249,9 +3249,13 @@
     .pill:empty { display: none; }
     .pill-icos { display: inline-flex; align-items: center; }
     .pill-ico { width: 17px; height: 17px; border-radius: 4px; object-fit: contain; flex-shrink: 0; background: rgba(255,255,255,0.06); }
+    .pill-ico.custom { width: 22px; height: 22px; border-radius: 6px; padding: 1.5px; background: rgba(255,255,255,0.12); border: 1px solid rgba(96,165,250,0.62); box-shadow: 0 2px 8px rgba(37,99,235,0.34); }
     .pill-ico + .pill-ico { margin-left: -4px; box-shadow: 0 0 0 1.5px #141923; }
+    .pill-ico.custom + .pill-ico.custom { margin-left: -3px; box-shadow: 0 0 0 1.5px #141923, 0 2px 8px rgba(37,99,235,0.34); }
     .chip-ico { width: 15px; height: 15px; border-radius: 3px; object-fit: contain; flex-shrink: 0; }
+    .chip-ico.custom { width: 19px; height: 19px; border-radius: 5px; padding: 1px; background: rgba(255,255,255,0.1); border: 1px solid rgba(96,165,250,0.52); }
     .proj-ico { width: 20px; height: 20px; border-radius: 5px; object-fit: contain; flex-shrink: 0; background: rgba(255,255,255,0.06); }
+    .proj-ico.custom { width: 26px; height: 26px; border-radius: 7px; padding: 2px; background: rgba(255,255,255,0.12); border: 1px solid rgba(96,165,250,0.58); box-shadow: 0 2px 8px rgba(37,99,235,0.28); }
     .dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; flex-shrink: 0; }
     .dot.ok { background: #22c55e; box-shadow: 0 0 0 3px rgba(34,197,94,0.22); }
     .dot.busy { background: #3b82f6; box-shadow: 0 0 0 3px rgba(59,130,246,0.3); animation: pulse 1s infinite; }
@@ -3451,6 +3455,13 @@
     }, 3400);
   }
 
+  function isCustomProjectIcon(proj) {
+    if (!proj) return false;
+    if (proj.hasCustomIcon === true) return true;
+    const def = bridgeState && typeof bridgeState.defaultIconDataUrl === 'string' ? bridgeState.defaultIconDataUrl : '';
+    return Boolean(typeof proj.iconDataUrl === 'string' && proj.iconDataUrl && def && proj.iconDataUrl !== def);
+  }
+
   function getProjectIconSrc(proj) {
     if (proj && typeof proj.iconDataUrl === 'string' && proj.iconDataUrl) return proj.iconDataUrl;
     if (bridgeState && typeof bridgeState.defaultIconDataUrl === 'string' && bridgeState.defaultIconDataUrl) {
@@ -3527,7 +3538,8 @@
     const pillIcos = document.createElement('span');
     pillIcos.className = 'pill-icos';
     for (const p of pillProjs) {
-      const img = makeIconImg(getProjectIconSrc(p), 'pill-ico', 17, p ? p.name : 'rebound-mcp');
+      const custom = isCustomProjectIcon(p);
+      const img = makeIconImg(getProjectIconSrc(p), custom ? 'pill-ico custom' : 'pill-ico', custom ? 22 : 17, p ? p.name : 'rebound-mcp');
       if (img) pillIcos.append(img);
     }
     if (pillIcos.childElementCount) pill.append(pillIcos);
@@ -3588,7 +3600,9 @@
     head.className = 'head';
     const title = document.createElement('div');
     title.className = 'title';
-    const headIco = makeIconImg(getProjectIconSrc(connectedProjects.length === 1 ? connectedProjects[0] : null), 'pill-ico', 18, '');
+    const headProj = connectedProjects.length === 1 ? connectedProjects[0] : null;
+    const headCustom = isCustomProjectIcon(headProj);
+    const headIco = makeIconImg(getProjectIconSrc(headProj), headCustom ? 'pill-ico custom' : 'pill-ico', headCustom ? 22 : 18, '');
     if (headIco) title.append(headIco);
     const tName = document.createElement('span');
     tName.textContent = 'rebound-mcp';
@@ -3795,7 +3809,8 @@
           cDot.className = 'chip-dot err';
           chip.append(cDot);
         }
-        const chipImg = makeIconImg(getProjectIconSrc(p), 'chip-ico', 15, p.name);
+        const chipCustom = isCustomProjectIcon(p);
+        const chipImg = makeIconImg(getProjectIconSrc(p), chipCustom ? 'chip-ico custom' : 'chip-ico', chipCustom ? 19 : 15, p.name);
         if (chipImg) chip.append(chipImg);
         const cName = document.createElement('span');
         cName.className = 'chip-name';
@@ -4545,7 +4560,8 @@
       for (const p of bridgeState.projects) {
         const item = document.createElement('div');
         item.className = 'proj';
-        const pImg = makeIconImg(getProjectIconSrc(p), 'proj-ico', 20, p.name);
+        const pCustom = isCustomProjectIcon(p);
+        const pImg = makeIconImg(getProjectIconSrc(p), pCustom ? 'proj-ico custom' : 'proj-ico', pCustom ? 26 : 20, p.name);
         if (pImg) item.append(pImg);
         const meta = document.createElement('div');
         meta.className = 'proj-meta';

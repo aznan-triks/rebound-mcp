@@ -438,6 +438,9 @@ fn enrich_ground_truth_servers(gt: &mut Value, projects_meta: &[Value]) {
             if let Some(icon) = m.get("iconDataUrl").cloned() {
                 obj.insert("iconDataUrl".to_string(), icon);
             }
+            if let Some(custom) = m.get("hasCustomIcon").cloned() {
+                obj.insert("hasCustomIcon".to_string(), custom);
+            }
         }
     }
 }
@@ -616,6 +619,7 @@ struct ConnectedProject {
     port: u16,
     url: String,
     icon_data_url: String,
+    has_custom_icon: bool,
     enabled: bool,
     connected: bool,
     session_id: String,
@@ -1001,7 +1005,8 @@ impl LocalMcpBridge {
                 None => true,
             };
 
-            let icon_data_url = crate::icon::project_icon_data_url_or_default(Path::new(&rec.project));
+            let (icon_data_url, has_custom_icon) =
+                crate::icon::project_icon_data_url_with_flag(Path::new(&rec.project));
             let entry = self.projects.entry(id.clone()).or_insert_with(|| ConnectedProject {
                 id: id.clone(),
                 name: name.clone(),
@@ -1009,6 +1014,7 @@ impl LocalMcpBridge {
                 port: rec.port,
                 url: local_url.clone(),
                 icon_data_url: icon_data_url.clone(),
+                has_custom_icon,
                 enabled,
                 connected: false,
                 session_id: String::new(),
@@ -1020,6 +1026,7 @@ impl LocalMcpBridge {
             entry.folder = rec.project;
             entry.url = local_url.clone();
             entry.icon_data_url = icon_data_url;
+            entry.has_custom_icon = has_custom_icon;
             entry.enabled = enabled;
 
             if enabled && needs_connect {
@@ -1252,6 +1259,7 @@ impl LocalMcpBridge {
                     "folder": p.folder,
                     "port": p.port,
                     "iconDataUrl": if p.icon_data_url.is_empty() { crate::icon::default_icon_data_url() } else { p.icon_data_url.clone() },
+                    "hasCustomIcon": p.has_custom_icon,
                     "enabled": p.enabled,
                     "connected": p.connected,
                     "connecting": false,
@@ -2107,12 +2115,14 @@ async fn handle_ground_truth_unlocked(client: reqwest::Client) -> Value {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("project")
                 .to_string();
-            let icon_url = crate::icon::project_icon_data_url_or_default(Path::new(&rec.project));
+            let (icon_url, has_custom_icon) =
+                crate::icon::project_icon_data_url_with_flag(Path::new(&rec.project));
             json!({
                 "name": name,
                 "folder": rec.project,
                 "port": rec.port,
                 "iconDataUrl": icon_url,
+                "hasCustomIcon": has_custom_icon,
             })
         })
         .collect();

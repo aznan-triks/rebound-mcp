@@ -306,6 +306,7 @@ pub(super) fn build_permanentes_json(state: &UiState, running: &[AdminRecord]) -
             let ov_count = crate::config::count_project_overrides(&ov);
             let ov_badges = crate::config::project_override_badges(&ov);
             let git_branch = read_git_branch(Path::new(&inst.folder));
+            let has_custom_icon = crate::icon::has_project_icon(Path::new(&inst.folder));
             json!({
                 "id": inst.id,
                 "slug": inst.slug,
@@ -321,6 +322,7 @@ pub(super) fn build_permanentes_json(state: &UiState, running: &[AdminRecord]) -
                 "overrideCount": ov_count,
                 "overrideBadges": ov_badges,
                 "gitBranch": git_branch,
+                "hasCustomIcon": has_custom_icon,
             })
         })
         .collect()

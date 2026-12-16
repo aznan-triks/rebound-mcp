@@ -3279,6 +3279,33 @@ function freePort() {
           !acSrc.includes("source: 'gemini_7d', detail"),
         JSON.stringify({ weeklyQuotaEval, fiveHourQuotaEval, claudeWeeklyEn, claudeWeeklyFr, claudeWeeklyNear, claudeSessionStillMatches })
       );
+      // 72. Auto-Continue Draft↔Check anti-flicker, busyFallback escalation for non-typing draft, hardened hasComposerAttachment & custom folder icon prominence
+      const busyGt72 = { connectedServers: 1, runningJobs: 1, activeCalls: 0 };
+      const stDraftEarly72 = AC.classifyTurnState(
+        { isGenerating: false, hasUserDraft: true, isTypingDraft: false, lastTurnText: 'Job running, check back in 30s. [REBOUND_WAIT:30s]', groundTruth: busyGt72 },
+        { consecutiveCount: 0, maxConsecutive: 8, mcpBusyElapsedMs: 4000, mcpBusyFallbackMs: 18000 }
+      );
+      const stDraftEscalated72 = AC.classifyTurnState(
+        { isGenerating: false, hasUserDraft: true, isTypingDraft: false, lastTurnText: 'Job running, check back in 30s. [REBOUND_WAIT:30s]', groundTruth: busyGt72 },
+        { consecutiveCount: 0, maxConsecutive: 8, mcpBusyElapsedMs: 22000, mcpBusyFallbackMs: 18000 }
+      );
+      const stTypingStillWaits72 = AC.classifyTurnState(
+        { isGenerating: false, hasUserDraft: true, isTypingDraft: true, lastTurnText: 'Job running, check back in 30s. [REBOUND_WAIT:30s]', groundTruth: busyGt72 },
+        { consecutiveCount: 0, maxConsecutive: 8, mcpBusyElapsedMs: 25000, mcpBusyFallbackMs: 18000 }
+      );
+      ok(
+        'Auto-Continue eliminates Draft/Check flicker, escalates idle draft after busyFallbackMs & highlights custom folder icons',
+        stDraftEarly72.state === 'composer_draft' &&
+          stDraftEscalated72.action === 'send_prompt' &&
+          Number(stDraftEscalated72.delaySec || 0) >= 20 &&
+          stTypingStillWaits72.state === 'composer_draft' &&
+          acSrc.includes("state.status !== 'mcp_busy' && state.status !== 'composer_draft' && state.status !== 'composer_attachment'") &&
+          acSrc.includes('.pill-ico.custom') &&
+          acSrc.includes('function getPillProjectsMeta(') &&
+          contentSrc.includes('.pill-ico.custom') &&
+          contentSrc.includes('function isCustomProjectIcon('),
+        JSON.stringify({ stDraftEarly72, stDraftEscalated72, stTypingStillWaits72 })
+      );
     }
   }
 

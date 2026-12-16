@@ -76,33 +76,57 @@ let narrowStudioPane = 'editor';
 const $ = (s, r = document) => r.querySelector(s);
 const nomDossier = p => (p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p || '-';
 
+const projCustomIconMap = new Map();
+const normIconPath = d => String(d || '').trim().replace(/[\\/]+$/, '').toLowerCase();
+function aIconeCustomDossier(dossier) {
+  const k = normIconPath(dossier);
+  return k ? projCustomIconMap.get(k) === true : false;
+}
+function enregistrerIconesCustom(m) {
+  if (!m || typeof m !== 'object') return;
+  if (m.dossier && typeof m.hasCustomIcon === 'boolean') {
+    projCustomIconMap.set(normIconPath(m.dossier), m.hasCustomIcon);
+  }
+  for (const list of [m.instances, m.permanentes]) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (item && item.dossier && typeof item.hasCustomIcon === 'boolean') {
+        projCustomIconMap.set(normIconPath(item.dossier), item.hasCustomIcon);
+      }
+    }
+  }
+}
 function urlIconeProjet(dossier) {
   if (!dossier) return './icone.png';
   return `/api/project-icon?path=${encodeURIComponent(dossier)}&t=${encodeURIComponent(JETON)}`;
 }
-function creerIconeProjet(dossier, cls = 'proj-ico-sm', taille = 16) {
+function creerIconeProjet(dossier, cls = 'proj-ico-sm', taille = 16, forceCustom) {
+  const isCustom = typeof forceCustom === 'boolean' ? forceCustom : aIconeCustomDossier(dossier);
   const img = Object.assign(document.createElement('img'), {
-    className: `proj-ico ${cls}`.trim(),
+    className: `proj-ico ${cls}${isCustom ? ' has-custom-ico' : ''}`.trim(),
     alt: '',
     width: taille,
     height: taille,
     loading: 'lazy',
     src: urlIconeProjet(dossier),
   });
-  img.onerror = () => { img.onerror = null; img.src = './icone.png'; };
+  img.onerror = () => { img.onerror = null; img.classList.remove('has-custom-ico'); img.src = './icone.png'; };
   return img;
 }
-function majIconeProjetEl(img, dossier) {
+function majIconeProjetEl(img, dossier, forceCustom) {
   if (!img) return;
   if (!dossier) {
     img.hidden = true;
     img.dataset.dossier = '';
+    img.classList.remove('has-custom-ico');
     return;
   }
   img.hidden = false;
+  const isCustom = typeof forceCustom === 'boolean' ? forceCustom : aIconeCustomDossier(dossier);
+  img.classList.toggle('has-custom-ico', isCustom);
   if (img.dataset.dossier === dossier) return;
   img.dataset.dossier = dossier;
-  img.onerror = () => { img.onerror = null; img.src = './icone.png'; };
+  img.onerror = () => { img.onerror = null; img.classList.remove('has-custom-ico'); img.src = './icone.png'; };
   img.src = urlIconeProjet(dossier);
 }
 let dernierFaviconDossier = null;
@@ -9440,6 +9464,7 @@ function afficherMcp(m) {
     badgeProjets.textContent = String(insts.length);
     badgeProjets.hidden = insts.length === 0;
   }
+  enregistrerIconesCustom(m);
   if (m.enMarche && m.port) {
     enregistrerMetriquesProjet(m.port, m);
   }
@@ -9493,7 +9518,7 @@ function afficherMcp(m) {
       countPill.textContent = String(insts.length);
       countPill.hidden = insts.length <= 1;
     }
-    const sigInst = insts.map(i => `${i.port}:${i.dossier}:${i.sandbox}:${i.port === m.port}`).join('|') + '|' + langue;
+    const sigInst = insts.map(i => `${i.port}:${i.dossier}:${i.sandbox}:${i.port === m.port}:${i.hasCustomIcon ? 1 : 0}`).join('|') + '|' + langue;
     if (instPop.dataset.sig !== sigInst) {
       instPop.dataset.sig = sigInst;
       const hdr = Object.assign(document.createElement('div'), {
@@ -10230,6 +10255,7 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       overrideCount: Number(p.overrideCount || 0),
       overrideBadges: Array.isArray(p.overrideBadges) ? p.overrideBadges : [],
       gitBranch: p.gitBranch || (matchInst && matchInst.gitBranch) || '',
+      hasCustomIcon: Boolean(p.hasCustomIcon || (matchInst && matchInst.hasCustomIcon) || aIconeCustomDossier(p.dossier)),
       estFav: favNormSet.has(normPath(p.dossier)),
       calls: met.calls,
       errors: met.errors,
@@ -10260,6 +10286,7 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       overrideCount: Number(i.overrideCount || 0),
       overrideBadges: Array.isArray(i.overrideBadges) ? i.overrideBadges : [],
       gitBranch: i.gitBranch || '',
+      hasCustomIcon: Boolean(i.hasCustomIcon || aIconeCustomDossier(i.dossier)),
       estFav: favNormSet.has(normPath(i.dossier)),
       calls: met.calls,
       errors: met.errors,
@@ -10379,7 +10406,7 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
   const visibleKeys = orderedVisibles.map(e => e.key);
   const rulesSig = JSON.stringify(projRegles);
   const transSig = [...projTransitions.entries()].map(([k, v]) => `${k}=${v}`).join(',');
-  const sig = orderedVisibles.map(e => `${e.key}:${e.slug}:${e.dossier}:${e.port}:${e.actif ? 1 : 0}:${e.isSandbox ? 1 : 0}:${e.isSelected ? 1 : 0}:${e.tunnelOk ? 1 : 0}:${e.tunnelRepairing ? 1 : 0}:${e.linkReady ? 1 : 0}:${e.autostart ? 1 : 0}:${e.lienApercu}:${e.overrideCount}:${(e.overrideBadges || []).join(',')}:${e.gitBranch}:${e.estFav ? 1 : 0}:${e.calls}:${e.errors}:${e.lastActivityTs}`).join('|') + '|' + (sandboxCanStart ? 1 : 0) + '|' + q + '|' + projEtatFiltre + '|' + projTri + '|' + projVue + '|' + projCols + '|' + rulesSig + '|' + projOrdre.join(',') + '|' + langue + '|' + transSig;
+  const sig = orderedVisibles.map(e => `${e.key}:${e.slug}:${e.dossier}:${e.port}:${e.actif ? 1 : 0}:${e.isSandbox ? 1 : 0}:${e.isSelected ? 1 : 0}:${e.tunnelOk ? 1 : 0}:${e.tunnelRepairing ? 1 : 0}:${e.linkReady ? 1 : 0}:${e.autostart ? 1 : 0}:${e.lienApercu}:${e.overrideCount}:${(e.overrideBadges || []).join(',')}:${e.gitBranch}:${e.hasCustomIcon ? 1 : 0}:${e.estFav ? 1 : 0}:${e.calls}:${e.errors}:${e.lastActivityTs}`).join('|') + '|' + (sandboxCanStart ? 1 : 0) + '|' + q + '|' + projEtatFiltre + '|' + projTri + '|' + projVue + '|' + projCols + '|' + rulesSig + '|' + projOrdre.join(',') + '|' + langue + '|' + transSig;
   if (cont.dataset.sig === sig) return;
   if (cont.querySelector('.perm-more-pop:not([hidden])')) {
     permRenderDiffere = true;
@@ -10402,7 +10429,7 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
   const buildCard = (p, visIdx) => {
     const tr = projTransitions.get(p.key) || '';
     const card = Object.assign(document.createElement('div'), {
-      className: 'perm-card' + (p.actif ? ' actif' : '') + (p.isSelected ? ' selectionne' : '') + (tr ? ' en-transition' : ''),
+      className: 'perm-card' + (p.actif ? ' actif' : '') + (p.isSelected ? ' selectionne' : '') + (p.hasCustomIcon ? ' has-custom-icon' : '') + (tr ? ' en-transition' : ''),
       draggable: orderedVisibles.length > 1
     });
     card.dataset.projKey = p.key;
@@ -10485,7 +10512,7 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       }));
     }
     const dot = Object.assign(document.createElement('span'), { className: 'perm-dot' + (tr ? ' busy' : (p.actif ? ' on' : '')) });
-    const ico = creerIconeProjet(p.dossier, 'perm-card-ico', 20);
+    const ico = creerIconeProjet(p.dossier, 'perm-card-ico', p.hasCustomIcon ? 30 : 20, p.hasCustomIcon);
     const nom = Object.assign(document.createElement('strong'), { className: 'perm-card-nom', textContent: nomDossier(p.dossier), title: p.dossier });
     const pinBtn = Object.assign(document.createElement('button'), {
       type: 'button',
