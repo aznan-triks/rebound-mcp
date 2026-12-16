@@ -585,3 +585,79 @@ async fn ui_project_tunnel_override_and_reset_work_cleanly() {
         .await;
     assert_eq!(reset_all["ok"], Value::Bool(true));
 }
+
+#[tokio::test]
+async fn ui_recordings_library_persists_supports_range_and_actions() {
+    let home = TempDir::new("easymcp-ui-recordings");
+    let ui = TestUiServer::start(&home.path);
+
+    let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let up = ui
+        .client
+        .post(format!("{}/api/film", ui.base_url))
+        .header("X-Token", &ui.token)
+        .header("X-Film-Project", "demo-app")
+        .header("X-Film-Mode", "replay")
+        .header("X-Film-Duration-Ms", "4200")
+        .header("X-Film-Ext", "webm")
+        .header("X-Film-Compress", "0")
+        .body(payload.to_vec())
+        .send()
+        .await
+        .expect("POST /api/film failed");
+    assert_eq!(up.status().as_u16(), 200);
+    let up_json: Value = up.json().await.unwrap();
+    let rec_id = up_json["id"].as_str().expect("missing recording id").to_string();
+    assert_eq!(up_json["meta"]["mode"], "replay");
+    assert_eq!(up_json["meta"]["status"], "ready");
+
+    // Listed via GET /api/films
+    let list = ui.get_json("/api/films").await;
+    assert_eq!(list["ok"], true);
+    assert_eq!(list["count"], 1);
+    assert_eq!(list["recordings"][0]["id"], rec_id);
+
+    // Repeated GET /api/film-fichier?variant=raw NEVER deletes the file, and supports HTTP Range 206
+    let dl1 = ui
+        .client
+        .get(format!("{}/api/film-fichier?id={rec_id}&variant=raw&t={}", ui.base_url, ui.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl1.status().as_u16(), 200);
+    assert_eq!(dl1.bytes().await.unwrap().as_ref(), payload);
+
+    let dl2 = ui
+        .client
+        .get(format!("{}/api/film-fichier?id={rec_id}&variant=raw&t={}", ui.base_url, ui.token))
+        .header("Range", "bytes=10-19")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl2.status().as_u16(), 206);
+    assert_eq!(dl2.bytes().await.unwrap().as_ref(), &payload[10..20]);
+
+    // Pin, rename, and explicit delete via POST /api/film-action
+    let pinned = ui
+        .post_json("/api/film-action", json!({ "action": "pin", "id": rec_id }))
+        .await;
+    assert_eq!(pinned["ok"], true);
+    assert_eq!(pinned["meta"]["pinned"], true);
+
+    let renamed = ui
+        .post_json(
+            "/api/film-action",
+            json!({ "action": "rename", "id": rec_id, "title": "Release replay" }),
+        )
+        .await;
+    assert_eq!(renamed["ok"], true);
+    assert_eq!(renamed["meta"]["title"], "Release replay");
+
+    let deleted = ui
+        .post_json("/api/film-action", json!({ "action": "delete", "id": rec_id }))
+        .await;
+    assert_eq!(deleted["ok"], true);
+
+    let list_after = ui.get_json("/api/films").await;
+    assert_eq!(list_after["count"], 0);
+}

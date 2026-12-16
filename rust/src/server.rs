@@ -36,6 +36,10 @@ use crate::scene::{
 use crate::security::{
     host_allowed, is_loopback_host, is_secret_rel_path, rel_of, resolve_read, safe_equal,
 };
+use crate::sessions_archive::{
+    auto_checkpoint_session, delete_session_archive, import_session_archive, list_session_archives,
+    load_session_archive, save_session_archive, update_session_archive_meta,
+};
 use crate::tools::{
     execute_tool, studio_exec_command, studio_exec_stdin, studio_file_op, studio_job_status,
     studio_write_file, tool_definitions, undo_change_with_scene, ToolContext,
@@ -788,6 +792,7 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
 
     let app = Router::new()
         .fallback(any(dispatch_request))
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state.clone());
 
     let shutdown_state = state.clone();
@@ -795,6 +800,13 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             shutdown_state.shutting_down.store(true, Ordering::SeqCst);
+            {
+                let proj = shutdown_state.tool_ctx.project_root.read().unwrap().clone();
+                let events: Vec<Value> = shutdown_state.tool_ctx.scene.lock().unwrap().events.iter().cloned().collect();
+                let sessions = shutdown_state.hub.lock().unwrap().list_sessions();
+                let label = display_path(&proj);
+                let _ = auto_checkpoint_session(&proj, &label, &events, &sessions, "shutdown");
+            }
             shutdown_state.tool_ctx.lsp.shutdown_all().await;
             let _ = shutdown_state.tool_ctx.worktrees.lock().unwrap().cleanup_all(false, false);
             stop_tunnel(&shutdown_state.tunnel);
@@ -1355,6 +1367,154 @@ async fn handle_admin(
             };
             Json(json!({ "ok": ok })).into_response()
         }
+        (Method::GET, "/api/sessions-saved") => {
+            let proj = state.tool_ctx.project_root.read().unwrap().clone();
+            if let Some(id) = query.get("id").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let pre = query.get("pre").map(|s| s == "1").unwrap_or(true);
+                let id_owned = id.to_string();
+                let res = tokio::task::spawn_blocking(move || {
+                    load_session_archive(&proj, &id_owned, pre)
+                })
+                .await;
+                match res {
+                    Ok(Ok(Some(archive))) => {
+                        Json(json!({ "ok": true, "archive": archive })).into_response()
+                    }
+                    Ok(Ok(None)) => (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "ok": false, "error": "Session archive not found" })),
+                    )
+                        .into_response(),
+                    Ok(Err(e)) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "ok": false, "error": e.to_string() })),
+                    )
+                        .into_response(),
+                    Err(e) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "ok": false, "error": e.to_string() })),
+                    )
+                        .into_response(),
+                }
+            } else {
+                let list = list_session_archives(&proj);
+                Json(json!({
+                    "ok": true,
+                    "project": display_path(&proj),
+                    "sessions": list,
+                }))
+                .into_response()
+            }
+        }
+        (Method::POST, "/api/sessions-save") => {
+            let b = parse_body();
+            let proj = state.tool_ctx.project_root.read().unwrap().clone();
+            let label = display_path(&proj);
+            if let Some(imported_payload) = b.get("import").filter(|v| v.is_object()) {
+                match import_session_archive(&proj, imported_payload, &label) {
+                    Ok(summary) => Json(json!({ "ok": true, "session": summary })).into_response(),
+                    Err(e) => (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "ok": false, "error": e.to_string() })),
+                    )
+                        .into_response(),
+                }
+            } else {
+                let title = b.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let events: Vec<Value> = state
+                    .tool_ctx
+                    .scene
+                    .lock()
+                    .unwrap()
+                    .events
+                    .iter()
+                    .cloned()
+                    .collect();
+                let sessions = state.hub.lock().unwrap().list_sessions();
+                match save_session_archive(&proj, title, &label, &events, &sessions, false) {
+                    Ok(summary) => Json(json!({ "ok": true, "session": summary })).into_response(),
+                    Err(e) => (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "ok": false, "error": e.to_string() })),
+                    )
+                        .into_response(),
+                }
+            }
+        }
+        (Method::POST, "/api/sessions-saved/action") => {
+            let b = parse_body();
+            let action = b.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let proj = state.tool_ctx.project_root.read().unwrap().clone();
+            match action {
+                "delete" => match delete_session_archive(&proj, id) {
+                    Ok(true) => Json(json!({ "ok": true, "id": id })).into_response(),
+                    Ok(false) => (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "ok": false, "error": "Session archive not found" })),
+                    )
+                        .into_response(),
+                    Err(e) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "ok": false, "error": e.to_string() })),
+                    )
+                        .into_response(),
+                },
+                "pin" | "unpin" => {
+                    match update_session_archive_meta(&proj, id, None, Some(action == "pin")) {
+                        Ok(Some(s)) => Json(json!({ "ok": true, "session": s })).into_response(),
+                        Ok(None) => (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "ok": false, "error": "Session archive not found" })),
+                        )
+                            .into_response(),
+                        Err(e) => (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "ok": false, "error": e.to_string() })),
+                        )
+                            .into_response(),
+                    }
+                }
+                "rename" => {
+                    let title = b.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                    match update_session_archive_meta(&proj, id, Some(title), None) {
+                        Ok(Some(s)) => Json(json!({ "ok": true, "session": s })).into_response(),
+                        Ok(None) => (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "ok": false, "error": "Session archive not found" })),
+                        )
+                            .into_response(),
+                        Err(e) => (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "ok": false, "error": e.to_string() })),
+                        )
+                            .into_response(),
+                    }
+                }
+                _ => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "Unknown action" })),
+                )
+                    .into_response(),
+            }
+        }
+        (Method::DELETE, "/api/sessions-saved") => {
+            let id = query.get("id").map(|s| s.trim()).unwrap_or("");
+            let proj = state.tool_ctx.project_root.read().unwrap().clone();
+            match delete_session_archive(&proj, id) {
+                Ok(true) => Json(json!({ "ok": true, "id": id })).into_response(),
+                Ok(false) => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": "Session archive not found" })),
+                )
+                    .into_response(),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                )
+                    .into_response(),
+            }
+        }
         (Method::POST, "/api/access-requests/decide") => {
             let b = parse_body();
             let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1681,6 +1841,23 @@ async fn handle_admin(
                     .into_response();
             }
             let canon = fs::canonicalize(&pb).unwrap_or(pb);
+            {
+                let old_proj = state.tool_ctx.project_root.read().unwrap().clone();
+                if old_proj != canon {
+                    let events: Vec<Value> = state
+                        .tool_ctx
+                        .scene
+                        .lock()
+                        .unwrap()
+                        .events
+                        .iter()
+                        .cloned()
+                        .collect();
+                    let sessions = state.hub.lock().unwrap().list_sessions();
+                    let label = display_path(&old_proj);
+                    let _ = auto_checkpoint_session(&old_proj, &label, &events, &sessions, "switch");
+                }
+            }
             *state.tool_ctx.project_root.write().unwrap() = canon.clone();
             state.reload_effective_project_settings(&canon);
             state.tool_ctx.scene.lock().unwrap().switch_project(&canon);
@@ -1906,6 +2083,21 @@ async fn handle_admin(
         }
         (Method::POST, "/api/shutdown") => {
             state.shutting_down.store(true, Ordering::SeqCst);
+            {
+                let proj = state.tool_ctx.project_root.read().unwrap().clone();
+                let events: Vec<Value> = state
+                    .tool_ctx
+                    .scene
+                    .lock()
+                    .unwrap()
+                    .events
+                    .iter()
+                    .cloned()
+                    .collect();
+                let sessions = state.hub.lock().unwrap().list_sessions();
+                let label = display_path(&proj);
+                let _ = auto_checkpoint_session(&proj, &label, &events, &sessions, "shutdown");
+            }
             let port = state.port;
             let tun = state.tunnel.clone();
             let lsp = Arc::clone(&state.tool_ctx.lsp);

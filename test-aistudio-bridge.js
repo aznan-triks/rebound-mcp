@@ -3252,6 +3252,33 @@ function freePort() {
           fallbackModels: fallbackModels.length,
         })
       );
+      // 71. Weekly / 7d quota must never trigger >=90% session wrap-up (Gemini Web 7d & Claude weekly banners)
+      const weeklyQuotaEval = AC.resolveEffectiveUsageQuota(
+        { lastTurnText: 'Step done.', usageQuota: { pct: 95, source: 'gemini_7d', detail: '7d=95% (5h=12%)' }, contextPct: 0 },
+        { maxConsecutive: 0, autoWrapUpEnabled: true, autoWrapUpPct: 90 },
+        2
+      );
+      const fiveHourQuotaEval = AC.resolveEffectiveUsageQuota(
+        { lastTurnText: 'Step done.', usageQuota: { pct: 92, source: 'gemini_5h', detail: '5h=92% (7d=95%)' }, contextPct: 0 },
+        { maxConsecutive: 0, autoWrapUpEnabled: true, autoWrapUpPct: 90 },
+        2
+      );
+      const claudeWeeklyEn = AC.parseClaudeUsageWarningBanner("You've used 94% of your weekly limit.");
+      const claudeWeeklyFr = AC.parseClaudeUsageWarningBanner('Vous avez utilis\u00e9 95 % de votre limite hebdomadaire.');
+      const claudeWeeklyNear = AC.parseClaudeUsageWarningBanner('Approaching your weekly limit.');
+      const claudeSessionStillMatches = AC.parseClaudeUsageWarningBanner("You've used 90% of your 5-hour session limit.");
+      ok(
+        'Weekly / 7d quota is informational only and never triggers >=90% session wrap-up (Gemini 7d & Claude weekly)',
+        weeklyQuotaEval.triggered === false &&
+          fiveHourQuotaEval.triggered === true &&
+          fiveHourQuotaEval.source === 'gemini_5h' &&
+          claudeWeeklyEn === null &&
+          claudeWeeklyFr === null &&
+          claudeWeeklyNear === null &&
+          Boolean(claudeSessionStillMatches && claudeSessionStillMatches.matched && claudeSessionStillMatches.pct === 90) &&
+          !acSrc.includes("source: 'gemini_7d', detail"),
+        JSON.stringify({ weeklyQuotaEval, fiveHourQuotaEval, claudeWeeklyEn, claudeWeeklyFr, claudeWeeklyNear, claudeSessionStillMatches })
+      );
     }
   }
 

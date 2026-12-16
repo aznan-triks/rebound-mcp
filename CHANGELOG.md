@@ -3,6 +3,28 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.46.0] - 2026-12-16 — Persistent Recordings Library, Saved Sessions Archive & Replay Capture
+
+### Added
+
+**Plain** :
+- **Non-intrusive Recordings library dock**: stopping a Studio video recording no longer forces a fullscreen modal or loses your video when clicking outside; recordings persist on disk with configurable retention, pinning, renaming, live MP4 encoding progress, and explicit MP4 vs raw download actions.
+- **Saved Sessions & read-only Archive mode**: save any Studio session (or auto-checkpoint on project switch and clean shutdown), export/import `.rebound-session.json` snapshots, and reload past sessions into the timeline in read-only Archive mode with one-click Return to Live (buffering live events without loss).
+- **Synchronized Record Replay**: capture the animated timeline replay automatically from step 1 or the current step at 1x/2x/4x speed, with automatic stop at the end of the timeline and deposit into the Recordings library.
+
+**Technical** :
+- `rust/src/ui/film.rs`, `rust/src/ui.rs`, `rust/src/ui/tests.rs`, `rust/tests/ui_server.rs`: persisted recordings under `<data_dir>/recordings/<id>/` (`meta.json`, `raw.*`, `film.mp4`) with restart recovery, `ffprobe` JSON duration probing, streaming FFmpeg `-progress pipe:1` percentage updates, non-destructive `GET /api/film-fichier` with HTTP `Range` (206) support and explicit `variant=mp4|raw`, configurable retention respecting pinned items, `GET /api/films`, and `POST /api/film-action` (`pin`, `unpin`, `rename`, `retry-compress`, `delete`, `prune`).
+- `rust/src/sessions_archive.rs`, `rust/src/server.rs`, `rust/src/ui.rs`, `rust/tests/scene_server.rs`: added versioned session snapshot storage under `<hist_dir>/sessions/<id>.json` (secret-path filtering, 500-event / 8 MB budget, pinned-aware retention, deduplicated auto-checkpoints on project switch and shutdown) plus `/api/sessions-saved`, `/api/sessions-save` (including JSON import), and `/api/sessions-saved/action`.
+- `interface/index.html`, `interface/app.js`, `interface/app.css`, `interface/textes.json`, `test-ui-browser.js`: added `#recordings-dock`, `#rec-status-pill`, `#sessions-archive-pop`, `#tl-archive-badge`, `#filmer-replay` / `#replay-rec-pop`, non-destructive close safeguards on `#film-modal`, and browser QA scenario `6f`.
+
+### Fixed
+
+**Plain** :
+- **Weekly quota no longer triggers 90%+ auto session wrap-up**: reaching 90%+ on the 7-day weekly quota (Gemini Web `7d` or Claude.ai weekly banners) remains displayed for visibility but no longer cuts sessions short; only the rolling 5-hour / session quota triggers auto wrap-up.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: scoped `getLiveUsageQuotaSnapshot()`, `applyGeminiUsageSample()`, `resolveEffectiveUsageQuota()`, and `parseClaudeUsageWarningBanner()` to ignore weekly / `gemini_7d` quotas for auto wrap-up while keeping `7d` visible in the Gemini Usage Monitor card, bumped `AUTOCONTINUE_VERSION` to `3.46.0`, and added test #71.
+
 ## [3.45.5] - 2026-12-16 — Gemini Web React / Base UI Auto-Continue Fix
 
 ### Fixed

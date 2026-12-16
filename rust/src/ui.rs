@@ -90,15 +90,6 @@ struct PickerJob {
     path: String,
 }
 
-#[derive(Debug)]
-struct FilmJob {
-    dir: PathBuf,
-    done: bool,
-    ok: bool,
-    encoder: String,
-    error: String,
-}
-
 #[derive(Clone)]
 struct CachedAsset {
     mtime: Option<SystemTime>,
@@ -126,7 +117,7 @@ struct UiState {
     assets: Arc<Mutex<HashMap<&'static str, CachedAsset>>>,
     op: Arc<Mutex<OpState>>,
     pickers: Arc<Mutex<HashMap<String, PickerJob>>>,
-    films: Arc<Mutex<HashMap<String, FilmJob>>>,
+    films: Arc<Mutex<HashMap<String, RecordingMeta>>>,
     funnel_host: Arc<RwLock<String>>,
     funnel_routes: Arc<RwLock<Vec<(u16, String, u16)>>>,
     funnel_repair_failures: Arc<RwLock<HashMap<String, u32>>>,
@@ -507,7 +498,7 @@ async fn run_ui_server_inner(
         assets: Arc::new(Mutex::new(HashMap::new())),
         op: Arc::new(Mutex::new(OpState::default())),
         pickers: Arc::new(Mutex::new(HashMap::new())),
-        films: Arc::new(Mutex::new(HashMap::new())),
+        films: Arc::new(Mutex::new(load_recordings_from_disk(&recordings_root()))),
         funnel_host: Arc::new(RwLock::new(String::new())),
         funnel_routes: Arc::new(RwLock::new(Vec::new())),
         funnel_repair_failures: Arc::new(RwLock::new(HashMap::new())),
@@ -786,7 +777,7 @@ async fn run_ui_server_inner(
             "/api/film",
             post(handle_ui_film_upload).layer(DefaultBodyLimit::disable()),
         )
-        .fallback(any(handle_ui_request))
+        .fallback(any(handle_ui_request).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
         .with_state(state);
 
     // The console is hidden when launched from the shortcut, so the window is the only way to quit:
@@ -922,7 +913,11 @@ async fn handle_ui_request(
     let allow_query_token = method == Method::GET
         && matches!(
             path,
-            "/api/project-icon" | "/api/widgets/summary" | "/api/events" | "/api/embed/catalog"
+            "/api/project-icon"
+                | "/api/widgets/summary"
+                | "/api/events"
+                | "/api/embed/catalog"
+                | "/api/film-fichier"
         );
     let Some(scope) = authenticate_ui_request(&state, &headers, &query, allow_query_token) else {
         let mut resp = (StatusCode::UNAUTHORIZED, Json(json!({ "erreur": "invalid token" }))).into_response();
@@ -943,6 +938,9 @@ async fn handle_ui_request(
                     | "/api/scene-file"
                     | "/api/scene-capture"
                     | "/api/scene-raw"
+                    | "/api/sessions-saved"
+                    | "/api/films"
+                    | "/api/film-fichier"
                     | "/api/multi-sync"
                     | "/api/project-icon"
                     | "/api/widgets/summary"
@@ -1006,8 +1004,13 @@ async fn handle_ui_request(
         "/api/studio-job" => handle_ui_studio_job(&state, &query).await,
         "/api/access-decide" => handle_ui_access_decide(&state, &body).await,
         "/api/session-title" => handle_ui_session_title(&state, &body).await,
-        "/api/film-etat" => handle_ui_film_status(&state, &body),
-        "/api/film-fichier" => handle_ui_film_download(&state, &query),
+        "/api/sessions-saved" => handle_ui_sessions_saved(&state, &method, &query).await,
+        "/api/sessions-save" => handle_ui_studio_post(&state, "sessions-save", &body).await,
+        "/api/sessions-saved-action" => handle_ui_studio_post(&state, "sessions-saved/action", &body).await,
+        "/api/films" => handle_ui_films_list(&state),
+        "/api/film-etat" => handle_ui_film_status(&state, &query, &body),
+        "/api/film-fichier" => handle_ui_film_download(&state, &headers, &query),
+        "/api/film-action" => handle_ui_film_action(&state, &body),
         "/api/memoire" => handle_ui_memory(&state, &body),
         "/api/prefs" => handle_ui_prefs(&state, &method, &body),
         "/api/favoris" => handle_ui_favoris(&state, &method, &body),
@@ -3477,6 +3480,57 @@ async fn handle_ui_studio_job(state: &UiState, query: &HashMap<String, String>) 
                 .into_response(),
             Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
         },
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
+    }
+}
+
+async fn handle_ui_sessions_saved(
+    state: &UiState,
+    method: &Method,
+    query: &HashMap<String, String>,
+) -> Response {
+    let target_port = query
+        .get("port")
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let Some(inst) = state.pick_instance(target_port) else {
+        return Json(json!({ "ok": false, "sessions": [], "error": state.t("srv.err.mcp_not_running", &[]) }))
+            .into_response();
+    };
+    let mut url = format!("http://127.0.0.1:{}/api/sessions-saved", inst.port);
+    let mut sep = '?';
+    if let Some(id) = query.get("id").filter(|s| !s.is_empty()) {
+        let enc = percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC)
+            .to_string();
+        url.push_str(&format!("{sep}id={enc}"));
+        sep = '&';
+    }
+    if let Some(pre) = query.get("pre").filter(|s| !s.is_empty()) {
+        url.push_str(&format!("{sep}pre={pre}"));
+    }
+    let req = if *method == Method::DELETE {
+        state.http_client.delete(&url)
+    } else {
+        state.http_client.get(&url)
+    };
+    match req
+        .header("X-Easy-Mcp-Admin", &inst.admin)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+            match resp.bytes().await {
+                Ok(bytes) => (
+                    status,
+                    [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+                    bytes,
+                )
+                    .into_response(),
+                Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
+            }
+        }
         Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
     }
 }

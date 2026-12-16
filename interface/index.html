@@ -698,7 +698,7 @@
       <!-- Multi-project live Studio grid -->
       <div class="studio-multi-grid" id="studio-multi-grid" hidden aria-live="polite"></div>
 
-      <!-- Studio Bottom Bar: Session Timeline / Auto-Replay + Direct Video Recording -->
+      <!-- Studio Bottom Bar: Session Timeline / Auto-Replay + Saved Sessions + Direct Video Recording -->
       <div class="studio-timeline" id="studio-timeline" data-mode="live">
         <div class="tl-scrub-group" id="tl-scrub-group">
           <button type="button" class="mini-btn mini-ico tl-play" id="tl-play" aria-pressed="false" disabled data-t-title="ui.studio.timeline_play_title" title="Auto-replay from the selected step" aria-label="Auto-replay">▶</button>
@@ -711,8 +711,47 @@
             <option value="2">2x</option>
             <option value="4">4x</option>
           </select>
+          <span class="tl-archive-badge" id="tl-archive-badge" hidden></span>
           <span class="tl-info" id="tl-info" data-t="ui.studio.timeline_idle">No steps yet</span>
           <button type="button" class="mini-btn tl-live" id="tl-live" aria-pressed="true" data-t="ui.studio.timeline_live" data-t-title="ui.studio.timeline_live_title" title="Jump back to live stream">● Live</button>
+          <div class="tl-pop-anchor">
+            <button type="button" class="mini-btn tl-sessions-btn" id="btn-sessions-archive" aria-haspopup="true" aria-expanded="false" data-t="ui.studio.sessions_btn" data-t-title="ui.studio.sessions_btn_title" title="Save or load past sessions">Sessions</button>
+            <div class="tl-popover sessions-archive-pop carte" id="sessions-archive-pop" hidden role="dialog" aria-labelledby="sessions-archive-titre">
+              <div class="tl-pop-head">
+                <strong id="sessions-archive-titre" data-t="ui.studio.sessions_pop_title">Saved sessions</strong>
+                <button type="button" class="mini-btn mini-ico" id="sessions-archive-fermer" aria-label="Close">✕</button>
+              </div>
+              <form class="sessions-save-row" id="sessions-save-form">
+                <input type="text" id="sessions-save-title" class="input-compact" maxlength="120" data-t-placeholder="ui.studio.sessions_save_ph" placeholder="Session title (optional)..." autocomplete="off">
+                <button type="submit" class="mini-btn principal" id="sessions-save-go" data-t="ui.studio.sessions_save_btn">Save</button>
+                <button type="button" class="mini-btn" id="sessions-import-btn" data-t="ui.studio.sessions_import_btn">Import JSON</button>
+                <input type="file" id="sessions-import-input" accept=".json,.rebound-session.json,application/json" hidden>
+              </form>
+              <div class="sessions-archive-list" id="sessions-archive-list"></div>
+            </div>
+          </div>
+          <div class="tl-pop-anchor">
+            <button type="button" class="mini-btn tl-rec-replay-btn" id="filmer-replay" disabled aria-haspopup="true" aria-expanded="false" data-t="ui.studio.rec_replay_btn" data-t-title="ui.studio.rec_replay_title" title="Capture timeline replay automatically">⏺ Record replay</button>
+            <div class="tl-popover replay-rec-pop carte" id="replay-rec-pop" hidden role="dialog" aria-labelledby="replay-rec-titre">
+              <div class="tl-pop-head">
+                <strong id="replay-rec-titre" data-t="ui.studio.rec_replay_pop_title">Record timeline replay</strong>
+                <button type="button" class="mini-btn mini-ico" id="replay-rec-fermer" aria-label="Close">✕</button>
+              </div>
+              <div class="replay-rec-opts">
+                <label class="replay-rec-radio"><input type="radio" name="replay-rec-range" value="start" checked> <span data-t="ui.studio.rec_replay_from_start">From start (step 1)</span></label>
+                <label class="replay-rec-radio"><input type="radio" name="replay-rec-range" value="current"> <span id="replay-rec-cur-lbl">From current step</span></label>
+                <div class="replay-rec-speed-row">
+                  <span class="doux" data-t="ui.studio.rec_replay_speed">Speed</span>
+                  <select id="replay-rec-speed" class="select-compact">
+                    <option value="1" selected>1x</option>
+                    <option value="2">2x</option>
+                    <option value="4">4x</option>
+                  </select>
+                </div>
+              </div>
+              <button type="button" class="mini-btn principal replay-rec-go" id="filmer-replay-go" data-t="ui.studio.rec_replay_start">⏺ Start replay capture</button>
+            </div>
+          </div>
         </div>
         <div class="tl-rec-group" id="tl-rec-group">
           <div class="rec-hud" id="rec-hud" hidden>
@@ -723,11 +762,36 @@
               <small id="rec-taille">0.0 MB</small>
             </span>
             <button type="button" class="mini-btn" id="filmer-pause" hidden data-t="ui.studio.pause_record" data-t-title="ui.studio.pause_record_title" title="Pause video recording">Pause</button>
-            <button type="button" class="mini-btn danger" id="filmer-stop" data-t="ui.studio.stop_record" data-t-title="ui.studio.stop_record_title" title="Stop recording and open preview">Stop</button>
+            <button type="button" class="mini-btn danger" id="filmer-stop" data-t="ui.studio.stop_record" data-t-title="ui.studio.stop_record_title" title="Stop recording and save to library">Stop</button>
           </div>
           <button type="button" class="mini-btn tl-rec-btn" id="filmer" data-t="ui.studio.record" data-t-title="ui.studio.record_title" title="Record Studio as video">Record</button>
+          <button type="button" class="mini-btn rec-status-pill" id="rec-status-pill" hidden></button>
+          <button type="button" class="mini-btn tl-recordings-btn" id="btn-enregistrements" aria-haspopup="true" aria-expanded="false" data-t-title="ui.studio.recordings_btn_title" title="Open saved video recordings library"><span data-t="ui.studio.recordings_btn">🎞 Recordings</span> <span class="rec-count-badge" id="recordings-count" hidden>0</span></button>
         </div>
       </div>
+
+      <!-- Non-intrusive Recordings Library Dock (bottom-right, never blocks Studio or deletes on close) -->
+      <aside class="recordings-dock carte" id="recordings-dock" hidden role="region" aria-labelledby="recordings-dock-titre">
+        <div class="recordings-dock-head">
+          <div class="recordings-dock-head-left">
+            <strong id="recordings-dock-titre" data-t="ui.studio.recordings_title">Recordings</strong>
+            <span class="doux recordings-usage" id="recordings-usage"></span>
+          </div>
+          <div class="recordings-dock-head-actions">
+            <button type="button" class="mini-btn" id="recordings-prune" data-t="ui.studio.recordings_prune" data-t-title="ui.studio.recordings_prune_title" title="Prune old unpinned recordings">Prune</button>
+            <button type="button" class="mini-btn mini-ico" id="recordings-dock-fermer" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div class="recordings-preview" id="recordings-preview" hidden>
+          <div class="recordings-preview-bar">
+            <span class="recordings-preview-title" id="recordings-preview-title"></span>
+            <button type="button" class="mini-btn" id="recordings-preview-expand" data-t="ui.studio.rec_expand">Expand</button>
+            <button type="button" class="mini-btn mini-ico" id="recordings-preview-close" aria-label="Close">✕</button>
+          </div>
+          <video id="recordings-dock-video" controls playsinline></video>
+        </div>
+        <div class="recordings-list" id="recordings-list"></div>
+      </aside>
 
       <!-- Autonomous multi-agent cursors & click ripples (living Studio) -->
       <div class="agent-curseurs" id="agent-curseurs" aria-hidden="true"></div>
@@ -1411,12 +1475,13 @@
       <div class="film-progress-row">
         <span id="film-progress-txt"></span>
       </div>
-      <div class="progress-indet"><span></span></div>
+      <div class="film-progress-track"><div class="film-progress-fill" id="film-progress-fill"></div></div>
     </div>
     <div class="film-modal-pied">
       <button type="button" class="danger" id="film-supprimer" data-t="ui.studio.modal_discard">Discard</button>
       <div class="film-modal-actions">
         <button type="button" id="film-compresser" hidden data-t="ui.studio.modal_compress">Compress to MP4</button>
+        <button type="button" id="film-telecharger-brut" hidden data-t="ui.studio.rec_download_raw_full">Download raw</button>
         <button type="button" class="principal" id="film-telecharger" data-t="ui.studio.modal_download">Download</button>
       </div>
     </div>
