@@ -2115,7 +2115,12 @@
             [...n.querySelectorAll('img')].some(isValidPreviewImg);
           if (hasImg) return true;
           const hasBtn = typeof n.querySelectorAll === 'function' &&
-            [...n.querySelectorAll('button')].some(b => !ignore(b) && hasRealArea(b, 8, 8));
+            [...n.querySelectorAll('button')].some(b => {
+              if (ignore(b) || !hasRealArea(b, 8, 8)) return false;
+              const lbl = `${(b.getAttribute && b.getAttribute('aria-label')) || ''} ${b.textContent || ''}`.trim();
+              if (/\b(?:add|upload|attach|ajouter|importer|joindre)\b/i.test(lbl)) return false;
+              return true;
+            });
           if (hasBtn) return true;
           const txt = String(n.textContent || '').trim();
           if (txt.length > 0 && hasRealArea(n, 24, 16)) return true;
@@ -3563,7 +3568,13 @@
       if (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document)) {
         const turnsAtt = adapter.findModelTurns(document);
         const lastAttTxt = turnsAtt.length ? adapter.extractTurnText(turnsAtt[turnsAtt.length - 1]) : '';
-        const isTerminalTurn = hasExplicitAskTag(lastAttTxt) || hasExplicitDoneTag(lastAttTxt);
+        const isTerminalTurn = hasExplicitAskTag(lastAttTxt) ||
+          hasExplicitDoneTag(lastAttTxt) ||
+          (hasExplicitCompletionCue(lastAttTxt) &&
+            !hasExplicitContinueCue(lastAttTxt) &&
+            !hasUnclosedCodeFence(lastAttTxt) &&
+            !hasOpenChecklistItems(lastAttTxt) &&
+            !parseWaitDirective(lastAttTxt));
         if (!isTerminalTurn) {
           pendingSettleDueAt = 0;
           if (settleTimer) {
@@ -3586,7 +3597,13 @@
       if (hasLiveUserDraft && (isActivelyTypingDraft || state.status === 'mcp_busy')) {
         const turnsDraft = adapter.findModelTurns(document);
         const lastDraftTxt = turnsDraft.length ? adapter.extractTurnText(turnsDraft[turnsDraft.length - 1]) : '';
-        const isTerminalDraftTurn = hasExplicitAskTag(lastDraftTxt) || hasExplicitDoneTag(lastDraftTxt);
+        const isTerminalDraftTurn = hasExplicitAskTag(lastDraftTxt) ||
+          hasExplicitDoneTag(lastDraftTxt) ||
+          (hasExplicitCompletionCue(lastDraftTxt) &&
+            !hasExplicitContinueCue(lastDraftTxt) &&
+            !hasUnclosedCodeFence(lastDraftTxt) &&
+            !hasOpenChecklistItems(lastDraftTxt) &&
+            !parseWaitDirective(lastDraftTxt));
         if (!isTerminalDraftTurn) {
           pendingSettleDueAt = 0;
           if (settleTimer) {
@@ -3599,6 +3616,13 @@
               ? 'Waiting: typing draft in composer'
               : 'Waiting: unsent draft in composer';
             render();
+          }
+          if (isActivelyTypingDraft) {
+            const remTypingMs = Math.max(250, 2600 - (Date.now() - state.lastComposerInputAt));
+            settleTimer = setTimeout(() => {
+              settleTimer = null;
+              evaluatePage().catch(() => {});
+            }, remTypingMs);
           }
           return;
         }
@@ -4413,6 +4437,7 @@
         (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document))
       );
       state.composerDraftArmed = false;
+      state.lastComposerInputAt = 0;
       state.consecutiveCount = 0;
       state.consecutiveRetries = 0;
       state.allowCount = 0;
@@ -4421,6 +4446,12 @@
       waitedTurnKey = '';
       clearDelayState();
       state.previousTexts = [];
+      if (hasDraft && (state.status === 'composer_draft' || state.status === 'composer_attachment')) {
+        state.status = 'awaiting_response';
+        state.statusReason = 'Waiting for model response...';
+        render();
+        setTimeout(() => { evaluatePage().catch(() => {}); }, 450);
+      }
       if (state.pausedByManualStop && hasDraft) {
         addLog('info', 'User sent a new message — resuming Auto-Continue', true);
         setEnabled(true);
@@ -4448,11 +4479,18 @@
           (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document))
         );
         state.composerDraftArmed = false;
+        state.lastComposerInputAt = 0;
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
         state.allowCount = 0;
         state.sessionActivitySinceMs = Date.now();
         state.previousTexts = [];
+        if (hasDraft && (state.status === 'composer_draft' || state.status === 'composer_attachment')) {
+          state.status = 'awaiting_response';
+          state.statusReason = 'Waiting for model response...';
+          render();
+          setTimeout(() => { evaluatePage().catch(() => {}); }, 450);
+        }
         if (state.pausedByManualStop && hasDraft) {
           addLog('info', 'User sent a new message — resuming Auto-Continue', true);
           setEnabled(true);

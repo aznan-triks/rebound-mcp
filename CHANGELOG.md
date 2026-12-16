@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.45.1] - 2026-12-16 — Live Tunnel Sync, Multi Filter Bar & Auto-Continue Draft Fix
+
+### Fixed
+
+**Plain** :
+- **Live tunnel switching from Settings**: changing or resetting the tunnel mode (global or per-project) now updates active project instances immediately instead of requiring a manual restart.
+- **Studio Multi filter bar layout**: removed wasted space on the left of the Multi filter bar and widened the "Filter tiles…" input so its placeholder text is no longer clipped.
+- **Auto-Continue no longer sticks in Draft**: cleared the Draft state reliably once typing pauses or a message with text/attachments is sent, and ignored upload/add buttons inside preview wrappers.
+
+**Technical** :
+- `rust/src/server.rs`, `rust/src/ui.rs`, `rust/tests/ui_server.rs`: added optional `persist` flag on `POST /api/set-tunnel`, wired `sync_live_tunnel_mode` on settings save, `_resetAll`, `_resetKey`, `_preset=inherit`, and `_cloneFrom`, and added integration coverage.
+- `interface/app.css`: left-aligned `.studio-multi-bar` and widened `.studio-multi-filter` (`flex: 1 1 190px; min-width: 165px; max-width: 340px`).
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: scheduled a re-evaluation timer when `isActivelyTypingDraft` pauses, cleared `composer_draft`/`composer_attachment` on manual Enter/Send submit, honored `hasExplicitCompletionCue` in early attachment/draft guards, and ignored add/upload buttons in `hasComposerAttachment`.
+
 ## [3.45.0] - 2026-12-16 — Virtual Keyboard, Studio v3, Multi-Platform Quotas & UI Polish
 
 ### Added

@@ -2984,6 +2984,16 @@ function freePort() {
           acSrc.includes('adapter.findAllowButton(document, getAllowButtonOpts())'),
         JSON.stringify({ fullAlwaysEn, fullAlwaysFr, fullOnceEn, fullOnceFr, stdOnceEn, stdAlwaysEn, fullAlwaysNoCtx, fullDeny, scopedTrust: scopedFull && scopedFull.trustMode })
       );
+
+      // 65. Auto-Continue Draft state releases on typing pause, manual submit, and ignores add/upload buttons in preview wrappers
+      ok(
+        'Auto-Continue Draft state schedules re-eval on typing pause, clears on Enter/Send, and ignores add/upload buttons',
+        acSrc.includes('const remTypingMs = Math.max(250, 2600 - (Date.now() - state.lastComposerInputAt));') &&
+          acSrc.includes("if (hasDraft && (state.status === 'composer_draft' || state.status === 'composer_attachment'))") &&
+          acSrc.includes('hasExplicitCompletionCue(lastAttTxt)') &&
+          acSrc.includes('/\\b(?:add|upload|attach|ajouter|importer|joindre)\\b/i.test(lbl)'),
+        'Draft release guards missing in autocontinue.js'
+      );
     }
   }
 
