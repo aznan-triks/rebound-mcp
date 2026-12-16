@@ -3,6 +3,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.46.1] - 2026-12-16 — Auto-Continue Draft Stability & Highlighted Folder Icons
+
+### Changed
+
+**Plain** :
+- **Prominent custom folder icons**: when a project folder defines its own icon (`desktop.ini`, `.directory`, `favicon.*`, `icon.*`, `logo.*`), it now stands out cleanly across project cards, Studio Multi tiles, the top bar, KPI/Settings/Integrate banners, and the Gemini Web / AI Studio cockpit pills.
+
+**Technical** :
+- `rust/src/icon.rs`, `rust/src/ui.rs`, `rust/src/ui/permanents.rs`, `rust/src/aistudio.rs`: added TTL-cached `has_project_icon()` and `project_icon_data_url_with_flag()`, exposed `hasCustomIcon` in `/api/mcp` (`instances`, `permanentes`, top-level) and AI Studio / Auto-Continue ground truth, and added `X-Rebound-Icon-Kind` response header on `/api/project-icon`.
+- `interface/app.js`, `interface/app.css`, `extensions/aistudio-bridge/{autocontinue.js,content.js}`: added `.has-custom-ico` / `.pill-ico.custom` framed emblem styling (32px on project cards, 22px on Studio Multi tiles, top bar, and browser pills) and matched-project icon display on the Gemini Web cockpit pill.
+
+### Fixed
+
+**Plain** :
+- **Stopped `Draft ↔ Check` flickering and long `Draft` stalls in Auto-Continue**: keeping a draft in the composer while an MCP background job runs no longer alternates between `Draft` and `Check` every second or stays stuck indefinitely once typing has paused.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: preserved `composer_draft` and `composer_attachment` statuses during `settleMs` re-checks in `evaluatePage()`, allowed idle non-typing drafts to escalate cleanly after `busyFallbackMs` in `classifyTurnState()`, hardened `hasComposerAttachment()` against icon-only/wrapper false positives, bumped `AUTOCONTINUE_VERSION` to `3.46.1`, and added test #72.
+
 ## [3.46.0] - 2026-12-16 — Persistent Recordings Library, Saved Sessions Archive & Replay Capture
 
 ### Added

@@ -6550,8 +6550,16 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   flex-shrink: 0;
   display: inline-block;
   vertical-align: middle;
+  transition: transform .16s ease, box-shadow .16s ease, border-color .16s ease;
 }
 .proj-ico[hidden] { display: none; }
+.proj-ico.has-custom-ico {
+  border-radius: 6px;
+  padding: 2px;
+  background: color-mix(in srgb, var(--carte-fond) 70%, var(--champ-focus) 14%);
+  border: 1px solid color-mix(in srgb, var(--champ-focus) 42%, var(--carte-bord));
+  box-shadow: 0 2px 7px rgba(0, 0, 0, .22), inset 0 1px 0 rgba(255, 255, 255, .08);
+}
 .inst-btn-ico,
 .inst-menu-proj-ico,
 .embed-mini-ico,
@@ -6560,6 +6568,15 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   height: 16px;
   background: color-mix(in srgb, var(--champ-fond) 65%, transparent);
   padding: 1px;
+}
+.inst-btn-ico.has-custom-ico,
+.inst-menu-proj-ico.has-custom-ico,
+.embed-mini-ico.has-custom-ico,
+.multi-tile-proj-ico.has-custom-ico {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  padding: 1.5px;
 }
 .inst-sb-badge,
 .multi-tile-sb {
@@ -6571,6 +6588,10 @@ body.vue-studio.vue-studio-multi .studio-topbar {
 .map-proj-ico {
   width: 15px;
   height: 15px;
+}
+.map-proj-ico.has-custom-ico {
+  width: 20px;
+  height: 20px;
 }
 .kpi-val-row {
   display: flex;
@@ -6584,12 +6605,24 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   background: color-mix(in srgb, var(--champ-fond) 65%, transparent);
   padding: 1px;
 }
+.kpi-proj-ico.has-custom-ico {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  padding: 2px;
+}
 .scope-proj-ico {
   width: 20px;
   height: 20px;
   border-radius: 5px;
   background: color-mix(in srgb, var(--champ-fond) 70%, transparent);
   padding: 1px;
+}
+.scope-proj-ico.has-custom-ico {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  padding: 2px;
 }
 .btn-scope-active-proj {
   display: inline-flex;
@@ -6598,13 +6631,29 @@ body.vue-studio.vue-studio-multi .studio-topbar {
 }
 .scope-quick-ico,
 .puce-dossier-ico,
-.acces-proj-ico {
+.acces-proj-ico,
+.seance-chip-ico {
   width: 14px;
   height: 14px;
+}
+.scope-quick-ico.has-custom-ico,
+.puce-dossier-ico.has-custom-ico,
+.acces-proj-ico.has-custom-ico,
+.seance-chip-ico.has-custom-ico {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  padding: 1px;
 }
 .quick-proj-ico {
   width: 15px;
   height: 15px;
+}
+.quick-proj-ico.has-custom-ico {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  padding: 1px;
 }
 .vide-quick-btn {
   display: inline-flex;
@@ -6645,6 +6694,12 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   height: 18px;
   border-radius: 4px;
 }
+.integrer-proj-ico.has-custom-ico {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  padding: 1.5px;
+}
 .acces-batch-lbl {
   display: inline-flex;
   align-items: center;
@@ -6676,6 +6731,12 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   height: 18px;
   border-radius: 4px;
 }
+.palette-proj-ico.has-custom-ico {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  padding: 1.5px;
+}
 .palette-proj-act {
   position: absolute;
   right: -3px;
@@ -6705,6 +6766,25 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   flex: 0 0 20px;
   background: color-mix(in srgb, var(--champ-fond) 70%, transparent);
   padding: 1px;
+}
+.perm-card-ico.has-custom-ico {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  border-radius: 9px;
+  padding: 3px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--champ-focus) 18%, var(--carte-fond)), color-mix(in srgb, var(--champ-fond) 82%, transparent));
+  border: 1px solid color-mix(in srgb, var(--champ-focus) 48%, var(--carte-bord));
+  box-shadow: 0 3px 10px rgba(0, 0, 0, .24), inset 0 1px 0 rgba(255, 255, 255, .1);
+}
+.perm-card:hover .perm-card-ico.has-custom-ico {
+  transform: scale(1.06);
+  border-color: var(--champ-focus);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--champ-focus) 30%, rgba(0, 0, 0, .28));
+}
+.perm-card.actif .perm-card-ico.has-custom-ico {
+  border-color: color-mix(in srgb, var(--ok) 58%, var(--champ-focus));
+  box-shadow: 0 3px 12px color-mix(in srgb, var(--ok) 22%, rgba(0, 0, 0, .26));
 }
 .badge-git-branch {
   display: inline-flex;
