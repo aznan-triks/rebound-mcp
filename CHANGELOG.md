@@ -3,13 +3,74 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.45.0] - 2026-12-16 — Virtual Keyboard, Studio v3, Multi-Platform Quotas & UI Polish
+
+### Added
+
+**Plain** :
+- **Independent virtual keyboard & keyboard protection**: AI agents can type and send background shortcuts (single keys, chords, or sequences) with a live keystroke banner under the virtual cursor without touching your physical keyboard or focus.
+- **Background browser file upload**: attach project files directly to open Chromium tabs (such as Google Colab, Google Drive, or web forms) without opening OS file dialogs or stealing focus, while keeping folder and secret guards active.
+- **Native Gemini Web & Claude.ai quota tracking**: live 5h/7d usage monitoring on Gemini Web (isolated per account) and 90% session wrap-up detection on Claude.ai, plus per-profile prompt style memory.
+- **Flexible Projects view & Studio Exploration Radar**: switch between comfort/compact grid and list layouts with 8 sort modes, favorites, and drag-and-drop; when no preview page is active, Studio shows a live Exploration Radar and search cursor.
+
+**Technical** :
+- `rust/src/virtual_mouse.rs`, `rust/src/mcp_hub.rs`, `rust/src/security.rs`, `rust/src/config.rs`, `rust/src/tools.rs`, `rust/src/mcp.rs`, `rust/src/ui.rs`, `rust/tests/repo_guards.rs`: added chord/sequence resolution (menu `WM_COMMAND` + Edit messages + explicit fail-closed errors), GDI keystroke banner, `rules.protectUserKeyboard`, and static API guard.
+- `rust/src/browser_upload.rs`, `rust/tests/browser_upload_cdp.rs`: added `browser_upload` CDP tool supporting static `<input type="file">` and dynamic file choosers with jail/secret enforcement.
+- `extensions/aistudio-bridge/{gemini-usage-main.js,autocontinue.js,manifest.json}`: added Gemini Web usage tracker, Claude.ai 90% adapter, and per-profile `promptPreset` persistence.
+
+### Changed
+
+**Plain** :
+- **Studio bottom bar & Multi-Project parity**: replay edits step-by-step from any point, start recording directly from the bottom bar, inspect a cleaner Plan popover, and switch target projects, Undo, search, or open IDE directly in Multi mode.
+- **Streamlined Integrate hub & editable turn cap**: clearer 4-step setup for AI Studio and Gemini Web, direct click-to-edit Max Consecutive Turns (`0` for unlimited) with quick presets, and Cloudflare Quick Tunnel guidance plus `Ctrl+K` reconnect.
+- **Cleaner Changelog & responsive UI animations**: technical details are hidden by default with version summaries and fast pagination; Solo/Multi buttons stay anchored across all window shapes with smooth micro-interactions honoring Reduced Motion.
+
+**Technical** :
+- `interface/{index.html,app.js,app.css,textes.json,modules/integrate.js}`: unified Solo/Multi controls, refactored bottom timeline/Plan/Record bar, added Projects layout/sorting/DnD, added Exploration Radar and reduced-motion-safe animations, and paginated Changelog rendering.
+
+### Fixed
+
+**Plain** :
+- **Full Trust now prefers "Always allow"**: when Full Trust mode is enabled, the web Auto-Continue helper prioritizes "Always allow" / "Toujours autoriser" prompts instead of "Allow once", while keeping standard mode scoped to single-use approvals.
+- **Reliable isolated config directory**: passing `--config-dir` now always takes precedence over inherited home environment variables during CLI commands.
+
+**Technical** :
+- `rust/src/aistudio.rs`, `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: propagated `trustMode` in `GET_AUTOCONTINUE_GROUND_TRUTH`, updated `isAllowButtonLabel` scoring and both `findAllowButton` adapters, and added regression coverage.
+- `rust/src/config.rs`: checked `CUSTOM_HOME_OVERRIDE` ahead of `REBOUND_MCP_HOME`/`EASY_MCP_HOME` in `easy_mcp_home()`.
+
+## [3.41.1] - 2026-12-15 — English Default Language & 100% English Showcase Media
+
+### Changed & Fixed
+
+**Plain** :
+- **English by default on fresh installs**: when no language preference is saved yet, the dashboard, native window, and helper scripts now start in English instead of following the OS locale (French remains one click away in the top bar or Setup Guide).
+- **100% English showcase visuals**: refreshed all README screenshots and live-edit GIF/MP4 captures directly from the release binary in English (`showcase-studio.png`, `showcase-multi.png`, `showcase-integrate.png`, `showcase-aistudio.png`, `showcase-guide.png`, `showcase-demo.gif`, `showcase-demo.mp4`).
+
+**Technical** :
+- `rust/src/ui.rs`, `rust/src/native_ui.rs`, `reglages/donnees.ps1`, `reglages/test-donnees.ps1`: defaulted `current_lang()`, `detect_ui_lang()`, and `Get-Langue` to `"en"` when `interface.json` has no valid `langue` key; updated unit assertions in `reglages/test-donnees.ps1`.
+- `scripts/capture-showcase.js`, `medias/showcase-*`: explicitly wrote `interface.json` with `{ langue: "en", theme: "nuit" }` and recaptured all PNG, GIF, and MP4 showcase media from the `v3.41.1` release binary.
+
+## [3.41.0] - 2026-12-15 — Visual Integrate Hub, AI Studio & Gemini Web Command Center & Unfocused Panel Fix
+
+### Added & Fixed
+
+**Plain** :
+- **Visual Web AI cards on the Integrate tab**: pick from 6 ready-to-open cards (Claude.ai, ChatGPT, Gemini Web with direct bridge shortcut, Grok, Mistral Le Chat, and Perplexity) that automatically copy your MCP link on click.
+- **Redesigned Google AI Studio & Gemini Web command center**: clearer connection banner with live status dot, side-by-side AI Studio and Gemini Web launch cards, dedicated Browsers list with one-click activation link copy, visual Autopilot mode cards (*Full Auto*, *Read Auto*, *Manual*), quick toggles, turn-limit selector, and clean collapsible *Advanced tuning* / *Swarm* / *Extension* sections.
+- **Reliable tab transitions even when the window is unfocused**: switching dashboard tabs while another app has focus no longer pauses panel entrance animations at invisible opacity.
+
+**Technical** :
+- `interface/modules/integrate.js`, `interface/app.css`, `interface/textes.json`: added 6-card `.integrer-web-grid` on Tab 0, rebuilt Tab 1 (`renderAiStudioPane`) with `.ais-hero-card`, `.ais-launch-grid`, `.ais-cmd-grid` (Browsers + Autopilot mode cards/switches/turn segments + collapsible advanced tuning), `.ais-surf-bar`, full FR/EN i18n keys, and sized `.ais-hero-acts .input-compact` so the browser selector never truncates.
+- `interface/app.css`: exempted `.panneau:not([hidden])` from `body.hors-focus` / `body.en-veille` `animation-play-state: paused` so tab panels remain visible when navigated programmatically or while unfocused.
+- `scripts/capture-showcase.js`, `medias/showcase-aistudio.png`, `publish.json`: added automated capture and publication of the redesigned AI Studio & Gemini Web tab screenshot.
+
 ## [3.40.0] - 2026-12-15 — Redesigned Integrate UI, Auto Multi-File Downloads, Web-Tool Guard & Low-Spec Perf
 
 ### Added
 
 **Plain** :
 - **Automatic multi-file downloads**: Chromium's "Download multiple files?" confirmation prompt no longer blocks downloads in CDP sessions or supported web AI sites (AI Studio, Gemini, Claude, ChatGPT, Grok, Mistral Le Chat, Perplexity, and localhost).
-- **Web-tool safety guard (D-0006)**: when Google Search, URL Context, or Google Maps is enabled on Google AI Studio, side-effect tools automatically switch to confirmation mode (`Read Auto`) while keeping reads automatic.
+- **Web-tool safety guard**: when Google Search, URL Context, or Google Maps is enabled on Google AI Studio, side-effect tools automatically switch to confirmation mode (`Read Auto`) while keeping reads automatic.
 - **Faster file reading & searching (Desktop Commander-inspired)**: `read_file` now supports negative `offset` values (e.g. `offset: -50` to tail the last 50 lines of a log), and `search_files` adds `files_only: true` plus configurable `max_results` (`1..1000`).
 - **Redesigned Integrate tab & Setup Guide**: clean project switcher, hero MCP URL card with direct Web AI links, tabbed 1-client-at-a-time snippets (including **Claude Desktop / Antigravity / Cursor**, Claude Code CLI, Codex CLI, VS Code, Gemini CLI), collapsible AI Studio & Server sections, fixed widget theme selector, and a 30-second Tailscale checklist in Step 3 of the Setup Guide.
 - **Smoother UI on low-spec PCs (zero visual regression)**: CSS layout containment on high-churn feeds, background timer pausing when hidden, and automatic disabling of GPU-heavy `backdrop-filter` blurs/transitions in Reduced Motion mode.
@@ -28,7 +89,7 @@ All notable changes to this project are documented in this file.
 **Plain** :
 - **Single-source-of-truth tool classification & backend `Read Auto` enforcement**: side-effecting tools (`virtual_mouse`, `fetch_url`, `manage_worktree`, `plan_manage`, `request_access`, and unknown tools fail-closed) now require explicit approval under `Read Auto` and `Manual` modes in both the Rust CDP bridge and the extension background worker.
 - **Safer Gemini Web permission auto-approval**: Auto-Continue now prioritizes single-use `Allow once` / `Autoriser une fois` over session or `Always allow` prompts, requires tool/refusal context, skips broad page/main fallbacks, and blocks OAuth, Google account/Workspace/Drive/Gmail, and activity prompts.
-- **Hardened server imports, Windows CDP approver, passive telemetry & fallback models**: remote `http://` MCP URLs are rejected (loopback only), the Windows CDP approver resolves `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` explicitly, isolated-world MV3 telemetry skips dead `window.fetch` hooks and verifies `event.origin`, and model fallback accepts configurable chains.
+- **Hardened server imports, Windows CDP approver, passive telemetry & fallback models**: remote unencrypted HTTP MCP URLs are rejected (loopback only), the Windows CDP approver resolves the system PowerShell path explicitly, extension telemetry verifies same-origin messages cleanly, and model fallback accepts configurable chains.
 
 **Technical** :
 - `rust/src/tools.rs`, `rust/src/aistudio.rs`, `extensions/aistudio-bridge/{content,background}.js`: added canonical `PURE_READ_TOOLS` / `SIDE_EFFECT_TOOLS` and `is_side_effect_tool()` / `is_idempotent_tool()` in `tools.rs` with an exhaustive test; enforced `check_backend_mode_gate` (`manual` / `read_auto`) in Rust and `background.js` with explicit `userApproved` propagation from `content.js`.
@@ -94,9 +155,9 @@ All notable changes to this project are documented in this file.
 
 **Plain** :
 - **Faster, lighter Studio UI with zero visual regressions**: intra-line diff highlighting, syntax highlighting, and project file-tree updates now run natively in Rust, while Multi-Project Studio switches from repeated per-project polling to a single aggregated Server-Sent Events stream (`/api/events?scope=multi` + `/api/multi-sync`), cutting idle wakeups and WebView2 CPU/RAM usage without altering any animation or theme.
-- **Faster dashboard startup via lazy-loaded secondary tabs**: extracted the full Integrate tab (~1,200 lines) into a native browser ES module (`interface/modules/integrate.js`, zero bundler) served directly by the Rust binary and loaded only when opened.
+- **Faster dashboard startup via lazy-loaded secondary tabs**: the Integrate tab is now loaded on demand as a native browser module only when opened, keeping initial dashboard startup lean.
 - **Automatic AI Studio wrap-up on configured turn limits**: when a session reaches your configured turn cap (`25`/`50`/…), Google AI Studio now automatically sends a clear handoff wrap-up notice (matching Gemini Web and other clients) with `NEXT_SESSION.md` / `plan_manage` / `[REBOUND_DONE]` guidance and propagates notices in Native Function Calling.
-- **Cleaner Studio Multi plan bar & modular Rust backend**: hid the solo plan pill in Multi view (where each tile already shows its own plan progress), fixed idle plan pills triggering button spinner/pointer locks, unified Solo/Multi editor helpers, and split `rust/src/aistudio.rs` and `rust/src/ui.rs` into 11 additional focused submodules (`actions`, `ws`, `discovery`, `formatting`, `context_media`, `tray_alerts`, `funnel_health`, `security_http`, `backup_widgets`, `film`, `prefs_snippets`).
+- **Cleaner Studio Multi plan bar & modular backend**: hid the solo plan pill in Multi view (where each tile already shows its own plan progress), fixed idle plan pills triggering button spinner/pointer locks, unified Solo/Multi editor helpers, and organized the backend into smaller focused modules.
 
 **Technical** :
 - `rust/src/scene.rs`, `rust/src/server.rs`, `interface/app.js`, `test-aistudio-bridge.js`: ported `diff_intra_line()`, `mark_html_ranges()`, and `enrich_pre_ops_intra()` into `pre_render_event()` (emitting `intra: true` and marked `hm` while preserving raw `h`), added `htmlLigneDiff()` and `_intraDone` short-circuit in `app.js` with `pre=0` fallback intact, and added `TreeCache` (`TREE_CACHE_TTL = 20s`, incremental `apply_tree_event()` on `ecrit`, invalidation on `cmd`/`switch_project`) wired into `GET /api/scene?arbre=1`.
@@ -110,10 +171,10 @@ All notable changes to this project are documented in this file.
 ### Changed & Fixed
 
 **Plain** :
-- **100% canonical Rust runtime**: retired the legacy Node.js server (`server.js`, `easy-mcp.js`, `package.json`) and duplicate PowerShell server/supervisor scripts in favor of the single compiled Rust binary, with all static guards and end-to-end server suites running natively via `cargo test`.
+- **100% canonical Rust runtime**: retired the legacy Node.js server and duplicate PowerShell server/supervisor scripts in favor of the single compiled Rust binary, with all automated test suites running natively.
 - **Clean Linux binaries with zero `libxdo` dependency**: dropped the unused `libxdo.so.3` dynamic link from `tray-icon` on Linux and added an `ldd` release guard so Linux builds run out of the box on minimal distributions.
 - **No more false `Draft` pauses on Gemini Web**: Auto-Continue now ignores empty Angular attachment shells, residual `<input type="file">` elements from previous turns, and tiny SVG icons so it no longer freezes when your composer is actually empty.
-- **Cleaner modular codebase**: split `aistudio.rs` and `ui.rs` into focused submodules (`prefs`, `windows_cdp`, `updates`, `permanents`, `tests`), excluded linked Git worktrees from `find_files`/`search_files`, and clarified multi-repo Git error messages.
+- **Cleaner modular codebase**: split large backend files into focused submodules, excluded linked Git worktrees from file search tools, and clarified multi-repo Git error messages.
 
 **Technical** :
 - `rust/tests/{common/mod.rs,repo_guards.rs,mcp_core.rs,mcp_security_git.rs,scene_server.rs,mcp_icons_and_stress.rs,ui_server.rs,harness_and_worktrees.rs}`, `rust/src/supervisor.rs`: migrated all architecture/i18n/version static guards and E2E/unit server tests to `cargo test`; switched CI, `publish.json`, and local rebuild scripts to Rust-only server execution (keeping Node.js strictly for browser JS tests `test-scene.js` and `test-aistudio-bridge.js`).
@@ -1199,7 +1260,7 @@ All notable changes to this project are documented in this file.
 - Removed legacy Slint UI templates after standardizing on the native WebView2 desktop window.
 
 **Technical**:
-- Deleted unused `rust/ui/*.slint` files following decision D-0003 (`rust/src/native_ui.rs`).
+- Deleted unused `rust/ui/*.slint` files after standardizing on native WebView2 (`rust/src/native_ui.rs`).
 
 ## [3.8.0] - 2026-12-01
 

@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.40.0';
+  const AUTOCONTINUE_VERSION = '3.45.0';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -224,12 +224,14 @@
   }
 
   /**
-   * Returns a preference score (0 = not an allow button, 1..5 = higher preferred)
-   * for tool / MCP permission buttons. Prefers the narrowest scope ("Allow once" /
-   * "Autoriser une fois") over session-scoped and durable ("Always allow") options,
-   * and requires tool/refusal context for bare or durable labels.
+   * Returns a preference score (0 = not an allow button, 1..6 = higher preferred)
+   * for tool / MCP permission buttons. By default prefers the narrowest scope
+   * ("Allow once" / "Autoriser une fois") over session-scoped and durable
+   * ("Always allow") options. When Full Trust (`opts.trustMode === 'full'` or
+   * `opts.preferAlwaysAllow === true`) is active, prefers durable "Always allow" /
+   * "Toujours autoriser" (score 6) over single-use allow (score 5).
    */
-  function isAllowButtonLabel(rawText, hasContextOrNegativeSibling) {
+  function isAllowButtonLabel(rawText, hasContextOrNegativeSibling, opts) {
     const raw = String(rawText || '').replace(/\s+/g, ' ').trim();
     if (!raw || raw.length > 64) return 0;
     const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
@@ -237,7 +239,17 @@
     if (/^(?:don['’]?t|do\s+not|never|ne\s+pas|ne\s+jamais|disallow|deny|decline|reject|cancel|refuser|rejeter|annuler|ignorer|bloquer)\b/i.test(ascii)) {
       return 0;
     }
-    // Priority 5: single-use allow ("Allow once" / "Autoriser une fois") — narrowest scope preferred
+    const preferAlways = Boolean(
+      opts && (opts.preferAlwaysAllow === true || String(opts.trustMode || '').trim().toLowerCase() === 'full')
+    );
+    // Durable allow ("Always allow" / "Toujours autoriser") — priority 6 in Full Trust mode, priority 2 otherwise (context required)
+    if (
+      hasContextOrNegativeSibling &&
+      /^(?:always\s+allow|allow\s+always|toujours\s+autoriser|autoriser\s+toujours|always\s+approve|toujours\s+approuver)(?:\s+(?:for\s+this\s+\w+|this\s+\w+|pour\s+cet\s+\w+|pour\s+cette\s+\w+|cet\s+\w+|cette\s+\w+))?$/i.test(ascii)
+    ) {
+      return preferAlways ? 6 : 2;
+    }
+    // Priority 5: single-use allow ("Allow once" / "Autoriser une fois") — narrowest scope preferred by default
     if (/^(?:allow|autoriser|approve|approuver)\s+(?:once|this\s+time|for\s+now|une\s+fois|cette\s+fois(?:-ci)?|pour\s+l['’]instant)$/i.test(ascii)) {
       return 5;
     }
@@ -251,13 +263,6 @@
       /^(?:allow|autoriser|approve|approuver|authorize|authorise|permit|grant(?:\s+access)?|accorder(?:\s+l['’]?acces)?)$/i.test(ascii)
     ) {
       return 3;
-    }
-    // Priority 2: durable allow ("Always allow" / "Toujours autoriser") — lower priority than scoped options, context required
-    if (
-      hasContextOrNegativeSibling &&
-      /^(?:always\s+allow|allow\s+always|toujours\s+autoriser|autoriser\s+toujours|always\s+approve|toujours\s+approuver)(?:\s+(?:for\s+this\s+\w+|this\s+\w+|pour\s+cet\s+\w+|pour\s+cette\s+\w+|cet\s+\w+|cette\s+\w+))?$/i.test(ascii)
-    ) {
-      return 2;
     }
     // Priority 1: generic confirmation/execution labels — ONLY when paired with a refusal sibling or tool context
     if (
@@ -627,6 +632,285 @@
       resetAtMs,
       waitSeconds,
       resetLabel,
+    };
+  }
+
+  // ---- Native Usage / Quota Tracking (Gemini Web 5h/7d live + Claude.ai 90% banner) ----
+
+  const SUPPORTED_QUOTA_PLATFORMS = Object.freeze([
+    { id: 'gemini', name: 'Gemini Web', detail: '5h & 7d live quota + limit banner' },
+    { id: 'claude', name: 'Claude.ai', detail: '90% usage warning banner (EN/FR) + limit banner' },
+  ]);
+
+  const PROMPT_PRESET_STORAGE_KEY = 'rebound_ac_prompt_preset_v1';
+
+  function normalizePromptPreset(val) {
+    return String(val || '').trim().toLowerCase() === 'dev' ? 'dev' : 'general';
+  }
+
+  function resolveProfileStorageKey(opts) {
+    const o = opts || {};
+    const rawProfile = String(o.profileId || o.profileName || '').trim();
+    if (rawProfile) {
+      return `profile:${rawProfile.toLowerCase().replace(/[^a-z0-9._-]+/g, '_')}`;
+    }
+    const host = String(o.hostname || (typeof location !== 'undefined' ? location.hostname : '') || 'web').toLowerCase();
+    const acct = String(o.accountId || '').trim();
+    return acct ? `${host}:u${acct}` : `${host}:default`;
+  }
+
+  async function loadPromptPresetForProfile(deps) {
+    const d = deps || {};
+    const profileKey = resolveProfileStorageKey(d);
+    const chromeStorage = d.chromeStorage || (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local ? chrome.storage.local : null);
+    // 1. Extension mode: chrome.storage.local is natively isolated per Chrome profile.
+    if (chromeStorage && typeof chromeStorage.get === 'function') {
+      try {
+        const res = await new Promise(resolve => {
+          let settled = false;
+          const finish = v => { if (!settled) { settled = true; resolve(v || {}); } };
+          try {
+            const ret = chromeStorage.get([PROMPT_PRESET_STORAGE_KEY], finish);
+            if (ret && typeof ret.then === 'function') ret.then(finish, () => finish({}));
+          } catch {
+            finish({});
+          }
+        });
+        const stored = res && res[PROMPT_PRESET_STORAGE_KEY];
+        if (typeof stored === 'string' && stored) {
+          return { preset: normalizePromptPreset(stored), source: 'chrome.storage.local', profileKey };
+        }
+        if (stored && typeof stored === 'object' && typeof stored[profileKey] === 'string') {
+          return { preset: normalizePromptPreset(stored[profileKey]), source: 'chrome.storage.local', profileKey };
+        }
+      } catch { /* fallback below */ }
+    }
+    // 2. CDP mode: ask Rust bridge for profile-scoped preset.
+    const cdpSend = d.cdpSend || (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function' ? window.__reboundCdpSend : null);
+    if (typeof cdpSend === 'function') {
+      try {
+        const resp = await cdpSend({ type: 'GET_AUTOCONTINUE_PROFILE_PREFS', profileKey });
+        if (resp && resp.ok && resp.promptPreset) {
+          return {
+            preset: normalizePromptPreset(resp.promptPreset),
+            source: 'cdp_profile_prefs',
+            profileKey: resp.profileKey || profileKey,
+          };
+        }
+      } catch { /* fallback below */ }
+    }
+    // 3. Last resort: localStorage (origin-scoped, also isolated per Chrome profile).
+    const ls = d.localStorage || (typeof localStorage !== 'undefined' ? localStorage : null);
+    if (ls && typeof ls.getItem === 'function') {
+      try {
+        const raw = ls.getItem(`${PROMPT_PRESET_STORAGE_KEY}:${profileKey}`) || ls.getItem(PROMPT_PRESET_STORAGE_KEY);
+        if (raw) return { preset: normalizePromptPreset(raw), source: 'localStorage', profileKey };
+      } catch { /* ignore */ }
+    }
+    return { preset: DEFAULT_CONFIG.promptPreset, source: 'default', profileKey };
+  }
+
+  async function savePromptPresetForProfile(preset, deps) {
+    const clean = normalizePromptPreset(preset);
+    const d = deps || {};
+    const profileKey = resolveProfileStorageKey(d);
+    let savedTo = [];
+    const chromeStorage = d.chromeStorage || (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local ? chrome.storage.local : null);
+    if (chromeStorage && typeof chromeStorage.set === 'function') {
+      try {
+        await new Promise(resolve => {
+          let settled = false;
+          const finish = () => { if (!settled) { settled = true; resolve(); } };
+          try {
+            const ret = chromeStorage.set({ [PROMPT_PRESET_STORAGE_KEY]: clean }, finish);
+            if (ret && typeof ret.then === 'function') ret.then(finish, finish);
+          } catch {
+            finish();
+          }
+        });
+        savedTo.push('chrome.storage.local');
+      } catch { /* ignore */ }
+    }
+    const cdpSend = d.cdpSend || (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function' ? window.__reboundCdpSend : null);
+    if (typeof cdpSend === 'function') {
+      try {
+        const resp = await cdpSend({ type: 'SET_AUTOCONTINUE_PROFILE_PREFS', profileKey, promptPreset: clean });
+        if (resp && resp.ok) savedTo.push('cdp_profile_prefs');
+      } catch { /* ignore */ }
+    }
+    const ls = d.localStorage || (typeof localStorage !== 'undefined' ? localStorage : null);
+    if (ls && typeof ls.setItem === 'function') {
+      try {
+        ls.setItem(`${PROMPT_PRESET_STORAGE_KEY}:${profileKey}`, clean);
+        ls.setItem(PROMPT_PRESET_STORAGE_KEY, clean);
+        savedTo.push('localStorage');
+      } catch { /* ignore */ }
+    }
+    return { preset: clean, profileKey, savedTo };
+  }
+
+  function extractFirstJsonArray(text, startIdx) {
+    const s = String(text || '');
+    const start = Number.isFinite(startIdx) ? startIdx : s.indexOf('[');
+    if (start < 0 || start >= s.length) return null;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = start; i < s.length; i++) {
+      const c = s[i];
+      if (esc) { esc = false; continue; }
+      if (inStr && c === '\\') { esc = true; continue; }
+      if (c === '"') { inStr = !inStr; continue; }
+      if (inStr) continue;
+      if (c === '[') depth++;
+      else if (c === ']' && --depth === 0) return s.slice(start, i + 1);
+    }
+    return null;
+  }
+
+  function parseGeminiUsageResponse(text) {
+    const raw = String(text || '');
+    if (!raw || !raw.includes('jSf9Qc')) return null;
+    const start = raw.indexOf('[');
+    if (start === -1) return null;
+    try {
+      const block = extractFirstJsonArray(raw, start);
+      if (!block) return null;
+      const outer = JSON.parse(block);
+      if (!Array.isArray(outer) || !outer[0] || typeof outer[0][2] !== 'string') return null;
+      const inner = JSON.parse(outer[0][2]);
+      const limits = Array.isArray(inner) ? inner[1] : null;
+      if (!Array.isArray(limits)) return null;
+      const result = {
+        remaining5h: null,
+        ratio5h: null,
+        pct5h: null,
+        resetTime5h: null,
+        remaining7d: null,
+        ratio7d: null,
+        pct7d: null,
+        resetTime7d: null,
+      };
+      for (const entry of limits) {
+        if (!Array.isArray(entry)) continue;
+        if (entry[2] === 1) {
+          result.remaining5h = entry[0];
+          result.ratio5h = entry[1];
+          result.resetTime5h = entry[3] && entry[3][0] ? entry[3][0][0] : null;
+        } else if (entry[2] === 2) {
+          result.remaining7d = entry[0];
+          result.ratio7d = entry[1];
+          result.resetTime7d = entry[3] && entry[3][0] ? entry[3][0][0] : null;
+        }
+      }
+      const validRatio = r => typeof r === 'number' && Number.isFinite(r) && r >= 0 && r <= 1;
+      if (!validRatio(result.ratio5h) && !validRatio(result.ratio7d)) return null;
+      if (validRatio(result.ratio5h)) result.pct5h = Math.round(result.ratio5h * 100);
+      if (validRatio(result.ratio7d)) result.pct7d = Math.round(result.ratio7d * 100);
+      return result;
+    } catch {
+      return null;
+    }
+  }
+
+  function getGeminiAccountContext(pathname) {
+    const path = String(pathname || (typeof location !== 'undefined' ? location.pathname : '') || '/');
+    const m = path.match(/^\/u\/(\d+)(\/|$)/);
+    const accountId = m ? m[1] : '0';
+    const accountPrefix = accountId === '0' ? '' : `/u/${accountId}`;
+    const accountSuffix = accountId === '0' ? '' : `_u${accountId}`;
+    return {
+      accountId,
+      accountPrefix,
+      accountSuffix,
+      apiUrl: `https://gemini.google.com${accountPrefix}/_/BardChatUi/data/batchexecute?rpcids=jSf9Qc&source-path=/usage`,
+      dataKey: `reboundGeminiUsageData${accountSuffix}`,
+      fetchTimeKey: `reboundGeminiUsageFetchTime${accountSuffix}`,
+    };
+  }
+
+  function formatUsageResetCountdown(resetTimeSec, nowMs) {
+    if (!resetTimeSec) return '';
+    const now = Number.isFinite(nowMs) ? Number(nowMs) : Date.now();
+    const diffSec = Math.floor(Number(resetTimeSec) - now / 1000);
+    if (diffSec <= 0) return 'Resetting soon...';
+    const d = Math.floor(diffSec / 86400);
+    const h = Math.floor((diffSec % 86400) / 3600);
+    const m = Math.floor((diffSec % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m`;
+    return `${Math.max(1, m)}m`;
+  }
+
+  function parseClaudeUsageWarningBanner(text) {
+    const raw = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!raw || raw.length > 320) return null;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    // 1. Explicit percentage usage warning (EN & FR):
+    // e.g. "You've used 90% of your session limit", "90% of your usage limit", "Vous avez utilise 90 % de votre limite"
+    const pctMatch = ascii.match(/\b(\d{2,3})\s*%\s*(?:of\s+(?:your\s+)?(?:(?:5[\s-]*hour|weekly|daily|session|usage|message|claude|plan)\s+)*limit|de\s+(?:votre\s+|la\s+)?(?:limite|quota)(?:\s+d['’]utilisation|\s+de\s+(?:session|messages|5\s*heures))?)/i)
+      || ascii.match(/\b(?:used|atteint|utilise|consomme)\s+(\d{2,3})\s*%\b/i);
+    if (pctMatch) {
+      const pct = Math.min(100, Math.max(0, parseInt(pctMatch[1], 10)));
+      if (pct >= 80 && /\b(limit|limite|quota|usage|utilisation|session|message|messages|claude|5[\s-]*hour|weekly|hebdomadaire)\b/i.test(ascii)) {
+        return {
+          matched: true,
+          pct,
+          source: 'claude_banner',
+          rawText: raw.slice(0, 180),
+        };
+      }
+    }
+    // 2. Qualitative near-limit / approaching-limit banners (EN & FR):
+    const nearLimitRe = /\b(?:approaching\s+(?:your\s+)?(?:usage|session|message|weekly|5[\s-]*hour)?\s*limit|near\s+(?:your\s+)?(?:usage|session|message)\s*limit|only\s+\d+\s+messages?\s+(?:left|remaining)|few\s+messages?\s+(?:left|remaining)|vous\s+approchez\s+de\s+(?:votre|la)\s+limite(?:\s+d['’]utilisation|\s+de\s+session)?|plus\s+que\s+(?:\d+|quelques)\s+messages?\s+restants?)\b/i;
+    if (nearLimitRe.test(ascii)) {
+      return {
+        matched: true,
+        pct: 90,
+        source: 'claude_banner',
+        rawText: raw.slice(0, 180),
+      };
+    }
+    return null;
+  }
+
+  function resolveEffectiveUsageQuota(snapshot, config, nextIndex) {
+    const snap = snapshot || {};
+    const cfg = config || {};
+    const wrapEnabled = !(cfg.autoWrapUpEnabled === false);
+    const threshold = Math.max(50, Math.min(99, Number(cfg.autoWrapUpPct || DEFAULT_CONFIG.autoWrapUpPct) || 90));
+    const stepNum = Number(nextIndex || 1);
+    const maxCons = normalizeTurnCap(cfg.maxConsecutive, DEFAULT_CONFIG.maxConsecutive);
+    const turnPct = maxCons > 0 ? Math.round((stepNum / maxCons) * 100) : 0;
+    const ctxPct = Number(snap.contextPct || 0) || 0;
+    const uq = snap.usageQuota && typeof snap.usageQuota === 'object' ? snap.usageQuota : null;
+    const uqPct = uq && Number.isFinite(Number(uq.pct)) ? Math.round(Number(uq.pct)) : 0;
+
+    let pct = 0;
+    let source = 'none';
+    let detail = '';
+
+    if (uqPct > 0 && uqPct >= ctxPct && uqPct >= turnPct) {
+      pct = uqPct;
+      source = String(uq.source || 'usage_quota');
+      detail = String(uq.detail || uq.rawText || '');
+    } else if (ctxPct > 0 && ctxPct >= turnPct) {
+      pct = ctxPct;
+      source = 'context';
+    } else if (turnPct > 0) {
+      pct = turnPct;
+      source = 'turns';
+    }
+
+    return {
+      pct,
+      threshold,
+      wrapEnabled,
+      triggered: Boolean(wrapEnabled && pct >= threshold),
+      source,
+      detail,
+      stepNum,
+      maxCons,
     };
   }
 
@@ -1033,6 +1317,7 @@
       scopeMatched: false,
       matchedProject: '',
       matchedPort: 0,
+      trustMode: String(rawGt.trustMode || ''),
       runningJobs: 0,
       activeCalls: 0,
       pendingAccessCount: 0,
@@ -1070,6 +1355,7 @@
       scopeMatched: true,
       matchedProject: String(srv.name || ''),
       matchedPort: Number(srv.port || 0),
+      trustMode: String(srv.trustMode || rawGt.trustMode || ''),
       runningJobs: Number(srv.runningJobs || 0),
       activeCalls: Number(srv.activeCalls || 0),
       pendingAccessCount: Number(srv.pendingAccessCount || 0),
@@ -1165,20 +1451,30 @@
     }
 
     const stepNum = Number(nextIndex || 1);
-    const maxCons = normalizeTurnCap(config && config.maxConsecutive, DEFAULT_CONFIG.maxConsecutive);
-    const wrapEnabled = !(config && config.autoWrapUpEnabled === false);
-    const wrapThreshold = Math.max(50, Math.min(99, Number((config && config.autoWrapUpPct) || DEFAULT_CONFIG.autoWrapUpPct) || 90));
-    const turnQuotaPct = maxCons > 0 ? Math.round((stepNum / maxCons) * 100) : 0;
-    const ctxQuotaPct = Number((snapshot && snapshot.contextPct) || 0) || 0;
-    const quotaPct = Math.max(turnQuotaPct, ctxQuotaPct);
-    if (wrapEnabled && quotaPct >= wrapThreshold) {
-      const isCtxTriggered = ctxQuotaPct >= wrapThreshold;
+    const quotaEval = resolveEffectiveUsageQuota(snapshot, config, stepNum);
+    if (quotaEval.triggered) {
+      const wrapThreshold = quotaEval.threshold;
+      const quotaPct = quotaEval.pct;
+      const maxCons = quotaEval.maxCons;
+      if (quotaEval.source === 'claude_banner') {
+        return isFrench
+          ? `Cl\u00f4ture auto de session (alerte quota Claude ${quotaPct}% >= ${wrapThreshold}% \u2014 anti-d\u00e9gradation / limite imminente) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
+          : `Auto session wrap-up (Claude usage alert ${quotaPct}% >= ${wrapThreshold}% \u2014 limit approaching): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`;
+      }
+      if (quotaEval.source === 'gemini_5h' || quotaEval.source === 'gemini_7d') {
+        const winLabelFr = quotaEval.source === 'gemini_7d' ? '7j' : '5h';
+        const winLabelEn = quotaEval.source === 'gemini_7d' ? '7d' : '5h';
+        return isFrench
+          ? `Cl\u00f4ture auto de session (quota Gemini ${winLabelFr} ${quotaPct}% >= ${wrapThreshold}% \u2014 anti-d\u00e9gradation / limite imminente) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
+          : `Auto session wrap-up (Gemini ${winLabelEn} usage quota ${quotaPct}% >= ${wrapThreshold}% \u2014 limit approaching): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`;
+      }
+      const isCtxTriggered = quotaEval.source === 'context';
       return isFrench
         ? (isCtxTriggered
-          ? `Cl\u00f4ture auto de session (contexte ${ctxQuotaPct}% >= ${wrapThreshold}% \u2014 anti-d\u00e9gradation du mod\u00e8le) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
+          ? `Cl\u00f4ture auto de session (contexte ${quotaPct}% >= ${wrapThreshold}% \u2014 anti-d\u00e9gradation du mod\u00e8le) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
           : `Cl\u00f4ture auto de session (limite de relances auto ${stepNum}/${maxCons} \u2014 anti-d\u00e9gradation du mod\u00e8le) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`)
         : (isCtxTriggered
-          ? `Auto session wrap-up (${ctxQuotaPct}% >= ${wrapThreshold}% context quota \u2014 anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`
+          ? `Auto session wrap-up (${quotaPct}% >= ${wrapThreshold}% context quota \u2014 anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`
           : `Auto session wrap-up (${quotaPct}% >= ${wrapThreshold}% \u2014 turn ${stepNum}/${maxCons}, anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`);
     }
     const stepHintFr = nextStep ? ` Prochaine \u00e9tape du plan : \u00ab ${nextStep} \u00bb.` : '';
@@ -1597,6 +1893,9 @@
 
   registerAdapter('gemini', {
     label: 'Gemini Web',
+    supportsProjectSelector: false,
+    supportsQuotaMonitor: true,
+    quotaSupportLabel: 'Gemini Web (5h/7d live quota + limit banner)',
     matchesHost(host) {
       return host === 'gemini.google.com' || host.endsWith('.gemini.google.com');
     },
@@ -1903,7 +2202,7 @@
       }
       return null;
     },
-    findAllowButton(doc) {
+    findAllowButton(doc, opts) {
       const root = doc || document;
       const turns = this.findModelTurns(root);
       const lastTurn = turns.length ? turns[turns.length - 1] : null;
@@ -1946,7 +2245,7 @@
           if (isNonToolPermissionContext(ctxText)) continue;
           const lbl = cleanButtonLabel(b);
           const hasCtx = hasRefusalSiblingButton(b) || isToolPermissionContextText(ctxText);
-          const score = isAllowButtonLabel(lbl, hasCtx);
+          const score = isAllowButtonLabel(lbl, hasCtx, opts);
           if (score > bestScore) {
             bestScore = score;
             bestBtn = b;
@@ -2317,6 +2616,259 @@
     },
   });
 
+  registerAdapter('claude', {
+    label: 'Claude.ai',
+    supportsProjectSelector: false,
+    supportsQuotaMonitor: true,
+    quotaSupportLabel: 'Claude.ai (90% warning banner EN/FR + limit banner)',
+    matchesHost(host) {
+      return host === 'claude.ai' || host.endsWith('.claude.ai');
+    },
+    findStopButton(doc) {
+      const root = doc || document;
+      const selectors = [
+        'button[aria-label*="Stop Response" i]',
+        'button[aria-label*="Stop generating" i]',
+        'button[aria-label*="Stop" i]',
+        'button[aria-label*="Arr\u00eater" i]',
+        'button[data-testid="stop-button"]',
+      ];
+      for (const sel of selectors) {
+        for (const btn of root.querySelectorAll(sel)) {
+          if (btn.closest('#rebound-autocontinue-host') || btn.closest('[data-testid="assistant-message"]')) continue;
+          if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || !isVisible(btn)) continue;
+          return btn;
+        }
+      }
+      return null;
+    },
+    isGenerating(doc) {
+      const root = doc || document;
+      if (this.findStopButton(root)) return true;
+      const streaming = root.querySelector('[data-is-streaming="true"]');
+      if (streaming && !streaming.closest('#rebound-autocontinue-host') && isVisible(streaming)) return true;
+      return false;
+    },
+    findModelTurns(doc) {
+      const root = doc || document;
+      const raw = [...root.querySelectorAll(
+        '[data-testid="assistant-message"], .font-claude-message, .font-claude-response, [data-is-streaming]'
+      )].filter(el => !el.closest('#rebound-autocontinue-host'));
+      return raw.filter(el => !raw.some(other => other !== el && other.contains(el)));
+    },
+    findUserTurns(doc) {
+      const root = doc || document;
+      const raw = [...root.querySelectorAll(
+        '[data-testid="user-message"], .font-user-message'
+      )].filter(el => !el.closest('#rebound-autocontinue-host'));
+      return raw.filter(el => !raw.some(other => other !== el && other.contains(el)));
+    },
+    hasPendingUnansweredUserTurn(doc) {
+      const root = doc || document;
+      const users = this.findUserTurns(root);
+      if (!users.length) return false;
+      const lastUser = users[users.length - 1];
+      const models = this.findModelTurns(root);
+      if (!models.length) return true;
+      const lastModel = models[models.length - 1];
+      if (typeof lastUser.compareDocumentPosition === 'function') {
+        const pos = lastUser.compareDocumentPosition(lastModel);
+        if (pos & 2) return true; // lastModel precedes lastUser
+      }
+      return false;
+    },
+    extractTurnText(turnEl) {
+      if (!turnEl) return '';
+      try {
+        const clone = turnEl.cloneNode(true);
+        clone.querySelectorAll('button, [role="toolbar"], [data-testid="action-bar"]').forEach(n => n.remove());
+        return String(clone.textContent || '').replace(/\s+\n/g, '\n').trim();
+      } catch {
+        return String(turnEl.textContent || '').trim();
+      }
+    },
+    findAllowButton(doc, opts) {
+      const root = doc || document;
+      const btns = [...root.querySelectorAll('button, [role="button"]')].filter(
+        b => !b.closest('#rebound-autocontinue-host') && isVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
+      );
+      let bestBtn = null;
+      let bestScore = 0;
+      for (const b of btns) {
+        const container = b.closest('[role="dialog"], [role="alertdialog"], form, section, [class*="permission" i], [class*="tool" i]') || b.parentElement;
+        const ctxText = container ? String(container.textContent || '') : '';
+        if (isNonToolPermissionContext(ctxText)) continue;
+        const lbl = cleanButtonLabel(b);
+        const hasCtx = isToolPermissionContextText(ctxText) || hasRefusalSiblingButton(b);
+        const score = isAllowButtonLabel(lbl, hasCtx, opts);
+        if (score > bestScore) {
+          bestScore = score;
+          bestBtn = b;
+        }
+      }
+      return bestBtn;
+    },
+    findContinueButton(doc) {
+      const root = doc || document;
+      const btns = [...root.querySelectorAll('button')].filter(
+        b => !b.closest('#rebound-autocontinue-host') && isVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
+      );
+      return btns.find(b => /^(continue|continuer|continue generating|continuer la g\u00e9n\u00e9ration)$/i.test(cleanButtonLabel(b))) || null;
+    },
+    findConfirmButton() {
+      return null;
+    },
+    findRetryButton(doc) {
+      const root = doc || document;
+      const btns = [...root.querySelectorAll('button')].filter(
+        b => !b.closest('#rebound-autocontinue-host') && isVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
+      );
+      return btns.find(b => /^(retry|try again|r\u00e9essayer)$/i.test(cleanButtonLabel(b))) || null;
+    },
+    detectErrorText(doc) {
+      const root = doc || document;
+      const els = root.querySelectorAll('[role="alert"], [data-testid*="error" i], [class*="error" i]');
+      for (const el of els) {
+        if (el.closest('#rebound-autocontinue-host') || el.closest('[data-testid="assistant-message"]')) continue;
+        if (!isVisible(el)) continue;
+        const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt && txt.length <= 260 && isTransientErrorText(txt)) return txt;
+      }
+      return '';
+    },
+    detectRateLimit(doc, nowMs) {
+      const root = doc || document;
+      const isInsideTurn = el => Boolean(
+        el && el.closest && el.closest('[data-testid="assistant-message"], .font-claude-message, .font-claude-response, [data-testid="user-message"], .font-user-message')
+      );
+      const tryEl = el => {
+        if (!el || el.closest('#rebound-autocontinue-host') || isInsideTurn(el) || !isVisible(el)) return null;
+        const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt || txt.length > 320) return null;
+        return parseRateLimitBanner(txt, nowMs);
+      };
+      const selectors = [
+        '[role="alert"]',
+        '[role="status"]',
+        '[data-testid*="limit" i]',
+        '[data-testid*="usage" i]',
+        '[data-testid*="banner" i]',
+        '[class*="limit" i]',
+        '[class*="quota" i]',
+        '[class*="banner" i]',
+        '[class*="warning" i]',
+        'form div, form p, form span',
+        'fieldset div, fieldset p, fieldset span',
+      ];
+      for (const sel of selectors) {
+        for (const el of root.querySelectorAll(sel)) {
+          const hit = tryEl(el);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    },
+    detectUsageWarning(doc) {
+      const root = doc || document;
+      const isInsideTurn = el => Boolean(
+        el && el.closest && el.closest('[data-testid="assistant-message"], .font-claude-message, .font-claude-response, [data-testid="user-message"], .font-user-message')
+      );
+      const tryEl = el => {
+        if (!el || el.closest('#rebound-autocontinue-host') || isInsideTurn(el) || !isVisible(el)) return null;
+        const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt || txt.length > 320) return null;
+        return parseClaudeUsageWarningBanner(txt);
+      };
+      const selectors = [
+        '[role="alert"]',
+        '[role="status"]',
+        '[data-testid*="usage" i]',
+        '[data-testid*="limit" i]',
+        '[data-testid*="warning" i]',
+        '[data-testid*="banner" i]',
+        '[class*="usage" i]',
+        '[class*="limit" i]',
+        '[class*="warning" i]',
+        '[class*="banner" i]',
+        'form div, form p, form span',
+        'fieldset div, fieldset p, fieldset span',
+      ];
+      for (const sel of selectors) {
+        for (const el of root.querySelectorAll(sel)) {
+          const hit = tryEl(el);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    },
+    detectConversationTitle(doc) {
+      const root = doc || document;
+      return String((root && root.title) || '').replace(/\s*[-|·]\s*Claude\s*$/i, '').trim();
+    },
+    detectConnectorHints() {
+      return '';
+    },
+    findComposer(doc) {
+      const root = doc || document;
+      const selectors = [
+        'div.ProseMirror[contenteditable="true"]',
+        '[data-testid="chat-input"][contenteditable="true"]',
+        'div[contenteditable="true"][role="textbox"]',
+        'textarea[placeholder*="Claude" i]',
+        'textarea',
+      ];
+      for (const sel of selectors) {
+        const el = [...root.querySelectorAll(sel)].find(e => !e.closest('#rebound-autocontinue-host') && isVisible(e));
+        if (el) return el;
+      }
+      return null;
+    },
+    findSendButton(doc) {
+      const root = doc || document;
+      const selectors = [
+        'button[aria-label*="Send Message" i]',
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="Envoyer" i]',
+        'button[data-testid="send-button"]',
+      ];
+      for (const sel of selectors) {
+        const btn = [...root.querySelectorAll(sel)].find(
+          b => !b.closest('#rebound-autocontinue-host') && isVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
+        );
+        if (btn) return btn;
+      }
+      return null;
+    },
+    async submitPrompt(doc, text, opts) {
+      const root = doc || document;
+      const composer = this.findComposer(root);
+      if (!composer) return { ok: false, reason: 'Claude composer not found' };
+      const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
+      if (!allowNonEmpty && getEditableText(composer)) {
+        return { ok: false, reason: 'Composer already has unsent text' };
+      }
+      if (typeof composer.focus === 'function') composer.focus();
+      if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+        composer.value = text;
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        composer.textContent = text;
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      await bgSleep(120);
+      const sendBtn = this.findSendButton(root);
+      if (sendBtn) {
+        sendBtn.click();
+        return { ok: true };
+      }
+      if (typeof KeyboardEvent === 'function') {
+        composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+        return { ok: true };
+      }
+      return { ok: false, reason: 'Send button not found' };
+    },
+  });
+
   function formatPillSummary(st) {
     const s = st || {};
     const max = normalizeTurnCap(s.maxConsecutive, DEFAULT_CONFIG.maxConsecutive);
@@ -2475,9 +3027,223 @@
       mcpBusySince: 0,
       rawGroundTruth: null,
       groundTruth: null,
+      geminiUsage: {
+        status: 'idle',
+        pct5h: null,
+        pct7d: null,
+        resetTime5h: null,
+        resetTime7d: null,
+        updatedAtMs: 0,
+      },
+      claudeUsageWarning: null,
+      quotaAlertLoggedKey: '',
+      profileKey: resolveProfileStorageKey({
+        hostname: typeof location !== 'undefined' ? location.hostname : '',
+        accountId: adapter && adapter.id === 'gemini' ? getGeminiAccountContext(typeof location !== 'undefined' ? location.pathname : '/').accountId : '',
+      }),
       previousTexts: [],
       log: [],
     };
+
+    // Load default prompt style (general / dev) persisted per Chrome profile
+    loadPromptPresetForProfile({
+      hostname: typeof location !== 'undefined' ? location.hostname : '',
+      accountId: adapter && adapter.id === 'gemini' ? getGeminiAccountContext(typeof location !== 'undefined' ? location.pathname : '/').accountId : '',
+    }).then(res => {
+      if (res && res.preset) {
+        state.promptPreset = normalizePromptPreset(res.preset);
+        if (res.profileKey) state.profileKey = res.profileKey;
+        render();
+      }
+    }).catch(() => {});
+
+    // Live Gemini Web 5h/7d usage tracker (reimplemented natively, side-by-side compatible)
+    let geminiUsagePollTimer = null;
+    let geminiUsageAtToken = '';
+    let geminiUsageFailCount = 0;
+    let geminiUsageLastRefreshReq = 0;
+    const geminiAcct = adapter && adapter.id === 'gemini'
+      ? getGeminiAccountContext(typeof location !== 'undefined' ? location.pathname : '/')
+      : null;
+
+    function applyGeminiUsageSample(limits) {
+      if (!limits) return;
+      state.geminiUsage = {
+        status: 'ok',
+        pct5h: limits.pct5h != null ? limits.pct5h : (limits.ratio5h != null ? Math.round(limits.ratio5h * 100) : null),
+        pct7d: limits.pct7d != null ? limits.pct7d : (limits.ratio7d != null ? Math.round(limits.ratio7d * 100) : null),
+        resetTime5h: limits.resetTime5h || null,
+        resetTime7d: limits.resetTime7d || null,
+        updatedAtMs: Date.now(),
+      };
+      geminiUsageFailCount = 0;
+      const topPct = Math.max(Number(state.geminiUsage.pct5h || 0), Number(state.geminiUsage.pct7d || 0));
+      const threshold = Math.max(50, Math.min(99, Number(state.autoWrapUpPct || 90)));
+      if (topPct >= threshold) {
+        const alertKey = `gemini:${state.geminiUsage.pct5h}:${state.geminiUsage.pct7d}`;
+        if (state.quotaAlertLoggedKey !== alertKey) {
+          state.quotaAlertLoggedKey = alertKey;
+          addLog('info', `Gemini usage alert: 5h=${state.geminiUsage.pct5h ?? '--'}% · 7d=${state.geminiUsage.pct7d ?? '--'}% (>= ${threshold}% wrap-up threshold)`, false);
+        }
+      }
+      render();
+    }
+
+    async function pollGeminiUsage(forceFetch) {
+      if (!geminiAcct || typeof fetch !== 'function') return;
+      if (!geminiUsageAtToken) {
+        try {
+          if (typeof window !== 'undefined' && window.WIZ_global_data && typeof window.WIZ_global_data.SNlM0e === 'string') {
+            geminiUsageAtToken = window.WIZ_global_data.SNlM0e.trim();
+          }
+        } catch { /* ignore */ }
+      }
+      if (!geminiUsageAtToken) return;
+      const chromeStorage = typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local ? chrome.storage.local : null;
+      if (!forceFetch && chromeStorage && typeof chromeStorage.get === 'function') {
+        try {
+          const cached = await new Promise(resolve => {
+            const ret = chromeStorage.get([geminiAcct.dataKey, geminiAcct.fetchTimeKey], resolve);
+            if (ret && typeof ret.then === 'function') ret.then(resolve, () => resolve({}));
+          });
+          if (cached && cached[geminiAcct.fetchTimeKey] && (Date.now() - Number(cached[geminiAcct.fetchTimeKey]) < 25000) && cached[geminiAcct.dataKey]) {
+            applyGeminiUsageSample(cached[geminiAcct.dataKey]);
+            return;
+          }
+        } catch { /* ignore */ }
+      }
+      try {
+        const res = await fetch(geminiAcct.apiUrl, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+          body: new URLSearchParams({
+            'f.req': '[[["jSf9Qc","[]",null,"generic"]]]',
+            at: geminiUsageAtToken,
+          }).toString(),
+        });
+        const text = await res.text();
+        const limits = parseGeminiUsageResponse(text);
+        if (limits) {
+          applyGeminiUsageSample(limits);
+          if (chromeStorage && typeof chromeStorage.set === 'function') {
+            try {
+              chromeStorage.set({
+                [geminiAcct.dataKey]: limits,
+                [geminiAcct.fetchTimeKey]: Date.now(),
+              });
+            } catch { /* ignore */ }
+          }
+          return;
+        }
+      } catch { /* handled below */ }
+      geminiUsageFailCount += 1;
+      if (Date.now() - geminiUsageLastRefreshReq > 60000) {
+        geminiUsageLastRefreshReq = Date.now();
+        try {
+          window.postMessage({ __reboundGeminiUsageRefresh: 1 }, location.origin || '*');
+        } catch { /* ignore */ }
+      }
+      if (geminiUsageFailCount >= 3) {
+        state.geminiUsage.status = 'error';
+        render();
+      }
+    }
+
+    const onGeminiUsageMessage = ev => {
+      if (!geminiAcct || ev.source !== window) return;
+      if (location.origin && ev.origin && ev.origin !== location.origin) return;
+      if (!ev.data || ev.data.__reboundGeminiUsageToken !== 1 || !ev.data.token) return;
+      const isFirst = !geminiUsageAtToken;
+      geminiUsageAtToken = String(ev.data.token).trim();
+      if (isFirst && geminiUsageAtToken) {
+        pollGeminiUsage(false).catch(() => {});
+        if (!geminiUsagePollTimer) {
+          geminiUsagePollTimer = setInterval(() => { pollGeminiUsage(false).catch(() => {}); }, 30000);
+        }
+      }
+    };
+
+    const onChromeStorageChanged = (changes, area) => {
+      if (area !== 'local' || !changes) return;
+      if (changes[PROMPT_PRESET_STORAGE_KEY] && typeof changes[PROMPT_PRESET_STORAGE_KEY].newValue === 'string') {
+        const nextPreset = normalizePromptPreset(changes[PROMPT_PRESET_STORAGE_KEY].newValue);
+        if (nextPreset !== state.promptPreset) {
+          state.promptPreset = nextPreset;
+          render();
+        }
+      }
+      if (geminiAcct && changes[geminiAcct.dataKey] && changes[geminiAcct.dataKey].newValue) {
+        applyGeminiUsageSample(changes[geminiAcct.dataKey].newValue);
+      }
+    };
+
+    if (geminiAcct) {
+      window.addEventListener('message', onGeminiUsageMessage);
+      try {
+        window.postMessage({ __reboundGeminiUsageRefresh: 1 }, location.origin || '*');
+      } catch { /* ignore */ }
+      // Hydrate from recent cache if available
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === 'function') {
+        try {
+          const ret = chrome.storage.local.get([geminiAcct.dataKey, geminiAcct.fetchTimeKey], cached => {
+            if (cached && cached[geminiAcct.dataKey] && cached[geminiAcct.fetchTimeKey] && (Date.now() - Number(cached[geminiAcct.fetchTimeKey]) < 120000)) {
+              applyGeminiUsageSample(cached[geminiAcct.dataKey]);
+            }
+          });
+          if (ret && typeof ret.then === 'function') {
+            ret.then(cached => {
+              if (cached && cached[geminiAcct.dataKey] && cached[geminiAcct.fetchTimeKey] && (Date.now() - Number(cached[geminiAcct.fetchTimeKey]) < 120000)) {
+                applyGeminiUsageSample(cached[geminiAcct.dataKey]);
+              }
+            }).catch(() => {});
+          }
+        } catch { /* ignore */ }
+      }
+      // If running in CDP MAIN world, WIZ_global_data may already be accessible directly.
+      pollGeminiUsage(false).catch(() => {});
+      if (!geminiUsagePollTimer) {
+        geminiUsagePollTimer = setInterval(() => { pollGeminiUsage(false).catch(() => {}); }, 30000);
+      }
+    }
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChanged.addListener === 'function') {
+      chrome.storage.onChanged.addListener(onChromeStorageChanged);
+    }
+
+    function getLiveUsageQuotaSnapshot(doc) {
+      if (adapter && typeof adapter.detectUsageWarning === 'function') {
+        const warn = adapter.detectUsageWarning(doc || document);
+        state.claudeUsageWarning = warn || null;
+        if (warn && warn.matched) {
+          const threshold = Math.max(50, Math.min(99, Number(state.autoWrapUpPct || 90)));
+          if (warn.pct >= threshold) {
+            const alertKey = `claude:${warn.pct}:${warn.rawText.slice(0, 40)}`;
+            if (state.quotaAlertLoggedKey !== alertKey) {
+              state.quotaAlertLoggedKey = alertKey;
+              addLog('info', `Claude.ai usage alert (${warn.pct}%): ${warn.rawText}`, false);
+            }
+          }
+          return {
+            pct: warn.pct,
+            source: 'claude_banner',
+            detail: warn.rawText,
+          };
+        }
+      }
+      if (adapter && adapter.id === 'gemini' && state.geminiUsage) {
+        const p5 = state.geminiUsage.pct5h;
+        const p7 = state.geminiUsage.pct7d;
+        if (p5 != null || p7 != null) {
+          const n5 = Number(p5 || 0);
+          const n7 = Number(p7 || 0);
+          if (n7 > n5) {
+            return { pct: n7, source: 'gemini_7d', detail: `7d=${n7}% (5h=${p5 ?? '--'}%)` };
+          }
+          return { pct: n5, source: 'gemini_5h', detail: `5h=${n5}% (7d=${p7 ?? '--'}%)` };
+        }
+      }
+      return null;
+    }
 
     function setProjectScope(nextScope) {
       state.projectScope = String(nextScope || 'auto').trim() || 'auto';
@@ -2716,6 +3482,18 @@
       render();
     }
 
+    function getAllowButtonOpts() {
+      const tm = String(
+        (state.groundTruth && state.groundTruth.trustMode) ||
+        (state.rawGroundTruth && state.rawGroundTruth.trustMode) ||
+        ''
+      ).trim().toLowerCase();
+      return {
+        trustMode: tm,
+        preferAlwaysAllow: Boolean(state.preferAlwaysAllow || tm === 'full'),
+      };
+    }
+
     async function evaluatePage() {
       if (!state.enabled || state.inFlight) return;
 
@@ -2723,7 +3501,7 @@
 
       // 1. Check Allow / Autoriser permission buttons FIRST — they often appear MID-TURN while isGenerating is true.
       if (state.autoAllow && typeof adapter.findAllowButton === 'function') {
-        const allowBtn = adapter.findAllowButton(document);
+        const allowBtn = adapter.findAllowButton(document, getAllowButtonOpts());
         const lastClicked = allowBtn ? Number(clickedAllowButtons.get(allowBtn) || 0) : 0;
         const freshBtn = Boolean(allowBtn && (!lastClicked || Date.now() - lastClicked > 3000));
         if (freshBtn) {
@@ -2958,7 +3736,7 @@
       if (!state.enabled || !state.autoAllow || state.inFlight) return;
       if (!guardConversationScope()) return;
       if (typeof adapter.findAllowButton !== 'function') return;
-      const allowBtn = adapter.findAllowButton(document);
+      const allowBtn = adapter.findAllowButton(document, getAllowButtonOpts());
       if (!allowBtn) return;
       const lastClicked = Number(clickedAllowButtons.get(allowBtn) || 0);
       if (lastClicked && Date.now() - lastClicked <= 3000) return;
@@ -3162,6 +3940,7 @@
       if (!hasUserDraft) state.composerDraftArmed = false;
       const isTypingDraft = Boolean(hasUserDraft && state.lastComposerInputAt && (Date.now() - state.lastComposerInputAt < 2500));
 
+      const usageQuota = getLiveUsageQuotaSnapshot(document);
       const snapshot = {
         isGenerating: false,
         pendingUserTurn: typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document),
@@ -3173,6 +3952,8 @@
         hasRetryButton: Boolean(retryBtn),
         errorText,
         rateLimit,
+        usageQuota,
+        contextPct: usageQuota ? usageQuota.pct : 0,
         lastTurnText: cleanText,
         groundTruth,
       };
@@ -3759,6 +4540,14 @@
       .log-item.err { color: #fca5a5; }
       .confirm-box { background: #142033; border: 1px solid #3b82f6; border-radius: 9px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
       .confirm-title { font-size: 11.5px; font-weight: 700; color: #bfdbfe; }
+      .turns-box { display: flex; flex-direction: column; gap: 6px; background: #0d121b; border: 1px solid #243044; border-radius: 8px; padding: 7px 8px; }
+      .turns-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      .turns-input { width: 64px; background: #141c2b; color: #f8fafc; border: 1px solid #3b82f6; border-radius: 6px; padding: 3px 6px; font-size: 12px; font-weight: 700; text-align: center; font-variant-numeric: tabular-nums; }
+      .turns-input:focus { outline: none; box-shadow: 0 0 0 2px rgba(59,130,246,0.35); }
+      .turns-presets { display: flex; flex-wrap: wrap; gap: 4px; }
+      .turns-preset-btn { flex: 1 0 36px; background: #161f30; color: #cbd5e1; border: 1px solid #2a3548; border-radius: 6px; padding: 3px 6px; font-size: 11px; font-weight: 600; cursor: pointer; text-align: center; font-variant-numeric: tabular-nums; }
+      .turns-preset-btn:hover { border-color: #4f8cff; color: #fff; }
+      .turns-preset-btn.active { background: #2563eb; border-color: #3b82f6; color: #fff; }
     `;
     try {
       if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
@@ -3829,12 +4618,19 @@
             ? 'warn'
             : 'on';
       const summary = formatPillSummary(state);
-      const activeProjs = getActiveProjectsMeta();
+      const allowProjectSelector = adapter.supportsProjectSelector !== false;
+      const activeProjs = allowProjectSelector ? getActiveProjectsMeta() : [];
       const projNamesTooltip = activeProjs.length ? ` [${activeProjs.map(p => p.name).join(', ')}]` : '';
-      pill.title = summary.tooltip + projNamesTooltip;
+      const liveUsage = getLiveUsageQuotaSnapshot(document);
+      const usagePillSuffix = liveUsage && liveUsage.pct >= (state.autoWrapUpPct || 90)
+        ? ` · ${liveUsage.pct}%!`
+        : (adapter.id === 'gemini' && state.geminiUsage && state.geminiUsage.pct5h != null
+          ? ` · ${state.geminiUsage.pct5h}%`
+          : '');
+      pill.title = summary.tooltip + projNamesTooltip + (liveUsage ? ` · Quota ${liveUsage.pct}% (${liveUsage.source})` : '');
       pill.replaceChildren();
       const dot = document.createElement('span');
-      dot.className = 'dot ' + dotCls;
+      dot.className = 'dot ' + (liveUsage && liveUsage.pct >= (state.autoWrapUpPct || 90) ? 'warn' : dotCls);
       pill.append(dot);
       const pillIcos = document.createElement('span');
       pillIcos.className = 'pill-icos';
@@ -3849,7 +4645,7 @@
       }
       if (pillIcos.childElementCount) pill.append(pillIcos);
       const lbl = document.createElement('span');
-      lbl.textContent = summary.label;
+      lbl.textContent = summary.label + usagePillSuffix;
       pill.append(lbl);
       if (summary.shortState) {
         const tag = document.createElement('span');
@@ -3962,7 +4758,10 @@
       });
       const allowTxt = document.createElement('span');
       allowTxt.className = 'muted';
-      allowTxt.textContent = 'Auto-accept tool prompts (prefers Allow once)';
+      const allowOptsNow = getAllowButtonOpts();
+      allowTxt.textContent = allowOptsNow.preferAlwaysAllow
+        ? 'Auto-accept tool prompts (Full Trust → Always allow)'
+        : 'Auto-accept tool prompts (prefers Allow once)';
       allowLbl.append(allowCb, allowTxt);
       const allowCnt = document.createElement('span');
       allowCnt.className = 'muted';
@@ -4058,7 +4857,7 @@
       }
       ctrl.append(gtLine);
 
-      if (activeProjs.length) {
+      if (allowProjectSelector && activeProjs.length) {
         const strip = document.createElement('div');
         strip.className = 'proj-strip';
         const makeScopeBtn = (label, scopeKey, title, active, iconUrl) => {
@@ -4089,40 +4888,136 @@
         ctrl.append(strip);
       }
 
-      const maxRow = document.createElement('div');
-      maxRow.className = 'row';
+      // Live Usage / Quota Monitor card (explicitly lists supported platforms: Gemini Web + Claude.ai)
+      const usageBox = document.createElement('div');
+      usageBox.className = 'card';
+      usageBox.setAttribute('data-rebound-usage-box', '1');
+      usageBox.style.padding = '8px 10px';
+      usageBox.style.gap = '4px';
+      const usageHead = document.createElement('div');
+      usageHead.className = 'row';
+      const usageTitle = document.createElement('strong');
+      usageTitle.style.fontSize = '11.5px';
+      usageTitle.textContent = adapter.id === 'claude' ? 'Claude.ai Quota Monitor' : 'Gemini Usage Monitor';
+      const usageScopeBadge = document.createElement('span');
+      usageScopeBadge.className = 'muted';
+      usageScopeBadge.setAttribute('data-rebound-quota-platforms', '1');
+      usageScopeBadge.textContent = 'Supported: Gemini Web · Claude.ai';
+      usageHead.append(usageTitle, usageScopeBadge);
+      usageBox.append(usageHead);
+
+      if (adapter.id === 'gemini') {
+        const g = state.geminiUsage || {};
+        const uLine = document.createElement('div');
+        uLine.className = 'muted';
+        if (g.pct5h != null || g.pct7d != null) {
+          const r5 = g.resetTime5h ? ` (resets ${formatUsageResetCountdown(g.resetTime5h)})` : '';
+          const r7 = g.resetTime7d ? ` (resets ${formatUsageResetCountdown(g.resetTime7d)})` : '';
+          uLine.textContent = `5h: ${g.pct5h != null ? g.pct5h + '%' : '--'}${r5} · 7d: ${g.pct7d != null ? g.pct7d + '%' : '--'}${r7}`;
+          if (Math.max(Number(g.pct5h || 0), Number(g.pct7d || 0)) >= (state.autoWrapUpPct || 90)) {
+            uLine.style.color = '#f59e0b';
+            uLine.style.fontWeight = '600';
+          }
+        } else if (g.status === 'error') {
+          uLine.textContent = 'Waiting for Gemini session token (jSf9Qc retry)...';
+        } else {
+          uLine.textContent = '5h / 7d live quota: connecting...';
+        }
+        usageBox.append(uLine);
+      } else if (adapter.id === 'claude') {
+        const cw = state.claudeUsageWarning;
+        const uLine = document.createElement('div');
+        uLine.className = 'muted';
+        if (cw && cw.matched) {
+          uLine.textContent = `Alert (${cw.pct}%): ${cw.rawText}`;
+          uLine.style.color = '#f59e0b';
+          uLine.style.fontWeight = '600';
+        } else {
+          uLine.textContent = 'Watching Claude.ai DOM for 90% usage warning & rate-limit banners.';
+        }
+        usageBox.append(uLine);
+      }
+      ctrl.append(usageBox);
+
+      const turnsBox = document.createElement('div');
+      turnsBox.className = 'turns-box';
+      const turnsTop = document.createElement('div');
+      turnsTop.className = 'turns-top';
       const maxLbl = document.createElement('span');
       maxLbl.className = 'muted';
       maxLbl.textContent = 'Max consecutive turns';
-      const maxSel = document.createElement('select');
-      maxSel.title = 'Consecutive auto-continue turns before pausing (0 = unlimited)';
       const curCap = normalizeTurnCap(state.maxConsecutive, DEFAULT_CONFIG.maxConsecutive);
-      let hasCurCap = false;
-      for (const pr of TURN_CAP_PRESETS) {
-        const isSel = pr.value === curCap;
-        if (isSel) hasCurCap = true;
-        maxSel.add(new Option(pr.label, String(pr.value), isSel, isSel));
-      }
-      if (!hasCurCap) {
-        maxSel.add(new Option(`${curCap} turns (custom)`, String(curCap), true, true));
-      }
-      maxSel.add(new Option('Custom...', '__custom__', false, false));
-      maxSel.addEventListener('change', () => {
-        if (maxSel.value === '__custom__') {
-          const entered = typeof window.prompt === 'function'
-            ? window.prompt('Max consecutive auto-continues (0 = unlimited, 1..5000):', String(curCap))
-            : '';
-          if (entered == null || entered.trim() === '') { render(); return; }
-          const parsed = Number(entered);
-          if (!Number.isFinite(parsed) || parsed < 0) { render(); return; }
-          state.maxConsecutive = Math.min(5000, Math.round(parsed));
-        } else {
-          state.maxConsecutive = normalizeTurnCap(maxSel.value, DEFAULT_CONFIG.maxConsecutive);
+      const maxInp = document.createElement('input');
+      maxInp.type = 'text';
+      maxInp.inputMode = 'numeric';
+      maxInp.className = 'turns-input';
+      maxInp.dataset.role = 'max-turns-input';
+      maxInp.value = curCap === 0 ? '∞' : String(curCap);
+      maxInp.title = 'Click to type a number (0 = ∞, max 5000) and press Enter';
+      maxInp.setAttribute('aria-label', 'Max consecutive turns (0 = unlimited, 1 to 5000)');
+
+      const parseTurnInput = (raw) => {
+        const s = String(raw == null ? '' : raw).trim().toLowerCase();
+        if (!s) return null;
+        if (s === '∞' || s === 'inf' || s === 'infinity' || s === 'unlimited' || s === 'illimite' || s === 'illimit\\u00e9') return 0;
+        if (!/^\d+$/.test(s)) return null;
+        const n = Number(s);
+        return Number.isFinite(n) ? Math.max(0, Math.min(5000, Math.round(n))) : null;
+      };
+      const commitMaxInput = () => {
+        const parsed = parseTurnInput(maxInp.value);
+        if (parsed === null) {
+          maxInp.value = curCap === 0 ? '∞' : String(curCap);
+          return;
         }
+        state.maxConsecutive = parsed;
         render();
+      };
+      maxInp.addEventListener('focus', () => {
+        if (maxInp.value === '∞') maxInp.value = '0';
+        maxInp.select();
       });
-      maxRow.append(maxLbl, maxSel);
-      ctrl.append(maxRow);
+      maxInp.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          commitMaxInput();
+          maxInp.blur();
+        } else if (ev.key === 'Escape') {
+          ev.preventDefault();
+          maxInp.value = curCap === 0 ? '∞' : String(curCap);
+          maxInp.blur();
+        }
+      });
+      maxInp.addEventListener('blur', () => {
+        commitMaxInput();
+      });
+      turnsTop.append(maxLbl, maxInp);
+
+      const presetsRow = document.createElement('div');
+      presetsRow.className = 'turns-presets';
+      const quickPresets = [
+        { value: 8, label: '8' },
+        { value: 15, label: '15' },
+        { value: 25, label: '25' },
+        { value: 50, label: '50' },
+        { value: 100, label: '100' },
+        { value: 0, label: '∞' },
+      ];
+      for (const pr of quickPresets) {
+        const pb = document.createElement('button');
+        pb.type = 'button';
+        pb.className = 'turns-preset-btn' + (pr.value === curCap ? ' active' : '');
+        pb.dataset.turnsPreset = String(pr.value);
+        pb.textContent = pr.label;
+        pb.title = pr.value === 0 ? 'Unlimited (∞)' : `Set max turns to ${pr.value}`;
+        pb.addEventListener('click', () => {
+          state.maxConsecutive = pr.value;
+          render();
+        });
+        presetsRow.append(pb);
+      }
+      turnsBox.append(turnsTop, presetsRow);
+      ctrl.append(turnsBox);
 
       const delayRow = document.createElement('div');
       delayRow.className = 'row';
@@ -4199,7 +5094,7 @@
       });
       const wrapTxt = document.createElement('span');
       wrapTxt.className = 'muted';
-      wrapTxt.textContent = `Auto wrap-up at ${state.autoWrapUpPct || 90}%+ quota (anti-degradation)`;
+      wrapTxt.textContent = `Auto wrap-up at ${state.autoWrapUpPct || 90}%+ quota (Gemini Web & Claude.ai)`;
       wrapLbl.append(wrapCb, wrapTxt);
       wrapRow.append(wrapLbl);
       ctrl.append(wrapRow);
@@ -4265,6 +5160,10 @@
         pb.addEventListener('click', ev => {
           ev.stopPropagation();
           state.promptPreset = val === 'dev' ? 'dev' : 'general';
+          savePromptPresetForProfile(state.promptPreset, {
+            hostname: typeof location !== 'undefined' ? location.hostname : '',
+            accountId: adapter && adapter.id === 'gemini' ? getGeminiAccountContext(typeof location !== 'undefined' ? location.pathname : '/').accountId : '',
+          }).catch(() => {});
           render();
         });
         presetSeg.append(pb);
@@ -4290,7 +5189,8 @@
         const lastTurn = turns[turns.length - 1];
         const lastTxt = lastTurn ? adapter.extractTurnText(lastTurn) : '';
         const gtNow = await fetchGroundTruth(lastTxt);
-        const snap = { lastTurnText: lastTxt, groundTruth: gtNow };
+        const usageNow = getLiveUsageQuotaSnapshot(document);
+        const snap = { lastTurnText: lastTxt, groundTruth: gtNow, usageQuota: usageNow, contextPct: usageNow ? usageNow.pct : 0 };
         const comp = adapter.findComposer(document);
         const draft = comp ? getEditableText(comp) : '';
         const basePrompt = buildContinuationPrompt(snap, state, state.consecutiveCount + 1);
@@ -4518,6 +5418,16 @@
       clearTimers();
       disconnectObserver();
       clearInterval(hostGuardTimer);
+      if (geminiUsagePollTimer) {
+        clearInterval(geminiUsagePollTimer);
+        geminiUsagePollTimer = null;
+      }
+      if (geminiAcct) {
+        window.removeEventListener('message', onGeminiUsageMessage);
+      }
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChanged.removeListener === 'function') {
+        chrome.storage.onChanged.removeListener(onChromeStorageChanged);
+      }
       document.removeEventListener('input', onDocInput, true);
       document.removeEventListener('paste', onDocComposerPasteOrDrop, true);
       document.removeEventListener('drop', onDocComposerPasteOrDrop, true);
@@ -4573,6 +5483,18 @@
     extractMediaFromTurnDom,
     detectAsyncProcessWaitCue,
     parseRateLimitBanner,
+    SUPPORTED_QUOTA_PLATFORMS,
+    PROMPT_PRESET_STORAGE_KEY,
+    normalizePromptPreset,
+    resolveProfileStorageKey,
+    loadPromptPresetForProfile,
+    savePromptPresetForProfile,
+    extractFirstJsonArray,
+    parseGeminiUsageResponse,
+    getGeminiAccountContext,
+    formatUsageResetCountdown,
+    parseClaudeUsageWarningBanner,
+    resolveEffectiveUsageQuota,
     formatCountdownCompact,
     isMcpConnectingText,
     isManualStopBannerText,
@@ -4590,6 +5512,8 @@
     buildContinuationPrompt,
     isStaleAutoContinueText,
     mergePromptWithComposerDraft,
+    normalizeTurnCap,
+    formatTurnCap,
     formatPillSummary,
     autoBoot,
   };

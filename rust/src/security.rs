@@ -412,6 +412,40 @@ pub fn assert_read_allowed(rules: &RulesConfig, rel: &str, abs: &Path, shown: &s
     Ok(())
 }
 
+/// Validates and resolves project-relative file paths for background CDP browser uploads.
+/// Rejects absolute paths, path traversal outside the project folder, secret files, blocked rules,
+/// and missing/non-regular files. Returns `(rel_path, clean_abs_path)` pairs.
+pub fn resolve_browser_upload_paths(
+    project_root: &Path,
+    rules: &RulesConfig,
+    raw_paths: &[String],
+    skip_jail: bool,
+) -> Result<Vec<(String, String)>> {
+    if raw_paths.is_empty() {
+        bail!("Missing 'paths': provide at least one project-relative file path to upload");
+    }
+    let empty_ro = HashMap::new();
+    let mut out = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("Empty file path in browser_upload 'paths'");
+        }
+        let p = Path::new(trimmed);
+        if !skip_jail && (trimmed.starts_with('/') || trimmed.starts_with('\\') || p.is_absolute() || p.has_root()) {
+            bail!("Absolute path not allowed for browser_upload (use project-relative paths): {trimmed}");
+        }
+        let abs = resolve_in_project(project_root, trimmed, skip_jail)?;
+        let rel = rel_of(project_root, &empty_ro, &abs);
+        assert_read_allowed(rules, &rel, &abs, trimmed)?;
+        if !abs.is_file() {
+            bail!("File not found (or not a regular file): {trimmed}");
+        }
+        out.push((rel, display_path(&abs)));
+    }
+    Ok(out)
+}
+
 pub fn assert_write_allowed(rules: &RulesConfig, rel: &str, abs: &Path, shown: &str) -> Result<()> {
     if is_path_blocked_by_rules(rules, rel, abs) {
         bail!("Path blocked by rules: {shown}");
@@ -443,23 +477,25 @@ pub fn read_rule_warning(rules: &RulesConfig, rel: &str, abs: &Path) -> String {
 /// Blocks shell commands that directly hijack the user's physical mouse cursor or steal window focus.
 /// Deliberately skips dev/search commands (git, cargo, npm, node test-*, rg, grep, findstr, pytest)
 /// so mentioning Win32/pyautogui symbols in source code or tests never causes false positives.
-pub fn assert_command_respects_user_mouse(command: &str) -> Result<()> {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
+/// Dev/search/test commands that may legitimately mention input APIs in source or patterns.
+fn is_dev_or_test_command(trimmed: &str) -> bool {
     static DEV_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     let dev_prefix = DEV_PREFIX_RE.get_or_init(|| {
         Regex::new(r#"(?i)^(?:git|cargo|rustc|npm|npx|pnpm|yarn|rg|grep|egrep|fgrep|findstr|select-string|pytest|jest|vitest)\b"#).unwrap()
     });
     if dev_prefix.is_match(trimmed) {
-        return Ok(());
+        return true;
     }
     static TEST_RUNNER_RE: OnceLock<Regex> = OnceLock::new();
     let test_runner = TEST_RUNNER_RE.get_or_init(|| {
         Regex::new(r#"(?i)^(?:node|pwsh|powershell(?:\.exe)?)\s+(?:[^\n]*\b)?(?:test[-_a-z0-9./\\]*\.(?:js|ps1)|-file\s+\S*test\S*)"#).unwrap()
     });
-    if test_runner.is_match(trimmed) {
+    test_runner.is_match(trimmed)
+}
+
+pub fn assert_command_respects_user_mouse(command: &str) -> Result<()> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || is_dev_or_test_command(trimmed) {
         return Ok(());
     }
     static HIJACK_RE: OnceLock<Regex> = OnceLock::new();
@@ -485,9 +521,43 @@ pub fn assert_command_respects_user_mouse(command: &str) -> Result<()> {
     Ok(())
 }
 
+/// Blocks shell commands that inject keystrokes into the user's physical keyboard stream or
+/// rewrite their key state (same dev/test exemptions as the mouse guard).
+pub fn assert_command_respects_user_keyboard(command: &str) -> Result<()> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || is_dev_or_test_command(trimmed) {
+        return Ok(());
+    }
+    static KEYS_RE: OnceLock<Regex> = OnceLock::new();
+    let keys = KEYS_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)",
+            r"(?:\b(?:keybd_event|SendInput|SetKeyboardState|BlockInput)\s*\()",
+            r"|(?:\.SendKeys\s*\()",
+            r"|(?:\[System\.Windows\.Forms\.SendKeys\]::Send(?:Wait)?\s*\()",
+            r"|(?:\b(?:pyautogui|pydirectinput)\.(?:write|typewrite|press|hotkey|keyDown|keyUp)\s*\()",
+            r"|(?:\bpynput\.keyboard\b)",
+            r"|(?:\bkeyboard\.(?:write|press|release|send|press_and_release)\s*\()",
+            r"|(?:(?:^|[\s;&|(])(?:xdotool|ydotool)\s+[^;&|\n]*\b(?:type|key|keydown|keyup)\b)",
+            r"|(?:(?:^|[\s;&|(])nircmd(?:\.exe)?\s+(?:sendkeypress|sendkey)\b)"
+        ))
+        .unwrap()
+    });
+    if let Some(m) = keys.find(trimmed) {
+        bail!(
+            "Blocked by rules.protectUserKeyboard (matched '{}'): typing through the user's physical keyboard or changing their key state is forbidden. Use virtual_mouse press_key / hotkey / type_text (independent background virtual keyboard) instead.",
+            m.as_str().trim()
+        );
+    }
+    Ok(())
+}
+
 pub fn assert_command_allowed(rules: &RulesConfig, command: &str) -> Result<()> {
     if rules.protect_user_mouse {
         assert_command_respects_user_mouse(command)?;
+    }
+    if rules.protect_user_keyboard {
+        assert_command_respects_user_keyboard(command)?;
     }
     if rules.block_unsafe_git {
         static FORCE_RE: OnceLock<Regex> = OnceLock::new();
@@ -675,6 +745,25 @@ mod rules_tests {
         assert!(assert_command_allowed(&r, "cliclick c:100,200").is_ok());
         r.protect_user_mouse = true;
 
+        // protect_user_keyboard blocks physical keystroke injection, not dev/search commands
+        r.protect_user_mouse = false;
+        assert!(assert_command_allowed(&r, "python -c \"import pyautogui; pyautogui.hotkey('ctrl', 's')\"").is_err());
+        assert!(assert_command_allowed(&r, "python -c \"import pyautogui; pyautogui.write('hi')\"").is_err());
+        assert!(assert_command_allowed(&r, "powershell -Command \"(New-Object -ComObject WScript.Shell).SendKeys('^s')\"").is_err());
+        assert!(assert_command_allowed(&r, "pwsh -c \"[System.Windows.Forms.SendKeys]::SendWait('x')\"").is_err());
+        assert!(assert_command_allowed(&r, "powershell -Command \"Add-Type ... keybd_event(0x11, 0, 0, 0)\"").is_err());
+        assert!(assert_command_allowed(&r, "xdotool type hello").is_err());
+        assert!(assert_command_allowed(&r, "xdotool key ctrl+s").is_err());
+        assert!(assert_command_allowed(&r, "nircmd sendkeypress ctrl+s").is_err());
+        assert!(assert_command_allowed(&r, "python -c \"import keyboard; keyboard.write('x')\"").is_err());
+        assert!(assert_command_allowed(&r, "rg keybd_event rust/src").is_ok());
+        assert!(assert_command_allowed(&r, "git grep SendKeys").is_ok());
+        assert!(assert_command_allowed(&r, "echo keyboard shortcuts").is_ok());
+        r.protect_user_keyboard = false;
+        assert!(assert_command_allowed(&r, "xdotool type hello").is_ok());
+        r.protect_user_keyboard = true;
+        r.protect_user_mouse = true;
+
         assert!(assert_read_allowed(&r, ".env", Path::new("D:/p/.env"), ".env").is_err());
         r.allow_secret_files = true;
         assert!(assert_read_allowed(&r, ".env", Path::new("D:/p/.env"), ".env").is_ok());
@@ -691,6 +780,28 @@ mod rules_tests {
             assert!(jail_in(&root, &root, "GIT~1/config", "GIT~1/config").is_err());
             assert!(jail_in(&root, &root, "sub/DIR~1/x.txt", "sub/DIR~1/x.txt").is_err());
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_browser_upload_paths_enforces_jail_and_secrets() {
+        let root = std::env::temp_dir().join(format!("easy-mcp-upload-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data/ok.txt"), "hello").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+
+        let rules = RulesConfig::default();
+        let ok = resolve_browser_upload_paths(&root, &rules, &["data/ok.txt".into()], false).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].0, "data/ok.txt");
+        assert!(ok[0].1.ends_with("ok.txt"));
+
+        assert!(resolve_browser_upload_paths(&root, &rules, &[".env".into()], false).is_err());
+        assert!(resolve_browser_upload_paths(&root, &rules, &["../outside.txt".into()], false).is_err());
+        assert!(resolve_browser_upload_paths(&root, &rules, &["/etc/passwd".into()], false).is_err());
+        assert!(resolve_browser_upload_paths(&root, &rules, &["data/missing.txt".into()], false).is_err());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

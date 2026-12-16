@@ -48,26 +48,26 @@ pub(super) fn encode_ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-pub(super) struct WsWriter {
+pub(crate) struct WsWriter {
     tx: OwnedWriteHalf,
 }
 
 impl WsWriter {
-    pub(super) async fn send_text(&mut self, text: &str) -> Result<()> {
+    pub(crate) async fn send_text(&mut self, text: &str) -> Result<()> {
         let frame = encode_ws_client_frame(0x1, text.as_bytes());
         self.tx.write_all(&frame).await?;
         self.tx.flush().await?;
         Ok(())
     }
 
-    pub(super) async fn send_pong(&mut self, payload: &[u8]) -> Result<()> {
+    pub(crate) async fn send_pong(&mut self, payload: &[u8]) -> Result<()> {
         let frame = encode_ws_client_frame(0xA, payload);
         self.tx.write_all(&frame).await?;
         self.tx.flush().await?;
         Ok(())
     }
 
-    pub(super) async fn send_close(&mut self) -> Result<()> {
+    pub(crate) async fn send_close(&mut self) -> Result<()> {
         let frame = encode_ws_client_frame(0x8, &[]);
         let _ = self.tx.write_all(&frame).await;
         let _ = self.tx.flush().await;
@@ -75,7 +75,7 @@ impl WsWriter {
     }
 }
 
-pub(super) struct WsReader {
+pub(crate) struct WsReader {
     rx: OwnedReadHalf,
     buf: Vec<u8>,
     pos: usize,
@@ -83,7 +83,7 @@ pub(super) struct WsReader {
     in_frag: bool,
 }
 
-pub(super) enum WsEvent {
+pub(crate) enum WsEvent {
     Text(String),
     Ping(Vec<u8>),
     Closed,
@@ -99,7 +99,7 @@ impl WsReader {
                 self.buf.drain(..self.pos);
                 self.pos = 0;
             }
-            let mut tmp = [0u8; 32_768];
+            let mut tmp = vec![0u8; 32_768];
             let got = self.rx.read(&mut tmp).await?;
             if got == 0 {
                 bail!("WebSocket EOF");
@@ -150,7 +150,7 @@ impl WsReader {
         Ok((fin, opcode, payload))
     }
 
-    pub(super) async fn next_event(&mut self) -> Result<WsEvent> {
+    pub(crate) async fn next_event(&mut self) -> Result<WsEvent> {
         loop {
             let (fin, opcode, payload) = match self.read_frame().await {
                 Ok(f) => f,
@@ -202,7 +202,7 @@ impl WsReader {
     }
 }
 
-pub(super) async fn connect_loopback_ws(port: u16, ws_path: &str) -> Result<(WsReader, WsWriter)> {
+pub(crate) async fn connect_loopback_ws(port: u16, ws_path: &str) -> Result<(WsReader, WsWriter)> {
     let addr = format!("{LOOPBACK_HOST}:{port}");
     let mut stream = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(&addr))
         .await

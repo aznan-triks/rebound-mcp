@@ -52,6 +52,8 @@ pub struct AiStudioPrefs {
     pub default_profile: String,
     #[serde(default)]
     pub custom_profiles: Vec<Value>,
+    #[serde(default)]
+    pub prompt_preset_by_profile: std::collections::BTreeMap<String, String>,
 }
 
 pub(super) fn default_bridge_mode() -> String {
@@ -103,6 +105,7 @@ impl Default for AiStudioPrefs {
             dynamic_thinking: false,
             default_profile: String::new(),
             custom_profiles: Vec::new(),
+            prompt_preset_by_profile: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -231,6 +234,15 @@ pub fn load_aistudio_prefs() -> AiStudioPrefs {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let mut prompt_preset_by_profile = std::collections::BTreeMap::new();
+    if let Some(map) = obj.get("promptPresetByProfile").and_then(|v| v.as_object()) {
+        for (k, v) in map.iter().take(64) {
+            let ck = normalize_profile_preset_key(k);
+            if let Some(raw_preset) = v.as_str() {
+                prompt_preset_by_profile.insert(ck, normalize_prompt_preset(raw_preset));
+            }
+        }
+    }
     AiStudioPrefs {
         browser,
         persistent,
@@ -253,6 +265,7 @@ pub fn load_aistudio_prefs() -> AiStudioPrefs {
         dynamic_thinking,
         default_profile,
         custom_profiles,
+        prompt_preset_by_profile,
     }
 }
 
@@ -404,6 +417,7 @@ impl AiStudioPrefs {
             "dynamicThinking": self.dynamic_thinking,
             "defaultProfile": self.default_profile,
             "customProfiles": self.custom_profiles,
+            "promptPresetByProfile": self.prompt_preset_by_profile,
         })
     }
 
@@ -429,6 +443,78 @@ impl AiStudioPrefs {
             self.custom_profiles.len()
         )
     }
+}
+
+pub fn normalize_prompt_preset(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("dev") {
+        "dev".to_string()
+    } else {
+        "general".to_string()
+    }
+}
+
+pub fn normalize_profile_preset_key(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .take(96)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn resolve_cdp_profile_key(browser: &str, profiles: &[String], requested_key: &str) -> String {
+    let req = normalize_profile_preset_key(requested_key);
+    if req.starts_with("profile:") {
+        return req;
+    }
+    if profiles.len() == 1 {
+        let p = normalize_profile_preset_key(&profiles[0]);
+        if p != "default" {
+            return format!("profile:{p}:{req}");
+        }
+    }
+    let fam = normalize_browser_family(browser);
+    if !fam.is_empty() && fam != "auto" {
+        return format!("{fam}:{req}");
+    }
+    req
+}
+
+pub fn get_prompt_preset_for_profile(profile_key: &str) -> String {
+    let key = normalize_profile_preset_key(profile_key);
+    let prefs = load_aistudio_prefs();
+    prefs
+        .prompt_preset_by_profile
+        .get(&key)
+        .cloned()
+        .unwrap_or_else(|| "general".to_string())
+}
+
+pub fn set_prompt_preset_for_profile(profile_key: &str, preset: &str) -> (String, String) {
+    let key = normalize_profile_preset_key(profile_key);
+    let val = normalize_prompt_preset(preset);
+    let mut cur = load_aistudio_prefs();
+    cur.prompt_preset_by_profile.insert(key.clone(), val.clone());
+    let mut patch = serde_json::Map::new();
+    patch.insert(
+        "aistudio.promptPresetByProfile".to_string(),
+        json!(cur.prompt_preset_by_profile),
+    );
+    let _ = crate::config::save_config_patch(patch);
+    AISTUDIO_PREFS_REV.fetch_add(1, Ordering::Relaxed);
+    (key, val)
 }
 
 pub fn save_aistudio_bridge_patch(patch_obj: &serde_json::Map<String, Value>) -> AiStudioPrefs {

@@ -146,11 +146,19 @@ pub(super) async fn sync_served_public_url(state: &UiState, port: u16, url: &str
         .await;
 }
 
-pub(super) async fn refresh_cloudflare_instances(state: &UiState) -> usize {
+pub(super) async fn refresh_cloudflare_instances_filtered(
+    state: &UiState,
+    target_port: Option<u16>,
+) -> usize {
     let instances = state.list_instances();
     let perms = load_permanent_instances();
     let mut refreshed = 0usize;
     for rec in instances {
+        if let Some(tp) = target_port {
+            if rec.port != tp {
+                continue;
+            }
+        }
         let folder = perms
             .iter()
             .find(|p| p.port == rec.port)
@@ -168,6 +176,10 @@ pub(super) async fn refresh_cloudflare_instances(state: &UiState) -> usize {
         }
     }
     refreshed
+}
+
+pub(super) async fn refresh_cloudflare_instances(state: &UiState) -> usize {
+    refresh_cloudflare_instances_filtered(state, None).await
 }
 
 pub(super) struct RecoveringFlagGuard {

@@ -956,9 +956,15 @@ pub fn server_instructions(
         .map(|(k, _)| k.clone())
         .collect();
     let has_enabled_ext = !enabled_ext.is_empty();
+    if rules.protect_user_keyboard {
+        lines.push(
+            "Independent virtual keyboard (protectUserKeyboard=ON): NEVER type through the user's physical keyboard or change their key state (no keybd_event, SendInput, SendKeys, pyautogui write/press/hotkey, xdotool type/key, cua-driver delivery_mode='foreground'). Type and send shortcuts with virtual_mouse: type_text for text, press_key / hotkey for one key, a chord (ctrl+a, ctrl+shift+t) or a sequence (keys=[...]) into a background window; each chord is resolved to the app's menu command or a standard text-field message, and a chord with no background route fails explicitly (nothing sent) -- then use UI Automation (click element_name) or, for Chromium pages, a CDP browser tool."
+                .to_string(),
+        );
+    }
     if rules.protect_user_mouse {
         lines.push(
-            "Independent virtual mouse (protectUserMouse=ON): NEVER move/click the user's physical mouse or steal active focus (no SendInput, SetCursorPos, foreground/desktop escalation, bring_to_front, or pyautogui). Always use the built-in virtual_mouse tool (independent colored overlay cursor + background UIA/PostMessage/PrintWindow), cua-driver strictly with delivery_mode='background' + element_token or browser_click (CDP), playwright/chrome-devtools for web pages, or anode for an isolated Windows child session."
+            "Independent virtual mouse (protectUserMouse=ON): NEVER move/click the user's physical mouse or steal active focus (no SendInput, SetCursorPos, foreground/desktop escalation, bring_to_front, or pyautogui). Always use the built-in virtual_mouse tool (independent colored overlay cursor + background UIA/PostMessage/PrintWindow), browser_upload (background CDP file upload to open Chromium tabs such as Colab/Drive without opening OS file dialogs), cua-driver strictly with delivery_mode='background' + element_token or browser_click (CDP), playwright/chrome-devtools for web pages, or anode for an isolated Windows child session."
                 .to_string(),
         );
     }

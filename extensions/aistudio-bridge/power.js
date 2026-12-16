@@ -388,9 +388,13 @@
   }
 
   function parseDomTokenCounter(rawText) {
-    const s = String(rawText || '').replace(/,/g, '').replace(/\u00a0/g, ' ').trim();
+    const s = String(rawText || '')
+      .replace(/[\u00a0\u202f\u2009]/g, ' ')
+      .replace(/(\d)[,\s]+(?=\d{3}\b)/g, '$1')
+      .replace(/,/g, '')
+      .trim();
     if (!s) return null;
-    // Matches shapes like "12,450 / 1,048,576 tokens", "12450 / 1000000", "45.2k / 1M"
+    // Matches shapes like "12,450 / 1,048,576 tokens", "950 000 / 1 048 576 jetons", "45.2k / 1M"
     const parseUnit = (numStr, unit) => {
       const n = parseFloat(numStr);
       if (!Number.isFinite(n)) return 0;

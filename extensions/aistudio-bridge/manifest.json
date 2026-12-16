@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "rebound-mcp for Google AI Studio & Gemini Web",
-  "version": "3.40.0",
-  "description": "Connect Google AI Studio and Gemini Web directly to local rebound-mcp project folders (Full Auto + Auto-Continue, zero API key).",
+  "name": "rebound-mcp for AI Studio, Gemini Web & Claude",
+  "version": "3.45.0",
+  "description": "Connect Google AI Studio, Gemini Web, and Claude.ai to local rebound-mcp folders (Full Auto, Auto-Continue, live quota tracking).",
   "permissions": [
     "storage",
     "clipboardWrite",
@@ -16,13 +16,14 @@
     "https://*.ts.net/*",
     "https://*.trycloudflare.com/*",
     "https://aistudio.google.com/*",
-    "https://gemini.google.com/*"
+    "https://gemini.google.com/*",
+    "https://claude.ai/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "rebound-mcp for Google AI Studio & Gemini Web",
+    "default_title": "rebound-mcp for AI Studio, Gemini Web & Claude",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icon.png",
@@ -63,6 +64,17 @@
     {
       "matches": [
         "https://gemini.google.com/*"
+      ],
+      "js": [
+        "gemini-usage-main.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://claude.ai/*"
       ],
       "js": [
         "autocontinue.js"

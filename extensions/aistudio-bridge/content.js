@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.40.0';
+  const BRIDGE_VERSION = '3.45.0';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -2635,6 +2635,15 @@
           : resp.formatted;
       }
 
+      if (PWR && typeof PWR.readDomTokenCount === 'function') {
+        const domTokNow = PWR.readDomTokenCount(document);
+        if (domTokNow && domTokNow.totalTokens > 0) {
+          updateTelemetry({
+            totalTokens: Math.max(Number(liveTelemetry.totalTokens || 0), domTokNow.totalTokens),
+            contextWindow: domTokNow.contextWindow || liveTelemetry.contextWindow,
+          });
+        }
+      }
       const maxTurnsNow = getTurnCap();
       const nextTurnNum = consecutiveAutoTurns + 1;
       const wrapEnabled = !(bridgeState.settings && bridgeState.settings.autoWrapUpEnabled === false);
@@ -3320,6 +3329,15 @@
     .confirm-box { background: #142033; border: 1px solid #3b82f6; border-radius: 9px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
     .confirm-title { font-size: 11.5px; font-weight: 700; color: #bfdbfe; }
     .muted { color: #94a3b8; font-size: 11.5px; }
+    .turns-box { display: flex; flex-direction: column; gap: 6px; background: #0d121b; border: 1px solid #243044; border-radius: 8px; padding: 7px 8px; }
+    .turns-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .turns-val-wrap { display: inline-flex; align-items: center; gap: 6px; }
+    .turns-input { width: 64px; background: #141c2b; color: #f8fafc; border: 1px solid #3b82f6; border-radius: 6px; padding: 3px 6px; font-size: 12px; font-weight: 700; text-align: center; font-variant-numeric: tabular-nums; }
+    .turns-input:focus { outline: none; box-shadow: 0 0 0 2px rgba(59,130,246,0.35); }
+    .turns-presets { display: flex; flex-wrap: wrap; gap: 4px; }
+    .turns-preset-btn { flex: 1 0 36px; background: #161f30; color: #cbd5e1; border: 1px solid #2a3548; border-radius: 6px; padding: 3px 6px; font-size: 11px; font-weight: 600; cursor: pointer; text-align: center; font-variant-numeric: tabular-nums; }
+    .turns-preset-btn:hover { border-color: #4f8cff; color: #fff; }
+    .turns-preset-btn.active { background: #2563eb; border-color: #3b82f6; color: #fff; }
     .toast { position: fixed; right: 18px; bottom: 64px; z-index: 2147483001; background: #14532d; color: #dcfce7; border: 1px solid #22c55e; padding: 8px 12px; border-radius: 9px; font-size: 12px; font-weight: 600; box-shadow: 0 8px 20px rgba(0,0,0,0.45); max-width: 340px; }
     .toast.err { background: #7f1d1d; color: #fee2e2; border-color: #ef4444; }
   `;
@@ -3964,60 +3982,107 @@
     modeRow.append(modeSeg, bUndo);
     ctrlCard.append(modeRow);
 
-    // Turn limit & delay presets (replaces hardcoded 25-turn cap)
+    // Editable Max Consecutive Turns + clickable quick presets row underneath (0 = ∞, 0..5000)
     const curTurnCap = getTurnCap();
     const curDelayMs = Number(bridgeState.settings && bridgeState.settings.turnDelayMs != null ? bridgeState.settings.turnDelayMs : 120);
     const curBudget = Number(bridgeState.settings && bridgeState.settings.resultBudgetChars) || 220000;
-    const presetRow = document.createElement('div');
-    presetRow.className = 'row';
-    const turnSel = document.createElement('select');
-    turnSel.style.flex = '1';
-    turnSel.title = 'Consecutive auto-execution turns before pausing (0 = unlimited)';
-    const turnPresets = Array.isArray(P.TURN_LIMIT_PRESETS) ? P.TURN_LIMIT_PRESETS : [
-      { value: 10, label: '10 turns' },
-      { value: 25, label: '25 turns' },
-      { value: 50, label: '50 turns' },
-      { value: 100, label: '100 turns' },
-      { value: 0, label: 'Unlimited' },
-    ];
-    let hasCurTurn = false;
-    for (const pr of turnPresets) {
-      const sel = pr.value === curTurnCap;
-      if (sel) hasCurTurn = true;
-      turnSel.add(new Option(`Turns: ${pr.label}`, String(pr.value), sel, sel));
-    }
-    if (!hasCurTurn) {
-      turnSel.add(new Option(`Turns: ${curTurnCap} (custom)`, String(curTurnCap), true, true));
-    }
-    turnSel.add(new Option('Custom turn cap...', '__custom__', false, false));
-    turnSel.addEventListener('change', async () => {
-      let nextVal = Number(turnSel.value);
-      if (turnSel.value === '__custom__') {
-        const entered = typeof window.prompt === 'function'
-          ? window.prompt('Max consecutive auto turns (0 = unlimited, 1..5000):', String(curTurnCap))
-          : '';
-        if (entered == null || entered.trim() === '') { renderUI(); return; }
-        nextVal = Math.max(0, Math.min(5000, Math.round(Number(entered))));
-        if (!Number.isFinite(nextVal)) { renderUI(); return; }
-      }
-      const r = await sendBg({ type: 'SET_SETTINGS', patch: { maxConsecutiveTurns: nextVal } });
+    const turnsBox = document.createElement('div');
+    turnsBox.className = 'turns-box';
+    const turnsTop = document.createElement('div');
+    turnsTop.className = 'turns-top';
+    const turnsLbl = document.createElement('span');
+    turnsLbl.className = 'muted';
+    turnsLbl.textContent = 'Max consecutive turns';
+    const turnsValWrap = document.createElement('div');
+    turnsValWrap.className = 'turns-val-wrap';
+    const turnInput = document.createElement('input');
+    turnInput.type = 'text';
+    turnInput.inputMode = 'numeric';
+    turnInput.className = 'turns-input';
+    turnInput.dataset.role = 'max-turns-input';
+    turnInput.value = curTurnCap === 0 ? '∞' : String(curTurnCap);
+    turnInput.title = 'Click to type a number (0 = ∞, max 5000) and press Enter';
+    turnInput.setAttribute('aria-label', 'Max consecutive turns (0 = unlimited, 1 to 5000)');
+
+    const applyTurnCap = async (nextVal) => {
+      const clamped = Math.max(0, Math.min(5000, Math.round(Number(nextVal) || 0)));
+      const r = await sendBg({ type: 'SET_SETTINGS', patch: { maxConsecutiveTurns: clamped } });
       if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
-      if (nextVal === 0 || consecutiveAutoTurns < nextVal) {
+      if (clamped === 0 || consecutiveAutoTurns < clamped) {
         turnLimitWrapUpSent = false;
         const wrapThr = Math.max(50, Math.min(99, Number(bridgeState.settings && bridgeState.settings.autoWrapUpPct) || 90));
-        if (nextVal === 0 || Math.round(((consecutiveAutoTurns + 1) / nextVal) * 100) < wrapThr) {
+        if (clamped === 0 || Math.round(((consecutiveAutoTurns + 1) / clamped) * 100) < wrapThr) {
           sessionWrapUpSent = false;
         }
       }
-      showToast(nextVal === 0 ? 'Turn cap set to Unlimited.' : `Turn cap set to ${nextVal} turns.`, false);
+      showToast(clamped === 0 ? 'Turn cap set to Unlimited (∞).' : `Turn cap set to ${clamped} turns.`, false);
       renderUI();
+    };
+    const parseTurnInput = (raw) => {
+      const s = String(raw == null ? '' : raw).trim().toLowerCase();
+      if (!s) return null;
+      if (s === '∞' || s === 'inf' || s === 'infinity' || s === 'unlimited' || s === 'illimite' || s === 'illimit\\u00e9') return 0;
+      if (!/^\d+$/.test(s)) return null;
+      const n = Number(s);
+      return Number.isFinite(n) ? Math.max(0, Math.min(5000, Math.round(n))) : null;
+    };
+    const commitTurnInput = () => {
+      const parsed = parseTurnInput(turnInput.value);
+      if (parsed === null) {
+        turnInput.value = curTurnCap === 0 ? '∞' : String(curTurnCap);
+        return;
+      }
+      if (parsed !== curTurnCap) applyTurnCap(parsed);
+      else turnInput.value = parsed === 0 ? '∞' : String(parsed);
+    };
+    turnInput.addEventListener('focus', () => {
+      if (turnInput.value === '∞') turnInput.value = '0';
+      turnInput.select();
     });
+    turnInput.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        commitTurnInput();
+        turnInput.blur();
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        turnInput.value = curTurnCap === 0 ? '∞' : String(curTurnCap);
+        turnInput.blur();
+      }
+    });
+    turnInput.addEventListener('blur', () => {
+      commitTurnInput();
+    });
+
     const turnCounter = document.createElement('span');
     turnCounter.className = 'muted';
     turnCounter.textContent = curTurnCap === 0 ? `${consecutiveAutoTurns}/∞` : `${consecutiveAutoTurns}/${curTurnCap}`;
     turnCounter.title = 'Consecutive auto turns used in this run';
-    presetRow.append(turnSel, turnCounter);
-    ctrlCard.append(presetRow);
+    turnsValWrap.append(turnInput, turnCounter);
+    turnsTop.append(turnsLbl, turnsValWrap);
+
+    const turnsPresetsRow = document.createElement('div');
+    turnsPresetsRow.className = 'turns-presets';
+    const quickTurnPresets = [
+      { value: 8, label: '8' },
+      { value: 15, label: '15' },
+      { value: 25, label: '25' },
+      { value: 50, label: '50' },
+      { value: 100, label: '100' },
+      { value: 0, label: '∞' },
+    ];
+    for (const pr of quickTurnPresets) {
+      const pb = document.createElement('button');
+      pb.type = 'button';
+      pb.className = 'turns-preset-btn' + (pr.value === curTurnCap ? ' active' : '');
+      pb.dataset.turnsPreset = String(pr.value);
+      pb.textContent = pr.label;
+      pb.title = pr.value === 0 ? 'Unlimited (∞)' : `Set max turns to ${pr.value}`;
+      pb.addEventListener('click', () => applyTurnCap(pr.value));
+      turnsPresetsRow.append(pb);
+    }
+    turnsBox.append(turnsTop, turnsPresetsRow);
+    ctrlCard.append(turnsBox);
 
     const tuneDet = document.createElement('details');
     tuneDet.className = 'preview-box';
@@ -4112,7 +4177,7 @@
     );
 
     const wrapToggle = mkToggle(
-      'Auto wrap-up at >=90% session quota (anti-degradation)',
+      'Auto wrap-up at >=90% quota (AI Studio context/turns · Gemini 5h/7d · Claude 90%)',
       !(bridgeState.settings && bridgeState.settings.autoWrapUpEnabled === false),
       async val => {
         const r = await sendBg({ type: 'SET_SETTINGS', patch: { autoWrapUpEnabled: val } });

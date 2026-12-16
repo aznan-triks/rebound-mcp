@@ -128,15 +128,15 @@ pub fn set_process_data_dir_override(target_raw: &str) -> Result<PathBuf> {
 }
 
 pub fn easy_mcp_home() -> PathBuf {
+    if let Some(lock) = CUSTOM_HOME_OVERRIDE.get() {
+        if let Some(p) = lock.read().unwrap().as_ref() {
+            return p.clone();
+        }
+    }
     if let Ok(env_dir) = std::env::var("REBOUND_MCP_HOME").or_else(|_| std::env::var("EASY_MCP_HOME")) {
         let trimmed = env_dir.trim().trim_matches('"');
         if !trimmed.is_empty() {
             return PathBuf::from(expand_env_vars(trimmed));
-        }
-    }
-    if let Some(lock) = CUSTOM_HOME_OVERRIDE.get() {
-        if let Some(p) = lock.read().unwrap().as_ref() {
-            return p.clone();
         }
     }
     if let Some(port_ptr) = portable_pointer_file() {
@@ -1438,6 +1438,9 @@ pub struct RulesConfig {
     /// Protect the user's physical mouse and active focus: enforce background virtual-cursor mode on cua-driver, block physical-mouse MCP/shell hijacking.
     #[serde(default = "default_true")]
     pub protect_user_mouse: bool,
+    /// Protect the user's physical keyboard and modifier/lock key state: background-only keystrokes on cua-driver, block physical-keyboard MCP/shell injection.
+    #[serde(default = "default_true")]
+    pub protect_user_keyboard: bool,
     /// read_file on an image (png, jpg, gif, webp) returns it as an MCP image block up to this size.
     #[serde(default = "default_image_max_bytes")]
     pub image_max_bytes: u64,
@@ -1473,6 +1476,7 @@ impl Default for RulesConfig {
             ocr_external_images: true,
             pass_external_images: false,
             protect_user_mouse: true,
+            protect_user_keyboard: true,
             image_max_bytes: default_image_max_bytes(),
             extra_instructions: String::new(),
             instructions_file: String::new(),

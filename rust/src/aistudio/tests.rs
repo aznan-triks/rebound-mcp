@@ -744,7 +744,7 @@ fn sanitize_mcp_error_redacts_secret_tokens() {
 }
 
 #[test]
-fn classify_cdp_target_url_recognizes_aistudio_and_gemini_web() {
+fn classify_cdp_target_url_recognizes_aistudio_gemini_and_claude_web() {
     assert_eq!(
         classify_cdp_target_url("https://aistudio.google.com/prompts/new_chat"),
         Some(CdpTargetKind::AiStudio)
@@ -752,6 +752,10 @@ fn classify_cdp_target_url_recognizes_aistudio_and_gemini_web() {
     assert_eq!(
         classify_cdp_target_url("https://gemini.google.com/app/abc123"),
         Some(CdpTargetKind::GeminiWeb)
+    );
+    assert_eq!(
+        classify_cdp_target_url("https://claude.ai/chat/abc-123"),
+        Some(CdpTargetKind::ClaudeWeb)
     );
     assert_eq!(classify_cdp_target_url("https://example.com"), None);
 }
@@ -1604,6 +1608,7 @@ fn s2_d4_canonical_tool_classification_is_exhaustive_and_backend_mode_gate_enfor
     assert!(crate::tools::is_side_effect_tool("unknown_future_tool"));
     assert!(!crate::tools::is_side_effect_tool("read_file"));
     assert!(crate::tools::is_side_effect_tool("virtual_mouse"));
+    assert!(crate::tools::is_side_effect_tool("browser_upload"));
     assert!(crate::tools::is_side_effect_tool("fetch_url"));
     assert!(crate::tools::is_side_effect_tool("plan_manage"));
     assert!(crate::tools::is_side_effect_tool("request_access"));
@@ -1617,6 +1622,7 @@ fn s2_d4_canonical_tool_classification_is_exhaustive_and_backend_mode_gate_enfor
     assert!(check_backend_mode_gate("read_auto", "read_file", false, false).is_ok());
     assert!(check_backend_mode_gate("read_auto", "write_file", false, false).is_err());
     assert!(check_backend_mode_gate("read_auto", "virtual_mouse", false, false).is_err());
+    assert!(check_backend_mode_gate("read_auto", "browser_upload", false, false).is_err());
     assert!(check_backend_mode_gate("read_auto", "fetch_url", false, false).is_err());
     assert!(check_backend_mode_gate("read_auto", "write_file", true, false).is_ok());
     assert!(check_backend_mode_gate("manual", "read_file", false, false).is_err());
@@ -1632,4 +1638,27 @@ fn s2_d4_canonical_tool_classification_is_exhaustive_and_backend_mode_gate_enfor
         ps_exe.to_ascii_lowercase().ends_with(r"\system32\windowspowershell\v1.0\powershell.exe"),
         "Expected absolute System32 PowerShell path, got: {ps_exe}"
     );
+}
+
+#[test]
+fn vague_1a_embeds_gemini_usage_main_and_isolates_profile_prompt_preset_keys() {
+    assert!(
+        EMBED_EXTENSION_FILES
+            .iter()
+            .any(|(name, bytes)| *name == "gemini-usage-main.js" && !bytes.is_empty()),
+        "EMBED_EXTENSION_FILES must include non-empty gemini-usage-main.js"
+    );
+    assert_eq!(normalize_prompt_preset("dev"), "dev");
+    assert_eq!(normalize_prompt_preset("DEV"), "dev");
+    assert_eq!(normalize_prompt_preset("general"), "general");
+    assert_eq!(normalize_prompt_preset("unknown"), "general");
+
+    let k1 = resolve_cdp_profile_key("Google Chrome", &["Profile 1".to_string()], "gemini.google.com:u0");
+    let k2 = resolve_cdp_profile_key("Google Chrome", &["Profile 2".to_string()], "gemini.google.com:u0");
+    assert_ne!(k1, k2);
+    assert!(k1.starts_with("profile:profile_1:"));
+    assert!(k2.starts_with("profile:profile_2:"));
+
+    let k_explicit = resolve_cdp_profile_key("Google Chrome", &["Profile 1".to_string()], "profile:work");
+    assert_eq!(k_explicit, "profile:work");
 }

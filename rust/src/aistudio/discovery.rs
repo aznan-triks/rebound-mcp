@@ -198,7 +198,7 @@ pub(super) async fn probe_http_ws_path(client: &reqwest::Client, port: u16) -> O
     Some(parsed.path().to_string())
 }
 
-pub(super) async fn probe_http_cdp_port(client: &reqwest::Client, port: u16, label: &str) -> Option<CdpEndpoint> {
+pub async fn probe_http_cdp_port(client: &reqwest::Client, port: u16, label: &str) -> Option<CdpEndpoint> {
     let url = loopback_url(port, "/json/version");
     let resp = client
         .get(&url)

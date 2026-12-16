@@ -122,14 +122,19 @@ impl TestServer {
             cmd.arg(arg);
         }
 
+        let cfg_home = home.path.join(".easy-mcp");
+        let _ = fs::create_dir_all(&cfg_home);
         cmd.env_remove("REBOUND_MCP_HOME")
-            .env_remove("EASY_MCP_HOME")
             .env_remove("REBOUND_MCP_DEBUG")
             .env_remove("EASY_MCP_DEBUG")
+            .env("EASY_MCP_HOME", &cfg_home)
             .env("EASY_MCP_TOKEN", &opts.token)
             .env("EASY_MCP_TUNNEL", "none")
             .env("HOME", &home.path)
             .env("USERPROFILE", &home.path)
+            .env("LOCALAPPDATA", &home.path)
+            .env("XDG_DATA_HOME", &home.path)
+            .env("XDG_CONFIG_HOME", &home.path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
