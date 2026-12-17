@@ -1907,6 +1907,10 @@ let dernierFilSig = '', dernierFilTs = 0, dernierFilEl = null, dernierFilCount =
 let nbTours = 0, dernierTourTs = 0, tourCourantEl = null, tourCourantCount = 0;
 const historiqueScene = []; // chronological snapshots for timeline / replay scrubber
 let timelineIdx = -1;
+const multiTimeline = []; // unified chronological snapshots across all Studio Multi tiles
+const MULTI_TIMELINE_MAX = 150;
+let multiTimelineIdx = -1;
+let multiLiveFollow = true;
 let seulementModifies = localStorage.getItem('studio_tree_mod') === '1';
 let suivreDirect = true;
 let nbCmds = 0;
@@ -4815,11 +4819,14 @@ function majBarreTimeline() {
   const btnRecReplay = $('#filmer-replay');
   const archBadge = $('#tl-archive-badge');
   if (!bar) return;
-  const total = historiqueScene.length;
+  const isMulti = vueMultiActive;
+  const list = isMulti ? multiTimeline : historiqueScene;
+  const rawIdx = isMulti ? multiTimelineIdx : timelineIdx;
+  const total = list.length;
   const canScrub = total >= 2;
-  const curIdx = total > 0 ? Math.max(0, Math.min(total - 1, timelineIdx < 0 ? total - 1 : timelineIdx)) : -1;
+  const curIdx = total > 0 ? Math.max(0, Math.min(total - 1, rawIdx < 0 ? total - 1 : rawIdx)) : -1;
   const isLast = total === 0 || curIdx >= total - 1;
-  const inArchive = !!archiveMode;
+  const inArchive = !isMulti && !!archiveMode;
 
   if (rng) {
     rng.max = String(Math.max(0, total - 1));
@@ -4838,7 +4845,7 @@ function majBarreTimeline() {
   if (btnPrev) btnPrev.disabled = !canScrub || curIdx <= 0;
   if (btnNext) btnNext.disabled = !canScrub || curIdx >= total - 1;
   if (selSpeed) selSpeed.disabled = !canScrub;
-  if (btnRecReplay) btnRecReplay.disabled = !canScrub || !!film || vueMultiActive;
+  if (btnRecReplay) btnRecReplay.disabled = !canScrub || !!film;
 
   if (archBadge) {
     archBadge.hidden = !inArchive;
@@ -4859,8 +4866,9 @@ function majBarreTimeline() {
     if (total === 0) {
       info.textContent = t('ui.studio.timeline_idle');
     } else {
-      const snap = historiqueScene[curIdx];
-      info.textContent = `${t('ui.studio.timeline_step', { cur: curIdx + 1, total })}${snap && snap.label ? ` · ${snap.label}` : ''}`;
+      const snap = list[curIdx];
+      const prefix = isMulti && snap && snap.folder ? `[${snap.folder}] ` : '';
+      info.textContent = `${t('ui.studio.timeline_step', { cur: curIdx + 1, total })}${snap && snap.label ? ` · ${prefix}${snap.label}` : ''}`;
     }
   }
   if (btnLive) {
@@ -4889,14 +4897,14 @@ function arreterReplay(majUi = true) {
   if (majUi && (etaitActif || $('#studio-timeline'))) majBarreTimeline();
 }
 
-async function pauseReplay(ms, gen) {
+async function pauseReplay(ms, gen, expectedMulti = false) {
   const speed = Number(tlReplayVitesse) > 0 ? Number(tlReplayVitesse) : 1;
   const end = Date.now() + Math.max(25, Math.round(ms / speed));
   while (Date.now() < end) {
-    if (!tlReplayActif || gen !== tlReplayGen || vueMultiActive) return false;
+    if (!tlReplayActif || gen !== tlReplayGen || vueMultiActive !== expectedMulti) return false;
     await pause(Math.min(40, end - Date.now()));
   }
-  return tlReplayActif && gen === tlReplayGen && !vueMultiActive;
+  return tlReplayActif && gen === tlReplayGen && vueMultiActive === expectedMulti;
 }
 
 async function rejouerCmdAnimee(snap, gen) {
@@ -5087,25 +5095,192 @@ async function rejouerEtapeAnimee(snap, gen) {
   }
 }
 
-async function boucleReplay(gen, startIdx, onFinish = null) {
-  for (let i = startIdx; i < historiqueScene.length; i++) {
-    if (!tlReplayActif || gen !== tlReplayGen || vueMultiActive) return;
-    timelineIdx = i;
-    suivreDirect = false;
-    majBoutonSuivre();
+function effacerFocusTimelineMulti() {
+  for (const refs of multiTileEls.values()) {
+    if (refs && refs.root) refs.root.classList.remove('multi-tl-focus');
+  }
+}
+
+function pousserTimelineMulti(st, snap) {
+  if (!st || !snap) return;
+  const entry = Object.assign({
+    port: st.port,
+    folder: nomDossier(st.dossier),
+    ts: Number(snap.ts) || Date.now(),
+  }, snap);
+  if (multiTimeline.length > 0 && entry.ts < multiTimeline[multiTimeline.length - 1].ts) {
+    let ins = multiTimeline.length;
+    while (ins > 0 && multiTimeline[ins - 1].ts > entry.ts) ins -= 1;
+    multiTimeline.splice(ins, 0, entry);
+    if (!multiLiveFollow && multiTimelineIdx >= ins) multiTimelineIdx += 1;
+  } else {
+    multiTimeline.push(entry);
+  }
+  if (multiTimeline.length > MULTI_TIMELINE_MAX) {
+    multiTimeline.shift();
+    if (multiTimelineIdx > 0) multiTimelineIdx -= 1;
+  }
+  if (multiTimeline.length > 40) {
+    const old = multiTimeline[multiTimeline.length - 41];
+    if (old && old.entree) {
+      old.chemin = old.chemin || old.entree.chemin;
+      old.entree = null;
+    }
+  }
+  if (multiLiveFollow && !tlReplayActif) {
+    multiTimelineIdx = multiTimeline.length - 1;
+  }
+}
+
+function appliquerEtapeTimelineMulti(snap) {
+  if (!snap) return;
+  effacerFocusTimelineMulti();
+  const st = multiStates.get(snap.port);
+  const refs = multiTileEls.get(snap.port);
+  if (!st || !refs || !refs.root.isConnected) return;
+  refs.root.classList.add('multi-tl-focus');
+  if (typeof refs.root.scrollIntoView === 'function') {
+    refs.root.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+  }
+  if (snap.type === 'ecrit' || snap.type === 'lu') {
+    const entree = snap.entree || (snap.chemin ? st.files.get(snap.chemin) : null);
+    if (entree) {
+      rendreCodeTuileMulti(refs, st, { entreeOverride: entree, pourLecture: snap.type === 'lu' });
+    }
+  } else if (snap.type === 'cmd') {
+    if (refs.cmdWrap) {
+      refs.cmdWrap.replaceChildren(
+        Object.assign(document.createElement('span'), { className: 'multi-cmd-prompt', textContent: '$' }),
+        Object.assign(document.createElement('span'), { className: 'multi-cmd-txt', textContent: snap.commande || snap.label || '' }),
+        Object.assign(document.createElement('span'), { className: 'term-badge ' + (snap.ok !== false ? 'ok' : 'ko'), textContent: snap.ok !== false ? 'OK' : 'ERR' })
+      );
+      refs.footSig = '';
+    }
+    if (refs.termBody) refs.termBody.scrollTop = refs.termBody.scrollHeight;
+    pulseElement(refs.foot, snap.ok !== false ? 'term-ok' : 'term-ko', 660);
+  } else if (snap.type === 'ext' && snap.capture && refs.apercuCapWrap && refs.apercuCapImg) {
+    const capUrl = `/api/scene-capture?name=${encodeURIComponent(snap.capture)}&port=${encodeURIComponent(st.port)}`;
+    refs.apercuCapWrap.hidden = false;
+    refs.apercuCapImg.src = capUrl;
+    if (refs.apercuEmpty) refs.apercuEmpty.hidden = true;
+    if (refs.apercuFrame) refs.apercuFrame.hidden = true;
+  }
+}
+
+function revenirDirectMulti() {
+  arreterReplay(false);
+  multiLiveFollow = true;
+  multiTimelineIdx = multiTimeline.length - 1;
+  effacerFocusTimelineMulti();
+  for (const st of multiStates.values()) {
+    st.dirtyCode = true;
+    st.dirtyTabs = true;
+    st.dirtyTerm = true;
+    st.footSig = '';
+    majTuileMulti(st, true);
+  }
+  majBarreTimeline();
+}
+
+function allerTimelineMulti(idx, opts = {}) {
+  if (!multiTimeline.length) return;
+  if (!opts.depuisReplay && tlReplayActif) arreterReplay(false);
+  const clamped = Math.max(0, Math.min(multiTimeline.length - 1, idx));
+  multiTimelineIdx = clamped;
+  const isLast = clamped === multiTimeline.length - 1;
+  multiLiveFollow = isLast && !tlReplayActif;
+  if (multiLiveFollow && !opts.depuisReplay) {
+    effacerFocusTimelineMulti();
+    for (const st of multiStates.values()) {
+      st.dirtyCode = true;
+      st.dirtyTabs = true;
+      majTuileMulti(st, true);
+    }
     majBarreTimeline();
-    await rejouerEtapeAnimee(historiqueScene[i], gen);
-    if (!tlReplayActif || gen !== tlReplayGen || vueMultiActive) return;
-    if (i < historiqueScene.length - 1) {
-      const ok = await pauseReplay(320, gen);
+    return;
+  }
+  appliquerEtapeTimelineMulti(multiTimeline[clamped]);
+  majBarreTimeline();
+}
+
+async function rejouerEtapeMultiAnimee(snap, gen) {
+  const estAnnule = () => !tlReplayActif || gen !== tlReplayGen || !vueMultiActive;
+  if (!snap || estAnnule()) return;
+  appliquerEtapeTimelineMulti(snap);
+  const st = multiStates.get(snap.port);
+  const refs = multiTileEls.get(snap.port);
+  if (!st || !refs || !refs.root.isConnected || !ANIME || vitesseStudio === 0) return;
+  const vite = Number(tlReplayVitesse) >= 4;
+  if (snap.type === 'ecrit') {
+    const entree = snap.entree || (snap.chemin ? st.files.get(snap.chemin) : null);
+    if (entree) {
+      const nomCourt = (entree.chemin || '').split('/').pop();
+      const lbl = !entree.existe ? t('ui.studio.cursor_delete', { file: nomCourt })
+        : entree.etat === 'n' ? t('ui.studio.cursor_create', { file: nomCourt })
+        : t('ui.studio.cursor_edit', { file: nomCourt });
+      await deplacerCurseurTuile(refs, st, refs.edTitle || refs.code, lbl, { mode: 'edit', vite, ratioX: 0.35 });
+      if (estAnnule()) return;
+      if (Array.isArray(entree.ops) && entree.ops.length && !vite) {
+        await animerCodeTuileMulti(refs, st, entree, false);
+      } else {
+        rendreCodeTuileMulti(refs, st, { entreeOverride: entree });
+      }
+      if (!estAnnule() && (entree.plus || entree.moins)) {
+        setCurseurTuileMode(refs, 'edit', `+${entree.plus}/-${entree.moins}`, 'diff');
+      }
+    }
+  } else if (snap.type === 'lu') {
+    const entree = snap.entree || (snap.chemin ? st.files.get(snap.chemin) : null);
+    const nomCourt = (snap.chemin || snap.label || '').split('/').pop();
+    const lbl = t('ui.studio.cursor_read', { file: nomCourt });
+    await deplacerCurseurTuile(refs, st, refs.code || refs.direct, lbl, { mode: 'read', vite, ratioX: 0.3 });
+    if (!estAnnule() && entree) {
+      rendreCodeTuileMulti(refs, st, { entreeOverride: entree, pourLecture: true });
+    }
+  } else if (snap.type === 'cmd') {
+    const target = (refs.termPane && refs.termPane.offsetHeight > 0) ? refs.termBody : refs.foot;
+    await deplacerCurseurTuile(refs, st, target, `${t('ui.studio.cursor_cmd')} · ${(snap.commande || '').slice(0, 24)}`, { mode: 'cmd', vite, ratioX: 0.25 });
+    if (!estAnnule()) setCurseurTuileMode(refs, 'cmd', snap.ok !== false ? '✓' : '✗', snap.ok !== false ? 'ok' : 'ko');
+  }
+}
+
+async function boucleReplay(gen, startIdx, onFinish = null, isMulti = false) {
+  const list = isMulti ? multiTimeline : historiqueScene;
+  for (let i = startIdx; i < list.length; i++) {
+    if (!tlReplayActif || gen !== tlReplayGen || vueMultiActive !== isMulti) return;
+    if (isMulti) {
+      multiTimelineIdx = i;
+      multiLiveFollow = false;
+      majBarreTimeline();
+      await rejouerEtapeMultiAnimee(list[i], gen);
+    } else {
+      timelineIdx = i;
+      suivreDirect = false;
+      majBoutonSuivre();
+      majBarreTimeline();
+      await rejouerEtapeAnimee(list[i], gen);
+    }
+    if (!tlReplayActif || gen !== tlReplayGen || vueMultiActive !== isMulti) return;
+    if (i < list.length - 1) {
+      const ok = await pauseReplay(320, gen, isMulti);
       if (!ok) return;
     }
   }
-  if (gen === tlReplayGen && tlReplayActif) {
+  if (gen === tlReplayGen && tlReplayActif && vueMultiActive === isMulti) {
     tlReplayActif = false;
-    timelineIdx = historiqueScene.length - 1;
-    suivreDirect = !archiveMode;
-    majBoutonSuivre();
+    if (isMulti) {
+      multiTimelineIdx = multiTimeline.length - 1;
+      multiLiveFollow = true;
+      effacerFocusTimelineMulti();
+      for (const st of multiStates.values()) {
+        st.dirtyCode = true;
+        majTuileMulti(st, true);
+      }
+    } else {
+      timelineIdx = historiqueScene.length - 1;
+      suivreDirect = !archiveMode;
+      majBoutonSuivre();
+    }
     majBarreTimeline();
     if (typeof onFinish === 'function') {
       await onFinish();
@@ -5114,18 +5289,26 @@ async function boucleReplay(gen, startIdx, onFinish = null) {
 }
 
 function demarrerReplay(opts = {}) {
-  if (historiqueScene.length < 2 || vueMultiActive) return;
+  const isMulti = vueMultiActive;
+  const list = isMulti ? multiTimeline : historiqueScene;
+  if (list.length < 2) return;
+  const curIdx = isMulti ? multiTimelineIdx : timelineIdx;
   const startIdx = Number.isInteger(opts.startIdx)
-    ? Math.max(0, Math.min(historiqueScene.length - 1, opts.startIdx))
-    : ((timelineIdx < 0 || timelineIdx >= historiqueScene.length - 1) ? 0 : timelineIdx);
+    ? Math.max(0, Math.min(list.length - 1, opts.startIdx))
+    : ((curIdx < 0 || curIdx >= list.length - 1) ? 0 : curIdx);
   tlReplayGen += 1;
   const gen = tlReplayGen;
   tlReplayActif = true;
-  timelineIdx = startIdx;
-  suivreDirect = false;
-  majBoutonSuivre();
+  if (isMulti) {
+    multiTimelineIdx = startIdx;
+    multiLiveFollow = false;
+  } else {
+    timelineIdx = startIdx;
+    suivreDirect = false;
+    majBoutonSuivre();
+  }
   majBarreTimeline();
-  boucleReplay(gen, startIdx, opts.onFinish || null).catch(() => {
+  boucleReplay(gen, startIdx, opts.onFinish || null, isMulti).catch(() => {
     if (gen === tlReplayGen) arreterReplay(true);
   });
 }
@@ -5148,6 +5331,10 @@ function pousserTimeline(snap) {
   majBarreTimeline();
 }
 function allerTimeline(idx, opts = {}) {
+  if (vueMultiActive) {
+    allerTimelineMulti(idx, opts);
+    return;
+  }
   if (!historiqueScene.length) return;
   if (!opts.depuisReplay && tlReplayActif) arreterReplay(false);
   const clamped = Math.max(0, Math.min(historiqueScene.length - 1, idx));
@@ -5169,9 +5356,20 @@ if ($('#tl-speed')) $('#tl-speed').addEventListener('change', ev => {
   tlReplayVitesse = Number(ev.target.value) || 1;
 });
 if ($('#tl-range')) $('#tl-range').addEventListener('input', ev => allerTimeline(Number(ev.target.value)));
-if ($('#tl-prev')) $('#tl-prev').addEventListener('click', () => allerTimeline((timelineIdx < 0 ? historiqueScene.length - 1 : timelineIdx) - 1));
-if ($('#tl-next')) $('#tl-next').addEventListener('click', () => allerTimeline((timelineIdx < 0 ? 0 : timelineIdx) + 1));
+if ($('#tl-prev')) $('#tl-prev').addEventListener('click', () => {
+  const list = vueMultiActive ? multiTimeline : historiqueScene;
+  const cur = vueMultiActive ? multiTimelineIdx : timelineIdx;
+  allerTimeline((cur < 0 ? list.length - 1 : cur) - 1);
+});
+if ($('#tl-next')) $('#tl-next').addEventListener('click', () => {
+  const cur = vueMultiActive ? multiTimelineIdx : timelineIdx;
+  allerTimeline((cur < 0 ? 0 : cur) + 1);
+});
 if ($('#tl-live')) $('#tl-live').addEventListener('click', () => {
+  if (vueMultiActive) {
+    revenirDirectMulti();
+    return;
+  }
   if (archiveMode) {
     quitterModeArchive();
     return;
@@ -5469,8 +5667,10 @@ $('#filmer-replay')?.addEventListener('click', ev => {
   pop.hidden = ouvert;
   $('#filmer-replay').setAttribute('aria-expanded', String(!ouvert));
   if (!ouvert) {
-    const total = historiqueScene.length;
-    const cur = total > 0 ? Math.max(0, Math.min(total - 1, timelineIdx < 0 ? total - 1 : timelineIdx)) + 1 : 1;
+    const list = vueMultiActive ? multiTimeline : historiqueScene;
+    const rawIdx = vueMultiActive ? multiTimelineIdx : timelineIdx;
+    const total = list.length;
+    const cur = total > 0 ? Math.max(0, Math.min(total - 1, rawIdx < 0 ? total - 1 : rawIdx)) + 1 : 1;
     const lbl = $('#replay-rec-cur-lbl');
     if (lbl) lbl.textContent = t('ui.studio.rec_replay_from_current', { cur, total });
     const spd = $('#replay-rec-speed');
@@ -5482,10 +5682,12 @@ $('#replay-rec-fermer')?.addEventListener('click', () => {
   $('#filmer-replay')?.setAttribute('aria-expanded', 'false');
 });
 $('#filmer-replay-go')?.addEventListener('click', () => {
+  const list = vueMultiActive ? multiTimeline : historiqueScene;
+  const rawIdx = vueMultiActive ? multiTimelineIdx : timelineIdx;
   const rangeVal = document.querySelector('input[name="replay-rec-range"]:checked')?.value || 'start';
   const speedVal = Number($('#replay-rec-speed')?.value) || 1;
   const startIdx = rangeVal === 'current'
-    ? Math.max(0, Math.min(historiqueScene.length - 1, timelineIdx < 0 ? 0 : timelineIdx))
+    ? Math.max(0, Math.min(list.length - 1, rawIdx < 0 ? 0 : rawIdx))
     : 0;
   if ($('#replay-rec-pop')) $('#replay-rec-pop').hidden = true;
   $('#filmer-replay')?.setAttribute('aria-expanded', 'false');
@@ -6909,10 +7111,12 @@ function majVueMultiUI(forceRender = false) {
       if (grid) grid.classList.remove('multi-zoomed');
     }
     fermerPlansTuilesMulti(0);
+    effacerFocusTimelineMulti();
     for (const [p, refs] of multiTileEls.entries()) cacherCurseurTuile(refs, multiStates.get(p));
     majStatutLive(false, [], '');
     majPlanStudio(dernierMcp ? dernierMcp.plan : null);
   }
+  if (changed && typeof majBarreTimeline === 'function') majBarreTimeline();
   if (typeof majTiroirSeance === 'function') majTiroirSeance();
   if (typeof majModeIdeUI === 'function') majModeIdeUI();
   if (typeof syncFluxMultiSSE === 'function') syncFluxMultiSSE();
@@ -7103,6 +7307,17 @@ function ingererSceneMulti(st, s) {
       st.feed.unshift({ ico: '📖', txt: (e.chemin.split('/').pop() || e.chemin) + plage, meta: e.outil || 'read', chemin: e.chemin });
       if (st.feed.length > MULTI_FEED_MAX) st.feed.pop();
       st.dirtyFeed = true;
+      const evTs = (e.ts && Number.isFinite(Date.parse(e.ts))) ? Date.parse(e.ts) : Date.now();
+      pousserTimelineMulti(st, {
+        type: 'lu',
+        ts: evTs,
+        chemin: e.chemin,
+        entree: entree ? Object.assign({}, entree) : null,
+        debut: e.debut || 0,
+        fin: e.fin || 0,
+        outil: e.outil || 'read_file',
+        label: (e.chemin.split('/').pop() || e.chemin) + plage,
+      });
     } else if (e.type === 'ecrit') {
       const entree = construireEntreeEcrit(e);
       st.files.delete(e.chemin);
@@ -7136,6 +7351,16 @@ function ingererSceneMulti(st, s) {
       st.feed.unshift({ ico: e.existe ? (entree.etat === 'n' ? '✨' : '✏️') : '🗑️', txt: e.chemin.split('/').pop() || e.chemin, meta, chemin: e.chemin });
       if (st.feed.length > MULTI_FEED_MAX) st.feed.pop();
       st.dirtyFeed = true;
+      const evTs = (e.ts && Number.isFinite(Date.parse(e.ts))) ? Date.parse(e.ts) : Date.now();
+      pousserTimelineMulti(st, {
+        type: 'ecrit',
+        ts: evTs,
+        chemin: e.chemin,
+        entree: Object.assign({}, entree),
+        existe: e.existe,
+        outil: e.outil || 'edit',
+        label: e.chemin.split('/').pop() || e.chemin,
+      });
       touched = true;
     } else if (e.type === 'cmd') {
       st.cmdCount++;
@@ -7153,6 +7378,15 @@ function ingererSceneMulti(st, s) {
       st.feed.unshift({ ico: '⌨️', txt: e.commande || 'cmd', meta: e.ok ? 'OK' : 'ERR', chemin: '' });
       if (st.feed.length > MULTI_FEED_MAX) st.feed.pop();
       st.dirtyFeed = true;
+      const evTs = (e.ts && Number.isFinite(Date.parse(e.ts))) ? Date.parse(e.ts) : Date.now();
+      pousserTimelineMulti(st, {
+        type: 'cmd',
+        ts: evTs,
+        commande: e.commande || '',
+        ok: !!e.ok,
+        sortie: (e.sortie || '').replace(/\s+$/, ''),
+        label: e.commande || 'cmd',
+      });
       touched = true;
     } else if (e.type === 'ext' || e.type === 'web' || e.type === 'meta') {
       const ico = e.type === 'ext' ? '🖥' : e.type === 'web' ? '🌐' : '✦';
@@ -7164,6 +7398,18 @@ function ingererSceneMulti(st, s) {
         st.apercuCapture = { name: e.capture, dims: e.dims || '', url: e.url || '', label: txt };
         st.apercuDirty = true;
       }
+      const evTs = (e.ts && Number.isFinite(Date.parse(e.ts))) ? Date.parse(e.ts) : Date.now();
+      pousserTimelineMulti(st, {
+        type: e.type,
+        ts: evTs,
+        cible: txt,
+        url: e.url || '',
+        zone: e.zone || '',
+        capture: e.capture || '',
+        dims: e.dims || '',
+        ok: e.ok !== false,
+        label: txt,
+      });
       touched = true;
     }
   }
@@ -7179,7 +7425,7 @@ function ingererSceneMulti(st, s) {
   }
   if (touched && wasSeen) {
     st.lastEventTs = Date.now();
-    if (vueMultiActive && ongletActuel === 'studio' && ANIME && vitesseStudio !== 0) {
+    if (vueMultiActive && ongletActuel === 'studio' && ANIME && vitesseStudio !== 0 && multiLiveFollow && !tlReplayActif) {
       for (const e of evs.slice(-12)) {
         if (e.type === 'lu' || e.type === 'ecrit' || e.type === 'cmd' || e.type === 'ext' || e.type === 'web' || e.type === 'meta') {
           st.animQueue.push(e);
@@ -7188,6 +7434,7 @@ function ingererSceneMulti(st, s) {
       if (st.animQueue.length > 16) st.animQueue.splice(0, st.animQueue.length - 16);
     }
   }
+  if (touched && vueMultiActive && typeof majBarreTimeline === 'function') majBarreTimeline();
   return touched;
 }
 
@@ -8610,7 +8857,9 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
   const differeLecture = !!(opts && opts.differeLecture);
   const pourLecture = !!(opts && (opts.pourLecture || opts.differeLecture));
   const code = refs.code;
-  const info = st.selectedFile ? st.files.get(st.selectedFile) : null;
+  const info = (opts && opts.entreeOverride)
+    ? opts.entreeOverride
+    : (st.selectedFile ? st.files.get(st.selectedFile) : null);
   if (refs.bDiff) refs.bDiff.setAttribute('aria-pressed', String(st.editorMode !== 'code'));
   if (refs.bCode) refs.bCode.setAttribute('aria-pressed', String(st.editorMode === 'code'));
   if (refs.bFollow) {
@@ -9070,8 +9319,8 @@ function majTuileMulti(st, forceAll = false, fromAnim = false) {
     }));
   }
 
-  // Code / diff preview (skip clobbering while tile is mid-animation or has queued events about to animate)
-  if ((st.dirtyCode || forceAll) && !st.animating && st.animQueue.length === 0) {
+  // Code / diff preview (skip clobbering while tile is mid-animation, queued, or inspecting a past Multi timeline step)
+  if ((st.dirtyCode || forceAll) && !st.animating && st.animQueue.length === 0 && (multiLiveFollow || forceAll || fromAnim)) {
     st.dirtyCode = false;
     rendreCodeTuileMulti(refs, st);
   } else if (!st.animating) {

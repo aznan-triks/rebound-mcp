@@ -3279,32 +3279,263 @@ function freePort() {
           !acSrc.includes("source: 'gemini_7d', detail"),
         JSON.stringify({ weeklyQuotaEval, fiveHourQuotaEval, claudeWeeklyEn, claudeWeeklyFr, claudeWeeklyNear, claudeSessionStillMatches })
       );
-      // 72. Auto-Continue Draft↔Check anti-flicker, busyFallback escalation for non-typing draft, hardened hasComposerAttachment & custom folder icon prominence
+      // 72. Auto-Continue Draft↔Check anti-flicker, strict user draft protection (never hijack/merge even after idle/busyFallbackMs) & custom folder icon prominence
       const busyGt72 = { connectedServers: 1, runningJobs: 1, activeCalls: 0 };
       const stDraftEarly72 = AC.classifyTurnState(
         { isGenerating: false, hasUserDraft: true, isTypingDraft: false, lastTurnText: 'Job running, check back in 30s. [REBOUND_WAIT:30s]', groundTruth: busyGt72 },
         { consecutiveCount: 0, maxConsecutive: 8, mcpBusyElapsedMs: 4000, mcpBusyFallbackMs: 18000 }
       );
-      const stDraftEscalated72 = AC.classifyTurnState(
+      const stDraftIdleLater72 = AC.classifyTurnState(
         { isGenerating: false, hasUserDraft: true, isTypingDraft: false, lastTurnText: 'Job running, check back in 30s. [REBOUND_WAIT:30s]', groundTruth: busyGt72 },
         { consecutiveCount: 0, maxConsecutive: 8, mcpBusyElapsedMs: 22000, mcpBusyFallbackMs: 18000 }
+      );
+      const stDraftNoBusy72 = AC.classifyTurnState(
+        { isGenerating: false, hasUserDraft: true, isTypingDraft: false, lastTurnText: 'Step 1 done. Continuing to step 2.' },
+        { consecutiveCount: 0, maxConsecutive: 8 }
       );
       const stTypingStillWaits72 = AC.classifyTurnState(
         { isGenerating: false, hasUserDraft: true, isTypingDraft: true, lastTurnText: 'Job running, check back in 30s. [REBOUND_WAIT:30s]', groundTruth: busyGt72 },
         { consecutiveCount: 0, maxConsecutive: 8, mcpBusyElapsedMs: 25000, mcpBusyFallbackMs: 18000 }
       );
       ok(
-        'Auto-Continue eliminates Draft/Check flicker, escalates idle draft after busyFallbackMs & highlights custom folder icons',
+        'Auto-Continue eliminates Draft/Check flicker, never hijacks idle user drafts (even past busyFallbackMs) & highlights custom folder icons',
         stDraftEarly72.state === 'composer_draft' &&
-          stDraftEscalated72.action === 'send_prompt' &&
-          Number(stDraftEscalated72.delaySec || 0) >= 20 &&
+          stDraftIdleLater72.state === 'composer_draft' &&
+          stDraftIdleLater72.action === 'wait' &&
+          stDraftNoBusy72.state === 'composer_draft' &&
+          stDraftNoBusy72.action === 'wait' &&
           stTypingStillWaits72.state === 'composer_draft' &&
           acSrc.includes("state.status !== 'mcp_busy' && state.status !== 'composer_draft' && state.status !== 'composer_attachment'") &&
           acSrc.includes('.pill-ico.custom') &&
           acSrc.includes('function getPillProjectsMeta(') &&
           contentSrc.includes('.pill-ico.custom') &&
           contentSrc.includes('function isCustomProjectIcon('),
-        JSON.stringify({ stDraftEarly72, stDraftEscalated72, stTypingStillWaits72 })
+        JSON.stringify({ stDraftEarly72, stDraftIdleLater72, stDraftNoBusy72, stTypingStillWaits72 })
+      );
+
+      // 73. submitPrompt refuses unsent user drafts under allowStaleOnly and aborts send on composer text mismatch (prevents duplicated concatenated prompts)
+      const prevDoc73 = global.document;
+      const prevWin73 = global.window;
+      const prevEv73 = global.Event;
+      const prevInEv73 = global.InputEvent;
+      let test73Ok = false;
+      let test73Info = {};
+      try {
+        global.Event = class FakeEvent73 { constructor(t, o) { this.type = t; Object.assign(this, o); } };
+        global.InputEvent = class FakeInputEvent73 extends global.Event {};
+        global.window = { innerWidth: 1280, innerHeight: 800 };
+        const mkEl73 = (tag, opts = {}) => ({
+          tagName: tag.toUpperCase(),
+          isConnected: true,
+          disabled: false,
+          isContentEditable: Boolean(opts.editable),
+          className: opts.className || '',
+          textContent: opts.text || '',
+          innerText: opts.text || '',
+          attrs: Object.assign({}, opts.attrs || {}),
+          parentElement: opts.parent || null,
+          classList: { contains: () => false },
+          getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+          getBoundingClientRect: () => ({ left: 10, top: 10, width: 120, height: 32 }),
+          getClientRects: () => [{ left: 10, top: 10, width: 120, height: 32 }],
+          closest: () => null,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          focus() {},
+          dispatchEvent() { return true; },
+          replaceChildren() {
+            if (!opts.stickyPrefix) {
+              this.textContent = '';
+              this.innerText = '';
+            }
+          },
+          appendChild(ch) {
+            this.textContent = (this.textContent ? this.textContent + '\n' : '') + (ch.textContent || '');
+            this.innerText = this.textContent;
+          },
+          click() { if (opts.onClick) opts.onClick(); },
+        });
+        const gemini73 = AC.getAdapterForHost('gemini.google.com');
+        // Case A: unsent user draft in composer -> allowStaleOnly blocks send without touching composer
+        let clicksA = 0;
+        const compA = mkEl73('div', { editable: true, className: 'ql-editor', text: 'Mon brouillon important', attrs: { contenteditable: 'true', role: 'textbox' } });
+        const sendA = mkEl73('button', { className: 'send-button', attrs: { 'aria-label': 'Send message' }, onClick: () => { clicksA += 1; } });
+        const docA = {
+          hidden: false,
+          createElement: tag => mkEl73(tag),
+          querySelectorAll: sel => (sel.includes('.ql-editor') ? [compA] : sel.includes('button.send-button') ? [sendA] : []),
+        };
+        global.document = docA;
+        const resA = await gemini73.submitPrompt(docA, 'Continue (relance auto #1)', { allowNonEmpty: true, allowStaleOnly: true, lastSubmittedPrompt: '' });
+
+        // Case B: stale auto-continue text left in composer where DOM refuses to clear -> pre-send mismatch guard aborts click
+        let clicksB = 0;
+        const compB = mkEl73('div', { editable: true, stickyPrefix: true, className: 'ql-editor', text: 'Continue (relance auto #1)', attrs: { contenteditable: 'true', role: 'textbox' } });
+        const sendB = mkEl73('button', { className: 'send-button', attrs: { 'aria-label': 'Send message' }, onClick: () => { clicksB += 1; } });
+        const docB = {
+          hidden: false,
+          createElement: tag => mkEl73(tag),
+          querySelectorAll: sel => (sel.includes('.ql-editor') ? [compB] : sel.includes('button.send-button') ? [sendB] : []),
+        };
+        global.document = docB;
+        const resB = await gemini73.submitPrompt(docB, 'Continue (relance auto #2)', { allowNonEmpty: true, allowStaleOnly: true, lastSubmittedPrompt: 'Continue (relance auto #1)' });
+
+        test73Info = { resA, clicksA, compAText: compA.textContent, resB, clicksB };
+        test73Ok = Boolean(
+          resA && resA.ok === false && resA.hasUserDraft === true && clicksA === 0 && compA.textContent === 'Mon brouillon important' &&
+          resB && resB.ok === false && /mismatch/i.test(String(resB.reason || '')) && clicksB === 0 &&
+          !acSrc.includes('mergePromptWithComposerDraft(basePrompt, rawComposerDraft')
+        );
+      } finally {
+        if (prevDoc73 === undefined) delete global.document; else global.document = prevDoc73;
+        if (prevWin73 === undefined) delete global.window; else global.window = prevWin73;
+        if (prevEv73 === undefined) delete global.Event; else global.Event = prevEv73;
+        if (prevInEv73 === undefined) delete global.InputEvent; else global.InputEvent = prevInEv73;
+      }
+      ok(
+        'Auto-Continue never merges user drafts into automated sends and aborts submitPrompt on composer text mismatch',
+        test73Ok,
+        JSON.stringify(test73Info)
+      );
+
+      // 74. Strict 90%+ auto wrap-up enforcement (overrides buttons/customPrompt/code-fence, stops after 1 wrap-up turn, hard-stops at >=98% or model downgrade, syncs across tabs)
+      const q92Snap = {
+        isGenerating: false,
+        hasContinueButton: true,
+        hasConfirmButton: true,
+        lastTurnText: '\u00c9tape 3 termin\u00e9e.\n```js\nconst unfinished = 1;',
+        usageQuota: { pct: 92, source: 'gemini_5h', detail: '5h=92% (7d=10%)' },
+        contextPct: 92,
+      };
+      const stWrapOverridesBtn = AC.classifyTurnState(
+        q92Snap,
+        { consecutiveCount: 1, maxConsecutive: 8, autoWrapUpEnabled: true, autoWrapUpPct: 90, sessionWrapUpSent: false }
+      );
+      const stWrapStopsNextTurn = AC.classifyTurnState(
+        { isGenerating: false, lastTurnText: 'Checkpoint sauvegard\u00e9, je continue si tu veux.', usageQuota: { pct: 93, source: 'gemini_5h' }, contextPct: 93 },
+        { consecutiveCount: 2, maxConsecutive: 8, autoWrapUpEnabled: true, autoWrapUpPct: 90, sessionWrapUpSent: true }
+      );
+      const stExhausted99 = AC.classifyTurnState(
+        { isGenerating: false, lastTurnText: '\u00c9tape suivante en cours.', usageQuota: { pct: 99, source: 'gemini_5h' }, contextPct: 99 },
+        { consecutiveCount: 1, maxConsecutive: 8, autoWrapUpEnabled: true, autoWrapUpPct: 90, sessionWrapUpSent: false }
+      );
+      const stDowngradeBanner = AC.classifyTurnState(
+        {
+          isGenerating: false,
+          lastTurnText: '\u00c9tape 1 termin\u00e9e.',
+          modelDowngrade: AC.parseModelDowngradeBanner("You've reached your limit. Switching you to Gemini Flash to continue."),
+        },
+        { consecutiveCount: 1, maxConsecutive: 8, autoWrapUpEnabled: true, autoWrapUpPct: 90 }
+      );
+      const promptWrapOverCustomAndFence = AC.buildContinuationPrompt(
+        q92Snap,
+        { maxConsecutive: 8, autoWrapUpEnabled: true, autoWrapUpPct: 90, customPrompt: 'My custom continue prompt' },
+        2
+      );
+      const ratioOver100 = AC.parseGeminiUsageResponse(
+        `)]}'\n\n99\n${JSON.stringify([['wrb.fr', 'jSf9Qc', JSON.stringify([null, [[0, 1.05, 1, [[1797400000]]]]]), null, null, null, 'generic']])}`
+      );
+      ok(
+        'Auto wrap-up 90%+ overrides continue/confirm/customPrompt/unclosed fence, stops after 1 wrap-up turn, hard-stops at >=98% or model downgrade, and parses >100% ratios',
+        stWrapOverridesBtn.state === 'needs_wrap_up' &&
+          stWrapOverridesBtn.action === 'send_prompt' &&
+          stWrapOverridesBtn.isWrapUp === true &&
+          stWrapStopsNextTurn.state === 'wrap_up_done' &&
+          stWrapStopsNextTurn.action === 'stop' &&
+          stExhausted99.state === 'quota_exhausted' &&
+          stExhausted99.action === 'stop' &&
+          stDowngradeBanner.state === 'model_downgraded' &&
+          stDowngradeBanner.action === 'stop' &&
+          /Cl\u00f4ture auto de session.*quota Gemini 5h 92% >= 90%/i.test(promptWrapOverCustomAndFence) &&
+          !promptWrapOverCustomAndFence.includes('My custom continue prompt') &&
+          Boolean(ratioOver100 && ratioOver100.pct5h === 105) &&
+          acSrc.includes('state.sessionWrapUpSent = true') &&
+          acSrc.includes('pollGeminiUsage(false)') &&
+          acSrc.includes("window.addEventListener('storage', onWindowStorage)"),
+        JSON.stringify({ stWrapOverridesBtn, stWrapStopsNextTurn, stExhausted99, stDowngradeBanner, promptWrapOverCustomAndFence, ratioOver100 })
+      );
+
+      // 75. Protocol tags rendered inside DOM <code>/<pre> or mentioned in prose ("sans [REBOUND_DONE]") never trigger false Done
+      const proseSansDone = 'Verrou sessionWrapUpSent : stoppe m\u00eame sans [REBOUND_DONE].\nEnvoie continue pour que j\'applique le correctif et publie.';
+      const domCodeEl = {
+        tagName: 'CODE',
+        textContent: '[REBOUND_DONE]',
+        replaceWith(txt) { this._replaced = txt; this.textContent = txt; },
+      };
+      const fakeDomTurn = {
+        tagName: 'DIV',
+        _code: domCodeEl,
+        cloneNode() {
+          const codeClone = {
+            tagName: 'CODE',
+            textContent: '[REBOUND_DONE]',
+            replaceWith(txt) { this.textContent = txt; },
+          };
+          return {
+            querySelectorAll(sel) {
+              if (sel === 'code') return [codeClone];
+              return [];
+            },
+            get textContent() {
+              return `Verrou sessionWrapUpSent : stoppe m\u00eame sans ${codeClone.textContent}.\nEnvoie continue pour la suite.`;
+            },
+          };
+        },
+      };
+      const gem75 = AC.getAdapterForHost('gemini.google.com');
+      const extractedDom75 = gem75 ? gem75.extractTurnText(fakeDomTurn) : '';
+      const stProseSans75 = AC.classifyTurnState(
+        { isGenerating: false, lastTurnText: proseSansDone },
+        { consecutiveCount: 0, maxConsecutive: 8 }
+      );
+      const stDomCode75 = AC.classifyTurnState(
+        { isGenerating: false, lastTurnText: extractedDom75 },
+        { consecutiveCount: 0, maxConsecutive: 8 }
+      );
+      const stRealDone75 = AC.classifyTurnState(
+        { isGenerating: false, lastTurnText: 'Tout est v\u00e9rifi\u00e9 et publi\u00e9.\n[REBOUND_DONE]' },
+        { consecutiveCount: 0, maxConsecutive: 8 }
+      );
+      ok(
+        'DOM <code>/<pre> protocol tags and prose meta-mentions ("sans [REBOUND_DONE]") never cause false Done while real [REBOUND_DONE] still stops',
+        extractedDom75.includes('`[REBOUND_DONE]`') &&
+          AC.hasExplicitDoneTag(proseSansDone) === false &&
+          AC.hasExplicitDoneTag(extractedDom75) === false &&
+          AC.hasExplicitDoneTag('Tout est fini.\n[REBOUND_DONE]') === true &&
+          stProseSans75.action === 'send_prompt' &&
+          stDomCode75.action === 'send_prompt' &&
+          stRealDone75.state === 'done' &&
+          stRealDone75.action === 'stop',
+        JSON.stringify({ extractedDom75, stProseSans75, stDomCode75, stRealDone75 })
+      );
+
+      // 76. React/Base UI Gemini Web: empty composer placeholder never triggers Draft, bullet/chrome MCP connecting lines stay mcp_connecting, and duplicate-send guard is wired
+      const phComp76 = {
+        tagName: 'DIV',
+        innerText: 'Ask Gemini',
+        textContent: 'Ask Gemini',
+        getAttribute(k) { return k === 'aria-placeholder' ? 'Ask Gemini' : null; },
+      };
+      const realComp76 = {
+        tagName: 'DIV',
+        innerText: 'Fix the bug',
+        textContent: 'Fix the bug',
+        getAttribute(k) { return k === 'aria-placeholder' ? 'Ask Gemini' : null; },
+      };
+      ok(
+        'Gemini React UI ignores empty-composer placeholders in getEditableText, detects bullet/Answer-now MCP connecting turns, and guards duplicate sends',
+        AC.getEditableText(phComp76) === '' &&
+          AC.getEditableText(realComp76) === 'Fix the bug' &&
+          AC.isMcpConnectingText('\u2022\u2022\u2022 Connecting to Rebound Mcp/projets\nAnswer now') === true &&
+          AC.isMcpConnectingText('Gemini\nConnecting to Rebound Mcp/projets') === true &&
+          AC.isMcpConnectingText('Connecting to Rebound Mcp/projets\nAll done now.') === false &&
+          acSrc.includes('Waiting for model response (prompt already sent)...') &&
+          acSrc.includes('[aria-label^="You (turn"]'),
+        JSON.stringify({
+          ph: AC.getEditableText(phComp76),
+          real: AC.getEditableText(realComp76),
+          conn1: AC.isMcpConnectingText('\u2022\u2022\u2022 Connecting to Rebound Mcp/projets\nAnswer now'),
+        })
       );
     }
   }
