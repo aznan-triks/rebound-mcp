@@ -502,30 +502,6 @@ fn check_backend_mode_gate(
     Ok(())
 }
 
-/// Resolves the OS default Downloads directory for CDP `Browser.setDownloadBehavior`
-/// so multi-file downloads are automatically allowed without blocking browser prompts.
-fn default_downloads_dir() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(profile) = std::env::var("USERPROFILE") {
-            let p = PathBuf::from(profile).join("Downloads");
-            if p.is_dir() {
-                return p.to_string_lossy().to_string();
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            let p = PathBuf::from(home).join("Downloads");
-            if p.is_dir() {
-                return p.to_string_lossy().to_string();
-            }
-        }
-    }
-    std::env::temp_dir().to_string_lossy().to_string()
-}
-
 fn loopback_url(port: u16, path: &str) -> String {
     format!("{LOOPBACK_SCHEME}://{LOOPBACK_HOST}:{port}{path}")
 }
@@ -4127,21 +4103,10 @@ async fn run_cdp_bridge_loop(
         }
     }
 
-    // Always enable live discovery of new or navigated AI Studio / Gemini Web tabs so multiple concurrent tabs attach automatically,
-    // and allow automatic multi-file downloads at browser level so downloads never stall on Chromium's confirmation prompt.
+    // Always enable live discovery of new or navigated AI Studio / Gemini Web tabs so multiple concurrent tabs attach automatically.
+    // Note: intentionally do NOT send `Browser.setDownloadBehavior` here — overriding it at browser level hijacks
+    // Brave/Chrome's native download manager, disables "Ask where to save each file", and prevents opening downloads.
     {
-        let dl_id = next_id();
-        let _ = ws_tx
-            .send_text(&json!({
-                "id": dl_id,
-                "method": "Browser.setDownloadBehavior",
-                "params": {
-                    "behavior": "allow",
-                    "downloadPath": default_downloads_dir(),
-                    "eventsEnabled": false
-                }
-            }).to_string())
-            .await;
         let disc_id = next_id();
         let _ = ws_tx
             .send_text(&json!({ "id": disc_id, "method": "Target.setDiscoverTargets", "params": { "discover": true } }).to_string())
@@ -4954,18 +4919,22 @@ async fn run_cdp_bridge_loop(
                                         let up_id = next_id();
                                         let eval_id = next_id();
                                         tokio::spawn(async move {
+                                            let mut down_params = json!({
+                                                "type": "rawKeyDown",
+                                                "key": key,
+                                                "code": code,
+                                                "windowsVirtualKeyCode": vk,
+                                                "nativeVirtualKeyCode": vk,
+                                                "modifiers": modifiers
+                                            });
+                                            if (ctrl || meta) && key.eq_ignore_ascii_case("a") {
+                                                down_params["commands"] = json!(["selectAll"]);
+                                            }
                                             let key_down = json!({
                                                 "id": down_id,
                                                 "sessionId": ev_sid,
                                                 "method": "Input.dispatchKeyEvent",
-                                                "params": {
-                                                    "type": "rawKeyDown",
-                                                    "key": key,
-                                                    "code": code,
-                                                    "windowsVirtualKeyCode": vk,
-                                                    "nativeVirtualKeyCode": vk,
-                                                    "modifiers": modifiers
-                                                }
+                                                "params": down_params
                                             });
                                             let key_up = json!({
                                                 "id": up_id,

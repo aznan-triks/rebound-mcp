@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.46.2';
+  const AUTOCONTINUE_VERSION = '3.46.3';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -1645,22 +1645,51 @@
       : `Continue (auto-continue #${stepNum}): pick up right where you left off and complete the remaining steps without repeating completed work.${stepHintEn} If a generation or async task is still running, end with [REBOUND_WAIT:30s]. Once everything is finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).`;
   }
 
-  function isStaleAutoContinueText(draftText, basePrompt, lastSubmittedPrompt) {
-    const draft = String(draftText || '').trim();
-    if (!draft) return true;
-    const normDraft = normalizeForCompare(draft);
-    if (!normDraft) return true;
-    if (basePrompt && normDraft === normalizeForCompare(basePrompt)) return true;
-    if (lastSubmittedPrompt && normDraft === normalizeForCompare(lastSubmittedPrompt)) return true;
-    if (/^continue\s*\((?:relance auto|auto-continue)\s*#\d+\)/i.test(draft)) return true;
-    if (/^(?:cl[\u00f4o]ture auto de session|auto session wrap-up)\b/i.test(draft)) return true;
+  function isSingleStaleAutoContinueChunk(chunk, basePrompt, lastSubmittedPrompt, extraStaleList) {
+    const raw = String(chunk || '').trim();
+    if (!raw) return true;
+    // Strip optional leading @Rebound Mcp/<project> mention prefix before matching known Rebound prompts.
+    const stripped = raw.replace(/^(?:@?rebound[\s_-]*mcp\/[^\s]+\s+)+/i, '').trim();
+    const candidates = stripped && stripped !== raw ? [raw, stripped] : [raw];
+    const comparePool = [basePrompt, lastSubmittedPrompt]
+      .concat(Array.isArray(extraStaleList) ? extraStaleList : [])
+      .map(s => normalizeForCompare(s))
+      .filter(Boolean);
+    for (const cand of candidates) {
+      const norm = normalizeForCompare(cand);
+      if (!norm) return true;
+      if (comparePool.includes(norm)) return true;
+      if (/^continue\s*\((?:relance auto|auto-continue)\s*#\d+\)/i.test(cand)) return true;
+      if (/^(?:cl[\u00f4o]ture auto de session|auto session wrap-up)(?=\s|$|[.,:;!?(])/i.test(cand)) return true;
+      if (/^(?:continue exactement l[\u00e0a] o[\u00f9u] tu t['\u2019]es arr[\u00eae]t[\u00e9e]|continue right where you left off)(?=\s|$|[.,:;!?])/i.test(cand)) return true;
+      if (/^rebound auto (?:a joint directement|a enregistr[\u00e9e]|directly attached|saved)(?=\s|$|[.,:;!?])/i.test(cand)) return true;
+      if (/^\/rebound-harness(?=\s|$)/i.test(cand)) return true;
+    }
     return false;
   }
 
-  function mergePromptWithComposerDraft(basePrompt, draftText, lastSubmittedPrompt) {
+  function isStaleAutoContinueText(draftText, basePrompt, lastSubmittedPrompt, extraStaleList) {
+    const draft = String(draftText || '').trim();
+    if (!draft) return true;
+    if (isSingleStaleAutoContinueChunk(draft, basePrompt, lastSubmittedPrompt, extraStaleList)) return true;
+    // If a stale auto-continue prompt was accidentally concatenated twice across lines/paragraphs
+    // or directly inline (e.g. "...humain).Continue (relance auto #1) : ..."),
+    // treat it as stale rather than locking Auto-Continue in Draft forever.
+    const blocks = draft.split(/\n{2,}/).map(b => b.trim()).filter(Boolean);
+    if (blocks.length > 1 && blocks.every(b => isSingleStaleAutoContinueChunk(b, basePrompt, lastSubmittedPrompt, extraStaleList))) {
+      return true;
+    }
+    const inlineParts = draft.split(/(?=(?:Continue\s*\((?:relance auto|auto-continue)\s*#\d+\)|Cl[\u00f4o]ture auto de session|Auto session wrap-up))/i).map(b => b.trim()).filter(Boolean);
+    if (inlineParts.length > 1 && inlineParts.every(b => isSingleStaleAutoContinueChunk(b, basePrompt, lastSubmittedPrompt, extraStaleList))) {
+      return true;
+    }
+    return false;
+  }
+
+  function mergePromptWithComposerDraft(basePrompt, draftText, lastSubmittedPrompt, extraStaleList) {
     const base = String(basePrompt || '').trim();
     const draft = String(draftText || '').trim();
-    if (!draft || isStaleAutoContinueText(draft, base, lastSubmittedPrompt)) {
+    if (!draft || isStaleAutoContinueText(draft, base, lastSubmittedPrompt, extraStaleList)) {
       return { text: base, mergedDraft: false, draft: '' };
     }
     if (!base) {
@@ -1922,39 +1951,91 @@
     return true;
   }
 
+  const INVISIBLE_EDITOR_CHARS_RE = /[\u200b-\u200f\u2028\u2029\u2060\ufeff\u034f\ufffc]/g;
+  const KNOWN_COMPOSER_PLACEHOLDER_RE = /^(?:ask\s+gemini(?:\s+[\w.+-]+){0,2}|ask\s+a\s+follow[- ]?up|ask\s+anything|demande(?:r|z)?\s+[a\u00e0]\s+gemini(?:\s+[\w.+-]+){0,2}|pose(?:r|z)?\s+une\s+question(?:\s+[a\u00e0]\s+gemini|\s+de\s+suivi)?|enter\s+a\s+prompt(?:\s+(?:here|for\s+gemini))?|saisissez\s+un\s+prompt(?:\s+ici)?|type\s+(?:a\s+message|something)(?:\s+here)?|message\s+claude|reply\s+to\s+claude|how\s+can\s+i\s+help\s+you\s+today|comment\s+puis-je\s+vous\s+aider(?:\s+aujourd['\u2019]hui)?)[.?!\u2026\s]*$/i;
+
+  function cleanEditorText(raw) {
+    return String(raw || '').replace(INVISIBLE_EDITOR_CHARS_RE, '').replace(/\r\n/g, '\n').trim();
+  }
+
+  function isKnownPlaceholderText(cleaned, el) {
+    if (!cleaned) return true;
+    const low = cleaned.toLowerCase();
+    const attrEls = [el, el && el.parentElement].filter(Boolean);
+    for (const node of attrEls) {
+      if (typeof node.getAttribute !== 'function') continue;
+      for (const attr of ['aria-placeholder', 'data-placeholder', 'placeholder', 'aria-label']) {
+        const val = node.getAttribute(attr);
+        if (val && low === cleanEditorText(val).toLowerCase()) return true;
+      }
+    }
+    return KNOWN_COMPOSER_PLACEHOLDER_RE.test(cleaned);
+  }
+
   function getEditableText(el) {
     if (!el) return '';
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
-      return String(el.value || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
+      const val = cleanEditorText(el.value || '');
+      return isKnownPlaceholderText(val, el) ? '' : val;
     }
-    if (el.classList && el.classList.contains('ql-blank')) {
-      const rawBlank = String(el.textContent || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
-      if (!rawBlank) return '';
+    const hasEmptyFlag = Boolean(
+      (typeof el.getAttribute === 'function' && (
+        el.getAttribute('data-empty') === 'true' ||
+        el.getAttribute('data-is-empty') === 'true' ||
+        el.getAttribute('aria-empty') === 'true'
+      )) ||
+      (el.classList && (
+        el.classList.contains('ql-blank') ||
+        el.classList.contains('is-empty') ||
+        el.classList.contains('is-editor-empty')
+      ))
+    );
+    if (hasEmptyFlag) {
+      const rawBlank = cleanEditorText(el.textContent || '');
+      if (!rawBlank || isKnownPlaceholderText(rawBlank, el)) return '';
     }
     let raw = typeof el.innerText === 'string' ? el.innerText : (el.textContent || '');
     if (raw && typeof el.cloneNode === 'function' && typeof el.querySelector === 'function') {
       try {
-        if (el.querySelector('[aria-hidden="true"], [data-placeholder], .placeholder, .ql-placeholder')) {
+        const phQuery = '[aria-hidden="true"], [data-placeholder], [data-lexical-placeholder], [data-empty="true"], [data-is-empty="true"], .placeholder, .ql-placeholder, .is-empty, .is-editor-empty, [class*="placeholder" i]';
+        if (el.querySelector(phQuery)) {
           const clone = el.cloneNode(true);
           if (clone && typeof clone.querySelectorAll === 'function') {
-            clone.querySelectorAll('[aria-hidden="true"], [data-placeholder], .placeholder, .ql-placeholder').forEach(n => n.remove());
+            clone.querySelectorAll(phQuery).forEach(n => {
+              // In TipTap/ProseMirror, <p data-placeholder="Ask...">hello</p> keeps data-placeholder while non-empty.
+              // Only remove a [data-placeholder] node if it is explicitly marked empty/placeholder or its text equals the placeholder.
+              const hasExplicitHide = Boolean(
+                (typeof n.getAttribute === 'function' && (
+                  n.getAttribute('aria-hidden') === 'true' ||
+                  n.getAttribute('data-empty') === 'true' ||
+                  n.getAttribute('data-is-empty') === 'true' ||
+                  n.hasAttribute('data-lexical-placeholder')
+                )) ||
+                (n.classList && (
+                  n.classList.contains('placeholder') ||
+                  n.classList.contains('ql-placeholder') ||
+                  n.classList.contains('is-empty') ||
+                  n.classList.contains('is-editor-empty')
+                )) ||
+                /\bplaceholder\b|placeholder[_-]/i.test(String(n.className || ''))
+              );
+              if (hasExplicitHide) {
+                n.remove();
+                return;
+              }
+              const dp = typeof n.getAttribute === 'function' ? cleanEditorText(n.getAttribute('data-placeholder') || '') : '';
+              const nt = cleanEditorText(n.textContent || '');
+              if (!nt || (dp && nt.toLowerCase() === dp.toLowerCase()) || isKnownPlaceholderText(nt, n)) {
+                n.remove();
+              }
+            });
             raw = clone.textContent || '';
           }
         }
       } catch { /* ignore */ }
     }
-    const cleaned = String(raw).replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\r\n/g, '\n').trim();
-    if (!cleaned) return '';
-    const phAttrs = typeof el.getAttribute === 'function'
-      ? [el.getAttribute('aria-placeholder'), el.getAttribute('data-placeholder'), el.getAttribute('placeholder')]
-      : [];
-    const low = cleaned.toLowerCase();
-    for (const ph of phAttrs) {
-      if (ph && low === String(ph).trim().toLowerCase()) return '';
-    }
-    if (/^(?:ask\s+gemini|demander\s+[a\u00e0]\s+gemini|enter\s+a\s+prompt(?:\s+here)?|message\s+claude|how\s+can\s+i\s+help\s+you\s+today\??)$/i.test(cleaned)) {
-      return '';
-    }
+    const cleaned = cleanEditorText(raw);
+    if (!cleaned || isKnownPlaceholderText(cleaned, el)) return '';
     return cleaned;
   }
 
@@ -1973,7 +2054,7 @@
       return true;
     }
     if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') {
-      // Prefer Selection + execCommand('insertText') so Quill/Angular's internal Delta stays in sync
+      // Prefer Selection + execCommand('insertText') so Quill/Angular/React/Lexical internal state stays in sync
       // and clears the editor cleanly after submit (avoids stale prompt text left in the composer).
       try {
         const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
@@ -2007,6 +2088,106 @@
       return true;
     }
     return false;
+  }
+
+  /**
+   * Unified composer draft / attachment inspector (single source of truth).
+   * Combines positive DOM evidence with app ground-truth (Send button state),
+   * auto-continue provenance (autoInjectedPrompts), post-submit grace, and user dismissal.
+   */
+  function inspectComposerDraft(doc, adapter, ctx) {
+    const root = doc || (typeof document !== 'undefined' ? document : null);
+    const c = ctx || {};
+    const now = Number(c.now || Date.now());
+    const baseEmpty = (sendState, suppressedReason) => ({
+      hasDraft: false,
+      kind: 'none',
+      isTyping: false,
+      text: '',
+      preview: '',
+      source: 'none',
+      sendState: sendState || 'unknown',
+      suppressedReason: suppressedReason || '',
+      signature: '',
+    });
+    if (!root || !adapter) return baseEmpty('unknown', 'no_adapter');
+    if (c.inPostSubmitGrace) return baseEmpty('unknown', 'post_submit_grace');
+
+    const sendState = typeof adapter.getComposerSendState === 'function'
+      ? adapter.getComposerSendState(root)
+      : 'unknown';
+    const isTyping = Boolean(c.lastComposerInputAt && (now - Number(c.lastComposerInputAt) < 2500));
+    const recentlyAttached = Boolean(c.lastComposerAttachAt && (now - Number(c.lastComposerAttachAt) < 5000));
+
+    // 1. Attachment inspection (positive-evidence only)
+    let attInfo = { attached: false, source: 'none', detail: '' };
+    if (typeof adapter.inspectComposerAttachment === 'function') {
+      attInfo = adapter.inspectComposerAttachment(root) || attInfo;
+    } else if (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(root)) {
+      attInfo = { attached: true, source: 'adapter', detail: 'staged attachment' };
+    }
+    if (attInfo.attached) {
+      const appSaysEmpty = sendState === 'disabled' || sendState === 'mic_only';
+      const strongAttachProof = attInfo.source === 'upload_progress' || attInfo.source === 'remove_button' || recentlyAttached;
+      if (appSaysEmpty && !strongAttachProof) {
+        // App's own React/Angular state says composer cannot be submitted and no active upload/remove control exists.
+      } else {
+        const detail = String(attInfo.detail || 'staged attachment').trim();
+        const sig = `att:${attInfo.source}:${fnv1aHex(detail)}`;
+        if (!c.dismissedDraftSig || c.dismissedDraftSig !== sig) {
+          return {
+            hasDraft: true,
+            kind: 'attachment',
+            isTyping: false,
+            text: '',
+            preview: detail.slice(0, 64),
+            source: attInfo.source || 'attachment',
+            sendState,
+            suppressedReason: '',
+            signature: sig,
+          };
+        }
+      }
+    }
+
+    // 2. Composer text inspection
+    const comp = typeof adapter.findComposer === 'function' ? adapter.findComposer(root) : null;
+    const rawText = comp ? getEditableText(comp) : '';
+    if (!rawText) return baseEmpty(sendState, '');
+
+    const extraStale = Array.isArray(c.autoInjectedPrompts) ? c.autoInjectedPrompts : [];
+    if (isStaleAutoContinueText(rawText, '', c.lastSubmittedPrompt || '', extraStale)) {
+      return baseEmpty(sendState, 'stale_auto_prompt');
+    }
+    if (
+      c.lastUserSubmitAt &&
+      (now - Number(c.lastUserSubmitAt) < 8000) &&
+      c.lastUserSubmittedText &&
+      normalizeForCompare(rawText) === normalizeForCompare(c.lastUserSubmittedText)
+    ) {
+      return baseEmpty(sendState, 'post_submit_residual');
+    }
+    // Cross-check with app's own Send button state: if Send is disabled or Mic-only and the user is NOT actively typing,
+    // any remaining text in the contenteditable node is a phantom placeholder / UI chrome artifact.
+    if ((sendState === 'disabled' || sendState === 'mic_only') && !isTyping) {
+      return baseEmpty(sendState, 'send_disabled_phantom');
+    }
+
+    const sig = `txt:${fnv1aHex(normalizeForCompare(rawText))}`;
+    if (c.dismissedDraftSig && c.dismissedDraftSig === sig) {
+      return baseEmpty(sendState, 'user_dismissed');
+    }
+    return {
+      hasDraft: true,
+      kind: 'text',
+      isTyping,
+      text: rawText,
+      preview: rawText.replace(/\s+/g, ' ').slice(0, 56),
+      source: 'composer_text',
+      sendState,
+      suppressedReason: '',
+      signature: sig,
+    };
   }
 
   const GEMINI_STOP_QUERY = [
@@ -2107,15 +2288,22 @@
 
   function cleanButtonLabel(btn) {
     if (!btn) return '';
+    const stripIconArtifacts = s => String(s || '')
+      .replace(/^(?:[\u21a9\u21aa\u21b3\u21b5\u2192\u279c\u25b6\u25b8\u27a1\ufe0f]+|(?:subdirectory_arrow_right|turn_right|arrow_forward|reply|send|arrow_upward|north))\s*/i, '')
+      .replace(/\s+(?:subdirectory_arrow_right|turn_right|arrow_forward|reply)$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
     try {
       const clone = btn.cloneNode(true);
-      clone.querySelectorAll('mat-icon, .google-symbols, .material-symbols-outlined, .material-icons').forEach(n => n.remove());
-      const txt = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+      if (typeof clone.querySelectorAll === 'function') {
+        clone.querySelectorAll('mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons, svg, [aria-hidden="true"]').forEach(n => n.remove());
+      }
+      const txt = stripIconArtifacts(clone.textContent || '');
       if (txt) return txt;
     } catch {
       // fall through
     }
-    return String(btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    return stripIconArtifacts(btn.getAttribute('aria-label') || '');
   }
 
   function hasNegativeSiblingButton(btn) {
@@ -2287,7 +2475,7 @@
       const root = doc || document;
       const strategies = [
         () => [...root.querySelectorAll('user-query')],
-        () => [...root.querySelectorAll('[data-message-author-role="user"], [data-turn-role="user"], .user-query-container')],
+        () => [...root.querySelectorAll('[data-message-author-role="user"], [data-turn-role="user"], .user-query-container, [id^="user-query-content"]')],
         // React / Base UI Gemini Web: ARIA turn groups like "You (turn 8)"
         () => [...root.querySelectorAll('[aria-label]')].filter(el => {
           const lbl = String((el && el.getAttribute && el.getAttribute('aria-label')) || '').trim();
@@ -2333,22 +2521,55 @@
       const root = doc || document;
       const composer = this.findComposer(root);
       if (!composer) return null;
+      const viewH = typeof window !== 'undefined' && Number(window.innerHeight || 0) > 0 ? Number(window.innerHeight) : 0;
+      const minimized = typeof document !== 'undefined' &&
+        document.hidden &&
+        typeof window !== 'undefined' &&
+        (window.innerWidth === 0 || window.innerHeight === 0);
+      const turnNodes = [
+        ...(typeof this.findModelTurns === 'function' ? this.findModelTurns(root) : []),
+        ...(typeof this.findUserTurns === 'function' ? this.findUserTurns(root) : []),
+      ];
+      const isSafeZone = el => {
+        if (!el || el === root || el === root.body || el === root.documentElement) return false;
+        const tag = String(el.tagName || '').toUpperCase();
+        if (tag === 'BODY' || tag === 'HTML' || tag === 'MAIN') return false;
+        if (typeof el.contains === 'function' && turnNodes.some(t => t && el.contains(t))) return false;
+        if (typeof el.querySelector === 'function') {
+          try {
+            if (el.querySelector('model-response, user-query, [id^="user-query-content"], [data-message-author-role], [data-turn-role], [aria-label^="You (turn"], [aria-label^="Gemini (turn"]')) {
+              return false;
+            }
+          } catch { /* ignore */ }
+        }
+        if (!minimized && viewH > 0 && typeof el.getBoundingClientRect === 'function') {
+          const r = el.getBoundingClientRect();
+          if (r && r.height > viewH * 0.55) return false;
+        }
+        return true;
+      };
       if (composer.closest) {
         // Prefer outer input-container / .input-area-container over inner .input-area so sibling
-        // attachment preview trays mounted above the editor are always included in the zone.
+        // attachment preview trays mounted above the editor are always included in the zone,
+        // while refusing any container that swallows conversation turns or >55% of the viewport.
         const outer = composer.closest('input-container, .input-area-container');
-        if (outer) return outer;
+        if (outer && isSafeZone(outer)) return outer;
         const inner = composer.closest('.input-area, .bottom-container, form, footer');
-        if (inner) return inner;
+        if (inner && isSafeZone(inner)) return inner;
       }
-      return (composer.parentElement && composer.parentElement.parentElement)
-        || composer.parentElement
-        || composer;
+      let cur = composer;
+      for (let i = 0; i < 3; i++) {
+        const parent = cur && cur.parentElement;
+        if (!parent || !isSafeZone(parent)) break;
+        cur = parent;
+      }
+      return cur || composer;
     },
-    hasComposerAttachment(doc) {
+    inspectComposerAttachment(doc) {
       const root = doc || document;
+      const none = { attached: false, source: 'none', detail: '' };
       const zone = this.findComposerZone(root);
-      if (!zone || typeof zone.querySelectorAll !== 'function') return false;
+      if (!zone || typeof zone.querySelectorAll !== 'function') return none;
       const minimized = typeof document !== 'undefined' &&
         document.hidden &&
         typeof window !== 'undefined' &&
@@ -2363,7 +2584,7 @@
       };
       const ignore = el => !el || !isVisible(el) || Boolean(
         el.closest && el.closest(
-          '#rebound-autocontinue-host, model-response, user-query, bard-avatar, [data-message-author-role], [data-turn-role], [aria-label^="You (turn"], [aria-label^="Gemini (turn"]'
+          '#rebound-autocontinue-host, model-response, user-query, [id^="user-query-content"], bard-avatar, nav, header, aside, [data-message-author-role], [data-turn-role], [aria-label^="You (turn"], [aria-label^="Gemini (turn"]'
         )
       );
       const isValidPreviewImg = img => {
@@ -2380,25 +2601,41 @@
         'button[aria-label*="Remove file" i]',
         'button[aria-label*="Remove image" i]',
         'button[aria-label*="Remove attachment" i]',
+        'button[aria-label*="Remove media" i]',
+        'button[aria-label*="Remove video" i]',
+        'button[aria-label*="Remove audio" i]',
+        'button[aria-label*="Remove uploaded" i]',
         'button[aria-label*="Delete file" i]',
         'button[aria-label*="Delete image" i]',
+        'button[aria-label*="Delete attachment" i]',
         'button[aria-label*="Cancel upload" i]',
         'button[aria-label*="Supprimer le fichier" i]',
         'button[aria-label*="Supprimer" i][aria-label*="image" i]',
         'button[aria-label*="Supprimer la pi\u00e8ce jointe" i]',
         'button[aria-label*="Retirer" i][aria-label*="fichier" i]',
         'button[aria-label*="Retirer" i][aria-label*="image" i]',
+        'button[aria-label*="Retirer la pi\u00e8ce jointe" i]',
       ];
       for (const sel of removeSelectors) {
         for (const n of [...zone.querySelectorAll(sel)]) {
-          if (!ignore(n) && hasRealArea(n, 8, 8)) return true;
+          if (!ignore(n) && hasRealArea(n, 8, 8)) {
+            const lbl = String((n.getAttribute && n.getAttribute('aria-label')) || cleanButtonLabel(n) || 'Remove attachment').trim();
+            return { attached: true, source: 'remove_button', detail: lbl.slice(0, 64) };
+          }
         }
       }
 
-      // 2. Visible non-icon staged image previews (blob: or raster data:image/)
-      for (const sel of ['img[src^="blob:"]', 'img[src^="data:image/"]']) {
-        for (const img of [...zone.querySelectorAll(sel)]) {
-          if (isValidPreviewImg(img)) return true;
+      // 2. Positive proof: visible non-icon staged image/video previews (blob: or raster data:image/)
+      for (const sel of ['img[src^="blob:"]', 'img[src^="data:image/"]', 'video[src^="blob:"]']) {
+        for (const media of [...zone.querySelectorAll(sel)]) {
+          if (media.tagName === 'VIDEO') {
+            if (!ignore(media) && hasRealArea(media, 24, 24)) {
+              return { attached: true, source: 'preview_media', detail: 'staged video preview' };
+            }
+          } else if (isValidPreviewImg(media)) {
+            const alt = String((media.getAttribute && media.getAttribute('alt')) || '').trim();
+            return { attached: true, source: 'preview_media', detail: alt ? `image: ${alt.slice(0, 48)}` : 'staged image preview' };
+          }
         }
       }
 
@@ -2425,36 +2662,59 @@
         '[class*="image-preview"]',
       ];
       const composerEl = this.findComposer(root);
+      const filenameOrSizeRe = /(?:\b[^\s/\\]{1,80}\.(?:png|jpe?g|webp|gif|bmp|svg|ico|pdf|txt|md|csv|json|xml|ya?ml|zip|tar|gz|7z|mp4|mov|webm|mkv|mp3|wav|ogg|m4a|flac|docx?|xlsx?|pptx?|py|js|ts|tsx|jsx|rs|go|java|c|cpp|h|html|css|sh|ps1|log)\b|\b\d+(?:[.,]\d+)?\s*(?:kb|mb|gb|ko|mo|go|bytes|octets)\b)/i;
+      const nonRemoveActionRe = /\b(?:add|add_2|upload|attach|attach_file|image|photo|mic|send|expand_more|keyboard_arrow_down|ajouter|importer|joindre)\b/i;
+      const positiveRemoveBtnRe = /(?:^(?:remove|delete|close|clear|cancel|dismiss|supprimer|retirer|effacer|fermer|annuler|\u00d7|\u2715|x)$|\b(?:remove|delete|cancel\s+upload|supprimer|retirer|effacer|annuler)\b)/i;
+
       for (const sel of containerSelectors) {
         for (const n of [...zone.querySelectorAll(sel)]) {
           if (ignore(n) || !hasRealArea(n, 16, 16)) continue;
           if (composerEl && (n === composerEl || (typeof n.contains === 'function' && n.contains(composerEl)))) continue;
-          const hasImg = typeof n.querySelectorAll === 'function' &&
-            [...n.querySelectorAll('img')].some(isValidPreviewImg);
-          if (hasImg) return true;
-          const hasBtn = typeof n.querySelectorAll === 'function' &&
-            [...n.querySelectorAll('button')].some(b => {
+          if (typeof n.querySelectorAll === 'function') {
+            const validImg = [...n.querySelectorAll('img')].find(isValidPreviewImg);
+            if (validImg) {
+              return { attached: true, source: 'preview_media', detail: 'staged preview image' };
+            }
+            const progress = [...n.querySelectorAll('[role="progressbar"], mat-progress-spinner, mat-progress-bar')].find(
+              p => !ignore(p) && hasRealArea(p, 8, 4)
+            );
+            if (progress) {
+              return { attached: true, source: 'upload_progress', detail: 'uploading attachment' };
+            }
+            const removeBtn = [...n.querySelectorAll('button')].find(b => {
               if (ignore(b) || !hasRealArea(b, 8, 8)) return false;
-              const lbl = `${(b.getAttribute && b.getAttribute('aria-label')) || ''} ${b.textContent || ''}`.trim();
-              if (/\b(?:add|add_2|upload|attach|attach_file|image|photo|mic|send|expand_more|keyboard_arrow_down|ajouter|importer|joindre)\b/i.test(lbl)) return false;
-              if (!lbl) return false;
-              return true;
+              const rawLbl = `${(b.getAttribute && b.getAttribute('aria-label')) || ''} ${cleanButtonLabel(b)}`.replace(/\s+/g, ' ').trim();
+              if (!rawLbl || nonRemoveActionRe.test(rawLbl)) return false;
+              const ascii = rawLbl.normalize ? rawLbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : rawLbl;
+              if (positiveRemoveBtnRe.test(ascii)) return true;
+              const ico = b.querySelector && b.querySelector('mat-icon, .google-symbols, .material-symbols-outlined, .material-icons');
+              const icoTxt = ico ? String(ico.textContent || '').trim().toLowerCase() : '';
+              return icoTxt === 'close' || icoTxt === 'cancel' || icoTxt === 'delete';
             });
-          if (hasBtn) return true;
-          let txt = String(n.textContent || '').trim();
+            if (removeBtn) {
+              const chipTxt = cleanEditorText(n.textContent || '').slice(0, 48);
+              return { attached: true, source: 'attachment_chip', detail: chipTxt || 'attachment chip' };
+            }
+          }
+          let txt = cleanEditorText(n.textContent || '');
           if (txt && typeof n.cloneNode === 'function') {
             try {
               const cl = n.cloneNode(true);
               if (typeof cl.querySelectorAll === 'function') {
                 cl.querySelectorAll('mat-icon, .google-symbols, .material-symbols-outlined, .material-icons, .cdk-visually-hidden, .sr-only').forEach(el => el.remove());
               }
-              txt = String(cl.textContent || '').trim();
+              txt = cleanEditorText(cl.textContent || '');
             } catch { /* ignore */ }
           }
-          if (txt.length > 0 && !/^(?:add|add_2|upload|attach|attach_file|close|cancel|drop\s+files?\s+here|glissez[- ]d[e\u00e9]posez.*)$/i.test(txt) && hasRealArea(n, 24, 16)) return true;
+          if (txt && filenameOrSizeRe.test(txt) && hasRealArea(n, 24, 16)) {
+            return { attached: true, source: 'attachment_chip', detail: txt.slice(0, 56) };
+          }
         }
       }
-      return false;
+      return none;
+    },
+    hasComposerAttachment(doc) {
+      return Boolean(this.inspectComposerAttachment(doc).attached);
     },
     extractTurnText(turnEl) {
       if (!turnEl) return '';
@@ -2533,28 +2793,54 @@
       const root = doc || document;
       const turns = this.findModelTurns(root);
       const lastTurn = turns.length ? turns[turns.length - 1] : null;
-      const excluded = '#rebound-autocontinue-host, [role="dialog"], mat-dialog-container, [class*="feedback"], [class*="rating"], [class*="thumbs"], [class*="consent"], [class*="cookie"], nav, header, aside, message-actions';
+      const excluded = '#rebound-autocontinue-host, [role="dialog"], [role="alertdialog"], [role="toolbar"], mat-dialog-container, [class*="feedback"], [class*="rating"], [class*="thumbs"], [class*="consent"], [class*="cookie"], nav, header, aside, message-actions';
       const isInEarlierTurn = el => isGeminiTurnAncestor(el, turns, lastTurn);
       const scopes = [];
+      const pushScope = (el, inTurnScope) => {
+        if (!el || typeof el.querySelectorAll !== 'function') return;
+        if (scopes.some(s => s.el === el)) return;
+        scopes.push({ el, inTurnScope: Boolean(inTurnScope) });
+      };
       if (lastTurn) {
-        scopes.push(lastTurn);
-        if (lastTurn.parentElement) scopes.push(lastTurn.parentElement);
+        pushScope(lastTurn, true);
+        if (lastTurn.nextElementSibling) pushScope(lastTurn.nextElementSibling, true);
+        if (lastTurn.parentElement) {
+          pushScope(lastTurn.parentElement, true);
+          if (lastTurn.parentElement.nextElementSibling) pushScope(lastTurn.parentElement.nextElementSibling, true);
+        }
+      }
+      const composerZone = typeof this.findComposerZone === 'function' ? this.findComposerZone(root) : null;
+      if (composerZone) {
+        pushScope(composerZone, false);
+        if (composerZone.previousElementSibling) pushScope(composerZone.previousElementSibling, Boolean(lastTurn));
       }
       const composer = this.findComposer(root);
       const composerWrap = composer && composer.closest ? composer.closest('form, footer, .input-area, .bottom-container, [class*="input-area"]') : null;
-      if (composerWrap) scopes.push(composerWrap);
-      if (!scopes.length) scopes.push(root);
+      if (composerWrap) pushScope(composerWrap, false);
+      if (!scopes.length) pushScope(root, false);
+      const isAfterLastTurn = el => {
+        if (!lastTurn || !el || el === lastTurn) return false;
+        if (typeof lastTurn.contains === 'function' && lastTurn.contains(el)) return true;
+        if (typeof lastTurn.compareDocumentPosition === 'function') {
+          try {
+            return Boolean(lastTurn.compareDocumentPosition(el) & 4);
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      };
       const seen = new Set();
-      for (let sIdx = 0; sIdx < scopes.length; sIdx++) {
-        const scope = scopes[sIdx];
-        const inLastTurnScope = Boolean(lastTurn) && sIdx < 2;
+      for (const { el: scope, inTurnScope } of scopes) {
         const btns = [...scope.querySelectorAll('button:not([disabled]), [role="button"]:not([aria-disabled="true"])')].filter(isVisible);
         for (const b of btns) {
           if (seen.has(b)) continue;
           seen.add(b);
-          if (b.closest(excluded) || b.getAttribute('aria-disabled') === 'true' || isInEarlierTurn(b)) continue;
+          if (b.closest && b.closest(excluded)) continue;
+          if (b.getAttribute && b.getAttribute('aria-disabled') === 'true') continue;
+          if (isInEarlierTurn(b)) continue;
           const lbl = cleanButtonLabel(b);
-          const allowBareYes = inLastTurnScope && !hasNegativeSiblingButton(b);
+          const allowBareYes = (inTurnScope || isAfterLastTurn(b)) && !hasNegativeSiblingButton(b);
           if (isConfirmButtonLabel(lbl, allowBareYes)) {
             return b;
           }
@@ -2781,38 +3067,123 @@
     },
     findComposer(doc) {
       const root = doc || document;
+      const excluded = '#rebound-autocontinue-host, model-response, user-query, [id^="user-query-content"], [data-message-author-role], [data-turn-role], [aria-label^="You (turn"], [aria-label^="Gemini (turn"], [role="dialog"], [role="alertdialog"], mat-dialog-container, nav, aside, header';
       const selectors = [
         'rich-textarea .ql-editor[contenteditable="true"]',
         '.ql-editor[contenteditable="true"][role="textbox"]',
-        'div[contenteditable="true"][role="textbox"]',
-        '[role="textbox"][contenteditable="true"]',
         '[contenteditable="true"][aria-label*="prompt" i]',
         '[contenteditable="true"][aria-label*="Gemini" i]',
         '[contenteditable="true"][aria-label*="Ask" i]',
+        'div[contenteditable="true"][role="textbox"]',
+        '[role="textbox"][contenteditable="true"]',
         'textarea[aria-label*="Gemini" i]',
         'textarea[aria-label*="prompt" i]',
         'textarea[aria-label*="Ask" i]',
         'textarea[placeholder*="Gemini" i]',
       ];
-      for (const sel of selectors) {
-        const el = [...root.querySelectorAll(sel)].find(e => !e.closest('#rebound-autocontinue-host') && isVisible(e));
-        if (el) return el;
+      const candidates = [];
+      const seen = new Set();
+      for (let prio = 0; prio < selectors.length; prio++) {
+        for (const e of [...root.querySelectorAll(selectors[prio])]) {
+          if (!e || seen.has(e)) continue;
+          if (e.closest && e.closest(excluded)) continue;
+          if (!isVisible(e)) continue;
+          seen.add(e);
+          let score = (selectors.length - prio) * 2;
+          const lbl = typeof e.getAttribute === 'function'
+            ? `${e.getAttribute('aria-label') || ''} ${e.getAttribute('aria-placeholder') || ''} ${e.getAttribute('data-placeholder') || ''} ${e.getAttribute('placeholder') || ''}`
+            : '';
+          if (/\b(?:gemini|prompt|ask|demander)\b/i.test(lbl)) score += 6;
+          const bottom = typeof e.getBoundingClientRect === 'function' ? Number((e.getBoundingClientRect() || {}).bottom || 0) : 0;
+          candidates.push({ el: e, score, bottom });
+        }
       }
-      return null;
+      if (!candidates.length) return null;
+      if (candidates.length === 1) return candidates[0].el;
+      candidates.sort((a, b) => (b.score - a.score) || (b.bottom - a.bottom));
+      return candidates[0].el;
+    },
+    getComposerSendState(doc) {
+      const root = doc || document;
+      if (this.isGenerating(root)) return 'unknown';
+      if (this.findSendButton(root)) return 'enabled';
+      const zone = this.findComposerZone(root) || root;
+      if (!zone || typeof zone.querySelectorAll !== 'function') return 'unknown';
+      const isStopLike = b => {
+        if (!b) return false;
+        if (b.classList && (b.classList.contains('stop') || b.classList.contains('stop-button'))) return true;
+        const lbl = `${(b.getAttribute && b.getAttribute('aria-label')) || ''} ${cleanButtonLabel(b)}`;
+        const ascii = lbl.normalize ? lbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : lbl;
+        return /\b(stop|arret|arreter|interrompre|feedback|commentaire|signaler)\b/i.test(ascii);
+      };
+      const disabledSendSelectors = [
+        'button.send-button[disabled]',
+        'button.send-button[aria-disabled="true"]',
+        'button[type="submit"][disabled]',
+        'button[type="submit"][aria-disabled="true"]',
+        'button[data-testid*="send" i][disabled]',
+        'button[data-testid*="send" i][aria-disabled="true"]',
+        'button[data-test-id*="send" i][disabled]',
+        'button[data-test-id*="send" i][aria-disabled="true"]',
+        'button[aria-label*="Send message" i][disabled]',
+        'button[aria-label*="Send message" i][aria-disabled="true"]',
+        'button[aria-label*="Send prompt" i][disabled]',
+        'button[aria-label*="Send prompt" i][aria-disabled="true"]',
+        'button[aria-label*="Send" i][disabled]',
+        'button[aria-label*="Send" i][aria-disabled="true"]',
+        'button[aria-label*="Envoyer" i][disabled]',
+        'button[aria-label*="Envoyer" i][aria-disabled="true"]',
+        'button[aria-label="Send" i][disabled]',
+        'button[aria-label="Send" i][aria-disabled="true"]',
+      ];
+      for (const sel of disabledSendSelectors) {
+        for (const b of [...zone.querySelectorAll(sel)]) {
+          if (b && !(b.closest && b.closest('#rebound-autocontinue-host')) && isVisible(b) && !isStopLike(b)) {
+            return 'disabled';
+          }
+        }
+      }
+      const micSelectors = [
+        'button[aria-label*="Microphone" i]',
+        'button[aria-label*="Use microphone" i]',
+        'button[aria-label*="Voice" i]',
+        'button[aria-label*="Micro" i]',
+        'button[aria-label*="Gemini Live" i]',
+        'button[data-test-id*="speech" i]',
+        'mat-icon[fonticon="mic"]',
+        'mat-icon[data-mat-icon-name="mic"]',
+      ];
+      for (const sel of micSelectors) {
+        for (const n of [...zone.querySelectorAll(sel)]) {
+          const b = n && n.tagName === 'BUTTON' ? n : (n && n.closest ? n.closest('button') : null);
+          if (b && !(b.closest && b.closest('#rebound-autocontinue-host')) && isVisible(b)) {
+            return 'mic_only';
+          }
+        }
+      }
+      return 'unknown';
     },
     findSendButton(doc) {
       const root = doc || document;
       const isStopLike = b => {
         if (!b) return false;
         if (b.classList && (b.classList.contains('stop') || b.classList.contains('stop-button'))) return true;
-        const lbl = `${b.getAttribute('aria-label') || ''} ${cleanButtonLabel(b)}`;
+        const lbl = `${(b.getAttribute && b.getAttribute('aria-label')) || ''} ${(b.getAttribute && b.getAttribute('title')) || ''} ${cleanButtonLabel(b)}`;
         const ascii = lbl.normalize ? lbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : lbl;
-        if (/\b(stop|arret|arreter|interrompre|feedback|commentaire|signaler)\b/i.test(ascii)) return true;
+        if (/\b(stop|arret|arreter|interrompre|feedback|commentaire|signaler|share|partager)\b/i.test(ascii)) return true;
         if (b.querySelector && b.querySelector('.stop-icon, [class*="stop-icon"], mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"]')) return true;
-        const ico = b.querySelector && b.querySelector('mat-icon, .google-symbols');
+        const ico = b.querySelector && b.querySelector('mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded');
         if (ico && /^stop(_circle)?$/i.test(String(ico.textContent || '').trim())) return true;
         return false;
       };
+      const isValidSendBtn = b => Boolean(
+        b &&
+        !(b.closest && b.closest('#rebound-autocontinue-host')) &&
+        isVisible(b) &&
+        !b.disabled &&
+        !(b.getAttribute && b.getAttribute('aria-disabled') === 'true') &&
+        !isStopLike(b)
+      );
       const selectors = [
         'button.send-button:not([disabled])',
         'button[data-testid*="send" i]:not([disabled])',
@@ -2821,22 +3192,62 @@
         'button[aria-label*="Send prompt" i]:not([disabled])',
         'button[aria-label*="Envoyer" i]:not([disabled])',
         'button[aria-label="Send" i]:not([disabled])',
+        'button[aria-label*="Send" i]:not([disabled])',
         'button[aria-label*="Submit" i]:not([disabled])',
+        'button[title*="Send" i]:not([disabled])',
+        'button[title*="Envoyer" i]:not([disabled])',
       ];
       for (const sel of selectors) {
-        const btn = [...root.querySelectorAll(sel)].find(b => {
-          if (b.closest('#rebound-autocontinue-host') || !isVisible(b)) return false;
-          if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
-          return !isStopLike(b);
-        });
+        const btn = [...root.querySelectorAll(sel)].find(isValidSendBtn);
         if (btn) return btn;
       }
-      const sendIcons = root.querySelectorAll('mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"]');
+      const sendIcons = root.querySelectorAll(
+        'mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"], mat-icon[fonticon="arrow_upward"], mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded'
+      );
       for (const ico of sendIcons) {
-        const btn = ico.closest('button:not([disabled])');
-        if (!btn || btn.closest('#rebound-autocontinue-host') || !isVisible(btn)) continue;
-        if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || isStopLike(btn)) continue;
-        return btn;
+        const isExplicitAttr = typeof ico.getAttribute === 'function' &&
+          /^(?:send|arrow_upward|north)$/i.test(String(ico.getAttribute('fonticon') || ico.getAttribute('data-mat-icon-name') || '').trim());
+        const icoTxt = String(ico.textContent || '').trim().toLowerCase();
+        if (!isExplicitAttr && icoTxt !== 'send' && icoTxt !== 'arrow_upward' && icoTxt !== 'north') continue;
+        const btn = ico.closest ? ico.closest('button:not([disabled])') : null;
+        if (isValidSendBtn(btn)) return btn;
+      }
+      // React / Base UI Gemini Web fallback: locate submit / icon-only arrow-up send button inside the composer zone.
+      const composerZone = typeof this.findComposerZone === 'function' ? this.findComposerZone(root) : null;
+      if (composerZone && typeof composerZone.querySelectorAll === 'function') {
+        const submitBtn = [...composerZone.querySelectorAll('button[type="submit"]:not([disabled])')].find(isValidSendBtn);
+        if (submitBtn) return submitBtn;
+        const comp = typeof this.findComposer === 'function' ? this.findComposer(root) : null;
+        const hasContent = Boolean(
+          (comp && getEditableText(comp)) ||
+          (typeof this.hasComposerAttachment === 'function' && this.hasComposerAttachment(root))
+        );
+        if (hasContent) {
+          const nonSendRe = /\b(mic|microphone|voice|dictat|speech|live|audio|upload|attach|input menu|tools|model|selected model|canvas|research|deep|expand|collapse|fullscreen|maximize|minimize|resize|remove|delete|close|cancel|clear|copy|edit|menu|settings|options|ajouter|importer|joindre|micro|voix|agrandir|reduire|supprimer|retirer|fermer|annuler|copier|modifier|modele|outils)\b/i;
+          const zoneBtns = [...composerZone.querySelectorAll('button:not([disabled])')].filter(b => {
+            if (!isValidSendBtn(b)) return false;
+            if (b.getAttribute && (b.getAttribute('aria-haspopup') || b.getAttribute('aria-expanded') !== null)) return false;
+            const meta = `${(b.getAttribute && b.getAttribute('aria-label')) || ''} ${(b.getAttribute && b.getAttribute('title')) || ''} ${(b.getAttribute && b.getAttribute('data-testid')) || ''} ${(b.getAttribute && b.getAttribute('data-test-id')) || ''} ${cleanButtonLabel(b)}`;
+            const ascii = meta.normalize ? meta.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : meta;
+            if (nonSendRe.test(ascii)) return false;
+            const visibleTxt = cleanButtonLabel(b);
+            if (visibleTxt.length > 16) return false;
+            const hasGraphic = Boolean(b.querySelector && b.querySelector('svg, mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded'));
+            if (!hasGraphic && !/^(send|submit|envoyer|ask)$/i.test(visibleTxt)) return false;
+            return true;
+          });
+          if (zoneBtns.length) {
+            // Prefer the rightmost bottom-row button inside the composer (standard React/Base UI blue ↑ Send button).
+            zoneBtns.sort((a, b) => {
+              const ra = typeof a.getBoundingClientRect === 'function' ? (a.getBoundingClientRect() || {}) : {};
+              const rb = typeof b.getBoundingClientRect === 'function' ? (b.getBoundingClientRect() || {}) : {};
+              const bottomDiff = Number(rb.bottom || 0) - Number(ra.bottom || 0);
+              if (Math.abs(bottomDiff) > 20) return bottomDiff;
+              return Number(rb.right || 0) - Number(ra.right || 0);
+            });
+            return zoneBtns[0];
+          }
+        }
       }
       return null;
     },
@@ -2913,6 +3324,7 @@
       const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
       const allowStaleOnly = Boolean(opts && opts.allowStaleOnly);
       const lastSubmittedPrompt = String((opts && opts.lastSubmittedPrompt) || '');
+      const extraStaleList = Array.isArray(opts && opts.autoInjectedPrompts) ? opts.autoInjectedPrompts : [];
       const allowAttachments = Boolean(opts && opts.allowAttachments);
       if (this.isGenerating(root)) return { ok: false, reason: 'Model is currently generating' };
       const composer = this.findComposer(root);
@@ -2922,7 +3334,7 @@
         return { ok: false, hasUserAttachment: true, reason: 'User attachment present in composer' };
       }
       const existing = getEditableText(composer);
-      if (existing && (!allowNonEmpty || (allowStaleOnly && !isStaleAutoContinueText(existing, text, lastSubmittedPrompt)))) {
+      if (existing && (!allowNonEmpty || (allowStaleOnly && !isStaleAutoContinueText(existing, text, lastSubmittedPrompt, extraStaleList)))) {
         // Never overwrite or hijack text already staged in the composer by the user.
         return { ok: false, hasUserDraft: true, reason: allowStaleOnly ? 'User draft present in composer' : 'Composer not empty' };
       }
@@ -2936,31 +3348,39 @@
         if (hasAttachNow && typeof this.hasComposerAttachment === 'function' && !this.hasComposerAttachment(root)) return true;
         return false;
       };
-      if (!setEditableValue(composer, text)) {
-        return { ok: false, reason: 'Failed to write prompt into composer' };
-      }
-      if (
-        normalizeForCompare(getEditableText(composer)) !== normalizeForCompare(text) &&
-        typeof window !== 'undefined' &&
-        typeof window.__reboundCdpSend === 'function'
-      ) {
+      const cdpInsertFresh = async () => {
+        if (typeof window === 'undefined' || typeof window.__reboundCdpSend !== 'function') return;
         try {
           if (typeof composer.focus === 'function') composer.focus();
-          const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
-          if (sel && typeof document.createRange === 'function') {
-            const range = document.createRange();
-            range.selectNodeContents(composer);
-            sel.removeAllRanges();
-            sel.addRange(range);
-          }
-          // Explicitly clear composer via trusted CDP Ctrl+A + Backspace before CDP_INSERT_TEXT
-          // so text is never appended onto residual content in background tabs.
+          const selectAllInComposer = () => {
+            const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+            if (sel && typeof document.createRange === 'function') {
+              const range = document.createRange();
+              range.selectNodeContents(composer);
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+          };
+          selectAllInComposer();
+          // Clear composer ONLY via editor-native deletion (execCommand / trusted CDP Ctrl+A + Backspace).
+          // NEVER call composer.replaceChildren() before CDP_INSERT_TEXT: on React/Lexical editors,
+          // wiping DOM nodes behind the editor's back leaves its internal state intact and causes
+          // Input.insertText to concatenate a duplicate copy right onto the first copy.
           if (getEditableText(composer)) {
+            try {
+              if (typeof document.execCommand === 'function') {
+                document.execCommand('selectAll', false);
+                document.execCommand('delete', false);
+              }
+            } catch { /* ignore */ }
+            await bgSleep(25);
+          }
+          if (getEditableText(composer)) {
+            if (typeof composer.focus === 'function') composer.focus();
+            selectAllInComposer();
             await window.__reboundCdpSend({ type: 'CDP_PRESS_KEY', key: 'a', code: 'KeyA', ctrlKey: true }).catch(() => {});
             await window.__reboundCdpSend({ type: 'CDP_PRESS_KEY', key: 'Backspace', code: 'Backspace' }).catch(() => {});
-            if (getEditableText(composer) && typeof composer.replaceChildren === 'function') {
-              composer.replaceChildren();
-            }
+            await bgSleep(45);
           }
           if (!getEditableText(composer)) {
             await window.__reboundCdpSend({ type: 'CDP_INSERT_TEXT', text });
@@ -2968,18 +3388,46 @@
         } catch {
           // ignore CDP insert error and verify final DOM value below
         }
+      };
+      if (!setEditableValue(composer, text)) {
+        return { ok: false, reason: 'Failed to write prompt into composer' };
+      }
+      if (normalizeForCompare(getEditableText(composer)) !== normalizeForCompare(text)) {
+        await cdpInsertFresh();
       }
       const actualBeforeWait = getEditableText(composer);
       if (!didSubmitTakeEffect() && actualBeforeWait && normalizeForCompare(actualBeforeWait) !== normalizeForCompare(text)) {
         return { ok: false, reason: 'Composer text mismatch before send (aborted to prevent duplicate)' };
       }
       let sendBtn = null;
+      let triedCdpReinsert = false;
       const deadline = Date.now() + 1200;
       while (Date.now() < deadline) {
         await bgSleep(35);
         if (didSubmitTakeEffect()) return { ok: true };
         sendBtn = this.findSendButton(root);
         if (sendBtn) break;
+        // On React/Lexical editors, direct DOM writes may leave React state empty (Send stays disabled/mic-only).
+        // Retry once via trusted CDP_INSERT_TEXT ONLY if text mismatched or the app explicitly says Send is disabled/mic-only.
+        if (
+          !triedCdpReinsert &&
+          deadline - Date.now() < 850 &&
+          typeof window !== 'undefined' &&
+          typeof window.__reboundCdpSend === 'function'
+        ) {
+          const curTxt = getEditableText(composer);
+          const curSendState = typeof this.getComposerSendState === 'function' ? this.getComposerSendState(root) : 'unknown';
+          if (
+            normalizeForCompare(curTxt) !== normalizeForCompare(text) ||
+            curSendState === 'disabled' ||
+            curSendState === 'mic_only'
+          ) {
+            triedCdpReinsert = true;
+            await cdpInsertFresh();
+          } else {
+            triedCdpReinsert = true;
+          }
+        }
       }
       if (didSubmitTakeEffect()) return { ok: true };
       const actualBeforeClick = getEditableText(composer);
@@ -3253,6 +3701,7 @@
     },
     findComposer(doc) {
       const root = doc || document;
+      const excluded = '#rebound-autocontinue-host, [data-testid="assistant-message"], [data-testid="user-message"], [role="dialog"], [role="alertdialog"], nav, aside, header';
       const selectors = [
         'div.ProseMirror[contenteditable="true"]',
         '[data-testid="chat-input"][contenteditable="true"]',
@@ -3261,10 +3710,38 @@
         'textarea',
       ];
       for (const sel of selectors) {
-        const el = [...root.querySelectorAll(sel)].find(e => !e.closest('#rebound-autocontinue-host') && isVisible(e));
-        if (el) return el;
+        const matches = [...root.querySelectorAll(sel)].filter(e => !(e.closest && e.closest(excluded)) && isVisible(e));
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) {
+          matches.sort((a, b) => {
+            const ba = typeof a.getBoundingClientRect === 'function' ? Number((a.getBoundingClientRect() || {}).bottom || 0) : 0;
+            const bb = typeof b.getBoundingClientRect === 'function' ? Number((b.getBoundingClientRect() || {}).bottom || 0) : 0;
+            return bb - ba;
+          });
+          return matches[0];
+        }
       }
       return null;
+    },
+    getComposerSendState(doc) {
+      const root = doc || document;
+      if (this.isGenerating(root)) return 'unknown';
+      if (this.findSendButton(root)) return 'enabled';
+      const disabledSelectors = [
+        'button[aria-label*="Send Message" i][disabled]',
+        'button[aria-label*="Send Message" i][aria-disabled="true"]',
+        'button[aria-label*="Send" i][disabled]',
+        'button[aria-label*="Send" i][aria-disabled="true"]',
+        'button[aria-label*="Envoyer" i][disabled]',
+        'button[aria-label*="Envoyer" i][aria-disabled="true"]',
+        'button[data-testid="send-button"][disabled]',
+        'button[data-testid="send-button"][aria-disabled="true"]',
+      ];
+      for (const sel of disabledSelectors) {
+        const btn = [...root.querySelectorAll(sel)].find(b => !(b.closest && b.closest('#rebound-autocontinue-host')) && isVisible(b));
+        if (btn) return 'disabled';
+      }
+      return 'unknown';
     },
     findSendButton(doc) {
       const root = doc || document;
@@ -3289,8 +3766,9 @@
       const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
       const allowStaleOnly = Boolean(opts && opts.allowStaleOnly);
       const lastSubmittedPrompt = String((opts && opts.lastSubmittedPrompt) || '');
+      const extraStaleList = Array.isArray(opts && opts.autoInjectedPrompts) ? opts.autoInjectedPrompts : [];
       const existing = getEditableText(composer);
-      if (existing && (!allowNonEmpty || (allowStaleOnly && !isStaleAutoContinueText(existing, text, lastSubmittedPrompt)))) {
+      if (existing && (!allowNonEmpty || (allowStaleOnly && !isStaleAutoContinueText(existing, text, lastSubmittedPrompt, extraStaleList)))) {
         return { ok: false, hasUserDraft: true, reason: allowStaleOnly ? 'User draft present in composer' : 'Composer already has unsent text' };
       }
       if (typeof composer.focus === 'function') composer.focus();
@@ -3468,8 +3946,14 @@
       lastAllowAt: 0,
       sessionActivitySinceMs: Date.now(),
       lastComposerInputAt: 0,
+      lastComposerAttachAt: 0,
+      lastUserSubmitAt: 0,
+      lastUserSubmittedText: '',
       composerDraftArmed: false,
       lastSubmittedPrompt: '',
+      autoInjectedPrompts: [],
+      dismissedDraftSig: '',
+      lastDraftInfo: null,
       lastUrl: location.href,
       boundConversationUrl: location.href,
       projectScope: (() => {
@@ -3918,6 +4402,49 @@
       }
     }
 
+    function recordAutoInjectedPrompt(promptText) {
+      const p = String(promptText || '').trim();
+      if (!p) return;
+      state.lastSubmittedPrompt = p;
+      const norm = normalizeForCompare(p);
+      if (!norm) return;
+      const list = Array.isArray(state.autoInjectedPrompts) ? state.autoInjectedPrompts : [];
+      if (!list.some(x => normalizeForCompare(x) === norm)) {
+        list.push(p);
+        if (list.length > 8) list.shift();
+      }
+      state.autoInjectedPrompts = list;
+    }
+
+    function inspectLiveDraft(inPostSubmitGrace) {
+      return inspectComposerDraft(document, adapter, {
+        now: Date.now(),
+        inPostSubmitGrace: Boolean(inPostSubmitGrace),
+        lastComposerInputAt: state.lastComposerInputAt,
+        lastComposerAttachAt: state.lastComposerAttachAt,
+        lastUserSubmitAt: state.lastUserSubmitAt,
+        lastUserSubmittedText: state.lastUserSubmittedText,
+        lastSubmittedPrompt: state.lastSubmittedPrompt,
+        autoInjectedPrompts: state.autoInjectedPrompts,
+        dismissedDraftSig: state.dismissedDraftSig,
+      });
+    }
+
+    function formatDraftReason(info) {
+      if (!info || !info.hasDraft) return '';
+      if (info.kind === 'attachment') {
+        return info.preview
+          ? `Waiting: attachment in composer (${info.source}: ${info.preview})`
+          : 'Waiting: unsent attachment in composer';
+      }
+      if (info.isTyping) {
+        return 'Waiting: typing draft in composer';
+      }
+      return info.preview
+        ? `Waiting: draft in composer ("${info.preview}")`
+        : 'Waiting: unsent draft in composer';
+    }
+
     function setEnabled(next) {
       const want = Boolean(next);
       if (want === state.enabled) return;
@@ -3931,6 +4458,8 @@
         state.asyncWaitStreak = 0;
         state.mcpBusySince = 0;
         state.sessionWrapUpSent = false;
+        state.dismissedDraftSig = '';
+        state.lastDraftInfo = null;
         state.sessionActivitySinceMs = Date.now();
         state.lastUrl = location.href;
         state.boundConversationUrl = location.href;
@@ -3940,9 +4469,9 @@
         state.statusReason = 'Watching for turn end';
         lastProcessedEl = null;
         lastProcessedRaw = '';
-        const compNow = adapter.findComposer(document);
-        const draftNow = compNow ? getEditableText(compNow) : '';
-        state.composerDraftArmed = Boolean(draftNow && !isStaleAutoContinueText(draftNow, '', state.lastSubmittedPrompt));
+        const draftInit = inspectLiveDraft(false);
+        state.composerDraftArmed = Boolean(draftInit.hasDraft);
+        state.lastDraftInfo = draftInit.hasDraft ? draftInit : null;
         // Allow immediate evaluation of the currently visible last turn (e.g. already showing a "Yes, Please" or continue cue).
         const turnsNow = adapter.findModelTurns(document);
         if (turnsNow.length) {
@@ -4041,7 +4570,8 @@
       }
 
       const inPostSubmitGrace = Boolean(state.lastUserSubmitAt && (Date.now() - state.lastUserSubmitAt < 2200));
-      if (!inPostSubmitGrace && typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document)) {
+      const draftInfo = inspectLiveDraft(inPostSubmitGrace);
+      if (draftInfo.hasDraft) {
         const turnsAtt = adapter.findModelTurns(document);
         const lastAttTxt = turnsAtt.length ? adapter.extractTurnText(turnsAtt[turnsAtt.length - 1]) : '';
         const isTerminalTurn = hasExplicitAskTag(lastAttTxt) ||
@@ -4057,44 +4587,15 @@
             clearTimeout(settleTimer);
             settleTimer = null;
           }
-          if (state.status !== 'composer_attachment') {
-            state.status = 'composer_attachment';
-            state.statusReason = 'Waiting: unsent attachment in composer';
-            render();
-          }
-          return;
-        }
-      }
-
-      const compLive = adapter.findComposer(document);
-      const liveDraftText = compLive ? getEditableText(compLive) : '';
-      const hasLiveUserDraft = Boolean(!inPostSubmitGrace && liveDraftText && !isStaleAutoContinueText(liveDraftText, '', state.lastSubmittedPrompt));
-      const isActivelyTypingDraft = Boolean(hasLiveUserDraft && state.lastComposerInputAt && (Date.now() - state.lastComposerInputAt < 2500));
-      if (hasLiveUserDraft) {
-        const turnsDraft = adapter.findModelTurns(document);
-        const lastDraftTxt = turnsDraft.length ? adapter.extractTurnText(turnsDraft[turnsDraft.length - 1]) : '';
-        const isTerminalDraftTurn = hasExplicitAskTag(lastDraftTxt) ||
-          hasExplicitDoneTag(lastDraftTxt) ||
-          (hasExplicitCompletionCue(lastDraftTxt) &&
-            !hasExplicitContinueCue(lastDraftTxt) &&
-            !hasUnclosedCodeFence(lastDraftTxt) &&
-            !hasOpenChecklistItems(lastDraftTxt) &&
-            !parseWaitDirective(lastDraftTxt));
-        if (!isTerminalDraftTurn) {
-          pendingSettleDueAt = 0;
-          if (settleTimer) {
-            clearTimeout(settleTimer);
-            settleTimer = null;
-          }
-          const nextReason = isActivelyTypingDraft
-            ? 'Waiting: typing draft in composer'
-            : 'Waiting: unsent draft in composer';
-          if (state.status !== 'composer_draft' || state.statusReason !== nextReason) {
-            state.status = 'composer_draft';
+          state.lastDraftInfo = draftInfo;
+          const nextStatus = draftInfo.kind === 'attachment' ? 'composer_attachment' : 'composer_draft';
+          const nextReason = formatDraftReason(draftInfo);
+          if (state.status !== nextStatus || state.statusReason !== nextReason) {
+            state.status = nextStatus;
             state.statusReason = nextReason;
             render();
           }
-          if (isActivelyTypingDraft) {
+          if (draftInfo.isTyping) {
             const remTypingMs = Math.max(250, 2600 - (Date.now() - state.lastComposerInputAt));
             settleTimer = setTimeout(() => {
               settleTimer = null;
@@ -4103,6 +4604,9 @@
           }
           return;
         }
+      } else {
+        state.lastDraftInfo = null;
+        if (state.composerDraftArmed) state.composerDraftArmed = false;
       }
 
       // If we are counting down a smart delay / async wait / rate-limit reset on this turn, update countdown or fire when due
@@ -4153,12 +4657,7 @@
       const retryBtn = adapter.findRetryButton(document);
       const errorText = adapter.detectErrorText(document);
 
-      const compForSkip = adapter.findComposer(document);
-      const hasArmedDraft = Boolean(
-        state.composerDraftArmed &&
-        compForSkip &&
-        !isStaleAutoContinueText(getEditableText(compForSkip), '', state.lastSubmittedPrompt)
-      );
+      const hasArmedDraft = Boolean(state.composerDraftArmed && draftInfo.hasDraft);
       const hasQueuedAttach = Boolean(
         state.autoAttach &&
         collectPendingAttachments(state.groundTruth, consumedAttachmentIds).ids.length > 0
@@ -4388,8 +4887,12 @@
       return { ok: false, error: (resp && resp.error) || 'Failed to save generated media.' };
     }
 
+    let actAfterSettleRunning = false;
+
     async function actAfterSettle() {
-      if (!state.enabled || state.inFlight) return;
+      if (!state.enabled || state.inFlight || actAfterSettleRunning) return;
+      actAfterSettleRunning = true;
+      try {
       if (!guardConversationScope()) return;
       if (adapter.isGenerating(document)) {
         pendingSettleSig = '';
@@ -4437,11 +4940,17 @@
       } else {
         state.mcpBusySince = 0;
       }
-      const compNow = adapter.findComposer(document);
-      const rawComposerDraft = compNow ? getEditableText(compNow) : '';
-      const hasUserDraft = Boolean(rawComposerDraft && !isStaleAutoContinueText(rawComposerDraft, '', state.lastSubmittedPrompt));
-      if (!hasUserDraft) state.composerDraftArmed = false;
-      const isTypingDraft = Boolean(hasUserDraft && state.lastComposerInputAt && (Date.now() - state.lastComposerInputAt < 2500));
+      const inPostSubmitGraceSettle = Boolean(state.lastUserSubmitAt && (Date.now() - state.lastUserSubmitAt < 2200));
+      const draftSettle = inspectLiveDraft(inPostSubmitGraceSettle);
+      const hasUserAttachment = Boolean(draftSettle.hasDraft && draftSettle.kind === 'attachment');
+      const hasUserDraft = Boolean(draftSettle.hasDraft && draftSettle.kind === 'text');
+      if (!draftSettle.hasDraft) {
+        state.composerDraftArmed = false;
+        state.lastDraftInfo = null;
+      } else {
+        state.lastDraftInfo = draftSettle;
+      }
+      const isTypingDraft = Boolean(hasUserDraft && draftSettle.isTyping);
 
       if (geminiAcct && (Date.now() - Number(state.geminiUsage.updatedAtMs || 0) > 8000)) {
         await Promise.race([pollGeminiUsage(false), bgSleep(1500)]).catch(() => {});
@@ -4451,7 +4960,7 @@
       const snapshot = {
         isGenerating: false,
         pendingUserTurn: typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document),
-        hasUserAttachment: typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document),
+        hasUserAttachment,
         hasUserDraft,
         isTypingDraft,
         hasContinueButton: Boolean(continueBtn),
@@ -4502,9 +5011,9 @@
                 ? 'awaiting_response'
                 : 'watching';
         state.statusReason = effectiveDecision.state === 'composer_attachment'
-          ? 'Waiting: unsent attachment in composer'
+          ? (formatDraftReason(draftSettle) || 'Waiting: unsent attachment in composer')
           : effectiveDecision.state === 'composer_draft'
-            ? (effectiveDecision.reason === 'user_typing_draft' ? 'Waiting: typing draft in composer' : 'Waiting: unsent draft in composer')
+            ? (formatDraftReason(draftSettle) || (effectiveDecision.reason === 'user_typing_draft' ? 'Waiting: typing draft in composer' : 'Waiting: unsent draft in composer'))
             : effectiveDecision.state === 'awaiting_response'
               ? 'Waiting for model response...'
               : effectiveDecision.reason;
@@ -4617,11 +5126,11 @@
         effectiveDecision.action === 'attach_and_send' ||
         effectiveDecision.action === 'extract_media'
       ) {
-        const compCheck = adapter.findComposer(document);
-        const draftCheck = compCheck ? getEditableText(compCheck) : '';
-        if (draftCheck && !isStaleAutoContinueText(draftCheck, '', state.lastSubmittedPrompt)) {
-          state.status = 'composer_draft';
-          state.statusReason = 'Waiting: unsent draft in composer';
+        const draftFinal = inspectLiveDraft(Boolean(state.lastUserSubmitAt && (Date.now() - state.lastUserSubmitAt < 2200)));
+        if (draftFinal.hasDraft && !(effectiveDecision.action === 'attach_and_send' && draftFinal.kind === 'attachment')) {
+          state.lastDraftInfo = draftFinal;
+          state.status = draftFinal.kind === 'attachment' ? 'composer_attachment' : 'composer_draft';
+          state.statusReason = formatDraftReason(draftFinal);
           render();
           return;
         }
@@ -4656,10 +5165,12 @@
               cleanText.normalize ? cleanText.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : cleanText
             );
             const follow = buildExtractionFollowUpPrompt(exRes.savedPaths, { isFrench: isFr });
+            recordAutoInjectedPrompt(follow);
             const sendRes = await adapter.submitPrompt(document, follow, {
               allowNonEmpty: true,
               allowStaleOnly: true,
               lastSubmittedPrompt: state.lastSubmittedPrompt,
+              autoInjectedPrompts: state.autoInjectedPrompts,
             });
             const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
             if (sentOk) {
@@ -4717,10 +5228,12 @@
               cleanText.normalize ? cleanText.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : cleanText
             );
             const basePrompt = buildAttachmentFollowUpPrompt(effectiveDecision.attachLabels || [], { isFrench: isFr });
+            recordAutoInjectedPrompt(basePrompt);
             const sendRes = await adapter.submitPrompt(document, basePrompt, {
               allowNonEmpty: true,
               allowStaleOnly: true,
               lastSubmittedPrompt: state.lastSubmittedPrompt,
+              autoInjectedPrompts: state.autoInjectedPrompts,
               allowAttachments: true,
             });
             const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
@@ -4798,10 +5311,12 @@
           state.consecutiveRetries += 1;
           state.lastActionAt = Date.now();
           const basePrompt = buildContinuationPrompt(snapshot, state, state.consecutiveCount + 1);
+          recordAutoInjectedPrompt(basePrompt);
           const sendRes = await adapter.submitPrompt(document, basePrompt, {
             allowNonEmpty: true,
             allowStaleOnly: true,
             lastSubmittedPrompt: state.lastSubmittedPrompt,
+            autoInjectedPrompts: state.autoInjectedPrompts,
           });
           const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
           if (sentOk) {
@@ -4820,12 +5335,16 @@
           } else {
             if (sendRes && sendRes.hasUserDraft) {
               state.consecutiveRetries = Math.max(0, state.consecutiveRetries - 1);
+              const dNow = inspectLiveDraft(false);
+              state.lastDraftInfo = dNow.hasDraft ? dNow : null;
               state.status = 'composer_draft';
-              state.statusReason = 'Waiting: unsent draft in composer';
+              state.statusReason = formatDraftReason(dNow) || 'Waiting: unsent draft in composer';
             } else if (sendRes && sendRes.hasUserAttachment) {
               state.consecutiveRetries = Math.max(0, state.consecutiveRetries - 1);
+              const dNow = inspectLiveDraft(false);
+              state.lastDraftInfo = dNow.hasDraft ? dNow : null;
               state.status = 'composer_attachment';
-              state.statusReason = 'Waiting: unsent attachment in composer';
+              state.statusReason = formatDraftReason(dNow) || 'Waiting: unsent attachment in composer';
             } else {
               stopNow((sendRes && sendRes.reason) || 'Could not submit retry prompt', true);
             }
@@ -4884,21 +5403,27 @@
             state.statusReason = 'Waiting for model response (prompt already sent)...';
             return;
           }
+          recordAutoInjectedPrompt(basePrompt);
           const sendRes = await adapter.submitPrompt(document, basePrompt, {
             allowNonEmpty: true,
             allowStaleOnly: true,
             lastSubmittedPrompt: state.lastSubmittedPrompt,
+            autoInjectedPrompts: state.autoInjectedPrompts,
           });
           const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
           if (!sentOk) {
             if (sendRes && sendRes.hasUserDraft) {
+              const dNow = inspectLiveDraft(false);
+              state.lastDraftInfo = dNow.hasDraft ? dNow : null;
               state.status = 'composer_draft';
-              state.statusReason = 'Waiting: unsent draft in composer';
+              state.statusReason = formatDraftReason(dNow) || 'Waiting: unsent draft in composer';
               return;
             }
             if (sendRes && sendRes.hasUserAttachment) {
+              const dNow = inspectLiveDraft(false);
+              state.lastDraftInfo = dNow.hasDraft ? dNow : null;
               state.status = 'composer_attachment';
-              state.statusReason = 'Waiting: unsent attachment in composer';
+              state.statusReason = formatDraftReason(dNow) || 'Waiting: unsent attachment in composer';
               return;
             }
             if (adapter.isGenerating(document)) {
@@ -4942,6 +5467,9 @@
         state.inFlight = false;
         render();
       }
+      } finally {
+        actAfterSettleRunning = false;
+      }
     }
 
     // Track user typing inside the chat composer & reset counters on manual submit
@@ -4952,6 +5480,7 @@
       const composer = adapter.findComposer(document);
       if (!composer || (target !== composer && !composer.contains(target))) return;
       state.lastComposerInputAt = Date.now();
+      state.dismissedDraftSig = '';
       const draft = getEditableText(composer);
       if (!draft) {
         state.composerDraftArmed = false;
@@ -4965,13 +5494,20 @@
       if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
       const composer = adapter.findComposer(document);
       if (!composer || (target !== composer && !composer.contains(target))) return;
+      const submittedTxt = getEditableText(composer);
       const hasDraft = Boolean(
-        getEditableText(composer) ||
+        submittedTxt ||
         (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document))
       );
       state.composerDraftArmed = false;
       state.lastComposerInputAt = 0;
-      if (hasDraft) state.lastUserSubmitAt = Date.now();
+      state.lastComposerAttachAt = 0;
+      state.dismissedDraftSig = '';
+      state.lastDraftInfo = null;
+      if (hasDraft) {
+        state.lastUserSubmitAt = Date.now();
+        state.lastUserSubmittedText = submittedTxt;
+      }
       state.consecutiveCount = 0;
       state.consecutiveRetries = 0;
       state.allowCount = 0;
@@ -5009,13 +5545,20 @@
         || (target.closest && target.closest('button.send-button') && !adapter.isGenerating(document));
       if (clickedSend) {
         const comp = adapter.findComposer(document);
+        const submittedTxt = comp ? getEditableText(comp) : '';
         const hasDraft = Boolean(
-          (comp && getEditableText(comp)) ||
+          submittedTxt ||
           (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document))
         );
         state.composerDraftArmed = false;
         state.lastComposerInputAt = 0;
-        if (hasDraft) state.lastUserSubmitAt = Date.now();
+        state.lastComposerAttachAt = 0;
+        state.dismissedDraftSig = '';
+        state.lastDraftInfo = null;
+        if (hasDraft) {
+          state.lastUserSubmitAt = Date.now();
+          state.lastUserSubmittedText = submittedTxt;
+        }
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
         state.allowCount = 0;
@@ -5040,12 +5583,24 @@
       if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
       const zone = typeof adapter.findComposerZone === 'function' ? adapter.findComposerZone(document) : adapter.findComposer(document);
       if (zone && (target === zone || zone.contains(target))) {
-        state.lastComposerInputAt = Date.now();
+        const nowTs = Date.now();
+        state.lastComposerInputAt = nowTs;
+        state.lastComposerAttachAt = nowTs;
+        state.dismissedDraftSig = '';
+      }
+    };
+    const onDocFileChange = ev => {
+      if (!ev.isTrusted || state.inFlight) return;
+      const target = ev.target;
+      if (target && target.tagName === 'INPUT' && target.type === 'file' && target.files && target.files.length > 0) {
+        state.lastComposerAttachAt = Date.now();
+        state.dismissedDraftSig = '';
       }
     };
     document.addEventListener('input', onDocInput, true);
     document.addEventListener('paste', onDocComposerPasteOrDrop, true);
     document.addEventListener('drop', onDocComposerPasteOrDrop, true);
+    document.addEventListener('change', onDocFileChange, true);
     document.addEventListener('keydown', onDocKeydown, true);
     document.addEventListener('click', onDocClick, true);
 
@@ -5405,6 +5960,43 @@
         ? `Status: ${state.status} — ${state.statusReason} (${state.consecutiveCount}/${state.maxConsecutive})`
         : `Status: ${state.status} (${state.consecutiveCount}/${state.maxConsecutive})`;
       ctrl.append(statusLine);
+
+      if (state.enabled && (state.status === 'composer_draft' || state.status === 'composer_attachment')) {
+        const drRow = document.createElement('div');
+        drRow.className = 'row';
+        drRow.setAttribute('data-rebound-draft-diag', '1');
+        const drTxt = document.createElement('span');
+        drTxt.className = 'muted';
+        const dInfo = state.lastDraftInfo;
+        drTxt.textContent = dInfo && dInfo.hasDraft
+          ? (dInfo.kind === 'attachment'
+            ? `Draft lock: ${dInfo.source}${dInfo.preview ? ` (${dInfo.preview})` : ''}`
+            : `Draft lock: "${dInfo.preview || 'text'}"`)
+          : 'Draft lock active';
+        const bDismissDraft = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn primary sm',
+          textContent: 'Ignore & continue',
+          title: 'Dismiss this detected draft once and resume Auto-Continue immediately',
+        });
+        bDismissDraft.addEventListener('click', () => {
+          const curInfo = inspectLiveDraft(false);
+          if (curInfo && curInfo.signature) {
+            state.dismissedDraftSig = curInfo.signature;
+          } else if (state.lastDraftInfo && state.lastDraftInfo.signature) {
+            state.dismissedDraftSig = state.lastDraftInfo.signature;
+          }
+          state.composerDraftArmed = false;
+          state.lastDraftInfo = null;
+          state.status = 'watching';
+          state.statusReason = 'Draft ignored — resuming...';
+          addLog('info', 'User dismissed Draft lock — resuming', true);
+          render();
+          evaluatePage().catch(() => {});
+        });
+        drRow.append(drTxt, bDismissDraft);
+        ctrl.append(drRow);
+      }
 
       if (state.status === 'cooldown' && state.delayUntil > Date.now()) {
         const cdRow = document.createElement('div');
@@ -5798,8 +6390,9 @@
         const comp = adapter.findComposer(document);
         const draft = comp ? getEditableText(comp) : '';
         const basePrompt = buildContinuationPrompt(snap, state, state.consecutiveCount + 1);
-        const merged = mergePromptWithComposerDraft(basePrompt, draft, state.lastSubmittedPrompt);
-        const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
+        const merged = mergePromptWithComposerDraft(basePrompt, draft, state.lastSubmittedPrompt, state.autoInjectedPrompts);
+        recordAutoInjectedPrompt(merged.text);
+        const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true, autoInjectedPrompts: state.autoInjectedPrompts });
         const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
         if (sentOk) {
           state.lastSubmittedPrompt = merged.text;
@@ -5886,7 +6479,8 @@
           if (!promptText) return;
           state.harnessConfirmOpen = false;
           render();
-          const sendRes = await adapter.submitPrompt(document, promptText, { allowNonEmpty: true });
+          recordAutoInjectedPrompt(promptText);
+          const sendRes = await adapter.submitPrompt(document, promptText, { allowNonEmpty: true, autoInjectedPrompts: state.autoInjectedPrompts });
           const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
           if (sentOk) {
             state.lastSubmittedPrompt = promptText;
@@ -6040,6 +6634,7 @@
       document.removeEventListener('input', onDocInput, true);
       document.removeEventListener('paste', onDocComposerPasteOrDrop, true);
       document.removeEventListener('drop', onDocComposerPasteOrDrop, true);
+      document.removeEventListener('change', onDocFileChange, true);
       document.removeEventListener('keydown', onDocKeydown, true);
       document.removeEventListener('click', onDocClick, true);
       document.removeEventListener('rebound-autocontinue-takeover', onTakeover);
@@ -6122,6 +6717,7 @@
     buildHarnessCommandPrompt,
     buildContinuationPrompt,
     getEditableText,
+    inspectComposerDraft,
     isStaleAutoContinueText,
     mergePromptWithComposerDraft,
     normalizeTurnCap,
