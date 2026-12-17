@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.46.4';
+  const AUTOCONTINUE_VERSION = '3.46.5';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -55,6 +55,8 @@
     backoffEnabled: true, // Progressive backoff on consecutive pending/in-progress wait turns
     autoWrapUpEnabled: true, // Auto wrap-up at >=90% session quota to prevent model degradation (ON by default)
     autoWrapUpPct: 90,
+    autoSendIdleDraft: true, // Auto-send an idle user draft after idleDraftDelaySec of inactivity (ON by default, cancellable)
+    idleDraftDelaySec: 10,
     customPrompt: '',
   };
 
@@ -2196,6 +2198,117 @@
     };
   }
 
+  /**
+   * Pure decision helper for queued user drafts (Enter pressed while streaming)
+   * and optional opt-in idle-draft auto-send (when composer is unfocused & idle).
+   */
+  function resolveQueuedDraftAction(draftInfo, opts) {
+    const o = opts || {};
+    const hasTextDraft = Boolean(draftInfo && draftInfo.hasDraft && draftInfo.kind === 'text' && draftInfo.signature);
+    if (!hasTextDraft) {
+      return {
+        action: 'none',
+        clearQueue: Boolean(o.queuedDraftSig),
+        resetIdleClock: true,
+        startIdleClock: false,
+        remainingSec: 0,
+        reason: '',
+      };
+    }
+    if (o.queuedDraftSig) {
+      if (o.queuedDraftSig !== draftInfo.signature) {
+        return {
+          action: 'cancel_queue',
+          clearQueue: true,
+          resetIdleClock: true,
+          startIdleClock: false,
+          remainingSec: 0,
+          reason: 'draft_edited',
+        };
+      }
+      if (o.isGenerating || o.pendingUserTurn) {
+        return {
+          action: 'wait_queued',
+          clearQueue: false,
+          resetIdleClock: true,
+          startIdleClock: false,
+          remainingSec: 0,
+          reason: 'queued_until_turn_end',
+        };
+      }
+      if (draftInfo.isTyping) {
+        return {
+          action: 'wait_queued',
+          clearQueue: false,
+          resetIdleClock: true,
+          startIdleClock: false,
+          remainingSec: 0,
+          reason: 'user_typing_draft',
+        };
+      }
+      return {
+        action: 'send_queued',
+        clearQueue: false,
+        resetIdleClock: true,
+        startIdleClock: false,
+        remainingSec: 0,
+        reason: 'user_queued_draft',
+      };
+    }
+    if (o.autoSendIdleDraft && (!o.idleDraftPausedSig || o.idleDraftPausedSig !== draftInfo.signature)) {
+      if (o.isGenerating || o.pendingUserTurn || draftInfo.isTyping) {
+        return {
+          action: 'wait_draft',
+          clearQueue: false,
+          resetIdleClock: true,
+          startIdleClock: false,
+          remainingSec: 0,
+          reason: 'draft_active',
+        };
+      }
+      const delayMs = Math.max(3, Math.min(120, Number(o.idleDraftDelaySec || DEFAULT_CONFIG.idleDraftDelaySec || 10))) * 1000;
+      const since = Number(o.idleDraftSince || 0);
+      const nowTs = Number(o.now || Date.now());
+      if (!since) {
+        return {
+          action: 'countdown_idle',
+          clearQueue: false,
+          resetIdleClock: false,
+          startIdleClock: true,
+          remainingSec: Math.ceil(delayMs / 1000),
+          reason: 'idle_draft_countdown',
+        };
+      }
+      const elapsed = Math.max(0, nowTs - since);
+      if (elapsed >= delayMs) {
+        return {
+          action: 'send_idle',
+          clearQueue: false,
+          resetIdleClock: true,
+          startIdleClock: false,
+          remainingSec: 0,
+          reason: 'idle_draft_autosend',
+        };
+      }
+      return {
+        action: 'countdown_idle',
+        clearQueue: false,
+        resetIdleClock: false,
+        startIdleClock: false,
+        remainingSec: Math.max(1, Math.ceil((delayMs - elapsed) / 1000)),
+        reason: 'idle_draft_countdown',
+      };
+    }
+    return {
+      action: 'wait_draft',
+      clearQueue: false,
+      resetIdleClock: true,
+      startIdleClock: false,
+      remainingSec: 0,
+      reason: 'draft_locked',
+    };
+  }
+
   const GEMINI_STOP_QUERY = [
     'button[aria-label*="Stop response" i]',
     'button[aria-label*="Stop generating" i]',
@@ -3875,9 +3988,13 @@
         : s.status === 'extracting'
           ? 'Extract'
           : s.status === 'generating' || s.status === 'awaiting_response'
-            ? 'Live'
+            ? (s.queuedDraftSig ? 'Live · Queued' : 'Live')
+        : s.status === 'composer_queued'
+          ? 'Queued'
         : s.status === 'composer_attachment' || s.status === 'composer_draft'
-          ? 'Draft'
+          ? (s.status === 'composer_draft' && Number(s.idleDraftRemainingSec || 0) > 0
+            ? `Draft ${Math.max(1, Math.ceil(Number(s.idleDraftRemainingSec)))}s`
+            : 'Draft')
         : s.status === 'mcp_busy'
           ? 'Busy'
           : s.status === 'cooldown'
@@ -3967,6 +4084,15 @@
       backoffEnabled: DEFAULT_CONFIG.backoffEnabled,
       autoWrapUpEnabled: DEFAULT_CONFIG.autoWrapUpEnabled,
       autoWrapUpPct: DEFAULT_CONFIG.autoWrapUpPct,
+      autoSendIdleDraft: (() => {
+        try {
+          const saved = localStorage.getItem('rebound_ac_autosend_draft_v1');
+          return saved === null ? DEFAULT_CONFIG.autoSendIdleDraft : saved !== '0';
+        } catch {
+          return DEFAULT_CONFIG.autoSendIdleDraft;
+        }
+      })(),
+      idleDraftDelaySec: DEFAULT_CONFIG.idleDraftDelaySec,
       sessionWrapUpSent: false,
       customPrompt: '',
       consecutiveCount: 0,
@@ -3995,6 +4121,11 @@
       lastUserSubmitAt: 0,
       lastUserSubmittedText: '',
       composerDraftArmed: false,
+      queuedDraftSig: '',
+      queuedDraftAt: 0,
+      idleDraftSince: 0,
+      idleDraftRemainingSec: 0,
+      idleDraftPausedSig: '',
       lastSubmittedPrompt: '',
       autoInjectedPrompts: [],
       dismissedDraftSig: '',
@@ -4376,6 +4507,11 @@
       state.inFlight = false;
       state.mcpBusySince = 0;
       state.composerDraftArmed = false;
+      state.queuedDraftSig = '';
+      state.queuedDraftAt = 0;
+      state.idleDraftSince = 0;
+      state.idleDraftRemainingSec = 0;
+      state.idleDraftPausedSig = '';
       state.status = 'paused_manual_stop';
       state.statusReason = reason || 'Paused: you stopped the response (send a message to resume)';
       clearTimers();
@@ -4401,6 +4537,11 @@
       state.asyncWaitStreak = 0;
       state.mcpBusySince = 0;
       state.composerDraftArmed = false;
+      state.queuedDraftSig = '';
+      state.queuedDraftAt = 0;
+      state.idleDraftSince = 0;
+      state.idleDraftRemainingSec = 0;
+      state.idleDraftPausedSig = '';
       state.sessionWrapUpSent = false;
       waitedTurnKey = '';
       state.previousTexts = [];
@@ -4490,6 +4631,99 @@
         : 'Waiting: unsent draft in composer';
     }
 
+    function isComposerFocused() {
+      const comp = typeof adapter.findComposer === 'function' ? adapter.findComposer(document) : null;
+      const ae = typeof document !== 'undefined' ? document.activeElement : null;
+      return Boolean(comp && ae && (ae === comp || (typeof comp.contains === 'function' && comp.contains(ae))));
+    }
+
+    async function sendExistingUserDraft(trigger) {
+      if (state.inFlight || adapter.isGenerating(document)) return false;
+      const comp = typeof adapter.findComposer === 'function' ? adapter.findComposer(document) : null;
+      const draftTxt = comp ? getEditableText(comp) : '';
+      if (!draftTxt) {
+        state.composerDraftArmed = false;
+        state.queuedDraftSig = '';
+        state.queuedDraftAt = 0;
+        state.idleDraftSince = 0;
+        state.idleDraftRemainingSec = 0;
+        state.lastDraftInfo = null;
+        return false;
+      }
+      state.inFlight = true;
+      try {
+        const sendBtn = typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
+        state.composerDraftArmed = false;
+        state.queuedDraftSig = '';
+        state.queuedDraftAt = 0;
+        state.idleDraftSince = 0;
+        state.idleDraftRemainingSec = 0;
+        state.idleDraftPausedSig = '';
+        state.lastComposerInputAt = 0;
+        state.lastComposerAttachAt = 0;
+        state.dismissedDraftSig = '';
+        state.lastDraftInfo = null;
+        state.lastUserSubmitAt = Date.now();
+        state.lastUserSubmittedText = draftTxt;
+        state.consecutiveCount = 0;
+        state.consecutiveRetries = 0;
+        state.allowCount = 0;
+        state.asyncWaitStreak = 0;
+        state.sessionWrapUpSent = false;
+        state.sessionActivitySinceMs = Date.now();
+        waitedTurnKey = '';
+        clearDelayState();
+        state.previousTexts = [];
+        if (sendBtn) {
+          sendBtn.click();
+          if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+            await bgSleep(220);
+            const stillSame = !adapter.isGenerating(document) &&
+              normalizeForCompare(getEditableText(comp)) === normalizeForCompare(draftTxt);
+            if (stillSame) {
+              const r = typeof sendBtn.getBoundingClientRect === 'function' ? sendBtn.getBoundingClientRect() : null;
+              if (r && r.width > 4 && r.height > 4) {
+                await window.__reboundCdpSend({
+                  type: 'CDP_CLICK_POINT',
+                  x: r.left + r.width / 2,
+                  y: r.top + r.height / 2,
+                  showCursor: false,
+                }).catch(() => {});
+              } else {
+                if (typeof comp.focus === 'function') comp.focus();
+                await window.__reboundCdpSend({ type: 'CDP_DISPATCH_ENTER', ctrlKey: false }).catch(() => {});
+              }
+            }
+          }
+        } else if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+          if (typeof comp.focus === 'function') comp.focus();
+          await window.__reboundCdpSend({ type: 'CDP_DISPATCH_ENTER', ctrlKey: false }).catch(() => {});
+        } else {
+          return false;
+        }
+        state.status = 'awaiting_response';
+        state.statusReason = trigger === 'queued'
+          ? 'Sent queued draft — waiting for model response...'
+          : trigger === 'idle_auto'
+            ? 'Auto-sent idle draft — waiting for model response...'
+            : 'Sent user draft — waiting for model response...';
+        addLog(
+          'info',
+          trigger === 'queued'
+            ? 'Sent queued user draft automatically — resuming'
+            : trigger === 'idle_auto'
+              ? 'Auto-sent idle user draft — resuming'
+              : 'Sent user draft — resuming',
+          true
+        );
+        render();
+        setTimeout(() => { evaluatePage().catch(() => {}); }, 600);
+        return true;
+      } finally {
+        state.inFlight = false;
+      }
+    }
+
     function setEnabled(next) {
       const want = Boolean(next);
       if (want === state.enabled) return;
@@ -4504,6 +4738,11 @@
         state.mcpBusySince = 0;
         state.sessionWrapUpSent = false;
         state.dismissedDraftSig = '';
+        state.queuedDraftSig = '';
+        state.queuedDraftAt = 0;
+        state.idleDraftSince = 0;
+        state.idleDraftRemainingSec = 0;
+        state.idleDraftPausedSig = '';
         state.lastDraftInfo = null;
         state.sessionActivitySinceMs = Date.now();
         state.lastUrl = location.href;
@@ -4586,14 +4825,27 @@
       if (generating) {
         pendingSettleDueAt = 0;
         state.mcpBusySince = 0;
+        state.idleDraftSince = 0;
+        state.idleDraftRemainingSec = 0;
         clearDelayState();
         if (settleTimer) {
           clearTimeout(settleTimer);
           settleTimer = null;
         }
-        if (state.status !== 'generating') {
+        if (state.queuedDraftSig) {
+          const liveQ = inspectLiveDraft(false);
+          if (!liveQ.hasDraft || liveQ.kind !== 'text' || liveQ.signature !== state.queuedDraftSig) {
+            state.queuedDraftSig = '';
+            state.queuedDraftAt = 0;
+            render();
+          }
+        }
+        const genReason = state.queuedDraftSig
+          ? 'Model responding... (draft queued to send next)'
+          : 'Model responding...';
+        if (state.status !== 'generating' || state.statusReason !== genReason) {
           state.status = 'generating';
-          state.statusReason = 'Model responding...';
+          state.statusReason = genReason;
           render();
         }
         return;
@@ -4601,14 +4853,27 @@
 
       if (typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document)) {
         pendingSettleDueAt = 0;
+        state.idleDraftSince = 0;
+        state.idleDraftRemainingSec = 0;
         clearDelayState();
         if (settleTimer) {
           clearTimeout(settleTimer);
           settleTimer = null;
         }
-        if (state.status !== 'awaiting_response') {
+        if (state.queuedDraftSig) {
+          const liveQ = inspectLiveDraft(false);
+          if (!liveQ.hasDraft || liveQ.kind !== 'text' || liveQ.signature !== state.queuedDraftSig) {
+            state.queuedDraftSig = '';
+            state.queuedDraftAt = 0;
+            render();
+          }
+        }
+        const awaitReason = state.queuedDraftSig
+          ? 'Waiting for model response... (draft queued to send next)'
+          : 'Waiting for model response...';
+        if (state.status !== 'awaiting_response' || state.statusReason !== awaitReason) {
           state.status = 'awaiting_response';
-          state.statusReason = 'Waiting for model response...';
+          state.statusReason = awaitReason;
           render();
         }
         return;
@@ -4616,6 +4881,34 @@
 
       const inPostSubmitGrace = Boolean(state.lastUserSubmitAt && (Date.now() - state.lastUserSubmitAt < 2200));
       const draftInfo = inspectLiveDraft(inPostSubmitGrace);
+      const qDecision = resolveQueuedDraftAction(draftInfo, {
+        queuedDraftSig: state.queuedDraftSig,
+        autoSendIdleDraft: state.autoSendIdleDraft,
+        idleDraftSince: state.idleDraftSince,
+        idleDraftDelaySec: state.idleDraftDelaySec,
+        idleDraftPausedSig: state.idleDraftPausedSig,
+        now: Date.now(),
+        isGenerating: false,
+        pendingUserTurn: false,
+        composerFocused: isComposerFocused(),
+      });
+      if (qDecision.clearQueue) {
+        state.queuedDraftSig = '';
+        state.queuedDraftAt = 0;
+      }
+      if (qDecision.resetIdleClock) {
+        state.idleDraftSince = 0;
+        state.idleDraftRemainingSec = 0;
+      }
+      if (qDecision.action === 'send_queued' || qDecision.action === 'send_idle') {
+        pendingSettleDueAt = 0;
+        if (settleTimer) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+        await sendExistingUserDraft(qDecision.action === 'send_queued' ? 'queued' : 'idle_auto');
+        return;
+      }
       if (draftInfo.hasDraft) {
         const turnsAtt = adapter.findModelTurns(document);
         const lastAttTxt = turnsAtt.length ? adapter.extractTurnText(turnsAtt[turnsAtt.length - 1]) : '';
@@ -4626,15 +4919,25 @@
             !hasUnclosedCodeFence(lastAttTxt) &&
             !hasOpenChecklistItems(lastAttTxt) &&
             !parseWaitDirective(lastAttTxt));
-        if (!isTerminalTurn) {
+        if (!isTerminalTurn || qDecision.action === 'wait_queued') {
           pendingSettleDueAt = 0;
           if (settleTimer) {
             clearTimeout(settleTimer);
             settleTimer = null;
           }
+          if (qDecision.action === 'countdown_idle') {
+            if (qDecision.startIdleClock) state.idleDraftSince = Date.now();
+            state.idleDraftRemainingSec = qDecision.remainingSec;
+          }
           state.lastDraftInfo = draftInfo;
-          const nextStatus = draftInfo.kind === 'attachment' ? 'composer_attachment' : 'composer_draft';
-          const nextReason = formatDraftReason(draftInfo);
+          const nextStatus = qDecision.action === 'wait_queued'
+            ? 'composer_queued'
+            : (draftInfo.kind === 'attachment' ? 'composer_attachment' : 'composer_draft');
+          const nextReason = qDecision.action === 'wait_queued'
+            ? `Queued draft ("${draftInfo.preview || 'text'}") — waiting for typing pause`
+            : qDecision.action === 'countdown_idle'
+              ? `Auto-sending draft in ${qDecision.remainingSec}s ("${draftInfo.preview || 'text'}")`
+              : formatDraftReason(draftInfo);
           if (state.status !== nextStatus || state.statusReason !== nextReason) {
             state.status = nextStatus;
             state.statusReason = nextReason;
@@ -4646,12 +4949,22 @@
               settleTimer = null;
               evaluatePage().catch(() => {});
             }, remTypingMs);
+          } else if (qDecision.action === 'countdown_idle') {
+            settleTimer = setTimeout(() => {
+              settleTimer = null;
+              evaluatePage().catch(() => {});
+            }, 950);
           }
           return;
         }
       } else {
         state.lastDraftInfo = null;
         if (state.composerDraftArmed) state.composerDraftArmed = false;
+        state.queuedDraftSig = '';
+        state.queuedDraftAt = 0;
+        state.idleDraftSince = 0;
+        state.idleDraftRemainingSec = 0;
+        state.idleDraftPausedSig = '';
       }
 
       // If we are counting down a smart delay / async wait / rate-limit reset on this turn, update countdown or fire when due
@@ -5526,7 +5839,18 @@
       if (!composer || (target !== composer && !composer.contains(target))) return;
       state.lastComposerInputAt = Date.now();
       state.dismissedDraftSig = '';
+      state.idleDraftSince = 0;
+      state.idleDraftRemainingSec = 0;
+      state.idleDraftPausedSig = '';
       const draft = getEditableText(composer);
+      if (state.queuedDraftSig) {
+        const curSig = draft ? `txt:${fnv1aHex(normalizeForCompare(draft))}` : '';
+        if (curSig !== state.queuedDraftSig) {
+          state.queuedDraftSig = '';
+          state.queuedDraftAt = 0;
+          render();
+        }
+      }
       if (!draft) {
         state.composerDraftArmed = false;
       } else if (state.enabled && adapter.isGenerating(document)) {
@@ -5544,13 +5868,35 @@
         submittedTxt ||
         (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document))
       );
-      if (adapter.isGenerating(document)) {
+      const turnBusy = adapter.isGenerating(document) ||
+        (typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document));
+      if (turnBusy) {
         // Pressing Enter while the model is still streaming does NOT submit on Gemini Web;
-        // keep the draft armed so Auto-Continue waits cleanly rather than expiring a fake submit grace.
-        if (hasDraft) state.composerDraftArmed = true;
+        // arm the draft AND queue it for automatic single-shot send as soon as the turn finishes.
+        if (hasDraft) {
+          state.composerDraftArmed = true;
+          if (state.enabled && submittedTxt) {
+            state.queuedDraftSig = `txt:${fnv1aHex(normalizeForCompare(submittedTxt))}`;
+            state.queuedDraftAt = Date.now();
+            state.idleDraftSince = 0;
+            state.idleDraftRemainingSec = 0;
+            state.idleDraftPausedSig = '';
+            state.lastDraftInfo = inspectLiveDraft(false);
+            state.statusReason = state.status === 'awaiting_response'
+              ? 'Waiting for model response... (draft queued to send next)'
+              : 'Model responding... (draft queued to send next)';
+            addLog('info', 'Draft queued — will send automatically when this turn finishes', true);
+            render();
+          }
+        }
         return;
       }
       state.composerDraftArmed = false;
+      state.queuedDraftSig = '';
+      state.queuedDraftAt = 0;
+      state.idleDraftSince = 0;
+      state.idleDraftRemainingSec = 0;
+      state.idleDraftPausedSig = '';
       state.lastComposerInputAt = 0;
       state.lastComposerAttachAt = 0;
       state.dismissedDraftSig = '';
@@ -5602,6 +5948,11 @@
           (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document))
         );
         state.composerDraftArmed = false;
+        state.queuedDraftSig = '';
+        state.queuedDraftAt = 0;
+        state.idleDraftSince = 0;
+        state.idleDraftRemainingSec = 0;
+        state.idleDraftPausedSig = '';
         state.lastComposerInputAt = 0;
         state.lastComposerAttachAt = 0;
         state.dismissedDraftSig = '';
@@ -5699,6 +6050,10 @@
       @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
       .stop-mini { background: #dc2626; color: #fff; border: 0; border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 700; cursor: pointer; }
       .stop-mini:hover { background: #b91c1c; }
+      .send-mini { background: #2563eb; color: #fff; border: 0; border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 700; cursor: pointer; }
+      .send-mini:hover { background: #1d4ed8; }
+      .queue-mini { background: #b45309; color: #fff; border: 0; border-radius: 999px; padding: 3px 8px; font-size: 10.5px; font-weight: 700; cursor: pointer; }
+      .queue-mini:hover { background: #92400e; }
       .toggle-mini { background: #16a34a; color: #fff; border: 0; border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 700; cursor: pointer; }
       .toggle-mini:hover { background: #15803d; }
       .state-tag { color: #94a3b8; font-size: 11px; font-weight: 500; }
@@ -5862,6 +6217,50 @@
         pill.append(tag);
       }
       if (state.enabled) {
+        if (state.queuedDraftSig) {
+          const unqBtn = document.createElement('button');
+          unqBtn.type = 'button';
+          unqBtn.className = 'queue-mini';
+          unqBtn.textContent = '× Queue';
+          unqBtn.title = 'Cancel queued auto-send for your draft';
+          unqBtn.addEventListener('click', ev => {
+            ev.stopPropagation();
+            state.queuedDraftSig = '';
+            state.queuedDraftAt = 0;
+            addLog('info', 'Canceled queued draft auto-send', true);
+            render();
+            evaluatePage().catch(() => {});
+          });
+          pill.append(unqBtn);
+        } else if (state.status === 'composer_draft') {
+          const sendPillBtn = document.createElement('button');
+          sendPillBtn.type = 'button';
+          sendPillBtn.className = 'send-mini';
+          sendPillBtn.textContent = 'Send';
+          sendPillBtn.title = 'Send your current draft now and resume Auto-Continue';
+          sendPillBtn.addEventListener('click', ev => {
+            ev.stopPropagation();
+            sendExistingUserDraft('pill').catch(() => {});
+          });
+          pill.append(sendPillBtn);
+          if (Number(state.idleDraftRemainingSec || 0) > 0 && state.lastDraftInfo && state.lastDraftInfo.signature) {
+            const cancelCdBtn = document.createElement('button');
+            cancelCdBtn.type = 'button';
+            cancelCdBtn.className = 'queue-mini';
+            cancelCdBtn.textContent = 'Cancel';
+            cancelCdBtn.title = 'Cancel the idle auto-send countdown and keep this draft locked';
+            cancelCdBtn.addEventListener('click', ev => {
+              ev.stopPropagation();
+              state.idleDraftPausedSig = state.lastDraftInfo.signature || '';
+              state.idleDraftSince = 0;
+              state.idleDraftRemainingSec = 0;
+              state.statusReason = formatDraftReason(state.lastDraftInfo);
+              addLog('info', 'Canceled idle auto-send — keeping draft locked', true);
+              render();
+            });
+            pill.append(cancelCdBtn);
+          }
+        }
         const stopBtn = document.createElement('button');
         stopBtn.type = 'button';
         stopBtn.className = 'stop-mini';
@@ -6004,6 +6403,35 @@
       attachRow.append(attachLbl, attachCnt);
       ctrl.append(attachRow);
 
+      const autoDraftRow = document.createElement('div');
+      autoDraftRow.className = 'row';
+      const autoDraftLbl = document.createElement('label');
+      autoDraftLbl.style.display = 'inline-flex';
+      autoDraftLbl.style.alignItems = 'center';
+      autoDraftLbl.style.gap = '7px';
+      autoDraftLbl.style.cursor = 'pointer';
+      const autoDraftCb = Object.assign(document.createElement('input'), {
+        type: 'checkbox',
+        checked: Boolean(state.autoSendIdleDraft),
+      });
+      autoDraftCb.addEventListener('change', () => {
+        state.autoSendIdleDraft = autoDraftCb.checked;
+        state.idleDraftSince = 0;
+        state.idleDraftRemainingSec = 0;
+        state.idleDraftPausedSig = '';
+        try { localStorage.setItem('rebound_ac_autosend_draft_v1', state.autoSendIdleDraft ? '1' : '0'); } catch { /* ignore */ }
+        addLog('info', state.autoSendIdleDraft ? `Auto-send idle draft ON (${state.idleDraftDelaySec || 10}s)` : 'Auto-send idle draft OFF', true);
+        if (state.enabled) evaluatePage().catch(() => {});
+        render();
+      });
+      const autoDraftTxt = document.createElement('span');
+      autoDraftTxt.className = 'muted';
+      autoDraftTxt.textContent = `Auto-send idle draft after ${state.idleDraftDelaySec || 10}s pause`;
+      autoDraftLbl.title = 'When enabled (default), an idle draft in the composer auto-sends alone after the countdown once typing stops (cancellable via Cancel / Keep draft). Pressing Enter while streaming queues it for immediate send on turn end.';
+      autoDraftLbl.append(autoDraftCb, autoDraftTxt);
+      autoDraftRow.append(autoDraftLbl);
+      ctrl.append(autoDraftRow);
+
       const statusLine = document.createElement('div');
       statusLine.className = 'muted';
       statusLine.setAttribute('data-rebound-status-line', '1');
@@ -6011,6 +6439,31 @@
         ? `Status: ${state.status} — ${state.statusReason} (${state.consecutiveCount}/${state.maxConsecutive})`
         : `Status: ${state.status} (${state.consecutiveCount}/${state.maxConsecutive})`;
       ctrl.append(statusLine);
+
+      if (state.enabled && state.queuedDraftSig) {
+        const qRow = document.createElement('div');
+        qRow.className = 'row';
+        qRow.setAttribute('data-rebound-queued-diag', '1');
+        const qTxt = document.createElement('span');
+        qTxt.className = 'muted';
+        const qPrev = state.lastDraftInfo && state.lastDraftInfo.preview ? state.lastDraftInfo.preview : 'text';
+        qTxt.textContent = `Queued draft (sends on turn end): "${qPrev}"`;
+        const bCancelQ = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn sm',
+          textContent: 'Cancel queue',
+          title: 'Keep this draft in the composer without sending it automatically when the turn ends',
+        });
+        bCancelQ.addEventListener('click', () => {
+          state.queuedDraftSig = '';
+          state.queuedDraftAt = 0;
+          addLog('info', 'Canceled queued draft auto-send', true);
+          render();
+          evaluatePage().catch(() => {});
+        });
+        qRow.append(qTxt, bCancelQ);
+        ctrl.append(qRow);
+      }
 
       if (state.enabled && (state.status === 'composer_draft' || state.status === 'composer_attachment')) {
         const drRow = document.createElement('div');
@@ -6022,7 +6475,9 @@
         drTxt.textContent = dInfo && dInfo.hasDraft
           ? (dInfo.kind === 'attachment'
             ? `Draft lock: ${dInfo.source}${dInfo.preview ? ` (${dInfo.preview})` : ''}`
-            : `Draft lock: "${dInfo.preview || 'text'}"`)
+            : (state.idleDraftRemainingSec > 0
+              ? `Auto-send in ${state.idleDraftRemainingSec}s: "${dInfo.preview || 'text'}"`
+              : `Draft lock: "${dInfo.preview || 'text'}"`))
           : 'Draft lock active';
         const bSendDraft = dInfo && dInfo.kind === 'text' ? Object.assign(document.createElement('button'), {
           type: 'button',
@@ -6031,28 +6486,23 @@
           title: 'Send your current draft in the composer now and resume Auto-Continue',
         }) : null;
         if (bSendDraft) {
-          bSendDraft.addEventListener('click', async () => {
-            const comp = adapter.findComposer(document);
-            const draftTxt = comp ? getEditableText(comp) : '';
-            if (!draftTxt) return;
-            const sendBtn = typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
-            state.composerDraftArmed = false;
-            state.lastComposerInputAt = 0;
-            state.dismissedDraftSig = '';
-            state.lastDraftInfo = null;
-            state.lastUserSubmitAt = Date.now();
-            state.lastUserSubmittedText = draftTxt;
-            if (sendBtn) {
-              sendBtn.click();
-            } else if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
-              if (typeof comp.focus === 'function') comp.focus();
-              await window.__reboundCdpSend({ type: 'CDP_DISPATCH_ENTER', ctrlKey: false }).catch(() => {});
-            }
-            state.status = 'awaiting_response';
-            state.statusReason = 'Sent user draft — waiting for model response...';
-            addLog('info', 'Sent queued user draft — resuming', true);
+          bSendDraft.addEventListener('click', () => {
+            sendExistingUserDraft('drawer').catch(() => {});
+          });
+        }
+        const bKeepDraft = (dInfo && dInfo.kind === 'text' && state.idleDraftRemainingSec > 0) ? Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn sm',
+          textContent: 'Keep draft',
+          title: 'Cancel the idle auto-send countdown and keep this draft locked',
+        }) : null;
+        if (bKeepDraft) {
+          bKeepDraft.addEventListener('click', () => {
+            state.idleDraftPausedSig = dInfo.signature || '';
+            state.idleDraftSince = 0;
+            state.idleDraftRemainingSec = 0;
+            addLog('info', 'Paused idle auto-send for current draft', true);
             render();
-            setTimeout(() => { evaluatePage().catch(() => {}); }, 600);
           });
         }
         const bDismissDraft = Object.assign(document.createElement('button'), {
@@ -6069,6 +6519,10 @@
             state.dismissedDraftSig = state.lastDraftInfo.signature;
           }
           state.composerDraftArmed = false;
+          state.queuedDraftSig = '';
+          state.queuedDraftAt = 0;
+          state.idleDraftSince = 0;
+          state.idleDraftRemainingSec = 0;
           state.lastDraftInfo = null;
           state.status = 'watching';
           state.statusReason = 'Draft ignored — resuming...';
@@ -6076,7 +6530,8 @@
           render();
           evaluatePage().catch(() => {});
         });
-        if (bSendDraft) drRow.append(drTxt, bSendDraft, bDismissDraft);
+        if (bSendDraft && bKeepDraft) drRow.append(drTxt, bSendDraft, bKeepDraft, bDismissDraft);
+        else if (bSendDraft) drRow.append(drTxt, bSendDraft, bDismissDraft);
         else drRow.append(drTxt, bDismissDraft);
         ctrl.append(drRow);
       }
@@ -6801,6 +7256,7 @@
     buildContinuationPrompt,
     getEditableText,
     inspectComposerDraft,
+    resolveQueuedDraftAction,
     isStaleAutoContinueText,
     mergePromptWithComposerDraft,
     normalizeTurnCap,

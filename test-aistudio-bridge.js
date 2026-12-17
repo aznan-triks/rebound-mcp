@@ -4070,6 +4070,66 @@ function freePort() {
         JSON.stringify(test79Info)
       );
     }
+
+    // 80. Draft Queue (Enter while streaming), Pill Send button & opt-in idle draft auto-send (v3.46.5)
+    {
+      const acSrc80 = fs.readFileSync(path.join(EXT_DIR, 'autocontinue.js'), 'utf8');
+      const dInfo80 = { hasDraft: true, kind: 'text', isTyping: false, text: 'lance des recherches', preview: 'lance des recherches', signature: 'txt:deadbeef' };
+      const dTyping80 = Object.assign({}, dInfo80, { isTyping: true });
+      const dAtt80 = { hasDraft: true, kind: 'attachment', isTyping: false, text: '', preview: 'img.png', signature: 'att:1234' };
+      const dEmpty80 = { hasDraft: false, kind: 'none', isTyping: false, text: '', preview: '', signature: '' };
+
+      const qWaitGen = AC.resolveQueuedDraftAction(dInfo80, { queuedDraftSig: 'txt:deadbeef', isGenerating: true });
+      const qWaitTyping = AC.resolveQueuedDraftAction(dTyping80, { queuedDraftSig: 'txt:deadbeef', isGenerating: false });
+      const qSend = AC.resolveQueuedDraftAction(dInfo80, { queuedDraftSig: 'txt:deadbeef', isGenerating: false, pendingUserTurn: false });
+      const qEdited = AC.resolveQueuedDraftAction(dInfo80, { queuedDraftSig: 'txt:old11111', isGenerating: false });
+      const qCleared = AC.resolveQueuedDraftAction(dEmpty80, { queuedDraftSig: 'txt:deadbeef', isGenerating: false });
+      const qAttach = AC.resolveQueuedDraftAction(dAtt80, { queuedDraftSig: 'txt:deadbeef', isGenerating: false });
+
+      const idleOff = AC.resolveQueuedDraftAction(dInfo80, { autoSendIdleDraft: false, now: 10000 });
+      const idleTyping = AC.resolveQueuedDraftAction(dTyping80, { autoSendIdleDraft: true, now: 10000 });
+      const idleStart = AC.resolveQueuedDraftAction(dInfo80, { autoSendIdleDraft: true, composerFocused: true, idleDraftSince: 0, idleDraftDelaySec: 10, now: 10000 });
+      const idleMid = AC.resolveQueuedDraftAction(dInfo80, { autoSendIdleDraft: true, composerFocused: true, idleDraftSince: 10000, idleDraftDelaySec: 10, now: 16200 });
+      const idleFire = AC.resolveQueuedDraftAction(dInfo80, { autoSendIdleDraft: true, composerFocused: true, idleDraftSince: 10000, idleDraftDelaySec: 10, now: 20100 });
+      const idlePaused = AC.resolveQueuedDraftAction(dInfo80, { autoSendIdleDraft: true, composerFocused: false, idleDraftSince: 10000, idleDraftDelaySec: 10, idleDraftPausedSig: 'txt:deadbeef', now: 25000 });
+
+      const pillLiveQ = AC.formatPillSummary({ enabled: true, status: 'generating', queuedDraftSig: 'txt:deadbeef', consecutiveCount: 5, maxConsecutive: 8 });
+      const pillQueued = AC.formatPillSummary({ enabled: true, status: 'composer_queued', consecutiveCount: 5, maxConsecutive: 8 });
+      const pillIdleCd = AC.formatPillSummary({ enabled: true, status: 'composer_draft', idleDraftRemainingSec: 7, consecutiveCount: 5, maxConsecutive: 8 });
+      const pillPlainDraft = AC.formatPillSummary({ enabled: true, status: 'composer_draft', idleDraftRemainingSec: 0, consecutiveCount: 5, maxConsecutive: 8 });
+
+      const test80Ok = Boolean(
+        AC.DEFAULT_CONFIG.autoSendIdleDraft === true &&
+        qWaitGen.action === 'wait_queued' &&
+        qWaitTyping.action === 'wait_queued' &&
+        qSend.action === 'send_queued' &&
+        qEdited.action === 'cancel_queue' && qEdited.clearQueue === true &&
+        qCleared.action === 'none' && qCleared.clearQueue === true &&
+        qAttach.action === 'none' && qAttach.clearQueue === true &&
+        idleOff.action === 'wait_draft' &&
+        idleTyping.action === 'wait_draft' && idleTyping.resetIdleClock === true &&
+        idleStart.action === 'countdown_idle' && idleStart.startIdleClock === true && idleStart.remainingSec === 10 &&
+        idleMid.action === 'countdown_idle' && idleMid.remainingSec === 4 &&
+        idleFire.action === 'send_idle' &&
+        idlePaused.action === 'wait_draft' &&
+        pillLiveQ.shortState === 'Live · Queued' &&
+        pillQueued.shortState === 'Queued' &&
+        pillIdleCd.shortState === 'Draft 7s' &&
+        pillPlainDraft.shortState === 'Draft' &&
+        acSrc80.includes("sendPillBtn.className = 'send-mini'") &&
+        acSrc80.includes("cancelCdBtn.textContent = 'Cancel'") &&
+        acSrc80.includes("unqBtn.className = 'queue-mini'") &&
+        acSrc80.includes('async function sendExistingUserDraft(') &&
+        acSrc80.includes('rebound_ac_autosend_draft_v1') &&
+        acSrc80.includes('Keep draft') &&
+        acSrc80.includes('Cancel queue')
+      );
+      ok(
+        'Idle Draft Auto-Send & Queue (v3.46.5): ON-by-default 10s pause countdown (works even with background composer focus), pill Send/Cancel, and Enter-while-streaming queue',
+        test80Ok,
+        JSON.stringify({ qWaitGen, qSend, qEdited, idleTyping, idleStart, idleMid, idleFire, idlePaused, pillLiveQ, pillQueued, pillIdleCd })
+      );
+    }
   }
 
   console.log(results.join('\n'));

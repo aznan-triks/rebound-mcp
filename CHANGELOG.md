@@ -3,6 +3,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.46.5] - 2026-12-17 — Idle Draft Auto-Send (10s Countdown), Pill Send/Cancel & Enter-to-Queue
+
+### Added
+
+**Plain** :
+- **Automatic idle draft sending after typing pause (`Draft 10s` + `Cancel`, ON by default)**: if you type a message in the Gemini Web or Claude.ai composer and stop typing after the turn ends, Auto-Continue counts down visibly on the pill (`Draft 10s` -> `Draft 1s`) and automatically submits your draft alone (no `Continue` prefix) so tabs never stall in `Draft` — with one-click `Cancel` right on the pill (`Keep draft` in the drawer), instant reset if you keep typing, and a drawer toggle to turn it off.
+- **One-click `Send` directly on the floating pill**: send your draft immediately without waiting for the countdown or opening the drawer.
+- **Enter-to-Queue while streaming (`Live · Queued`)**: pressing `Enter` on your typed message while the model is still responding queues it for immediate single-shot submission as soon as the turn finishes, and cancels cleanly if you edit/clear the text or click `× Queue`.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: enabled `DEFAULT_CONFIG.autoSendIdleDraft = true` (`idleDraftDelaySec: 10`, persisted via `rebound_ac_autosend_draft_v1`), added pure `resolveQueuedDraftAction()` (gating on `isTyping` / `isGenerating` / `pendingUserTurn` / `idleDraftPausedSig` rather than stale background `activeElement`), `sendExistingUserDraft()` (with CDP click/Enter fallback), `onDocKeydown` Enter-while-busy queueing (`queuedDraftSig`), `onDocInput` reset/cancel guards, `formatPillSummary()` states (`Live · Queued`, `Queued`, `Draft Ns`), pill `.send-mini` / `Cancel` / `.queue-mini` buttons, drawer `Queued draft` / `Keep draft` controls, bumped `AUTOCONTINUE_VERSION` to `3.46.5`, and added test #80.
+
 ## [3.46.4] - 2026-12-17 — Gemini Web React/Lexical Anti-Duplicate CDP Insertion, Dock Isolation & One-Click Draft Send
 
 ### Fixed
