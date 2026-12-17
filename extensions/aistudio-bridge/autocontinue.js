@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.46.3';
+  const AUTOCONTINUE_VERSION = '3.46.4';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -1673,13 +1673,13 @@
     if (!draft) return true;
     if (isSingleStaleAutoContinueChunk(draft, basePrompt, lastSubmittedPrompt, extraStaleList)) return true;
     // If a stale auto-continue prompt was accidentally concatenated twice across lines/paragraphs
-    // or directly inline (e.g. "...humain).Continue (relance auto #1) : ..."),
+    // (single newline on Lexical <p> blocks, double newline, or directly inline),
     // treat it as stale rather than locking Auto-Continue in Draft forever.
-    const blocks = draft.split(/\n{2,}/).map(b => b.trim()).filter(Boolean);
+    const blocks = draft.split(/\n+/).map(b => b.trim()).filter(Boolean);
     if (blocks.length > 1 && blocks.every(b => isSingleStaleAutoContinueChunk(b, basePrompt, lastSubmittedPrompt, extraStaleList))) {
       return true;
     }
-    const inlineParts = draft.split(/(?=(?:Continue\s*\((?:relance auto|auto-continue)\s*#\d+\)|Cl[\u00f4o]ture auto de session|Auto session wrap-up))/i).map(b => b.trim()).filter(Boolean);
+    const inlineParts = draft.split(/(?=(?:Continue\s*\((?:relance auto|auto-continue)\s*#\d+\)|Cl[\u00f4o]ture auto de session|Auto session wrap-up|Continue exactement l[\u00e0a] o[\u00f9u] tu|Continue right where you left off|Rebound Auto (?:a joint|a enregistr|directly attached|saved)))/i).map(b => b.trim()).filter(Boolean);
     if (inlineParts.length > 1 && inlineParts.every(b => isSingleStaleAutoContinueChunk(b, basePrompt, lastSubmittedPrompt, extraStaleList))) {
       return true;
     }
@@ -2066,14 +2066,20 @@
           document.execCommand('delete', false);
           // Never insert on top of residual text if delete failed silently (prevents concatenated duplicates).
           if (!getEditableText(el)) {
-            const inserted = document.execCommand('insertText', false, text);
-            if (inserted && normalizeForCompare(getEditableText(el)) === normalizeForCompare(text)) {
+            document.execCommand('insertText', false, text);
+            // Note: on React/Lexical editors, Lexical calls preventDefault() on beforeinput after
+            // updating its state & DOM, which makes execCommand('insertText') return false even on success.
+            if (normalizeForCompare(getEditableText(el)) === normalizeForCompare(text)) {
               return true;
             }
           }
         }
       } catch {
         // fall through to DOM fallback
+      }
+      // Never destroy a Lexical editor's DOM tree with replaceChildren() if it already holds the prompt.
+      if (normalizeForCompare(getEditableText(el)) === normalizeForCompare(text)) {
+        return true;
       }
       el.replaceChildren();
       const lines = String(text || '').split('\n');
@@ -2347,13 +2353,13 @@
       const nodes = root.querySelectorAll(GEMINI_STOP_QUERY);
       for (const n of nodes) {
         const btn = n.tagName === 'BUTTON' ? n : n.closest('button');
-        if (!btn || btn.closest('#rebound-autocontinue-host') || btn.closest('model-response')) continue;
+        if (!btn || btn.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap') || btn.closest('model-response')) continue;
         if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || !isVisible(btn)) continue;
         return btn;
       }
       const sendBtns = root.querySelectorAll('button.send-button, button[aria-label*="Send" i], button[aria-label*="Envoyer" i]');
       for (const sendBtn of sendBtns) {
-        if (sendBtn.closest('#rebound-autocontinue-host') || !isVisible(sendBtn)) continue;
+        if (sendBtn.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap') || !isVisible(sendBtn)) continue;
         if (sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true') continue;
         const lbl = `${sendBtn.getAttribute('aria-label') || ''} ${cleanButtonLabel(sendBtn)}`;
         const ascii = lbl.normalize ? lbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : lbl;
@@ -2584,7 +2590,7 @@
       };
       const ignore = el => !el || !isVisible(el) || Boolean(
         el.closest && el.closest(
-          '#rebound-autocontinue-host, model-response, user-query, [id^="user-query-content"], bard-avatar, nav, header, aside, [data-message-author-role], [data-turn-role], [aria-label^="You (turn"], [aria-label^="Gemini (turn"]'
+          '#rebound-autocontinue-host, #gm-neon-dock-wrap, model-response, user-query, [id^="user-query-content"], bard-avatar, nav, header, aside, [data-message-author-role], [data-turn-role], [aria-label^="You (turn"], [aria-label^="Gemini (turn"]'
         )
       );
       const isValidPreviewImg = img => {
@@ -2762,7 +2768,7 @@
       const root = doc || document;
       const turns = this.findModelTurns(root);
       const lastTurn = turns.length ? turns[turns.length - 1] : null;
-      const excluded = '#rebound-autocontinue-host, [role="dialog"], mat-dialog-container, [class*="consent"], [class*="cookie"], nav, header, aside';
+      const excluded = '#rebound-autocontinue-host, #gm-neon-dock-wrap, [role="dialog"], mat-dialog-container, [class*="consent"], [class*="cookie"], nav, header, aside';
       const isInEarlierTurn = el => isGeminiTurnAncestor(el, turns, lastTurn);
       const scopes = [];
       if (lastTurn) {
@@ -2793,7 +2799,7 @@
       const root = doc || document;
       const turns = this.findModelTurns(root);
       const lastTurn = turns.length ? turns[turns.length - 1] : null;
-      const excluded = '#rebound-autocontinue-host, [role="dialog"], [role="alertdialog"], [role="toolbar"], mat-dialog-container, [class*="feedback"], [class*="rating"], [class*="thumbs"], [class*="consent"], [class*="cookie"], nav, header, aside, message-actions';
+      const excluded = '#rebound-autocontinue-host, #gm-neon-dock-wrap, [role="dialog"], [role="alertdialog"], [role="toolbar"], mat-dialog-container, [class*="feedback"], [class*="rating"], [class*="thumbs"], [class*="consent"], [class*="cookie"], nav, header, aside, message-actions';
       const isInEarlierTurn = el => isGeminiTurnAncestor(el, turns, lastTurn);
       const scopes = [];
       const pushScope = (el, inTurnScope) => {
@@ -2852,7 +2858,7 @@
       const root = doc || document;
       const turns = this.findModelTurns(root);
       const lastTurn = turns.length ? turns[turns.length - 1] : null;
-      const excluded = '#rebound-autocontinue-host, [class*="feedback"], [class*="rating"], [class*="thumbs"], [class*="consent"], [class*="cookie"], [id*="consent"], [id*="cookie"], nav, header, aside, message-actions, pre, code';
+      const excluded = '#rebound-autocontinue-host, #gm-neon-dock-wrap, [class*="feedback"], [class*="rating"], [class*="thumbs"], [class*="consent"], [class*="cookie"], [id*="consent"], [id*="cookie"], nav, header, aside, message-actions, pre, code';
       const isInEarlierTurn = el => isGeminiTurnAncestor(el, turns, lastTurn);
       const scopes = [];
       // 1. Active dialogs / Material overlays (tool-call approval modals)
@@ -3138,7 +3144,7 @@
       ];
       for (const sel of disabledSendSelectors) {
         for (const b of [...zone.querySelectorAll(sel)]) {
-          if (b && !(b.closest && b.closest('#rebound-autocontinue-host')) && isVisible(b) && !isStopLike(b)) {
+          if (b && !(b.closest && b.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap')) && isVisible(b) && !isStopLike(b)) {
             return 'disabled';
           }
         }
@@ -3156,7 +3162,7 @@
       for (const sel of micSelectors) {
         for (const n of [...zone.querySelectorAll(sel)]) {
           const b = n && n.tagName === 'BUTTON' ? n : (n && n.closest ? n.closest('button') : null);
-          if (b && !(b.closest && b.closest('#rebound-autocontinue-host')) && isVisible(b)) {
+          if (b && !(b.closest && b.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap')) && isVisible(b)) {
             return 'mic_only';
           }
         }
@@ -3178,7 +3184,7 @@
       };
       const isValidSendBtn = b => Boolean(
         b &&
-        !(b.closest && b.closest('#rebound-autocontinue-host')) &&
+        !(b.closest && b.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap')) &&
         isVisible(b) &&
         !b.disabled &&
         !(b.getAttribute && b.getAttribute('aria-disabled') === 'true') &&
@@ -3348,10 +3354,35 @@
         if (hasAttachNow && typeof this.hasComposerAttachment === 'function' && !this.hasComposerAttachment(root)) return true;
         return false;
       };
+      const isReactLexicalComposer = Boolean(
+        (composer.isContentEditable || (composer.getAttribute && composer.getAttribute('contenteditable') === 'true')) &&
+        (
+          (composer.hasAttribute && composer.hasAttribute('data-lexical-editor')) ||
+          (
+            !(composer.classList && composer.classList.contains('ql-editor')) &&
+            !(composer.closest && composer.closest('rich-textarea'))
+          )
+        )
+      );
+      let cdpInsertAttempted = false;
       const cdpInsertFresh = async () => {
+        if (cdpInsertAttempted) return;
         if (typeof window === 'undefined' || typeof window.__reboundCdpSend !== 'function') return;
+        cdpInsertAttempted = true;
         try {
           if (typeof composer.focus === 'function') composer.focus();
+          if (typeof document !== 'undefined' && document.activeElement !== composer && typeof composer.getBoundingClientRect === 'function') {
+            const r = composer.getBoundingClientRect();
+            if (r && r.width > 4 && r.height > 4) {
+              await window.__reboundCdpSend({
+                type: 'CDP_CLICK_POINT',
+                x: r.left + Math.min(24, r.width / 2),
+                y: r.top + Math.min(14, r.height / 2),
+                showCursor: false,
+              }).catch(() => {});
+              await bgSleep(25);
+            }
+          }
           const selectAllInComposer = () => {
             const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
             if (sel && typeof document.createRange === 'function') {
@@ -3361,56 +3392,71 @@
               sel.addRange(range);
             }
           };
-          selectAllInComposer();
-          // Clear composer ONLY via editor-native deletion (execCommand / trusted CDP Ctrl+A + Backspace).
+          // Clear composer ONLY via editor-native deletion (trusted CDP Ctrl+A + Backspace, then execCommand).
           // NEVER call composer.replaceChildren() before CDP_INSERT_TEXT: on React/Lexical editors,
           // wiping DOM nodes behind the editor's back leaves its internal state intact and causes
           // Input.insertText to concatenate a duplicate copy right onto the first copy.
-          if (getEditableText(composer)) {
-            try {
-              if (typeof document.execCommand === 'function') {
-                document.execCommand('selectAll', false);
-                document.execCommand('delete', false);
-              }
-            } catch { /* ignore */ }
-            await bgSleep(25);
-          }
           if (getEditableText(composer)) {
             if (typeof composer.focus === 'function') composer.focus();
             selectAllInComposer();
             await window.__reboundCdpSend({ type: 'CDP_PRESS_KEY', key: 'a', code: 'KeyA', ctrlKey: true }).catch(() => {});
             await window.__reboundCdpSend({ type: 'CDP_PRESS_KEY', key: 'Backspace', code: 'Backspace' }).catch(() => {});
-            await bgSleep(45);
+            await bgSleep(60);
+          }
+          if (getEditableText(composer)) {
+            try {
+              if (typeof document.execCommand === 'function') {
+                selectAllInComposer();
+                document.execCommand('selectAll', false);
+                document.execCommand('delete', false);
+              }
+            } catch { /* ignore */ }
+            await bgSleep(35);
           }
           if (!getEditableText(composer)) {
             await window.__reboundCdpSend({ type: 'CDP_INSERT_TEXT', text });
+            for (let w = 0; w < 6; w++) {
+              await bgSleep(30);
+              if (normalizeForCompare(getEditableText(composer)) === normalizeForCompare(text)) break;
+            }
           }
         } catch {
           // ignore CDP insert error and verify final DOM value below
         }
       };
-      if (!setEditableValue(composer, text)) {
-        return { ok: false, reason: 'Failed to write prompt into composer' };
-      }
-      if (normalizeForCompare(getEditableText(composer)) !== normalizeForCompare(text)) {
+      // On React/Lexical composers (e.g. Google Pro AI / Base UI), prefer a single trusted CDP_INSERT_TEXT
+      // directly instead of setEditableValue() (which runs execCommand + replaceChildren() and can cause
+      // Lexical to double/triple the prompt when reconciling internal state with DOM mutations).
+      if (isReactLexicalComposer && typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
         await cdpInsertFresh();
+        if (!didSubmitTakeEffect() && !getEditableText(composer)) {
+          if (!setEditableValue(composer, text)) {
+            return { ok: false, reason: 'Failed to write prompt into composer' };
+          }
+        }
+      } else {
+        if (!setEditableValue(composer, text)) {
+          return { ok: false, reason: 'Failed to write prompt into composer' };
+        }
+        if (normalizeForCompare(getEditableText(composer)) !== normalizeForCompare(text)) {
+          await cdpInsertFresh();
+        }
       }
       const actualBeforeWait = getEditableText(composer);
       if (!didSubmitTakeEffect() && actualBeforeWait && normalizeForCompare(actualBeforeWait) !== normalizeForCompare(text)) {
         return { ok: false, reason: 'Composer text mismatch before send (aborted to prevent duplicate)' };
       }
       let sendBtn = null;
-      let triedCdpReinsert = false;
       const deadline = Date.now() + 1200;
       while (Date.now() < deadline) {
         await bgSleep(35);
         if (didSubmitTakeEffect()) return { ok: true };
         sendBtn = this.findSendButton(root);
         if (sendBtn) break;
-        // On React/Lexical editors, direct DOM writes may leave React state empty (Send stays disabled/mic-only).
-        // Retry once via trusted CDP_INSERT_TEXT ONLY if text mismatched or the app explicitly says Send is disabled/mic-only.
+        // On non-CDP-first editors, retry ONCE via trusted CDP_INSERT_TEXT ONLY if not yet attempted
+        // and text mismatched or the app explicitly says Send is disabled/mic-only.
         if (
-          !triedCdpReinsert &&
+          !cdpInsertAttempted &&
           deadline - Date.now() < 850 &&
           typeof window !== 'undefined' &&
           typeof window.__reboundCdpSend === 'function'
@@ -3422,10 +3468,9 @@
             curSendState === 'disabled' ||
             curSendState === 'mic_only'
           ) {
-            triedCdpReinsert = true;
             await cdpInsertFresh();
           } else {
-            triedCdpReinsert = true;
+            cdpInsertAttempted = true;
           }
         }
       }
@@ -5476,7 +5521,7 @@
     const onDocInput = ev => {
       if (!ev.isTrusted || state.inFlight) return;
       const target = ev.target;
-      if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
+      if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap'))) return;
       const composer = adapter.findComposer(document);
       if (!composer || (target !== composer && !composer.contains(target))) return;
       state.lastComposerInputAt = Date.now();
@@ -5491,7 +5536,7 @@
     const onDocKeydown = ev => {
       if (!ev.isTrusted || state.inFlight || ev.key !== 'Enter' || ev.shiftKey) return;
       const target = ev.target;
-      if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
+      if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap'))) return;
       const composer = adapter.findComposer(document);
       if (!composer || (target !== composer && !composer.contains(target))) return;
       const submittedTxt = getEditableText(composer);
@@ -5499,6 +5544,12 @@
         submittedTxt ||
         (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document))
       );
+      if (adapter.isGenerating(document)) {
+        // Pressing Enter while the model is still streaming does NOT submit on Gemini Web;
+        // keep the draft armed so Auto-Continue waits cleanly rather than expiring a fake submit grace.
+        if (hasDraft) state.composerDraftArmed = true;
+        return;
+      }
       state.composerDraftArmed = false;
       state.lastComposerInputAt = 0;
       state.lastComposerAttachAt = 0;
@@ -5531,7 +5582,7 @@
     const onDocClick = ev => {
       if (!ev.isTrusted) return;
       const target = ev.target;
-      if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host'))) return;
+      if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap'))) return;
       const stopBtn = typeof adapter.findStopButton === 'function' ? adapter.findStopButton(document) : null;
       if (stopBtn && (target === stopBtn || stopBtn.contains(target))) {
         if (state.enabled) {
@@ -5973,9 +6024,40 @@
             ? `Draft lock: ${dInfo.source}${dInfo.preview ? ` (${dInfo.preview})` : ''}`
             : `Draft lock: "${dInfo.preview || 'text'}"`)
           : 'Draft lock active';
-        const bDismissDraft = Object.assign(document.createElement('button'), {
+        const bSendDraft = dInfo && dInfo.kind === 'text' ? Object.assign(document.createElement('button'), {
           type: 'button',
           className: 'btn primary sm',
+          textContent: 'Send draft',
+          title: 'Send your current draft in the composer now and resume Auto-Continue',
+        }) : null;
+        if (bSendDraft) {
+          bSendDraft.addEventListener('click', async () => {
+            const comp = adapter.findComposer(document);
+            const draftTxt = comp ? getEditableText(comp) : '';
+            if (!draftTxt) return;
+            const sendBtn = typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
+            state.composerDraftArmed = false;
+            state.lastComposerInputAt = 0;
+            state.dismissedDraftSig = '';
+            state.lastDraftInfo = null;
+            state.lastUserSubmitAt = Date.now();
+            state.lastUserSubmittedText = draftTxt;
+            if (sendBtn) {
+              sendBtn.click();
+            } else if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+              if (typeof comp.focus === 'function') comp.focus();
+              await window.__reboundCdpSend({ type: 'CDP_DISPATCH_ENTER', ctrlKey: false }).catch(() => {});
+            }
+            state.status = 'awaiting_response';
+            state.statusReason = 'Sent user draft — waiting for model response...';
+            addLog('info', 'Sent queued user draft — resuming', true);
+            render();
+            setTimeout(() => { evaluatePage().catch(() => {}); }, 600);
+          });
+        }
+        const bDismissDraft = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: bSendDraft ? 'btn sm' : 'btn primary sm',
           textContent: 'Ignore & continue',
           title: 'Dismiss this detected draft once and resume Auto-Continue immediately',
         });
@@ -5994,7 +6076,8 @@
           render();
           evaluatePage().catch(() => {});
         });
-        drRow.append(drTxt, bDismissDraft);
+        if (bSendDraft) drRow.append(drTxt, bSendDraft, bDismissDraft);
+        else drRow.append(drTxt, bDismissDraft);
         ctrl.append(drRow);
       }
 

@@ -3859,7 +3859,7 @@ function freePort() {
         );
         // 78d. cdpInsertFresh must NOT call composer.replaceChildren() before CDP_INSERT_TEXT
         const cdpFreshStart = acSrc.indexOf('const cdpInsertFresh = async () => {');
-        const cdpFreshEnd = acSrc.indexOf('if (!setEditableValue(composer, text))', cdpFreshStart);
+        const cdpFreshEnd = acSrc.indexOf('// On React/Lexical composers', cdpFreshStart);
         const cdpFreshBlock = cdpFreshStart >= 0 && cdpFreshEnd > cdpFreshStart
           ? acSrc.slice(cdpFreshStart, cdpFreshEnd).replace(/\/\/[^\n]*/g, '')
           : 'MISSING_BLOCK';
@@ -3887,6 +3887,187 @@ function freePort() {
         'Gemini React/Base UI (v3.46.3): detects ↪ Yes follow-up pill, icon-only blue ↑ Send button, inline-concatenated stale prompt, and avoids Lexical replaceChildren double-paste',
         test78Ok,
         JSON.stringify(test78Info)
+      );
+    }
+
+    // 79. Gemini React/Lexical (v3.46.4): single-shot CDP_INSERT_TEXT (never 2x/3x), #gm-neon-dock-wrap isolation, and single-newline stale duplicate
+    {
+      const gem79 = AC.getAdapterForHost('gemini.google.com');
+      let test79Ok = false;
+      let test79Info = {};
+      const prevDoc79 = global.document;
+      const prevWin79 = global.window;
+      try {
+        const cdpCalls79 = [];
+        let compText79 = '';
+        let sendReadyAt79 = 0;
+        let replaceChildrenCalls79 = 0;
+        let execInsertCalls79 = 0;
+        const svgStub79 = { tagName: 'SVG' };
+        const mkNode79 = (tag, opts = {}) => {
+          const attrs = Object.assign({}, opts.attrs || {});
+          const n = {
+            tagName: String(tag || 'DIV').toUpperCase(),
+            isConnected: true,
+            disabled: Boolean(opts.disabled),
+            isContentEditable: Boolean(opts.isContentEditable),
+            get textContent() { return opts.getText ? opts.getText() : (opts.text || ''); },
+            get innerText() { return opts.getText ? opts.getText() : (opts.text || ''); },
+            className: opts.className || '',
+            classList: { contains: c => (opts.classes || []).includes(c) },
+            parentElement: opts.parent || null,
+            nextElementSibling: null,
+            previousElementSibling: null,
+            getAttribute: k => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+            hasAttribute: k => Object.prototype.hasOwnProperty.call(attrs, k),
+            getBoundingClientRect: () => ({
+              left: opts.left || 0,
+              top: opts.top || 0,
+              right: (opts.left || 0) + (opts.w || 40),
+              bottom: (opts.top || 0) + (opts.h || 32),
+              width: opts.w || 40,
+              height: opts.h || 32,
+            }),
+            getClientRects: () => [{}],
+            closest: sel => {
+              let cur = n;
+              while (cur) {
+                if (cur._matches && cur._matches(sel)) return cur;
+                cur = cur.parentElement;
+              }
+              return null;
+            },
+            contains: child => {
+              let cur = child;
+              while (cur) {
+                if (cur === n) return true;
+                cur = cur.parentElement;
+              }
+              return false;
+            },
+            focus: () => { global.document.activeElement = n; },
+            click: () => { if (opts.onClick) opts.onClick(); },
+            replaceChildren: () => { replaceChildrenCalls79 += 1; compText79 = ''; },
+            dispatchEvent: () => true,
+            cloneNode: () => ({ textContent: n.textContent, querySelectorAll: () => [] }),
+            querySelector: sel => (opts.qs ? opts.qs(sel) : null),
+            querySelectorAll: sel => (opts.qsa ? opts.qsa(sel) : []),
+            _matches: opts.matches || (() => false),
+          };
+          return n;
+        };
+
+        const dockWrap79 = mkNode79('div', {
+          matches: sel => sel.includes('#gm-neon-dock-wrap'),
+        });
+        const dockResyncBtn79 = mkNode79('button', {
+          left: 1050, top: 700,
+          text: '',
+          parent: dockWrap79,
+          attrs: { 'aria-label': 'Resync models' },
+          qs: sel => (sel.includes('svg') ? svgStub79 : null),
+        });
+        const dockYesLike79 = mkNode79('button', {
+          left: 520, top: 700,
+          text: 'Yes',
+          parent: dockWrap79,
+        });
+        let submitted79 = false;
+        const realSendBtn79 = mkNode79('button', {
+          left: 1042, top: 760,
+          text: '',
+          attrs: {},
+          qs: sel => (sel.includes('svg') ? svgStub79 : null),
+          onClick: () => { submitted79 = true; compText79 = ''; },
+        });
+        const zone79 = mkNode79('div', {
+          h: 140,
+          matches: sel => sel.includes('.input-area'),
+          qsa: sel => {
+            if (sel.includes('button:not([disabled])')) {
+              const list = [dockResyncBtn79, dockYesLike79];
+              if (sendReadyAt79 > 0 && Date.now() >= sendReadyAt79) list.push(realSendBtn79);
+              return list;
+            }
+            return [];
+          },
+        });
+        const comp79 = mkNode79('div', {
+          isContentEditable: true,
+          getText: () => compText79,
+          attrs: { contenteditable: 'true', role: 'textbox', 'aria-label': 'Ask Gemini', 'data-lexical-editor': 'true' },
+          parent: zone79,
+        });
+        global.document = {
+          hidden: false,
+          activeElement: null,
+          execCommand: cmd => {
+            if (cmd === 'insertText') execInsertCalls79 += 1;
+            return false;
+          },
+          createRange: () => ({ selectNodeContents: () => {} }),
+          querySelectorAll: sel => {
+            if (sel.includes('contenteditable') || sel.includes('Ask')) return [comp79];
+            return [];
+          },
+        };
+        global.window = {
+          innerWidth: 1280,
+          innerHeight: 900,
+          getSelection: () => ({ removeAllRanges: () => {}, addRange: () => {} }),
+          __reboundCdpSend: async msg => {
+            cdpCalls79.push(msg.type);
+            if (msg.type === 'CDP_INSERT_TEXT') {
+              compText79 += msg.text;
+              // Simulate Lexical taking 420ms to mount the blue Send button (past the old 350ms retry mark)
+              sendReadyAt79 = Date.now() + 420;
+            }
+            return { ok: true };
+          },
+        };
+
+        // Before sendReadyAt79, findSendButton must NOT pick dockResyncBtn79 inside #gm-neon-dock-wrap
+        const dockIgnoredBefore79 = gem79.findSendButton(global.document) === null;
+        const res79 = await gem79.submitPrompt(global.document, 'Continue (relance auto #1) : termine la suite.', {
+          allowNonEmpty: true,
+          allowStaleOnly: true,
+        });
+        const insertCount79 = cdpCalls79.filter(t => t === 'CDP_INSERT_TEXT').length;
+        const singleNewlineStale79 = AC.isStaleAutoContinueText(
+          'Continue (relance auto #1) : termine la suite.\nContinue (relance auto #1) : termine la suite.'
+        );
+        const dockYesIgnored79 = gem79.findConfirmButton(global.document) === null;
+
+        test79Info = {
+          ok: res79 && res79.ok,
+          submitted79,
+          insertCount79,
+          replaceChildrenCalls79,
+          execInsertCalls79,
+          dockIgnoredBefore79,
+          dockYesIgnored79,
+          singleNewlineStale79,
+          cdpCalls79,
+        };
+        test79Ok = Boolean(
+          res79 &&
+          res79.ok &&
+          submitted79 &&
+          insertCount79 === 1 &&
+          replaceChildrenCalls79 === 0 &&
+          execInsertCalls79 === 0 &&
+          dockIgnoredBefore79 &&
+          dockYesIgnored79 &&
+          singleNewlineStale79
+        );
+      } finally {
+        if (prevDoc79 === undefined) delete global.document; else global.document = prevDoc79;
+        if (prevWin79 === undefined) delete global.window; else global.window = prevWin79;
+      }
+      ok(
+        'Gemini React/Lexical (v3.46.4): single-shot CDP_INSERT_TEXT (no 2x/3x duplicate), zero replaceChildren/execCommand, #gm-neon-dock-wrap isolated, single-newline stale duplicate recognized',
+        test79Ok,
+        JSON.stringify(test79Info)
       );
     }
   }

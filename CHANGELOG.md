@@ -3,6 +3,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.46.4] - 2026-12-17 — Gemini Web React/Lexical Anti-Duplicate CDP Insertion, Dock Isolation & One-Click Draft Send
+
+### Fixed
+
+**Plain** :
+- **Eliminated 2x/3x duplicated Auto-Continue prompts on Gemini Web React/Base UI (Google Pro AI accounts)**: React/Lexical composers now receive a single trusted CDP text insertion directly (skipping `execCommand` + `replaceChildren()` DOM corruption and preventing double CDP re-insertions while the Send button mounts), with native `deleteBackward`/`deleteForward` editing commands in background windows.
+- **Isolated third-party Gemini effort dock (`#gm-neon-dock-wrap`) from Auto-Continue**: dock buttons mounted directly above the composer can no longer be mistaken for Send, Confirm, or attachment controls.
+- **Improved Draft Lock handling (`Send draft` button + Enter-while-generating fix)**: pressing Enter while Gemini is still streaming no longer triggers a fake submit grace period, and the Draft Lock banner now offers a one-click `Send draft` button alongside `Ignore & continue`.
+
+**Technical** :
+- `rust/src/aistudio.rs`: attached Chromium editing commands `deleteBackward` / `deleteForward` on `CDP_PRESS_KEY` for plain `Backspace` / `Delete` so background React/Lexical tabs clear existing composer text natively.
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: added `isReactLexicalComposer` CDP-first single-shot guard (`cdpInsertAttempted`) in `gemini.submitPrompt()` with quiet `CDP_CLICK_POINT` focus fallback and 180 ms Lexical commit poll, removed `inserted &&` false-negative fallback to `replaceChildren()` in `setEditableValue()`, split single-newline Lexical paragraphs in `isStaleAutoContinueText()`, excluded `#gm-neon-dock-wrap` alongside `#rebound-autocontinue-host` across Gemini adapter queries and DOM listeners, kept `composerDraftArmed` when Enter is pressed mid-stream, added `Send draft` action in the Draft Lock drawer row, bumped `AUTOCONTINUE_VERSION` to `3.46.4`, and added test #79.
+
 ## [3.46.3] - 2026-12-17 — Brave Downloads Fix, Redesigned Auto-Continue Draft Engine & Gemini React/Base UI Send/Yes Fix
 
 ### Fixed

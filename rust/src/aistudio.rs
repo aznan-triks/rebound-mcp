@@ -4929,6 +4929,10 @@ async fn run_cdp_bridge_loop(
                                             });
                                             if (ctrl || meta) && key.eq_ignore_ascii_case("a") {
                                                 down_params["commands"] = json!(["selectAll"]);
+                                            } else if !ctrl && !meta && !alt && key.eq_ignore_ascii_case("backspace") {
+                                                down_params["commands"] = json!(["deleteBackward"]);
+                                            } else if !ctrl && !meta && !alt && key.eq_ignore_ascii_case("delete") {
+                                                down_params["commands"] = json!(["deleteForward"]);
                                             }
                                             let key_down = json!({
                                                 "id": down_id,
