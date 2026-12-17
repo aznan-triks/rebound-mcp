@@ -2363,6 +2363,73 @@ function killProc(p) {
       JSON.stringify(videoSessionsRes)
     );
 
+    // 6g. Studio Multi unified timeline rewind, step scrubber, replay & return to live
+    await callMcpTool(mcpB.port, mcpB.token, 'write_file', { path: 'multi_tl_b1.js', content: 'export const b = 1;\n' });
+    await sleep(160);
+    await callMcpTool(mcpA.port, mcpA.token, 'write_file', { path: 'multi_tl_a1.js', content: 'export const a = 1;\n' });
+    await sleep(160);
+    await callMcpTool(mcpB.port, mcpB.token, 'write_file', { path: 'multi_tl_b2.js', content: 'export const b = 2;\n' });
+    await sleep(220);
+
+    const multiTlRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      document.querySelector('[data-onglet="studio"]')?.click();
+      await wait(120);
+      document.querySelector('#studio-vue-multi')?.click();
+      await wait(350);
+      if (typeof sonderMultiMaintenant === 'function') sonderMultiMaintenant();
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        if (typeof multiTimeline !== 'undefined' && multiTimeline.length >= 2) break;
+        await wait(150);
+      }
+      const scrub = document.querySelector('#tl-scrub-group');
+      const rng = document.querySelector('#tl-range');
+      const prevBtn = document.querySelector('#tl-prev');
+      const liveBtn = document.querySelector('#tl-live');
+      const bar = document.querySelector('#studio-timeline');
+      const scrubVisible = Boolean(scrub && getComputedStyle(scrub).display !== 'none');
+      const total = Number(rng?.max || 0) + 1;
+      const beforeVal = Number(rng?.value || 0);
+      if (prevBtn && !prevBtn.disabled) prevBtn.click();
+      await wait(120);
+      const afterPrevVal = Number(rng?.value || 0);
+      const modeAfterPrev = bar?.dataset?.mode || '';
+      const focusedTiles = document.querySelectorAll('.multi-tile.multi-tl-focus').length;
+      const infoTxt = document.querySelector('#tl-info')?.textContent.trim() || '';
+      if (liveBtn) liveBtn.click();
+      await wait(120);
+      const modeAfterLive = bar?.dataset?.mode || '';
+      const focusedAfterLive = document.querySelectorAll('.multi-tile.multi-tl-focus').length;
+      document.querySelector('#studio-vue-solo')?.click();
+      await wait(150);
+      return {
+        scrubVisible,
+        total,
+        beforeVal,
+        afterPrevVal,
+        modeAfterPrev,
+        focusedTiles,
+        infoTxt,
+        modeAfterLive,
+        focusedAfterLive,
+      };
+    })()`);
+    ok(
+      '6g. Studio Multi unified timeline scrubber rewinds across tiles, highlights active tile, and returns cleanly to Live',
+      Boolean(
+        multiTlRes &&
+        multiTlRes.scrubVisible &&
+        multiTlRes.total >= 2 &&
+        multiTlRes.afterPrevVal < multiTlRes.beforeVal &&
+        multiTlRes.modeAfterPrev === 'replay' &&
+        multiTlRes.focusedTiles === 1 &&
+        multiTlRes.modeAfterLive === 'live' &&
+        multiTlRes.focusedAfterLive === 0
+      ),
+      JSON.stringify(multiTlRes)
+    );
+
     // 7. Zero uncaught exceptions, console errors, or failed HTTP requests
     ok(
       '7. Zero uncaught JS exceptions, console errors, or failed local HTTP requests across entire session',

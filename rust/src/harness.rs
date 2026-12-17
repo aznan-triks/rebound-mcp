@@ -253,6 +253,7 @@ impl PlanStore {
     }
 
     pub fn summary_json(&self) -> Value {
+        const STALE_SCOPE_GAP_MS: u64 = 3_600_000;
         let mut total_steps = 0usize;
         let mut done_steps = 0usize;
         let mut remaining_steps = 0usize;
@@ -264,51 +265,61 @@ impl PlanStore {
         let mut latest_updated_at_ms: u64 = 0;
         let mut goals = Vec::new();
         let mut steps_out = Vec::new();
-        let mut scopes: Vec<&String> = self.plans.keys().collect();
-        scopes.sort();
-        for k in scopes {
-            if let Some(plan) = self.plans.get(k) {
-                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(plan.updated_at.trim()) {
-                    let ms = dt.timestamp_millis().max(0) as u64;
-                    if ms >= latest_updated_at_ms {
-                        latest_updated_at_ms = ms;
-                        latest_updated_at = plan.updated_at.clone();
-                    }
-                } else if latest_updated_at.is_empty() && !plan.updated_at.trim().is_empty() {
-                    latest_updated_at = plan.updated_at.clone();
+        let mut entries: Vec<(&String, &SessionPlan, u64)> = self
+            .plans
+            .iter()
+            .map(|(k, p)| {
+                let ms = chrono::DateTime::parse_from_rfc3339(p.updated_at.trim())
+                    .map(|dt| dt.timestamp_millis().max(0) as u64)
+                    .unwrap_or(0);
+                (k, p, ms)
+            })
+            .collect();
+        entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+        let newest_ms = entries.first().map(|e| e.2).unwrap_or(0);
+        for (idx, (_, plan, ms)) in entries.into_iter().enumerate() {
+            // Ignore abandoned older scopes (>1h older than the most recently updated plan)
+            // so old worktree/branch scopes never leak stale pending steps into Auto-Continue.
+            if idx > 0 && newest_ms > 0 && ms > 0 && newest_ms.saturating_sub(ms) > STALE_SCOPE_GAP_MS {
+                continue;
+            }
+            if ms >= latest_updated_at_ms && ms > 0 {
+                latest_updated_at_ms = ms;
+                latest_updated_at = plan.updated_at.clone();
+            } else if latest_updated_at.is_empty() && !plan.updated_at.trim().is_empty() {
+                latest_updated_at = plan.updated_at.clone();
+            }
+            if !plan.goal.trim().is_empty() {
+                goals.push(plan.goal.trim().to_string());
+            }
+            for st in &plan.steps {
+                total_steps += 1;
+                if steps_out.len() < 20 {
+                    steps_out.push(serde_json::json!({
+                        "id": st.id,
+                        "title": st.title,
+                        "status": st.status,
+                        "note": st.note,
+                    }));
                 }
-                if !plan.goal.trim().is_empty() {
-                    goals.push(plan.goal.trim().to_string());
-                }
-                for st in &plan.steps {
-                    total_steps += 1;
-                    if steps_out.len() < 20 {
-                        steps_out.push(serde_json::json!({
-                            "id": st.id,
-                            "title": st.title,
-                            "status": st.status,
-                            "note": st.note,
-                        }));
+                match st.status.as_str() {
+                    "done" => done_steps += 1,
+                    "in_progress" => {
+                        remaining_steps += 1;
+                        in_progress_steps += 1;
+                        if next_step_title.is_empty() {
+                            next_step_title = st.title.clone();
+                        }
                     }
-                    match st.status.as_str() {
-                        "done" => done_steps += 1,
-                        "in_progress" => {
-                            remaining_steps += 1;
-                            in_progress_steps += 1;
-                            if next_step_title.is_empty() {
-                                next_step_title = st.title.clone();
-                            }
-                        }
-                        "blocked" => {
-                            remaining_steps += 1;
-                            blocked_steps += 1;
-                        }
-                        _ => {
-                            remaining_steps += 1;
-                            pending_steps += 1;
-                            if next_step_title.is_empty() {
-                                next_step_title = st.title.clone();
-                            }
+                    "blocked" => {
+                        remaining_steps += 1;
+                        blocked_steps += 1;
+                    }
+                    _ => {
+                        remaining_steps += 1;
+                        pending_steps += 1;
+                        if next_step_title.is_empty() {
+                            next_step_title = st.title.clone();
                         }
                     }
                 }
@@ -844,6 +855,42 @@ mod tests {
         assert_eq!(plan.steps[0].status, "done");
         assert_eq!(plan.steps[0].note, "saved");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_store_summary_ignores_stale_other_scopes() {
+        let mut ps = PlanStore::default();
+        ps.plans.insert(
+            "old-worktree".to_string(),
+            SessionPlan {
+                goal: "Abandoned branch".into(),
+                steps: vec![PlanStep {
+                    id: "1".into(),
+                    title: "Old pending worktree step".into(),
+                    status: "pending".into(),
+                    note: String::new(),
+                }],
+                updated_at: "2026-12-10T10:00:00Z".into(),
+            },
+        );
+        ps.plans.insert(
+            "default".to_string(),
+            SessionPlan {
+                goal: "Current release".into(),
+                steps: vec![PlanStep {
+                    id: "1".into(),
+                    title: "Ship v3.46.2".into(),
+                    status: "done".into(),
+                    note: String::new(),
+                }],
+                updated_at: "2026-12-16T23:30:00Z".into(),
+            },
+        );
+        let summary = ps.summary_json();
+        assert_eq!(summary["totalSteps"], 1);
+        assert_eq!(summary["doneSteps"], 1);
+        assert_eq!(summary["remainingSteps"], 0);
+        assert_eq!(summary["nextStepTitle"], "");
     }
 
     #[test]

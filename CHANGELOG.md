@@ -3,6 +3,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.46.2] - 2026-12-17 — Hardened 90%+ Auto Wrap-Up, Strict Draft Protection, Stale Plan Filtering & Multi Timeline Rewind
+
+### Added
+
+**Plain** :
+- **Rewind & replay in Studio Multi**: the bottom timeline bar (`▶`, `◀ / ▶`, scrubber, `0.5x–4x` speed, `● Live`, `⏺ Record replay`) now works in Studio Multi view across all visible project tiles, highlighting the focused tile as you step backward or replay activity.
+
+**Technical** :
+- `interface/index.html`, `interface/app.css`, `interface/app.js`, `test-ui-browser.js`: unhid `.tl-scrub-group` in `.zone-studio.vue-multi` (hiding only Solo `.tl-sessions-anchor`), added unified chronological `multiTimeline` capture in `ingererSceneMulti()`, per-step tile focus (`.multi-tl-focus`), `entreeOverride` rendering in `rendreCodeTuileMulti()`, multi-tile animated replay (`rejouerEtapeMultiAnimee()`), and browser QA scenario `6g`.
+
+### Fixed
+
+**Plain** :
+- **90%+ auto wrap-up strictly stops sessions before model downgrade**: when Gemini Web 5h or Claude.ai session quota reaches `90%!`+, Auto-Continue now forces a single mandatory wrap-up handoff (even over Continue/Confirm buttons, custom prompts, or unfinished code blocks), automatically stops on the following turn even if the model omits `[REBOUND_DONE]`, hard-stops immediately at `>=98%` or upon detecting a model-downgrade banner, and syncs live quota across tabs.
+- **No more false `Done` when an assistant mentions `[REBOUND_DONE]` in prose or inline code**: inline `<code>`/`<pre>` protocol tags and prose mentions (e.g. `without [REBOUND_DONE]`) no longer stop Auto-Continue prematurely.
+- **Hardened Gemini Web React UI `Draft` & duplicate-send guards**: `getEditableText()` ignores empty-composer placeholders (`Ask Gemini`, `[aria-hidden="true"]`, `[data-placeholder]`), `hasComposerAttachment()` ignores React/Base UI turns, `isMcpConnectingText()` handles multi-line/bullet chrome (`Answer now` + `Connecting to Rebound Mcp/...`), and `actAfterSettle()` refuses to re-send an identical prompt already visible as the latest user turn.
+- **Auto-Continue never hijacks or duplicates your typed draft**: leaving a message in the Gemini Web or Claude composer now always holds Auto-Continue in `Draft` instead of merging `Continue (relance auto #N)` with your text or concatenating duplicates if the editor fails to clear.
+- **Old abandoned plan scopes no longer leak into Auto-Continue**: stale pending steps from old worktree/branch scopes (>1h older than the active plan) are excluded from the live plan summary.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: added centralized `gateQuotaWrapUp()` in `classifyTurnState()` covering all automated actions (`send_prompt`, `click_continue`, `click_confirm`, `attach_and_send`, `send_retry`, `click_retry`, non-terminal `extract_media`), added `state.sessionWrapUpSent` single-turn wrap-up lock + `exhausted` (`>=98%`) + `parseModelDowngradeBanner()` / `detectModelDowngrade()` hard stops, prioritized `resolveEffectiveUsageQuota()` ahead of `customPrompt` and `hasUnclosedCodeFence()` in `buildContinuationPrompt()`, allowed `ratio > 1.0` in `parseGeminiUsageResponse()`, refreshed `pollGeminiUsage()` before turn decisions & on CDP ticks with `localStorage` cross-tab sync, added `wrapDomCodeProtocolTags()` + `hasLiveProtocolTag()` meta-mention filtering, blocked automated sends on non-stale user drafts (`allowStaleOnly` + pre-send mismatch guard), bumped `AUTOCONTINUE_VERSION` to `3.46.2`, and added tests #73/#74/#75.
+- `rust/src/harness.rs`: sorted `PlanStore::summary_json()` by descending `updatedAt` and skipped abandoned scopes older than 1 hour relative to the newest scope, with unit test `plan_store_summary_ignores_stale_other_scopes`.
+
 ## [3.46.1] - 2026-12-16 — Auto-Continue Draft Stability & Highlighted Folder Icons
 
 ### Changed

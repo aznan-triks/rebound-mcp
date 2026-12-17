@@ -3535,8 +3535,11 @@ mark.ed-match.courant { background: rgba(250, 204, 21, .82); color: #0b0f19; box
   padding-left: 8px;
   border-left: 1px solid color-mix(in srgb, var(--champ-bord) 85%, transparent);
 }
-.zone-studio.vue-multi .tl-scrub-group { display: none; }
-.zone-studio.vue-multi .tl-rec-group { border-left: none; padding-left: 0; margin-left: auto; }
+.zone-studio.vue-multi .tl-sessions-anchor { display: none; }
+.multi-tile.multi-tl-focus {
+  border-color: color-mix(in srgb, var(--attente) 72%, var(--champ-bord));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--attente) 42%, transparent), 0 8px 24px rgba(0, 0, 0, .26);
+}
 .tl-play {
   min-width: 28px;
   font-size: 11.5px;

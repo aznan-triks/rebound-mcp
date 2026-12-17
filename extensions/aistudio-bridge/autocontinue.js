@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.46.1';
+  const AUTOCONTINUE_VERSION = '3.46.2';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -300,6 +300,31 @@
       .replace(/[\u00ab"']\s*\[REBOUND_(?:DONE|ASK|CONTINUE|WAIT(?::[^\]]*)?|ATTACH(?::[^\]]*)?|EXTRACT(?::[^\]]*)?)\]\s*[\u00bb"']/gi, ' ');
   }
 
+  function wrapDomCodeProtocolTags(rootEl) {
+    if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return;
+    const tagRe = /\[REBOUND_(?:DONE|ASK|CONTINUE|WAIT(?::[^\]]*)?|ATTACH(?::[^\]]*)?|EXTRACT(?::[^\]]*)?)\]/i;
+    for (const pre of [...rootEl.querySelectorAll('pre')]) {
+      const txt = String(pre.textContent || '');
+      if (!tagRe.test(txt)) continue;
+      const wrapped = `\n\`\`\`\n${txt}\n\`\`\`\n`;
+      if (typeof pre.replaceWith === 'function') {
+        pre.replaceWith(wrapped);
+      } else {
+        pre.textContent = wrapped;
+      }
+    }
+    for (const code of [...rootEl.querySelectorAll('code')]) {
+      const txt = String(code.textContent || '');
+      if (!tagRe.test(txt)) continue;
+      const wrapped = `\`${txt.replace(/`/g, '')}\``;
+      if (typeof code.replaceWith === 'function') {
+        code.replaceWith(wrapped);
+      } else {
+        code.textContent = wrapped;
+      }
+    }
+  }
+
   function parseAttachDirectives(text) {
     const raw = String(text || '');
     if (!raw.trim()) return null;
@@ -507,18 +532,33 @@
     };
   }
 
-  function hasExplicitDoneTag(text) {
+  function hasLiveProtocolTag(text, tagRe) {
     const raw = String(text || '');
     if (!raw.trim()) return false;
     const unquotedTail = stripQuotedProtocolTags(raw).slice(-900);
-    return /\[REBOUND_DONE\]/i.test(unquotedTail);
+    const re = new RegExp(tagRe.source, 'gi');
+    const metaBeforeRe = /(?:^|[\n.!?;:])[^\n.!?;:]{0,48}\b(?:sans|pas|non|without|not|no|par|with|avec|ou|or|comme|like|emit(?:s|ting)?|emets?|emette|envoie|send(?:s|ing)?|balise|tag|marqueur|marker|mot-cle|keyword|literal|exemple|example|ecris|write|retourne|return(?:s|ing)?|ajoute|add(?:s|ing)?)\s*[:(]?\s*$/i;
+    let m;
+    while ((m = re.exec(unquotedTail)) !== null) {
+      const beforeRaw = unquotedTail.slice(Math.max(0, m.index - 64), m.index);
+      const beforeAscii = beforeRaw.normalize ? beforeRaw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : beforeRaw;
+      const lastLineBefore = beforeAscii.split('\n').pop() || '';
+      if (metaBeforeRe.test(lastLineBefore)) continue;
+      const afterRaw = unquotedTail.slice(m.index + m[0].length);
+      const afterCompact = afterRaw.replace(/\s+/g, ' ').trim();
+      if (afterCompact.length > 220) continue;
+      if (afterCompact && hasExplicitContinueCue(afterCompact)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  function hasExplicitDoneTag(text) {
+    return hasLiveProtocolTag(text, /\[REBOUND_DONE\]/i);
   }
 
   function hasExplicitAskTag(text) {
-    const raw = String(text || '');
-    if (!raw.trim()) return false;
-    const unquotedTail = stripQuotedProtocolTags(raw).slice(-900);
-    return /\[REBOUND_ASK\]/i.test(unquotedTail);
+    return hasLiveProtocolTag(text, /\[REBOUND_ASK\]/i);
   }
 
   function hasExplicitCompletionCue(text) {
@@ -803,7 +843,7 @@
           result.resetTime7d = entry[3] && entry[3][0] ? entry[3][0][0] : null;
         }
       }
-      const validRatio = r => typeof r === 'number' && Number.isFinite(r) && r >= 0 && r <= 1;
+      const validRatio = r => typeof r === 'number' && Number.isFinite(r) && r >= 0 && r <= 10;
       if (!validRatio(result.ratio5h) && !validRatio(result.ratio7d)) return null;
       if (validRatio(result.ratio5h)) result.pct5h = Math.round(result.ratio5h * 100);
       if (validRatio(result.ratio7d)) result.pct7d = Math.round(result.ratio7d * 100);
@@ -878,6 +918,24 @@
     return null;
   }
 
+  function parseModelDowngradeBanner(text) {
+    const raw = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!raw || raw.length > 360) return null;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    const downgradePatterns = [
+      /\b(?:switched|switching|falling\s+back|fell\s+back|downgraded|moved|reverted)\s+(?:you\s+)?to\s+(?:a\s+)?(?:gemini\s+)?(?:flash|fast|lite|mini|standard|smaller|basic|other|default)\b/i,
+      /\b(?:continuing|responses?\s+will\s+use|now\s+using|using)\s+(?:gemini\s+)?(?:flash|fast|lite|mini|a\s+(?:smaller|faster|standard|basic)\s+model|another\s+model)\b/i,
+      /\b(?:limit|quota)\s+(?:reached|exceeded|hit)\b[\s\S]{0,120}\b(?:flash|fast|lite|mini|standard|smaller|other|basic|fallback|autre\s+modele|modele\s+(?:rapide|standard|inferieur|leger))\b/i,
+      /\b(?:bascule|passage|passe|utilise(?:r|z)?\s+desormais|continue(?:r|z)?\s+avec)\s+(?:vers|sur|au|avec)?\s*(?:un\s+|le\s+)?(?:modele\s+(?:rapide|standard|inferieur|leger|de\s+secours|plus\s+petit)|gemini\s+flash|flash|fast)\b/i,
+    ];
+    if (!downgradePatterns.some(re => re.test(ascii))) return null;
+    return {
+      downgraded: true,
+      detail: raw.slice(0, 140),
+      reason: `model_downgraded (${raw.slice(0, 90)})`,
+    };
+  }
+
   function resolveEffectiveUsageQuota(snapshot, config, nextIndex) {
     const snap = snapshot || {};
     const cfg = config || {};
@@ -909,11 +967,17 @@
       source = 'turns';
     }
 
+    const isLiveQuota = source === 'gemini_5h' || source === 'claude_banner' || source === 'usage_quota';
+    // At >=98% on a live usage quota, sending even one more message risks triggering a silent downgrade to a lower model.
+    const exhausted = Boolean(wrapEnabled && isLiveQuota && pct >= 98);
+
     return {
       pct,
       threshold,
       wrapEnabled,
       triggered: Boolean(wrapEnabled && pct >= threshold),
+      isLiveQuota,
+      exhausted,
       source,
       detail,
       stepNum,
@@ -932,10 +996,22 @@
   }
 
   function isMcpConnectingText(text) {
-    const raw = String(text || '').replace(/\s+/g, ' ').trim();
-    if (!raw || raw.length > 140) return false;
-    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
-    return /^(?:\.{2,3}\s*|\u2026\s*)?(?:connecting to|connexion a|calling tool|appel de l['’]outil|running tool|execution de l['’]outil)\b/i.test(ascii);
+    const raw = String(text || '').trim();
+    if (!raw || raw.length > 220) return false;
+    const lines = raw.split(/\r?\n/).map(l => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const chromeLineRe = /^(?:gemini|assistant|thinking|show\s+thinking|hide\s+thinking|answer\s+now|repondre\s+maintenant|afficher\s+la\s+reflexion|masquer\s+la\s+reflexion|[•·.:…\s]+)$/i;
+    const connLineRe = /^(?:[•·.:…\-\s]*)?(?:connecting\s+to|connexion\s+a|calling\s+tool|appel\s+de\s+l['’]outil|running\s+tool|execution\s+de\s+l['’]outil)\b/i;
+    let sawConn = false;
+    for (const line of lines) {
+      const ascii = line.normalize ? line.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : line;
+      if (connLineRe.test(ascii)) {
+        sawConn = true;
+        continue;
+      }
+      if (chromeLineRe.test(ascii)) continue;
+      return false;
+    }
+    return sawConn;
   }
 
   function isManualStopBannerText(text) {
@@ -1021,13 +1097,17 @@
         !hasUnclosedCodeFence(text) &&
         !hasOpenChecklistItems(text) &&
         !parseWaitDirective(text));
-    // Never hijack or overwrite an unsent user attachment (image/screenshot/file) staged in the chat composer,
-    // even if a background MCP job/call is running on the server (Draft must take precedence over Busy).
+    // Never hijack or overwrite an unsent user attachment (image/screenshot/file) or user text draft
+    // staged in the chat composer, even after typing pauses or while a background MCP job/call runs.
     if (snap.hasUserAttachment && !explicitAskEarly && !explicitDoneEarly) {
       return { state: 'composer_attachment', action: 'wait', reason: 'user_attachment_in_composer' };
     }
-    if (snap.hasUserDraft && snap.isTypingDraft && !explicitAskEarly && !explicitDoneEarly) {
-      return { state: 'composer_draft', action: 'wait', reason: 'user_typing_draft' };
+    if (snap.hasUserDraft && !explicitAskEarly && !explicitDoneEarly) {
+      return {
+        state: 'composer_draft',
+        action: 'wait',
+        reason: snap.isTypingDraft ? 'user_typing_draft' : 'user_draft_in_composer',
+      };
     }
 
     // Server ground truth (live MCP jobs, active tool calls, pending access approvals, plan_manage state)
@@ -1042,9 +1122,6 @@
         const busyElapsedMs = Math.max(0, Number(hist.mcpBusyElapsedMs || 0) || 0);
         const busyFallbackMs = Math.max(5000, Number(hist.mcpBusyFallbackMs || 18000) || 18000);
         if (busyElapsedMs < busyFallbackMs) {
-          if (snap.hasUserDraft && !explicitAskEarly && !explicitDoneEarly) {
-            return { state: 'composer_draft', action: 'wait', reason: 'user_draft_in_composer' };
-          }
           return {
             state: 'mcp_busy',
             action: 'wait',
@@ -1065,6 +1142,19 @@
     }
 
     const errText = String(snap.errorText || '').trim();
+    const modelDowngrade = (snap.modelDowngrade && snap.modelDowngrade.downgraded)
+      ? snap.modelDowngrade
+      : parseModelDowngradeBanner(errText);
+    const quotaEval = resolveEffectiveUsageQuota(
+      snap,
+      {
+        autoWrapUpEnabled: hist.autoWrapUpEnabled !== false,
+        autoWrapUpPct: hist.autoWrapUpPct != null ? hist.autoWrapUpPct : DEFAULT_CONFIG.autoWrapUpPct,
+        maxConsecutive,
+      },
+      count + 1
+    );
+    const sessionWrapUpSent = Boolean(hist.sessionWrapUpSent);
     const rateLimit = (snap.rateLimit && snap.rateLimit.limited)
       ? snap.rateLimit
       : parseRateLimitBanner(errText, hist.nowMs);
@@ -1086,6 +1176,60 @@
       }
       return { state: 'rate_limit', action: 'stop', reason: 'rate_limit_reached' };
     };
+    const gateQuotaWrapUp = decision => {
+      if (!decision) return decision;
+      const isAutomatedContinue =
+        decision.action === 'send_prompt' ||
+        decision.action === 'click_continue' ||
+        decision.action === 'click_confirm' ||
+        decision.action === 'attach_and_send' ||
+        decision.action === 'send_retry' ||
+        decision.action === 'click_retry' ||
+        (decision.action === 'extract_media' && !decision.doneAfter);
+      if (!isAutomatedContinue) return decision;
+      if (modelDowngrade && modelDowngrade.downgraded) {
+        return {
+          state: 'model_downgraded',
+          action: 'stop',
+          reason: modelDowngrade.reason || 'model_downgraded',
+        };
+      }
+      if (sessionWrapUpSent) {
+        return {
+          state: 'wrap_up_done',
+          action: 'stop',
+          reason: 'auto_wrap_up_completed',
+        };
+      }
+      if (quotaEval.exhausted) {
+        return {
+          state: 'quota_exhausted',
+          action: 'stop',
+          reason: `quota_exhausted (${quotaEval.source}=${quotaEval.pct}% >= 98%)`,
+        };
+      }
+      if (quotaEval.triggered && quotaEval.isLiveQuota) {
+        return {
+          state: 'needs_wrap_up',
+          action: 'send_prompt',
+          reason: `quota_wrap_up (${quotaEval.source}=${quotaEval.pct}% >= ${quotaEval.threshold}%)`,
+          isWrapUp: true,
+          quotaEval,
+        };
+      }
+      if (quotaEval.triggered && decision.action === 'send_prompt') {
+        return Object.assign({}, decision, { isWrapUp: true, quotaEval });
+      }
+      return decision;
+    };
+
+    if (modelDowngrade && modelDowngrade.downgraded) {
+      return {
+        state: 'model_downgraded',
+        action: 'stop',
+        reason: modelDowngrade.reason || 'model_downgraded',
+      };
+    }
 
     if (snap.hasRetryButton || isTransientErrorText(errText)) {
       if (rateLimit && rateLimit.limited) {
@@ -1094,11 +1238,11 @@
       if (retries >= maxRetries) {
         return { state: 'error_limit', action: 'stop', reason: `max_retries_reached (${maxRetries})` };
       }
-      return {
+      return gateQuotaWrapUp({
         state: 'transient_error',
         action: snap.hasRetryButton ? 'click_retry' : 'send_retry',
         reason: errText ? errText.slice(0, 80) : 'transient_error',
-      };
+      });
     }
 
     if (maxConsecutive > 0 && count >= maxConsecutive) {
@@ -1118,6 +1262,10 @@
       }
       if (rateLimit && rateLimit.limited) {
         return gateRateLimit(decision);
+      }
+      const gated = gateQuotaWrapUp(decision);
+      if (!gated || gated.action === 'stop' || gated.isWrapUp) {
+        return gated;
       }
       const minDelaySec = Math.max(0, Math.min(300, Number(hist.minDelaySec || 0) || 0));
       const asyncCue = detectAsyncProcessWaitCue(text, {
@@ -1141,8 +1289,8 @@
         }
       }
       const delaySec = Math.max(minDelaySec, asyncSec);
-      if (delaySec <= 0) return decision;
-      return Object.assign({}, decision, {
+      if (delaySec <= 0) return gated;
+      return Object.assign({}, gated, {
         delaySec,
         delayReason: asyncSec >= minDelaySec && asyncReason ? asyncReason : `min_delay (${minDelaySec}s)`,
         isAsyncWait: Boolean(asyncCue || mcpBusyEscalated),
@@ -1181,13 +1329,13 @@
         (explicitDoneTag && !unclosedFence && !waitDirective && !attachDir) ||
         (explicitDone && !explicitContinue && !unclosedFence && !openChecklist && !waitDirective && !attachDir)
       );
-      return {
+      return gateQuotaWrapUp({
         state: 'needs_extract',
         action: 'extract_media',
         reason: 'protocol_extract',
         extractDir,
         doneAfter,
-      };
+      });
     }
     const hasAutoAttachWork = Boolean(
       attachDir ||
@@ -1434,8 +1582,6 @@
 
   function buildContinuationPrompt(snapshot, config, nextIndex) {
     const custom = String((config && config.customPrompt) || '').trim();
-    if (custom) return custom;
-
     const preset = String((config && config.promptPreset) || DEFAULT_CONFIG.promptPreset).toLowerCase();
     const text = String((snapshot && snapshot.lastTurnText) || '');
     const gt = snapshot && snapshot.groundTruth ? snapshot.groundTruth : null;
@@ -1451,12 +1597,7 @@
       text.normalize ? text.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : text
     );
 
-    if (hasUnclosedCodeFence(text)) {
-      return isFrench
-        ? 'Continue exactement l\u00e0 o\u00f9 tu t\u2019es arr\u00eat\u00e9 pour terminer le bloc et poursuivre les \u00e9tapes restantes. D\u00e8s que tout est fini, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).'
-        : 'Continue right where you left off to finish the truncated block and complete the remaining steps. Once everything is finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).';
-    }
-
+    // Anti-degradation auto wrap-up ALWAYS takes precedence over customPrompt and unclosed code fences.
     const stepNum = Number(nextIndex || 1);
     const quotaEval = resolveEffectiveUsageQuota(snapshot, config, stepNum);
     if (quotaEval.triggered) {
@@ -1465,15 +1606,15 @@
       const maxCons = quotaEval.maxCons;
       if (quotaEval.source === 'claude_banner') {
         return isFrench
-          ? `Cl\u00f4ture auto de session (alerte quota Claude ${quotaPct}% >= ${wrapThreshold}% \u2014 anti-d\u00e9gradation / limite imminente) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
-          : `Auto session wrap-up (Claude usage alert ${quotaPct}% >= ${wrapThreshold}% \u2014 limit approaching): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`;
+          ? `Cl\u00f4ture auto de session (alerte quota Claude ${quotaPct}% >= ${wrapThreshold}% \u2014 ARR\u00caT OBLIGATOIRE / anti-d\u00e9gradation) : n'ouvre aucun nouveau chantier et ne lance aucune \u00e9tape longue ; sauvegarde imm\u00e9diatement l'\u00e9tat exact et les prochaines \u00e9tapes dans NEXT_SESSION.md et plan_manage, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
+          : `Auto session wrap-up (Claude usage alert ${quotaPct}% >= ${wrapThreshold}% \u2014 MANDATORY STOP / limit approaching): do not start new work or long steps; immediately checkpoint current state and exact remaining steps in NEXT_SESSION.md and plan_manage, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`;
       }
       if (quotaEval.source === 'gemini_5h' || quotaEval.source === 'gemini_7d') {
         const winLabelFr = quotaEval.source === 'gemini_7d' ? '7j' : '5h';
         const winLabelEn = quotaEval.source === 'gemini_7d' ? '7d' : '5h';
         return isFrench
-          ? `Cl\u00f4ture auto de session (quota Gemini ${winLabelFr} ${quotaPct}% >= ${wrapThreshold}% \u2014 anti-d\u00e9gradation / limite imminente) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
-          : `Auto session wrap-up (Gemini ${winLabelEn} usage quota ${quotaPct}% >= ${wrapThreshold}% \u2014 limit approaching): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`;
+          ? `Cl\u00f4ture auto de session (quota Gemini ${winLabelFr} ${quotaPct}% >= ${wrapThreshold}% \u2014 ARR\u00caT OBLIGATOIRE / anti-d\u00e9gradation) : n'ouvre aucun nouveau chantier et ne lance aucune \u00e9tape longue ; sauvegarde imm\u00e9diatement l'\u00e9tat exact et les prochaines \u00e9tapes dans NEXT_SESSION.md et plan_manage, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
+          : `Auto session wrap-up (Gemini ${winLabelEn} usage quota ${quotaPct}% >= ${wrapThreshold}% \u2014 MANDATORY STOP / limit approaching): do not start new work or long steps; immediately checkpoint current state and exact remaining steps in NEXT_SESSION.md and plan_manage, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`;
       }
       const isCtxTriggered = quotaEval.source === 'context';
       return isFrench
@@ -1483,6 +1624,14 @@
         : (isCtxTriggered
           ? `Auto session wrap-up (${quotaPct}% >= ${wrapThreshold}% context quota \u2014 anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`
           : `Auto session wrap-up (${quotaPct}% >= ${wrapThreshold}% \u2014 turn ${stepNum}/${maxCons}, anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`);
+    }
+
+    if (custom) return custom;
+
+    if (hasUnclosedCodeFence(text)) {
+      return isFrench
+        ? 'Continue exactement l\u00e0 o\u00f9 tu t\u2019es arr\u00eat\u00e9 pour terminer le bloc et poursuivre les \u00e9tapes restantes. D\u00e8s que tout est fini, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).'
+        : 'Continue right where you left off to finish the truncated block and complete the remaining steps. Once everything is finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).';
     }
     const stepHintFr = nextStep ? ` Prochaine \u00e9tape du plan : \u00ab ${nextStep} \u00bb.` : '';
     const stepHintEn = nextStep ? ` Next plan step: "${nextStep}".` : '';
@@ -1504,6 +1653,7 @@
     if (basePrompt && normDraft === normalizeForCompare(basePrompt)) return true;
     if (lastSubmittedPrompt && normDraft === normalizeForCompare(lastSubmittedPrompt)) return true;
     if (/^continue\s*\((?:relance auto|auto-continue)\s*#\d+\)/i.test(draft)) return true;
+    if (/^(?:cl[\u00f4o]ture auto de session|auto session wrap-up)\b/i.test(draft)) return true;
     return false;
   }
 
@@ -1775,14 +1925,37 @@
   function getEditableText(el) {
     if (!el) return '';
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
-      return String(el.value || '').trim();
+      return String(el.value || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
     }
     if (el.classList && el.classList.contains('ql-blank')) {
-      const rawBlank = String(el.textContent || '').replace(/\u200b/g, '').trim();
+      const rawBlank = String(el.textContent || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
       if (!rawBlank) return '';
     }
-    const raw = typeof el.innerText === 'string' ? el.innerText : (el.textContent || '');
-    return String(raw).replace(/\u200b/g, '').replace(/\r\n/g, '\n').trim();
+    let raw = typeof el.innerText === 'string' ? el.innerText : (el.textContent || '');
+    if (raw && typeof el.cloneNode === 'function' && typeof el.querySelector === 'function') {
+      try {
+        if (el.querySelector('[aria-hidden="true"], [data-placeholder], .placeholder, .ql-placeholder')) {
+          const clone = el.cloneNode(true);
+          if (clone && typeof clone.querySelectorAll === 'function') {
+            clone.querySelectorAll('[aria-hidden="true"], [data-placeholder], .placeholder, .ql-placeholder').forEach(n => n.remove());
+            raw = clone.textContent || '';
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    const cleaned = String(raw).replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\r\n/g, '\n').trim();
+    if (!cleaned) return '';
+    const phAttrs = typeof el.getAttribute === 'function'
+      ? [el.getAttribute('aria-placeholder'), el.getAttribute('data-placeholder'), el.getAttribute('placeholder')]
+      : [];
+    const low = cleaned.toLowerCase();
+    for (const ph of phAttrs) {
+      if (ph && low === String(ph).trim().toLowerCase()) return '';
+    }
+    if (/^(?:ask\s+gemini|demander\s+[a\u00e0]\s+gemini|enter\s+a\s+prompt(?:\s+here)?|message\s+claude|how\s+can\s+i\s+help\s+you\s+today\??)$/i.test(cleaned)) {
+      return '';
+    }
+    return cleaned;
   }
 
   function setEditableValue(el, text) {
@@ -1810,9 +1983,12 @@
           sel.removeAllRanges();
           sel.addRange(range);
           document.execCommand('delete', false);
-          const inserted = document.execCommand('insertText', false, text);
-          if (inserted && normalizeForCompare(getEditableText(el)) === normalizeForCompare(text)) {
-            return true;
+          // Never insert on top of residual text if delete failed silently (prevents concatenated duplicates).
+          if (!getEditableText(el)) {
+            const inserted = document.execCommand('insertText', false, text);
+            if (inserted && normalizeForCompare(getEditableText(el)) === normalizeForCompare(text)) {
+              return true;
+            }
           }
         }
       } catch {
@@ -2185,7 +2361,11 @@
         const r = getRect(el);
         return r.width >= minW && r.height >= minH;
       };
-      const ignore = el => !el || !isVisible(el) || Boolean(el.closest && el.closest('#rebound-autocontinue-host, model-response, user-query, bard-avatar'));
+      const ignore = el => !el || !isVisible(el) || Boolean(
+        el.closest && el.closest(
+          '#rebound-autocontinue-host, model-response, user-query, bard-avatar, [data-message-author-role], [data-turn-role], [aria-label^="You (turn"], [aria-label^="Gemini (turn"]'
+        )
+      );
       const isValidPreviewImg = img => {
         if (!img || ignore(img) || !hasRealArea(img, 24, 24)) return false;
         const src = String((img.getAttribute && img.getAttribute('src')) || img.src || '');
@@ -2282,6 +2462,7 @@
         const clone = turnEl.cloneNode(true);
         if (typeof clone.querySelectorAll === 'function') {
           clone.querySelectorAll(GEMINI_CHROME_STRIP).forEach(n => n.remove());
+          wrapDomCodeProtocolTags(clone);
           clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
         }
         const direct = (clone.textContent || '').trim();
@@ -2299,6 +2480,7 @@
             const c = node.cloneNode(true);
             if (typeof c.querySelectorAll === 'function') {
               c.querySelectorAll(GEMINI_CONTENT_CHROME_STRIP).forEach(n => n.remove());
+              wrapDomCodeProtocolTags(c);
               c.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
             }
             const t = (c.textContent || '').trim();
@@ -2503,6 +2685,51 @@
       }
       return null;
     },
+    detectModelDowngrade(doc) {
+      const root = doc || document;
+      const modelTurns = this.findModelTurns(root);
+      const userTurns = this.findUserTurns(root);
+      const inTurn = el => Boolean(
+        el && (
+          (el.closest && el.closest('model-response, user-query, message-content, .model-response-text, .response-content, #rebound-autocontinue-host')) ||
+          modelTurns.some(t => t && (t === el || (typeof t.contains === 'function' && t.contains(el)))) ||
+          userTurns.some(t => t && (t === el || (typeof t.contains === 'function' && t.contains(el))))
+        )
+      );
+      const tryEl = el => {
+        if (!el || inTurn(el) || !isVisible(el)) return null;
+        const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt || txt.length > 360) return null;
+        return parseModelDowngradeBanner(txt);
+      };
+      const composer = this.findComposer(root);
+      const wrap = composer && composer.closest
+        ? composer.closest('input-container, .input-area-container, .input-area, .bottom-container, form, footer')
+        : null;
+      if (wrap) {
+        for (const el of wrap.querySelectorAll('div, p, span, section, aside, [role="alert"], [role="status"]')) {
+          const hit = tryEl(el);
+          if (hit) return hit;
+        }
+      }
+      const bannerSelectors = [
+        '[role="alert"]',
+        '[role="status"]',
+        'snack-bar-container',
+        '[class*="limit"]',
+        '[class*="quota"]',
+        '[class*="banner"]',
+        '[class*="upsell"]',
+        '[class*="model"]',
+      ];
+      for (const sel of bannerSelectors) {
+        for (const el of root.querySelectorAll(sel)) {
+          const hit = tryEl(el);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    },
     detectConversationTitle(doc) {
       const root = doc || document;
       const key = getChatConversationKey(typeof location !== 'undefined' ? location.href : '');
@@ -2588,6 +2815,8 @@
       };
       const selectors = [
         'button.send-button:not([disabled])',
+        'button[data-testid*="send" i]:not([disabled])',
+        'button[data-test-id*="send" i]:not([disabled])',
         'button[aria-label*="Send message" i]:not([disabled])',
         'button[aria-label*="Send prompt" i]:not([disabled])',
         'button[aria-label*="Envoyer" i]:not([disabled])',
@@ -2682,6 +2911,8 @@
     async submitPrompt(doc, text, opts) {
       const root = doc || document;
       const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
+      const allowStaleOnly = Boolean(opts && opts.allowStaleOnly);
+      const lastSubmittedPrompt = String((opts && opts.lastSubmittedPrompt) || '');
       const allowAttachments = Boolean(opts && opts.allowAttachments);
       if (this.isGenerating(root)) return { ok: false, reason: 'Model is currently generating' };
       const composer = this.findComposer(root);
@@ -2691,9 +2922,9 @@
         return { ok: false, hasUserAttachment: true, reason: 'User attachment present in composer' };
       }
       const existing = getEditableText(composer);
-      if (!allowNonEmpty && existing) {
-        // Never overwrite text already in the composer (user typing or stale unsent draft).
-        return { ok: false, reason: 'Composer not empty' };
+      if (existing && (!allowNonEmpty || (allowStaleOnly && !isStaleAutoContinueText(existing, text, lastSubmittedPrompt)))) {
+        // Never overwrite or hijack text already staged in the composer by the user.
+        return { ok: false, hasUserDraft: true, reason: allowStaleOnly ? 'User draft present in composer' : 'Composer not empty' };
       }
       const initialUserCount = typeof this.findUserTurns === 'function' ? this.findUserTurns(root).length : 0;
       const initialModelCount = typeof this.findModelTurns === 'function' ? this.findModelTurns(root).length : 0;
@@ -2722,10 +2953,25 @@
             sel.removeAllRanges();
             sel.addRange(range);
           }
-          await window.__reboundCdpSend({ type: 'CDP_INSERT_TEXT', text });
+          // Explicitly clear composer via trusted CDP Ctrl+A + Backspace before CDP_INSERT_TEXT
+          // so text is never appended onto residual content in background tabs.
+          if (getEditableText(composer)) {
+            await window.__reboundCdpSend({ type: 'CDP_PRESS_KEY', key: 'a', code: 'KeyA', ctrlKey: true }).catch(() => {});
+            await window.__reboundCdpSend({ type: 'CDP_PRESS_KEY', key: 'Backspace', code: 'Backspace' }).catch(() => {});
+            if (getEditableText(composer) && typeof composer.replaceChildren === 'function') {
+              composer.replaceChildren();
+            }
+          }
+          if (!getEditableText(composer)) {
+            await window.__reboundCdpSend({ type: 'CDP_INSERT_TEXT', text });
+          }
         } catch {
-          // ignore CDP insert error and continue with DOM value
+          // ignore CDP insert error and verify final DOM value below
         }
+      }
+      const actualBeforeWait = getEditableText(composer);
+      if (!didSubmitTakeEffect() && actualBeforeWait && normalizeForCompare(actualBeforeWait) !== normalizeForCompare(text)) {
+        return { ok: false, reason: 'Composer text mismatch before send (aborted to prevent duplicate)' };
       }
       let sendBtn = null;
       const deadline = Date.now() + 1200;
@@ -2736,6 +2982,10 @@
         if (sendBtn) break;
       }
       if (didSubmitTakeEffect()) return { ok: true };
+      const actualBeforeClick = getEditableText(composer);
+      if (actualBeforeClick && normalizeForCompare(actualBeforeClick) !== normalizeForCompare(text)) {
+        return { ok: false, reason: 'Composer text mismatch before send (aborted to prevent duplicate)' };
+      }
       if (!allowAttachments && typeof this.hasComposerAttachment === 'function' && this.hasComposerAttachment(root)) {
         return { ok: false, hasUserAttachment: true, reason: 'User attachment present in composer' };
       }
@@ -2874,6 +3124,7 @@
       try {
         const clone = turnEl.cloneNode(true);
         clone.querySelectorAll('button, [role="toolbar"], [data-testid="action-bar"]').forEach(n => n.remove());
+        wrapDomCodeProtocolTags(clone);
         return String(clone.textContent || '').replace(/\s+\n/g, '\n').trim();
       } catch {
         return String(turnEl.textContent || '').trim();
@@ -3036,8 +3287,11 @@
       const composer = this.findComposer(root);
       if (!composer) return { ok: false, reason: 'Claude composer not found' };
       const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
-      if (!allowNonEmpty && getEditableText(composer)) {
-        return { ok: false, reason: 'Composer already has unsent text' };
+      const allowStaleOnly = Boolean(opts && opts.allowStaleOnly);
+      const lastSubmittedPrompt = String((opts && opts.lastSubmittedPrompt) || '');
+      const existing = getEditableText(composer);
+      if (existing && (!allowNonEmpty || (allowStaleOnly && !isStaleAutoContinueText(existing, text, lastSubmittedPrompt)))) {
+        return { ok: false, hasUserDraft: true, reason: allowStaleOnly ? 'User draft present in composer' : 'Composer already has unsent text' };
       }
       if (typeof composer.focus === 'function') composer.focus();
       if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
@@ -3048,6 +3302,10 @@
         composer.dispatchEvent(new Event('input', { bubbles: true }));
       }
       await bgSleep(120);
+      const actualNow = getEditableText(composer);
+      if (actualNow && normalizeForCompare(actualNow) !== normalizeForCompare(text)) {
+        return { ok: false, reason: 'Composer text mismatch before send (aborted to prevent duplicate)' };
+      }
       const sendBtn = this.findSendButton(root);
       if (sendBtn) {
         sendBtn.click();
@@ -3186,6 +3444,7 @@
       backoffEnabled: DEFAULT_CONFIG.backoffEnabled,
       autoWrapUpEnabled: DEFAULT_CONFIG.autoWrapUpEnabled,
       autoWrapUpPct: DEFAULT_CONFIG.autoWrapUpPct,
+      sessionWrapUpSent: false,
       customPrompt: '',
       consecutiveCount: 0,
       consecutiveRetries: 0,
@@ -3292,15 +3551,28 @@
       }
       if (!geminiUsageAtToken) return;
       const chromeStorage = typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local ? chrome.storage.local : null;
+      const cacheTtlMs = state.enabled ? 10000 : 25000;
       if (!forceFetch && chromeStorage && typeof chromeStorage.get === 'function') {
         try {
           const cached = await new Promise(resolve => {
             const ret = chromeStorage.get([geminiAcct.dataKey, geminiAcct.fetchTimeKey], resolve);
             if (ret && typeof ret.then === 'function') ret.then(resolve, () => resolve({}));
           });
-          if (cached && cached[geminiAcct.fetchTimeKey] && (Date.now() - Number(cached[geminiAcct.fetchTimeKey]) < 25000) && cached[geminiAcct.dataKey]) {
+          if (cached && cached[geminiAcct.fetchTimeKey] && (Date.now() - Number(cached[geminiAcct.fetchTimeKey]) < cacheTtlMs) && cached[geminiAcct.dataKey]) {
             applyGeminiUsageSample(cached[geminiAcct.dataKey]);
             return;
+          }
+        } catch { /* ignore */ }
+      }
+      if (!forceFetch && typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
+        try {
+          const rawLs = localStorage.getItem(geminiAcct.dataKey);
+          if (rawLs) {
+            const parsedLs = JSON.parse(rawLs);
+            if (parsedLs && parsedLs.limits && parsedLs.updatedAtMs && (Date.now() - Number(parsedLs.updatedAtMs) < cacheTtlMs)) {
+              applyGeminiUsageSample(parsedLs.limits);
+              return;
+            }
           }
         } catch { /* ignore */ }
       }
@@ -3318,12 +3590,18 @@
         const limits = parseGeminiUsageResponse(text);
         if (limits) {
           applyGeminiUsageSample(limits);
+          const nowStamp = Date.now();
           if (chromeStorage && typeof chromeStorage.set === 'function') {
             try {
               chromeStorage.set({
                 [geminiAcct.dataKey]: limits,
-                [geminiAcct.fetchTimeKey]: Date.now(),
+                [geminiAcct.fetchTimeKey]: nowStamp,
               });
+            } catch { /* ignore */ }
+          }
+          if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+            try {
+              localStorage.setItem(geminiAcct.dataKey, JSON.stringify({ limits, updatedAtMs: nowStamp }));
             } catch { /* ignore */ }
           }
           return;
@@ -3370,8 +3648,19 @@
       }
     };
 
+    const onWindowStorage = ev => {
+      if (!geminiAcct || !ev || ev.key !== geminiAcct.dataKey || !ev.newValue) return;
+      try {
+        const parsed = JSON.parse(ev.newValue);
+        if (parsed && parsed.limits) {
+          applyGeminiUsageSample(parsed.limits);
+        }
+      } catch { /* ignore */ }
+    };
+
     if (geminiAcct) {
       window.addEventListener('message', onGeminiUsageMessage);
+      window.addEventListener('storage', onWindowStorage);
       try {
         window.postMessage({ __reboundGeminiUsageRefresh: 1 }, location.origin || '*');
       } catch { /* ignore */ }
@@ -3583,6 +3872,7 @@
       state.asyncWaitStreak = 0;
       state.mcpBusySince = 0;
       state.composerDraftArmed = false;
+      state.sessionWrapUpSent = false;
       waitedTurnKey = '';
       state.previousTexts = [];
       attachedTurnKeys.clear();
@@ -3640,6 +3930,7 @@
         state.allowCount = 0;
         state.asyncWaitStreak = 0;
         state.mcpBusySince = 0;
+        state.sessionWrapUpSent = false;
         state.sessionActivitySinceMs = Date.now();
         state.lastUrl = location.href;
         state.boundConversationUrl = location.href;
@@ -3779,7 +4070,7 @@
       const liveDraftText = compLive ? getEditableText(compLive) : '';
       const hasLiveUserDraft = Boolean(!inPostSubmitGrace && liveDraftText && !isStaleAutoContinueText(liveDraftText, '', state.lastSubmittedPrompt));
       const isActivelyTypingDraft = Boolean(hasLiveUserDraft && state.lastComposerInputAt && (Date.now() - state.lastComposerInputAt < 2500));
-      if (hasLiveUserDraft && (isActivelyTypingDraft || state.status === 'mcp_busy')) {
+      if (hasLiveUserDraft) {
         const turnsDraft = adapter.findModelTurns(document);
         const lastDraftTxt = turnsDraft.length ? adapter.extractTurnText(turnsDraft[turnsDraft.length - 1]) : '';
         const isTerminalDraftTurn = hasExplicitAskTag(lastDraftTxt) ||
@@ -3795,11 +4086,12 @@
             clearTimeout(settleTimer);
             settleTimer = null;
           }
-          if (state.status !== 'composer_draft') {
+          const nextReason = isActivelyTypingDraft
+            ? 'Waiting: typing draft in composer'
+            : 'Waiting: unsent draft in composer';
+          if (state.status !== 'composer_draft' || state.statusReason !== nextReason) {
             state.status = 'composer_draft';
-            state.statusReason = isActivelyTypingDraft
-              ? 'Waiting: typing draft in composer'
-              : 'Waiting: unsent draft in composer';
+            state.statusReason = nextReason;
             render();
           }
           if (isActivelyTypingDraft) {
@@ -4151,7 +4443,11 @@
       if (!hasUserDraft) state.composerDraftArmed = false;
       const isTypingDraft = Boolean(hasUserDraft && state.lastComposerInputAt && (Date.now() - state.lastComposerInputAt < 2500));
 
+      if (geminiAcct && (Date.now() - Number(state.geminiUsage.updatedAtMs || 0) > 8000)) {
+        await Promise.race([pollGeminiUsage(false), bgSleep(1500)]).catch(() => {});
+      }
       const usageQuota = getLiveUsageQuotaSnapshot(document);
+      const modelDowngrade = typeof adapter.detectModelDowngrade === 'function' ? adapter.detectModelDowngrade(document) : null;
       const snapshot = {
         isGenerating: false,
         pendingUserTurn: typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document),
@@ -4163,6 +4459,7 @@
         hasRetryButton: Boolean(retryBtn),
         errorText,
         rateLimit,
+        modelDowngrade,
         usageQuota,
         contextPct: usageQuota ? usageQuota.pct : 0,
         lastTurnText: cleanText,
@@ -4185,19 +4482,14 @@
         maxAsyncWaitSec: state.maxAsyncWaitSec,
         asyncWaitStreak: state.asyncWaitStreak,
         backoffEnabled: state.backoffEnabled,
+        autoWrapUpEnabled: state.autoWrapUpEnabled !== false,
+        autoWrapUpPct: state.autoWrapUpPct,
+        sessionWrapUpSent: state.sessionWrapUpSent,
         mcpBusyElapsedMs: state.mcpBusySince ? (Date.now() - state.mcpBusySince) : 0,
         sessionActivitySinceMs: state.sessionActivitySinceMs,
       });
 
-      let effectiveDecision = decision;
-      // Never hijack or prefix a manually typed composer message once a turn is already done or waiting for user input.
-      if (hasUserDraft && decision.state !== 'done' && (decision.action === 'click_continue' || decision.action === 'click_confirm')) {
-        effectiveDecision = Object.assign({}, decision, {
-          state: 'needs_continue_prompt',
-          action: 'send_prompt',
-          reason: `${decision.reason}+composer_draft`,
-        });
-      }
+      const effectiveDecision = decision;
 
       if (effectiveDecision.action === 'wait') {
         state.status = effectiveDecision.state === 'mcp_busy'
@@ -4281,6 +4573,18 @@
           pauseAfterManualStop('Paused: response stopped by user (send a message to resume)');
           return;
         }
+        if (effectiveDecision.state === 'wrap_up_done') {
+          stopNow('Auto-stopped: session wrap-up completed (anti-degradation)', false);
+          return;
+        }
+        if (effectiveDecision.state === 'quota_exhausted') {
+          stopNow(`Auto-stopped before model degradation: ${effectiveDecision.reason}`, true);
+          return;
+        }
+        if (effectiveDecision.state === 'model_downgraded') {
+          stopNow(`Auto-stopped: ${effectiveDecision.reason}`, true);
+          return;
+        }
         if (effectiveDecision.state === 'done') {
           state.status = 'done';
           state.statusReason = effectiveDecision.reason === 'explicit_completion'
@@ -4306,21 +4610,21 @@
         return;
       }
 
-      // If the user is actively typing in the composer right now, wait briefly before grabbing & appending their draft.
+      // Final live draft guard before any automated submit (never merge/overwrite user draft staged during settle).
       if (
-        hasUserDraft &&
-        (effectiveDecision.action === 'send_prompt' || effectiveDecision.action === 'send_retry') &&
-        state.lastComposerInputAt &&
-        Date.now() - state.lastComposerInputAt < 1800
+        effectiveDecision.action === 'send_prompt' ||
+        effectiveDecision.action === 'send_retry' ||
+        effectiveDecision.action === 'attach_and_send' ||
+        effectiveDecision.action === 'extract_media'
       ) {
-        state.status = 'waiting';
-        state.statusReason = 'Waiting for composer input to pause...';
-        render();
-        settleTimer = setTimeout(() => {
-          settleTimer = null;
-          actAfterSettle().catch(() => {});
-        }, 1200);
-        return;
+        const compCheck = adapter.findComposer(document);
+        const draftCheck = compCheck ? getEditableText(compCheck) : '';
+        if (draftCheck && !isStaleAutoContinueText(draftCheck, '', state.lastSubmittedPrompt)) {
+          state.status = 'composer_draft';
+          state.statusReason = 'Waiting: unsent draft in composer';
+          render();
+          return;
+        }
       }
 
       state.inFlight = true;
@@ -4352,11 +4656,14 @@
               cleanText.normalize ? cleanText.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : cleanText
             );
             const follow = buildExtractionFollowUpPrompt(exRes.savedPaths, { isFrench: isFr });
-            const merged = mergePromptWithComposerDraft(follow, rawComposerDraft, state.lastSubmittedPrompt);
-            const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
+            const sendRes = await adapter.submitPrompt(document, follow, {
+              allowNonEmpty: true,
+              allowStaleOnly: true,
+              lastSubmittedPrompt: state.lastSubmittedPrompt,
+            });
             const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
             if (sentOk) {
-              state.lastSubmittedPrompt = merged.text;
+              state.lastSubmittedPrompt = follow;
               state.composerDraftArmed = false;
               state.consecutiveCount += 1;
               state.consecutiveRetries = 0;
@@ -4410,11 +4717,15 @@
               cleanText.normalize ? cleanText.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : cleanText
             );
             const basePrompt = buildAttachmentFollowUpPrompt(effectiveDecision.attachLabels || [], { isFrench: isFr });
-            const merged = mergePromptWithComposerDraft(basePrompt, rawComposerDraft, state.lastSubmittedPrompt);
-            const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true, allowAttachments: true });
+            const sendRes = await adapter.submitPrompt(document, basePrompt, {
+              allowNonEmpty: true,
+              allowStaleOnly: true,
+              lastSubmittedPrompt: state.lastSubmittedPrompt,
+              allowAttachments: true,
+            });
             const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
             if (sentOk) {
-              state.lastSubmittedPrompt = merged.text;
+              state.lastSubmittedPrompt = basePrompt;
               state.composerDraftArmed = false;
               state.consecutiveCount += 1;
               state.consecutiveRetries = 0;
@@ -4487,11 +4798,14 @@
           state.consecutiveRetries += 1;
           state.lastActionAt = Date.now();
           const basePrompt = buildContinuationPrompt(snapshot, state, state.consecutiveCount + 1);
-          const merged = mergePromptWithComposerDraft(basePrompt, rawComposerDraft, state.lastSubmittedPrompt);
-          const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
+          const sendRes = await adapter.submitPrompt(document, basePrompt, {
+            allowNonEmpty: true,
+            allowStaleOnly: true,
+            lastSubmittedPrompt: state.lastSubmittedPrompt,
+          });
           const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
           if (sentOk) {
-            state.lastSubmittedPrompt = merged.text;
+            state.lastSubmittedPrompt = basePrompt;
             state.composerDraftArmed = false;
             if (cleanText) {
               state.previousTexts.push(cleanText);
@@ -4501,14 +4815,15 @@
             lastProcessedEl = lastTurn;
             lastProcessedRaw = rawText;
             state.status = 'sent';
-            state.statusReason = merged.mergedDraft
-              ? `Retry prompt #${state.consecutiveRetries}/${state.maxRetries} (+ composer text)`
-              : `Retry prompt #${state.consecutiveRetries}/${state.maxRetries}`;
-            addLog('retry', merged.mergedDraft
-              ? `Sent retry prompt + composer text (${state.consecutiveRetries}/${state.maxRetries})`
-              : `Sent retry prompt (${state.consecutiveRetries}/${state.maxRetries})`, true);
+            state.statusReason = `Retry prompt #${state.consecutiveRetries}/${state.maxRetries}`;
+            addLog('retry', `Sent retry prompt (${state.consecutiveRetries}/${state.maxRetries})`, true);
           } else {
-            if (sendRes && sendRes.hasUserAttachment) {
+            if (sendRes && sendRes.hasUserDraft) {
+              state.consecutiveRetries = Math.max(0, state.consecutiveRetries - 1);
+              state.status = 'composer_draft';
+              state.statusReason = 'Waiting: unsent draft in composer';
+            } else if (sendRes && sendRes.hasUserAttachment) {
+              state.consecutiveRetries = Math.max(0, state.consecutiveRetries - 1);
               state.status = 'composer_attachment';
               state.statusReason = 'Waiting: unsent attachment in composer';
             } else {
@@ -4555,16 +4870,42 @@
         if (effectiveDecision.action === 'send_prompt') {
           const nextNum = state.consecutiveCount + 1;
           const basePrompt = buildContinuationPrompt(snapshot, state, nextNum);
-          const merged = mergePromptWithComposerDraft(basePrompt, rawComposerDraft, state.lastSubmittedPrompt);
-          const sendRes = await adapter.submitPrompt(document, merged.text, { allowNonEmpty: true });
+          // Duplicate-send guard: if the latest visible user turn already contains this exact prompt
+          // and no real assistant answer followed (e.g. Gemini MCP reconnect/render race), wait instead of re-sending.
+          const userTurnsBefore = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document) : [];
+          const lastUserEl = userTurnsBefore.length ? userTurnsBefore[userTurnsBefore.length - 1] : null;
+          const lastUserTxt = lastUserEl ? String(lastUserEl.textContent || '').trim() : '';
+          if (
+            lastUserTxt &&
+            normalizeForCompare(lastUserTxt) === normalizeForCompare(basePrompt) &&
+            (!cleanText || isMcpConnectingText(cleanText))
+          ) {
+            state.status = 'awaiting_response';
+            state.statusReason = 'Waiting for model response (prompt already sent)...';
+            return;
+          }
+          const sendRes = await adapter.submitPrompt(document, basePrompt, {
+            allowNonEmpty: true,
+            allowStaleOnly: true,
+            lastSubmittedPrompt: state.lastSubmittedPrompt,
+          });
           const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
           if (!sentOk) {
+            if (sendRes && sendRes.hasUserDraft) {
+              state.status = 'composer_draft';
+              state.statusReason = 'Waiting: unsent draft in composer';
+              return;
+            }
             if (sendRes && sendRes.hasUserAttachment) {
               state.status = 'composer_attachment';
               state.statusReason = 'Waiting: unsent attachment in composer';
               return;
             }
             if (adapter.isGenerating(document)) {
+              state.lastSubmittedPrompt = basePrompt;
+              state.consecutiveCount = nextNum;
+              state.lastActionAt = Date.now();
+              if (cleanText) seenTurnKeys.add(turnKey);
               state.status = 'generating';
               state.statusReason = 'Model responding...';
               return;
@@ -4572,7 +4913,7 @@
             stopNow((sendRes && sendRes.reason) || 'Could not submit continuation prompt', true);
             return;
           }
-          state.lastSubmittedPrompt = merged.text;
+          state.lastSubmittedPrompt = basePrompt;
           state.composerDraftArmed = false;
           state.consecutiveCount = nextNum;
           state.consecutiveRetries = 0;
@@ -4584,13 +4925,18 @@
           }
           lastProcessedEl = lastTurn;
           lastProcessedRaw = rawText;
-          state.status = 'sent';
-          state.statusReason = merged.mergedDraft
-            ? `Auto-continued #${state.consecutiveCount}/${state.maxConsecutive} (+ composer text)`
-            : `Auto-continued #${state.consecutiveCount}/${state.maxConsecutive} (${effectiveDecision.reason})`;
-          addLog('continue', merged.mergedDraft
-            ? `Auto-continued #${state.consecutiveCount} + composer text (${effectiveDecision.reason})`
-            : `Auto-continued #${state.consecutiveCount} (${effectiveDecision.reason})`, true);
+          const sentQuotaEval = resolveEffectiveUsageQuota(snapshot, state, nextNum);
+          const wasWrapUp = Boolean(effectiveDecision.isWrapUp || sentQuotaEval.triggered);
+          if (wasWrapUp) {
+            state.sessionWrapUpSent = true;
+            state.status = 'sent';
+            state.statusReason = `Auto wrap-up sent (${sentQuotaEval.source}=${sentQuotaEval.pct}% >= ${sentQuotaEval.threshold}%) — will stop after this turn`;
+            addLog('wrapup', state.statusReason, true);
+          } else {
+            state.status = 'sent';
+            state.statusReason = `Auto-continued #${state.consecutiveCount}/${state.maxConsecutive} (${effectiveDecision.reason})`;
+            addLog('continue', `Auto-continued #${state.consecutiveCount} (${effectiveDecision.reason})`, true);
+          }
         }
       } finally {
         state.inFlight = false;
@@ -4630,6 +4976,7 @@
       state.consecutiveRetries = 0;
       state.allowCount = 0;
       state.asyncWaitStreak = 0;
+      state.sessionWrapUpSent = false;
       state.sessionActivitySinceMs = Date.now();
       waitedTurnKey = '';
       clearDelayState();
@@ -4672,6 +5019,7 @@
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
         state.allowCount = 0;
+        state.sessionWrapUpSent = false;
         state.sessionActivitySinceMs = Date.now();
         state.previousTexts = [];
         if (hasDraft && (state.status === 'composer_draft' || state.status === 'composer_attachment')) {
@@ -5471,6 +5819,7 @@
         state.consecutiveRetries = 0;
         state.allowCount = 0;
         state.asyncWaitStreak = 0;
+        state.sessionWrapUpSent = false;
         state.sessionActivitySinceMs = Date.now();
         waitedTurnKey = '';
         clearDelayState();
@@ -5617,6 +5966,9 @@
             return;
           }
           mountHost();
+          if (geminiAcct && (Date.now() - Number(state.geminiUsage.updatedAtMs || 0) >= 20000)) {
+            pollGeminiUsage(false).catch(() => {});
+          }
           if (!state.enabled || state.inFlight) return;
           const now = Date.now();
           if (pendingAllowDueAt && now >= pendingAllowDueAt) {
@@ -5680,6 +6032,7 @@
       }
       if (geminiAcct) {
         window.removeEventListener('message', onGeminiUsageMessage);
+        window.removeEventListener('storage', onWindowStorage);
       }
       if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChanged.removeListener === 'function') {
         chrome.storage.onChanged.removeListener(onChromeStorageChanged);
@@ -5750,6 +6103,8 @@
     getGeminiAccountContext,
     formatUsageResetCountdown,
     parseClaudeUsageWarningBanner,
+    parseModelDowngradeBanner,
+    wrapDomCodeProtocolTags,
     resolveEffectiveUsageQuota,
     formatCountdownCompact,
     isMcpConnectingText,
@@ -5766,6 +6121,7 @@
     HARNESS_COMMAND,
     buildHarnessCommandPrompt,
     buildContinuationPrompt,
+    getEditableText,
     isStaleAutoContinueText,
     mergePromptWithComposerDraft,
     normalizeTurnCap,
