@@ -3,6 +3,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.46.3] - 2026-12-17 — Brave Downloads Fix, Redesigned Auto-Continue Draft Engine & Gemini React/Base UI Send/Yes Fix
+
+### Fixed
+
+**Plain** :
+- **Restored native Brave / Chrome downloads (choose save folder & open downloaded files)**: stopped overriding Chromium's browser-wide download manager via CDP `Browser.setDownloadBehavior` on connect, which disabled "Ask where to save each file" and blocked opening files from the Downloads panel in Brave.
+- **Fixed Gemini Web React / Base UI (`Neon High` / Google Pro AI) Auto-Continue follow-up `↪ Yes`, blue `↑` Send button, and double-paste `Auto OFF` bug**: Auto-Continue now clicks `↪ Yes` follow-up pills reliably, detects the icon-only blue `↑` Send button inside the React/Base UI composer, and no longer duplicates its own prompt or switches to `Auto OFF` when clearing/inserting text in React/Lexical editors.
+- **Eliminated stuck `Draft` locks in Gemini Web & Claude Auto-Continue**: replaced the brittle blacklist-based draft detector with a unified engine that cross-checks positive DOM attachment evidence against the app's native Send button state (`enabled` / `disabled` / `mic_only`), ignores localized/model placeholders and Rebound's own auto-injected prompts, bounds composer/zone scanning strictly outside conversation turns, and adds a live Draft diagnostic + one-click `Ignore & continue` escape hatch in the drawer.
+
+**Technical** :
+- `rust/src/aistudio.rs`, `rust/src/aistudio/tests.rs`: removed browser-wide CDP `Browser.setDownloadBehavior` and `default_downloads_dir()` (added regression assertion `!saw_download` in mock CDP handshake test); passed `"commands": ["selectAll"]` on `Input.dispatchKeyEvent` for `Ctrl+A` / `Cmd+A` in `CDP_PRESS_KEY` so React/Lexical editors actually select all in background tabs.
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: replaced blacklist heuristics in `hasComposerAttachment()` with positive-evidence `inspectComposerAttachment()`, added `inspectComposerDraft()` single source of truth + `getComposerSendState()` + `recordAutoInjectedPrompt()` + post-submit `lastUserSubmittedText` residual suppression + `dismissedDraftSig`, bounded `findComposerZone()` and scored `findComposer()`, stripped `<svg>`/`[aria-hidden="true"]`/arrow glyphs/ligatures in `cleanButtonLabel()`, expanded `gemini.findConfirmButton()` to turn-adjacent & post-turn follow-up pill containers (`↪ Yes`), added `button[type="submit"]` + React/Base UI composer-zone icon-only `↑` Send button detection in `gemini.findSendButton()`, removed destructive `composer.replaceChildren()` before `CDP_INSERT_TEXT` in `submitPrompt()` (gating CDP re-insert on actual text mismatch or `disabled`/`mic_only` send state), handled inline-concatenated duplicates in `isStaleAutoContinueText()`, guarded `actAfterSettle()` re-entrancy, added drawer Draft lock diagnostic + `Ignore & continue` button, bumped `AUTOCONTINUE_VERSION` to `3.46.3`, and added tests #77 and #78.
+
 ## [3.46.2] - 2026-12-17 — Hardened 90%+ Auto Wrap-Up, Strict Draft Protection, Stale Plan Filtering & Multi Timeline Rewind
 
 ### Added

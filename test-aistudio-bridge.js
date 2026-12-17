@@ -1601,7 +1601,7 @@ function freePort() {
       { maxConsecutive: 8 },
       2
     );
-    const retryTracksHistory = /if \(effectiveDecision\.action === 'send_retry'\)[\s\S]{0,900}seenTurnKeys\.add\(turnKey\)/.test(acSrc);
+    const retryTracksHistory = /if \(effectiveDecision\.action === 'send_retry'\)[\s\S]{0,1400}seenTurnKeys\.add\(turnKey\)/.test(acSrc);
     ok(
       'Auto-Continue waits on MCP Connecting turns, tracks send_retry history, and distinguishes turn-cap from quota in wrap-up',
       connEn === true && connFr === true && connNormal === false &&
@@ -3536,6 +3536,357 @@ function freePort() {
           real: AC.getEditableText(realComp76),
           conn1: AC.isMcpConnectingText('\u2022\u2022\u2022 Connecting to Rebound Mcp/projets\nAnswer now'),
         })
+      );
+
+      // 77. Redesigned Draft detection (v3.46.3): positive-evidence attachments, Send-state ground truth, bounded zone/composer, stale auto-prompts, & Ignore-and-continue escape hatch
+      const prevDoc77 = global.document;
+      const prevWin77 = global.window;
+      let test77Ok = false;
+      let test77Info = {};
+      try {
+        global.window = { innerWidth: 1280, innerHeight: 900, getComputedStyle: () => ({ display: 'flex', visibility: 'visible', opacity: '1' }) };
+        const gem77 = AC.getAdapterForHost('gemini.google.com');
+        const mkNode77 = (tag, opts = {}) => {
+          const n = {
+            tagName: tag.toUpperCase(),
+            isConnected: true,
+            className: opts.className || '',
+            textContent: opts.text || '',
+            innerText: opts.text || '',
+            parentElement: opts.parent || null,
+            attrs: Object.assign({}, opts.attrs || {}),
+            classList: { contains: c => String(opts.className || '').split(/\s+/).includes(c) },
+            getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+            hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); },
+            getBoundingClientRect: () => ({ left: 10, top: opts.top ?? 780, width: opts.w ?? 120, height: opts.h ?? 36, bottom: (opts.top ?? 780) + (opts.h ?? 36) }),
+            getClientRects: () => [{ width: opts.w ?? 120, height: opts.h ?? 36 }],
+            closest(sel) {
+              let cur = this;
+              while (cur) {
+                if (cur._matches && cur._matches(sel)) return cur;
+                cur = cur.parentElement;
+              }
+              return null;
+            },
+            contains(ch) {
+              let cur = ch;
+              while (cur) {
+                if (cur === this) return true;
+                cur = cur.parentElement;
+              }
+              return false;
+            },
+            querySelector: sel => (opts.qs ? opts.qs(sel) : null),
+            querySelectorAll: sel => (opts.qsa ? opts.qsa(sel) : []),
+            _matches: opts.matches || (() => false),
+          };
+          return n;
+        };
+
+        // 77a. Positive-evidence attachment inspection: UI tool buttons/text inside file-chip wrapper never cause false Draft; real chip with filename or progress bar does
+        const toolsBtn77 = mkNode77('button', { text: 'Upload and tools', attrs: { 'aria-label': 'Upload and tools' } });
+        const canvasBtn77 = mkNode77('button', { text: 'Canvas', attrs: { 'aria-label': 'Canvas' } });
+        const fakeChip77 = mkNode77('div', {
+          className: 'file-chip-tray',
+          text: 'Canvas Tools Deep Research',
+          qsa: sel => (sel === 'button' ? [toolsBtn77, canvasBtn77] : []),
+        });
+        const realFileChip77 = mkNode77('div', {
+          className: 'file-chip-item',
+          text: 'screenshot-01.png 240 KB',
+          qsa: () => [],
+        });
+        const progressEl77 = mkNode77('div', { attrs: { role: 'progressbar' }, w: 40, h: 6 });
+        const uploadingChip77 = mkNode77('div', {
+          className: 'file-preview-card',
+          text: 'Uploading',
+          qsa: sel => (sel.includes('progressbar') ? [progressEl77] : []),
+        });
+        const makeZoneDoc77 = (chips, opts = {}) => {
+          const zone = mkNode77('input-container', {
+            className: 'input-area-container',
+            h: opts.zoneH ?? 90,
+            matches: sel => sel.includes('input-container'),
+            qsa: sel => {
+              if (sel === '[class*="file-chip"]' || sel === '[class*="file-preview"]') return chips;
+              if (opts.micBtn && sel.includes('Microphone')) return [opts.micBtn];
+              if (opts.disabledSend && sel.includes('[disabled]')) return [opts.disabledSend];
+              return [];
+            },
+          });
+          const comp = mkNode77('div', {
+            className: 'ql-editor',
+            text: opts.compText || '',
+            attrs: Object.assign({ contenteditable: 'true', role: 'textbox', 'aria-label': 'Enter a prompt for Gemini' }, opts.compAttrs || {}),
+            parent: zone,
+          });
+          return {
+            hidden: false,
+            querySelectorAll: sel => {
+              if (sel.includes('.ql-editor') || sel.includes('contenteditable')) return [comp];
+              if (opts.enabledSend && sel.includes('button.send-button:not([disabled])')) return [opts.enabledSend];
+              return [];
+            },
+          };
+        };
+        const fakeToolsAtt = gem77.inspectComposerAttachment(makeZoneDoc77([fakeChip77]));
+        const realFileAtt = gem77.inspectComposerAttachment(makeZoneDoc77([realFileChip77]));
+        const uploadingAtt = gem77.inspectComposerAttachment(makeZoneDoc77([uploadingChip77]));
+
+        // 77b. getEditableText: invisible Unicode, data-empty, localized/model placeholders vs real text
+        const phPrompt77 = mkNode77('div', { text: '\u200bEnter a prompt for Gemini\ufeff', attrs: { 'aria-label': 'Enter a prompt for Gemini' } });
+        const phModel77 = mkNode77('div', { text: 'Ask Gemini 2.5 Pro', attrs: { 'data-empty': 'true' } });
+        const realPrompt77 = mkNode77('div', { text: 'Corrige ce bug maintenant' });
+
+        // 77c. isStaleAutoContinueText: unclosed-fence, attach follow-up, harness, @Rebound prefix, autoInjectedPrompts pool, & concatenated duplicates
+        const staleFence77 = AC.isStaleAutoContinueText('Continue exactement l\u00e0 o\u00f9 tu t\u2019es arr\u00eat\u00e9 pour terminer le bloc.');
+        const staleAttach77 = AC.isStaleAutoContinueText('Rebound Auto a joint directement dans cette conversation : a.png.');
+        const staleCustom77 = AC.isStaleAutoContinueText('Custom auto prompt XYZ', '', '', ['Custom auto prompt XYZ']);
+        const staleDup77 = AC.isStaleAutoContinueText('Continue (relance auto #1) : suite.\n\nContinue (relance auto #2) : suite.');
+        const realUser77 = AC.isStaleAutoContinueText('Ne fais pas ca, change plutot la couleur', '', '', ['Custom auto prompt XYZ']);
+
+        // 77d. inspectComposerDraft: Send-state cross-check suppresses phantom text when Mic-only/disabled & not typing,
+        // preserves when typing or Send enabled, suppresses post-submit residual, and honors dismissedDraftSig
+        const micBtn77 = mkNode77('button', { attrs: { 'aria-label': 'Use microphone' } });
+        const enabledSend77 = mkNode77('button', { className: 'send-button', attrs: { 'aria-label': 'Send message' } });
+        const phantomDoc77 = makeZoneDoc77([], { compText: 'Some unknown localized placeholder', micBtn: micBtn77 });
+        const phantomInspect = AC.inspectComposerDraft(phantomDoc77, gem77, { now: 10000, lastComposerInputAt: 0 });
+        const typingInspect = AC.inspectComposerDraft(phantomDoc77, gem77, { now: 10000, lastComposerInputAt: 9500 });
+
+        const realDraftDoc77 = makeZoneDoc77([], { compText: 'Mon vrai brouillon', enabledSend: enabledSend77 });
+        const realDraftInspect = AC.inspectComposerDraft(realDraftDoc77, gem77, { now: 10000 });
+        const residualInspect = AC.inspectComposerDraft(realDraftDoc77, gem77, {
+          now: 10000,
+          lastUserSubmitAt: 7000,
+          lastUserSubmittedText: 'Mon vrai brouillon',
+        });
+        const dismissedInspect = AC.inspectComposerDraft(realDraftDoc77, gem77, {
+          now: 10000,
+          dismissedDraftSig: realDraftInspect.signature,
+        });
+        const uploadWhileDisabledDoc77 = makeZoneDoc77([uploadingChip77], { micBtn: micBtn77 });
+        const uploadInspect = AC.inspectComposerDraft(uploadWhileDisabledDoc77, gem77, { now: 10000 });
+
+        test77Info = {
+          fakeToolsAtt,
+          realFileAtt,
+          uploadingAtt,
+          phPrompt: AC.getEditableText(phPrompt77),
+          phModel: AC.getEditableText(phModel77),
+          realPrompt: AC.getEditableText(realPrompt77),
+          staleFence77,
+          staleAttach77,
+          staleCustom77,
+          staleDup77,
+          realUser77,
+          phantomInspect,
+          typingInspect,
+          realDraftInspect,
+          residualInspect,
+          dismissedInspect,
+          uploadInspect,
+        };
+        test77Ok = Boolean(
+          fakeToolsAtt.attached === false &&
+          realFileAtt.attached === true && realFileAtt.source === 'attachment_chip' &&
+          uploadingAtt.attached === true && uploadingAtt.source === 'upload_progress' &&
+          AC.getEditableText(phPrompt77) === '' &&
+          AC.getEditableText(phModel77) === '' &&
+          AC.getEditableText(realPrompt77) === 'Corrige ce bug maintenant' &&
+          staleFence77 === true &&
+          staleAttach77 === true &&
+          staleCustom77 === true &&
+          staleDup77 === true &&
+          realUser77 === false &&
+          phantomInspect.hasDraft === false && phantomInspect.suppressedReason === 'send_disabled_phantom' &&
+          typingInspect.hasDraft === true && typingInspect.isTyping === true &&
+          realDraftInspect.hasDraft === true && realDraftInspect.kind === 'text' && realDraftInspect.sendState === 'enabled' &&
+          residualInspect.hasDraft === false && residualInspect.suppressedReason === 'post_submit_residual' &&
+          dismissedInspect.hasDraft === false && dismissedInspect.suppressedReason === 'user_dismissed' &&
+          uploadInspect.hasDraft === true && uploadInspect.kind === 'attachment' &&
+          acSrc.includes('Ignore & continue') &&
+          acSrc.includes('let actAfterSettleRunning = false;') &&
+          acSrc.includes('function recordAutoInjectedPrompt(')
+        );
+      } finally {
+        if (prevDoc77 === undefined) delete global.document; else global.document = prevDoc77;
+        if (prevWin77 === undefined) delete global.window; else global.window = prevWin77;
+      }
+      ok(
+        'Redesigned Draft engine (v3.46.3) uses positive attachment evidence, Send-state ground truth, full stale-prompt tracking, and Ignore & continue escape hatch',
+        test77Ok,
+        JSON.stringify(test77Info)
+      );
+
+      // 78. Gemini React / Base UI (v3.46.3): detects ↪ Yes follow-up pill, detects icon-only blue ↑ Send button inside composer zone, avoids double-paste in cdpInsertFresh, and recognizes inline-concatenated stale auto prompts
+      const prevDoc78 = global.document;
+      const prevWin78 = global.window;
+      let test78Ok = false;
+      let test78Info = {};
+      try {
+        global.window = { innerWidth: 1280, innerHeight: 800 };
+        const gem78 = AC.getAdapterForHost('gemini.google.com');
+        const mkNode78 = (tag, opts = {}) => {
+          const attrs = Object.assign({}, opts.attrs || {});
+          const n = {
+            tagName: String(tag || 'DIV').toUpperCase(),
+            isConnected: true,
+            disabled: Boolean(opts.disabled),
+            className: opts.className || '',
+            classList: { contains: c => String(opts.className || '').split(/\s+/).includes(c) },
+            textContent: opts.text || '',
+            parentElement: opts.parent || null,
+            nextElementSibling: opts.nextSibling || null,
+            previousElementSibling: opts.prevSibling || null,
+            getAttribute: k => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+            hasAttribute: k => Object.prototype.hasOwnProperty.call(attrs, k),
+            getBoundingClientRect: () => ({
+              width: opts.w ?? 36,
+              height: opts.h ?? 36,
+              left: opts.left ?? 900,
+              right: (opts.left ?? 900) + (opts.w ?? 36),
+              top: opts.top ?? 720,
+              bottom: (opts.top ?? 720) + (opts.h ?? 36),
+            }),
+            getClientRects: () => [{}],
+            closest: sel => {
+              let cur = n;
+              while (cur) {
+                if (cur._matches && cur._matches(sel)) return cur;
+                cur = cur.parentElement;
+              }
+              return null;
+            },
+            contains: child => {
+              let cur = child;
+              while (cur) {
+                if (cur === n) return true;
+                cur = cur.parentElement;
+              }
+              return false;
+            },
+            compareDocumentPosition: other => (opts.afterSet && opts.afterSet.has(other) ? 4 : 0),
+            cloneNode: () => {
+              const cl = {
+                textContent: opts.cloneText !== undefined ? opts.cloneText : (opts.text || ''),
+                querySelectorAll: () => [],
+              };
+              return cl;
+            },
+            querySelector: sel => (opts.qs ? opts.qs(sel) : null),
+            querySelectorAll: sel => (opts.qsa ? opts.qsa(sel) : []),
+            _matches: opts.matches || (() => false),
+          };
+          return n;
+        };
+
+        // 78a. Follow-up pill "↪ Yes" rendered as sibling right after Gemini (turn 4)
+        const yesPill78 = mkNode78('button', {
+          text: '\u21aa Yes',
+          cloneText: '\u21aa Yes',
+          parent: mkNode78('div', { qsa: () => [] }),
+        });
+        const followRow78 = mkNode78('div', {
+          qsa: sel => (sel.includes('button') ? [yesPill78] : []),
+        });
+        const lastTurn78 = mkNode78('div', {
+          attrs: { 'aria-label': 'Gemini (turn 4)' },
+          nextSibling: followRow78,
+          afterSet: new Set([yesPill78]),
+          qsa: () => [],
+        });
+        const docYes78 = {
+          hidden: false,
+          querySelectorAll: sel => {
+            if (sel === '[aria-label]') return [lastTurn78];
+            return [];
+          },
+        };
+        const foundYes78 = gem78.findConfirmButton(docYes78);
+
+        // 78b. React/Base UI composer with [+], [Expand], [Neon High v], [Mic], and icon-only blue ↑ Send button
+        const svgStub78 = { tagName: 'SVG' };
+        const plusBtn78 = mkNode78('button', {
+          left: 446, top: 730,
+          attrs: { 'aria-label': 'Open input menu to select tools and upload types', 'aria-haspopup': 'menu' },
+          qs: () => svgStub78,
+        });
+        const expandBtn78 = mkNode78('button', {
+          left: 1030, top: 650,
+          attrs: { 'aria-label': 'Expand composer' },
+          qs: () => svgStub78,
+        });
+        const modelBtn78 = mkNode78('button', {
+          left: 919, top: 730,
+          text: 'Neon High',
+          attrs: { 'aria-label': 'Selected model: Neon High', 'aria-haspopup': 'listbox' },
+          qs: () => svgStub78,
+        });
+        const micBtn78 = mkNode78('button', {
+          left: 995, top: 730,
+          attrs: { 'aria-label': 'Use microphone' },
+          qs: () => svgStub78,
+        });
+        const blueUpSend78 = mkNode78('button', {
+          left: 1042, top: 730,
+          text: '',
+          attrs: {},
+          qs: sel => (sel.includes('svg') ? svgStub78 : null),
+        });
+        const zone78 = mkNode78('div', {
+          h: 120,
+          matches: sel => sel.includes('.input-area'),
+          qsa: sel => (sel.includes('button:not([disabled])') ? [plusBtn78, expandBtn78, modelBtn78, micBtn78, blueUpSend78] : []),
+        });
+        const comp78 = mkNode78('div', {
+          text: 'Continue (relance auto #1) : suite.',
+          attrs: { contenteditable: 'true', role: 'textbox', 'aria-label': 'Ask Gemini' },
+          parent: zone78,
+        });
+        const docSend78 = {
+          hidden: false,
+          querySelectorAll: sel => {
+            if (sel.includes('contenteditable') || sel.includes('Ask')) return [comp78];
+            return [];
+          },
+        };
+        const foundSend78 = gem78.findSendButton(docSend78);
+        const sendState78 = gem78.getComposerSendState(docSend78);
+
+        // 78c. Inline-concatenated stale auto prompt (zero blank line between copy #1 and #2)
+        const inlineConcatStale78 = AC.isStaleAutoContinueText(
+          'Continue (relance auto #1) : termine (ou [REBOUND_ASK] si tu attends un choix humain).Continue (relance auto #1) : termine.'
+        );
+        // 78d. cdpInsertFresh must NOT call composer.replaceChildren() before CDP_INSERT_TEXT
+        const cdpFreshStart = acSrc.indexOf('const cdpInsertFresh = async () => {');
+        const cdpFreshEnd = acSrc.indexOf('if (!setEditableValue(composer, text))', cdpFreshStart);
+        const cdpFreshBlock = cdpFreshStart >= 0 && cdpFreshEnd > cdpFreshStart
+          ? acSrc.slice(cdpFreshStart, cdpFreshEnd).replace(/\/\/[^\n]*/g, '')
+          : 'MISSING_BLOCK';
+        const noReplaceChildrenBeforeCdp = cdpFreshBlock !== 'MISSING_BLOCK' && !cdpFreshBlock.includes('replaceChildren');
+
+        test78Info = {
+          foundYes: foundYes78 === yesPill78,
+          foundSend: foundSend78 === blueUpSend78,
+          sendState78,
+          inlineConcatStale78,
+          noReplaceChildrenBeforeCdp,
+        };
+        test78Ok = Boolean(
+          foundYes78 === yesPill78 &&
+          foundSend78 === blueUpSend78 &&
+          sendState78 === 'enabled' &&
+          inlineConcatStale78 === true &&
+          noReplaceChildrenBeforeCdp === true
+        );
+      } finally {
+        if (prevDoc78 === undefined) delete global.document; else global.document = prevDoc78;
+        if (prevWin78 === undefined) delete global.window; else global.window = prevWin78;
+      }
+      ok(
+        'Gemini React/Base UI (v3.46.3): detects ↪ Yes follow-up pill, icon-only blue ↑ Send button, inline-concatenated stale prompt, and avoids Lexical replaceChildren double-paste',
+        test78Ok,
+        JSON.stringify(test78Info)
       );
     }
   }
