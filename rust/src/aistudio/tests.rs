@@ -968,6 +968,91 @@ async fn autocontinue_ground_truth_aggregates_live_dashboard_state() {
     assert_eq!(s2["sessionTitles"][0], "Menage et kit");
 }
 
+#[tokio::test]
+async fn autocontinue_ground_truth_isolates_parallel_sessions_and_plan_owners() {
+    let l1 = TcpListener::bind(format!("{LOOPBACK_HOST}:0")).await.unwrap();
+    let p1 = l1.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = l1.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = json!({
+                "port": p1,
+                "project": "D:/dev/workspace",
+                "sessions": [
+                    { "id": "s-secrets", "title": "Improve secrets manager", "client": "Gemini Web", "active": 0 },
+                    { "id": "s-tv", "title": "CleanYourTV sur minibox", "client": "Gemini Web", "active": 1 }
+                ],
+                "jobs": [
+                    { "id": "job-55", "status": "running", "sessionId": "s-tv" },
+                    { "id": "job-58", "status": "running", "sessionId": "s-tv" }
+                ],
+                "activeCalls": [
+                    { "id": 12, "sessionId": "s-tv" }
+                ],
+                "pendingAccessRequests": [
+                    { "id": "req-tv", "kind": "task", "target": "adb-push", "sessionId": "s-tv" }
+                ],
+                "plan": {
+                    "hasPlan": true,
+                    "goal": "Duel Compact v3 Strata",
+                    "sessionId": "s-strata",
+                    "sessionTitle": "Duel Compact v3",
+                    "totalSteps": 5,
+                    "doneSteps": 2,
+                    "remainingSteps": 3,
+                    "blockedSteps": 0,
+                    "nextStepTitle": "Lancer manche A1 (Compact v3)",
+                    "updatedAtMs": 1_700_000_000_000u64,
+                    "scopes": [
+                        {
+                            "scope": "default",
+                            "goal": "Duel Compact v3 Strata",
+                            "sessionId": "s-strata",
+                            "sessionTitle": "Duel Compact v3",
+                            "totalSteps": 5,
+                            "doneSteps": 2,
+                            "remainingSteps": 3,
+                            "blockedSteps": 0,
+                            "nextStepTitle": "Lancer manche A1 (Compact v3)",
+                            "updatedAtMs": 1_700_000_000_000u64
+                        }
+                    ]
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let gt = fetch_autocontinue_ground_truth(
+        &client,
+        vec![(loopback_url(p1, "/api/dashboard"), "tok".to_string())],
+    )
+    .await;
+    let s = &gt["servers"][0];
+    assert_eq!(s["planSessionId"], "s-strata");
+    assert_eq!(s["planSessionTitle"], "Duel Compact v3");
+    assert_eq!(s["planGoal"], "Duel Compact v3 Strata");
+    assert_eq!(s["planScopes"].as_array().unwrap().len(), 1);
+    let sessions = s["sessions"].as_array().expect("per-session breakdown");
+    let sec = sessions.iter().find(|x| x["id"] == "s-secrets").unwrap();
+    let tv = sessions.iter().find(|x| x["id"] == "s-tv").unwrap();
+    assert_eq!(sec["runningJobs"], 0);
+    assert_eq!(sec["activeCalls"], 0);
+    assert_eq!(sec["pendingAccessCount"], 0);
+    assert_eq!(tv["runningJobs"], 2);
+    assert_eq!(tv["activeCalls"], 1);
+    assert_eq!(tv["pendingAccessCount"], 1);
+    assert_eq!(tv["pendingAccessSummary"], "task: adb-push");
+}
+
 #[test]
 fn repo_context_pack_excludes_secrets_and_prioritizes_key_files() {
     let base = std::env::temp_dir().join(format!("rebound-ctx-pack-{}", rand::random::<u32>()));

@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.47.0';
+  const AUTOCONTINUE_VERSION = '3.47.2';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -1400,7 +1400,11 @@
       return { state: 'done', action: 'stop', reason: 'needs_user_input' };
     }
 
-    if (gt && gt.hasPlan) {
+    if (gt && gt.hasPlan && isPlanRelevantToSession(gt, {
+      sessionActivitySinceMs: hist.sessionActivitySinceMs,
+      chatTitle: snap.chatTitle || hist.chatTitle || '',
+      nowMs: hist.nowMs,
+    })) {
       const totalSteps = Number(gt.totalSteps || 0);
       const remainingSteps = Number(gt.remainingSteps || 0);
       const blockedSteps = Number(gt.blockedSteps || 0);
@@ -1416,16 +1420,7 @@
         });
       }
       if (totalSteps > 0 && remainingSteps === 0) {
-        const planUpdatedAtMs = Number(gt.planUpdatedAtMs || 0);
-        const activitySinceMs = Number(hist.sessionActivitySinceMs || 0);
-        const nowRefMs = Number.isFinite(hist.nowMs) ? Number(hist.nowMs) : Date.now();
-        const isStaleCompletedPlan = planUpdatedAtMs > 0 && (
-          (activitySinceMs > 0 && planUpdatedAtMs < activitySinceMs) ||
-          (activitySinceMs <= 0 && nowRefMs - planUpdatedAtMs > 15 * 60 * 1000)
-        );
-        if (!isStaleCompletedPlan) {
-          return { state: 'done', action: 'stop', reason: 'mcp_plan_complete' };
-        }
+        return { state: 'done', action: 'stop', reason: 'mcp_plan_complete' };
       }
     }
 
@@ -1445,6 +1440,76 @@
 
   function escapeRegexLiteral(s) {
     return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  const TITLE_STOPWORDS = new Set([
+    'the', 'and', 'for', 'with', 'from', 'into', 'this', 'that', 'your', 'our', 'new', 'chat',
+    'les', 'des', 'une', 'sur', 'dans', 'avec', 'pour', 'par', 'mon', 'mes', 'ton', 'tes', 'son', 'ses', 'aux', 'est', 'sont', 'pas',
+  ]);
+
+  function extractTitleTokens(s) {
+    return normalizeMatchToken(s)
+      .split(/[^a-z0-9]+/)
+      .filter(t => t.length >= 3 && !TITLE_STOPWORDS.has(t));
+  }
+
+  function titleMatchScore(a, b) {
+    const na = normalizeMatchToken(a);
+    const nb = normalizeMatchToken(b);
+    if (!na || !nb || na.length < 4 || nb.length < 4) return 0;
+    if (na === nb) return 100;
+    if (na.length >= 6 && nb.length >= 6 && (na.includes(nb) || nb.includes(na))) return 80;
+    const ta = Array.from(new Set(extractTitleTokens(na)));
+    const tb = Array.from(new Set(extractTitleTokens(nb)));
+    const minLen = Math.min(ta.length, tb.length);
+    if (minLen < 2) return 0;
+    const setB = new Set(tb);
+    let shared = 0;
+    for (const t of ta) {
+      if (setB.has(t)) shared += 1;
+    }
+    if (shared >= 2 && shared / minLen >= 0.5) return 70;
+    return 0;
+  }
+
+  function isPlanRelevantToSession(gt, ctx) {
+    if (!gt || gt.scopeMatched === false || !gt.hasPlan) return false;
+    const c = ctx || {};
+    const chatTitle = String(c.chatTitle || gt.matchedSessionTitle || '').trim();
+    const planTitle = String(gt.planSessionTitle || '').trim();
+    const planGoal = String(gt.planGoal || '').trim();
+    const matchedSid = String(gt.matchedSessionId || '').trim();
+    const planSid = String(gt.planSessionId || '').trim();
+
+    const sameSid = Boolean(matchedSid && planSid && matchedSid === planSid);
+    const titleScore = chatTitle && planTitle ? titleMatchScore(chatTitle, planTitle) : 0;
+    const goalScore = chatTitle && planGoal ? titleMatchScore(chatTitle, planGoal) : 0;
+    const titleMatches = titleScore > 0 || goalScore > 0;
+
+    if (!sameSid && chatTitle && planTitle && normalizeMatchToken(chatTitle).length >= 4 && normalizeMatchToken(planTitle).length >= 4 && !titleMatches) {
+      return false;
+    }
+    if (matchedSid && planSid && !sameSid && !titleMatches) {
+      return false;
+    }
+
+    const remainingSteps = Number(gt.remainingSteps || 0);
+    const planUpdatedAtMs = Number(gt.planUpdatedAtMs || 0);
+    const activitySinceMs = Number(c.sessionActivitySinceMs || 0);
+    const nowRefMs = Number.isFinite(c.nowMs) ? Number(c.nowMs) : Date.now();
+    if (planUpdatedAtMs > 0) {
+      const olderThanSession = activitySinceMs > 0 && planUpdatedAtMs < activitySinceMs;
+      const olderThan15m = activitySinceMs <= 0 && (nowRefMs - planUpdatedAtMs > 15 * 60 * 1000);
+      if (remainingSteps === 0) {
+        if (olderThanSession || olderThan15m) return false;
+      } else if (olderThanSession || olderThan15m) {
+        const recentlyUpdated = (nowRefMs - planUpdatedAtMs) <= 30 * 60 * 1000;
+        if (!((sameSid || titleMatches) && recentlyUpdated)) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   function hasProjectNameMention(haystack, projectName) {
@@ -1474,6 +1539,8 @@
       scopeMatched: false,
       matchedProject: '',
       matchedPort: 0,
+      matchedSessionId: '',
+      matchedSessionTitle: '',
       trustMode: String(rawGt.trustMode || ''),
       runningJobs: 0,
       activeCalls: 0,
@@ -1487,6 +1554,9 @@
       blockedSteps: 0,
       nextStepTitle: '',
       planUpdatedAtMs: 0,
+      planSessionId: '',
+      planSessionTitle: '',
+      planGoal: '',
       projects,
       servers: servers || [],
       defaultIconDataUrl,
@@ -1505,30 +1575,87 @@
       return makeNeutral('no_servers', 0);
     }
 
-    const wrapMatched = (srv, scopeMode) => ({
-      connectedServers: 1,
-      availableServers: servers.length,
-      scopeMode,
-      scopeMatched: true,
-      matchedProject: String(srv.name || ''),
-      matchedPort: Number(srv.port || 0),
-      trustMode: String(srv.trustMode || rawGt.trustMode || ''),
-      runningJobs: Number(srv.runningJobs || 0),
-      activeCalls: Number(srv.activeCalls || 0),
-      pendingAccessCount: Number(srv.pendingAccessCount || 0),
-      pendingAccessSummary: String(srv.pendingAccessSummary || ''),
-      pendingAttachments: Array.isArray(srv.pendingAttachments) ? srv.pendingAttachments : [],
-      hasPlan: Boolean(srv.hasPlan),
-      totalSteps: Number(srv.totalSteps || 0),
-      doneSteps: Number(srv.doneSteps || 0),
-      remainingSteps: Number(srv.remainingSteps || 0),
-      blockedSteps: Number(srv.blockedSteps || 0),
-      nextStepTitle: String(srv.nextStepTitle || ''),
-      planUpdatedAtMs: Number(srv.planUpdatedAtMs || 0),
-      projects,
-      servers,
-      defaultIconDataUrl,
-    });
+    const wrapMatched = (srv, scopeMode) => {
+      const chatTitleRaw = String(ctx.chatTitle || '').trim();
+      const srvSessions = Array.isArray(srv.sessions) ? srv.sessions : [];
+      let matchedSess = null;
+      if (chatTitleRaw && srvSessions.length > 0) {
+        const sessScored = srvSessions.map(s => {
+          const tScore = titleMatchScore(chatTitleRaw, s.title || '');
+          const fScore = s.autoFocus ? Math.round(titleMatchScore(chatTitleRaw, s.autoFocus) * 0.7) : 0;
+          return { s, score: Math.max(tScore, fScore) };
+        });
+        sessScored.sort((a, b) => b.score - a.score);
+        if (sessScored[0].score > 0 && (sessScored.length === 1 || sessScored[0].score > sessScored[1].score)) {
+          matchedSess = sessScored[0].s;
+        }
+      }
+      const matchedSessionId = matchedSess ? String(matchedSess.id || '') : '';
+      const matchedSessionTitle = matchedSess ? String(matchedSess.title || matchedSess.autoFocus || '') : '';
+
+      const planScopes = Array.isArray(srv.planScopes) ? srv.planScopes : [];
+      let pickedPlan = null;
+      if (planScopes.length > 0 && (matchedSessionId || chatTitleRaw)) {
+        const bySid = matchedSessionId
+          ? planScopes.find(sc => sc && String(sc.sessionId || '') === matchedSessionId)
+          : null;
+        if (bySid) {
+          pickedPlan = bySid;
+        } else if (chatTitleRaw) {
+          const byTitle = planScopes
+            .map(sc => {
+              const s1 = titleMatchScore(chatTitleRaw, (sc && sc.sessionTitle) || '');
+              const s2 = titleMatchScore(chatTitleRaw, (sc && sc.goal) || '');
+              return { sc, score: Math.max(s1, s2) };
+            })
+            .sort((a, b) => b.score - a.score);
+          if (byTitle[0] && byTitle[0].score > 0) {
+            pickedPlan = byTitle[0].sc;
+          }
+        }
+      }
+
+      const effHasPlan = pickedPlan ? true : Boolean(srv.hasPlan);
+      const effTotalSteps = pickedPlan ? Number(pickedPlan.totalSteps || 0) : Number(srv.totalSteps || 0);
+      const effDoneSteps = pickedPlan ? Number(pickedPlan.doneSteps || 0) : Number(srv.doneSteps || 0);
+      const effRemainingSteps = pickedPlan ? Number(pickedPlan.remainingSteps || 0) : Number(srv.remainingSteps || 0);
+      const effBlockedSteps = pickedPlan ? Number(pickedPlan.blockedSteps || 0) : Number(srv.blockedSteps || 0);
+      const effNextStep = pickedPlan ? String(pickedPlan.nextStepTitle || '') : String(srv.nextStepTitle || '');
+      const effPlanUpdatedAtMs = pickedPlan ? Number(pickedPlan.updatedAtMs || 0) : Number(srv.planUpdatedAtMs || 0);
+      const effPlanSessionId = pickedPlan ? String(pickedPlan.sessionId || '') : String(srv.planSessionId || '');
+      const effPlanSessionTitle = pickedPlan ? String(pickedPlan.sessionTitle || '') : String(srv.planSessionTitle || '');
+      const effPlanGoal = pickedPlan ? String(pickedPlan.goal || '') : String(srv.planGoal || '');
+
+      return {
+        connectedServers: 1,
+        availableServers: servers.length,
+        scopeMode,
+        scopeMatched: true,
+        matchedProject: String(srv.name || ''),
+        matchedPort: Number(srv.port || 0),
+        matchedSessionId,
+        matchedSessionTitle,
+        trustMode: String(srv.trustMode || rawGt.trustMode || ''),
+        runningJobs: matchedSess ? Number(matchedSess.runningJobs || 0) : Number(srv.runningJobs || 0),
+        activeCalls: matchedSess ? Number(matchedSess.activeCalls || 0) : Number(srv.activeCalls || 0),
+        pendingAccessCount: matchedSess ? Number(matchedSess.pendingAccessCount || 0) : Number(srv.pendingAccessCount || 0),
+        pendingAccessSummary: matchedSess ? String(matchedSess.pendingAccessSummary || '') : String(srv.pendingAccessSummary || ''),
+        pendingAttachments: Array.isArray(srv.pendingAttachments) ? srv.pendingAttachments : [],
+        hasPlan: effHasPlan,
+        totalSteps: effTotalSteps,
+        doneSteps: effDoneSteps,
+        remainingSteps: effRemainingSteps,
+        blockedSteps: effBlockedSteps,
+        nextStepTitle: effNextStep,
+        planUpdatedAtMs: effPlanUpdatedAtMs,
+        planSessionId: effPlanSessionId,
+        planSessionTitle: effPlanSessionTitle,
+        planGoal: effPlanGoal,
+        projects,
+        servers,
+        defaultIconDataUrl,
+      };
+    };
 
     // Explicit manual tab binding (selected via project chip in drawer)
     if (scopeSel && scopeSel !== 'auto') {
@@ -1549,13 +1676,8 @@
       const titles = Array.isArray(srv.sessionTitles) ? srv.sessionTitles : [];
       if (normTitle.length >= 4) {
         for (const st of titles) {
-          const ns = normalizeMatchToken(st);
-          if (!ns || ns.length < 4) continue;
-          if (ns === normTitle) {
-            score = Math.max(score, 100);
-          } else if (ns.length >= 6 && normTitle.length >= 6 && (ns.includes(normTitle) || normTitle.includes(ns))) {
-            score = Math.max(score, 80);
-          }
+          const ts = titleMatchScore(ctx.chatTitle || '', st);
+          if (ts > score) score = ts;
         }
       }
       const name = String(srv.name || '').trim();
@@ -1587,10 +1709,13 @@
     const preset = String((config && config.promptPreset) || DEFAULT_CONFIG.promptPreset).toLowerCase();
     const text = String((snapshot && snapshot.lastTurnText) || '');
     const gt = snapshot && snapshot.groundTruth ? snapshot.groundTruth : null;
+    const planRelevant = isPlanRelevantToSession(gt, {
+      sessionActivitySinceMs: config && config.sessionActivitySinceMs,
+      chatTitle: (snapshot && snapshot.chatTitle) || (config && config.chatTitle) || '',
+      nowMs: config && config.nowMs,
+    });
     const canUsePlanStep = Boolean(
-      gt &&
-      gt.scopeMatched !== false &&
-      gt.hasPlan &&
+      planRelevant &&
       Number(gt.remainingSteps || 0) > 0 &&
       gt.nextStepTitle
     );
@@ -5485,6 +5610,7 @@
       }
       const usageQuota = getLiveUsageQuotaSnapshot(document);
       const modelDowngrade = typeof adapter.detectModelDowngrade === 'function' ? adapter.detectModelDowngrade(document) : null;
+      const chatTitleNow = typeof adapter.detectConversationTitle === 'function' ? adapter.detectConversationTitle(document) : '';
       const snapshot = {
         isGenerating: false,
         pendingUserTurn: typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document),
@@ -5499,6 +5625,7 @@
         modelDowngrade,
         usageQuota,
         contextPct: usageQuota ? usageQuota.pct : 0,
+        chatTitle: chatTitleNow,
         lastTurnText: cleanText,
         groundTruth,
       };
@@ -6763,20 +6890,17 @@
       const gt = state.groundTruth;
       if (gt && Number(gt.connectedServers || 0) > 0) {
         const projLabel = gt.matchedProject
-          ? `${gt.matchedProject}${gt.scopeMode === 'manual' ? ' (pinned)' : ''}`
+          ? `${gt.matchedProject}${gt.matchedSessionTitle ? ` · ${gt.matchedSessionTitle}` : ''}${gt.scopeMode === 'manual' ? ' (pinned)' : ''}`
           : `${Number(gt.connectedServers)} server${Number(gt.connectedServers) > 1 ? 's' : ''}`;
-        const isStalePlan = Boolean(
-          gt.hasPlan &&
-          Number(gt.totalSteps || 0) > 0 &&
-          Number(gt.remainingSteps || 0) === 0 &&
-          Number(gt.planUpdatedAtMs || 0) > 0 &&
-          state.sessionActivitySinceMs > 0 &&
-          Number(gt.planUpdatedAtMs) < state.sessionActivitySinceMs
-        );
+        const curChatTitle = typeof adapter.detectConversationTitle === 'function' ? adapter.detectConversationTitle(document) : '';
+        const planIsActive = gt.hasPlan && isPlanRelevantToSession(gt, {
+          sessionActivitySinceMs: state.sessionActivitySinceMs,
+          chatTitle: curChatTitle,
+        });
         const planTxt = gt.hasPlan
-          ? (isStalePlan
-            ? `Previous plan ${gt.doneSteps || 0}/${gt.totalSteps || 0} done (stale — ignored)`
-            : `Plan ${gt.doneSteps || 0}/${gt.totalSteps || 0} done${gt.nextStepTitle ? ` (next: ${gt.nextStepTitle})` : ''}`)
+          ? (planIsActive
+            ? `Plan ${gt.doneSteps || 0}/${gt.totalSteps || 0} done${gt.nextStepTitle ? ` (next: ${gt.nextStepTitle})` : ''}`
+            : `Other/stale plan ${gt.doneSteps || 0}/${gt.totalSteps || 0} (ignored)`)
           : 'No active plan';
         gtLine.textContent = `MCP ground truth (${projLabel}): ${planTxt}`;
       } else if (gt && gt.scopeMode === 'none') {
@@ -7415,6 +7539,8 @@
     hasExplicitCompletionCue,
     hasBlockingUserQuestion,
     resolveScopedGroundTruth,
+    isPlanRelevantToSession,
+    titleMatchScore,
     parseWaitDirective,
     parseAttachDirectives,
     parseExtractDirectives,

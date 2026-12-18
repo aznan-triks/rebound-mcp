@@ -24,8 +24,9 @@ use crate::harness::{
 };
 use crate::history::{dedup_paths, load_changes, record_change, snapshot_path, undo_change};
 use crate::jobs::{
-    format_job_status, interact_with_job, run_command_with_budget, run_program_with_budget,
-    spawn_background_job, JobManager, SandboxSpec,
+    format_job_status, interact_with_job, run_command_with_budget_for_session,
+    run_program_with_budget_for_session, spawn_background_job, spawn_background_job_for_session,
+    JobManager, SandboxSpec,
 };
 use crate::lsp::LspHub;
 use crate::mcp::SessionHub;
@@ -2457,6 +2458,16 @@ async fn execute_single_tool(
                 .map(str::trim)
                 .unwrap_or("get");
             let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("default");
+            let caller_title = if !session_id.is_empty() {
+                ctx.hub
+                    .lock()
+                    .unwrap()
+                    .session_display_info(session_id)
+                    .map(|(_, title, _)| title)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let mut store = ctx.plans.lock().unwrap();
             match action {
                 "get" => match store.get(scope) {
@@ -2498,7 +2509,13 @@ async fn execute_single_tool(
                         steps.push(PlanStep { id, title, status, note });
                     }
                     let goal_for_title = goal.clone();
-                    let plan = store.set(scope, goal, steps)?;
+                    let effective_title = if caller_title.is_empty() && !goal_for_title.trim().is_empty() {
+                        crate::mcp::sanitize_session_title(&goal_for_title)
+                    } else {
+                        caller_title.clone()
+                    };
+                    let plan = store.set_with_session(scope, goal, steps, session_id, &effective_title)?;
+                    drop(store);
                     if !goal_for_title.trim().is_empty() && !session_id.is_empty() {
                         ctx.hub
                             .lock()
@@ -2517,7 +2534,15 @@ async fn execute_single_tool(
                     let status = args.get("status").and_then(|v| v.as_str());
                     let note = args.get("note").and_then(|v| v.as_str());
                     let title = args.get("title").and_then(|v| v.as_str());
-                    let plan = store.update_step(scope, step_id, status, note, title)?;
+                    let plan = store.update_step_with_session(
+                        scope,
+                        step_id,
+                        status,
+                        note,
+                        title,
+                        session_id,
+                        &caller_title,
+                    )?;
                     Ok(PlanStore::format_plan(&plan))
                 }
                 "clear" => {
@@ -2545,12 +2570,14 @@ async fn execute_single_tool(
             if session_id.is_empty() {
                 return Ok(format!("Session title noted (stateless call, no sessionId): {title}"));
             }
-            let mut hub = ctx.hub.lock().unwrap();
-            hub.set_session_title(session_id, &title, agent);
-            let display = hub
-                .session_display_info(session_id)
-                .map(|(_, _, d)| d)
-                .unwrap_or_else(|| title.clone());
+            let display = {
+                let mut hub = ctx.hub.lock().unwrap();
+                hub.set_session_title(session_id, &title, agent);
+                hub.session_display_info(session_id)
+                    .map(|(_, _, d)| d)
+                    .unwrap_or_else(|| title.clone())
+            };
+            ctx.plans.lock().unwrap().sync_session_title(session_id, &title);
             Ok(format!("Session identified as: {display}"))
         }
 
@@ -2811,7 +2838,7 @@ async fn execute_single_tool(
                 .unwrap_or_else(|| ctx.current_budget_ms());
             let remaining = deadline.saturating_duration_since(Instant::now());
             let budget = remaining.min(Duration::from_millis(req_ms));
-            let (out, _) = run_command_with_budget(
+            let (out, _) = run_command_with_budget_for_session(
                 &ctx.jobs,
                 cmd,
                 &root,
@@ -2819,6 +2846,7 @@ async fn execute_single_tool(
                 ctx.sandbox.as_ref(),
                 &effective_sandbox_dir,
                 budget,
+                session_id,
             )
             .await?;
             let out = with_hook_note(out, hook_note);
@@ -2846,13 +2874,14 @@ async fn execute_single_tool(
                 session_id,
             )
             .await?;
-            let entry = spawn_background_job(
+            let entry = spawn_background_job_for_session(
                 &ctx.jobs,
                 cmd,
                 &root,
                 &base_root,
                 ctx.sandbox.as_ref(),
                 &effective_sandbox_dir,
+                session_id,
             )?;
             let g = entry.lock().unwrap();
             Ok(with_hook_note(
@@ -3335,13 +3364,14 @@ async fn execute_single_tool(
                 .unwrap_or(remaining);
             let budget = remaining.min(task_cap);
             let label = format!("task:{}", task.name);
-            let (out, _) = run_program_with_budget(
+            let (out, _) = run_program_with_budget_for_session(
                 &ctx.jobs,
                 &label,
                 &task.program,
                 &resolved_args,
                 &work_dir,
                 budget,
+                session_id,
             )
             .await
             .with_context(|| format!("Failed to start task '{}' ({})", task.name, task.program))?;

@@ -3,6 +3,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.47.2] - 2026-12-18 — Per-Session Plan Ownership & Parallel Session Isolation
+
+### Fixed
+
+**Plain** :
+- **Stopped old or other-chat plans from hijacking Auto-Continue**: an unfinished task plan left over from a previous session or another chat on the same project is now ignored instead of being injected into your current conversation's follow-up prompts.
+- **Isolated parallel chats sharing the same project**: when two browser tabs work simultaneously on the same MCP server, background jobs, active tool calls, and access requests from one chat no longer pause or interfere with the other chat.
+
+**Technical** :
+- `rust/src/harness.rs`, `rust/src/tools.rs`: added `session_id` and `session_title` metadata to `SessionPlan` (populated automatically on `plan_manage` `set`/`update` and synced on `set_session_title`), rendered `Session:` in `PlanStore::format_plan`, and exposed `goal`, `sessionId`, `sessionTitle`, and per-scope `scopes` in `PlanStore::summary_json`.
+- `rust/src/jobs.rs`, `rust/src/server.rs`, `rust/src/aistudio.rs`, `rust/src/aistudio/tests.rs`: tagged `JobEntry`/`JobSnapshot` with `session_id` across `execute_command`, `start_job`, and `run_task`, filtered `/api/dashboard` jobs by `sessionId`, and exposed per-session `sessions` metrics (`runningJobs`, `activeCalls`, `pendingAccessCount`, `pendingAccessSummary`) plus `planSessionId`/`planSessionTitle`/`planGoal`/`planScopes` in `fetch_autocontinue_ground_truth`.
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: added `titleMatchScore` (token-overlap resilient to articles/wording drift), per-session matching in `resolveScopedGroundTruth`, and unified `isPlanRelevantToSession` across `classifyTurnState`, `buildContinuationPrompt`, and the cockpit drawer so stale or foreign-session incomplete plans never trigger `mcp_plan_remaining` or leak `nextStepTitle`; added unit tests in Rust and test #82 in `test-aistudio-bridge.js`.
+
 ## [3.47.1] - 2026-12-18 — CSS Easing Tokens, Zero-Warning Rust Build & E2E Stability
 
 ### Changed

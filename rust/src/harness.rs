@@ -131,6 +131,10 @@ pub struct SessionPlan {
     pub goal: String,
     pub steps: Vec<PlanStep>,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_title: String,
 }
 
 #[derive(Debug, Default)]
@@ -190,7 +194,19 @@ impl PlanStore {
         self.plans.get(&Self::key(scope)).cloned()
     }
 
+    #[cfg(test)]
     pub fn set(&mut self, scope: &str, goal: String, steps: Vec<PlanStep>) -> Result<SessionPlan> {
+        self.set_with_session(scope, goal, steps, "", "")
+    }
+
+    pub fn set_with_session(
+        &mut self,
+        scope: &str,
+        goal: String,
+        steps: Vec<PlanStep>,
+        session_id: &str,
+        session_title: &str,
+    ) -> Result<SessionPlan> {
         let mut normalized = Vec::with_capacity(steps.len());
         for (i, mut st) in steps.into_iter().enumerate() {
             if st.id.trim().is_empty() {
@@ -208,12 +224,15 @@ impl PlanStore {
             goal: goal.trim().to_string(),
             steps: normalized,
             updated_at: Utc::now().to_rfc3339(),
+            session_id: session_id.trim().to_string(),
+            session_title: session_title.trim().to_string(),
         };
         self.plans.insert(Self::key(scope), plan.clone());
         self.save();
         Ok(plan)
     }
 
+    #[cfg(test)]
     pub fn update_step(
         &mut self,
         scope: &str,
@@ -221,6 +240,19 @@ impl PlanStore {
         status: Option<&str>,
         note: Option<&str>,
         title: Option<&str>,
+    ) -> Result<SessionPlan> {
+        self.update_step_with_session(scope, step_id, status, note, title, "", "")
+    }
+
+    pub fn update_step_with_session(
+        &mut self,
+        scope: &str,
+        step_id: &str,
+        status: Option<&str>,
+        note: Option<&str>,
+        title: Option<&str>,
+        session_id: &str,
+        session_title: &str,
     ) -> Result<SessionPlan> {
         let key = Self::key(scope);
         let plan = self
@@ -241,10 +273,36 @@ impl PlanStore {
         if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
             step.title = t.to_string();
         }
+        let sid = session_id.trim();
+        if !sid.is_empty() {
+            plan.session_id = sid.to_string();
+        }
+        let stitle = session_title.trim();
+        if !stitle.is_empty() {
+            plan.session_title = stitle.to_string();
+        }
         plan.updated_at = Utc::now().to_rfc3339();
         let out = plan.clone();
         self.save();
         Ok(out)
+    }
+
+    pub fn sync_session_title(&mut self, session_id: &str, session_title: &str) {
+        let sid = session_id.trim();
+        let stitle = session_title.trim();
+        if sid.is_empty() || stitle.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for plan in self.plans.values_mut() {
+            if plan.session_id == sid && plan.session_title != stitle {
+                plan.session_title = stitle.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            self.save();
+        }
     }
 
     pub fn clear(&mut self, scope: &str) {
@@ -263,8 +321,12 @@ impl PlanStore {
         let mut next_step_title = String::new();
         let mut latest_updated_at = String::new();
         let mut latest_updated_at_ms: u64 = 0;
+        let mut primary_goal = String::new();
+        let mut primary_session_id = String::new();
+        let mut primary_session_title = String::new();
         let mut goals = Vec::new();
         let mut steps_out = Vec::new();
+        let mut scopes_out = Vec::new();
         let mut entries: Vec<(&String, &SessionPlan, u64)> = self
             .plans
             .iter()
@@ -277,11 +339,16 @@ impl PlanStore {
             .collect();
         entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
         let newest_ms = entries.first().map(|e| e.2).unwrap_or(0);
-        for (idx, (_, plan, ms)) in entries.into_iter().enumerate() {
+        for (idx, (scope_key, plan, ms)) in entries.into_iter().enumerate() {
             // Ignore abandoned older scopes (>1h older than the most recently updated plan)
             // so old worktree/branch scopes never leak stale pending steps into Auto-Continue.
             if idx > 0 && newest_ms > 0 && ms > 0 && newest_ms.saturating_sub(ms) > STALE_SCOPE_GAP_MS {
                 continue;
+            }
+            if idx == 0 {
+                primary_goal = plan.goal.trim().to_string();
+                primary_session_id = plan.session_id.trim().to_string();
+                primary_session_title = plan.session_title.trim().to_string();
             }
             if ms >= latest_updated_at_ms && ms > 0 {
                 latest_updated_at_ms = ms;
@@ -292,8 +359,14 @@ impl PlanStore {
             if !plan.goal.trim().is_empty() {
                 goals.push(plan.goal.trim().to_string());
             }
+            let mut sc_total = 0usize;
+            let mut sc_done = 0usize;
+            let mut sc_remaining = 0usize;
+            let mut sc_blocked = 0usize;
+            let mut sc_next = String::new();
             for st in &plan.steps {
                 total_steps += 1;
+                sc_total += 1;
                 if steps_out.len() < 20 {
                     steps_out.push(serde_json::json!({
                         "id": st.id,
@@ -303,30 +376,61 @@ impl PlanStore {
                     }));
                 }
                 match st.status.as_str() {
-                    "done" => done_steps += 1,
+                    "done" => {
+                        done_steps += 1;
+                        sc_done += 1;
+                    }
                     "in_progress" => {
                         remaining_steps += 1;
                         in_progress_steps += 1;
+                        sc_remaining += 1;
                         if next_step_title.is_empty() {
                             next_step_title = st.title.clone();
+                        }
+                        if sc_next.is_empty() {
+                            sc_next = st.title.clone();
                         }
                     }
                     "blocked" => {
                         remaining_steps += 1;
                         blocked_steps += 1;
+                        sc_remaining += 1;
+                        sc_blocked += 1;
                     }
                     _ => {
                         remaining_steps += 1;
                         pending_steps += 1;
+                        sc_remaining += 1;
                         if next_step_title.is_empty() {
                             next_step_title = st.title.clone();
+                        }
+                        if sc_next.is_empty() {
+                            sc_next = st.title.clone();
                         }
                     }
                 }
             }
+            if scopes_out.len() < 8 {
+                scopes_out.push(serde_json::json!({
+                    "scope": scope_key,
+                    "goal": plan.goal.trim(),
+                    "sessionId": plan.session_id.trim(),
+                    "sessionTitle": plan.session_title.trim(),
+                    "totalSteps": sc_total,
+                    "doneSteps": sc_done,
+                    "remainingSteps": sc_remaining,
+                    "blockedSteps": sc_blocked,
+                    "nextStepTitle": sc_next,
+                    "updatedAt": plan.updated_at,
+                    "updatedAtMs": ms,
+                }));
+            }
         }
         serde_json::json!({
             "hasPlan": !self.plans.is_empty(),
+            "goal": primary_goal,
+            "sessionId": primary_session_id,
+            "sessionTitle": primary_session_title,
             "totalSteps": total_steps,
             "doneSteps": done_steps,
             "remainingSteps": remaining_steps,
@@ -338,6 +442,7 @@ impl PlanStore {
             "updatedAtMs": latest_updated_at_ms,
             "goals": goals,
             "steps": steps_out,
+            "scopes": scopes_out,
         })
     }
 
@@ -345,6 +450,9 @@ impl PlanStore {
         let mut out = String::new();
         if !plan.goal.is_empty() {
             out.push_str(&format!("Goal: {}\n", plan.goal));
+        }
+        if !plan.session_title.is_empty() {
+            out.push_str(&format!("Session: {}\n", plan.session_title));
         }
         let done_count = plan.steps.iter().filter(|s| s.status == "done").count();
         out.push_str(&format!(
@@ -871,6 +979,8 @@ mod tests {
                     note: String::new(),
                 }],
                 updated_at: "2026-12-10T10:00:00Z".into(),
+                session_id: String::new(),
+                session_title: String::new(),
             },
         );
         ps.plans.insert(
@@ -884,6 +994,8 @@ mod tests {
                     note: String::new(),
                 }],
                 updated_at: "2026-12-16T23:30:00Z".into(),
+                session_id: "sess-rel".into(),
+                session_title: "Release v3.46.2".into(),
             },
         );
         let summary = ps.summary_json();
@@ -891,6 +1003,40 @@ mod tests {
         assert_eq!(summary["doneSteps"], 1);
         assert_eq!(summary["remainingSteps"], 0);
         assert_eq!(summary["nextStepTitle"], "");
+        assert_eq!(summary["sessionId"], "sess-rel");
+        assert_eq!(summary["sessionTitle"], "Release v3.46.2");
+        assert_eq!(summary["scopes"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn plan_store_tracks_session_ownership_and_syncs_title() {
+        let mut ps = PlanStore::default();
+        let plan = ps
+            .set_with_session(
+                "secrets",
+                "Ameliorer gestionnaire".into(),
+                vec![PlanStep {
+                    id: "1".into(),
+                    title: "Refactor UI".into(),
+                    status: "in_progress".into(),
+                    note: String::new(),
+                }],
+                "sess-1",
+                "Initial Title",
+            )
+            .unwrap();
+        assert_eq!(plan.session_id, "sess-1");
+        assert_eq!(plan.session_title, "Initial Title");
+        ps.sync_session_title("sess-1", "Gestionnaire de secrets");
+        let got = ps.get("secrets").unwrap();
+        assert_eq!(got.session_title, "Gestionnaire de secrets");
+        assert!(PlanStore::format_plan(&got).contains("Session: Gestionnaire de secrets"));
+        let sum = ps.summary_json();
+        assert_eq!(sum["sessionId"], "sess-1");
+        assert_eq!(sum["sessionTitle"], "Gestionnaire de secrets");
+        assert_eq!(sum["goal"], "Ameliorer gestionnaire");
+        assert_eq!(sum["scopes"][0]["scope"], "secrets");
+        assert_eq!(sum["scopes"][0]["sessionTitle"], "Gestionnaire de secrets");
     }
 
     #[test]

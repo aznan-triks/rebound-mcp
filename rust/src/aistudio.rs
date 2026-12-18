@@ -243,6 +243,9 @@ async fn fetch_autocontinue_ground_truth(
     let mut blocked_steps = 0usize;
     let mut next_step_title = String::new();
     let mut plan_updated_at_ms = 0u64;
+    let mut plan_session_id = String::new();
+    let mut plan_session_title = String::new();
+    let mut plan_goal = String::new();
     let mut servers: Vec<Value> = Vec::new();
 
     while let Some(joined) = set.join_next().await {
@@ -294,6 +297,10 @@ async fn fetch_autocontinue_ground_truth(
         let mut srv_blocked_steps = 0usize;
         let mut srv_next_step = String::new();
         let mut srv_plan_updated_at_ms = 0u64;
+        let mut srv_plan_session_id = String::new();
+        let mut srv_plan_session_title = String::new();
+        let mut srv_plan_goal = String::new();
+        let mut srv_plan_scopes: Vec<Value> = Vec::new();
         if let Some(plan) = dash.get("plan").and_then(|v| v.as_object()) {
             if plan.get("hasPlan").and_then(|v| v.as_bool()).unwrap_or(false) {
                 srv_has_plan = true;
@@ -303,8 +310,23 @@ async fn fetch_autocontinue_ground_truth(
                 srv_remaining_steps = plan.get("remainingSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 srv_blocked_steps = plan.get("blockedSteps").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 srv_plan_updated_at_ms = plan.get("updatedAtMs").and_then(|v| v.as_u64()).unwrap_or(0);
+                srv_plan_session_id = plan.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                srv_plan_session_title = plan.get("sessionTitle").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                srv_plan_goal = plan.get("goal").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                if let Some(sc) = plan.get("scopes").and_then(|v| v.as_array()) {
+                    srv_plan_scopes = sc.clone();
+                }
                 if srv_plan_updated_at_ms > plan_updated_at_ms {
                     plan_updated_at_ms = srv_plan_updated_at_ms;
+                }
+                if plan_session_id.is_empty() && !srv_plan_session_id.is_empty() {
+                    plan_session_id = srv_plan_session_id.clone();
+                }
+                if plan_session_title.is_empty() && !srv_plan_session_title.is_empty() {
+                    plan_session_title = srv_plan_session_title.clone();
+                }
+                if plan_goal.is_empty() && !srv_plan_goal.is_empty() {
+                    plan_goal = srv_plan_goal.clone();
                 }
                 total_steps += srv_total_steps;
                 done_steps += srv_done_steps;
@@ -321,22 +343,86 @@ async fn fetch_autocontinue_ground_truth(
 
         let mut session_titles: Vec<String> = Vec::new();
         let mut active_clients: Vec<String> = Vec::new();
+        let mut srv_sessions: Vec<Value> = Vec::new();
+        let dash_jobs = dash.get("jobs").and_then(|v| v.as_array());
+        let dash_calls = dash.get("activeCalls").and_then(|v| v.as_array());
+        let dash_reqs = dash.get("pendingAccessRequests").and_then(|v| v.as_array());
         if let Some(sessions) = dash.get("sessions").and_then(|v| v.as_array()) {
             for s in sessions {
-                if let Some(title) = s.get("title").and_then(|v| v.as_str()).map(str::trim).filter(|t| !t.is_empty()) {
-                    if !session_titles.iter().any(|x| x.eq_ignore_ascii_case(title)) {
-                        session_titles.push(title.to_string());
+                let s_id = s.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let s_title = s.get("title").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+                let s_focus = s.get("autoFocus").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+                let s_client = s.get("client").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+                let s_label = s.get("label").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+                if !s_title.is_empty() && !session_titles.iter().any(|x| x.eq_ignore_ascii_case(s_title)) {
+                    session_titles.push(s_title.to_string());
+                }
+                if !s_focus.is_empty() && !session_titles.iter().any(|x| x.eq_ignore_ascii_case(s_focus)) {
+                    session_titles.push(s_focus.to_string());
+                }
+                if !s_client.is_empty() && !active_clients.iter().any(|x| x.eq_ignore_ascii_case(s_client)) {
+                    active_clients.push(s_client.to_string());
+                }
+                let s_running_jobs = if !s_id.is_empty() {
+                    dash_jobs
+                        .map(|jobs| {
+                            jobs.iter()
+                                .filter(|j| {
+                                    j.get("status").and_then(|v| v.as_str()) == Some("running")
+                                        && j.get("sessionId").and_then(|v| v.as_str()) == Some(s_id)
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let s_active_calls = if !s_id.is_empty() {
+                    let from_calls = dash_calls
+                        .map(|calls| {
+                            calls
+                                .iter()
+                                .filter(|c| c.get("sessionId").and_then(|v| v.as_str()) == Some(s_id))
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    let from_sess = s.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    from_calls.max(from_sess)
+                } else {
+                    s.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as usize
+                };
+                let mut s_pending_access = 0usize;
+                let mut s_pending_summary = String::new();
+                if !s_id.is_empty() {
+                    if let Some(reqs) = dash_reqs {
+                        for r in reqs {
+                            if r.get("sessionId").and_then(|v| v.as_str()) == Some(s_id) {
+                                s_pending_access += 1;
+                                if s_pending_summary.is_empty() {
+                                    let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("access");
+                                    let target = r.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                                    s_pending_summary = if target.is_empty() {
+                                        kind.to_string()
+                                    } else {
+                                        format!("{kind}: {target}")
+                                    };
+                                }
+                            }
+                        }
                     }
                 }
-                if let Some(focus) = s.get("autoFocus").and_then(|v| v.as_str()).map(str::trim).filter(|t| !t.is_empty()) {
-                    if !session_titles.iter().any(|x| x.eq_ignore_ascii_case(focus)) {
-                        session_titles.push(focus.to_string());
-                    }
-                }
-                if let Some(client) = s.get("client").and_then(|v| v.as_str()).map(str::trim).filter(|c| !c.is_empty()) {
-                    if !active_clients.iter().any(|x| x.eq_ignore_ascii_case(client)) {
-                        active_clients.push(client.to_string());
-                    }
+                if !s_id.is_empty() || !s_title.is_empty() || !s_focus.is_empty() {
+                    srv_sessions.push(json!({
+                        "id": s_id,
+                        "title": s_title,
+                        "autoFocus": s_focus,
+                        "label": s_label,
+                        "client": s_client,
+                        "runningJobs": s_running_jobs,
+                        "activeCalls": s_active_calls,
+                        "pendingAccessCount": s_pending_access,
+                        "pendingAccessSummary": s_pending_summary,
+                    }));
                 }
             }
         }
@@ -383,6 +469,11 @@ async fn fetch_autocontinue_ground_truth(
             "blockedSteps": srv_blocked_steps,
             "nextStepTitle": srv_next_step,
             "planUpdatedAtMs": srv_plan_updated_at_ms,
+            "planSessionId": srv_plan_session_id,
+            "planSessionTitle": srv_plan_session_title,
+            "planGoal": srv_plan_goal,
+            "planScopes": srv_plan_scopes,
+            "sessions": srv_sessions,
             "sessionTitles": session_titles,
             "activeClients": active_clients,
         }));
@@ -406,6 +497,9 @@ async fn fetch_autocontinue_ground_truth(
         "blockedSteps": blocked_steps,
         "nextStepTitle": next_step_title,
         "planUpdatedAtMs": plan_updated_at_ms,
+        "planSessionId": plan_session_id,
+        "planSessionTitle": plan_session_title,
+        "planGoal": plan_goal,
         "servers": servers,
     })
 }
