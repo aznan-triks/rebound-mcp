@@ -2430,6 +2430,90 @@ function killProc(p) {
       JSON.stringify(multiTlRes)
     );
 
+    // 6h. Live agent inactivity indicator & configurable idle alert threshold (Display popover + banner)
+    const idleAlertRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const inp = document.querySelector('#ed-idle-alert-min');
+      const initVal = inp ? inp.value : null;
+      const prevMcp = typeof dernierMcp !== 'undefined' ? dernierMcp : null;
+      const fakeIdleIso = new Date(Date.now() - 420 * 1000).toISOString();
+      const fakeMcp = {
+        enMarche: true,
+        port: (prevMcp && prevMcp.port) || 9599,
+        dossier: (prevMcp && prevMcp.dossier) || 'D:/tmp/demo-idle',
+        enCours: [],
+        derniers: [{ id: 1, ts: fakeIdleIso, outil: 'edit_file', ok: true }],
+        sessions: [{
+          id: 'sess-idle-qa',
+          label: 'Gemini',
+          displayName: 'Gemini · QA Idle',
+          calls: 4,
+          errors: 0,
+          active: 0,
+          idleSec: 420,
+          lastTool: 'edit_file',
+          lastActionAt: fakeIdleIso,
+        }],
+      };
+      dernierMcp = fakeMcp;
+      // 1. Default threshold (5 min): 7 min idle must show alert banner + warn class on #live-statut
+      evaluerAlertesBlocage(fakeMcp);
+      majStatutLive(false, []);
+      await wait(60);
+      const box = document.querySelector('#bandeau-bloque');
+      const liveStatut = document.querySelector('#live-statut');
+      const liveTxt = document.querySelector('#live-texte')?.textContent.trim() || '';
+      const bannerVisible5m = Boolean(box && !box.hidden && /7m/i.test(box.textContent || '') && /edit_file/.test(box.textContent || ''));
+      const liveShows7m = /7m/i.test(liveTxt);
+      const liveHasWarn5m = Boolean(liveStatut && liveStatut.classList.contains('inactif-alerte'));
+
+      // 2. Raise threshold to 10 min via UI input: alert must disappear and persist to localStorage
+      if (inp) {
+        inp.value = '10';
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      await wait(80);
+      const saved10 = localStorage.getItem('agent_idle_alert_min');
+      const bannerHidden10m = Boolean(box && box.hidden);
+      const liveWarnCleared10m = Boolean(liveStatut && !liveStatut.classList.contains('inactif-alerte'));
+
+      // 3. Restore default 5 min and previous MCP state
+      if (inp) {
+        inp.value = '5';
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      if (prevMcp) {
+        dernierMcp = prevMcp;
+        evaluerAlertesBlocage(prevMcp);
+        majStatutLive(false, []);
+      }
+      await wait(60);
+      return {
+        initVal,
+        liveTxt,
+        bannerVisible5m,
+        liveShows7m,
+        liveHasWarn5m,
+        saved10,
+        bannerHidden10m,
+        liveWarnCleared10m,
+      };
+    })()`);
+    ok(
+      '6h. Live agent inactivity indicator & configurable idle alert threshold (#ed-idle-alert-min default 5m, live 7m banner + clear at 10m)',
+      Boolean(
+        idleAlertRes &&
+        idleAlertRes.initVal === '5' &&
+        idleAlertRes.bannerVisible5m &&
+        idleAlertRes.liveShows7m &&
+        idleAlertRes.liveHasWarn5m &&
+        idleAlertRes.saved10 === '10' &&
+        idleAlertRes.bannerHidden10m &&
+        idleAlertRes.liveWarnCleared10m
+      ),
+      JSON.stringify(idleAlertRes)
+    );
+
     // 7. Zero uncaught exceptions, console errors, or failed HTTP requests
     ok(
       '7. Zero uncaught JS exceptions, console errors, or failed local HTTP requests across entire session',

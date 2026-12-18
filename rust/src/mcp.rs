@@ -51,6 +51,7 @@ pub struct McpSession {
     pub protocol_version: String,
     pub created_at: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
+    pub last_action_at: Option<DateTime<Utc>>,
     pub calls: u64,
     pub errors: u64,
     pub last_tool: String,
@@ -271,6 +272,7 @@ impl SessionHub {
                     protocol_version: DEFAULT_PROTOCOL_VERSION.to_string(),
                     created_at: now,
                     last_seen: now,
+                    last_action_at: None,
                     calls: 0,
                     errors: 0,
                     last_tool: String::new(),
@@ -469,7 +471,7 @@ impl SessionHub {
         before.saturating_sub(self.pending_attachments.len())
     }
 
-    fn visible_sessions_ranked(&self) -> Vec<(&McpSession, u64, u64, u64, String)> {
+    fn visible_sessions_ranked(&self) -> Vec<(&McpSession, u64, u64, u64, String, Option<DateTime<Utc>>)> {
         let now = Utc::now();
         let mut active_by_session: HashMap<&str, u64> = HashMap::new();
         for c in self.active_calls.values() {
@@ -484,7 +486,8 @@ impl SessionHub {
                 continue;
             }
             let is_live = active > 0 || self.sse_senders.contains_key(&s.id);
-            if !is_live && (now - s.last_seen).num_seconds() > 1800 {
+            let max_stale_secs = if s.calls > 0 { 7200 } else { 1800 };
+            if !is_live && (now - s.last_seen).num_seconds() > max_stale_secs {
                 continue;
             }
             candidates.push((s, active, is_live));
@@ -498,13 +501,20 @@ impl SessionHub {
                 .then(b.calls.cmp(&a.calls))
         });
 
+        let merge_last_action = |a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>| match (a, b) {
+            (Some(ta), Some(tb)) => Some(ta.max(tb)),
+            (Some(ta), None) => Some(ta),
+            (None, Some(tb)) => Some(tb),
+            (None, None) => None,
+        };
+
         // Collapse stateless per-request sessions from the same client/discussion so
         // clients that re-initialize on every request (e.g. Gemini Web) don't spawn
         // duplicate agent cards in Studio, while preserving:
         //   - truly concurrent live sessions (active > 0 or open SSE stream),
         //   - distinct client apps (e.g. Claude Code vs Gemini),
         //   - distinct explicitly-titled discussions on the same client.
-        let mut kept: Vec<(&McpSession, u64, u64, u64, String)> = Vec::new();
+        let mut kept: Vec<(&McpSession, u64, u64, u64, String, Option<DateTime<Utc>>)> = Vec::new();
         for (s, active, _is_live) in candidates {
             let base = readable_client_name(&s.client).to_ascii_lowercase();
             let title_trim = s.title.trim();
@@ -513,17 +523,18 @@ impl SessionHub {
             // Only truly concurrent active sessions (currently executing a tool) bypass
             // deduplication; idle SSE streams from the same client/discussion collapse cleanly.
             if active > 0 {
-                kept.push((s, active, s.calls, s.errors, title_trim.to_string()));
+                kept.push((s, active, s.calls, s.errors, title_trim.to_string(), s.last_action_at));
                 continue;
             }
 
             // 1. Exact match on (client, title): merge idle repeat into the fresher kept entry.
-            if let Some(existing) = kept.iter_mut().find(|(ks, _, _, _, kt)| {
+            if let Some(existing) = kept.iter_mut().find(|(ks, _, _, _, kt, _)| {
                 readable_client_name(&ks.client).to_ascii_lowercase() == base
                     && kt.trim().to_ascii_lowercase() == title_key
             }) {
                 existing.2 = existing.2.saturating_add(s.calls);
                 existing.3 = existing.3.saturating_add(s.errors);
+                existing.5 = merge_last_action(existing.5, s.last_action_at);
                 continue;
             }
 
@@ -531,31 +542,33 @@ impl SessionHub {
             if title_key.is_empty() {
                 if let Some(existing) = kept
                     .iter_mut()
-                    .find(|(ks, _, _, _, _)| readable_client_name(&ks.client).to_ascii_lowercase() == base)
+                    .find(|(ks, _, _, _, _, _)| readable_client_name(&ks.client).to_ascii_lowercase() == base)
                 {
                     existing.2 = existing.2.saturating_add(s.calls);
                     existing.3 = existing.3.saturating_add(s.errors);
+                    existing.5 = merge_last_action(existing.5, s.last_action_at);
                     continue;
                 }
             } else {
                 // 3. Idle titled session while a newer untitled stateless request from the same
                 //    client is already kept: inherit the title instead of creating a duplicate card.
-                let already_has_titled = kept.iter().any(|(ks, _, _, _, kt)| {
+                let already_has_titled = kept.iter().any(|(ks, _, _, _, kt, _)| {
                     readable_client_name(&ks.client).to_ascii_lowercase() == base && !kt.is_empty()
                 });
                 if !already_has_titled {
-                    if let Some(existing) = kept.iter_mut().find(|(ks, _, _, _, kt)| {
+                    if let Some(existing) = kept.iter_mut().find(|(ks, _, _, _, kt, _)| {
                         readable_client_name(&ks.client).to_ascii_lowercase() == base && kt.is_empty()
                     }) {
                         existing.2 = existing.2.saturating_add(s.calls);
                         existing.3 = existing.3.saturating_add(s.errors);
                         existing.4 = title_trim.to_string();
+                        existing.5 = merge_last_action(existing.5, s.last_action_at);
                         continue;
                     }
                 }
             }
 
-            kept.push((s, active, s.calls, s.errors, title_trim.to_string()));
+            kept.push((s, active, s.calls, s.errors, title_trim.to_string(), s.last_action_at));
             if kept.len() >= 12 {
                 break;
             }
@@ -568,7 +581,7 @@ impl SessionHub {
         let mut kept: Vec<&McpSession> = self
             .visible_sessions_ranked()
             .into_iter()
-            .map(|(s, _, _, _, _)| s)
+            .map(|(s, _, _, _, _, _)| s)
             .collect();
         kept.sort_by(|a, b| a.slot.cmp(&b.slot).then(a.created_at.cmp(&b.created_at)));
 
@@ -638,7 +651,7 @@ impl SessionHub {
         }
         self.visible_sessions_ranked()
             .into_iter()
-            .map(|(s, active, total_calls, total_errors, effective_title)| {
+            .map(|(s, active, total_calls, total_errors, effective_title, merged_last_action)| {
                 let label = labels
                     .get(&s.id)
                     .cloned()
@@ -659,10 +672,11 @@ impl SessionHub {
                     .get(s.id.as_str())
                     .copied()
                     .unwrap_or(("", ""));
+                let ref_ts = merged_last_action.unwrap_or(s.last_seen);
                 let idle_sec = if active > 0 {
                     0
                 } else {
-                    (now - s.last_seen).num_seconds().max(0)
+                    (now - ref_ts).num_seconds().max(0)
                 };
                 let recent_targets: Vec<String> = s
                     .recent_targets
@@ -690,6 +704,7 @@ impl SessionHub {
                     "lastZone": s.last_zone,
                     "createdAt": s.created_at.to_rfc3339(),
                     "lastSeen": s.last_seen.to_rfc3339(),
+                    "lastActionAt": merged_last_action.map(|t| t.to_rfc3339()),
                 })
             })
             .collect()
@@ -751,6 +766,9 @@ impl SessionHub {
             return;
         }
         if let Some(s) = self.sessions.get_mut(session_id) {
+            if tool != "set_session_title" {
+                s.last_action_at = Some(Utc::now());
+            }
             if !tool.is_empty() {
                 s.last_tool = tool.to_string();
             }
@@ -775,6 +793,11 @@ impl SessionHub {
         self.active_seq += 1;
         let id = self.active_seq;
         let is_batch = matches!(tool, "batch" | "batch_read");
+        if !session_id.is_empty() && tool != "set_session_title" {
+            if let Some(s) = self.sessions.get_mut(session_id) {
+                s.last_action_at = Some(Utc::now());
+            }
+        }
         self.active_calls.insert(
             id,
             ActiveCall {
@@ -809,6 +832,9 @@ impl SessionHub {
             self.touch_session(session_id, None, None);
             if let Some(s) = self.sessions.get_mut(session_id) {
                 s.calls += 1;
+                if tool != "set_session_title" {
+                    s.last_action_at = Some(Utc::now());
+                }
                 if !ok {
                     s.errors += 1;
                 }
@@ -1615,5 +1641,39 @@ mod tests {
         guard2.finish("execute_command", true, 12, "echo ok".to_string(), "s-ok");
         assert!(hub.lock().unwrap().active_calls.is_empty());
         assert_eq!(hub.lock().unwrap().total_calls, 1);
+    }
+
+    #[test]
+    fn idle_sec_tracks_last_tool_action_ignoring_sse_pings() {
+        let mut hub = SessionHub::default();
+        hub.touch_session("s-idle", Some("Gemini Web"), None);
+        let act = hub.start_active_call("read_file", "src/main.rs", "s-idle");
+        hub.finish_call(act, "read_file", true, 15, "src/main.rs".to_string(), "s-idle");
+
+        // Backdate last_action_at by 7 minutes, then simulate an SSE keep-alive ping via touch_session.
+        let seven_min_ago = Utc::now() - chrono::Duration::seconds(420);
+        hub.sessions.get_mut("s-idle").unwrap().last_action_at = Some(seven_min_ago);
+        hub.touch_session("s-idle", Some("Gemini Web"), None);
+
+        let list = hub.list_sessions();
+        assert_eq!(list.len(), 1);
+        let idle = list[0]["idleSec"].as_i64().unwrap_or(0);
+        assert!(idle >= 415 && idle <= 430, "SSE touch_session must not reset idleSec (got {idle})");
+        assert!(list[0]["lastActionAt"].as_str().is_some());
+
+        // A new stateless ping session from the same client must keep the real last_action_at on merge.
+        hub.touch_session("s-ping", Some("Gemini Web"), None);
+        let list_merged = hub.list_sessions();
+        assert_eq!(list_merged.len(), 1);
+        let idle_merged = list_merged[0]["idleSec"].as_i64().unwrap_or(0);
+        assert!(idle_merged >= 415, "merged idle ping must preserve real last_action_at (got {idle_merged})");
+
+        // Starting a real tool call resets idleSec to 0.
+        let act2 = hub.start_active_call("edit_file", "src/lib.rs", "s-idle");
+        let list_active = hub.list_sessions();
+        assert_eq!(list_active[0]["idleSec"].as_i64(), Some(0));
+        hub.finish_call(act2, "edit_file", true, 10, "src/lib.rs".to_string(), "s-idle");
+        let list_fresh = hub.list_sessions();
+        assert!(list_fresh[0]["idleSec"].as_i64().unwrap_or(99) <= 5);
     }
 }

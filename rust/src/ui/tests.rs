@@ -390,3 +390,43 @@ fn recordings_persistence_recovery_variants_and_retention_respect_pinned() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn agent_idle_alert_prefs_and_evaluator_honor_configurable_threshold() {
+    let empty = Map::new();
+    assert_eq!(parse_agent_idle_alert_min(&empty), DEFAULT_AGENT_IDLE_ALERT_MIN);
+    assert!(parse_notif_sound_enabled(&empty));
+
+    let mut prefs = Map::new();
+    prefs.insert("agentIdleAlertMin".into(), json!(12));
+    prefs.insert("notifSound".into(), json!(false));
+    let filtered = filter_ui_prefs(prefs.clone());
+    assert_eq!(parse_agent_idle_alert_min(&filtered), 12);
+    assert!(!parse_notif_sound_enabled(&filtered));
+
+    let mut clamped = Map::new();
+    clamped.insert("agentIdleAlertMin".into(), json!(999));
+    assert_eq!(parse_agent_idle_alert_min(&clamped), 120);
+
+    let mut disabled = Map::new();
+    disabled.insert("agentIdleAlertMin".into(), json!(0));
+    assert_eq!(parse_agent_idle_alert_min(&disabled), 0);
+
+    let sessions = vec![
+        json!({ "id": "s1", "displayName": "Gemini · Fix", "calls": 5, "active": 0, "idleSec": 420, "lastTool": "edit_file" }),
+        json!({ "id": "s2", "displayName": "Claude · Active", "calls": 3, "active": 1, "idleSec": 0, "lastTool": "read_file" }),
+        json!({ "id": "s3", "displayName": "Fresh", "calls": 0, "active": 0, "idleSec": 900, "lastTool": "" }),
+        json!({ "id": "s4", "displayName": "Recent", "calls": 2, "active": 0, "idleSec": 120, "lastTool": "search_files" }),
+    ];
+    // At 5 min (300s) threshold: only s1 fires
+    let alerts_5m = evaluate_session_idle_alerts("rebound-mcp", 9510, &sessions, &[], 5, "en");
+    assert_eq!(alerts_5m.len(), 1);
+    assert_eq!(alerts_5m[0].key, "idle:9510:s1:5");
+    assert!(alerts_5m[0].body.contains("Gemini · Fix") && alerts_5m[0].body.contains("7m") && alerts_5m[0].body.contains("edit_file"));
+
+    // At 10 min (600s) threshold: s1 (420s) does NOT fire
+    assert!(evaluate_session_idle_alerts("rebound-mcp", 9510, &sessions, &[], 10, "en").is_empty());
+
+    // Disabled (0): never fires
+    assert!(evaluate_session_idle_alerts("rebound-mcp", 9510, &sessions, &[], 0, "en").is_empty());
+}

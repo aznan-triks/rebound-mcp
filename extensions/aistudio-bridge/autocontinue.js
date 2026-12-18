@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.46.5';
+  const AUTOCONTINUE_VERSION = '3.47.0';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -2110,8 +2110,13 @@
     const baseEmpty = (sendState, suppressedReason) => ({
       hasDraft: false,
       kind: 'none',
+      hasAttachment: false,
+      hasText: false,
+      uploading: false,
       isTyping: false,
       text: '',
+      attachmentSource: 'none',
+      attachmentDetail: '',
       preview: '',
       source: 'none',
       sendState: sendState || 'unknown',
@@ -2127,71 +2132,92 @@
     const isTyping = Boolean(c.lastComposerInputAt && (now - Number(c.lastComposerInputAt) < 2500));
     const recentlyAttached = Boolean(c.lastComposerAttachAt && (now - Number(c.lastComposerAttachAt) < 5000));
 
-    // 1. Attachment inspection (positive-evidence only)
+    // 1. Attachment inspection (positive-evidence only — NEVER short-circuits text inspection!)
     let attInfo = { attached: false, source: 'none', detail: '' };
     if (typeof adapter.inspectComposerAttachment === 'function') {
       attInfo = adapter.inspectComposerAttachment(root) || attInfo;
     } else if (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(root)) {
       attInfo = { attached: true, source: 'adapter', detail: 'staged attachment' };
     }
+    let hasAttachment = false;
+    let uploading = false;
+    let attDetail = '';
+    let attSource = 'none';
     if (attInfo.attached) {
       const appSaysEmpty = sendState === 'disabled' || sendState === 'mic_only';
       const strongAttachProof = attInfo.source === 'upload_progress' || attInfo.source === 'remove_button' || recentlyAttached;
-      if (appSaysEmpty && !strongAttachProof) {
-        // App's own React/Angular state says composer cannot be submitted and no active upload/remove control exists.
-      } else {
-        const detail = String(attInfo.detail || 'staged attachment').trim();
-        const sig = `att:${attInfo.source}:${fnv1aHex(detail)}`;
-        if (!c.dismissedDraftSig || c.dismissedDraftSig !== sig) {
-          return {
-            hasDraft: true,
-            kind: 'attachment',
-            isTyping: false,
-            text: '',
-            preview: detail.slice(0, 64),
-            source: attInfo.source || 'attachment',
-            sendState,
-            suppressedReason: '',
-            signature: sig,
-          };
-        }
+      if (!appSaysEmpty || strongAttachProof) {
+        hasAttachment = true;
+        uploading = attInfo.source === 'upload_progress';
+        attSource = attInfo.source || 'attachment';
+        attDetail = String(attInfo.detail || 'staged attachment').trim();
       }
     }
 
-    // 2. Composer text inspection
+    // 2. Composer text inspection (always runs, even when attachments are staged)
     const comp = typeof adapter.findComposer === 'function' ? adapter.findComposer(root) : null;
     const rawText = comp ? getEditableText(comp) : '';
-    if (!rawText) return baseEmpty(sendState, '');
+    let validText = '';
+    let suppressedReason = '';
+    if (rawText) {
+      const extraStale = Array.isArray(c.autoInjectedPrompts) ? c.autoInjectedPrompts : [];
+      if (isStaleAutoContinueText(rawText, '', c.lastSubmittedPrompt || '', extraStale)) {
+        suppressedReason = 'stale_auto_prompt';
+      } else if (
+        c.lastUserSubmitAt &&
+        (now - Number(c.lastUserSubmitAt) < 8000) &&
+        c.lastUserSubmittedText &&
+        normalizeForCompare(rawText) === normalizeForCompare(c.lastUserSubmittedText)
+      ) {
+        suppressedReason = 'post_submit_residual';
+      } else if (!hasAttachment && (sendState === 'disabled' || sendState === 'mic_only') && !isTyping) {
+        // Cross-check with app's own Send button state when no attachment is staged:
+        // if Send is disabled or Mic-only and the user is NOT actively typing,
+        // any remaining text in the contenteditable node is a phantom placeholder / UI chrome artifact.
+        suppressedReason = 'send_disabled_phantom';
+      } else {
+        validText = rawText;
+      }
+    }
 
-    const extraStale = Array.isArray(c.autoInjectedPrompts) ? c.autoInjectedPrompts : [];
-    if (isStaleAutoContinueText(rawText, '', c.lastSubmittedPrompt || '', extraStale)) {
-      return baseEmpty(sendState, 'stale_auto_prompt');
-    }
-    if (
-      c.lastUserSubmitAt &&
-      (now - Number(c.lastUserSubmitAt) < 8000) &&
-      c.lastUserSubmittedText &&
-      normalizeForCompare(rawText) === normalizeForCompare(c.lastUserSubmittedText)
-    ) {
-      return baseEmpty(sendState, 'post_submit_residual');
-    }
-    // Cross-check with app's own Send button state: if Send is disabled or Mic-only and the user is NOT actively typing,
-    // any remaining text in the contenteditable node is a phantom placeholder / UI chrome artifact.
-    if ((sendState === 'disabled' || sendState === 'mic_only') && !isTyping) {
-      return baseEmpty(sendState, 'send_disabled_phantom');
+    const hasText = Boolean(validText);
+    if (!hasAttachment && !hasText) {
+      return baseEmpty(sendState, suppressedReason);
     }
 
-    const sig = `txt:${fnv1aHex(normalizeForCompare(rawText))}`;
+    const kind = hasAttachment && hasText
+      ? 'mixed'
+      : (hasAttachment ? 'attachment' : 'text');
+    const txtNorm = hasText ? normalizeForCompare(validText) : '';
+    const sig = kind === 'mixed'
+      ? `mix:${attSource}:${fnv1aHex(attDetail)}:${fnv1aHex(txtNorm)}`
+      : kind === 'attachment'
+        ? `att:${attSource}:${fnv1aHex(attDetail)}`
+        : `txt:${fnv1aHex(txtNorm)}`;
+
     if (c.dismissedDraftSig && c.dismissedDraftSig === sig) {
       return baseEmpty(sendState, 'user_dismissed');
     }
+
+    const textPreview = hasText ? validText.replace(/\s+/g, ' ').slice(0, 56) : '';
+    const preview = kind === 'mixed'
+      ? `📎 ${textPreview || attDetail.slice(0, 48)}`
+      : kind === 'attachment'
+        ? attDetail.slice(0, 64)
+        : textPreview;
+
     return {
       hasDraft: true,
-      kind: 'text',
+      kind,
+      hasAttachment,
+      hasText,
+      uploading,
       isTyping,
-      text: rawText,
-      preview: rawText.replace(/\s+/g, ' ').slice(0, 56),
-      source: 'composer_text',
+      text: validText,
+      attachmentSource: attSource,
+      attachmentDetail: attDetail,
+      preview,
+      source: kind === 'mixed' ? 'composer_mixed' : (hasAttachment ? attSource : 'composer_text'),
       sendState,
       suppressedReason: '',
       signature: sig,
@@ -2200,12 +2226,12 @@
 
   /**
    * Pure decision helper for queued user drafts (Enter pressed while streaming)
-   * and optional opt-in idle-draft auto-send (when composer is unfocused & idle).
+   * and idle-draft auto-send (supports text, attachment-only, and mixed attachment+text drafts).
    */
   function resolveQueuedDraftAction(draftInfo, opts) {
     const o = opts || {};
-    const hasTextDraft = Boolean(draftInfo && draftInfo.hasDraft && draftInfo.kind === 'text' && draftInfo.signature);
-    if (!hasTextDraft) {
+    const hasDraft = Boolean(draftInfo && draftInfo.hasDraft && draftInfo.signature);
+    if (!hasDraft) {
       return {
         action: 'none',
         clearQueue: Boolean(o.queuedDraftSig),
@@ -2215,6 +2241,8 @@
         reason: '',
       };
     }
+    const sendUnavailable = draftInfo.sendState === 'disabled' || draftInfo.sendState === 'mic_only';
+    const uploading = Boolean(draftInfo.uploading);
     if (o.queuedDraftSig) {
       if (o.queuedDraftSig !== draftInfo.signature) {
         return {
@@ -2236,14 +2264,14 @@
           reason: 'queued_until_turn_end',
         };
       }
-      if (draftInfo.isTyping) {
+      if (draftInfo.isTyping || uploading || sendUnavailable) {
         return {
           action: 'wait_queued',
           clearQueue: false,
           resetIdleClock: true,
           startIdleClock: false,
           remainingSec: 0,
-          reason: 'user_typing_draft',
+          reason: uploading ? 'attachment_uploading' : (sendUnavailable ? 'send_not_ready' : 'user_typing_draft'),
         };
       }
       return {
@@ -2256,14 +2284,14 @@
       };
     }
     if (o.autoSendIdleDraft && (!o.idleDraftPausedSig || o.idleDraftPausedSig !== draftInfo.signature)) {
-      if (o.isGenerating || o.pendingUserTurn || draftInfo.isTyping) {
+      if (o.isGenerating || o.pendingUserTurn || draftInfo.isTyping || uploading || sendUnavailable) {
         return {
           action: 'wait_draft',
           clearQueue: false,
           resetIdleClock: true,
           startIdleClock: false,
           remainingSec: 0,
-          reason: 'draft_active',
+          reason: uploading ? 'attachment_uploading' : (sendUnavailable ? 'send_not_ready' : 'draft_active'),
         };
       }
       const delayMs = Math.max(3, Math.min(120, Number(o.idleDraftDelaySec || DEFAULT_CONFIG.idleDraftDelaySec || 10))) * 1000;
@@ -2735,27 +2763,51 @@
         'button[aria-label*="Retirer" i][aria-label*="image" i]',
         'button[aria-label*="Retirer la pi\u00e8ce jointe" i]',
       ];
+      const removeMatches = new Set();
+      let firstRemoveLbl = '';
       for (const sel of removeSelectors) {
         for (const n of [...zone.querySelectorAll(sel)]) {
           if (!ignore(n) && hasRealArea(n, 8, 8)) {
-            const lbl = String((n.getAttribute && n.getAttribute('aria-label')) || cleanButtonLabel(n) || 'Remove attachment').trim();
-            return { attached: true, source: 'remove_button', detail: lbl.slice(0, 64) };
+            if (!removeMatches.has(n)) {
+              removeMatches.add(n);
+              if (!firstRemoveLbl) {
+                firstRemoveLbl = String((n.getAttribute && n.getAttribute('aria-label')) || cleanButtonLabel(n) || 'Remove attachment').trim();
+              }
+            }
           }
         }
       }
+      if (removeMatches.size > 0) {
+        const detail = removeMatches.size > 1
+          ? `${removeMatches.size} attachments`
+          : firstRemoveLbl.slice(0, 64);
+        return { attached: true, source: 'remove_button', count: removeMatches.size, detail };
+      }
 
       // 2. Positive proof: visible non-icon staged image/video previews (blob: or raster data:image/)
+      const mediaMatches = new Set();
+      let firstMediaDetail = '';
       for (const sel of ['img[src^="blob:"]', 'img[src^="data:image/"]', 'video[src^="blob:"]']) {
         for (const media of [...zone.querySelectorAll(sel)]) {
           if (media.tagName === 'VIDEO') {
             if (!ignore(media) && hasRealArea(media, 24, 24)) {
-              return { attached: true, source: 'preview_media', detail: 'staged video preview' };
+              mediaMatches.add(media);
+              if (!firstMediaDetail) firstMediaDetail = 'staged video preview';
             }
           } else if (isValidPreviewImg(media)) {
-            const alt = String((media.getAttribute && media.getAttribute('alt')) || '').trim();
-            return { attached: true, source: 'preview_media', detail: alt ? `image: ${alt.slice(0, 48)}` : 'staged image preview' };
+            mediaMatches.add(media);
+            if (!firstMediaDetail) {
+              const alt = String((media.getAttribute && media.getAttribute('alt')) || '').trim();
+              firstMediaDetail = alt ? `image: ${alt.slice(0, 48)}` : 'staged image preview';
+            }
           }
         }
+      }
+      if (mediaMatches.size > 0) {
+        const detail = mediaMatches.size > 1
+          ? `${mediaMatches.size} staged previews`
+          : firstMediaDetail;
+        return { attached: true, source: 'preview_media', count: mediaMatches.size, detail };
       }
 
       // 3. Preview/chip containers: must have real non-zero area AND actual attachment content
@@ -3901,6 +3953,50 @@
       }
       return 'unknown';
     },
+    findComposerZone(doc) {
+      const root = doc || document;
+      const comp = this.findComposer(root);
+      if (!comp) return null;
+      const zone = comp.closest && comp.closest('fieldset, form, [data-testid="chat-input-ssr"], [class*="composer" i]');
+      if (zone && !zone.querySelector('[data-testid="assistant-message"], [data-testid="user-message"]')) return zone;
+      return (comp.parentElement && comp.parentElement.parentElement) || comp.parentElement || comp;
+    },
+    inspectComposerAttachment(doc) {
+      const root = doc || document;
+      const none = { attached: false, source: 'none', detail: '' };
+      const zone = this.findComposerZone(root);
+      if (!zone || typeof zone.querySelectorAll !== 'function') return none;
+      const ignore = el => !el || !isVisible(el) || Boolean(
+        el.closest && el.closest('#rebound-autocontinue-host, [data-testid="assistant-message"], [data-testid="user-message"], nav, header, aside')
+      );
+      const removeSelectors = [
+        'button[aria-label*="Remove" i]',
+        'button[aria-label*="Delete" i]',
+        'button[aria-label*="Supprimer" i]',
+        'button[aria-label*="Retirer" i]',
+        '[data-testid*="file-thumbnail" i] button',
+        '[data-testid*="attachment" i] button',
+      ];
+      for (const sel of removeSelectors) {
+        for (const n of [...zone.querySelectorAll(sel)]) {
+          if (ignore(n)) continue;
+          const lbl = String((n.getAttribute && n.getAttribute('aria-label')) || cleanButtonLabel(n) || 'Remove attachment').trim();
+          if (/\b(?:send|envoyer|attach|upload|add|ajouter|joindre|model|style|tools|search)\b/i.test(lbl)) continue;
+          return { attached: true, source: 'remove_button', detail: lbl.slice(0, 64) };
+        }
+      }
+      for (const sel of ['img[src^="blob:"]', 'img[src^="data:image/"]', '[data-testid*="file-thumbnail" i]', '[data-testid*="attachment-preview" i]']) {
+        for (const n of [...zone.querySelectorAll(sel)]) {
+          if (ignore(n)) continue;
+          if (n.tagName === 'IMG' && /^data:image\/svg\+xml/i.test(String(n.getAttribute('src') || ''))) continue;
+          return { attached: true, source: 'preview_media', detail: 'staged attachment' };
+        }
+      }
+      return none;
+    },
+    hasComposerAttachment(doc) {
+      return Boolean(this.inspectComposerAttachment(doc).attached);
+    },
     findSendButton(doc) {
       const root = doc || document;
       const selectors = [
@@ -3923,8 +4019,12 @@
       if (!composer) return { ok: false, reason: 'Claude composer not found' };
       const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
       const allowStaleOnly = Boolean(opts && opts.allowStaleOnly);
+      const allowAttachments = Boolean(opts && opts.allowAttachments);
       const lastSubmittedPrompt = String((opts && opts.lastSubmittedPrompt) || '');
       const extraStaleList = Array.isArray(opts && opts.autoInjectedPrompts) ? opts.autoInjectedPrompts : [];
+      if (!allowAttachments && typeof this.hasComposerAttachment === 'function' && this.hasComposerAttachment(root)) {
+        return { ok: false, hasUserAttachment: true, reason: 'User attachment present in composer' };
+      }
       const existing = getEditableText(composer);
       if (existing && (!allowNonEmpty || (allowStaleOnly && !isStaleAutoContinueText(existing, text, lastSubmittedPrompt, extraStaleList)))) {
         return { ok: false, hasUserDraft: true, reason: allowStaleOnly ? 'User draft present in composer' : 'Composer already has unsent text' };
@@ -3992,7 +4092,7 @@
         : s.status === 'composer_queued'
           ? 'Queued'
         : s.status === 'composer_attachment' || s.status === 'composer_draft'
-          ? (s.status === 'composer_draft' && Number(s.idleDraftRemainingSec || 0) > 0
+          ? (Number(s.idleDraftRemainingSec || 0) > 0
             ? `Draft ${Math.max(1, Math.ceil(Number(s.idleDraftRemainingSec)))}s`
             : 'Draft')
         : s.status === 'mcp_busy'
@@ -4092,7 +4192,14 @@
           return DEFAULT_CONFIG.autoSendIdleDraft;
         }
       })(),
-      idleDraftDelaySec: DEFAULT_CONFIG.idleDraftDelaySec,
+      idleDraftDelaySec: (() => {
+        try {
+          const saved = parseInt(localStorage.getItem('rebound_ac_idle_draft_delay_v1') || '', 10);
+          return Number.isFinite(saved) && saved >= 3 && saved <= 120 ? saved : DEFAULT_CONFIG.idleDraftDelaySec;
+        } catch {
+          return DEFAULT_CONFIG.idleDraftDelaySec;
+        }
+      })(),
       sessionWrapUpSent: false,
       customPrompt: '',
       consecutiveCount: 0,
@@ -4618,6 +4725,15 @@
 
     function formatDraftReason(info) {
       if (!info || !info.hasDraft) return '';
+      if (info.uploading) {
+        return 'Waiting: attachment still uploading...';
+      }
+      if (info.kind === 'mixed') {
+        if (info.isTyping) return 'Waiting: typing draft with attachment';
+        return info.preview
+          ? `Waiting: draft + attachment ("${info.preview}")`
+          : 'Waiting: unsent draft + attachment in composer';
+      }
       if (info.kind === 'attachment') {
         return info.preview
           ? `Waiting: attachment in composer (${info.source}: ${info.preview})`
@@ -4639,9 +4755,14 @@
 
     async function sendExistingUserDraft(trigger) {
       if (state.inFlight || adapter.isGenerating(document)) return false;
+      const draftNow = inspectLiveDraft(false);
       const comp = typeof adapter.findComposer === 'function' ? adapter.findComposer(document) : null;
-      const draftTxt = comp ? getEditableText(comp) : '';
-      if (!draftTxt) {
+      const draftTxt = (draftNow && draftNow.text) || (comp ? getEditableText(comp) : '');
+      const hasAttachNow = Boolean(
+        (draftNow && draftNow.hasAttachment) ||
+        (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document))
+      );
+      if ((!draftNow || !draftNow.hasDraft) && !draftTxt && !hasAttachNow) {
         state.composerDraftArmed = false;
         state.queuedDraftSig = '';
         state.queuedDraftAt = 0;
@@ -4650,9 +4771,85 @@
         state.lastDraftInfo = null;
         return false;
       }
+      if (draftNow && draftNow.uploading) {
+        return false;
+      }
+      const initialUserCount = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document).length : 0;
+      const didDraftSubmit = () => {
+        if (adapter.isGenerating(document)) return true;
+        if (typeof adapter.findUserTurns === 'function' && adapter.findUserTurns(document).length > initialUserCount) return true;
+        const curTxt = comp ? getEditableText(comp) : '';
+        const curAtt = typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document);
+        if (draftTxt && !curTxt && (!hasAttachNow || !curAtt)) return true;
+        if (!draftTxt && hasAttachNow && !curAtt) return true;
+        return false;
+      };
       state.inFlight = true;
       try {
-        const sendBtn = typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
+        let sendBtn = typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
+        const isSendConsumed = btn => Boolean(
+          btn && (!btn.isConnected || btn.disabled || btn.getAttribute('aria-disabled') === 'true' || !adapter.findSendButton(document))
+        );
+        let submitted = false;
+        if (sendBtn) {
+          sendBtn.click();
+          const clickChecks = hasAttachNow ? 18 : 10;
+          for (let i = 0; i < clickChecks; i++) {
+            await bgSleep(50);
+            if (didDraftSubmit()) { submitted = true; break; }
+          }
+          // If Gemini consumed/disabled the Send button (or morphed it into Stop), wait a grace window and NEVER click the same (x,y) point again.
+          if (!submitted && isSendConsumed(sendBtn)) {
+            for (let i = 0; i < 16; i++) {
+              await bgSleep(60);
+              if (didDraftSubmit()) { submitted = true; break; }
+            }
+            if (!submitted && isSendConsumed(sendBtn)) {
+              submitted = true;
+            }
+          }
+          if (!submitted && !adapter.isGenerating(document) && typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+            const freshSendBtn = typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
+            const r = freshSendBtn && typeof freshSendBtn.getBoundingClientRect === 'function' ? freshSendBtn.getBoundingClientRect() : null;
+            if (r && r.width > 4 && r.height > 4) {
+              await window.__reboundCdpSend({
+                type: 'CDP_CLICK_POINT',
+                x: r.left + r.width / 2,
+                y: r.top + r.height / 2,
+                showCursor: false,
+              }).catch(() => {});
+              for (let i = 0; i < (hasAttachNow ? 14 : 8); i++) {
+                await bgSleep(50);
+                if (didDraftSubmit()) { submitted = true; break; }
+              }
+              if (!submitted && isSendConsumed(freshSendBtn)) {
+                submitted = true;
+              }
+            }
+          }
+        }
+        if (!submitted && !adapter.isGenerating(document) && !(sendBtn && isSendConsumed(sendBtn)) && comp && typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+          if (typeof comp.focus === 'function') comp.focus();
+          await window.__reboundCdpSend({ type: 'CDP_DISPATCH_ENTER', ctrlKey: false }).catch(() => {});
+          for (let i = 0; i < 10; i++) {
+            await bgSleep(50);
+            if (didDraftSubmit()) { submitted = true; break; }
+          }
+        }
+        if (!submitted) {
+          // Do NOT fake awaiting_response or retry in an infinite 10s loop if the site rejected submission.
+          state.queuedDraftSig = '';
+          state.queuedDraftAt = 0;
+          state.idleDraftSince = 0;
+          state.idleDraftRemainingSec = 0;
+          state.idleDraftPausedSig = (draftNow && draftNow.signature) || '';
+          state.lastDraftInfo = draftNow && draftNow.hasDraft ? draftNow : null;
+          state.status = draftNow && draftNow.kind === 'attachment' ? 'composer_attachment' : 'composer_draft';
+          state.statusReason = 'Draft auto-send did not submit — click Send or submit manually';
+          addLog('warn', 'Could not submit user draft automatically (paused auto-send for this draft)', false);
+          render();
+          return false;
+        }
         state.composerDraftArmed = false;
         state.queuedDraftSig = '';
         state.queuedDraftAt = 0;
@@ -4674,33 +4871,6 @@
         waitedTurnKey = '';
         clearDelayState();
         state.previousTexts = [];
-        if (sendBtn) {
-          sendBtn.click();
-          if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
-            await bgSleep(220);
-            const stillSame = !adapter.isGenerating(document) &&
-              normalizeForCompare(getEditableText(comp)) === normalizeForCompare(draftTxt);
-            if (stillSame) {
-              const r = typeof sendBtn.getBoundingClientRect === 'function' ? sendBtn.getBoundingClientRect() : null;
-              if (r && r.width > 4 && r.height > 4) {
-                await window.__reboundCdpSend({
-                  type: 'CDP_CLICK_POINT',
-                  x: r.left + r.width / 2,
-                  y: r.top + r.height / 2,
-                  showCursor: false,
-                }).catch(() => {});
-              } else {
-                if (typeof comp.focus === 'function') comp.focus();
-                await window.__reboundCdpSend({ type: 'CDP_DISPATCH_ENTER', ctrlKey: false }).catch(() => {});
-              }
-            }
-          }
-        } else if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
-          if (typeof comp.focus === 'function') comp.focus();
-          await window.__reboundCdpSend({ type: 'CDP_DISPATCH_ENTER', ctrlKey: false }).catch(() => {});
-        } else {
-          return false;
-        }
         state.status = 'awaiting_response';
         state.statusReason = trigger === 'queued'
           ? 'Sent queued draft — waiting for model response...'
@@ -4834,7 +5004,7 @@
         }
         if (state.queuedDraftSig) {
           const liveQ = inspectLiveDraft(false);
-          if (!liveQ.hasDraft || liveQ.kind !== 'text' || liveQ.signature !== state.queuedDraftSig) {
+          if (!liveQ.hasDraft || liveQ.signature !== state.queuedDraftSig) {
             state.queuedDraftSig = '';
             state.queuedDraftAt = 0;
             render();
@@ -4862,7 +5032,7 @@
         }
         if (state.queuedDraftSig) {
           const liveQ = inspectLiveDraft(false);
-          if (!liveQ.hasDraft || liveQ.kind !== 'text' || liveQ.signature !== state.queuedDraftSig) {
+          if (!liveQ.hasDraft || liveQ.signature !== state.queuedDraftSig) {
             state.queuedDraftSig = '';
             state.queuedDraftAt = 0;
             render();
@@ -4919,7 +5089,7 @@
             !hasUnclosedCodeFence(lastAttTxt) &&
             !hasOpenChecklistItems(lastAttTxt) &&
             !parseWaitDirective(lastAttTxt));
-        if (!isTerminalTurn || qDecision.action === 'wait_queued') {
+        if (!isTerminalTurn || qDecision.action === 'wait_queued' || qDecision.action === 'countdown_idle') {
           pendingSettleDueAt = 0;
           if (settleTimer) {
             clearTimeout(settleTimer);
@@ -4934,9 +5104,9 @@
             ? 'composer_queued'
             : (draftInfo.kind === 'attachment' ? 'composer_attachment' : 'composer_draft');
           const nextReason = qDecision.action === 'wait_queued'
-            ? `Queued draft ("${draftInfo.preview || 'text'}") — waiting for typing pause`
+            ? `Queued draft ("${draftInfo.preview || 'draft'}") — waiting for ${draftInfo.uploading ? 'upload' : 'typing pause'}`
             : qDecision.action === 'countdown_idle'
-              ? `Auto-sending draft in ${qDecision.remainingSec}s ("${draftInfo.preview || 'text'}")`
+              ? `Auto-sending draft in ${qDecision.remainingSec}s ("${draftInfo.preview || 'draft'}")`
               : formatDraftReason(draftInfo);
           if (state.status !== nextStatus || state.statusReason !== nextReason) {
             state.status = nextStatus;
@@ -4949,7 +5119,7 @@
               settleTimer = null;
               evaluatePage().catch(() => {});
             }, remTypingMs);
-          } else if (qDecision.action === 'countdown_idle') {
+          } else if (qDecision.action === 'countdown_idle' || draftInfo.uploading) {
             settleTimer = setTimeout(() => {
               settleTimer = null;
               evaluatePage().catch(() => {});
@@ -5300,8 +5470,8 @@
       }
       const inPostSubmitGraceSettle = Boolean(state.lastUserSubmitAt && (Date.now() - state.lastUserSubmitAt < 2200));
       const draftSettle = inspectLiveDraft(inPostSubmitGraceSettle);
-      const hasUserAttachment = Boolean(draftSettle.hasDraft && draftSettle.kind === 'attachment');
-      const hasUserDraft = Boolean(draftSettle.hasDraft && draftSettle.kind === 'text');
+      const hasUserAttachment = Boolean(draftSettle.hasDraft && draftSettle.hasAttachment);
+      const hasUserDraft = Boolean(draftSettle.hasDraft && draftSettle.hasText);
       if (!draftSettle.hasDraft) {
         state.composerDraftArmed = false;
         state.lastDraftInfo = null;
@@ -5842,16 +6012,16 @@
       state.idleDraftSince = 0;
       state.idleDraftRemainingSec = 0;
       state.idleDraftPausedSig = '';
-      const draft = getEditableText(composer);
+      const draftNow = inspectLiveDraft(false);
       if (state.queuedDraftSig) {
-        const curSig = draft ? `txt:${fnv1aHex(normalizeForCompare(draft))}` : '';
+        const curSig = draftNow.hasDraft ? draftNow.signature : '';
         if (curSig !== state.queuedDraftSig) {
           state.queuedDraftSig = '';
           state.queuedDraftAt = 0;
           render();
         }
       }
-      if (!draft) {
+      if (!draftNow.hasDraft) {
         state.composerDraftArmed = false;
       } else if (state.enabled && adapter.isGenerating(document)) {
         state.composerDraftArmed = true;
@@ -5875,13 +6045,16 @@
         // arm the draft AND queue it for automatic single-shot send as soon as the turn finishes.
         if (hasDraft) {
           state.composerDraftArmed = true;
-          if (state.enabled && submittedTxt) {
-            state.queuedDraftSig = `txt:${fnv1aHex(normalizeForCompare(submittedTxt))}`;
+          const liveDraft = inspectLiveDraft(false);
+          const qSig = (liveDraft && liveDraft.hasDraft && liveDraft.signature)
+            || (submittedTxt ? `txt:${fnv1aHex(normalizeForCompare(submittedTxt))}` : '');
+          if (state.enabled && qSig) {
+            state.queuedDraftSig = qSig;
             state.queuedDraftAt = Date.now();
             state.idleDraftSince = 0;
             state.idleDraftRemainingSec = 0;
             state.idleDraftPausedSig = '';
-            state.lastDraftInfo = inspectLiveDraft(false);
+            state.lastDraftInfo = liveDraft && liveDraft.hasDraft ? liveDraft : null;
             state.statusReason = state.status === 'awaiting_response'
               ? 'Waiting for model response... (draft queued to send next)'
               : 'Model responding... (draft queued to send next)';
@@ -5989,6 +6162,11 @@
         state.lastComposerInputAt = nowTs;
         state.lastComposerAttachAt = nowTs;
         state.dismissedDraftSig = '';
+        state.idleDraftSince = 0;
+        state.idleDraftRemainingSec = 0;
+        state.idleDraftPausedSig = '';
+        state.queuedDraftSig = '';
+        state.queuedDraftAt = 0;
       }
     };
     const onDocFileChange = ev => {
@@ -5997,6 +6175,11 @@
       if (target && target.tagName === 'INPUT' && target.type === 'file' && target.files && target.files.length > 0) {
         state.lastComposerAttachAt = Date.now();
         state.dismissedDraftSig = '';
+        state.idleDraftSince = 0;
+        state.idleDraftRemainingSec = 0;
+        state.idleDraftPausedSig = '';
+        state.queuedDraftSig = '';
+        state.queuedDraftAt = 0;
       }
     };
     document.addEventListener('input', onDocInput, true);
@@ -6232,17 +6415,20 @@
             evaluatePage().catch(() => {});
           });
           pill.append(unqBtn);
-        } else if (state.status === 'composer_draft') {
-          const sendPillBtn = document.createElement('button');
-          sendPillBtn.type = 'button';
-          sendPillBtn.className = 'send-mini';
-          sendPillBtn.textContent = 'Send';
-          sendPillBtn.title = 'Send your current draft now and resume Auto-Continue';
-          sendPillBtn.addEventListener('click', ev => {
-            ev.stopPropagation();
-            sendExistingUserDraft('pill').catch(() => {});
-          });
-          pill.append(sendPillBtn);
+        } else if (state.status === 'composer_draft' || state.status === 'composer_attachment') {
+          const isUploading = Boolean(state.lastDraftInfo && state.lastDraftInfo.uploading);
+          if (!isUploading) {
+            const sendPillBtn = document.createElement('button');
+            sendPillBtn.type = 'button';
+            sendPillBtn.className = 'send-mini';
+            sendPillBtn.textContent = 'Send';
+            sendPillBtn.title = 'Send your current draft now and resume Auto-Continue';
+            sendPillBtn.addEventListener('click', ev => {
+              ev.stopPropagation();
+              sendExistingUserDraft('pill').catch(() => {});
+            });
+            pill.append(sendPillBtn);
+          }
           if (Number(state.idleDraftRemainingSec || 0) > 0 && state.lastDraftInfo && state.lastDraftInfo.signature) {
             const cancelCdBtn = document.createElement('button');
             cancelCdBtn.type = 'button';
@@ -6426,10 +6612,24 @@
       });
       const autoDraftTxt = document.createElement('span');
       autoDraftTxt.className = 'muted';
-      autoDraftTxt.textContent = `Auto-send idle draft after ${state.idleDraftDelaySec || 10}s pause`;
-      autoDraftLbl.title = 'When enabled (default), an idle draft in the composer auto-sends alone after the countdown once typing stops (cancellable via Cancel / Keep draft). Pressing Enter while streaming queues it for immediate send on turn end.';
+      autoDraftTxt.textContent = 'Auto-send idle draft (s)';
+      autoDraftLbl.title = 'When enabled (default), an idle draft (text and/or attachment) in the composer auto-sends alone after the configured pause once typing stops (cancellable via Cancel / Keep draft). Pressing Enter while streaming queues it for immediate send on turn end.';
       autoDraftLbl.append(autoDraftCb, autoDraftTxt);
-      autoDraftRow.append(autoDraftLbl);
+      const autoDraftDelayInp = Object.assign(document.createElement('input'), {
+        type: 'number',
+        min: '3',
+        max: '120',
+        value: String(state.idleDraftDelaySec || DEFAULT_CONFIG.idleDraftDelaySec),
+        title: 'Seconds of typing pause before auto-sending an idle draft (3-120s)',
+      });
+      autoDraftDelayInp.addEventListener('change', () => {
+        const v = Math.max(3, Math.min(120, parseInt(autoDraftDelayInp.value, 10) || DEFAULT_CONFIG.idleDraftDelaySec));
+        state.idleDraftDelaySec = v;
+        autoDraftDelayInp.value = String(v);
+        try { localStorage.setItem('rebound_ac_idle_draft_delay_v1', String(v)); } catch { /* ignore */ }
+        render();
+      });
+      autoDraftRow.append(autoDraftLbl, autoDraftDelayInp);
       ctrl.append(autoDraftRow);
 
       const statusLine = document.createElement('div');
@@ -6473,13 +6673,13 @@
         drTxt.className = 'muted';
         const dInfo = state.lastDraftInfo;
         drTxt.textContent = dInfo && dInfo.hasDraft
-          ? (dInfo.kind === 'attachment'
-            ? `Draft lock: ${dInfo.source}${dInfo.preview ? ` (${dInfo.preview})` : ''}`
-            : (state.idleDraftRemainingSec > 0
-              ? `Auto-send in ${state.idleDraftRemainingSec}s: "${dInfo.preview || 'text'}"`
-              : `Draft lock: "${dInfo.preview || 'text'}"`))
+          ? (state.idleDraftRemainingSec > 0
+            ? `Auto-send in ${state.idleDraftRemainingSec}s: "${dInfo.preview || 'draft'}"`
+            : (dInfo.kind === 'attachment'
+              ? `Draft lock: ${dInfo.source}${dInfo.preview ? ` (${dInfo.preview})` : ''}`
+              : `Draft lock: "${dInfo.preview || 'draft'}"`))
           : 'Draft lock active';
-        const bSendDraft = dInfo && dInfo.kind === 'text' ? Object.assign(document.createElement('button'), {
+        const bSendDraft = (dInfo && dInfo.hasDraft && !dInfo.uploading) ? Object.assign(document.createElement('button'), {
           type: 'button',
           className: 'btn primary sm',
           textContent: 'Send draft',
@@ -6490,7 +6690,7 @@
             sendExistingUserDraft('drawer').catch(() => {});
           });
         }
-        const bKeepDraft = (dInfo && dInfo.kind === 'text' && state.idleDraftRemainingSec > 0) ? Object.assign(document.createElement('button'), {
+        const bKeepDraft = (dInfo && dInfo.hasDraft && state.idleDraftRemainingSec > 0) ? Object.assign(document.createElement('button'), {
           type: 'button',
           className: 'btn sm',
           textContent: 'Keep draft',
