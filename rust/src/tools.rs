@@ -594,6 +594,7 @@ pub const PURE_READ_TOOLS: &[&str] = &[
     "check_access_request",
 ];
 
+#[cfg(test)]
 pub const SIDE_EFFECT_TOOLS: &[&str] = &[
     "batch",
     "write_file",

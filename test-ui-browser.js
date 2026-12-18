@@ -1867,7 +1867,13 @@ function killProc(p) {
     const projReloadRes = await cdp.evalJson(`(async () => {
       const wait = ms => new Promise(r => setTimeout(r, ms));
       document.querySelector('[data-onglet="lancer"]')?.click();
-      await wait(120);
+      // Wait for the real post-reload state (cards + persisted group headers) instead of a fixed delay:
+      // the list is re-rendered asynchronously after the tab switch and was read empty under load.
+      for (let i = 0; i < 100; i++) {
+        if (document.querySelectorAll('#liste-permanentes .perm-card').length >= 3 &&
+            document.querySelectorAll('#liste-permanentes .perm-group-header').length >= 2) break;
+        await wait(50);
+      }
       const list = document.querySelector('#liste-permanentes');
       const names = [...document.querySelectorAll('#liste-permanentes .perm-card .perm-card-nom')].map(el => el.textContent.trim());
       const tri = document.querySelector('#tri-projets')?.value;
