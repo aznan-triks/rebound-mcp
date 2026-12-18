@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.47.2';
+  const AUTOCONTINUE_VERSION = '3.47.3';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -3443,6 +3443,9 @@
         'button[aria-label*="Microphone" i]',
         'button[aria-label*="Use microphone" i]',
         'button[aria-label*="Voice" i]',
+        'button[aria-label*="Dictat" i]',
+        'button[aria-label*="Dict\u00e9e" i]',
+        'button[title*="Dictat" i]',
         'button[aria-label*="Micro" i]',
         'button[aria-label*="Gemini Live" i]',
         'button[data-test-id*="speech" i]',
@@ -3519,10 +3522,10 @@
           (typeof this.hasComposerAttachment === 'function' && this.hasComposerAttachment(root))
         );
         if (hasContent) {
-          const nonSendRe = /\b(mic|microphone|voice|dictat|speech|live|audio|upload|attach|input menu|tools|model|selected model|canvas|research|deep|expand|collapse|fullscreen|maximize|minimize|resize|remove|delete|close|cancel|clear|copy|edit|menu|settings|options|ajouter|importer|joindre|micro|voix|agrandir|reduire|supprimer|retirer|fermer|annuler|copier|modifier|modele|outils)\b/i;
+          const nonSendRe = /\b(mic|microphone|voice|dictat\w*|dictee|speech|live|audio|upload|attach|input menu|tools|model|selected model|canvas|research|deep|expand|collapse|fullscreen|maximize|minimize|resize|remove|delete|close|cancel|clear|copy|edit|menu|settings|options|ajouter|importer|joindre|micro|voix|agrandir|reduire|supprimer|retirer|fermer|annuler|copier|modifier|modele|outils)\b/i;
           const zoneBtns = [...composerZone.querySelectorAll('button:not([disabled])')].filter(b => {
             if (!isValidSendBtn(b)) return false;
-            if (b.getAttribute && (b.getAttribute('aria-haspopup') || b.getAttribute('aria-expanded') !== null)) return false;
+            if (b.getAttribute && (b.getAttribute('aria-haspopup') || b.getAttribute('aria-expanded') !== null || b.getAttribute('aria-pressed') !== null)) return false;
             const meta = `${(b.getAttribute && b.getAttribute('aria-label')) || ''} ${(b.getAttribute && b.getAttribute('title')) || ''} ${(b.getAttribute && b.getAttribute('data-testid')) || ''} ${(b.getAttribute && b.getAttribute('data-test-id')) || ''} ${cleanButtonLabel(b)}`;
             const ascii = meta.normalize ? meta.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : meta;
             if (nonSendRe.test(ascii)) return false;
@@ -3636,9 +3639,11 @@
       }
       const initialUserCount = typeof this.findUserTurns === 'function' ? this.findUserTurns(root).length : 0;
       const initialModelCount = typeof this.findModelTurns === 'function' ? this.findModelTurns(root).length : 0;
+      const existingMatchesTarget = Boolean(existing && normalizeForCompare(existing) === normalizeForCompare(text));
+      let textConfirmedInComposer = existingMatchesTarget;
       const didSubmitTakeEffect = () => {
         if (this.isGenerating(root)) return true;
-        if (!getEditableText(composer)) return true;
+        if (textConfirmedInComposer && !getEditableText(composer)) return true;
         if (typeof this.findUserTurns === 'function' && this.findUserTurns(root).length > initialUserCount) return true;
         if (typeof this.findModelTurns === 'function' && this.findModelTurns(root).length > initialModelCount) return true;
         if (hasAttachNow && typeof this.hasComposerAttachment === 'function' && !this.hasComposerAttachment(root)) return true;
@@ -3682,18 +3687,18 @@
               sel.addRange(range);
             }
           };
-          // Clear composer ONLY via editor-native deletion (trusted CDP Ctrl+A + Backspace, then execCommand).
-          // NEVER call composer.replaceChildren() before CDP_INSERT_TEXT: on React/Lexical editors,
-          // wiping DOM nodes behind the editor's back leaves its internal state intact and causes
-          // Input.insertText to concatenate a duplicate copy right onto the first copy.
-          if (getEditableText(composer)) {
+          // Clear composer ONLY via editor-native deletion (trusted CDP Ctrl+A + Backspace).
+          // NEVER call composer.replaceChildren() or execCommand('delete') before CDP_INSERT_TEXT on
+          // React/Lexical editors: wiping DOM nodes behind Lexical's back leaves its internal EditorState
+          // intact and causes Input.insertText to concatenate a duplicate copy right onto the first copy.
+          for (let clearTry = 0; clearTry < 2 && getEditableText(composer); clearTry++) {
             if (typeof composer.focus === 'function') composer.focus();
             selectAllInComposer();
             await window.__reboundCdpSend({ type: 'CDP_PRESS_KEY', key: 'a', code: 'KeyA', ctrlKey: true }).catch(() => {});
             await window.__reboundCdpSend({ type: 'CDP_PRESS_KEY', key: 'Backspace', code: 'Backspace' }).catch(() => {});
-            await bgSleep(60);
+            await bgSleep(65);
           }
-          if (getEditableText(composer)) {
+          if (!isReactLexicalComposer && getEditableText(composer)) {
             try {
               if (typeof document.execCommand === 'function') {
                 selectAllInComposer();
@@ -3705,34 +3710,48 @@
           }
           if (!getEditableText(composer)) {
             await window.__reboundCdpSend({ type: 'CDP_INSERT_TEXT', text });
-            for (let w = 0; w < 6; w++) {
-              await bgSleep(30);
-              if (normalizeForCompare(getEditableText(composer)) === normalizeForCompare(text)) break;
+            for (let w = 0; w < 8; w++) {
+              await bgSleep(35);
+              const cur = getEditableText(composer);
+              if (cur) textConfirmedInComposer = true;
+              if (normalizeForCompare(cur) === normalizeForCompare(text)) break;
             }
           }
         } catch {
           // ignore CDP insert error and verify final DOM value below
         }
       };
-      // On React/Lexical composers (e.g. Google Pro AI / Base UI), prefer a single trusted CDP_INSERT_TEXT
-      // directly instead of setEditableValue() (which runs execCommand + replaceChildren() and can cause
-      // Lexical to double/triple the prompt when reconciling internal state with DOM mutations).
-      if (isReactLexicalComposer && typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+      // If the composer already holds the exact target prompt, reuse it without clearing/reinserting
+      // (avoids Lexical state-reconciliation duplicates when retrying submission).
+      if (existingMatchesTarget) {
+        cdpInsertAttempted = true;
+      } else if (isReactLexicalComposer && typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+        // On React/Lexical composers (e.g. Google Pro AI / Base UI), prefer a single trusted CDP_INSERT_TEXT
+        // directly instead of setEditableValue() (which runs execCommand + replaceChildren() and can cause
+        // Lexical to double/triple the prompt when reconciling internal state with DOM mutations).
         await cdpInsertFresh();
+        if (getEditableText(composer)) textConfirmedInComposer = true;
         if (!didSubmitTakeEffect() && !getEditableText(composer)) {
           if (!setEditableValue(composer, text)) {
             return { ok: false, reason: 'Failed to write prompt into composer' };
           }
+          if (getEditableText(composer)) textConfirmedInComposer = true;
         }
       } else {
         if (!setEditableValue(composer, text)) {
           return { ok: false, reason: 'Failed to write prompt into composer' };
         }
+        if (getEditableText(composer)) textConfirmedInComposer = true;
         if (normalizeForCompare(getEditableText(composer)) !== normalizeForCompare(text)) {
           await cdpInsertFresh();
+          if (getEditableText(composer)) textConfirmedInComposer = true;
         }
       }
       const actualBeforeWait = getEditableText(composer);
+      if (actualBeforeWait) textConfirmedInComposer = true;
+      if (!didSubmitTakeEffect() && !actualBeforeWait) {
+        return { ok: false, reason: 'Composer remained empty after prompt insert' };
+      }
       if (!didSubmitTakeEffect() && actualBeforeWait && normalizeForCompare(actualBeforeWait) !== normalizeForCompare(text)) {
         return { ok: false, reason: 'Composer text mismatch before send (aborted to prevent duplicate)' };
       }
@@ -3772,20 +3791,21 @@
       if (!allowAttachments && typeof this.hasComposerAttachment === 'function' && this.hasComposerAttachment(root)) {
         return { ok: false, hasUserAttachment: true, reason: 'User attachment present in composer' };
       }
-      const isSendConsumed = btn => Boolean(
-        btn && (!btn.isConnected || btn.disabled || btn.getAttribute('aria-disabled') === 'true' || !this.findSendButton(root))
+      const isSendExplicitlyDisabled = btn => Boolean(
+        btn && btn.isConnected && (btn.disabled || btn.getAttribute('aria-disabled') === 'true')
       );
       if (sendBtn) {
         sendBtn.click();
-        const confirmEnd = Date.now() + (hasAttachNow ? 2600 : 1600);
+        const confirmEnd = Date.now() + (hasAttachNow ? 2600 : 1200);
         while (Date.now() < confirmEnd) {
           await bgSleep(45);
           if (didSubmitTakeEffect()) {
             return { ok: true };
           }
         }
-        // If Gemini consumed/disabled the Send button after click, wait a grace window and NEVER fire duplicate Enter/CDP sends.
-        if (isSendConsumed(sendBtn)) {
+        // If Gemini explicitly disabled the Send button after click (request in flight), wait a grace window
+        // and NEVER fire duplicate clicks/Enter while it stays disabled.
+        if (isSendExplicitlyDisabled(sendBtn)) {
           const graceEnd = Date.now() + 1800;
           while (Date.now() < graceEnd) {
             await bgSleep(60);
@@ -3793,8 +3813,31 @@
               return { ok: true };
             }
           }
-          if (isSendConsumed(sendBtn)) {
+          if (isSendExplicitlyDisabled(sendBtn)) {
             return { ok: true, pending: true };
+          }
+        }
+        // Fallback 0: trusted CDP pointer click on the Send button (handles React/Base UI handlers ignoring synthetic .click()).
+        if (!didSubmitTakeEffect() && !this.isGenerating(root) && typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+          const freshSendBtn = this.findSendButton(root);
+          const r = freshSendBtn && typeof freshSendBtn.getBoundingClientRect === 'function' ? freshSendBtn.getBoundingClientRect() : null;
+          if (r && r.width > 4 && r.height > 4) {
+            await window.__reboundCdpSend({
+              type: 'CDP_CLICK_POINT',
+              x: r.left + r.width / 2,
+              y: r.top + r.height / 2,
+              showCursor: false,
+            }).catch(() => {});
+            const cdpClickEnd = Date.now() + (hasAttachNow ? 2000 : 1200);
+            while (Date.now() < cdpClickEnd) {
+              await bgSleep(45);
+              if (didSubmitTakeEffect()) {
+                return { ok: true };
+              }
+            }
+            if (isSendExplicitlyDisabled(freshSendBtn)) {
+              return { ok: true, pending: true };
+            }
           }
         }
       }
@@ -3817,7 +3860,7 @@
           return { ok: true };
         }
       }
-      if (sendBtn && isSendConsumed(sendBtn)) {
+      if (sendBtn && isSendExplicitlyDisabled(sendBtn)) {
         return { ok: true, pending: true };
       }
       // Fallback 2: trusted CDP Input.dispatchKeyEvent(Enter) — works even in background tabs without stealing focus.

@@ -4772,7 +4772,7 @@ async fn run_cdp_bridge_loop(
                                                 "sessionId": ev_sid,
                                                 "method": "Input.dispatchKeyEvent",
                                                 "params": {
-                                                    "type": "rawKeyDown",
+                                                    "type": if has_mod { "rawKeyDown" } else { "keyDown" },
                                                     "key": "Enter",
                                                     "code": "Enter",
                                                     "windowsVirtualKeyCode": 13,

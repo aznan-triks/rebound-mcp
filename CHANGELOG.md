@@ -3,6 +3,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.47.3] - 2026-12-18 — Gemini Base UI Auto-Continue Send/Anti-Duplicate Fix, Animated Modal Exits & Tab Slide Transitions
+
+### Fixed
+
+**Plain** :
+- **Gemini Web (AI Pro) Auto-Continue sends cleanly without duplicating**: it no longer misclicks the Dictate button, submits reliably with a real click or Enter keypress, and stops pasting the same prompt twice.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`: bumped `AUTOCONTINUE_VERSION` to `3.47.3`; excluded `Dictate` / French dictation (`dictat\w*|dictee`) and toggle buttons (`aria-pressed !== null`) from `findSendButton()` and added `Dictate` to `micSelectors` in `getComposerSendState()`; hardened `submitPrompt()` to reuse an exact matching prompt already in the composer without re-inserting, skip `execCommand('delete')` on React/Lexical composers, require `textConfirmedInComposer` before treating an empty composer as submitted, replace loose `isSendConsumed()` with explicit disabled checks, and add a trusted `CDP_CLICK_POINT` fallback on `Send`.
+- `rust/src/aistudio.rs`: switched unmodified `CDP_DISPATCH_ENTER` from `rawKeyDown` to `keyDown` so Chromium dispatches `\r` properly to React/Lexical editors.
+- `test-aistudio-bridge.js` (#83) & `regressions.json`: regression coverage for Base UI `Dictate` exclusion, exact-prompt reuse, `CDP_CLICK_POINT` fallback, zero `execCommand('delete')` on Lexical, and empty-composer false-positive guard.
+
+### Changed
+
+**Plain** :
+- **Dialogs now fade out instead of vanishing**: closing the guide, doctor, changelog, shortcuts, palette, rename, delete, factory-reset and recording dialogs plays a short, bounce-free exit, matching their existing entrance.
+- **Tabs slide when you click them**: clicking between Projects, Studio, Integrate and Settings slides and fades the panel in tab order; keyboard shortcuts and auto-switches stay instant, and Reduced Motion disables it.
+- **Smoother file-tree search sweep**: the scan line shown while an agent searches the tree no longer repaints on every frame.
+
+**Technical** :
+- `interface/app.css`: replaced the `modal-fond-in` / `modal-carte-in` keyframes on `.film-modal-fond` / `.film-modal` with opacity/transform transitions using `@starting-style` and `transition-behavior: allow-discrete` (entry unchanged, exit 0.12–0.14 s with `--ease-standard`); added `:root.vt-onglet` View Transition rules (`view-transition-name: panneau`, static root, `vt-onglet-sortie` / `vt-onglet-entree` driven by `--vt-dir`); `flux-bar-bg` now animates `transform: translateX` (`.pane-arbre` already clips with `overflow: hidden` + `contain: paint`).
+- `interface/app.js`: added `ouvrirOngletAnime` wrapping `document.startViewTransition` for `[data-onglet]` / `[data-aller]` clicks only, falling back to the synchronous `ouvrirOnglet` without the API, with `ANIME` off, on a hidden document, or when the target tab is unchanged; skipped-transition rejections are swallowed, callback failures are logged.
+
 ## [3.47.2] - 2026-12-18 — Per-Session Plan Ownership & Parallel Session Isolation
 
 ### Fixed

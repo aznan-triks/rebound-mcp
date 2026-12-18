@@ -1318,10 +1318,15 @@ function killProc(p) {
       document.querySelector('[data-onglet="reglages"]')?.click();
       await new Promise(r => setTimeout(r, 120));
       document.querySelector('#btn-nav-guide')?.click();
-      await new Promise(r => setTimeout(r, 250));
       const modal = document.querySelector('#modal-guide');
+      const opDeadline = Date.now() + 900;
+      let opacity = 0;
+      while (Date.now() < opDeadline) {
+        await new Promise(r => setTimeout(r, 40));
+        opacity = modal ? Number(getComputedStyle(modal).opacity) : 0;
+        if (modal?.hidden === false && opacity >= 0.99) break;
+      }
       const opened = modal?.hidden === false;
-      const opacity = modal ? Number(getComputedStyle(modal).opacity) : 0;
       document.querySelector('[data-guide-step="2"]')?.click();
       await new Promise(r => setTimeout(r, 120));
       // Cloudflare Quick Tunnel guidance panel
