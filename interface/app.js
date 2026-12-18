@@ -1836,8 +1836,29 @@ function ouvrirOnglet(nom, memoriserChoix = true) {
     if (!multiSseSource && typeof sonderMultiMaintenant === 'function') sonderMultiMaintenant();
   }
 }
-for (const b of document.querySelectorAll('[data-onglet]')) b.addEventListener('click', () => ouvrirOnglet(b.dataset.onglet));
-for (const b of document.querySelectorAll('[data-aller]')) b.addEventListener('click', () => ouvrirOnglet(b.dataset.aller));
+// Click-driven tab switch: panels slide + fade through View Transitions. Everything else (shortcuts, restores,
+// programmatic calls) keeps the synchronous ouvrirOnglet. Falls back to it without the API, with animations off
+// or on a hidden document; the transition callback runs one frame later, which is why only user clicks use it.
+function ouvrirOngletAnime(nom) {
+  const cible = nom === 'seance' ? 'studio' : nom === 'credits' ? 'reglages' : nom;
+  const de = ORDRE_ONGLETS.indexOf(ongletActuel);
+  const vers = ORDRE_ONGLETS.indexOf(cible);
+  if (!ANIME || typeof document.startViewTransition !== 'function' || document.hidden || de < 0 || vers < 0 || de === vers) {
+    ouvrirOnglet(nom);
+    return;
+  }
+  const racine = document.documentElement;
+  racine.style.setProperty('--vt-dir', vers > de ? 1 : -1);
+  racine.classList.add('vt-onglet');
+  const vt = document.startViewTransition(() => ouvrirOnglet(nom));
+  // `ready` and `finished` reject when the transition is skipped (a newer click, a hidden document): the tab switch
+  // still ran. Only a real failure of the switch itself (`updateCallbackDone`) is reported.
+  vt.ready.catch(() => {});
+  vt.updateCallbackDone.catch(e => console.error(e));
+  vt.finished.catch(() => {}).finally(() => racine.classList.remove('vt-onglet'));
+}
+for (const b of document.querySelectorAll('[data-onglet]')) b.addEventListener('click', () => ouvrirOngletAnime(b.dataset.onglet));
+for (const b of document.querySelectorAll('[data-aller]')) b.addEventListener('click', () => ouvrirOngletAnime(b.dataset.aller));
 
 function pleinEcran(oui) { document.body.classList.toggle('plein', oui); }
 addEventListener('keydown', e => {

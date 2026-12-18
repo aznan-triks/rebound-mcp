@@ -4479,6 +4479,198 @@ function freePort() {
         JSON.stringify({ scopedSec: { sid: scopedSec.matchedSessionId, jobs: scopedSec.runningJobs, calls: scopedSec.activeCalls, acc: scopedSec.pendingAccessCount }, planRelevantSec, decSec, promptSec, scopedTv: { sid: scopedTv.matchedSessionId, jobs: scopedTv.runningJobs }, decTv, legacyRelevant, reloadRelevant })
       );
     }
+
+    // 83. Gemini React/Base UI Dictate exclusion, reuse-exact-prompt without Lexical re-insert, CDP_CLICK_POINT send fallback & empty-composer guard (v3.47.3)
+    {
+      const gem83 = AC.getAdapterForHost('gemini.google.com');
+      let test83Ok = false;
+      let test83Info = {};
+      const prevDoc83 = global.document;
+      const prevWin83 = global.window;
+      const prevInputEv83 = global.InputEvent;
+      try {
+        if (typeof global.InputEvent === 'undefined') {
+          global.InputEvent = class InputEvent { constructor(t, o) { this.type = t; Object.assign(this, o || {}); } };
+        }
+        const svgStub83 = { tagName: 'SVG' };
+        const mkNode83 = (tag, opts = {}) => {
+          const attrs = Object.assign({}, opts.attrs || {});
+          const n = {
+            tagName: String(tag || 'DIV').toUpperCase(),
+            isConnected: true,
+            disabled: Boolean(opts.disabled),
+            isContentEditable: Boolean(opts.isContentEditable),
+            get textContent() { return opts.getText ? opts.getText() : (opts.text || ''); },
+            get innerText() { return opts.getText ? opts.getText() : (opts.text || ''); },
+            className: opts.className || '',
+            classList: { contains: c => (opts.classes || []).includes(c) },
+            parentElement: opts.parent || null,
+            nextElementSibling: null,
+            previousElementSibling: null,
+            getAttribute: k => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+            hasAttribute: k => Object.prototype.hasOwnProperty.call(attrs, k),
+            getBoundingClientRect: () => ({
+              left: opts.left || 0,
+              top: opts.top || 0,
+              right: (opts.left || 0) + (opts.w || 36),
+              bottom: (opts.top || 0) + (opts.h || 36),
+              width: opts.w || 36,
+              height: opts.h || 36,
+            }),
+            getClientRects: () => [{}],
+            closest: sel => {
+              let cur = n;
+              while (cur) {
+                if (cur._matches && cur._matches(sel)) return cur;
+                cur = cur.parentElement;
+              }
+              return null;
+            },
+            contains: child => {
+              let cur = child;
+              while (cur) {
+                if (cur === n) return true;
+                cur = cur.parentElement;
+              }
+              return false;
+            },
+            focus: () => { global.document.activeElement = n; },
+            click: () => { if (opts.onClick) opts.onClick(); },
+            replaceChildren: () => {},
+            appendChild: () => {},
+            dispatchEvent: () => true,
+            cloneNode: () => ({ textContent: n.textContent, querySelectorAll: () => [] }),
+            querySelector: sel => (opts.qs ? opts.qs(sel) : null),
+            querySelectorAll: sel => (opts.qsa ? opts.qsa(sel) : []),
+            _matches: opts.matches || (() => false),
+          };
+          return n;
+        };
+
+        // (a) Dictate toggle button at far right must NEVER be chosen as Send, and sendState must report 'mic_only'
+        const prompt83 = 'Continue (relance auto #1) : termine les etapes restantes.';
+        let compText83 = prompt83;
+        let showRealSend83 = false;
+        let cdpEvents83 = [];
+        let execDeleteCalls83 = 0;
+
+        const dictateBtn83 = mkNode83('button', {
+          left: 1038, top: 950, w: 32, h: 32,
+          text: '',
+          attrs: { 'aria-label': 'Dictate', 'aria-pressed': 'false' },
+          qs: sel => (sel.includes('svg') ? svgStub83 : null),
+        });
+        const realSendBtn83 = mkNode83('button', {
+          left: 1038, top: 950, w: 36, h: 36,
+          text: '',
+          attrs: {},
+          qs: sel => (sel.includes('svg') ? svgStub83 : null),
+          // Synthetic .click() ignored by Base UI; only CDP_CLICK_POINT submits!
+          onClick: () => {},
+        });
+        const zone83 = mkNode83('div', {
+          h: 90,
+          matches: sel => sel.includes('.input-area'),
+          qsa: sel => {
+            if (sel.includes('Dictat')) return showRealSend83 ? [] : [dictateBtn83];
+            if (sel.includes('button:not([disabled])')) return showRealSend83 ? [realSendBtn83] : [dictateBtn83];
+            return [];
+          },
+        });
+        const comp83 = mkNode83('div', {
+          isContentEditable: true,
+          getText: () => compText83,
+          attrs: { contenteditable: 'true', role: 'textbox', 'aria-label': 'Ask Gemini', 'data-lexical-editor': 'true' },
+          parent: zone83,
+        });
+        global.document = {
+          hidden: false,
+          activeElement: null,
+          execCommand: cmd => {
+            if (cmd === 'delete') execDeleteCalls83 += 1;
+            return false;
+          },
+          createElement: () => ({ appendChild: () => {}, textContent: '' }),
+          createRange: () => ({ selectNodeContents: () => {} }),
+          querySelectorAll: sel => {
+            if (sel.includes('contenteditable') || sel.includes('Ask')) return [comp83];
+            return [];
+          },
+        };
+        global.window = {
+          innerWidth: 1232,
+          innerHeight: 1055,
+          getSelection: () => ({ removeAllRanges: () => {}, addRange: () => {} }),
+          __reboundCdpSend: async msg => {
+            cdpEvents83.push(msg.type);
+            if (msg.type === 'CDP_CLICK_POINT' && showRealSend83 && msg.x >= 1038) {
+              compText83 = '';
+            }
+            return { ok: true };
+          },
+        };
+
+        const dictateNotSend83 = gem83.findSendButton(global.document) === null;
+        const dictateSendState83 = gem83.getComposerSendState(global.document);
+
+        // (b) Existing exact prompt in composer: must reuse without re-inserting and submit via CDP_CLICK_POINT
+        showRealSend83 = true;
+        const reuseRes83 = await gem83.submitPrompt(global.document, prompt83, {
+          allowNonEmpty: true,
+          allowStaleOnly: true,
+        });
+        const reusedWithoutReinsert83 = !cdpEvents83.includes('CDP_INSERT_TEXT') && !cdpEvents83.includes('CDP_PRESS_KEY');
+        const submittedViaCdpClick83 = Boolean(reuseRes83 && reuseRes83.ok && compText83 === '' && cdpEvents83.includes('CDP_CLICK_POINT'));
+
+        // (c) Stale Lexical text that fails to clear via CDP Ctrl+A+Backspace: must NOT call execCommand('delete') or double-paste
+        cdpEvents83 = [];
+        execDeleteCalls83 = 0;
+        compText83 = 'Continue (relance auto #1) : ancien texte stale.';
+        const staleAbortRes83 = await gem83.submitPrompt(global.document, 'Continue (relance auto #2) : nouveau texte.', {
+          allowNonEmpty: true,
+          allowStaleOnly: true,
+        });
+        const noExecDeleteOnLexical83 = execDeleteCalls83 === 0 && !cdpEvents83.includes('CDP_INSERT_TEXT') && staleAbortRes83 && staleAbortRes83.ok === false;
+
+        // (d) Empty composer where CDP_INSERT_TEXT + setEditableValue fail to populate DOM: must NOT falsely return ok:true
+        cdpEvents83 = [];
+        compText83 = '';
+        const emptyFailRes83 = await gem83.submitPrompt(global.document, 'Continue (relance auto #3) : vide.', {
+          allowNonEmpty: true,
+          allowStaleOnly: true,
+        });
+        const emptyGuardOk83 = Boolean(emptyFailRes83 && emptyFailRes83.ok === false);
+
+        test83Info = {
+          dictateNotSend83,
+          dictateSendState83,
+          reusedWithoutReinsert83,
+          submittedViaCdpClick83,
+          noExecDeleteOnLexical83,
+          emptyGuardOk83,
+          reuseRes83,
+          staleAbortRes83,
+          emptyFailRes83,
+        };
+        test83Ok = Boolean(
+          dictateNotSend83 &&
+          dictateSendState83 === 'mic_only' &&
+          reusedWithoutReinsert83 &&
+          submittedViaCdpClick83 &&
+          noExecDeleteOnLexical83 &&
+          emptyGuardOk83
+        );
+      } finally {
+        if (prevDoc83 === undefined) delete global.document; else global.document = prevDoc83;
+        if (prevWin83 === undefined) delete global.window; else global.window = prevWin83;
+        if (prevInputEv83 === undefined) delete global.InputEvent; else global.InputEvent = prevInputEv83;
+      }
+      ok(
+        'Gemini React/Base UI (v3.47.3): ignores Dictate toggle as Send (mic_only), reuses exact composer prompt without Lexical re-insert, submits via CDP_CLICK_POINT fallback, avoids execCommand(delete) on Lexical, and guards empty-composer false-positive submit',
+        test83Ok,
+        JSON.stringify(test83Info)
+      );
+    }
   }
 
   console.log(results.join('\n'));
