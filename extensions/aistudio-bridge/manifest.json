@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "rebound-mcp for AI Studio, Gemini Web & Claude",
-  "version": "3.47.0",
+  "version": "3.47.1",
   "description": "Connect Google AI Studio, Gemini Web, and Claude.ai to local rebound-mcp folders (Full Auto, Auto-Continue, live quota tracking).",
   "permissions": [
     "storage",

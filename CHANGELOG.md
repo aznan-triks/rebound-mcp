@@ -3,6 +3,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.47.1] - 2026-12-18 — CSS Easing Tokens, Zero-Warning Rust Build & E2E Stability
+
+### Changed
+
+**Plain** :
+- **Unified Studio animation curves into reusable CSS tokens**: consolidated 40 hard-coded animation easing curves into shared theme tokens and removed an unused legacy keyframe animation, keeping visuals identical while simplifying maintenance.
+
+**Technical** :
+- `interface/app.css`: defined `--ease-expo` (`cubic-bezier(0.16, 1, 0.3, 1)`) and `--ease-standard` (`cubic-bezier(0.4, 0, 0.2, 1)`) alongside `--ease-out`, replaced 40 hard-coded `cubic-bezier(...)` literals with their matching tokens, and removed unused `@keyframes fond`.
+
+### Fixed
+
+**Plain** :
+- **Cleaned up Rust release compiler warning & stabilized browser Projects reload test**: silenced a `dead_code` warning on a test-only constant and eliminated a timing race in the browser UI test suite after page reloads.
+
+**Technical** :
+- `rust/src/tools.rs`: gated `SIDE_EFFECT_TOOLS` behind `#[cfg(test)]` (referenced exclusively by `rust/src/aistudio/tests.rs`).
+- `test-ui-browser.js`: replaced the fixed 120 ms post-reload delay in scenario `6c` with a real DOM state poll waiting for rendered project cards and persisted group headers.
+
 ## [3.47.0] - 2026-12-18 — Unified Draft/Attachment Engine & Configurable Agent Inactivity Indicator/Alerts
 
 ### Added
