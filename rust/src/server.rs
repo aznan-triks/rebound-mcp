@@ -292,13 +292,18 @@ impl AppState {
             .unwrap()
             .list_snapshots()
             .into_iter()
+            .filter(|j| session_filter.is_empty() || j.session_id == session_filter)
             .map(|j| {
-                json!({
+                let mut v = json!({
                     "id": j.id,
                     "command": j.command,
                     "status": j.status,
                     "startedAt": j.started_at,
-                })
+                });
+                if !j.session_id.is_empty() {
+                    v["sessionId"] = json!(j.session_id);
+                }
+                v
             })
             .collect();
 

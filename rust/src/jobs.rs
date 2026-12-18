@@ -163,6 +163,8 @@ pub struct JobSnapshot {
     #[serde(rename = "exitCode")]
     pub exit_code: Option<i32>,
     pub log: String,
+    #[serde(rename = "sessionId", skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
 }
 
 #[derive(Debug)]
@@ -175,6 +177,7 @@ pub struct JobEntry {
     pub exit_code: Option<i32>,
     pub log: String,
     pub total_log_bytes: usize,
+    pub session_id: String,
     stdin_tx: Option<mpsc::UnboundedSender<StdinMsg>>,
 }
 
@@ -205,6 +208,7 @@ impl JobManager {
                     started_at: g.started_at.clone(),
                     exit_code: g.exit_code,
                     log: g.log.clone(),
+                    session_id: g.session_id.clone(),
                 }
             })
             .collect();
@@ -467,6 +471,7 @@ fn attach_child_to_manager(
     manager: &Arc<Mutex<JobManager>>,
     label: &str,
     mut child: tokio::process::Child,
+    session_id: &str,
 ) -> Arc<Mutex<JobEntry>> {
     let pid = child.id();
 
@@ -506,6 +511,7 @@ fn attach_child_to_manager(
         exit_code: None,
         log: String::new(),
         total_log_bytes: 0,
+        session_id: session_id.trim().to_string(),
         stdin_tx,
     }));
 
@@ -673,20 +679,33 @@ pub fn spawn_background_job(
     sandbox: Option<&SandboxSpec>,
     sandbox_dir: &str,
 ) -> Result<Arc<Mutex<JobEntry>>> {
+    spawn_background_job_for_session(manager, command, cwd, base_root, sandbox, sandbox_dir, "")
+}
+
+pub fn spawn_background_job_for_session(
+    manager: &Arc<Mutex<JobManager>>,
+    command: &str,
+    cwd: &Path,
+    base_root: &Path,
+    sandbox: Option<&SandboxSpec>,
+    sandbox_dir: &str,
+    session_id: &str,
+) -> Result<Arc<Mutex<JobEntry>>> {
     let mut cmd = build_shell_command(command, cwd, base_root, sandbox, sandbox_dir);
     let child = cmd
         .spawn()
         .map_err(|err| format_sandbox_spawn_error(sandbox, err))?;
-    Ok(attach_child_to_manager(manager, command, child))
+    Ok(attach_child_to_manager(manager, command, child, session_id))
 }
 
 /// Spawns a shell-free program (e.g. a declared `run_task`) managed as a background job.
-pub fn spawn_program_job(
+pub fn spawn_program_job_for_session(
     manager: &Arc<Mutex<JobManager>>,
     label: &str,
     program: &str,
     args: &[String],
     cwd: &Path,
+    session_id: &str,
 ) -> Result<Arc<Mutex<JobEntry>>> {
     let mut cmd = build_program_command(program, args);
     cmd.current_dir(cwd)
@@ -694,7 +713,7 @@ pub fn spawn_program_job(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = cmd.spawn()?;
-    Ok(attach_child_to_manager(manager, label, child))
+    Ok(attach_child_to_manager(manager, label, child, session_id))
 }
 
 async fn wait_entry_with_budget(
@@ -732,6 +751,7 @@ async fn wait_entry_with_budget(
 
 /// Runs a shell command up to `budget`. If it finishes within the budget, returns its output;
 /// otherwise keeps it running as a background job and returns a message with the job ID.
+#[cfg(test)]
 pub async fn run_command_with_budget(
     manager: &Arc<Mutex<JobManager>>,
     command: &str,
@@ -741,20 +761,34 @@ pub async fn run_command_with_budget(
     sandbox_dir: &str,
     budget: Duration,
 ) -> Result<(String, bool)> {
-    let entry = spawn_background_job(manager, command, cwd, base_root, sandbox, sandbox_dir)?;
+    run_command_with_budget_for_session(manager, command, cwd, base_root, sandbox, sandbox_dir, budget, "").await
+}
+
+pub async fn run_command_with_budget_for_session(
+    manager: &Arc<Mutex<JobManager>>,
+    command: &str,
+    cwd: &Path,
+    base_root: &Path,
+    sandbox: Option<&SandboxSpec>,
+    sandbox_dir: &str,
+    budget: Duration,
+    session_id: &str,
+) -> Result<(String, bool)> {
+    let entry = spawn_background_job_for_session(manager, command, cwd, base_root, sandbox, sandbox_dir, session_id)?;
     wait_entry_with_budget(entry, budget, "Command").await
 }
 
 /// Runs a shell-free program task up to `budget`, detaching as a background job if it takes longer.
-pub async fn run_program_with_budget(
+pub async fn run_program_with_budget_for_session(
     manager: &Arc<Mutex<JobManager>>,
     label: &str,
     program: &str,
     args: &[String],
     cwd: &Path,
     budget: Duration,
+    session_id: &str,
 ) -> Result<(String, bool)> {
-    let entry = spawn_program_job(manager, label, program, args, cwd)?;
+    let entry = spawn_program_job_for_session(manager, label, program, args, cwd, session_id)?;
     wait_entry_with_budget(entry, budget, "Task").await
 }
 

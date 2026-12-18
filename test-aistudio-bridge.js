@@ -4272,6 +4272,213 @@ function freePort() {
         JSON.stringify({ mixedInfo, mixedTypingInfo, mixedCdStart, mixedCdFire, mixedQueued, attOnlyInfo, attOnlyCdStart, uploadingInfo, uploadingHold, uploadingQHold, sendDisInfo, sendDisHold, pillAttCd, claudeHasAttInspect })
       );
     }
+
+    // 82. Per-session groundTruth isolation & stale/foreign incomplete plan guard (v3.47.2)
+    {
+      const now82 = 1_766_050_000_000;
+      const sharedServerGt = {
+        connectedServers: 1,
+        runningJobs: 2,
+        activeCalls: 1,
+        pendingAccessCount: 1,
+        pendingAccessSummary: 'task: adb-push',
+        hasPlan: true,
+        totalSteps: 5,
+        doneSteps: 2,
+        remainingSteps: 3,
+        blockedSteps: 0,
+        nextStepTitle: 'Lancer manche A1 (Compact v3)',
+        planUpdatedAtMs: now82 - 3 * 3600 * 1000,
+        planSessionId: 's-strata',
+        planSessionTitle: 'Duel Compact v3',
+        planGoal: 'Executer duel Compact v3 Strata',
+        servers: [
+          {
+            port: 9510,
+            name: 'projets',
+            folder: 'D:/dev/projets',
+            runningJobs: 2,
+            activeCalls: 1,
+            pendingAccessCount: 1,
+            pendingAccessSummary: 'task: adb-push',
+            hasPlan: true,
+            totalSteps: 5,
+            doneSteps: 2,
+            remainingSteps: 3,
+            blockedSteps: 0,
+            nextStepTitle: 'Lancer manche A1 (Compact v3)',
+            planUpdatedAtMs: now82 - 3 * 3600 * 1000,
+            planSessionId: 's-strata',
+            planSessionTitle: 'Duel Compact v3',
+            planGoal: 'Executer duel Compact v3 Strata',
+            planScopes: [
+              {
+                scope: 'default',
+                goal: 'Executer duel Compact v3 Strata',
+                sessionId: 's-strata',
+                sessionTitle: 'Duel Compact v3',
+                totalSteps: 5,
+                doneSteps: 2,
+                remainingSteps: 3,
+                blockedSteps: 0,
+                nextStepTitle: 'Lancer manche A1 (Compact v3)',
+                updatedAtMs: now82 - 3 * 3600 * 1000,
+              },
+            ],
+            sessions: [
+              {
+                id: 's-secrets',
+                title: 'Am\u00e9lioration gestionnaire de secrets',
+                autoFocus: '',
+                runningJobs: 0,
+                activeCalls: 0,
+                pendingAccessCount: 0,
+                pendingAccessSummary: '',
+              },
+              {
+                id: 's-tv',
+                title: 'CleanYourTV sur minibox',
+                autoFocus: '',
+                runningJobs: 2,
+                activeCalls: 1,
+                pendingAccessCount: 1,
+                pendingAccessSummary: 'task: adb-push',
+              },
+            ],
+            sessionTitles: ['Am\u00e9lioration gestionnaire de secrets', 'CleanYourTV sur minibox'],
+          },
+        ],
+      };
+
+      // (a) Chat A ("Amelioration du gestionnaire de secrets" - slight article drift "du") matches s-secrets
+      //     and MUST NOT inherit s-tv's runningJobs/activeCalls/pendingAccess OR s-strata's stale/foreign plan!
+      const scopedSec = AC.resolveScopedGroundTruth(sharedServerGt, {
+        projectScope: 'auto',
+        chatTitle: 'Am\u00e9lioration du gestionnaire de secrets',
+        connectorHints: '@Rebound Mcp/projets',
+        lastTurnText: 'Actions ex\u00e9cut\u00e9es et v\u00e9rifi\u00e9es.',
+      });
+      const planRelevantSec = AC.isPlanRelevantToSession(scopedSec, {
+        sessionActivitySinceMs: now82 - 120000,
+        chatTitle: 'Am\u00e9lioration du gestionnaire de secrets',
+        nowMs: now82,
+      });
+      const decSec = AC.classifyTurnState(
+        {
+          isGenerating: false,
+          chatTitle: 'Am\u00e9lioration du gestionnaire de secrets',
+          lastTurnText: 'Synchronisation effectu\u00e9e.',
+          groundTruth: scopedSec,
+        },
+        {
+          continueMode: 'cues_only',
+          sessionActivitySinceMs: now82 - 120000,
+          nowMs: now82,
+        }
+      );
+      const promptSec = AC.buildContinuationPrompt(
+        {
+          chatTitle: 'Am\u00e9lioration du gestionnaire de secrets',
+          lastTurnText: 'Synchronisation effectu\u00e9e.',
+          groundTruth: scopedSec,
+        },
+        {
+          promptPreset: 'dev',
+          sessionActivitySinceMs: now82 - 120000,
+          nowMs: now82,
+        },
+        3
+      );
+
+      // (b) Chat B ("CleanYourTV sur minibox") sees its own runningJobs=2 and waits in mcp_busy
+      const scopedTv = AC.resolveScopedGroundTruth(sharedServerGt, {
+        projectScope: 'auto',
+        chatTitle: 'CleanYourTV sur minibox',
+        connectorHints: '@Rebound Mcp/projets',
+        lastTurnText: 'Scan r\u00e9seau en cours.',
+      });
+      const decTv = AC.classifyTurnState(
+        {
+          isGenerating: false,
+          chatTitle: 'CleanYourTV sur minibox',
+          lastTurnText: 'Scan r\u00e9seau en cours.',
+          groundTruth: scopedTv,
+        },
+        {
+          continueMode: 'until_done',
+          sessionActivitySinceMs: now82 - 120000,
+          nowMs: now82,
+        }
+      );
+
+      // (c) Unowned legacy incomplete plan persisted 2h before session start MUST be ignored
+      const legacyStaleGt = {
+        connectedServers: 1,
+        scopeMatched: true,
+        matchedProject: 'projets',
+        hasPlan: true,
+        totalSteps: 5,
+        doneSteps: 2,
+        remainingSteps: 3,
+        blockedSteps: 0,
+        nextStepTitle: 'Lancer manche A1 (Compact v3)',
+        planUpdatedAtMs: now82 - 2 * 3600 * 1000,
+        planSessionId: '',
+        planSessionTitle: '',
+        planGoal: 'Duel Compact v3 Strata',
+      };
+      const legacyRelevant = AC.isPlanRelevantToSession(legacyStaleGt, {
+        sessionActivitySinceMs: now82 - 60000,
+        chatTitle: 'Am\u00e9lioration gestionnaire de secrets',
+        nowMs: now82,
+      });
+      const promptLegacy = AC.buildContinuationPrompt(
+        {
+          chatTitle: 'Am\u00e9lioration gestionnaire de secrets',
+          lastTurnText: 'Termin\u00e9.',
+          groundTruth: legacyStaleGt,
+        },
+        {
+          promptPreset: 'dev',
+          sessionActivitySinceMs: now82 - 60000,
+          nowMs: now82,
+        },
+        1
+      );
+
+      // (d) Reloaded tab with matching plan updated 5 min ago stays relevant
+      const reloadGt = Object.assign({}, legacyStaleGt, {
+        planUpdatedAtMs: now82 - 5 * 60 * 1000,
+        planSessionTitle: 'Am\u00e9lioration gestionnaire de secrets',
+      });
+      const reloadRelevant = AC.isPlanRelevantToSession(reloadGt, {
+        sessionActivitySinceMs: now82,
+        chatTitle: 'Am\u00e9lioration du gestionnaire de secrets',
+        nowMs: now82,
+      });
+
+      const test82Ok = Boolean(
+        scopedSec.scopeMatched === true &&
+        scopedSec.matchedSessionId === 's-secrets' &&
+        scopedSec.runningJobs === 0 &&
+        scopedSec.activeCalls === 0 &&
+        scopedSec.pendingAccessCount === 0 &&
+        planRelevantSec === false &&
+        decSec.state === 'done' && decSec.reason === 'completed_turn' &&
+        !promptSec.includes('Compact v3') &&
+        scopedTv.matchedSessionId === 's-tv' &&
+        scopedTv.runningJobs === 2 &&
+        decTv.state === 'mcp_busy' && decTv.action === 'wait' &&
+        legacyRelevant === false &&
+        !promptLegacy.includes('Compact v3') &&
+        reloadRelevant === true
+      );
+      ok(
+        'Per-session groundTruth isolation & stale/foreign incomplete plan guard (v3.47.2): isolates parallel session jobs/access and never leaks stale or other-session plans into Auto-Continue',
+        test82Ok,
+        JSON.stringify({ scopedSec: { sid: scopedSec.matchedSessionId, jobs: scopedSec.runningJobs, calls: scopedSec.activeCalls, acc: scopedSec.pendingAccessCount }, planRelevantSec, decSec, promptSec, scopedTv: { sid: scopedTv.matchedSessionId, jobs: scopedTv.runningJobs }, decTv, legacyRelevant, reloadRelevant })
+      );
+    }
   }
 
   console.log(results.join('\n'));
