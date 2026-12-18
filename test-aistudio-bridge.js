@@ -4098,14 +4098,14 @@ function freePort() {
       const pillIdleCd = AC.formatPillSummary({ enabled: true, status: 'composer_draft', idleDraftRemainingSec: 7, consecutiveCount: 5, maxConsecutive: 8 });
       const pillPlainDraft = AC.formatPillSummary({ enabled: true, status: 'composer_draft', idleDraftRemainingSec: 0, consecutiveCount: 5, maxConsecutive: 8 });
 
-      const test80Ok = Boolean(
+        const test80Ok = Boolean(
         AC.DEFAULT_CONFIG.autoSendIdleDraft === true &&
         qWaitGen.action === 'wait_queued' &&
         qWaitTyping.action === 'wait_queued' &&
         qSend.action === 'send_queued' &&
         qEdited.action === 'cancel_queue' && qEdited.clearQueue === true &&
         qCleared.action === 'none' && qCleared.clearQueue === true &&
-        qAttach.action === 'none' && qAttach.clearQueue === true &&
+        qAttach.action === 'cancel_queue' && qAttach.clearQueue === true &&
         idleOff.action === 'wait_draft' &&
         idleTyping.action === 'wait_draft' && idleTyping.resetIdleClock === true &&
         idleStart.action === 'countdown_idle' && idleStart.startIdleClock === true && idleStart.remainingSec === 10 &&
@@ -4127,7 +4127,149 @@ function freePort() {
       ok(
         'Idle Draft Auto-Send & Queue (v3.46.5): ON-by-default 10s pause countdown (works even with background composer focus), pill Send/Cancel, and Enter-while-streaming queue',
         test80Ok,
-        JSON.stringify({ qWaitGen, qSend, qEdited, idleTyping, idleStart, idleMid, idleFire, idlePaused, pillLiveQ, pillQueued, pillIdleCd })
+        JSON.stringify({ qWaitGen, qSend, qEdited, qAttach, idleTyping, idleStart, idleMid, idleFire, idlePaused, pillLiveQ, pillQueued, pillIdleCd })
+      );
+    }
+
+    // 81. Unified Draft Engine (v3.47.0): mixed attachment+text, attachment-only, upload gate, send-disabled gate, pill/drawer Send+Cancel parity & paste/drop clock reset
+    {
+      const acSrc81 = fs.readFileSync(path.join(EXT_DIR, 'autocontinue.js'), 'utf8');
+      const gem81 = AC.getAdapterForHost('gemini.google.com');
+      const claude81 = AC.getAdapterForHost('claude.ai');
+      const mkEl81 = (tag, opts = {}) => {
+        const attrs = Object.assign({}, opts.attrs || {});
+        const node = {
+          tagName: String(tag || 'DIV').toUpperCase(),
+          isConnected: true,
+          isContentEditable: Boolean(opts.isContentEditable),
+          disabled: Boolean(opts.disabled),
+          className: String(opts.className || ''),
+          classList: { contains: c => String(opts.className || '').split(/\s+/).includes(c) },
+          parentElement: opts.parent || null,
+          children: opts.children || [],
+          get textContent() { return typeof opts.getText === 'function' ? opts.getText() : String(opts.text || ''); },
+          get innerText() { return typeof opts.getText === 'function' ? opts.getText() : String(opts.text || ''); },
+          getAttribute: k => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+          hasAttribute: k => Object.prototype.hasOwnProperty.call(attrs, k),
+          getBoundingClientRect: () => opts.rect || { left: 100, top: 600, width: 420, height: 120, right: 520, bottom: 720 },
+          closest: sel => {
+            let cur = node;
+            while (cur) {
+              if (cur._matchSel && cur._matchSel(sel)) return cur;
+              cur = cur.parentElement;
+            }
+            return null;
+          },
+          contains: other => {
+            let cur = other;
+            while (cur) {
+              if (cur === node) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          },
+          querySelector: sel => (opts.qsa ? (opts.qsa(sel)[0] || null) : null),
+          querySelectorAll: sel => (opts.qsa ? opts.qsa(sel) : []),
+          cloneNode: () => ({
+            textContent: typeof opts.getText === 'function' ? opts.getText() : String(opts.text || ''),
+            querySelectorAll: () => [],
+          }),
+          _matchSel: opts.matchSel || null,
+        };
+        return node;
+      };
+
+      // Reproduce exact Zebi Wouldik bug: 2 staged images (Remove attachment x2) + typed text + active blue Send button
+      const remBtn1 = mkEl81('button', { attrs: { 'aria-label': 'Remove attachment' }, rect: { left: 526, top: 563, width: 20, height: 20, right: 546, bottom: 583 } });
+      const remBtn2 = mkEl81('button', { attrs: { 'aria-label': 'Remove attachment' }, rect: { left: 646, top: 563, width: 20, height: 20, right: 666, bottom: 583 } });
+      const sendBtn81 = mkEl81('button', { attrs: { 'aria-label': 'Send message' }, rect: { left: 1042, top: 773, width: 32, height: 32, right: 1074, bottom: 805 } });
+      let mixedText81 = 'Par contre, il va falloir m expliquer pourquoi il y a des recherches sur le profil 3.';
+      let uploading81 = false;
+      let sendEnabled81 = true;
+      const prog81 = mkEl81('div', { attrs: { role: 'progressbar' }, rect: { left: 500, top: 560, width: 40, height: 8, right: 540, bottom: 568 } });
+      const attWrap81 = mkEl81('div', {
+        className: 'attachment-preview',
+        rect: { left: 480, top: 550, width: 220, height: 80, right: 700, bottom: 630 },
+        qsa: sel => (uploading81 && sel.includes('progressbar') ? [prog81] : []),
+      });
+      const zone81 = mkEl81('div', {
+        className: 'input-area-container',
+        matchSel: sel => sel.includes('input-area-container'),
+        qsa: sel => {
+          if (uploading81 && sel.includes('attachment-preview')) return [attWrap81];
+          if (!uploading81 && sel.includes('Remove attachment')) return [remBtn1, remBtn2];
+          if (sendEnabled81 && sel.includes('Send message') && sel.includes(':not([disabled])')) return [sendBtn81];
+          if (!sendEnabled81 && sel.includes('Send message') && sel.includes('][disabled]')) return [Object.assign({}, sendBtn81, { disabled: true })];
+          return [];
+        },
+      });
+      const comp81 = mkEl81('div', {
+        isContentEditable: true,
+        attrs: { contenteditable: 'true', role: 'textbox', 'aria-label': 'Ask Gemini' },
+        parent: zone81,
+        getText: () => mixedText81,
+      });
+      const fakeDoc81 = {
+        querySelectorAll: sel => {
+          if (sel.includes('Ask') || sel.includes('contenteditable')) return [comp81];
+          if (sendEnabled81 && sel.includes('Send message') && sel.includes(':not([disabled])')) return [sendBtn81];
+          return [];
+        },
+      };
+
+      const mixedInfo = AC.inspectComposerDraft(fakeDoc81, gem81, { now: 20000, lastComposerInputAt: 10000 });
+      const mixedTypingInfo = AC.inspectComposerDraft(fakeDoc81, gem81, { now: 20000, lastComposerInputAt: 19000 });
+      const mixedCdStart = AC.resolveQueuedDraftAction(mixedInfo, { autoSendIdleDraft: true, idleDraftSince: 0, idleDraftDelaySec: 10, now: 20000 });
+      const mixedCdFire = AC.resolveQueuedDraftAction(mixedInfo, { autoSendIdleDraft: true, idleDraftSince: 20000, idleDraftDelaySec: 10, now: 30500 });
+      const mixedQueued = AC.resolveQueuedDraftAction(mixedInfo, { queuedDraftSig: mixedInfo.signature, isGenerating: false, pendingUserTurn: false });
+
+      // Attachment-only draft (empty text, Send enabled) must also support countdown & Send
+      mixedText81 = '';
+      const attOnlyInfo = AC.inspectComposerDraft(fakeDoc81, gem81, { now: 20000 });
+      const attOnlyCdStart = AC.resolveQueuedDraftAction(attOnlyInfo, { autoSendIdleDraft: true, idleDraftSince: 0, idleDraftDelaySec: 10, now: 20000 });
+
+      // Uploading attachment must hold countdown & queue until upload completes
+      uploading81 = true;
+      mixedText81 = 'Voici mes captures';
+      const uploadingInfo = AC.inspectComposerDraft(fakeDoc81, gem81, { now: 20000 });
+      const uploadingHold = AC.resolveQueuedDraftAction(uploadingInfo, { autoSendIdleDraft: true, idleDraftSince: 0, idleDraftDelaySec: 10, now: 20000 });
+      const uploadingQHold = AC.resolveQueuedDraftAction(uploadingInfo, { queuedDraftSig: uploadingInfo.signature, isGenerating: false, pendingUserTurn: false });
+
+      // Send button disabled while attachment staged must NOT trigger premature auto-send
+      uploading81 = false;
+      sendEnabled81 = false;
+      const sendDisInfo = AC.inspectComposerDraft(fakeDoc81, gem81, { now: 20000 });
+      const sendDisHold = AC.resolveQueuedDraftAction(sendDisInfo, { autoSendIdleDraft: true, idleDraftSince: 10000, idleDraftDelaySec: 10, now: 30000 });
+
+      // Pill summary must show Draft Ns for composer_attachment as well as composer_draft
+      const pillAttCd = AC.formatPillSummary({ enabled: true, status: 'composer_attachment', idleDraftRemainingSec: 6, consecutiveCount: 3, maxConsecutive: 8 });
+      const claudeHasAttInspect = typeof claude81.inspectComposerAttachment === 'function';
+
+      const test81Ok = Boolean(
+        mixedInfo.hasDraft === true &&
+        mixedInfo.kind === 'mixed' &&
+        mixedInfo.hasAttachment === true &&
+        mixedInfo.hasText === true &&
+        mixedInfo.isTyping === false &&
+        mixedInfo.text.includes('profil 3') &&
+        mixedTypingInfo.isTyping === true &&
+        mixedCdStart.action === 'countdown_idle' && mixedCdStart.remainingSec === 10 &&
+        mixedCdFire.action === 'send_idle' &&
+        mixedQueued.action === 'send_queued' &&
+        attOnlyInfo.hasDraft === true && attOnlyInfo.kind === 'attachment' && attOnlyInfo.hasAttachment === true &&
+        attOnlyCdStart.action === 'countdown_idle' && attOnlyCdStart.remainingSec === 10 &&
+        uploadingInfo.uploading === true &&
+        uploadingHold.action === 'wait_draft' && uploadingHold.resetIdleClock === true &&
+        uploadingQHold.action === 'wait_queued' &&
+        sendDisHold.action === 'wait_draft' && sendDisHold.resetIdleClock === true &&
+        pillAttCd.shortState === 'Draft 6s' &&
+        claudeHasAttInspect &&
+        acSrc81.includes("state.status === 'composer_draft' || state.status === 'composer_attachment'")
+      );
+      ok(
+        'Unified Draft Engine (v3.47.0): mixed attachment+text & attachment-only support countdown/Send/Cancel/Queue, upload & Send-disabled gates, and Claude attachment parity',
+        test81Ok,
+        JSON.stringify({ mixedInfo, mixedTypingInfo, mixedCdStart, mixedCdFire, mixedQueued, attOnlyInfo, attOnlyCdStart, uploadingInfo, uploadingHold, uploadingQHold, sendDisInfo, sendDisHold, pillAttCd, claudeHasAttInspect })
       );
     }
   }

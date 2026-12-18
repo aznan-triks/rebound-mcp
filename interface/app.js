@@ -228,6 +228,13 @@ let densiteCompacte = URL_DENSITY ? URL_DENSITY === 'compact' : localStorage.get
 let animationsReduites = localStorage.getItem('reduced_motion') === '1';
 let ANIME = !animationsReduites && !matchMedia('(prefers-reduced-motion: reduce)').matches;
 let notifsActives = localStorage.getItem('notif_sound') !== '0';
+const DEFAULT_AGENT_IDLE_ALERT_MIN = 5;
+let agentIdleAlertMin = (() => {
+  const raw = localStorage.getItem('agent_idle_alert_min');
+  if (raw === null) return DEFAULT_AGENT_IDLE_ALERT_MIN;
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 && n <= 120 ? n : DEFAULT_AGENT_IDLE_ALERT_MIN;
+})();
 let confirmCallback = null;
 let hostTasksListe = [];
 let mcpServersListe = [];
@@ -296,11 +303,64 @@ function ouvrirRenommageSession(sid) {
   const next = window.prompt(t('ui.studio.chat_rename_prompt'), cur);
   if (next !== null) sauverAliasChat(sid, next);
 }
+function formaterDureeCompacte(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) {
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return (rem > 0 && m < 10) ? `${m}m ${String(rem).padStart(2, '0')}s` : `${m}m`;
+  }
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return `${h}h ${String(m).padStart(2, '0')}m`;
+}
 function formaterIdleSession(sec) {
   const n = Math.max(0, Number(sec) || 0);
   if (n < 5) return t('ui.studio.session_idle_now');
   if (n < 60) return t('ui.studio.session_idle_sec', { sec: Math.round(n) });
-  return t('ui.studio.session_idle_min', { min: Math.round(n / 60) });
+  if (n < 3600) return t('ui.studio.session_idle_min', { min: Math.floor(n / 60) });
+  return t('ui.studio.session_idle_hr', { hr: Math.floor(n / 3600), min: Math.floor((n % 3600) / 60) });
+}
+function calculerIdleSecSession(s, nowMs = Date.now()) {
+  if (!s || Number(s.active || 0) > 0) return 0;
+  if (s.lastActionAt) {
+    const ts = Date.parse(s.lastActionAt);
+    if (Number.isFinite(ts)) return Math.max(0, Math.floor((nowMs - ts) / 1000));
+  }
+  if (s.idleSec != null && Number.isFinite(Number(s.idleSec))) {
+    return Math.max(0, Math.floor(Number(s.idleSec)));
+  }
+  if (s.lastSeen) {
+    const ts = Date.parse(s.lastSeen);
+    if (Number.isFinite(ts)) return Math.max(0, Math.floor((nowMs - ts) / 1000));
+  }
+  return 0;
+}
+function obtenirInactiviteMcp(m, nowMs = Date.now()) {
+  if (!m || !m.enMarche) return null;
+  if (Array.isArray(m.enCours) && m.enCours.length > 0) return null;
+  const sessList = Array.isArray(m.sessions) ? m.sessions : [];
+  let best = null;
+  for (const s of sessList) {
+    if (!s || Number(s.active || 0) > 0 || Number(s.calls || 0) <= 0) continue;
+    const sec = calculerIdleSecSession(s, nowMs);
+    const tsMs = s.lastActionAt && Number.isFinite(Date.parse(s.lastActionAt))
+      ? Date.parse(s.lastActionAt)
+      : (nowMs - sec * 1000);
+    if (!best || sec < best.idleSec) {
+      best = { idleSec: sec, sinceMs: tsMs, session: s };
+    }
+  }
+  if (best) return best;
+  const derniers = Array.isArray(m.derniers) ? m.derniers : [];
+  if (derniers.length && derniers[0] && derniers[0].ts) {
+    const ts = Date.parse(derniers[0].ts);
+    if (Number.isFinite(ts)) {
+      return { idleSec: Math.max(0, Math.floor((nowMs - ts) / 1000)), sinceMs: ts, session: null };
+    }
+  }
+  return null;
 }
 function couleurPourLabel(label, fallbackIdx = null) {
   const s = String(label || '');
@@ -873,8 +933,10 @@ function formaterChronoActif(t0) {
   const sec = Math.max(0.1, (Date.now() - t0) / 1000);
   return `${sec.toFixed(1)}s`;
 }
+let idleChronoEvalTick = 0;
 function majChronosDirect() {
   if (document.hidden) return;
+  const nowMs = Date.now();
   const chronoEl = $('#live-chrono');
   if (chronoEl && !chronoEl.hidden) {
     const startTs = vueMultiActive ? multiLiveStartedAt : soloLiveStartedAt;
@@ -882,6 +944,33 @@ function majChronosDirect() {
       const txt = formaterChronoActif(startTs);
       if (chronoEl.textContent !== txt) chronoEl.textContent = txt;
     }
+  }
+  // Live inactivity ticker for Solo header, Multi tiles, and session cards
+  const liveStatut = $('#live-statut');
+  if (!vueMultiActive && liveStatut && liveStatut.dataset.idleSince) {
+    const idleSec = Math.max(0, Math.floor((nowMs - Number(liveStatut.dataset.idleSince)) / 1000));
+    const liveTxt = $('#live-texte');
+    const nextTxt = idleSec >= 5 ? t('ui.studio.status_idle_since', { dur: formaterDureeCompacte(idleSec) }) : t('ui.studio.status_idle');
+    if (liveTxt && liveTxt.textContent !== nextTxt) liveTxt.textContent = nextTxt;
+    liveStatut.classList.toggle('inactif-alerte', agentIdleAlertMin > 0 && idleSec >= agentIdleAlertMin * 60);
+  }
+  for (const el of document.querySelectorAll('.multi-tile-status[data-idle-since]')) {
+    const idleSec = Math.max(0, Math.floor((nowMs - Number(el.dataset.idleSince)) / 1000));
+    const isWarn = agentIdleAlertMin > 0 && idleSec >= agentIdleAlertMin * 60;
+    const nextTxt = t('ui.studio.status_idle_since', { dur: formaterDureeCompacte(idleSec) });
+    if (el.textContent !== nextTxt) el.textContent = nextTxt;
+    el.classList.toggle('idle-warn', isWarn);
+    el.classList.toggle('idle', !isWarn);
+  }
+  for (const el of document.querySelectorAll('.sess-card-idle[data-idle-since]')) {
+    const idleSec = Math.max(0, Math.floor((nowMs - Number(el.dataset.idleSince)) / 1000));
+    const nextTxt = formaterIdleSession(idleSec);
+    if (el.textContent !== nextTxt) el.textContent = nextTxt;
+    el.classList.toggle('warn', agentIdleAlertMin > 0 && idleSec >= agentIdleAlertMin * 60);
+  }
+  idleChronoEvalTick++;
+  if (idleChronoEvalTick % 5 === 0 && agentIdleAlertMin > 0 && typeof evaluerAlertesBlocage === 'function' && dernierMcp && dernierMcp.enMarche) {
+    evaluerAlertesBlocage(dernierMcp);
   }
   if (!activeStartTimes.size) return;
   for (const el of document.querySelectorAll('#mcp-direct .agent.actif[data-call-key]')) {
@@ -1331,6 +1420,11 @@ function majStatutLive(actif, agentsActifs = [], actionType = '') {
   $('#zone-studio').classList.toggle('travaille', actif);
   $('#zone-studio').classList.toggle('multi-actif', multi);
   if (actif) arreterReflexion(false);
+  else if (enReflexion) {
+    const inactCheck = obtenirInactiviteMcp(dernierMcp);
+    const maxRefSec = Math.max(15, Math.ceil((reflexionMaxMs || 12000) / 1000));
+    if (inactCheck && inactCheck.idleSec >= maxRefSec) arreterReflexion(false);
+  }
   $('#badge-studio').hidden = !(actif || enReflexion);
   const chronoEl = $('#live-chrono');
   if (chronoEl) {
@@ -1383,14 +1477,34 @@ function majStatutLive(actif, agentsActifs = [], actionType = '') {
       } else dots.replaceChildren();
     }
   }
+  const liveStatutEl = $('#live-statut');
   if (!enReflexion) {
     const actKey = actionType === 'read' ? 'ui.studio.status_reading'
       : actionType === 'write' ? 'ui.studio.status_editing'
       : actionType === 'cmd' ? 'ui.studio.status_running'
       : 'ui.studio.status_working';
-    $('#live-texte').textContent = multi
-      ? t('ui.studio.status_multi', { count: agentsActifs.length })
-      : actif ? t(actKey) : t('ui.studio.status_idle');
+    if (multi) {
+      if (liveStatutEl) { delete liveStatutEl.dataset.idleSince; liveStatutEl.classList.remove('inactif-alerte'); }
+      $('#live-texte').textContent = t('ui.studio.status_multi', { count: agentsActifs.length });
+    } else if (actif) {
+      if (liveStatutEl) { delete liveStatutEl.dataset.idleSince; liveStatutEl.classList.remove('inactif-alerte'); }
+      $('#live-texte').textContent = t(actKey);
+    } else {
+      const inact = obtenirInactiviteMcp(dernierMcp);
+      if (inact && inact.idleSec >= 5) {
+        if (liveStatutEl) {
+          liveStatutEl.dataset.idleSince = String(inact.sinceMs);
+          liveStatutEl.classList.toggle('inactif-alerte', agentIdleAlertMin > 0 && inact.idleSec >= agentIdleAlertMin * 60);
+        }
+        $('#live-texte').textContent = t('ui.studio.status_idle_since', { dur: formaterDureeCompacte(inact.idleSec) });
+      } else {
+        if (liveStatutEl) { delete liveStatutEl.dataset.idleSince; liveStatutEl.classList.remove('inactif-alerte'); }
+        $('#live-texte').textContent = t('ui.studio.status_idle');
+      }
+    }
+  } else if (liveStatutEl) {
+    delete liveStatutEl.dataset.idleSince;
+    liveStatutEl.classList.remove('inactif-alerte');
   }
 }
 function synchroniserTerminalActif(enCours) {
@@ -6460,12 +6574,56 @@ function evaluerAlertesBlocage(m) {
     }
   }
 
+  // 4. Configurable agent inactivity alert (Solo + Multi instances)
+  if (agentIdleAlertMin > 0) {
+    const thresholdSec = agentIdleAlertMin * 60;
+    const sources = [];
+    const seenPorts = new Set();
+    if (m && m.enMarche) {
+      sources.push({ port: portKey, proj, mcp: m });
+      seenPorts.add(portKey);
+    }
+    for (const [p, st] of multiStates.entries()) {
+      if (seenPorts.has(p) || !st || !st.mcp || !st.mcp.enMarche) continue;
+      seenPorts.add(p);
+      sources.push({ port: p, proj: nomDossier(st.dossier), mcp: st.mcp });
+    }
+    for (const src of sources) {
+      const sList = Array.isArray(src.mcp.sessions) ? src.mcp.sessions : [];
+      const activeSet = new Set(
+        (Array.isArray(src.mcp.enCours) ? src.mcp.enCours : [])
+          .map(a => a && a.sessionId)
+          .filter(Boolean)
+      );
+      for (const s of sList) {
+        if (!s || Number(s.calls || 0) <= 0 || Number(s.active || 0) > 0) continue;
+        if (s.id && activeSet.has(s.id)) continue;
+        const idleSec = calculerIdleSecSession(s, now);
+        if (idleSec < thresholdSec) continue;
+        const key = `idle:${src.port}:${s.id || ''}:${s.calls}`;
+        if (alertesBloqueIgnorees.has(key)) continue;
+        const agent = libelleSessionAlerte(s.id || '', s, sList);
+        const dur = formaterDureeCompacte(idleSec);
+        const tool = s.lastTool || 'MCP';
+        alertes.push({
+          key,
+          level: 'warn',
+          ico: '💤',
+          msg: t('ui.notif.agent_idle', { agent, dur, tool }),
+          action: '',
+          notifTitle: t('ui.notif.agent_idle_title', { project: src.proj }),
+          critical: false,
+        });
+      }
+    }
+  }
+
   blockingAlertsCount = alertes.length;
   majTitreFenetre();
 
   const activeKeys = new Set(alertes.map(a => a.key));
   for (const k of [...notifsEnvoyees]) {
-    if ((k.startsWith('tunnel:') || k.startsWith('stuck:') || k.startsWith('sitewait:')) && !activeKeys.has(k)) {
+    if ((k.startsWith('tunnel:') || k.startsWith('stuck:') || k.startsWith('sitewait:') || k.startsWith('idle:')) && !activeKeys.has(k)) {
       notifsEnvoyees.delete(k);
     }
   }
@@ -9072,6 +9230,7 @@ function majTuileMulti(st, forceAll = false, fromAnim = false) {
     const t0 = debutAppelMs(enCours[0], callKey);
     refs.status.dataset.callKey = callKey;
     refs.status.dataset.baseTxt = baseTxt;
+    delete refs.status.dataset.idleSince;
     statusTxt = `${baseTxt} · ${formaterChronoActif(t0)}`;
     statusCls += ' actif';
     if (refs.edProgress && refs.edProgressFill && !refs.root.dataset.animProgress) {
@@ -9084,11 +9243,21 @@ function majTuileMulti(st, forceAll = false, fromAnim = false) {
     delete refs.status.dataset.baseTxt;
     if (refs.edProgress && !refs.root.dataset.animProgress) refs.edProgress.hidden = true;
     if (isErr) {
+      delete refs.status.dataset.idleSince;
       statusTxt = t('ui.bar.tunnel_error');
       statusCls += ' err';
+    } else {
+      const inact = obtenirInactiviteMcp(m);
+      if (inact && inact.idleSec >= 5) {
+        refs.status.dataset.idleSince = String(inact.sinceMs);
+        statusTxt = t('ui.studio.status_idle_since', { dur: formaterDureeCompacte(inact.idleSec) });
+        statusCls += (agentIdleAlertMin > 0 && inact.idleSec >= agentIdleAlertMin * 60) ? ' idle-warn' : ' idle';
+      } else {
+        delete refs.status.dataset.idleSince;
+      }
     }
   }
-  const showStatusPill = isActif || isErr;
+  const showStatusPill = isActif || isErr || Boolean(refs.status.dataset.idleSince);
   refs.status.hidden = !showStatusPill;
   refs.dot.title = statusTxt;
   if (refs.status.className !== statusCls) refs.status.className = statusCls;
@@ -11203,11 +11372,17 @@ function majBandeauSessionsStudio(sessList, enCours = []) {
       : `${ico} ${s.calls || 0} ${t('ui.session.kpi_calls').toLowerCase()}`;
     const actSpan = Object.assign(document.createElement('span'), { className: 'sess-card-act-txt', textContent: actMain });
     act.append(actSpan);
-    if (!isActif && s.idleSec != null) {
+    if (!isActif && (s.idleSec != null || s.lastActionAt)) {
+      const nowMs = Date.now();
+      const idleSec = calculerIdleSecSession(s, nowMs);
+      const idleSinceMs = s.lastActionAt && Number.isFinite(Date.parse(s.lastActionAt))
+        ? Date.parse(s.lastActionAt)
+        : (nowMs - idleSec * 1000);
       const idleSpan = Object.assign(document.createElement('span'), {
-        className: 'sess-card-idle',
-        textContent: formaterIdleSession(s.idleSec)
+        className: 'sess-card-idle' + (agentIdleAlertMin > 0 && idleSec >= agentIdleAlertMin * 60 ? ' warn' : ''),
+        textContent: formaterIdleSession(idleSec)
       });
+      idleSpan.dataset.idleSince = String(idleSinceMs);
       act.append(idleSpan);
     }
 
@@ -11246,7 +11421,7 @@ if ($('#barre-agents-pill')) {
 function majSessionsSeance(sessList) {
   const cont = $('#mcp-sessions');
   if (!cont) return;
-  const sig = sessList.map(s => `${s.id}:${infoSession(s.id)?.label || s.label}:${s.client || ''}:${s.calls}:${s.errors}:${s.active || 0}:${s.lastTool || ''}:${s.lastTarget || ''}:${sessionFiltre === s.id ? 1 : 0}`).join('|') + '|' + langue + (vueMultiActive ? '|multi' : '');
+  const sig = sessList.map(s => `${s.id}:${infoSession(s.id)?.label || s.label}:${s.client || ''}:${s.calls}:${s.errors}:${s.active || 0}:${s.lastTool || ''}:${s.lastTarget || ''}:${Math.floor(calculerIdleSecSession(s) / 15)}:${sessionFiltre === s.id ? 1 : 0}`).join('|') + '|' + langue + (vueMultiActive ? '|multi' : '');
   if (cont.dataset.sig === sig) return;
   cont.dataset.sig = sig;
   if (!sessList.length) { cont.replaceChildren(Object.assign(document.createElement('p'), { className: 'doux', textContent: t('ui.session.none_yet') })); return; }
@@ -11263,6 +11438,9 @@ function majSessionsSeance(sessList) {
       `${s.calls} ${t('ui.session.kpi_calls').toLowerCase()}${s.errors ? ` (${s.errors} err)` : ''}`
     ];
     if (curTool) detailParts.push(`${curTool}${curTarget ? ' · ' + curTarget : ''}`);
+    if (!s.active && (s.idleSec != null || s.lastActionAt)) {
+      detailParts.push(formaterIdleSession(calculerIdleSecSession(s)));
+    }
     const txt = Object.assign(document.createElement('span'), { className: 'session-row-detail', textContent: detailParts.join(' · ') });
     info.append(tag, txt);
     const acts = Object.assign(document.createElement('div'), { className: 'session-row-actions' });
@@ -12143,6 +12321,7 @@ function appliquerPrefsUI() {
   if ($('#btn-densite-compact')) $('#btn-densite-compact').setAttribute('aria-pressed', String(densiteCompacte));
   if ($('#ed-reduced-motion')) $('#ed-reduced-motion').checked = !!animationsReduites;
   if ($('#ed-notif-sound')) $('#ed-notif-sound').checked = !!notifsActives;
+  if ($('#ed-idle-alert-min')) $('#ed-idle-alert-min').value = String(agentIdleAlertMin);
   if ($('#toggle-curseur')) $('#toggle-curseur').checked = !!voirCurseur;
   if ($('#agent-curseurs')) $('#agent-curseurs').hidden = !voirCurseur;
   if ($('#tri-projets')) $('#tri-projets').value = projTri;
@@ -14752,6 +14931,14 @@ async function chargerConfig() {
       animationsReduites = p.reducedMotion;
       localStorage.setItem('reduced_motion', animationsReduites ? '1' : '0');
     }
+    if (typeof p.notifSound === 'boolean') {
+      notifsActives = p.notifSound;
+      localStorage.setItem('notif_sound', notifsActives ? '1' : '0');
+    }
+    if (typeof p.agentIdleAlertMin === 'number' && Number.isFinite(p.agentIdleAlertMin)) {
+      agentIdleAlertMin = Math.max(0, Math.min(120, Math.round(p.agentIdleAlertMin)));
+      localStorage.setItem('agent_idle_alert_min', String(agentIdleAlertMin));
+    }
     if (typeof p.studioMulti === 'boolean') {
       vueMultiPref = p.studioMulti;
       localStorage.setItem('studio_vue_multi', vueMultiPref ? '1' : '0');
@@ -15146,11 +15333,25 @@ async function chargerConfig() {
     $('#ed-notif-sound')?.addEventListener('change', ev => {
       notifsActives = !!ev.currentTarget.checked;
       localStorage.setItem('notif_sound', notifsActives ? '1' : '0');
+      sauverPrefs({ notifSound: notifsActives });
       if (notifsActives) {
         jouerCarillon('access');
         if (!NATIVE_MODE && typeof Notification !== 'undefined' && Notification.permission === 'default') {
           Notification.requestPermission().catch(() => {});
         }
+      }
+    });
+    $('#ed-idle-alert-min')?.addEventListener('change', ev => {
+      const raw = parseInt(ev.currentTarget.value, 10);
+      agentIdleAlertMin = Number.isFinite(raw) ? Math.max(0, Math.min(120, raw)) : DEFAULT_AGENT_IDLE_ALERT_MIN;
+      ev.currentTarget.value = String(agentIdleAlertMin);
+      localStorage.setItem('agent_idle_alert_min', String(agentIdleAlertMin));
+      sauverPrefs({ agentIdleAlertMin });
+      if ($('#bandeau-bloque')) $('#bandeau-bloque').dataset.sig = '';
+      if (dernierMcp) evaluerAlertesBlocage(dernierMcp);
+      if (typeof majStatutLive === 'function' && dernierMcp && !vueMultiActive) {
+        const idsNow = [...new Set([...(dernierMcp.enCours || []).map(a => a.sessionId).filter(Boolean)])];
+        majStatutLive(idsNow.length > 0 || (dernierMcp.enCours || []).length > 0, idsNow);
       }
     });
     $('#kpi-ouvrir-dos')?.addEventListener('click', ev => {

@@ -86,6 +86,94 @@ pub struct BackgroundAlert {
     pub critical: bool,
 }
 
+pub(super) fn format_idle_duration_compact(sec: u64) -> String {
+    if sec < 60 {
+        format!("{sec}s")
+    } else if sec < 3600 {
+        let m = sec / 60;
+        let rem = sec % 60;
+        if rem > 0 && m < 10 {
+            format!("{m}m {rem:02}s")
+        } else {
+            format!("{m}m")
+        }
+    } else {
+        let h = sec / 3600;
+        let m = (sec % 3600) / 60;
+        format!("{h}h {m:02}m")
+    }
+}
+
+pub(super) fn evaluate_session_idle_alerts(
+    proj: &str,
+    port: u16,
+    sessions: &[Value],
+    active_calls: &[Value],
+    threshold_min: u64,
+    lang: &str,
+) -> Vec<BackgroundAlert> {
+    if threshold_min == 0 || sessions.is_empty() {
+        return Vec::new();
+    }
+    let threshold_sec = threshold_min.saturating_mul(60);
+    let active_sids: std::collections::HashSet<&str> = active_calls
+        .iter()
+        .filter_map(|c| c.get("sessionId").and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    for s in sessions {
+        let calls = s.get("calls").and_then(|v| v.as_u64()).unwrap_or(0);
+        let active = s.get("active").and_then(|v| v.as_u64()).unwrap_or(0);
+        if calls == 0 || active > 0 {
+            continue;
+        }
+        let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if !sid.is_empty() && active_sids.contains(sid) {
+            continue;
+        }
+        let idle_sec = s.get("idleSec").and_then(|v| v.as_u64()).unwrap_or(0);
+        if idle_sec < threshold_sec {
+            continue;
+        }
+        let agent = s
+            .get("displayName")
+            .and_then(|v| v.as_str())
+            .filter(|x| !x.is_empty())
+            .or_else(|| s.get("label").and_then(|v| v.as_str()))
+            .unwrap_or("Agent")
+            .to_string();
+        let last_tool = s
+            .get("lastTool")
+            .and_then(|v| v.as_str())
+            .filter(|x| !x.is_empty())
+            .unwrap_or("MCP")
+            .to_string();
+        let dur = format_idle_duration_compact(idle_sec);
+        let title = translate_ui_text(
+            lang,
+            "nat.rs.notif_idle_title",
+            &[("project", proj.to_string())],
+        );
+        let body = translate_ui_text(
+            lang,
+            "nat.rs.notif_idle_body",
+            &[
+                ("agent", agent),
+                ("dur", dur),
+                ("tool", last_tool),
+            ],
+        );
+        out.push(BackgroundAlert {
+            key: format!("idle:{port}:{sid}:{calls}"),
+            title,
+            body,
+            critical: false,
+        });
+    }
+    out
+}
+
 /// Inspects all running MCP instances for pending authorization requests or blocking conditions
 /// (works even when the native window is hidden in the system tray).
 pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>) {
@@ -93,6 +181,9 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
     if running.is_empty() {
         return (0, Vec::new());
     }
+    let ui_prefs = load_json_object(&easy_mcp_home().join("interface.json"));
+    let notifs_enabled = parse_notif_sound_enabled(&ui_prefs);
+    let idle_alert_min = parse_agent_idle_alert_min(&ui_prefs);
     static BG_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     let client = BG_HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
@@ -350,8 +441,31 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
                         }
                     }
                 }
+                if idle_alert_min > 0 {
+                    let sess_slice = val
+                        .get("sessions")
+                        .and_then(|v| v.as_array())
+                        .map(|v| v.as_slice())
+                        .unwrap_or(&[]);
+                    let active_slice = val
+                        .get("activeCalls")
+                        .and_then(|v| v.as_array())
+                        .map(|v| v.as_slice())
+                        .unwrap_or(&[]);
+                    alerts.extend(evaluate_session_idle_alerts(
+                        &proj,
+                        inst.port,
+                        sess_slice,
+                        active_slice,
+                        idle_alert_min,
+                        lang,
+                    ));
+                }
             }
         }
+    }
+    if !notifs_enabled {
+        alerts.clear();
     }
     (pending_total, alerts)
 }

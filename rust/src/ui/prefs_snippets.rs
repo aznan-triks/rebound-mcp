@@ -25,12 +25,43 @@ pub(super) const ALLOWED_UI_PREFS: &[&str] = &[
     "callsFilter",
     "density",
     "reducedMotion",
+    "notifSound",
+    "agentIdleAlertMin",
     "collapsedSections",
     "dismissedUpdate",
     "onboardingDone",
     "settingsView",
     "projectsSort",
 ];
+
+pub(super) const DEFAULT_AGENT_IDLE_ALERT_MIN: u64 = 5;
+
+pub(super) fn parse_agent_idle_alert_min(prefs: &Map<String, Value>) -> u64 {
+    match prefs.get("agentIdleAlertMin") {
+        Some(Value::Number(n)) => {
+            if let Some(v) = n.as_u64() {
+                v.min(120)
+            } else if let Some(v) = n.as_i64() {
+                v.clamp(0, 120) as u64
+            } else {
+                DEFAULT_AGENT_IDLE_ALERT_MIN
+            }
+        }
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<i64>()
+            .map(|v| v.clamp(0, 120) as u64)
+            .unwrap_or(DEFAULT_AGENT_IDLE_ALERT_MIN),
+        _ => DEFAULT_AGENT_IDLE_ALERT_MIN,
+    }
+}
+
+pub(super) fn parse_notif_sound_enabled(prefs: &Map<String, Value>) -> bool {
+    prefs
+        .get("notifSound")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
 
 pub(super) fn filter_ui_prefs(raw: Map<String, Value>) -> Map<String, Value> {
     raw.into_iter()

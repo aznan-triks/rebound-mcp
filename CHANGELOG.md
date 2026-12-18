@@ -3,6 +3,28 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.47.0] - 2026-12-18 — Unified Draft/Attachment Engine & Configurable Agent Inactivity Indicator/Alerts
+
+### Added
+
+**Plain** :
+- **Live agent inactivity timer across Studio Solo, Studio Multi, and Sessions**: see at a glance how long an agent has been inactive (`Idle · 7m`) in the Studio live status pill, on every Multi-project tile, and on session cards/rows, computed from real tool actions rather than SSE keep-alive pings.
+- **Configurable agent inactivity notification (default 5 min, adjustable 0–120 min)**: when an agent that was working stops acting for longer than your configured threshold, Rebound displays an in-app banner alert and sends a native OS notification + gentle chime (including in the background system tray); adjust or disable (`0`) right from Studio **Display → Idle alert (min)**.
+- **Configurable idle-draft auto-send delay in the Auto-Continue drawer**: customize the pause countdown (`3–120s`, persisted locally) directly next to the `Auto-send idle draft` toggle.
+
+**Technical** :
+- `rust/src/mcp.rs`, `rust/src/ui/prefs_snippets.rs`, `rust/src/ui/tray_alerts.rs`, `rust/src/ui/tests.rs`: added `McpSession.last_action_at` (updated exclusively on real tool calls, preserved across stateless session merges, exposed as `lastActionAt` with accurate `idleSec`), whitelisted/persisted `agentIdleAlertMin` (default `5`, clamped `0..120`) and `notifSound`, wired `evaluate_session_idle_alerts()` into background tray monitoring, and added Rust unit tests `idle_sec_tracks_last_tool_action_ignoring_sse_pings` and `agent_idle_alert_prefs_and_evaluator_honor_configurable_threshold`.
+- `interface/{index.html,app.js,app.css,textes.json}`, `test-ui-browser.js`: added `#ed-idle-alert-min` in Studio Display popover, live 1s inactivity tickers on `#live-statut`, `.multi-tile-status`, `.sess-card-idle`, and `.session-row-detail`, cross-project idle alerts in `evaluerAlertesBlocage()`, FR/EN i18n keys, and browser QA scenario `6h`.
+
+### Fixed
+
+**Plain** :
+- **Eliminated stuck `Draft` locks when images/files are attached alongside text**: pasting screenshots or files together with a message (or alone) now runs the exact same idle auto-send countdown (`Draft 10s` → `Draft 1s`), Enter-to-Queue, and one-click `Send` / `Cancel` / `Keep draft` controls on both the pill and drawer, while holding cleanly during active uploads or while the site's Send button is disabled.
+- **Prevented infinite auto-send loops and added Claude.ai attachment detection**: `sendExistingUserDraft()` verifies actual submission before clearing Draft state (pausing auto-send on that draft if the site rejects it), paste/drop/file events reset countdown and queue timers cleanly, and Claude.ai now detects staged attachments identically to Gemini Web.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: refactored `inspectComposerDraft()` to inspect attachments and text independently (`kind: 'mixed' | 'attachment' | 'text' | 'none'`, `hasAttachment`, `hasText`, `uploading`, multi-attachment count in `gemini.inspectComposerAttachment()`), generalized `resolveQueuedDraftAction()` / `sendExistingUserDraft()` / `formatPillSummary()` / pill & drawer controls / `onDocInput` / `onDocKeydown` / `onDocComposerPasteOrDrop` / `onDocFileChange` across all draft kinds, added `claude.findComposerZone()` + `claude.inspectComposerAttachment()`, bumped `AUTOCONTINUE_VERSION` to `3.47.0`, and added test #81.
+
 ## [3.46.5] - 2026-12-17 — Idle Draft Auto-Send (10s Countdown), Pill Send/Cancel & Enter-to-Queue
 
 ### Added

@@ -1314,6 +1314,16 @@ li.refuse { color: var(--erreur); }
   border-color: color-mix(in srgb, #a855f7 65%, var(--carte-bord));
   box-shadow: 0 0 14px color-mix(in srgb, #a855f7 22%, transparent);
 }
+.live-statut.inactif-alerte {
+  color: #fbbf24;
+  border-color: color-mix(in srgb, #f59e0b 65%, var(--carte-bord));
+  background: color-mix(in srgb, #f59e0b 12%, var(--carte-fond));
+}
+.pop-num-input {
+  width: 62px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
 .travaille .live-dots, .pense .live-dots { opacity: 1; }
 .travaille .live-dots i, .pense .live-dots i { animation-play-state: running; }
 
@@ -3082,7 +3092,8 @@ body.modal-changelog-open .barre *::after {
   flex: 1;
 }
 .sess-card.actif .sess-card-act-txt { color: var(--texte); font-weight: 600; }
-.sess-card-idle { flex: none; font-size: 10px; opacity: .8; white-space: nowrap; }
+.sess-card-idle { flex: none; font-size: 10px; opacity: .8; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.sess-card-idle.warn { color: #fbbf24; opacity: 1; font-weight: 700; }
 .session-row-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; color: var(--doux); font-size: 11.5px; }
 .session-row-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 body.geo-square .studio-sessions-strip,
@@ -5389,6 +5400,16 @@ body.vue-studio.vue-studio-multi .studio-topbar {
 .multi-tile-status.err {
   color: var(--erreur);
   background: color-mix(in srgb, var(--erreur) 15%, transparent);
+}
+.multi-tile-status.idle {
+  color: var(--doux);
+  background: color-mix(in srgb, var(--champ-bord) 36%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+.multi-tile-status.idle-warn {
+  color: #fbbf24;
+  background: color-mix(in srgb, #f59e0b 18%, transparent);
+  font-variant-numeric: tabular-nums;
 }
 .multi-tile-acts {
   display: inline-flex;
