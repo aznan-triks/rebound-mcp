@@ -3,6 +3,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.47.4] - 2026-12-19 — Modal Animation Test Stability
+
+### Fixed
+
+**Plain** :
+- **No visible change for users**: this release only makes an internal check of the new dialog fade-in reliable on slower machines.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`: bumped `AUTOCONTINUE_VERSION` to `3.47.4` (version sync only).
+- `test-ui-browser.js` (6b): polls the guide modal opacity until the `@starting-style` entry transition settles instead of reading it after a fixed delay.
+
 ## [3.47.3] - 2026-12-18 — Gemini Base UI Auto-Continue Send/Anti-Duplicate Fix, Animated Modal Exits & Tab Slide Transitions
 
 ### Fixed

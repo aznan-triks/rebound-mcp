@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.47.3';
+  const AUTOCONTINUE_VERSION = '3.47.4';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
