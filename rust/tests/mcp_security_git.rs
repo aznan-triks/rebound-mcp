@@ -898,3 +898,99 @@ async fn multi_project_separate_ports_and_clean_relaunch() {
     assert!(rd_a.contains("from A") && rd_b.contains("from B"));
     let _ = norm_path_str(&srv_a2.proj.path);
 }
+
+#[tokio::test]
+async fn browser_agent_invocation_guidance_gated_by_browser_rights_in_init_and_context() {
+    let proj_rw = TempDir::new("easymcp-browser-rw");
+    proj_rw.write("note.txt", "hello browser rights\n");
+    let mut env_rw = BTreeMap::new();
+    env_rw.insert(
+        "EASY_MCP_SERVERS".to_string(),
+        json!({
+            "playwright": { "enabled": true, "command": "npx", "args": ["-y", "@playwright/mcp@latest"], "policy": "ask" },
+            "blocked-browser": { "enabled": true, "command": "npx", "args": ["-y", "@playwright/mcp@latest"], "policy": "deny" },
+            "notes-db": { "enabled": true, "command": "uvx", "args": ["mcp-server-sqlite"], "policy": "auto" }
+        })
+        .to_string(),
+    );
+    let srv_rw = TestServer::start_with(
+        "browser-rw",
+        proj_rw,
+        ServerOptions {
+            extra_env: env_rw,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let init_rw = srv_rw
+        .rpc(
+            "initialize",
+            json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "Gemini Web", "version": "1" } }),
+            None,
+        )
+        .await;
+    let sid_rw = init_rw.session_id.clone().expect("rw session id");
+    let ins_rw = init_rw.body["result"]["instructions"].as_str().unwrap_or("");
+    let browser_line = ins_rw
+        .lines()
+        .find(|l| l.starts_with("Browser-based multi-agent invocation"))
+        .unwrap_or("");
+    assert!(
+        browser_line.contains("web_agent_sessions")
+            && browser_line.contains("ext_call (playwright)")
+            && !browser_line.contains("blocked-browser")
+            && !browser_line.contains("notes-db"),
+        "writable init instructions must announce browser-based agent invocation with only non-denied browser MCPs: {ins_rw}"
+    );
+    let first_call_rw = srv_rw
+        .call_tool("read_file", json!({ "path": "note.txt" }), Some(&sid_rw))
+        .await;
+    let ctx_browser_line = first_call_rw
+        .lines()
+        .find(|l| l.starts_with("Browser-based multi-agent invocation"))
+        .unwrap_or("");
+    assert!(
+        ctx_browser_line.contains("web_agent_sessions")
+            && ctx_browser_line.contains("ext_call (playwright)")
+            && !ctx_browser_line.contains("blocked-browser")
+            && !ctx_browser_line.contains("notes-db"),
+        "first tool response session context must announce browser-based agent invocation for web clients: {first_call_rw}"
+    );
+
+    // Read-only server blocks browser interaction tools -> must NOT announce browser-based agent invocation.
+    let proj_ro = TempDir::new("easymcp-browser-ro");
+    proj_ro.write("note.txt", "hello read only\n");
+    proj_ro.write("AGENTS.md", "Read-only project rules.\n");
+    let srv_ro = TestServer::start_with(
+        "browser-ro",
+        proj_ro,
+        ServerOptions {
+            extra_args: vec!["--read-only".to_string()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let init_ro = srv_ro
+        .rpc(
+            "initialize",
+            json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "Gemini Web", "version": "1" } }),
+            None,
+        )
+        .await;
+    let sid_ro = init_ro.session_id.clone().expect("ro session id");
+    let ins_ro = init_ro.body["result"]["instructions"].as_str().unwrap_or("");
+    assert!(
+        !ins_ro.contains("Browser-based multi-agent invocation")
+            && !ins_ro.contains("web_agent_sessions"),
+        "read-only init instructions must NOT claim browser-based agent invocation rights: {ins_ro}"
+    );
+    let first_call_ro = srv_ro
+        .call_tool("read_file", json!({ "path": "note.txt" }), Some(&sid_ro))
+        .await;
+    assert!(
+        first_call_ro.contains("Read-only project rules.")
+            && !first_call_ro.contains("Browser-based multi-agent invocation"),
+        "read-only session context must NOT claim browser-based agent invocation rights: {first_call_ro}"
+    );
+}

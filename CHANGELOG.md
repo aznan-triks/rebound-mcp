@@ -3,6 +3,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.49.0] - 2026-12-20 — Browser-Rights Multi-Agent Invocation Guidance
+
+### Added
+
+**Plain** :
+- **Browser-rights multi-agent hint**: when an agent can interact with browsers (writable mode), rebound-mcp tells it it can invoke and coordinate other AI agents; in read-only mode, this hint is hidden.
+
+**Technical** :
+- `rust/src/mcp.rs`, `rust/src/hooks.rs`, `rust/src/tools.rs`: added `is_browser_mcp_server()`, `enabled_browser_mcp_servers()`, and `browser_agent_invocation_guidance(read_only, ext_servers)`; gated the multi-agent browser invocation instruction in `server_instructions()` on `!read_only`, listed enabled non-denied browser MCP servers (`playwright`, `playwright-chrome`, `chrome-devtools`, `cua-driver`, etc.), and forwarded the same conditional guidance into `build_session_context_block()` so web MCP clients that ignore `initialize.instructions` (e.g. Gemini Web) receive it on their first tool call.
+- `extensions/aistudio-bridge/protocol.js`, `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`, `LLM-GUIDE.md`: added `browser_upload` and `web_agent_sessions` to `WRITE_TOOLS`, added conditional `## Multi-agent delegation (browser rights active)` guidance to `buildSystemInstructions()` when `!cfg.readOnly` and browser invocation tools are available, synced `AUTOCONTINUE_VERSION` to `3.49.0`, and added unit + E2E coverage (`mcp::tests`, `hooks::tests`, `mcp_security_git`, `test-aistudio-bridge.js` #85).
+
 ## [3.48.0] - 2026-12-20 — Web Agent Multi-Session Orchestration, Clean Skills Discovery & Context Deduplication
 
 ### Added

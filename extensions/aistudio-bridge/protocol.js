@@ -33,6 +33,8 @@
     'batch',
     'set_project',
     'virtual_mouse',
+    'browser_upload',
+    'web_agent_sessions',
     'fetch_url',
     'manage_worktree',
     'plan_manage',
@@ -1106,6 +1108,20 @@
     }
 
     const metaTools = getMetaToolsForTransport(opts && opts.transport);
+    const hasWebAgentSessions = projects.some(p =>
+      (Array.isArray(toolsByProject[p.id]) ? toolsByProject[p.id] : []).some(t => t && t.name === 'web_agent_sessions')
+    );
+    const hasSwarmMeta = metaTools.some(mt => mt && mt.name === 'aistudio_spawn_swarm');
+    if (!cfg.readOnly && (hasWebAgentSessions || hasSwarmMeta)) {
+      const invokeTools = [];
+      if (hasSwarmMeta) invokeTools.push('aistudio_spawn_swarm');
+      if (hasWebAgentSessions) invokeTools.push('web_agent_sessions');
+      lines.push(
+        '',
+        '## Multi-agent delegation (browser rights active)',
+        `Because you have browser interaction rights, you can invoke and coordinate other AI agents in parallel using ${invokeTools.join(' or ')} (delegate subtasks, independent reviews, or cross-model checks, collect replies, and close worker tabs when done).`
+      );
+    }
     lines.push('', '## AI Studio self-control tools (dynamic runtime, bidirectional media & human-like UI)');
     lines.push('You can operate Google AI Studio itself like a human (list & pick 2026 models, adjust thinking up to xhigh, temperature, topP, outputLength, mediaResolution, structuredOutput + schema, stopSequences, Google Search, Google Maps, URL Context, Code Execution, Function Calling, attach local project files/images/video/audio/PDF/Office docs via native CDP upload, extract generated images/SVG/audio/video directly to disk, spawn Nano Banana 3 / TTS / Lyria / Omni media workers, inspect/click/rerun/branch UI controls via background CDP + independent virtual cursor, change bridge presets, branch clean handoff tabs, or launch Swarm workers) using the same <rebound_call> JSON syntax:');
     for (const mt of metaTools) {

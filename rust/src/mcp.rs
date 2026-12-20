@@ -965,12 +965,68 @@ impl SessionHub {
     }
 }
 
+pub fn is_browser_mcp_server(name: &str, cfg: &crate::config::ExternalMcpServerConfig) -> bool {
+    if !cfg.enabled || cfg.policy.trim().eq_ignore_ascii_case("deny") {
+        return false;
+    }
+    let matches_browser_token = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.contains("playwright")
+            || low.contains("chrome-devtools")
+            || low.contains("puppeteer")
+            || low.contains("browser")
+            || low.contains("selenium")
+            || low.contains("webdriver")
+            || low.contains("chromedriver")
+            || low.contains("cua-driver")
+    };
+    matches_browser_token(name)
+        || matches_browser_token(&cfg.command)
+        || cfg.args.iter().any(|a| matches_browser_token(a))
+}
+
+pub fn enabled_browser_mcp_servers(
+    ext_servers: &HashMap<String, crate::config::ExternalMcpServerConfig>,
+) -> Vec<String> {
+    let mut names: Vec<String> = ext_servers
+        .iter()
+        .filter(|(name, cfg)| is_browser_mcp_server(name, cfg))
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Returns explicit multi-agent invocation guidance ONLY when the session actually has rights
+/// to interact with browsers (`!read_only`: built-in `web_agent_sessions` + any enabled non-denied
+/// external browser MCP servers). Returns `None` in read-only mode where browser interaction is blocked.
+pub fn browser_agent_invocation_guidance(
+    read_only: bool,
+    ext_servers: &HashMap<String, crate::config::ExternalMcpServerConfig>,
+) -> Option<String> {
+    if read_only {
+        return None;
+    }
+    let browser_mcps = enabled_browser_mcp_servers(ext_servers);
+    let base = "Browser-based multi-agent invocation (browser rights active): you can invoke and coordinate other AI agents in parallel via web_agent_sessions (detect_surface, spawn, configure, send, status, read, close) in the active Chromium profile (Gemini Web, Claude Web, AI Studio, ChatGPT) — switch models while keeping effort at high/max by default, delegate subtasks or independent reviews, collect replies, and close child tabs when done";
+    if browser_mcps.is_empty() {
+        Some(format!("{base}."))
+    } else {
+        Some(format!(
+            "{base} — or via enabled browser MCP servers through ext_call ({}).",
+            browser_mcps.join(", ")
+        ))
+    }
+}
+
 pub fn server_instructions(
     project_root: &Path,
     read_only_folders: &HashMap<String, std::path::PathBuf>,
     budget_ms: u64,
+    read_only: bool,
 ) -> String {
     let budget_sec = (budget_ms as f64 / 1000.0).round() as u64;
+    let ext_servers = crate::config::current_mcp_servers_for_project(project_root);
     let mut lines = vec![
         "Before any task, read AGENTS.md at the root of the shared folder if it exists, then the files it points to.".to_string(),
         "At the start of a conversation (or when switching topic), call set_session_title(title) with the short conversation/chat title (include it in your first batch_read, zero confirmation prompt) so rebound-mcp alerts clearly identify which project, agent, and discussion is active or blocked.".to_string(),
@@ -980,12 +1036,16 @@ pub fn server_instructions(
         "If a call timed out on your side, it may still have executed: check with get_recent_calls, list_changes (files), git_status, or list_jobs before retrying, and pass idempotency_key on writes/patches/tasks/ext_call for safe retries.".to_string(),
         "For multi-file edits use apply_patch (atomic unified diff, one undo entry); for long tasks track steps with plan_manage.".to_string(),
         "When executing multi-step tasks or auto-continued web sessions: update plan_manage as each step completes, end with [REBOUND_WAIT:30s] (or another duration) if waiting for an async/external process to finish before re-checking, and end your final response with [REBOUND_DONE] once every step is complete, or [REBOUND_ASK] when blocked on a human choice, credentials, or owner-only action.".to_string(),
-        "When running inside a web chat without native subagents (Gemini Web, Claude Web, AI Studio): use web_agent_sessions (detect_surface, spawn, configure, send, status, read, close) to open parallel child sessions in the active Chrome profile, switch models while keeping effort at high/max by default, collect results, and close child tabs when done.".to_string(),
+    ];
+    if let Some(guidance) = browser_agent_invocation_guidance(read_only, &ext_servers) {
+        lines.push(guidance);
+    }
+    lines.extend([
         "Git repository in a subfolder: use the repo parameter on git tools (get_current_project lists repositories in the folder).".to_string(),
         "Parallel sessions on the same Git repo: NEVER stop or ask the user for arbitration when a peer session is active — call manage_worktree(action=\"enter\", name=\"<short-task-name>\") immediately to isolate your edits and commits in your own Git worktree (reattachable across reconnects by the same name).".to_string(),
         "Every write, move, or deletion is recorded: list_changes lists them, undo_change reverts them (tell the user after an error).".to_string(),
         "Paths outside this folder are inaccessible, except read-only lent folders read via @name/path (list_directory on \"@\" lists them).".to_string(),
-    ];
+    ]);
 
     if !read_only_folders.is_empty() {
         let mut names: Vec<String> = read_only_folders.keys().map(|k| format!("@{k}")).collect();
@@ -1067,7 +1127,6 @@ pub fn server_instructions(
     if !hooks_summary.is_empty() {
         lines.push(format!("Active harness hooks (auto-discovered + configured): {hooks_summary}."));
     }
-    let ext_servers = crate::config::current_mcp_servers_for_project(project_root);
     let enabled_ext: Vec<String> = ext_servers
         .iter()
         .filter(|(_, c)| c.enabled)
@@ -1229,6 +1288,7 @@ pub async fn handle_rpc(
             if !icons.is_empty() {
                 server_info["icons"] = Value::Array(icons);
             }
+            let read_only = *tool_ctx.read_only.read().unwrap();
             reply(json!({
                 "protocolVersion": ver,
                 "capabilities": {
@@ -1238,7 +1298,7 @@ pub async fn handle_rpc(
                     "logging": {}
                 },
                 "serverInfo": server_info,
-                "instructions": server_instructions(&root, &tool_ctx.current_read_only_folders(), tool_ctx.current_budget_ms())
+                "instructions": server_instructions(&root, &tool_ctx.current_read_only_folders(), tool_ctx.current_budget_ms(), read_only)
             }))
         }
         "notifications/initialized"
@@ -1434,12 +1494,17 @@ pub async fn handle_rpc(
                 let rules = crate::config::current_rules_for_project(&root);
                 if rules.auto_inject_project_context {
                     let ro = tool_ctx.current_read_only_folders();
+                    let read_only = *tool_ctx.read_only.read().unwrap();
+                    let ext_servers = crate::config::current_mcp_servers_for_project(&root);
+                    let browser_guidance =
+                        browser_agent_invocation_guidance(read_only, &ext_servers);
                     if let Some(block) = crate::hooks::build_session_context_block(
                         &root,
                         &ro,
                         &rules,
                         session_id,
                         deadline,
+                        browser_guidance.as_deref(),
                     )
                     .await
                     {
@@ -1822,5 +1887,50 @@ mod tests {
         hub.finish_call(act2, "edit_file", true, 10, "src/lib.rs".to_string(), "s-idle");
         let list_fresh = hub.list_sessions();
         assert!(list_fresh[0]["idleSec"].as_i64().unwrap_or(99) <= 5);
+    }
+
+    #[test]
+    fn browser_agent_invocation_guidance_tracks_browser_rights_and_mcp_policies() {
+        let mk = |enabled: bool, policy: &str, cmd: &str, args: &[&str]| {
+            crate::config::ExternalMcpServerConfig {
+                enabled,
+                command: cmd.to_string(),
+                args: args.iter().map(|s| s.to_string()).collect(),
+                env: HashMap::new(),
+                cwd: String::new(),
+                url: String::new(),
+                headers: HashMap::new(),
+                policy: policy.to_string(),
+                allow_tools: Vec::new(),
+                deny_tools: Vec::new(),
+                auto_tools: Vec::new(),
+                timeout_ms: 10_000,
+            }
+        };
+
+        let empty: HashMap<String, crate::config::ExternalMcpServerConfig> = HashMap::new();
+        // Writable mode: built-in web_agent_sessions grants browser interaction rights.
+        let base_msg = browser_agent_invocation_guidance(false, &empty)
+            .expect("writable mode must inform agents they can invoke other agents");
+        assert!(base_msg.contains("invoke and coordinate other AI agents"));
+        assert!(base_msg.contains("web_agent_sessions"));
+        assert!(!base_msg.contains("ext_call"));
+
+        // Read-only mode: browser tools are blocked -> no multi-agent invocation hint.
+        let mut mixed = HashMap::new();
+        mixed.insert("playwright".to_string(), mk(true, "ask", "npx", &["-y", "@playwright/mcp@latest"]));
+        mixed.insert("chrome-devtools".to_string(), mk(true, "auto", "npx", &["-y", "chrome-devtools-mcp@latest"]));
+        mixed.insert("denied-browser".to_string(), mk(true, "deny", "npx", &["-y", "@playwright/mcp@latest"]));
+        mixed.insert("disabled-browser".to_string(), mk(false, "ask", "npx", &["-y", "@playwright/mcp@latest"]));
+        mixed.insert("sqlite".to_string(), mk(true, "auto", "uvx", &["mcp-server-sqlite"]));
+        assert!(browser_agent_invocation_guidance(true, &mixed).is_none());
+
+        // Writable mode + browser MCPs: lists only enabled non-denied browser MCP servers.
+        let full_msg = browser_agent_invocation_guidance(false, &mixed).unwrap();
+        assert!(full_msg.contains("web_agent_sessions"));
+        assert!(full_msg.contains("chrome-devtools, playwright"));
+        assert!(!full_msg.contains("denied-browser"));
+        assert!(!full_msg.contains("disabled-browser"));
+        assert!(!full_msg.contains("sqlite"));
     }
 }
