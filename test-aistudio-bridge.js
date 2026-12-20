@@ -4956,6 +4956,53 @@ function freePort() {
           wiringOk84,
         })
       );
+
+      // 85. v3.49.0 Browser-rights multi-agent invocation guidance in protocol.js (gated by readOnly & browser tools)
+      const rwPrompt85 = P.buildSystemInstructions({
+        projects: [{ id: 'p85', name: 'demo', folder: 'D:/demo', enabled: true }],
+        toolsByProject: {
+          p85: [
+            { name: 'read_file', description: 'Read', inputSchema: { type: 'object', properties: {} } },
+            { name: 'web_agent_sessions', description: 'Web agent sessions', inputSchema: { type: 'object', properties: {} } },
+          ],
+        },
+        transport: 'cdp',
+      });
+      const roPrompt85 = P.buildSystemInstructions({
+        projects: [{ id: 'p85', name: 'demo', folder: 'D:/demo', enabled: true }],
+        toolsByProject: {
+          p85: [{ name: 'read_file', description: 'Read', inputSchema: { type: 'object', properties: {} } }],
+        },
+        transport: 'cdp',
+      });
+      const extRwPrompt85 = P.buildSystemInstructions({
+        projects: [{ id: 'p85', name: 'demo', folder: 'D:/demo', enabled: true }],
+        toolsByProject: {
+          p85: [
+            { name: 'read_file', description: 'Read', inputSchema: { type: 'object', properties: {} } },
+            { name: 'web_agent_sessions', description: 'Web agent sessions', inputSchema: { type: 'object', properties: {} } },
+          ],
+        },
+        transport: 'ext',
+      });
+      ok(
+        'v3.49.0 buildSystemInstructions announces multi-agent invocation only when browser rights are active (omitted in read-only, respects ext transport)',
+        P.isWriteTool('web_agent_sessions') === true &&
+          P.isWriteTool('browser_upload') === true &&
+          rwPrompt85.includes('## Multi-agent delegation (browser rights active)') &&
+          rwPrompt85.includes('aistudio_spawn_swarm or web_agent_sessions') &&
+          !roPrompt85.includes('## Multi-agent delegation (browser rights active)') &&
+          extRwPrompt85.includes('## Multi-agent delegation (browser rights active)') &&
+          extRwPrompt85.includes('web_agent_sessions') &&
+          !extRwPrompt85.includes('aistudio_spawn_swarm'),
+        JSON.stringify({
+          isWriteWebAgent: P.isWriteTool('web_agent_sessions'),
+          isWriteUpload: P.isWriteTool('browser_upload'),
+          rwHas: rwPrompt85.includes('## Multi-agent delegation (browser rights active)'),
+          roHas: roPrompt85.includes('## Multi-agent delegation (browser rights active)'),
+          extHas: extRwPrompt85.includes('## Multi-agent delegation (browser rights active)'),
+        })
+      );
     }
   }
 

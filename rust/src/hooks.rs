@@ -1234,6 +1234,7 @@ pub async fn build_session_context_block(
     rules: &RulesConfig,
     session_id: &str,
     deadline: Instant,
+    browser_agent_guidance: Option<&str>,
 ) -> Option<String> {
     if !rules.auto_inject_project_context {
         return None;
@@ -1246,6 +1247,7 @@ pub async fn build_session_context_block(
         rules,
         session_id,
         deadline,
+        browser_agent_guidance,
     )
     .await
 }
@@ -1257,6 +1259,7 @@ pub async fn build_session_context_with_home(
     rules: &RulesConfig,
     session_id: &str,
     deadline: Instant,
+    browser_agent_guidance: Option<&str>,
 ) -> Option<String> {
     if !rules.auto_inject_project_context {
         return None;
@@ -1322,8 +1325,11 @@ pub async fn build_session_context_with_home(
         }
         meta_lines.push(format!("Active harness hooks: {}", hparts.join(", ")));
     }
+    if let Some(guidance) = browser_agent_guidance.map(str::trim).filter(|s| !s.is_empty()) {
+        meta_lines.push(guidance.to_string());
+    }
     if !meta_lines.is_empty() {
-        push_section("rebound-mcp auto-detected harness", &meta_lines.join("\n"), 1200);
+        push_section("rebound-mcp auto-detected harness", &meta_lines.join("\n"), 1500);
     }
 
     // 2. Claude conversation startup hooks (SessionStart + UserPromptSubmit)
@@ -1635,7 +1641,7 @@ mod tests {
         let mut rules = RulesConfig::default();
         let ro = HashMap::new();
         let dl = Instant::now() + Duration::from_secs(5);
-        let ctx = build_session_context_with_home(&proj, Some(&home), &ro, &rules, "s-test", dl)
+        let ctx = build_session_context_with_home(&proj, Some(&home), &ro, &rules, "s-test", dl, None)
             .await
             .expect("context should be built");
         assert!(ctx.contains("AGENTS.md"));
@@ -1645,8 +1651,26 @@ mod tests {
         assert!(ctx.contains("/regles-projet"));
         assert!(!ctx.contains("--- CLAUDE.md ---"), "wrapper CLAUDE.md with only @AGENTS.md must not duplicate");
 
+        let guidance = "Browser-based multi-agent invocation (browser rights active): use web_agent_sessions.";
+        let ctx_with_browser = build_session_context_with_home(
+            &proj,
+            Some(&home),
+            &ro,
+            &rules,
+            "s-test",
+            dl,
+            Some(guidance),
+        )
+        .await
+        .expect("context with browser guidance should be built");
+        assert!(
+            ctx_with_browser.contains("Browser-based multi-agent invocation")
+                && ctx_with_browser.contains("web_agent_sessions"),
+            "session context must include browser-agent guidance when provided: {ctx_with_browser}"
+        );
+
         rules.auto_inject_project_context = false;
-        let off = build_session_context_with_home(&proj, Some(&home), &ro, &rules, "s-test", dl).await;
+        let off = build_session_context_with_home(&proj, Some(&home), &ro, &rules, "s-test", dl, Some(guidance)).await;
         assert!(off.is_none());
 
         let _ = fs::remove_dir_all(&tmp);
@@ -1711,7 +1735,7 @@ mod tests {
 
         let ro = HashMap::new();
         let dl = Instant::now() + Duration::from_secs(5);
-        let ctx = build_session_context_with_home(&proj, Some(&home), &ro, &rules, "s-hier", dl)
+        let ctx = build_session_context_with_home(&proj, Some(&home), &ro, &rules, "s-hier", dl, None)
             .await
             .expect("hierarchical context should be built");
         assert!(ctx.contains("SessionStart=1"), "meta must report SessionStart hook: {ctx}");
