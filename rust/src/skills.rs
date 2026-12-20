@@ -110,12 +110,39 @@ pub fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, Strin
         if let Some(end) = rest.find("\n---") {
             let fm = &rest[..end];
             body = &rest[end + 4..];
-            for line in fm.lines() {
+            let fm_lines: Vec<&str> = fm.lines().collect();
+            let mut i = 0;
+            while i < fm_lines.len() {
+                let line = fm_lines[i];
                 if let Some(v) = line.strip_prefix("name:") {
                     name = unquote_yaml(v);
                 } else if let Some(v) = line.strip_prefix("description:") {
-                    desc = unquote_yaml(v);
+                    let trimmed = v.trim();
+                    let is_block = matches!(trimmed, ">" | ">-" | ">+" | "|" | "|-" | "|+");
+                    let mut parts: Vec<String> = Vec::new();
+                    if !is_block && !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                    let mut j = i + 1;
+                    while j < fm_lines.len() {
+                        let next = fm_lines[j];
+                        if next.starts_with(' ') || next.starts_with('\t') {
+                            let t = next.trim();
+                            if !t.is_empty() {
+                                parts.push(t.to_string());
+                            }
+                            j += 1;
+                        } else if next.trim().is_empty() && is_block {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    desc = unquote_yaml(&parts.join(" "));
+                    i = j;
+                    continue;
                 }
+                i += 1;
             }
         }
     }
@@ -133,6 +160,25 @@ pub fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, Strin
         }
     }
     (name, desc)
+}
+
+fn load_gemini_disabled_plugins(home: &Path) -> HashSet<String> {
+    let mut disabled = HashSet::new();
+    let cfg_path = home.join(".gemini").join("config").join("config.json");
+    let Ok(raw) = fs::read_to_string(cfg_path) else {
+        return disabled;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return disabled;
+    };
+    if let Some(plugins) = val.get("plugins").and_then(|v| v.as_object()) {
+        for (k, v) in plugins {
+            if v.get("enabled").and_then(|b| b.as_bool()) == Some(false) {
+                disabled.insert(k.to_ascii_lowercase());
+            }
+        }
+    }
+    disabled
 }
 
 fn unquote_yaml(raw: &str) -> String {
@@ -308,12 +354,16 @@ pub fn discover_skills(
     scan(home.join(".agents").join("skills"), "global", None);
     scan(home.join(".gemini").join("config").join("skills"), "global", None);
 
+    let gemini_disabled = load_gemini_disabled_plugins(&home);
     let plugins_dir = home.join(".gemini").join("config").join("plugins");
     if let Ok(entries) = fs::read_dir(&plugins_dir) {
         let mut pdirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         pdirs.sort();
         for pdir in pdirs {
             let ns = pdir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if gemini_disabled.contains(&ns.to_ascii_lowercase()) {
+                continue;
+            }
             let sdir = pdir.join("skills");
             if sdir.is_dir() {
                 scan(sdir, &format!("plugin:{ns}"), Some(ns));
@@ -574,6 +624,31 @@ mod tests {
         assert_eq!(resolve_skill(&skills, "MY-SKILL").unwrap().name, "my-skill");
         assert_eq!(resolve_skill(&skills, "/supermatt:code-review").unwrap().name, "code-review");
         assert!(resolve_skill(&skills, "/missing-skill").is_err());
+
+        // Multiline YAML block scalars (>, >-, |) must not leak as literal descriptions
+        let multi = "---\nname: folded\ndescription: >-\n  First line of description\n  second line here.\n---\nBody";
+        let (mn, md2) = parse_skill_frontmatter(multi, "fallback");
+        assert_eq!(mn, "folded");
+        assert_eq!(md2, "First line of description second line here.");
+
+        let pipe = "---\nname: literal\ndescription: |\n  Alpha beta.\n  Gamma.\n---\nBody";
+        let (_, md3) = parse_skill_frontmatter(pipe, "fallback");
+        assert_eq!(md3, "Alpha beta. Gamma.");
+    }
+
+    #[test]
+    fn gemini_disabled_plugins_parsed_from_config() {
+        let base = std::env::temp_dir().join(format!("rebound-gem-cfg-{}", crate::config::random_hex(6)));
+        fs::create_dir_all(base.join(".gemini/config")).unwrap();
+        fs::write(
+            base.join(".gemini/config/config.json"),
+            r#"{"plugins":{"vercel-plugin":{"enabled":false},"supermatt":{"enabled":true}}}"#,
+        )
+        .unwrap();
+        let disabled = load_gemini_disabled_plugins(&base);
+        assert!(disabled.contains("vercel-plugin"));
+        assert!(!disabled.contains("supermatt"));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -26,6 +26,7 @@ mod tunnel;
 mod ui;
 mod updater;
 mod virtual_mouse;
+mod web_agent_sessions;
 mod worktree;
 
 use std::path::PathBuf;
