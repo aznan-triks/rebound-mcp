@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.47.4';
+  const AUTOCONTINUE_VERSION = '3.48.0';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -1445,12 +1445,16 @@
   const TITLE_STOPWORDS = new Set([
     'the', 'and', 'for', 'with', 'from', 'into', 'this', 'that', 'your', 'our', 'new', 'chat',
     'les', 'des', 'une', 'sur', 'dans', 'avec', 'pour', 'par', 'mon', 'mes', 'ton', 'tes', 'son', 'ses', 'aux', 'est', 'sont', 'pas',
+    // Generic workflow/project words that caused false cross-project matches (e.g. "Strike of Trois V5 Audit" matching "Audit & evolution video-of-trois")
+    'audit', 'reprise', 'fix', 'debug', 'test', 'tests', 'plan', 'prep', 'etape', 'etapes', 'phase', 'suite',
+    'update', 'mise', 'jour', 'point', 'etat', 'refonte', 'cadrage', 'prompt', 'prompts', 'session', 'mode',
+    'auto', 'mcp', 'rebound', 'projet', 'projets', 'chantier', 'check', 'review', 'sync', 'build', 'release',
   ]);
 
   function extractTitleTokens(s) {
     return normalizeMatchToken(s)
       .split(/[^a-z0-9]+/)
-      .filter(t => t.length >= 3 && !TITLE_STOPWORDS.has(t));
+      .filter(t => t.length >= 3 && !/^v\d+$/.test(t) && !TITLE_STOPWORDS.has(t));
   }
 
   function titleMatchScore(a, b) {
@@ -1468,8 +1472,38 @@
     for (const t of ta) {
       if (setB.has(t)) shared += 1;
     }
-    if (shared >= 2 && shared / minLen >= 0.5) return 70;
+    const union = ta.length + tb.length - shared;
+    const jaccard = union > 0 ? shared / union : 0;
+    if (shared >= 2 && shared / minLen >= 0.5 && jaccard >= 0.45) return 70;
     return 0;
+  }
+
+  function extractExplicitConnectorNames(connectorHints) {
+    const raw = String(connectorHints || '');
+    if (!raw) return [];
+    const out = [];
+    const seen = new Set();
+    const re = /(?:@Rebound[- ]Mcp\/|Connecting to Rebound Mcp\/|\bRebound Mcp\/)([A-Za-z0-9_.-]+)/gi;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      const clean = String(m[1] || '').replace(/\.+$/, '').trim();
+      const norm = normalizeMatchToken(clean);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(clean);
+      }
+    }
+    return out;
+  }
+
+  function serverMatchesConnectorName(serverName, connectorName) {
+    const s = normalizeMatchToken(serverName);
+    const c = normalizeMatchToken(connectorName);
+    if (!s || !c) return false;
+    if (s === c) return true;
+    // Known alias: legacy connector name "easy-mcp" serves the "rebound-mcp" folder
+    if ((s === 'rebound-mcp' && c === 'easy-mcp') || (s === 'easy-mcp' && c === 'rebound-mcp')) return true;
+    return false;
   }
 
   function isPlanRelevantToSession(gt, ctx) {
@@ -1626,6 +1660,37 @@
       const effPlanSessionTitle = pickedPlan ? String(pickedPlan.sessionTitle || '') : String(srv.planSessionTitle || '');
       const effPlanGoal = pickedPlan ? String(pickedPlan.goal || '') : String(srv.planGoal || '');
 
+      // Strict per-session filtering for pendingAttachments so concurrent tabs/browsers sharing an MCP server
+      // NEVER steal each other's queued read_file / screenshot files.
+      const rawAtts = Array.isArray(srv.pendingAttachments) ? srv.pendingAttachments : [];
+      let scopedAtts = [];
+      if (rawAtts.length > 0) {
+        if (matchedSessionId) {
+          scopedAtts = rawAtts.filter(a => {
+            if (!a || typeof a !== 'object') return false;
+            const aSid = String(a.sessionId || '').trim();
+            if (!aSid) return srvSessions.length <= 1;
+            return aSid === matchedSessionId;
+          });
+        } else if (srvSessions.length > 1) {
+          // Multiple concurrent sessions on this server and no unique session matched this tab: refuse to guess.
+          scopedAtts = [];
+        } else if (srvSessions.length === 1) {
+          const onlySess = srvSessions[0] || {};
+          const onlyTitle = String(onlySess.title || onlySess.autoFocus || '').trim();
+          const titleConflict = Boolean(
+            chatTitleRaw &&
+            onlyTitle &&
+            normalizeMatchToken(chatTitleRaw).length >= 4 &&
+            normalizeMatchToken(onlyTitle).length >= 4 &&
+            titleMatchScore(chatTitleRaw, onlyTitle) === 0
+          );
+          scopedAtts = titleConflict ? [] : rawAtts;
+        } else {
+          scopedAtts = rawAtts;
+        }
+      }
+
       return {
         connectedServers: 1,
         availableServers: servers.length,
@@ -1640,7 +1705,7 @@
         activeCalls: matchedSess ? Number(matchedSess.activeCalls || 0) : Number(srv.activeCalls || 0),
         pendingAccessCount: matchedSess ? Number(matchedSess.pendingAccessCount || 0) : Number(srv.pendingAccessCount || 0),
         pendingAccessSummary: matchedSess ? String(matchedSess.pendingAccessSummary || '') : String(srv.pendingAccessSummary || ''),
-        pendingAttachments: Array.isArray(srv.pendingAttachments) ? srv.pendingAttachments : [],
+        pendingAttachments: scopedAtts,
         hasPlan: effHasPlan,
         totalSteps: effTotalSteps,
         doneSteps: effDoneSteps,
@@ -1669,9 +1734,23 @@
     }
 
     // Strict Auto matching: require an explicit positive signal tying THIS chat to a unique server.
+    // Explicit connector veto: if the chat explicitly invokes @Rebound Mcp/<X>, ONLY servers matching
+    // one of those connector names are eligible (prevents hijacking an unrelated server like video-of-trois
+    // when jeux-mobiles is offline or unattached).
+    const explicitConnectors = extractExplicitConnectorNames(ctx.connectorHints || '');
+    let candidateServers = servers;
+    if (explicitConnectors.length > 0) {
+      candidateServers = servers.filter(srv =>
+        explicitConnectors.some(cn => serverMatchesConnectorName(srv.name || '', cn))
+      );
+      if (!candidateServers.length) {
+        return makeNeutral('connector_unmatched', servers.length);
+      }
+    }
+
     const normTitle = normalizeMatchToken(ctx.chatTitle || '');
     const turnHaystack = `${ctx.chatTitle || ''}\n${ctx.connectorHints || ''}\n${String(ctx.lastTurnText || '').slice(-3500)}`;
-    const scored = servers.map(srv => {
+    const scored = candidateServers.map(srv => {
       let score = 0;
       const titles = Array.isArray(srv.sessionTitles) ? srv.sessionTitles : [];
       if (normTitle.length >= 4) {
@@ -1681,7 +1760,7 @@
         }
       }
       const name = String(srv.name || '').trim();
-      if (name && hasProjectNameMention(ctx.connectorHints || '', name)) {
+      if (name && (explicitConnectors.some(cn => serverMatchesConnectorName(name, cn)) || hasProjectNameMention(ctx.connectorHints || '', name))) {
         score = Math.max(score, 90);
       } else if (name && hasProjectNameMention(turnHaystack, name)) {
         score = Math.max(score, 50);
@@ -2501,6 +2580,8 @@
   const GEMINI_RESPONSE_ACTIONS_QUERY = [
     'message-actions',
     '[data-test-id="message-actions"]',
+    '[data-testid="chat-response-action-bar"]',
+    '[data-testid="response-thumbs-up-button"]',
     '.response-footer',
     '.buttons-container',
     'thumb-up-button',
@@ -2515,8 +2596,8 @@
     'button[aria-label*="Copier la r\u00e9ponse" i]',
   ].join(', ');
 
-  const GEMINI_MODEL_TURN_LABEL_RE = /^(?:gemini|model|assistant)\s*\((?:turn|tour)\s+\d+\)/i;
-  const GEMINI_USER_TURN_LABEL_RE = /^(?:you|vous|user|utilisateur)\s*\((?:turn|tour)\s+\d+\)/i;
+  const GEMINI_MODEL_TURN_LABEL_RE = /^(?:gemini|model|assistant)(?:\s*\((?:turn|tour)\s+\d+\))?$/i;
+  const GEMINI_USER_TURN_LABEL_RE = /^(?:you|vous|user|utilisateur)(?:\s*\((?:turn|tour)\s+\d+\))?$/i;
 
   function isGeminiTurnAncestor(el, turns, lastTurn) {
     if (!el || !lastTurn || !Array.isArray(turns) || turns.length <= 1) return false;
@@ -2526,7 +2607,7 @@
       if (t && (t === el || (typeof t.contains === 'function' && t.contains(el)))) return true;
     }
     const ownerTurn = typeof el.closest === 'function'
-      ? el.closest('model-response, message-content.model-response-text, .model-response-text, [data-message-author-role="model"], [data-turn-role="model"], [data-message-author-role="assistant"], [data-turn-role="assistant"]')
+      ? el.closest('model-response, [data-testid="model-response"], [data-test-id="model-response"], message-content.model-response-text, .model-response-text, [data-message-author-role="model"], [data-turn-role="model"], [data-message-author-role="assistant"], [data-turn-role="assistant"]')
       : null;
     return Boolean(ownerTurn && ownerTurn !== lastTurn && !(typeof lastTurn.contains === 'function' && lastTurn.contains(ownerTurn)));
   }
@@ -2682,12 +2763,21 @@
       const root = doc || document;
       const strategies = [
         () => [...root.querySelectorAll('model-response')],
+        () => [...root.querySelectorAll('[data-testid="model-response"], [data-test-id="model-response"]')],
         () => [...root.querySelectorAll('message-content.model-response-text, .model-response-text')],
         () => [...root.querySelectorAll('[data-message-author-role="model"], [data-turn-role="model"], [data-message-author-role="assistant"], [data-turn-role="assistant"]')],
-        // React / Base UI Gemini Web (e.g. Google Pro AI accounts): ARIA turn groups like "Gemini (turn 7)"
+        // React / Base UI Gemini Web (e.g. Google Pro AI / Trial profiles): section[aria-label="Gemini"] or ARIA turn groups like "Gemini (turn 7)"
         () => [...root.querySelectorAll('[aria-label]')].filter(el => {
-          const lbl = String((el && el.getAttribute && el.getAttribute('aria-label')) || '').trim();
-          return GEMINI_MODEL_TURN_LABEL_RE.test(lbl);
+          if (!el || (el.closest && el.closest('nav, aside, header, form, [role="navigation"]'))) return false;
+          const lbl = String((el.getAttribute && el.getAttribute('aria-label')) || '').trim();
+          if (!GEMINI_MODEL_TURN_LABEL_RE.test(lbl)) return false;
+          // Bare "Gemini" without "(turn N)" must be a structural turn container (section/article/role=group), not a brand logo/link
+          if (/^(?:gemini|model|assistant)$/i.test(lbl)) {
+            const tag = String(el.tagName || '').toUpperCase();
+            const role = String((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
+            return tag === 'SECTION' || tag === 'ARTICLE' || role === 'group' || role === 'article';
+          }
+          return true;
         }),
         () => [...root.querySelectorAll('structured-content-container, .response-container-content')],
         // Structural fallback: anchor on visible Response actions toolbars when turn wrapper labels change
@@ -2748,14 +2838,25 @@
       const strategies = [
         () => [...root.querySelectorAll('user-query')],
         () => [...root.querySelectorAll('[data-message-author-role="user"], [data-turn-role="user"], .user-query-container, [id^="user-query-content"]')],
-        // React / Base UI Gemini Web: ARIA turn groups like "You (turn 8)"
+        () => [...root.querySelectorAll('[data-testid="user-prompt-bubble"], [data-test-id="user-prompt-bubble"]')],
+        // React / Base UI Gemini Web: section[aria-label="You"] or ARIA turn groups like "You (turn 8)"
         () => [...root.querySelectorAll('[aria-label]')].filter(el => {
-          const lbl = String((el && el.getAttribute && el.getAttribute('aria-label')) || '').trim();
-          return GEMINI_USER_TURN_LABEL_RE.test(lbl);
+          if (!el || (el.closest && el.closest('nav, aside, header, form, [role="navigation"]'))) return false;
+          const lbl = String((el.getAttribute && el.getAttribute('aria-label')) || '').trim();
+          if (!GEMINI_USER_TURN_LABEL_RE.test(lbl)) return false;
+          if (/^(?:you|vous|user|utilisateur)$/i.test(lbl)) {
+            const tag = String(el.tagName || '').toUpperCase();
+            const role = String((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
+            return tag === 'SECTION' || tag === 'ARTICLE' || role === 'group' || role === 'article';
+          }
+          return true;
         }),
       ];
       for (const fn of strategies) {
-        const list = fn().filter(el => el && el.isConnected && !(el.closest && el.closest('#rebound-autocontinue-host')));
+        let list = fn().filter(el => el && el.isConnected && !(el.closest && el.closest('#rebound-autocontinue-host, nav, aside, [role="navigation"]')));
+        if (list.length > 1) {
+          list = list.filter(el => !list.some(other => other !== el && other.contains && other.contains(el)));
+        }
         if (list.length) return list;
       }
       return [];
@@ -2809,7 +2910,7 @@
         if (typeof el.contains === 'function' && turnNodes.some(t => t && el.contains(t))) return false;
         if (typeof el.querySelector === 'function') {
           try {
-            if (el.querySelector('model-response, user-query, [id^="user-query-content"], [data-message-author-role], [data-turn-role], [aria-label^="You (turn"], [aria-label^="Gemini (turn"]')) {
+            if (el.querySelector('model-response, [data-testid="model-response"], user-query, [data-testid="user-prompt-bubble"], [id^="user-query-content"], [data-message-author-role], [data-turn-role], [aria-label^="You (turn"], [aria-label^="Gemini (turn"], section[aria-label="You"], section[aria-label="Gemini"]')) {
               return false;
             }
           } catch { /* ignore */ }
@@ -2856,7 +2957,7 @@
       };
       const ignore = el => !el || !isVisible(el) || Boolean(
         el.closest && el.closest(
-          '#rebound-autocontinue-host, #gm-neon-dock-wrap, model-response, user-query, [id^="user-query-content"], bard-avatar, nav, header, aside, [data-message-author-role], [data-turn-role], [aria-label^="You (turn"], [aria-label^="Gemini (turn"]'
+          '#rebound-autocontinue-host, #gm-neon-dock-wrap, model-response, [data-testid="model-response"], user-query, [data-testid="user-prompt-bubble"], [id^="user-query-content"], bard-avatar, nav, header, aside, [data-message-author-role], [data-turn-role], [aria-label^="You (turn"], [aria-label^="Gemini (turn"], section[aria-label="You"], section[aria-label="Gemini"]'
         )
       );
       const isValidPreviewImg = img => {
@@ -3338,24 +3439,35 @@
       const root = doc || document;
       const hints = [];
       const seenNodes = new Set();
+      const userTurns = this.findUserTurns(root);
+      const modelTurns = this.findModelTurns(root);
+      const firstUser = userTurns.length ? [userTurns[0]] : [];
       const nodes = [
+        ...firstUser,
+        ...userTurns.slice(-4),
+        ...modelTurns.slice(-4),
         ...root.querySelectorAll(
-          '[class*="tool"], [class*="connector"], [class*="mcp"], [data-test-id*="tool" i], model-response'
+          '[class*="tool"], [class*="connector"], [class*="mcp"], [data-test-id*="tool" i], [data-testid*="tool" i], model-response, [data-testid="model-response"], [data-testid="user-prompt-bubble"]'
         ),
-        ...this.findModelTurns(root).slice(-4),
-        ...this.findUserTurns(root).slice(-4),
       ];
       let checked = 0;
       for (const el of nodes) {
         if (checked > 90) break;
-        if (!el || seenNodes.has(el) || (el.closest && el.closest('#rebound-autocontinue-host'))) continue;
+        if (
+          !el ||
+          seenNodes.has(el) ||
+          (el.closest && el.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap, nav, aside, [role="navigation"], script, style'))
+        ) {
+          continue;
+        }
         seenNodes.add(el);
         checked += 1;
         const txt = String(el.textContent || '');
-        const matches = txt.match(/(?:@?Rebound[- ]Mcp\/[A-Za-z0-9_.-]+|Connecting to Rebound Mcp\/[A-Za-z0-9_.-]+)/gi);
+        const matches = txt.match(/(?:@Rebound[- ]Mcp\/[A-Za-z0-9_.-]+|Connecting to Rebound Mcp\/[A-Za-z0-9_.-]+|\bRebound Mcp\/[A-Za-z0-9_.-]+)/gi);
         if (matches) {
           for (const m of matches) {
-            if (!hints.includes(m)) hints.push(m);
+            const clean = m.replace(/\.+$/, '').trim();
+            if (clean && !hints.includes(clean)) hints.push(clean);
           }
         }
       }
@@ -3363,7 +3475,7 @@
     },
     findComposer(doc) {
       const root = doc || document;
-      const excluded = '#rebound-autocontinue-host, model-response, user-query, [id^="user-query-content"], [data-message-author-role], [data-turn-role], [aria-label^="You (turn"], [aria-label^="Gemini (turn"], [role="dialog"], [role="alertdialog"], mat-dialog-container, nav, aside, header';
+      const excluded = '#rebound-autocontinue-host, #gm-neon-dock-wrap, model-response, [data-testid="model-response"], user-query, [data-testid="user-prompt-bubble"], [id^="user-query-content"], [data-message-author-role], [data-turn-role], [aria-label^="You (turn"], [aria-label^="Gemini (turn"], section[aria-label="You"], section[aria-label="Gemini"], [role="dialog"], [role="alertdialog"], mat-dialog-container, nav, aside, header';
       const selectors = [
         'rich-textarea .ql-editor[contenteditable="true"]',
         '.ql-editor[contenteditable="true"][role="textbox"]',
@@ -3477,10 +3589,11 @@
       };
       const isValidSendBtn = b => Boolean(
         b &&
-        !(b.closest && b.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap')) &&
+        !(b.closest && b.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap, nav, aside, header, [role="navigation"], model-response, [data-testid="model-response"], user-query, [data-testid="user-prompt-bubble"]')) &&
         isVisible(b) &&
         !b.disabled &&
         !(b.getAttribute && b.getAttribute('aria-disabled') === 'true') &&
+        !(b.getAttribute && (b.getAttribute('aria-haspopup') === 'menu' || b.getAttribute('aria-pressed') !== null)) &&
         !isStopLike(b)
       );
       const selectors = [
@@ -3496,12 +3609,18 @@
         'button[title*="Send" i]:not([disabled])',
         'button[title*="Envoyer" i]:not([disabled])',
       ];
-      for (const sel of selectors) {
-        const btn = [...root.querySelectorAll(sel)].find(isValidSendBtn);
-        if (btn) return btn;
+      const composerZone = typeof this.findComposerZone === 'function' ? this.findComposerZone(root) : null;
+      const searchRoots = composerZone && typeof composerZone.querySelectorAll === 'function'
+        ? [composerZone, root]
+        : [root];
+      for (const scope of searchRoots) {
+        for (const sel of selectors) {
+          const btn = [...scope.querySelectorAll(sel)].find(isValidSendBtn);
+          if (btn) return btn;
+        }
       }
       const sendIcons = root.querySelectorAll(
-        'mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"], mat-icon[fonticon="arrow_upward"], mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded'
+        'mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"], mat-icon[fonticon="arrow_upward"], mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded, button span[aria-hidden="true"]'
       );
       for (const ico of sendIcons) {
         const isExplicitAttr = typeof ico.getAttribute === 'function' &&
@@ -3512,7 +3631,6 @@
         if (isValidSendBtn(btn)) return btn;
       }
       // React / Base UI Gemini Web fallback: locate submit / icon-only arrow-up send button inside the composer zone.
-      const composerZone = typeof this.findComposerZone === 'function' ? this.findComposerZone(root) : null;
       if (composerZone && typeof composerZone.querySelectorAll === 'function') {
         const submitBtn = [...composerZone.querySelectorAll('button[type="submit"]:not([disabled])')].find(isValidSendBtn);
         if (submitBtn) return submitBtn;
@@ -3531,7 +3649,11 @@
             if (nonSendRe.test(ascii)) return false;
             const visibleTxt = cleanButtonLabel(b);
             if (visibleTxt.length > 16) return false;
-            const hasGraphic = Boolean(b.querySelector && b.querySelector('svg, mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded'));
+            // React/Base UI (StyleX) renders icon ligatures in <span aria-hidden="true"> (no <svg> or <mat-icon>).
+            const hasGraphic = Boolean(
+              b.querySelector &&
+              b.querySelector('svg, mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded, span[aria-hidden="true"]')
+            );
             if (!hasGraphic && !/^(send|submit|envoyer|ask)$/i.test(visibleTxt)) return false;
             return true;
           });
@@ -3602,12 +3724,18 @@
             await bgSleep(75);
           }
           if (changed) {
-            // Wait briefly for upload preview/spinner to settle before submitting
-            const settleEnd = Date.now() + 12000;
+            // Wait for upload preview/spinner to settle before submitting (Angular + React/Base UI)
+            const settleEnd = Date.now() + 18000;
             while (Date.now() < settleEnd) {
-              const spinner = zone.querySelector && zone.querySelector('mat-progress-spinner, mat-progress-bar, [aria-busy="true"]');
-              if (!spinner || !isVisible(spinner)) break;
-              await bgSleep(150);
+              const spinner = zone.querySelector && zone.querySelector(
+                'mat-progress-spinner, mat-progress-bar, [role="progressbar"], [aria-busy="true"], [class*="spinner" i], [class*="uploading" i]'
+              );
+              const attUploading = typeof this.inspectComposerAttachment === 'function' &&
+                Boolean((this.inspectComposerAttachment(root) || {}).source === 'upload_progress');
+              const sendStillDisabled = typeof this.getComposerSendState === 'function' &&
+                this.getComposerSendState(root) === 'disabled';
+              if ((!spinner || !isVisible(spinner)) && !attUploading && !sendStillDisabled) break;
+              await bgSleep(180);
             }
             await bgSleep(250);
             return { attached: files.length, via };
@@ -3756,10 +3884,16 @@
         return { ok: false, reason: 'Composer text mismatch before send (aborted to prevent duplicate)' };
       }
       let sendBtn = null;
-      const deadline = Date.now() + 1200;
+      const deadline = Date.now() + (hasAttachNow ? 4500 : 1200);
       while (Date.now() < deadline) {
         await bgSleep(35);
         if (didSubmitTakeEffect()) return { ok: true };
+        const attNow = hasAttachNow && typeof this.inspectComposerAttachment === 'function'
+          ? this.inspectComposerAttachment(root)
+          : null;
+        if (attNow && attNow.source === 'upload_progress') {
+          continue;
+        }
         sendBtn = this.findSendButton(root);
         if (sendBtn) break;
         // On non-CDP-first editors, retry ONCE via trusted CDP_INSERT_TEXT ONLY if not yet attempted
@@ -3795,6 +3929,9 @@
         btn && btn.isConnected && (btn.disabled || btn.getAttribute('aria-disabled') === 'true')
       );
       if (sendBtn) {
+        if (typeof sendBtn.scrollIntoView === 'function') {
+          try { sendBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch { /* ignore */ }
+        }
         sendBtn.click();
         const confirmEnd = Date.now() + (hasAttachNow ? 2600 : 1200);
         while (Date.now() < confirmEnd) {
@@ -3817,7 +3954,32 @@
             return { ok: true, pending: true };
           }
         }
-        // Fallback 0: trusted CDP pointer click on the Send button (handles React/Base UI handlers ignoring synthetic .click()).
+        // Fallback 0a: native form.requestSubmit() for React/Base UI forms with an onSubmit handler.
+        const ownerForm = sendBtn.closest ? sendBtn.closest('form') : null;
+        if (
+          !didSubmitTakeEffect() &&
+          !this.isGenerating(root) &&
+          ownerForm &&
+          typeof ownerForm.requestSubmit === 'function'
+        ) {
+          try {
+            const freshForForm = this.findSendButton(root);
+            const isSubmitControl = Boolean(
+              freshForForm &&
+              ownerForm.contains(freshForForm) &&
+              String((freshForForm.getAttribute && freshForForm.getAttribute('type')) || freshForForm.type || '').toLowerCase() === 'submit'
+            );
+            ownerForm.requestSubmit(isSubmitControl ? freshForForm : undefined);
+          } catch { /* ignore */ }
+          const formEnd = Date.now() + 900;
+          while (Date.now() < formEnd) {
+            await bgSleep(45);
+            if (didSubmitTakeEffect()) {
+              return { ok: true };
+            }
+          }
+        }
+        // Fallback 0b: trusted CDP pointer click on the Send button (handles React/Base UI handlers ignoring synthetic .click()).
         if (!didSubmitTakeEffect() && !this.isGenerating(root) && typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
           const freshSendBtn = this.findSendButton(root);
           const r = freshSendBtn && typeof freshSendBtn.getBoundingClientRect === 'function' ? freshSendBtn.getBoundingClientRect() : null;
@@ -3841,8 +4003,21 @@
           }
         }
       }
-      // Fallback 1: focus composer and dispatch synthetic Enter key sequence (only if click was not accepted).
-      if (typeof composer.focus === 'function') composer.focus();
+      // Fallback 1: focus composer (placing caret at end for Lexical) and dispatch synthetic Enter key sequence.
+      const focusComposerEnd = () => {
+        if (typeof composer.focus === 'function') composer.focus();
+        try {
+          const sel = typeof window !== 'undefined' && typeof window.getSelection === 'function' ? window.getSelection() : null;
+          if (sel && typeof document !== 'undefined' && typeof document.createRange === 'function') {
+            const range = document.createRange();
+            range.selectNodeContents(composer);
+            range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        } catch { /* ignore */ }
+      };
+      focusComposerEnd();
       for (const type of ['keydown', 'keypress', 'keyup']) {
         composer.dispatchEvent(new KeyboardEvent(type, {
           key: 'Enter',
@@ -3865,7 +4040,8 @@
       }
       // Fallback 2: trusted CDP Input.dispatchKeyEvent(Enter) — works even in background tabs without stealing focus.
       if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
-        if (typeof composer.focus === 'function') composer.focus();
+        focusComposerEnd();
+        await bgSleep(25);
         await window.__reboundCdpSend({ type: 'CDP_DISPATCH_ENTER', ctrlKey: false }).catch(() => {});
         const cdpEnd = Date.now() + 1200;
         while (Date.now() < cdpEnd) {
@@ -5478,16 +5654,21 @@
       // 1. Try native CDP DOM.setFileInputFiles first (zero base64 overhead, handles large videos/PDFs up to 64 MB)
       try {
         const composer = adapter.findComposer(document);
-        const zone = (composer && composer.closest && composer.closest('input-container, .input-area-container, .input-area, .bottom-container, form, footer'))
+        const zone = (typeof adapter.findComposerZone === 'function' && adapter.findComposerZone(document))
+          || (composer && composer.closest && composer.closest('input-container, .input-area-container, .input-area, .bottom-container, form, footer'))
           || (composer && composer.parentElement && composer.parentElement.parentElement)
           || document.body;
+        // On React/Base UI Gemini Web, <input type="file"> and attachment trays can live in <form>'s immediate wrapper
+        const observeRoot = (zone && zone.tagName === 'FORM' && zone.parentElement && zone.parentElement !== document.body)
+          ? zone.parentElement
+          : zone;
         let domMutated = false;
-        const obs = zone && typeof MutationObserver === 'function'
+        const obs = observeRoot && typeof MutationObserver === 'function'
           ? new MutationObserver(muts => {
               if (muts.some(m => [...m.addedNodes].some(n => n && n.nodeType === 1))) domMutated = true;
             })
           : null;
-        if (obs) obs.observe(zone, { childList: true, subtree: true });
+        if (obs) obs.observe(observeRoot, { childList: true, subtree: true });
         try {
           const cdpResp = await window.__reboundCdpSend({
             type: 'CDP_ATTACH_FILES',
@@ -5497,18 +5678,29 @@
             includeLatestStudioMedia,
           });
           if (cdpResp && cdpResp.ok && Number(cdpResp.attached || 0) > 0) {
-            const waitEnd = Date.now() + 2600;
+            const waitEnd = Date.now() + 3000;
             while (Date.now() < waitEnd && !domMutated) {
+              if (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document)) {
+                domMutated = true;
+                break;
+              }
               await bgSleep(80);
             }
             if (domMutated) {
-              const settleEnd = Date.now() + 12000;
+              // Wait for Angular AND React/Base UI upload spinners and disabled Send state to settle before submitting
+              const settleEnd = Date.now() + 18000;
               while (Date.now() < settleEnd) {
-                const spinner = zone && zone.querySelector && zone.querySelector('mat-progress-spinner, mat-progress-bar, [aria-busy="true"]');
-                if (!spinner || !isVisible(spinner)) break;
-                await bgSleep(150);
+                const spinner = observeRoot && observeRoot.querySelector && observeRoot.querySelector(
+                  'mat-progress-spinner, mat-progress-bar, [role="progressbar"], [aria-busy="true"], [class*="spinner" i], [class*="uploading" i]'
+                );
+                const attUploading = typeof adapter.inspectComposerAttachment === 'function' &&
+                  Boolean((adapter.inspectComposerAttachment(document) || {}).source === 'upload_progress');
+                const sendStillDisabled = typeof adapter.getComposerSendState === 'function' &&
+                  adapter.getComposerSendState(document) === 'disabled';
+                if ((!spinner || !isVisible(spinner)) && !attUploading && !sendStillDisabled) break;
+                await bgSleep(180);
               }
-              await bgSleep(220);
+              await bgSleep(250);
               return { ok: true, attached: Number(cdpResp.attached), via: 'cdp-native', warnings: cdpResp.warnings || [] };
             }
           }
@@ -5900,14 +6092,61 @@
           return;
         }
         if (effectiveDecision.action === 'attach_and_send') {
-          const attIds = Array.isArray(effectiveDecision.attachmentIds) ? effectiveDecision.attachmentIds : [];
+          let attIds = Array.isArray(effectiveDecision.attachmentIds) ? effectiveDecision.attachmentIds.slice() : [];
+          let attachPaths = Array.isArray(effectiveDecision.attachPaths) ? effectiveDecision.attachPaths.slice() : [];
+          let capturePaths = Array.isArray(effectiveDecision.capturePaths) ? effectiveDecision.capturePaths.slice() : [];
+          let attachLabels = Array.isArray(effectiveDecision.attachLabels) ? effectiveDecision.attachLabels.slice() : [];
+          const hasProtocolAttach = effectiveDecision.reason === 'protocol_attach';
+          const matchedPort = groundTruth && groundTruth.matchedPort ? groundTruth.matchedPort : 0;
+          const matchedSid = groundTruth && groundTruth.matchedSessionId ? String(groundTruth.matchedSessionId) : '';
+          const activeProj = resolveActiveProjectName();
+
+          // Atomic server-side claim BEFORE uploading so concurrent tabs/browsers can never steal or double-attach the same queue items.
+          if (attIds.length > 0 && typeof window.__reboundCdpSend === 'function') {
+            try {
+              const claimResp = await window.__reboundCdpSend({
+                type: 'CLAIM_PENDING_ATTACHMENTS',
+                port: matchedPort,
+                project: activeProj,
+                ids: attIds,
+                sessionId: matchedSid,
+                leaseSec: 90,
+              });
+              if (claimResp && claimResp.ok && Array.isArray(claimResp.claimedIds)) {
+                const grantedSet = new Set(claimResp.claimedIds.map(Number));
+                if (grantedSet.size === 0 && !hasProtocolAttach) {
+                  for (const id of attIds) consumedAttachmentIds.add(id);
+                  addLog('attach', 'Skipped pending attachment(s) already claimed by another tab/session', true);
+                  state.status = 'watching';
+                  state.statusReason = 'Attachment handled by owner tab';
+                  render();
+                  return;
+                }
+                attIds = attIds.filter(id => grantedSet.has(Number(id)));
+                if (Array.isArray(claimResp.claimed) && !hasProtocolAttach) {
+                  attachPaths = [];
+                  capturePaths = [];
+                  attachLabels = [];
+                  for (const item of claimResp.claimed) {
+                    if (!item || !item.path) continue;
+                    if (item.kind === 'capture') capturePaths.push(String(item.path));
+                    else attachPaths.push(String(item.path));
+                    attachLabels.push(String(item.path));
+                  }
+                }
+              }
+            } catch {
+              // Older server without /api/attachments/claim: continue with local guards
+            }
+          }
+
           state.status = 'attaching';
-          state.statusReason = `Attaching ${(effectiveDecision.attachLabels || []).length || 1} file(s)...`;
+          state.statusReason = `Attaching ${attachLabels.length || 1} file(s)...`;
           render();
           const attRes = await attachViaBridgeOrDom({
-            project: resolveActiveProjectName(),
-            paths: effectiveDecision.attachPaths || [],
-            capturePaths: effectiveDecision.capturePaths || [],
+            project: activeProj,
+            paths: attachPaths,
+            capturePaths,
             includeLatestStudioMedia: Boolean(effectiveDecision.includeLatestStudioMedia),
           });
           if (attRes && attRes.ok && attRes.attached > 0) {
@@ -5917,15 +6156,15 @@
             if (attIds.length && typeof window.__reboundCdpSend === 'function') {
               window.__reboundCdpSend({
                 type: 'ACK_PENDING_ATTACHMENTS',
-                port: groundTruth && groundTruth.matchedPort ? groundTruth.matchedPort : 0,
-                project: resolveActiveProjectName(),
+                port: matchedPort,
+                project: activeProj,
                 ids: attIds,
               }).catch(() => {});
             }
             const isFr = /\b(etapes?|suite|termines?|terminee?s?|fichiers?|images?|captures?|voir|regarde|analyse|continu\w*)\b/i.test(
               cleanText.normalize ? cleanText.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : cleanText
             );
-            const basePrompt = buildAttachmentFollowUpPrompt(effectiveDecision.attachLabels || [], { isFrench: isFr });
+            const basePrompt = buildAttachmentFollowUpPrompt(attachLabels, { isFrench: isFr });
             recordAutoInjectedPrompt(basePrompt);
             const sendRes = await adapter.submitPrompt(document, basePrompt, {
               allowNonEmpty: true,
@@ -5950,7 +6189,7 @@
               lastProcessedRaw = rawText;
               state.status = 'sent';
               state.statusReason = `Attached ${attRes.attached} file(s) (${attRes.via})`;
-              addLog('attach', `Attached ${attRes.attached} file(s) via ${attRes.via}: ${(effectiveDecision.attachLabels || []).join(', ')}`, true);
+              addLog('attach', `Attached ${attRes.attached} file(s) via ${attRes.via}: ${attachLabels.join(', ')}`, true);
             } else {
               stopNow((sendRes && sendRes.reason) || 'Attached files, but could not submit prompt', true);
             }
@@ -5962,11 +6201,18 @@
               if (typeof window.__reboundCdpSend === 'function') {
                 window.__reboundCdpSend({
                   type: 'ACK_PENDING_ATTACHMENTS',
-                  port: groundTruth && groundTruth.matchedPort ? groundTruth.matchedPort : 0,
-                  project: resolveActiveProjectName(),
+                  port: matchedPort,
+                  project: activeProj,
                   ids: attIds,
                 }).catch(() => {});
               }
+            } else if (attIds.length && typeof window.__reboundCdpSend === 'function') {
+              window.__reboundCdpSend({
+                type: 'RELEASE_PENDING_ATTACHMENTS',
+                port: matchedPort,
+                project: activeProj,
+                ids: attIds,
+              }).catch(() => {});
             }
             if (effectiveDecision.reason === 'mcp_auto_attach' && missingPermanent) {
               attachFailCounts.delete(turnKey);
@@ -7582,6 +7828,7 @@
     hasExplicitCompletionCue,
     hasBlockingUserQuestion,
     resolveScopedGroundTruth,
+    extractExplicitConnectorNames,
     isPlanRelevantToSession,
     titleMatchScore,
     parseWaitDirective,

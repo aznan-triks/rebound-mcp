@@ -2121,7 +2121,7 @@ impl LocalMcpBridge {
     }
 }
 
-async fn handle_ack_pending_attachments_unlocked(client: reqwest::Client, msg: Value) -> Value {
+fn resolve_live_admin_record_for_msg(msg: &Value) -> Option<AdminRecord> {
     let req_port = msg.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
     let req_proj = msg
         .get("project")
@@ -2129,17 +2129,8 @@ async fn handle_ack_pending_attachments_unlocked(client: reqwest::Client, msg: V
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let clear_all = msg.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
-    let ids: Vec<u64> = msg
-        .get("ids")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
-        .unwrap_or_default();
-    if !clear_all && ids.is_empty() {
-        return json!({ "ok": true, "removed": 0 });
-    }
     let records = LocalMcpBridge::list_live_admin_records();
-    let target = if req_port > 0 {
+    if req_port > 0 {
         records.into_iter().find(|r| r.port == req_port)
     } else if !req_proj.is_empty() {
         records.into_iter().find(|r| {
@@ -2152,8 +2143,107 @@ async fn handle_ack_pending_attachments_unlocked(client: reqwest::Client, msg: V
         records.into_iter().next()
     } else {
         None
+    }
+}
+
+async fn handle_claim_pending_attachments_unlocked(
+    client: reqwest::Client,
+    msg: Value,
+    default_claimer: &str,
+) -> Value {
+    let ids: Vec<u64> = msg
+        .get("ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return json!({ "ok": true, "claimed": [], "claimedIds": [] });
+    }
+    let Some(rec) = resolve_live_admin_record_for_msg(&msg) else {
+        return json!({ "ok": false, "error": "No matching live rebound-mcp server for attachment claim." });
     };
-    let Some(rec) = target else {
+    let claimer = msg
+        .get("claimer")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_claimer);
+    let session_id = msg.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+    let lease_sec = msg.get("leaseSec").and_then(|v| v.as_i64()).unwrap_or(90);
+    let url = loopback_url(rec.port, "/api/attachments/claim");
+    match client
+        .post(&url)
+        .header("X-Easy-Mcp-Admin", &rec.admin)
+        .json(&json!({
+            "ids": ids,
+            "claimer": claimer,
+            "sessionId": session_id,
+            "leaseSec": lease_sec,
+        }))
+        .timeout(Duration::from_millis(1200))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<Value>()
+            .await
+            .unwrap_or_else(|_| json!({ "ok": false, "error": "Invalid claim response JSON" })),
+        Ok(resp) => json!({ "ok": false, "error": format!("Claim HTTP {}", resp.status()) }),
+        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
+async fn handle_release_pending_attachments_unlocked(
+    client: reqwest::Client,
+    msg: Value,
+    default_claimer: &str,
+) -> Value {
+    let ids: Vec<u64> = msg
+        .get("ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return json!({ "ok": true, "released": 0 });
+    }
+    let Some(rec) = resolve_live_admin_record_for_msg(&msg) else {
+        return json!({ "ok": false, "error": "No matching live rebound-mcp server for attachment release." });
+    };
+    let claimer = msg
+        .get("claimer")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_claimer);
+    let url = loopback_url(rec.port, "/api/attachments/release");
+    match client
+        .post(&url)
+        .header("X-Easy-Mcp-Admin", &rec.admin)
+        .json(&json!({ "ids": ids, "claimer": claimer }))
+        .timeout(Duration::from_millis(1200))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<Value>()
+            .await
+            .unwrap_or_else(|_| json!({ "ok": true, "released": 0 })),
+        Ok(resp) => json!({ "ok": false, "error": format!("Release HTTP {}", resp.status()) }),
+        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
+async fn handle_ack_pending_attachments_unlocked(client: reqwest::Client, msg: Value) -> Value {
+    let clear_all = msg.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ids: Vec<u64> = msg
+        .get("ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
+        .unwrap_or_default();
+    if !clear_all && ids.is_empty() {
+        return json!({ "ok": true, "removed": 0 });
+    }
+    let Some(rec) = resolve_live_admin_record_for_msg(&msg) else {
         return json!({ "ok": false, "error": "No matching live rebound-mcp server for attachment ack." });
     };
     let url = loopback_url(rec.port, "/api/attachments/ack");
@@ -4250,6 +4340,8 @@ async fn run_cdp_bridge_loop(
     let mut pending_creates: HashMap<u64, PendingCreateTab> = HashMap::new();
     let mut pending_eval_replies: HashMap<u64, (String, String, bool)> = HashMap::new(); // eval_id -> (session_id, req_id, is_fallback)
     enum PendingAttachStep {
+        EvalInput { sid: String, req_id: String, files: Vec<String>, warnings: Vec<String> },
+        DescribeInput { sid: String, req_id: String, files: Vec<String>, warnings: Vec<String> },
         GetDoc { sid: String, req_id: String, files: Vec<String>, warnings: Vec<String> },
         QueryInputs { sid: String, req_id: String, files: Vec<String>, warnings: Vec<String> },
         SetFiles { sid: String, req_id: String, count: usize, warnings: Vec<String> },
@@ -4372,10 +4464,43 @@ async fn run_cdp_bridge_loop(
                         break;
                     }
                 } else {
-                    let dom_id = next_id();
+                    // Pick the best <input type="file"> on the page (skipping webkitdirectory & camera capture,
+                    // preferring image/video accept when uploading media on Angular Gemini and multiple/unrestricted
+                    // accept on React/Base UI Gemini), with DOM.getDocument fallback.
+                    let wants_media = resolved_files.iter().all(|p| {
+                        let low = p.to_ascii_lowercase();
+                        low.ends_with(".png")
+                            || low.ends_with(".jpg")
+                            || low.ends_with(".jpeg")
+                            || low.ends_with(".webp")
+                            || low.ends_with(".gif")
+                            || low.ends_with(".mp4")
+                            || low.ends_with(".webm")
+                            || low.ends_with(".mov")
+                    });
+                    let eval_expr = format!(
+                        r#"(() => {{
+                            const wantsMedia = {wants_media};
+                            const inputs = [...document.querySelectorAll('input[type="file"]')].filter(i => !i.hasAttribute('webkitdirectory') && !i.hasAttribute('capture'));
+                            if (!inputs.length) return null;
+                            const score = i => {{
+                                const acc = String(i.accept || '').trim().toLowerCase();
+                                let s = 0;
+                                if (i.multiple) s += 10;
+                                if (!acc || acc === '*' || acc.includes('*/*')) s += 8;
+                                if (wantsMedia && (acc.includes('image/') || acc.includes('video/'))) s += 12;
+                                if (!wantsMedia && (acc.includes('.pdf') || acc.includes('.txt'))) s += 6;
+                                if (wantsMedia && acc && !acc.includes('image') && !acc.includes('video') && !acc.includes('*')) s -= 8;
+                                return s;
+                            }};
+                            inputs.sort((a, b) => score(b) - score(a));
+                            return inputs[0];
+                        }})()"#
+                    );
+                    let eval_id = next_id();
                     pending_attach_steps.insert(
-                        dom_id,
-                        PendingAttachStep::GetDoc {
+                        eval_id,
+                        PendingAttachStep::EvalInput {
                             sid: ev_sid.clone(),
                             req_id,
                             files: resolved_files,
@@ -4383,10 +4508,10 @@ async fn run_cdp_bridge_loop(
                         },
                     );
                     let cmd = json!({
-                        "id": dom_id,
+                        "id": eval_id,
                         "sessionId": ev_sid,
-                        "method": "DOM.getDocument",
-                        "params": { "depth": 1, "pierce": true }
+                        "method": "Runtime.evaluate",
+                        "params": { "expression": eval_expr, "returnByValue": false, "silent": true }
                     });
                     if ws_tx.send_text(&cmd.to_string()).await.is_err() {
                         break;
@@ -4525,6 +4650,55 @@ async fn run_cdp_bridge_loop(
                                     .to_string()
                                 };
                                 match step {
+                                    PendingAttachStep::EvalInput { sid, req_id, files, warnings } => {
+                                        let obj_id = v.pointer("/result/result/objectId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                        if !obj_id.is_empty() {
+                                            let desc_id = next_id();
+                                            pending_attach_steps.insert(desc_id, PendingAttachStep::DescribeInput { sid: sid.clone(), req_id, files, warnings });
+                                            let dcmd = json!({
+                                                "id": desc_id,
+                                                "sessionId": sid,
+                                                "method": "DOM.describeNode",
+                                                "params": { "objectId": obj_id }
+                                            });
+                                            let _ = ws_tx.send_text(&dcmd.to_string()).await;
+                                        } else {
+                                            let dom_id = next_id();
+                                            pending_attach_steps.insert(dom_id, PendingAttachStep::GetDoc { sid: sid.clone(), req_id, files, warnings });
+                                            let cmd = json!({
+                                                "id": dom_id,
+                                                "sessionId": sid,
+                                                "method": "DOM.getDocument",
+                                                "params": { "depth": 1, "pierce": true }
+                                            });
+                                            let _ = ws_tx.send_text(&cmd.to_string()).await;
+                                        }
+                                    }
+                                    PendingAttachStep::DescribeInput { sid, req_id, files, warnings } => {
+                                        let backend_id = v.pointer("/result/node/backendNodeId").and_then(|x| x.as_i64()).unwrap_or(0);
+                                        if backend_id > 0 {
+                                            let sid_cmd = next_id();
+                                            let count = files.len();
+                                            pending_attach_steps.insert(sid_cmd, PendingAttachStep::SetFiles { sid: sid.clone(), req_id, count, warnings });
+                                            let scmd = json!({
+                                                "id": sid_cmd,
+                                                "sessionId": sid,
+                                                "method": "DOM.setFileInputFiles",
+                                                "params": { "backendNodeId": backend_id, "files": files }
+                                            });
+                                            let _ = ws_tx.send_text(&scmd.to_string()).await;
+                                        } else {
+                                            let dom_id = next_id();
+                                            pending_attach_steps.insert(dom_id, PendingAttachStep::GetDoc { sid: sid.clone(), req_id, files, warnings });
+                                            let cmd = json!({
+                                                "id": dom_id,
+                                                "sessionId": sid,
+                                                "method": "DOM.getDocument",
+                                                "params": { "depth": 1, "pierce": true }
+                                            });
+                                            let _ = ws_tx.send_text(&cmd.to_string()).await;
+                                        }
+                                    }
                                     PendingAttachStep::GetDoc { sid, req_id, files, warnings } => {
                                         let root_id = v.pointer("/result/root/nodeId").and_then(|x| x.as_u64()).unwrap_or(0);
                                         if root_id == 0 {
@@ -4665,7 +4839,9 @@ async fn run_cdp_bridge_loop(
                                 pending_eval_replies.retain(|_, (s, _, _)| s != sid);
                                 pending_attach_steps.retain(|_, step| {
                                     let s = match step {
-                                        PendingAttachStep::GetDoc { sid, .. }
+                                        PendingAttachStep::EvalInput { sid, .. }
+                                        | PendingAttachStep::DescribeInput { sid, .. }
+                                        | PendingAttachStep::GetDoc { sid, .. }
                                         | PendingAttachStep::QueryInputs { sid, .. }
                                         | PendingAttachStep::SetFiles { sid, .. } => sid.as_str(),
                                     };
@@ -5166,6 +5342,12 @@ async fn run_cdp_bridge_loop(
                                             let resolved_key = resolve_cdp_profile_key(&ep_browser, &ep_profiles, req_key);
                                             let (saved_key, saved_preset) = set_prompt_preset_for_profile(&resolved_key, raw_preset);
                                             json!({ "ok": true, "profileKey": saved_key, "promptPreset": saved_preset })
+                                        } else if msg_kind == "CLAIM_PENDING_ATTACHMENTS" {
+                                            let tab_claimer = format!("{}:{ev_sid}", ep_browser);
+                                            handle_claim_pending_attachments_unlocked(gt_c, msg, &tab_claimer).await
+                                        } else if msg_kind == "RELEASE_PENDING_ATTACHMENTS" {
+                                            let tab_claimer = format!("{}:{ev_sid}", ep_browser);
+                                            handle_release_pending_attachments_unlocked(gt_c, msg, &tab_claimer).await
                                         } else if msg_kind == "ACK_PENDING_ATTACHMENTS" {
                                             handle_ack_pending_attachments_unlocked(gt_c, msg).await
                                         } else if msg_kind == "EXECUTE_CALLS" {

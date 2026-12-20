@@ -4671,6 +4671,292 @@ function freePort() {
         JSON.stringify(test83Info)
       );
     }
+
+    // 84. Cross-tab/multi-browser attachment isolation, explicit connector veto, real React/Base UI Trial DOM & StyleX Send / form.requestSubmit (v3.48.0)
+    {
+      const gem84 = AC.getAdapterForHost('gemini.google.com');
+      // (a) False title match regression: "Strike of Trois V5 Audit" MUST NOT match "Audit & evolution video-of-trois"
+      const crossTitleScore84 = AC.titleMatchScore('Strike of Trois V5 Audit', 'Audit & \u00e9volution video-of-trois');
+
+      // (b) Explicit connector veto: chat citing @Rebound Mcp/jeux-mobiles MUST NOT hijack video-of-trois when jeux-mobiles is offline
+      const multiSrv84 = {
+        connectedServers: 2,
+        servers: [
+          {
+            port: 9519,
+            name: 'video-of-trois',
+            folder: 'D:/work/video-of-trois',
+            sessions: [
+              { id: 'sess-refonte', title: 'Refonte V9 \u2014 Audit visuel direct', autoFocus: '', runningJobs: 0, activeCalls: 0, pendingAccessCount: 0 },
+              { id: 'sess-audio', title: 'Montage bande sonore S1E02', autoFocus: '', runningJobs: 0, activeCalls: 0, pendingAccessCount: 0 },
+            ],
+            sessionTitles: ['Refonte V9 \u2014 Audit visuel direct', 'Montage bande sonore S1E02'],
+            pendingAttachments: [
+              { id: 301, kind: 'project', path: 'previs/v7/s1e02/kf.png', mimeType: 'image/png', sessionId: 'sess-refonte' },
+              { id: 302, kind: 'project', path: 'audio/wave.png', mimeType: 'image/png', sessionId: 'sess-audio' },
+            ],
+          },
+          {
+            port: 9502,
+            name: 'rebound-mcp',
+            folder: 'D:/work/rebound-mcp',
+            sessions: [
+              { id: 'sess-reb', title: 'Debug auto-attach cross-tab', autoFocus: '', runningJobs: 0, activeCalls: 0, pendingAccessCount: 0 },
+            ],
+            sessionTitles: ['Debug auto-attach cross-tab'],
+            pendingAttachments: [
+              { id: 401, kind: 'project', path: 'medias/shot.png', mimeType: 'image/png', sessionId: 'sess-reb' },
+            ],
+          },
+        ],
+      };
+      const vetoScoped84 = AC.resolveScopedGroundTruth(multiSrv84, {
+        projectScope: 'auto',
+        chatTitle: 'Strike of Trois V5 Audit',
+        connectorHints: '@Rebound Mcp/jeux-mobiles',
+        lastTurnText: 'Audit video-of-trois reference mention',
+      });
+      // (c) Per-session pendingAttachments filtering: sess-audio gets ONLY 302; unmatched session on multi-session server gets 0
+      const audioScoped84 = AC.resolveScopedGroundTruth(multiSrv84, {
+        projectScope: 'auto',
+        chatTitle: 'Montage bande sonore S1E02',
+        connectorHints: '@Rebound Mcp/video-of-trois',
+        lastTurnText: '',
+      });
+      const ambiguousSess84 = AC.resolveScopedGroundTruth(multiSrv84, {
+        projectScope: 'auto',
+        chatTitle: 'Autre discussion libre',
+        connectorHints: '@Rebound Mcp/video-of-trois',
+        lastTurnText: '',
+      });
+      // (d) Single-session server with conflicting chat title MUST NOT leak its attachment into another tab
+      const singleConflict84 = AC.resolveScopedGroundTruth(multiSrv84, {
+        projectScope: 'auto',
+        chatTitle: 'Recette tarte aux pommes',
+        connectorHints: '@Rebound Mcp/easy-mcp',
+        lastTurnText: '',
+      });
+
+      // (e) Real React/Base UI Trial DOM: section[aria-label="You"] / [data-testid="user-prompt-bubble"],
+      //     section[aria-label="Gemini"][data-testid="model-response"], sidebar <nav> ignored, StyleX <span aria-hidden="true">arrow_upward</span> Send, form.requestSubmit()
+      let dom84Ok = false;
+      let dom84Info = {};
+      const prevDoc84 = global.document;
+      const prevWin84 = global.window;
+      const prevInputEv84 = global.InputEvent;
+      try {
+        if (typeof global.InputEvent === 'undefined') {
+          global.InputEvent = class InputEvent { constructor(t, o) { this.type = t; Object.assign(this, o || {}); } };
+        }
+        const mk84 = (tag, opts = {}) => {
+          const attrs = Object.assign({}, opts.attrs || {});
+          const n = {
+            tagName: String(tag || 'DIV').toUpperCase(),
+            isConnected: true,
+            disabled: Boolean(opts.disabled),
+            isContentEditable: Boolean(opts.isContentEditable),
+            get textContent() { return opts.getText ? opts.getText() : (opts.text || ''); },
+            get innerText() { return opts.getText ? opts.getText() : (opts.text || ''); },
+            className: opts.className || '',
+            classList: { contains: c => (opts.classes || []).includes(c) },
+            parentElement: opts.parent || null,
+            nextElementSibling: null,
+            previousElementSibling: null,
+            getAttribute: k => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+            hasAttribute: k => Object.prototype.hasOwnProperty.call(attrs, k),
+            getBoundingClientRect: () => ({
+              left: opts.left || 0,
+              top: opts.top || 0,
+              right: (opts.left || 0) + (opts.w || 36),
+              bottom: (opts.top || 0) + (opts.h || 36),
+              width: opts.w || 36,
+              height: opts.h || 36,
+            }),
+            getClientRects: () => [{}],
+            closest: sel => {
+              let cur = n;
+              while (cur) {
+                if (cur._matches && cur._matches(sel)) return cur;
+                cur = cur.parentElement;
+              }
+              return null;
+            },
+            contains: child => {
+              let cur = child;
+              while (cur) {
+                if (cur === n) return true;
+                cur = cur.parentElement;
+              }
+              return false;
+            },
+            focus: () => { global.document.activeElement = n; },
+            click: () => { if (opts.onClick) opts.onClick(); },
+            requestSubmit: btn => { if (opts.onRequestSubmit) opts.onRequestSubmit(btn); },
+            replaceChildren: () => {},
+            appendChild: () => {},
+            dispatchEvent: () => true,
+            cloneNode: () => ({ textContent: n.textContent, querySelectorAll: () => [] }),
+            querySelector: sel => (opts.qs ? opts.qs(sel) : null),
+            querySelectorAll: sel => (opts.qsa ? opts.qsa(sel) : []),
+            _matches: opts.matches || (() => false),
+          };
+          return n;
+        };
+
+        const navEl84 = mk84('nav', { matches: sel => sel.includes('nav'), text: '@Rebound Mcp/jeux-mobiles sidebar item' });
+        const sidebarHintNode84 = mk84('div', {
+          parent: navEl84,
+          text: '@Rebound Mcp/jeux-mobiles sidebar item',
+        });
+        const userBubble84 = mk84('div', {
+          attrs: { 'data-testid': 'user-prompt-bubble' },
+          matches: sel => sel.includes('user-prompt-bubble'),
+          text: '@Rebound Mcp/easy-mcp regarde rebound-mcp/rebound-mcp.exe',
+        });
+        const modelTurn84 = mk84('section', {
+          attrs: { 'aria-label': 'Gemini', 'data-testid': 'model-response' },
+          matches: sel => sel.includes('model-response'),
+          text: 'Analyse termin\u00e9e.',
+        });
+
+        let compText84 = 'Rebound Auto a joint directement dans cette conversation : shot.png.';
+        let requestSubmitCalled84 = false;
+        const form84 = mk84('form', {
+          h: 109,
+          matches: sel => sel.includes('form'),
+          onRequestSubmit: () => {
+            requestSubmitCalled84 = true;
+            compText84 = '';
+          },
+        });
+        const arrowSpan84 = mk84('span', { attrs: { 'aria-hidden': 'true' }, text: 'arrow_upward' });
+        const stylexSendBtn84 = mk84('button', {
+          left: 1030, top: 829, w: 32, h: 32,
+          attrs: { type: 'submit' },
+          parent: form84,
+          text: 'arrow_upward',
+          qs: sel => (sel.includes('span[aria-hidden="true"]') ? arrowSpan84 : null),
+          // Synthetic .click() ignored by React/Base UI; form.requestSubmit() handles it!
+          onClick: () => {},
+        });
+        arrowSpan84.parentElement = stylexSendBtn84;
+        arrowSpan84.closest = sel => (sel.includes('button') ? stylexSendBtn84 : null);
+        const dictateBtn84 = mk84('button', {
+          left: 990, top: 829, w: 32, h: 32,
+          attrs: { 'aria-label': 'Dictate', 'aria-pressed': 'false' },
+          parent: form84,
+          text: 'mic',
+        });
+        const comp84 = mk84('div', {
+          isContentEditable: true,
+          parent: form84,
+          getText: () => compText84,
+          attrs: { contenteditable: 'true', role: 'textbox', 'aria-label': 'Ask Gemini', 'data-lexical-editor': 'true' },
+        });
+        form84.qsa = sel => {
+          if (sel.includes('button[type="submit"]')) return [stylexSendBtn84];
+          if (sel.includes('button:not([disabled])')) return [dictateBtn84, stylexSendBtn84];
+          return [];
+        };
+
+        global.document = {
+          hidden: false,
+          activeElement: null,
+          createRange: () => ({ selectNodeContents: () => {}, collapse: () => {} }),
+          querySelectorAll: sel => {
+            if (sel === 'model-response' || sel === 'user-query') return [];
+            if (sel.includes('[data-testid="model-response"]')) return [modelTurn84];
+            if (sel.includes('[data-testid="user-prompt-bubble"]')) return [userBubble84];
+            if (sel.includes('[class*="tool"]')) return [sidebarHintNode84, userBubble84, modelTurn84];
+            if (sel.includes('span[aria-hidden="true"]')) return [arrowSpan84];
+            if (sel.includes('contenteditable') || sel.includes('Ask')) return [comp84];
+            return [];
+          },
+        };
+        global.window = {
+          innerWidth: 1216,
+          innerHeight: 926,
+          getSelection: () => ({ removeAllRanges: () => {}, addRange: () => {} }),
+        };
+
+        const foundUsers84 = gem84.findUserTurns(global.document);
+        const foundModels84 = gem84.findModelTurns(global.document);
+        const hints84 = gem84.detectConnectorHints(global.document);
+        const extractedConn84 = AC.extractExplicitConnectorNames(hints84);
+        const foundSend84 = gem84.findSendButton(global.document);
+        const submitRes84 = await gem84.submitPrompt(global.document, compText84, {
+          allowNonEmpty: true,
+          allowStaleOnly: true,
+        });
+
+        dom84Info = {
+          foundUsersLen: foundUsers84.length,
+          foundModelsLen: foundModels84.length,
+          hints84,
+          extractedConn84,
+          foundSendIsStylex: foundSend84 === stylexSendBtn84,
+          requestSubmitCalled84,
+          submitRes84,
+        };
+        dom84Ok = Boolean(
+          foundUsers84.length === 1 &&
+          foundModels84.length === 1 &&
+          hints84.includes('@Rebound Mcp/easy-mcp') &&
+          !hints84.includes('jeux-mobiles') &&
+          !hints84.includes('rebound-mcp.exe') &&
+          extractedConn84.length === 1 &&
+          extractedConn84[0].toLowerCase() === 'easy-mcp' &&
+          foundSend84 === stylexSendBtn84 &&
+          requestSubmitCalled84 &&
+          submitRes84 && submitRes84.ok
+        );
+      } finally {
+        if (prevDoc84 === undefined) delete global.document; else global.document = prevDoc84;
+        if (prevWin84 === undefined) delete global.window; else global.window = prevWin84;
+        if (prevInputEv84 === undefined) delete global.InputEvent; else global.InputEvent = prevInputEv84;
+      }
+
+      const acSrc84 = fs.readFileSync(path.join(ROOT, 'extensions/aistudio-bridge/autocontinue.js'), 'utf8');
+      const aistudioRs84 = fs.readFileSync(path.join(ROOT, 'rust/src/aistudio.rs'), 'utf8');
+      const serverRs84 = fs.readFileSync(path.join(ROOT, 'rust/src/server.rs'), 'utf8');
+      const wiringOk84 = Boolean(
+        acSrc84.includes("type: 'CLAIM_PENDING_ATTACHMENTS'") &&
+        acSrc84.includes("type: 'RELEASE_PENDING_ATTACHMENTS'") &&
+        acSrc84.includes('[role="progressbar"]') &&
+        aistudioRs84.includes('CLAIM_PENDING_ATTACHMENTS') &&
+        aistudioRs84.includes('RELEASE_PENDING_ATTACHMENTS') &&
+        aistudioRs84.includes('webkitdirectory') &&
+        serverRs84.includes('/api/attachments/claim') &&
+        serverRs84.includes('/api/attachments/release')
+      );
+
+      ok(
+        'v3.48.0 cross-tab/multi-browser attachment isolation (sessionId + atomic claim + connector veto) and real React/Base UI Trial turns, StyleX Send & form.requestSubmit work',
+        crossTitleScore84 === 0 &&
+          vetoScoped84.scopeMatched === false &&
+          vetoScoped84.scopeMode === 'connector_unmatched' &&
+          vetoScoped84.pendingAttachments.length === 0 &&
+          audioScoped84.scopeMatched === true &&
+          audioScoped84.pendingAttachments.length === 1 &&
+          audioScoped84.pendingAttachments[0].id === 302 &&
+          ambiguousSess84.scopeMatched === true &&
+          ambiguousSess84.pendingAttachments.length === 0 &&
+          singleConflict84.scopeMatched === true &&
+          singleConflict84.matchedProject === 'rebound-mcp' &&
+          singleConflict84.pendingAttachments.length === 0 &&
+          dom84Ok &&
+          wiringOk84,
+        JSON.stringify({
+          crossTitleScore84,
+          vetoMode: vetoScoped84.scopeMode,
+          audioAtts: audioScoped84.pendingAttachments.map(a => a.id),
+          ambiguousAtts: ambiguousSess84.pendingAttachments.map(a => a.id),
+          singleConflictAtts: singleConflict84.pendingAttachments.map(a => a.id),
+          dom84Info,
+          wiringOk84,
+        })
+      );
+    }
   }
 
   console.log(results.join('\n'));

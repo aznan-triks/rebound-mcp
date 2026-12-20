@@ -618,6 +618,7 @@ pub const SIDE_EFFECT_TOOLS: &[&str] = &[
     "ext_call",
     "virtual_mouse",
     "browser_upload",
+    "web_agent_sessions",
     "request_access",
     "set_project",
 ];
@@ -733,6 +734,8 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, allow_private_network: b
             json!({"type":"object","properties":{"action":{"type":"string","enum":["status","list_windows","inspect","screenshot","move","click","double_click","right_click","scroll","type_text","press_key","hotkey","hide"]},"hwnd":{"type":"integer","description":"Target window handle from list_windows"},"pid":{"type":"integer","description":"Optional target process ID"},"title":{"type":"string","description":"Optional case-insensitive window title/process filter"},"query":{"type":"string","description":"Optional filter for list_windows or inspect"},"x":{"type":"number","description":"Window-local X pixel (or screen X for move without window)"},"y":{"type":"number","description":"Window-local Y pixel (or screen Y for move without window)"},"element_name":{"type":"string","description":"UI Automation element Name for background Invoke/Value"},"automation_id":{"type":"string","description":"UI Automation AutomationId for background Invoke/Value"},"text":{"type":"string","description":"Text to write via background UIA ValuePattern or WM_CHAR"},"key":{"type":"string","description":"Key or chord for press_key/hotkey: enter, tab, escape, space, backspace, delete, arrows, home, end, pageup, pagedown, f1-f12, a-z, 0-9, with ctrl/shift/alt/win (e.g. ctrl+a, ctrl+shift+t)"},"keys":{"type":"array","items":{"type":"string"},"description":"Sequence of keys/chords sent in order, all resolved before anything is sent (e.g. [\"ctrl+a\", \"delete\", \"enter\"])"},"delta_y":{"type":"integer","description":"Vertical wheel delta (default -120 = scroll down)"},"delta_x":{"type":"integer","description":"Horizontal wheel delta"},"max_elements":{"type":"integer","description":"Max UIA elements returned by inspect (default 100)"}},"required":["action"]}), false, false),
         def("browser_upload", "Upload one or more project files to an open Chromium browser tab (Google Colab, Google Drive, web forms, etc.) in the background via CDP — NEVER opens an OS file picker dialog, NEVER moves the user's physical mouse, and NEVER steals window focus. Supports static <input type=\"file\"> (selector) and dynamic file choosers (trigger_selector or trigger_text). Enforces project folder jail and secret-file rules.",
             json!({"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"Project-relative file paths to upload"},"path":{"type":"string","description":"Single project-relative file path (shorthand for paths)"},"url_contains":{"type":"string","description":"Case-insensitive substring of the target browser tab URL"},"title":{"type":"string","description":"Case-insensitive substring of the target browser tab title"},"selector":{"type":"string","description":"CSS selector for <input type=\"file\"> (default) or clickable upload trigger"},"trigger_selector":{"type":"string","description":"CSS selector of a button that dynamically opens a file chooser (e.g. Colab/Drive)"},"trigger_text":{"type":"string","description":"Visible text or aria-label of a button that dynamically opens a file chooser"},"cdp_port":{"type":"integer","description":"Optional explicit Chromium CDP port (auto-discovers if omitted)"},"timeout_ms":{"type":"integer","description":"Timeout in ms waiting for dynamic file chooser (500-12000, default 5000)"}}}), false, false),
+        def("web_agent_sessions", "Self-orchestrate child web AI chat sessions inside the currently running Chromium profile via background CDP (for web chatbots without native subagents such as Gemini Web, Claude Web, AI Studio, ChatGPT). Opens new tabs in the same authenticated profile preserving /u/N/ accounts, changes the target model while enforcing high/max effort by default (never silently dropping effort), injects prompts, polls status, reads replies, and closes spawned tabs cleanly (max 3 concurrent children, max depth 1). Actions: detect_surface, list, spawn, configure, send, status, read, close.",
+            json!({"type":"object","properties":{"action":{"type":"string","enum":["detect_surface","list","spawn","configure","send","status","read","close"]},"surface":{"type":"string","enum":["gemini_web","claude_web","ai_studio","chatgpt"],"description":"Target web AI surface (defaults to current tab surface)"},"target_id":{"type":"string","description":"CDP targetId returned by detect_surface, list, or spawn"},"url_contains":{"type":"string","description":"Optional case-insensitive URL substring to match an open tab"},"title":{"type":"string","description":"Optional case-insensitive title substring to match an open tab"},"account_prefix":{"type":"string","description":"Optional Google multi-account prefix such as /u/3 (auto-inherited from parent tab)"},"model":{"type":"string","description":"Target model name to select (e.g. Pro, Thinking, Opus, Sonnet, Gemini 4)"},"effort":{"type":"string","enum":["high","max","xhigh","medium","low"],"description":"Reasoning effort level (default: high; high/max/xhigh enforced by default)"},"require_max_effort":{"type":"boolean","description":"Verify effort stays at high/max before sending (default: true)"},"prompt":{"type":"string","description":"Prompt text to inject and submit in the target tab"},"role":{"type":"string","description":"Short label for the spawned worker session"},"parent_depth":{"type":"integer","description":"Current nesting depth (0 for root; max depth 1)"},"max_chars":{"type":"integer","description":"Max response characters returned by read/status (default 16000 for read)"},"force":{"type":"boolean","description":"Allow closing a tab not spawned by web_agent_sessions (default: false)"},"cdp_port":{"type":"integer","description":"Optional explicit Chromium CDP port (auto-discovers if omitted)"}},"required":["action"]}), false, false),
         def("request_access", "Ask the user (via the rebound-mcp UI) to grant access to an extra folder, a host task, a read-only file override, a discovered external MCP server (ext_server), or an external MCP tool (ext_tool).",
             json!({"type":"object","properties":{"kind":{"type":"string","enum":["folder","task","read_only_override","ext_tool","ext_server"]},"target":{"type":"string"},"reason":{"type":"string"},"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["kind","target","reason"]}), true, false),
         def("check_access_request", "Check the user's decision on a pending access request created by request_access or run_task.",
@@ -891,6 +894,20 @@ pub fn extract_target(name: &str, args: &Value) -> String {
             tab.to_string()
         } else {
             format!("{first} -> {tab}")
+        };
+    }
+    if name == "web_agent_sessions" {
+        let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+        let tgt = args
+            .get("target_id")
+            .and_then(|v| v.as_str())
+            .or_else(|| args.get("surface").and_then(|v| v.as_str()))
+            .or_else(|| args.get("model").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        return if tgt.is_empty() {
+            act.to_string()
+        } else {
+            format!("{act} {tgt}")
         };
     }
     if matches!(name, "interact_job" | "job_status" | "stop_job") {
@@ -1215,6 +1232,29 @@ fn record_scene_call(
         ev.insert("outil".into(), json!(name));
         ev.insert("server".into(), json!("browser-cdp"));
         ev.insert("tool".into(), json!("upload"));
+        ev.insert("cible".into(), json!(target_lbl));
+        ev.insert("ok".into(), json!(ok));
+        let summary: String = text.chars().take(260).collect();
+        ev.insert("summary".into(), json!(summary));
+        if !session_id.is_empty() {
+            ev.insert("sessionId".into(), json!(session_id));
+            ctx.hub
+                .lock()
+                .unwrap()
+                .set_session_activity(session_id, name, &target_lbl, "ext");
+        }
+        ctx.scene.lock().unwrap().push(ev);
+        return;
+    }
+
+    if name == "web_agent_sessions" {
+        let target_lbl = extract_target(name, args);
+        let mut ev = Map::new();
+        ev.insert("type".into(), json!("ext"));
+        ev.insert("zone".into(), json!("ext"));
+        ev.insert("outil".into(), json!(name));
+        ev.insert("server".into(), json!("browser-cdp"));
+        ev.insert("tool".into(), json!(args.get("action").and_then(|v| v.as_str()).unwrap_or("list")));
         ev.insert("cible".into(), json!(target_lbl));
         ev.insert("ok".into(), json!(ok));
         let summary: String = text.chars().take(260).collect();
@@ -1812,10 +1852,17 @@ async fn execute_single_tool(
             let abs = resolve_read(&root, &ctx.current_read_only_folders(), p, skip_jail)?;
             let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
             assert_read_allowed(&rules, &rel, &abs, p)?;
+            let mut read_hook_in = json!({ "file_path": path_for_hook(&abs) });
+            if let Some(off) = args.get("offset").and_then(|v| v.as_i64()) {
+                read_hook_in["offset"] = json!(off);
+            }
+            if let Some(lim) = args.get("limit").and_then(|v| v.as_u64()) {
+                read_hook_in["limit"] = json!(lim);
+            }
             let hook_note = run_pre_tool_hook(
                 &rules,
                 "Read",
-                json!({ "file_path": path_for_hook(&abs) }),
+                read_hook_in,
                 &root,
                 session_id,
             )
@@ -3734,6 +3781,24 @@ async fn execute_single_tool(
                 &root,
                 &rules,
                 skip_jail,
+                remaining,
+            ))
+            .await?;
+            Ok(with_hook_note(out, hook_note))
+        }
+        "web_agent_sessions" => {
+            let hook_note = run_pre_tool_hook(
+                &rules,
+                "web_agent_sessions",
+                args.clone(),
+                &root,
+                session_id,
+            )
+            .await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let out = Box::pin(crate::web_agent_sessions::execute_web_agent_sessions(
+                &args,
+                session_id,
                 remaining,
             ))
             .await?;

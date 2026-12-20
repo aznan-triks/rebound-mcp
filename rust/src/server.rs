@@ -1693,6 +1693,39 @@ async fn handle_admin(
                 None => (StatusCode::NOT_FOUND, Json(json!({ "error": "Request not found" }))).into_response(),
             }
         }
+        (Method::POST, "/api/attachments/claim") => {
+            let b = parse_body();
+            let ids: Vec<u64> = b
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
+                .unwrap_or_default();
+            let claimer = b.get("claimer").and_then(|v| v.as_str()).unwrap_or("");
+            let session_id = b.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+            let lease_sec = b.get("leaseSec").and_then(|v| v.as_i64()).unwrap_or(90);
+            let claimed = state
+                .hub
+                .lock()
+                .unwrap()
+                .claim_pending_attachments(&ids, claimer, session_id, lease_sec);
+            let claimed_ids: Vec<u64> = claimed.iter().map(|a| a.id).collect();
+            Json(json!({ "ok": true, "claimed": claimed, "claimedIds": claimed_ids })).into_response()
+        }
+        (Method::POST, "/api/attachments/release") => {
+            let b = parse_body();
+            let ids: Vec<u64> = b
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
+                .unwrap_or_default();
+            let claimer = b.get("claimer").and_then(|v| v.as_str()).unwrap_or("");
+            let released = state
+                .hub
+                .lock()
+                .unwrap()
+                .release_pending_attachments(&ids, claimer);
+            Json(json!({ "ok": true, "released": released })).into_response()
+        }
         (Method::POST, "/api/attachments/ack") => {
             let b = parse_body();
             let clear_all = b.get("all").and_then(|v| v.as_bool()).unwrap_or(false);

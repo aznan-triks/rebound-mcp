@@ -1699,6 +1699,7 @@ fn s2_d4_canonical_tool_classification_is_exhaustive_and_backend_mode_gate_enfor
     assert!(!crate::tools::is_side_effect_tool("read_file"));
     assert!(crate::tools::is_side_effect_tool("virtual_mouse"));
     assert!(crate::tools::is_side_effect_tool("browser_upload"));
+    assert!(crate::tools::is_side_effect_tool("web_agent_sessions"));
     assert!(crate::tools::is_side_effect_tool("fetch_url"));
     assert!(crate::tools::is_side_effect_tool("plan_manage"));
     assert!(crate::tools::is_side_effect_tool("request_access"));
@@ -1713,6 +1714,7 @@ fn s2_d4_canonical_tool_classification_is_exhaustive_and_backend_mode_gate_enfor
     assert!(check_backend_mode_gate("read_auto", "write_file", false, false).is_err());
     assert!(check_backend_mode_gate("read_auto", "virtual_mouse", false, false).is_err());
     assert!(check_backend_mode_gate("read_auto", "browser_upload", false, false).is_err());
+    assert!(check_backend_mode_gate("read_auto", "web_agent_sessions", false, false).is_err());
     assert!(check_backend_mode_gate("read_auto", "fetch_url", false, false).is_err());
     assert!(check_backend_mode_gate("read_auto", "write_file", true, false).is_ok());
     assert!(check_backend_mode_gate("manual", "read_file", false, false).is_err());

@@ -1487,7 +1487,7 @@ pub async fn build_session_context_with_home(
         push_section("rules.extraInstructions", &rules.extra_instructions, 1500);
     }
 
-    // 6. Global user instructions (~/.claude/CLAUDE.md or ~/.gemini/GEMINI.md) if budget remains
+    // 6. Global user instructions (~/.claude/CLAUDE.md or fallback ~/.gemini/GEMINI.md) if budget remains
     if let Some(home) = home_dir {
         for (rel, label) in [
             (".claude/CLAUDE.md", "~/.claude/CLAUDE.md"),
@@ -1498,7 +1498,10 @@ pub async fn build_session_context_with_home(
                 let fstr = display_path(&p);
                 if !is_path_blocked_by_rules(rules, &fstr, &p) {
                     if let Ok(txt) = fs::read_to_string(&p) {
-                        push_section(label, &txt, 1500);
+                        if !txt.trim().is_empty() {
+                            push_section(label, &txt, 1500);
+                            break;
+                        }
                     }
                 }
             }

@@ -3,6 +3,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.48.0] - 2026-12-20 — Web Agent Multi-Session Orchestration, Clean Skills Discovery & Context Deduplication
+
+### Added
+
+**Plain** :
+- **Web AI chats can open and coordinate worker tabs**: assistants on Gemini Web, Claude Web, AI Studio, or ChatGPT can spawn child chats in your active Chrome profile, switch models while keeping high/max effort, send prompts, read replies, and close tabs.
+
+**Technical** :
+- `rust/src/web_agent_sessions.rs`, `rust/src/tools.rs`, `rust/src/mcp.rs`: added the consolidated `web_agent_sessions` MCP tool (`detect_surface`, `list`, `spawn`, `configure`, `send`, `status`, `read`, `close`) operating over loopback CDP on the active Chromium profile without launching duplicate profiles or stealing focus; preserves `/u/N/` Google accounts, enforces `MAX_CONCURRENT_CHILDREN=3`, `MAX_SPAWN_DEPTH=1`, and a `require_max_effort` guard (default `high`), plus unit tests and `server_instructions` guidance.
+
+### Fixed
+
+**Plain** :
+- **Cleaner skill list and leaner session context**: disabled Antigravity plugins stay hidden from `list_skills`, multi-line descriptions display cleanly, parallel startup calls no longer inject context twice, and paged reads skip false warnings.
+- **No more cross-tab file leaks & reliable auto-send on Gemini Web (Pro / Trial)**: queued files now lock to their owning tab instead of leaking into other open tabs or browsers, and React/Base UI profiles wait for uploads to finish before sending cleanly.
+
+**Technical** :
+- `rust/src/skills.rs`: added multi-line YAML block scalar parsing (`>`, `>-`, `|`, `|-`) in `parse_skill_frontmatter()` and filtered out plugins marked `enabled: false` in `~/.gemini/config/config.json` (`load_gemini_disabled_plugins()`).
+- `rust/src/mcp.rs` & `rust/src/hooks.rs`: `claim_context_injection()` now records `last_context_injected_by_client` immediately (with `release_context_injection()` rollback if empty) to prevent concurrent first-turn double injection; global fallback avoids stacking `~/.gemini/GEMINI.md` on top of `~/.claude/CLAUDE.md`.
+- `rust/src/tools.rs`: forwarded `offset` and `limit` into `Read` `PreToolUse` hook payloads so ranged `read_file` calls do not trigger whole-file context warnings.
+- `rust/src/mcp.rs`, `rust/src/server.rs`, `rust/src/aistudio.rs`: added atomic server-side attachment lease claiming (`SessionHub::claim_pending_attachments` / `release_pending_attachments`, `POST /api/attachments/claim` & `/api/attachments/release`, CDP `CLAIM_PENDING_ATTACHMENTS` / `RELEASE_PENDING_ATTACHMENTS`) with `session_id` enforcement, and smart `<input type="file">` scoring in `CDP_ATTACH_FILES` (skipping `webkitdirectory` and `capture` inputs).
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js` (#84), `regressions.json`: bumped `AUTOCONTINUE_VERSION` to `3.48.0`; filtered `pendingAttachments` per matched session (refusing to guess across multi-session servers or conflicting titles), enforced explicit `@Rebound Mcp/<project>` connector veto and stricter Jaccard/stopword `titleMatchScore`, added React/Base UI turn selectors (`[data-testid="model-response"]`, `[data-testid="user-prompt-bubble"]`, `section[aria-label="Gemini"|"You"]`), excluded sidebar `nav`/`aside` from `detectConnectorHints()` & `findSendButton()`, recognized StyleX `<span aria-hidden="true">` icon Send buttons, waited for React/Base UI upload spinners (`[role="progressbar"]` / `upload_progress` / disabled Send) before submitting, and added `form.requestSubmit()` + Lexical end-of-composer caret focus fallbacks.
+
 ## [3.47.4] - 2026-12-19 — Modal Animation Test Stability
 
 ### Fixed

@@ -75,6 +75,10 @@ pub struct PendingAttachment {
     pub created_at: String,
     #[serde(skip)]
     pub created_dt: DateTime<Utc>,
+    #[serde(skip)]
+    pub claimed_by: Option<String>,
+    #[serde(skip)]
+    pub claimed_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Default)]
@@ -319,9 +323,9 @@ impl SessionHub {
         true
     }
 
-    /// Atomically checks and claims context injection for this session so parallel calls
-    /// on the same session cannot double-inject. Client-level deduplication is recorded only
-    /// once a non-empty context block is actually injected (`record_client_context_injected`).
+    /// Atomically checks and claims context injection for this session AND client so parallel calls
+    /// (including stateless reconnects with distinct session IDs) cannot double-inject.
+    /// Call `release_context_injection` if no context block was actually produced.
     pub fn claim_context_injection(&mut self, session_id: &str) -> bool {
         if !self.needs_context_injection(session_id) {
             return false;
@@ -329,8 +333,19 @@ impl SessionHub {
         self.touch_session(session_id, None, None);
         if let Some(s) = self.sessions.get_mut(session_id) {
             s.context_injected = true;
+            let client_key = readable_client_name(&s.client);
+            self.last_context_injected_by_client
+                .insert(client_key, Instant::now());
         }
         true
+    }
+
+    pub fn release_context_injection(&mut self, session_id: &str) {
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            s.context_injected = false;
+            let client_key = readable_client_name(&s.client);
+            self.last_context_injected_by_client.remove(&client_key);
+        }
     }
 
     pub fn mark_context_injected(&mut self, session_id: &str) {
@@ -412,6 +427,8 @@ impl SessionHub {
             if !mime_type.is_empty() {
                 existing.mime_type = mime_type.to_string();
             }
+            existing.claimed_by = None;
+            existing.claimed_until = None;
             return Some(existing.id);
         }
         self.attachment_seq = self.attachment_seq.saturating_add(1);
@@ -425,6 +442,8 @@ impl SessionHub {
             session_id: session_id.to_string(),
             created_at: now.to_rfc3339(),
             created_dt: now,
+            claimed_by: None,
+            claimed_until: None,
         });
         while self.pending_attachments.len() > 16 {
             self.pending_attachments.pop_front();
@@ -444,6 +463,7 @@ impl SessionHub {
         captures_root: &std::path::Path,
     ) -> Vec<PendingAttachment> {
         self.prune_expired_attachments();
+        let now = Utc::now();
         self.pending_attachments.retain(|a| {
             let candidate = if a.kind == "capture" {
                 captures_root.join(&a.path)
@@ -452,7 +472,78 @@ impl SessionHub {
             };
             candidate.is_file()
         });
-        self.pending_attachments.iter().cloned().collect()
+        self.pending_attachments
+            .iter()
+            .filter(|a| a.claimed_until.map(|u| u <= now).unwrap_or(true))
+            .cloned()
+            .collect()
+    }
+
+    /// Atomically claims pending attachments for a single browser tab (`claimer`) with a short lease
+    /// so concurrent tabs / browsers can NEVER attach the same queued files twice.
+    /// Enforces `session_id` isolation when both the caller and the attachment carry a session ID.
+    pub fn claim_pending_attachments(
+        &mut self,
+        ids: &[u64],
+        claimer: &str,
+        session_id: &str,
+        lease_secs: i64,
+    ) -> Vec<PendingAttachment> {
+        self.prune_expired_attachments();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let now = Utc::now();
+        let lease = chrono::Duration::seconds(lease_secs.clamp(10, 300));
+        let claimer_clean = claimer.trim();
+        let claimer_key = if claimer_clean.is_empty() {
+            "anonymous"
+        } else {
+            claimer_clean
+        };
+        let sid_clean = session_id.trim();
+        let id_set: HashSet<u64> = ids.iter().copied().collect();
+        let mut claimed = Vec::new();
+        for a in self.pending_attachments.iter_mut() {
+            if !id_set.contains(&a.id) {
+                continue;
+            }
+            if !sid_clean.is_empty() && !a.session_id.is_empty() && a.session_id != sid_clean {
+                continue;
+            }
+            let active_other = a.claimed_until.is_some_and(|u| u > now)
+                && a.claimed_by.as_deref() != Some(claimer_key);
+            if active_other {
+                continue;
+            }
+            a.claimed_by = Some(claimer_key.to_string());
+            a.claimed_until = Some(now + lease);
+            claimed.push(a.clone());
+        }
+        claimed
+    }
+
+    pub fn release_pending_attachments(&mut self, ids: &[u64], claimer: &str) -> usize {
+        self.prune_expired_attachments();
+        if ids.is_empty() {
+            return 0;
+        }
+        let claimer_clean = claimer.trim();
+        let id_set: HashSet<u64> = ids.iter().copied().collect();
+        let mut released = 0usize;
+        for a in self.pending_attachments.iter_mut() {
+            if !id_set.contains(&a.id) {
+                continue;
+            }
+            let owner_matches = claimer_clean.is_empty()
+                || a.claimed_by.as_deref() == Some(claimer_clean);
+            if owner_matches && a.claimed_by.is_some() {
+                a.claimed_by = None;
+                a.claimed_until = None;
+                released += 1;
+            }
+        }
+        released
     }
 
     pub fn ack_pending_attachments(&mut self, ids: &[u64], clear_all: bool) -> usize {
@@ -889,6 +980,7 @@ pub fn server_instructions(
         "If a call timed out on your side, it may still have executed: check with get_recent_calls, list_changes (files), git_status, or list_jobs before retrying, and pass idempotency_key on writes/patches/tasks/ext_call for safe retries.".to_string(),
         "For multi-file edits use apply_patch (atomic unified diff, one undo entry); for long tasks track steps with plan_manage.".to_string(),
         "When executing multi-step tasks or auto-continued web sessions: update plan_manage as each step completes, end with [REBOUND_WAIT:30s] (or another duration) if waiting for an async/external process to finish before re-checking, and end your final response with [REBOUND_DONE] once every step is complete, or [REBOUND_ASK] when blocked on a human choice, credentials, or owner-only action.".to_string(),
+        "When running inside a web chat without native subagents (Gemini Web, Claude Web, AI Studio): use web_agent_sessions (detect_surface, spawn, configure, send, status, read, close) to open parallel child sessions in the active Chrome profile, switch models while keeping effort at high/max by default, collect results, and close child tabs when done.".to_string(),
         "Git repository in a subfolder: use the repo parameter on git tools (get_current_project lists repositories in the folder).".to_string(),
         "Parallel sessions on the same Git repo: NEVER stop or ask the user for arbitration when a peer session is active — call manage_worktree(action=\"enter\", name=\"<short-task-name>\") immediately to isolate your edits and commits in your own Git worktree (reattachable across reconnects by the same name).".to_string(),
         "Every write, move, or deletion is recorded: list_changes lists them, undo_change reverts them (tell the user after an error).".to_string(),
@@ -1353,7 +1445,11 @@ pub async fn handle_rpc(
                     {
                         hub.lock().unwrap().mark_context_injected(session_id);
                         ctx_suffix = Some(block);
+                    } else {
+                        hub.lock().unwrap().release_context_injection(session_id);
                     }
+                } else {
+                    hub.lock().unwrap().release_context_injection(session_id);
                 }
             }
             if let Some(ref block) = ctx_suffix {
@@ -1600,11 +1696,62 @@ mod tests {
     }
 
     #[test]
+    fn pending_attachments_atomic_claim_and_session_isolation() {
+        let base = std::env::temp_dir().join(format!(
+            "rebound_mcp_claim_test_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let proj = base.join("proj");
+        let caps = base.join("caps");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&caps).unwrap();
+        std::fs::write(proj.join("a.png"), b"png").unwrap();
+        std::fs::write(proj.join("b.png"), b"png").unwrap();
+
+        let mut hub = SessionHub::default();
+        let id_a = hub
+            .enqueue_attachment("project", "a.png", "image/png", "read_file", "sess-A")
+            .unwrap();
+        let id_b = hub
+            .enqueue_attachment("project", "b.png", "image/png", "read_file", "sess-B")
+            .unwrap();
+
+        // Tab B (sess-B) MUST NOT be able to claim sess-A's attachment
+        let wrong_sess = hub.claim_pending_attachments(&[id_a], "tab-B", "sess-B", 90);
+        assert!(wrong_sess.is_empty());
+
+        // Tab A (sess-A) atomically claims id_a; a second tab on the same session cannot double-claim it
+        let ok_a = hub.claim_pending_attachments(&[id_a, id_b], "tab-A", "sess-A", 90);
+        assert_eq!(ok_a.len(), 1);
+        assert_eq!(ok_a[0].id, id_a);
+        let race_a2 = hub.claim_pending_attachments(&[id_a], "tab-A2", "sess-A", 90);
+        assert!(race_a2.is_empty());
+
+        // Actively claimed item is hidden from list_existing_pending_attachments so other browsers don't see it
+        let visible = hub.list_existing_pending_attachments(&proj, &caps);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, id_b);
+
+        // Wrong claimer cannot release tab-A's lease; tab-A can release it cleanly
+        assert_eq!(hub.release_pending_attachments(&[id_a], "tab-B"), 0);
+        assert_eq!(hub.release_pending_attachments(&[id_a], "tab-A"), 1);
+        let visible_after = hub.list_existing_pending_attachments(&proj, &caps);
+        assert_eq!(visible_after.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn context_injection_deduplicates_across_stateless_client_reconnects() {
         let mut hub = SessionHub::default();
         hub.touch_session("s1", Some("gemini-web"), None);
         assert!(hub.claim_context_injection("s1"));
         assert!(!hub.claim_context_injection("s1"));
+        // Parallel stateless call with a new session_id for the same client BEFORE mark_context_injected
+        // must also be deduplicated (prevents double-injection on concurrent first calls).
+        hub.touch_session("s1b", Some("gemini-web"), None);
+        assert!(!hub.claim_context_injection("s1b"));
         hub.mark_context_injected("s1");
 
         // Stateless reconnect with a brand-new session_id for the same client
