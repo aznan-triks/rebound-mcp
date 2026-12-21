@@ -801,6 +801,29 @@ function freePort() {
       JSON.stringify({ busyShort, busyLong })
     );
 
+    const busyWaitTag30 = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: 'Job en cours. [REBOUND_WAIT:30s]', groundTruth: { connectedServers: 1, runningJobs: 1, activeCalls: 0 } },
+      { continueMode: 'until_done', mcpBusyElapsedMs: 22000, asyncWaitDefaultSec: 20, asyncWaitStreak: 4, backoffEnabled: true }
+    );
+    const busyWaitTag5 = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: 'Job en cours. [REBOUND_WAIT:5s]', groundTruth: { connectedServers: 1, runningJobs: 1, activeCalls: 0 } },
+      { continueMode: 'until_done', mcpBusyElapsedMs: 22000, asyncWaitDefaultSec: 20, asyncWaitStreak: 4, backoffEnabled: true }
+    );
+    const busyWaitTagMinDelay = AC.classifyTurnState(
+      { isGenerating: false, lastTurnText: 'Job en cours. [REBOUND_WAIT:30s]', groundTruth: { connectedServers: 1, runningJobs: 1, activeCalls: 0 } },
+      { continueMode: 'until_done', mcpBusyElapsedMs: 22000, minDelaySec: 45, asyncWaitDefaultSec: 20, asyncWaitStreak: 4, backoffEnabled: true }
+    );
+    ok(
+      'classifyTurnState lets explicit [REBOUND_WAIT:Ns] take precedence over mcp_busy_wait backoff while preserving minDelaySec',
+      busyWaitTag30.action === 'send_prompt' && busyWaitTag30.delaySec === 30 &&
+        busyWaitTag30.delayReason === 'protocol_wait (30s)' && busyWaitTag30.isAsyncWait === true &&
+        busyWaitTag5.action === 'send_prompt' && busyWaitTag5.delaySec === 5 &&
+        busyWaitTag5.delayReason === 'protocol_wait (5s)' && busyWaitTag5.isAsyncWait === true &&
+        busyWaitTagMinDelay.action === 'send_prompt' && busyWaitTagMinDelay.delaySec === 45 &&
+        busyWaitTagMinDelay.delayReason === 'min_delay (45s)' && busyWaitTagMinDelay.isAsyncWait === true,
+      JSON.stringify({ busyWaitTag30, busyWaitTag5, busyWaitTagMinDelay })
+    );
+
     const emptyWithPlan = AC.classifyTurnState(
       { isGenerating: false, lastTurnText: '', groundTruth: { connectedServers: 1, hasPlan: true, totalSteps: 3, remainingSteps: 2, blockedSteps: 0 } },
       { continueMode: 'until_done' }
