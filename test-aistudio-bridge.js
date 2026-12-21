@@ -5014,6 +5014,9 @@ function freePort() {
           P.isWriteTool('browser_upload') === true &&
           rwPrompt85.includes('## Multi-agent delegation (browser rights active)') &&
           rwPrompt85.includes('aistudio_spawn_swarm or web_agent_sessions') &&
+          rwPrompt85.includes('recommendedParentTargetId') &&
+          rwPrompt85.includes('parent_target_id') &&
+          rwPrompt85.includes('manage_worktree') &&
           !roPrompt85.includes('## Multi-agent delegation (browser rights active)') &&
           extRwPrompt85.includes('## Multi-agent delegation (browser rights active)') &&
           extRwPrompt85.includes('web_agent_sessions') &&

@@ -325,7 +325,7 @@ impl CdpSessionClient {
                 let probe_url = loopback_url(ui_port, "/api/aistudio/cdp-command");
                 if let Ok(resp) = http
                     .post(&probe_url)
-                    .header("X-Easy-Mcp-Token", &token)
+                    .header("X-Token", &token)
                     .timeout(Duration::from_millis(500))
                     .json(&json!({ "probeOnly": true, "port": ep.port }))
                     .send()
@@ -425,7 +425,7 @@ impl CdpSessionClient {
                 });
                 let resp = http
                     .post(&url)
-                    .header("X-Easy-Mcp-Token", token.as_str())
+                    .header("X-Token", token.as_str())
                     .timeout(timeout + Duration::from_secs(2))
                     .json(&body)
                     .send()
@@ -550,7 +550,7 @@ impl CdpSessionClient {
                 let total_timeout = cmd_timeout + event_timeout + Duration::from_secs(2);
                 let resp = http
                     .post(&url)
-                    .header("X-Easy-Mcp-Token", token.as_str())
+                    .header("X-Token", token.as_str())
                     .timeout(total_timeout)
                     .json(&body)
                     .send()

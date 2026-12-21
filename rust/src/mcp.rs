@@ -700,6 +700,17 @@ impl SessionHub {
         out
     }
 
+    /// Returns `(client_name, conversation_title)` for `session_id` (empty strings if unknown).
+    pub fn session_client_and_title(&self, session_id: &str) -> (String, String) {
+        if session_id.is_empty() {
+            return (String::new(), String::new());
+        }
+        match self.sessions.get(session_id) {
+            Some(s) => (s.client.clone(), s.title.clone()),
+            None => (String::new(), String::new()),
+        }
+    }
+
     /// Returns `(agent_label, conversation_title, combined_display_name)` for a session.
     pub fn session_display_info(&self, session_id: &str) -> Option<(String, String, String)> {
         if session_id.is_empty() {
@@ -1008,12 +1019,12 @@ pub fn browser_agent_invocation_guidance(
         return None;
     }
     let browser_mcps = enabled_browser_mcp_servers(ext_servers);
-    let base = "Browser-based multi-agent invocation (browser rights active): you can invoke and coordinate other AI agents in parallel via web_agent_sessions (detect_surface, spawn, configure, send, status, read, close) in the active Chromium profile (Gemini Web, Claude Web, AI Studio, ChatGPT) — switch models while keeping effort at high/max by default, delegate subtasks or independent reviews, collect replies, and close child tabs when done";
+    let base = "Browser-based multi-agent invocation (browser rights active): you can invoke and coordinate other AI agents in parallel to offload subtasks, independent reviews, or parallel research using web_agent_sessions (NEVER launch a separate browser for sibling AI chats). Workflow: (1) call web_agent_sessions(action=\"detect_surface\") to identify your own tab & Chrome profile (recommendedParentTargetId), (2) call action=\"spawn\" (pass parent_target_id, role, and a self-contained prompt — opens a background tab in the EXACT same Chrome profile/window and /u/N/ account, up to 3 concurrent workers at high/max effort), (3) continue your own work or wait via [REBOUND_WAIT:30s], (4) poll action=\"status\" and collect replies with action=\"read\", (5) clean up with action=\"close\". If delegated workers will edit files in the same Git repo, instruct each worker to call manage_worktree(action=\"enter\", name=\"<task>\") first";
     if browser_mcps.is_empty() {
         Some(format!("{base}."))
     } else {
         Some(format!(
-            "{base} — or via enabled browser MCP servers through ext_call ({}).",
+            "{base}. External browser MCPs via ext_call ({}) are for general web browsing/testing only — do not use them to spawn sibling AI chats because they open an isolated browser profile.",
             browser_mcps.join(", ")
         ))
     }
@@ -1914,6 +1925,9 @@ mod tests {
             .expect("writable mode must inform agents they can invoke other agents");
         assert!(base_msg.contains("invoke and coordinate other AI agents"));
         assert!(base_msg.contains("web_agent_sessions"));
+        assert!(base_msg.contains("recommendedParentTargetId"));
+        assert!(base_msg.contains("parent_target_id"));
+        assert!(base_msg.contains("manage_worktree"));
         assert!(!base_msg.contains("ext_call"));
 
         // Read-only mode: browser tools are blocked -> no multi-agent invocation hint.
