@@ -3,6 +3,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.49.1] - 2026-12-21 — Respect Explicit [REBOUND_WAIT:Ns] Over mcp_busy_wait Backoff
+
+### Fixed
+
+**Plain** :
+- **Explicit wait durations stay exact during background jobs**: when an assistant ends with `[REBOUND_WAIT:30s]` while a job is running, Auto-Continue waits that exact duration instead of stretching it with backoff.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`: bumped `AUTOCONTINUE_VERSION` to `3.49.1`; guarded the `mcpBusyEscalated` delay override in `classifyTurnState()` (`withDelay`) with `(!asyncCue || asyncCue.source !== 'protocol_tag')` so explicit `[REBOUND_WAIT:Ns]` / `[REBOUND_WAIT:Nm]` tags take precedence over `mcp_busy_wait` progressive backoff while preserving user-configured `minDelaySec` and keeping `mcp_busy_wait` backoff for untagged turns.
+- `test-aistudio-bridge.js`, `regressions.json`: added regression assertions confirming `[REBOUND_WAIT:30s]` and `[REBOUND_WAIT:5s]` override `mcp_busy_wait` at `asyncWaitStreak = 4` while `minDelaySec` still applies.
+
 ## [3.49.0] - 2026-12-20 — Browser-Rights Multi-Agent Invocation Guidance
 
 ### Added

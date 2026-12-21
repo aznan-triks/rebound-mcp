@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.49.0';
+  const AUTOCONTINUE_VERSION = '3.49.1';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -1278,7 +1278,7 @@
       });
       let asyncSec = asyncCue ? asyncCue.waitSeconds : 0;
       let asyncReason = asyncCue ? asyncCue.reason : '';
-      if (mcpBusyEscalated) {
+      if (mcpBusyEscalated && (!asyncCue || asyncCue.source !== 'protocol_tag')) {
         const defaultSec = Math.max(5, Math.min(300, Number(hist.asyncWaitDefaultSec || DEFAULT_CONFIG.asyncWaitDefaultSec) || 20));
         const maxSec = Math.max(defaultSec, Math.min(600, Number(hist.maxAsyncWaitSec || DEFAULT_CONFIG.maxAsyncWaitSec) || 300));
         const streak = Math.max(0, Number(hist.asyncWaitStreak || 0) || 0);
