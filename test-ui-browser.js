@@ -1389,6 +1389,25 @@ function killProc(p) {
       JSON.stringify(guideRes)
     );
 
+    // 6b2. Reduced motion: the system setting applies live (no reload) and no panel stays stuck at opacity 0
+    const motionState = `(async () => {
+      document.querySelector('[data-onglet="reglages"]')?.click();
+      await new Promise(r => setTimeout(r, 80));
+      document.querySelector('[data-onglet="studio"]')?.click();
+      await new Promise(r => setTimeout(r, 500));
+      const panel = document.querySelector('.panneau:not([hidden])');
+      return { reduced: document.body.classList.contains('animations-reduites'), opacity: panel ? Number(getComputedStyle(panel).opacity) : 0 };
+    })()`;
+    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    const motionOff = await cdp.evalJson(motionState);
+    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+    const motionOn = await cdp.evalJson(motionState);
+    ok(
+      '6b2. System reduced-motion toggles live and panels stay visible',
+      motionOff.reduced === true && motionOff.opacity >= 0.99 && motionOn.reduced === false && motionOn.opacity >= 0.99,
+      JSON.stringify({ motionOff, motionOn })
+    );
+
     // 6c. Changelog modal: technical details unchecked by default, tech block hidden, summaries present,
     // no internal decision IDs (D-0xxx) in non-technical view, pagination & < 100ms open/filter perf on 50 releases
     const changelogRes = await cdp.evalJson(`(async () => {

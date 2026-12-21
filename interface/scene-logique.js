@@ -231,6 +231,24 @@
     return { type, ext: type.startsWith('video/mp4') ? 'mp4' : 'webm', debit };
   }
 
-  const api = { diffLignes, fenetre, surligner, echappe, choisirEntree, reperes, choisirFilm, opType, opText, diffIntraLigne, marquerPlagesHtml, enrichirOpsDiffIntra };
+  // ---- Studio animation policy (pure: one policy shared by Solo and Multi) ----
+  // vitesse: 0 = instant, 1 = normal, 2 = fast. anime = motion allowed (not reduced-motion). vite = queue is catching up.
+  // Above these queue sizes the Studio stops animating and applies events instantly. Multi keeps a shorter queue than Solo
+  // (several projects animate at once); the values are the former hard-coded ones, now named in one place.
+  const SEUILS_RATTRAPAGE = Object.freeze({ solo: 24, multi: 6 });
+  function peutAnimer(anime, vitesse, vite) { return !vite && !!anime && vitesse !== 0; }
+  const PROFILS_CURSEUR = Object.freeze({
+    solo: Object.freeze({ base: 100, min: 115, max: 280, courtDist: 48, courtMs: 90 }),
+    multi: Object.freeze({ base: 95, min: 105, max: 250, courtDist: 44, courtMs: 85 }),
+  });
+  // Cursor travel time in ms: explicit override wins; short hops while catching up are near-instant; otherwise distance-scaled and clamped.
+  function dureeCurseur(dist, { profil = 'solo', vite = false, vitesse = 1, override = 0 } = {}) {
+    if (override > 0) return Math.round(override);
+    const p = PROFILS_CURSEUR[profil] || PROFILS_CURSEUR.solo;
+    if (vite && dist < p.courtDist) return p.courtMs;
+    return Math.round(Math.max(p.min, Math.min(p.max, p.base + dist * 0.34)) * (vitesse === 2 ? 0.65 : 1));
+  }
+
+  const api = { diffLignes, fenetre, surligner, echappe, choisirEntree, reperes, choisirFilm, opType, opText, diffIntraLigne, marquerPlagesHtml, enrichirOpsDiffIntra, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE };
   if (typeof module !== 'undefined') module.exports = api; else racine.SceneLogique = api;
 })(this);

@@ -15,6 +15,7 @@
   --sb-ff-pouce: #475569; --sb-ff-piste: #060b18;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-spring: cubic-bezier(0.22, 1.18, 0.36, 1);
+  --ease-pop: cubic-bezier(0.22, 1.35, 0.36, 1);
   --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
   --dur-fast: 120ms;
@@ -1410,7 +1411,7 @@ li.refuse { color: var(--erreur); }
   background: color-mix(in srgb, var(--carte-fond) 92%, transparent);
   border: 1px solid color-mix(in srgb, var(--op-c) 34%, var(--carte-bord));
   border-left: 3px solid var(--op-c);
-  animation: entree .2s cubic-bezier(.18, 1.35, .35, 1) both;
+  animation: entree .2s var(--ease-pop) both;
   overflow: hidden;
   position: relative;
   transition: transform .15s, border-color .15s, box-shadow .15s;
@@ -1509,8 +1510,6 @@ li.refuse { color: var(--erreur); }
 }
 .agent.rate .agent-ms { color: var(--rate-ms-fg, #fca5a5); background: var(--rate-ms-bg, rgba(239, 68, 68, .25)); }
 @keyframes entree { from { opacity: 0; transform: translateY(4px) scale(.96); } to { opacity: 1; transform: none; } }
-@keyframes pouls-agent { to { box-shadow: 0 0 0 8px #00d4ff00; } }
-@keyframes pouls-ico { 50% { opacity: .72; box-shadow: 0 0 8px color-mix(in srgb, var(--sess-c, var(--op-c)) 45%, transparent); } }
 @keyframes fondu { to { opacity: .45; } }
 @keyframes secoue { 0%, 100% { transform: translateX(0); border-color: #ff5c5c; } 25% { transform: translateX(-3px); border-color: #fca5a5; } 75% { transform: translateX(3px); border-color: #fca5a5; } }
 @keyframes souffle { 50% { opacity: .3; } }
@@ -1597,7 +1596,6 @@ body.filme .carte, body.filme .studio-barre { backdrop-filter: none; }
   min-height: 0;
   contain: layout style paint;
 }
-body.en-veille *, body.en-veille *::before, body.en-veille *::after,
 body.modal-changelog-open .zone-studio *,
 body.modal-changelog-open .zone-studio *::before,
 body.modal-changelog-open .zone-studio *::after,
@@ -1677,7 +1675,7 @@ body.modal-changelog-open .barre *::after {
 .onglet.actif, #ed-titre.actif { color: var(--texte); font-weight: 600; }
 #ed-titre { overflow: hidden; text-overflow: ellipsis; }
 .diff-stats { display: inline-flex; gap: 6px; font-size: 11.5px; font-weight: 700; font-variant-numeric: tabular-nums; flex: none; font-family: 'Cascadia Code', Consolas, monospace; }
-.diff-stats.stats-pop { animation: stats-pop .32s cubic-bezier(.22, 1.4, .36, 1); }
+.diff-stats.stats-pop { animation: stats-pop .32s var(--ease-pop); }
 @keyframes stats-pop { 0% { opacity: .55; transform: scale(.9); } 60% { opacity: 1; transform: scale(1.07); } 100% { opacity: 1; transform: scale(1); } }
 .diff-plus { color: var(--ok); }
 .diff-moins { color: var(--erreur); }
@@ -1735,7 +1733,7 @@ body.modal-changelog-open .barre *::after {
 .arbre .f.touche-d .f-badge { color: var(--erreur); }
 .arbre .lu { animation: lu 1.8s var(--ease-expo); }
 .arbre .ecrit { animation: ecrit 2.2s var(--ease-expo); }
-.arbre .neuf { animation: neuf .42s cubic-bezier(.22, 1.35, .36, 1) both, ecrit 2.2s var(--ease-expo); }
+.arbre .neuf { animation: neuf .42s var(--ease-pop) both, ecrit 2.2s var(--ease-expo); }
 .arbre .parti { animation: parti .95s var(--ease-standard) forwards; overflow: hidden; }
 @keyframes lu {
   0% { background: color-mix(in srgb, var(--champ-focus) 42%, transparent); color: var(--champ-focus); box-shadow: inset 3px 0 0 var(--champ-focus); }
@@ -1900,7 +1898,7 @@ body.modal-changelog-open .barre *::after {
   contain: layout style;
   opacity: 1;
   transform: none;
-  transition: opacity .18s ease-out, transform .22s cubic-bezier(.22, 1.15, .36, 1);
+  transition: opacity .18s ease-out, transform .22s var(--ease-spring);
 }
 /* Entry and exit as transitions (same @starting-style + allow-discrete pattern as the popovers above):
    closing a modal fades out instead of vanishing; exit is faster and without overshoot. */
@@ -2233,7 +2231,7 @@ body.modal-changelog-open .barre *::after {
   0%, 100% { opacity: 1; }
   50% { opacity: .55; }
 }
-.agent-curseur.clic .agent-fleche { animation: curseur-clic-pop .24s cubic-bezier(.22, 1.4, .36, 1) both; }
+.agent-curseur.clic .agent-fleche { animation: curseur-clic-pop .24s var(--ease-pop) both; }
 @keyframes curseur-clic-pop {
   0% { transform: scale(1); }
   45% { transform: scale(.76) translateY(2px); }
@@ -2275,7 +2273,7 @@ body.modal-changelog-open .barre *::after {
   font-weight: 700;
   font-family: 'Cascadia Code', Consolas, monospace;
   flex: none;
-  animation: verdict-pop .24s cubic-bezier(.22, 1.35, .36, 1) both;
+  animation: verdict-pop .24s var(--ease-pop) both;
 }
 @keyframes verdict-pop {
   from { opacity: 0; transform: scale(.72); }
@@ -2322,8 +2320,6 @@ body.modal-changelog-open .barre *::after {
   flex: none;
 }
 .agent-ondes { position: absolute; inset: 0; pointer-events: none; z-index: 24; overflow: hidden; }
-.micro-rebond { animation: none; }
-@keyframes micro-rebond { 0%, 100% { opacity: 1; } }
 .pane-terminal:not(.sans-terminal) .term-dot.ok { box-shadow: 0 0 6px color-mix(in srgb, var(--ok) 65%, transparent); }
 .pane-terminal:not(.sans-terminal) .term-dot.ko { box-shadow: 0 0 6px color-mix(in srgb, var(--erreur) 65%, transparent); }
 .agent-onde {
@@ -3285,9 +3281,6 @@ mark.ed-match.courant { background: rgba(250, 204, 21, .82); color: #0b0f19; box
 .credit-item strong { font-size: 13.5px; color: var(--texte); }
 .credit-item p { font-size: 12.5px; line-height: 1.45; }
 
-@media (prefers-reduced-motion: reduce) {
-  .direct, .direct::before, .agent, .agent::before, .agent .ico, .studio-shell *, .etoile, .pastille, .tab-dot, .agent-curseur, .agent-onde, .clic-onde, .apercu-corps::after, .term-bloc, .term-bloc::before, .multi-pill::before, .perm-card::after, .chg-item, .fil-item, .live-statut::before, .studio-popover, .studio-timeline, .global-progress span, .progress-indet span, .barre-agents-gear { animation: none !important; transition: none !important; }
-}
 @media (max-width: 1180px) {
   .studio-shell { --arbre-w: clamp(150px, 21vw, 220px); --fil-w: clamp(170px, 23vw, 240px); }
 }
@@ -3942,12 +3935,6 @@ body.ratio-9-16 .studio-shell { --ed-font: 14px; }
 body:not(.vue-studio) .zone-studio *,
 body:not(.vue-studio) .zone-studio *::before,
 body:not(.vue-studio) .zone-studio *::after {
-  animation-play-state: paused !important;
-}
-body.en-veille *, body.en-veille *::before, body.en-veille *::after,
-body.animations-reduites *, body.animations-reduites *::before, body.animations-reduites *::after {
-  animation-duration: 0.001ms !important;
-  transition-duration: 0.001ms !important;
   animation-play-state: paused !important;
 }
 
@@ -6057,9 +6044,6 @@ body.vue-studio.vue-studio-multi .studio-topbar {
 @container tile (max-height: 155px) {
   .multi-tile-tabs, .multi-tile-foot { display: none; }
   .multi-tile-code { font-size: 10px; line-height: 1.28; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .multi-alert-dot, .multi-tile-dot.actif, .multi-pill.actif::before, .multi-tile-code .l, .multi-side-item, .multi-tile-curseur { animation: none !important; transition: none !important; }
 }
 
 /* ---- Per-project settings scope bar & override indicators ---- */
@@ -8623,18 +8607,6 @@ body.geo-portrait .map-lbl { display: none; }
   border-color: color-mix(in srgb, var(--attente) 82%, var(--carte-bord));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--attente) 42%, transparent);
 }
-@media (prefers-reduced-motion: reduce) {
-  .cadre-editeur.en-edition-live .onglet-editeur::after,
-  .multi-tile.en-edition-live .multi-ed-bar::after,
-  .agent-onde::after,
-  .ed-scan-beam::after,
-  .map-node.map-pulse,
-  .map-link.transit::after,
-  .bandeau-acces:not([hidden]),
-  .ed-tab.ed-tab-entree,
-  .multi-tab.ed-tab-entree,
-  .insp-tab.apercu-pulse { animation: none !important; }
-}
 
 .aistudio-wins {
   display: flex;
@@ -9828,21 +9800,22 @@ body.vue-studio .studio-popover,
 body.vue-studio .inst-menu-pop {
   backdrop-filter: none !important;
 }
-body.hors-focus *,
-body.hors-focus *::before,
-body.hors-focus *::after,
+/* ---- Motion policy (single source) ----
+   body.en-veille          : page hidden (document.hidden) -> everything is paused.
+   body.hors-focus         : window visible but unfocused (e.g. Studio on a second screen) -> the live view goes on;
+                             only purely decorative loops stop.
+   body.animations-reduites: Studio setting OR system (mirrored by the JS) -> near-zero durations, never paused
+                             (a paused animation would stay on its first frame, e.g. opacity:0). */
 body.en-veille *,
 body.en-veille *::before,
 body.en-veille *::after {
   animation-play-state: paused !important;
 }
-/* Never trap one-shot panel/modal/toast entrance animations at opacity:0 when unfocused */
-body.hors-focus .panneau:not([hidden]),
-body.hors-focus .film-modal-fond,
-body.hors-focus .film-modal,
-body.hors-focus .palette-fond,
-body.hors-focus .palette-box,
-body.hors-focus .toast,
+body.hors-focus .barre-agents-gear,
+body.hors-focus .direct:empty::after {
+  animation-play-state: paused !important;
+}
+/* Never trap one-shot panel/modal/toast entrance animations at opacity:0 when the page is hidden */
 body.en-veille .panneau:not([hidden]),
 body.en-veille .film-modal-fond,
 body.en-veille .film-modal,

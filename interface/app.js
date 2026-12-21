@@ -226,7 +226,8 @@ let dernierUpdate = null;
 let updateDismissedVer = sessionStorage.getItem('upd_dismissed') || '';
 let densiteCompacte = URL_DENSITY ? URL_DENSITY === 'compact' : localStorage.getItem('densite') === 'compact';
 let animationsReduites = localStorage.getItem('reduced_motion') === '1';
-let ANIME = !animationsReduites && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+const MQ_MOUVEMENT_REDUIT = matchMedia('(prefers-reduced-motion: reduce)');
+let ANIME = !animationsReduites && !MQ_MOUVEMENT_REDUIT.matches;
 let notifsActives = localStorage.getItem('notif_sound') !== '0';
 const DEFAULT_AGENT_IDLE_ALERT_MIN = 5;
 let agentIdleAlertMin = (() => {
@@ -554,7 +555,6 @@ function lancerOndeClic(ev) {
   o.style.left = ev.clientX + 'px';
   o.style.top = ev.clientY + 'px';
   document.body.append(o);
-  pulseElement(cible, 'micro-rebond', 280);
   setTimeout(() => o.remove(), 450);
 }
 document.addEventListener('pointerdown', lancerOndeClic, { passive: true });
@@ -3362,16 +3362,21 @@ $('#filmer-pause')?.addEventListener('click', () => {
 });
 
 // ---- Studio: live file tree, live typed code, scrolling terminal (data: /api/scene?pre=1; fallback: scene-logique.js) ----
-const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm, opType, opText, enrichirOpsDiffIntra, marquerPlagesHtml } = window.SceneLogique;
-const FRAPPE_MS = 380, CONTEXTE = 40, TERMINAL_MAX = 80, FICHIERS_MAX = 25, FIL_MAX = 100, TIMELINE_MAX = 60, RATTRAPAGE = 24, MEM_BUDGET_TEXTE = 4 * 1024 * 1024;
+const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm, opType, opText, enrichirOpsDiffIntra, marquerPlagesHtml, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE } = window.SceneLogique;
+const FRAPPE_MS = 380, CONTEXTE = 40, TERMINAL_MAX = 80, FICHIERS_MAX = 25, FIL_MAX = 100, TIMELINE_MAX = 60, RATTRAPAGE = SEUILS_RATTRAPAGE.solo, RATTRAPAGE_MULTI = SEUILS_RATTRAPAGE.multi, MEM_BUDGET_TEXTE = 4 * 1024 * 1024;
 const pause = ms => new Promise(r => setTimeout(r, ms));
+// ---- Moteur d'animation Studio : une seule politique pour Solo et Multi ----
+// vitesseStudio: 0 = instant, 1 = normal, 2 = fast. `vite` = queue is catching up (thresholds: SEUILS_RATTRAPAGE).
+const animerActif = () => ANIME && vitesseStudio !== 0;
+const animerPeut = vite => peutAnimer(ANIME, vitesseStudio, vite);
+const vit = (normal, rapide) => (vitesseStudio === 2 ? rapide : normal);
 let sceneDepuis = 0, sceneVue = false, attente = [], enJeu = false, racine = null, rafraichirArbre = false;
 const centrer = (boite, el, smooth = false) => {
   if (!boite || !el) return;
   const relTop = el.offsetTop - boite.scrollTop;
   if (relTop >= boite.clientHeight * 0.18 && relTop <= boite.clientHeight * 0.78) return;
   const target = Math.max(0, el.offsetTop - boite.clientHeight / 2);
-  if (smooth && ANIME && vitesseStudio !== 0 && attente.length < 3) {
+  if (smooth && animerActif() && attente.length < 3) {
     boite.scrollTo({ top: target, behavior: 'smooth' });
   } else {
     boite.scrollTop = target;
@@ -3906,7 +3911,7 @@ function ondeClic(x, y, couleur = '') {
   setTimeout(() => o.remove(), 460);
 }
 function tracerSillageCurseur(cont, prevX, prevY, cx, cy, x, y, couleur = '') {
-  if (!cont || !ANIME || vitesseStudio === 0) return;
+  if (!cont || !animerActif()) return;
   const pts = [0.22, 0.48, 0.72];
   pts.forEach((t, i) => {
     const u = 1 - t;
@@ -4149,8 +4154,13 @@ async function deplacerCurseurVers(el, label, cliquer = false, vite = false, ses
   if (!voirCurseur || !ANIME || !el || ongletActuel !== 'studio' || vueMultiActive) return;
   const zone = $('#zone-studio'), cur = obtenirCurseur(sessionId);
   if (!zone || !cur) return;
-  if (mode) setCurseurMode(sessionId, mode);
+  // All layout reads first, then writes: no forced reflow on each agent action.
   const zr = zone.getBoundingClientRect(), er = el.getBoundingClientRect();
+  const scrollParent = el.closest('#arbre, #editeur, #terminal');
+  const sr = scrollParent ? scrollParent.getBoundingClientRect() : null;
+  const shellEl = $('#studio-shell');
+  const shellTop = shellEl ? shellEl.getBoundingClientRect().top : null;
+  if (mode) setCurseurMode(sessionId, mode);
   if (!er.width && !er.height) return;
   const cle = cleCurseur(sessionId);
   if (reposTimersAgents.has(cle)) { clearTimeout(reposTimersAgents.get(cle)); reposTimersAgents.delete(cle); }
@@ -4162,14 +4172,9 @@ async function deplacerCurseurVers(el, label, cliquer = false, vite = false, ses
   const idx = [...curseursAgents.keys()].indexOf(cle);
   const decalX = curseursAgents.size > 1 ? ((idx % 3) * 16) : 0;
   const decalY = curseursAgents.size > 1 ? ((idx % 3) * 12) : 0;
-  const scrollParent = el.closest('#arbre, #editeur, #terminal');
   let targetTop = er.top + er.height * 0.5;
-  if (scrollParent) {
-    const sr = scrollParent.getBoundingClientRect();
-    targetTop = Math.max(sr.top + 12, Math.min(sr.bottom - 12, targetTop));
-  }
-  const shellEl = $('#studio-shell');
-  const minY = shellEl ? Math.max(8, shellEl.getBoundingClientRect().top - zr.top + 10) : 8;
+  if (sr) targetTop = Math.max(sr.top + 12, Math.min(sr.bottom - 12, targetTop));
+  const minY = shellTop !== null ? Math.max(8, shellTop - zr.top + 10) : 8;
   const x = Math.max(8, Math.min(zr.width - 48, er.left - zr.left + Math.min(er.width * ratioX, 180) + decalX));
   const y = Math.max(minY, Math.min(zr.height - 32, targetTop - zr.top + decalY));
   if (suivre) {
@@ -4183,11 +4188,7 @@ async function deplacerCurseurVers(el, label, cliquer = false, vite = false, ses
     cur.dataset.posSig = posSig;
     const dist = Math.hypot(x - prevX, y - prevY);
     const rapide = vite || attente.length >= RATTRAPAGE;
-    const durMs = durOverride > 0
-      ? Math.round(durOverride)
-      : (rapide && dist < 48)
-        ? 90
-        : Math.round(Math.max(115, Math.min(280, 100 + dist * 0.34)) * (vitesseStudio === 2 ? 0.65 : 1));
+    const durMs = dureeCurseur(dist, { profil: 'solo', vite: rapide, vitesse: vitesseStudio, override: durOverride });
     cur.classList.toggle('flip-x', x > zr.width - 210);
     cur.classList.toggle('flip-y', y > zr.height - 62);
     if (!hasPrev) {
@@ -4218,7 +4219,7 @@ async function deplacerCurseurVers(el, label, cliquer = false, vite = false, ses
       const sess = sessionId ? infoSession(sessionId) : null;
       cur.classList.add('clic');
       ondeClic(x, y, sess ? sess.couleur : '');
-      if (!rapide && vitesseStudio !== 0) await pause(vitesseStudio === 2 ? 28 : 48);
+      if (!rapide && vitesseStudio !== 0) await pause(vit(48, 28));
       cur.classList.remove('clic');
     }
   } else {
@@ -4334,7 +4335,7 @@ async function ouvrirCheminVivant(chemin, labelFichier, vite, sessionId = '', es
   for (let e = n.el.parentElement; e && e !== racine.el; e = e.parentElement) {
     if (e.tagName === 'DETAILS' && !e.open) dossiers.unshift(e);
   }
-  const qPause = attente.length >= 6 ? 12 : attente.length >= 2 ? 20 : (vitesseStudio === 2 ? 25 : 42);
+  const qPause = attente.length >= 6 ? 12 : attente.length >= 2 ? 20 : vit(42, 25);
   for (const d of dossiers) {
     const sum = d.firstElementChild;
     if (sum && !vite && vitesseStudio !== 0 && attente.length < RATTRAPAGE) {
@@ -4741,7 +4742,7 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
   const totalChars = ajouts.reduce((s, l) => s + l.text.length + 1, 0);
   const queueLen = replaySpeed ? 0 : attente.length;
   const queueFactor = queueLen >= 8 ? 0.25 : queueLen >= 4 ? 0.48 : queueLen >= 2 ? 0.72 : 1;
-  const speedMult = replaySpeed ? Math.max(0.18, Math.min(2, 1 / replaySpeed)) : (vitesseStudio === 2 ? 0.48 : 1);
+  const speedMult = replaySpeed ? Math.max(0.18, Math.min(2, 1 / replaySpeed)) : vit(1, 0.48);
   const rawBudget = Math.min(1350, Math.max(240, 180 + totalChars * 2.8)) * queueFactor * speedMult;
   const duree = Math.max(replaySpeed ? 80 : 160, Math.min(1800, rawBudget));
   if (retirees.length) {
@@ -5344,7 +5345,7 @@ async function rejouerEtapeMultiAnimee(snap, gen) {
   appliquerEtapeTimelineMulti(snap);
   const st = multiStates.get(snap.port);
   const refs = multiTileEls.get(snap.port);
-  if (!st || !refs || !refs.root.isConnected || !ANIME || vitesseStudio === 0) return;
+  if (!st || !refs || !refs.root.isConnected || !animerActif()) return;
   const vite = Number(tlReplayVitesse) >= 4;
   if (snap.type === 'ecrit') {
     const entree = snap.entree || (snap.chemin ? st.files.get(snap.chemin) : null);
@@ -5897,7 +5898,7 @@ async function jouerEcrit(e, vite) {
   if (seulementModifies) filtrerArbre();
   if (suivreDirect) {
     focusPanneau($('#cadre-editeur'), e.sessionId || '');
-    if (!vite && ANIME && vitesseStudio !== 0) {
+    if (animerPeut(vite)) {
       const flashCls = !e.existe ? 'ed-flash-delete'
         : e.outil === 'undo_change' ? 'ed-flash-undo'
         : e.outil === 'move_path' ? 'ed-flash-move'
@@ -5983,7 +5984,7 @@ async function jouerCmd(e, vite) {
   if (vite || vitesseStudio === 0 || attente.length > 0) invite.textContent = cmd;
   else {
     invite.classList.add('en-saisie');
-    for (let i = 1; i <= cmd.length; i += Math.max(2, Math.ceil(cmd.length / 18))) { invite.textContent = cmd.slice(0, i); await pause(vitesseStudio === 2 ? 5 : 9); }
+    for (let i = 1; i <= cmd.length; i += Math.max(2, Math.ceil(cmd.length / 18))) { invite.textContent = cmd.slice(0, i); await pause(vit(9, 5)); }
     invite.classList.remove('en-saisie');
   }
   invite.textContent = cmd;
@@ -5994,7 +5995,7 @@ async function jouerCmd(e, vite) {
     corps.append(frag);
     term.scrollTop = term.scrollHeight;
   } else {
-    const delai = Math.min(vitesseStudio === 2 ? 8 : 16, 260 / Math.max(1, sortie.length));
+    const delai = Math.min(vit(16, 8), 260 / Math.max(1, sortie.length));
     for (const l of sortie) {
       corps.append(Object.assign(document.createElement('div'), { className: 'neuf', textContent: l }));
       if (attente.length === 0) {
@@ -6044,7 +6045,7 @@ async function animerLectureEditeur(ligneDebut, vite, sessionId, lbl, opts = {})
     await deplacerCurseurVers(first, lbl, false, false, sessionId, 0.24, true, false, 'read');
     if (first.dataset.aLire === '1') { delete first.dataset.aLire; first.classList.add('ligne-lue'); }
     first.classList.add('ligne-scan-lu');
-    await pause(vitesseStudio === 2 ? 45 : 85);
+    await pause(vit(85, 45));
     first.classList.remove('ligne-scan-lu');
     revelerLignesALire(code);
     return;
@@ -6055,7 +6056,7 @@ async function animerLectureEditeur(ligneDebut, vite, sessionId, lbl, opts = {})
     return;
   }
   const qFactor = replaySpeed ? 1 : (attente.length >= 4 ? 0.35 : attente.length >= 2 ? 0.65 : 1);
-  const speedMult = replaySpeed ? Math.max(0.18, Math.min(2, 1 / replaySpeed)) : (vitesseStudio === 2 ? 0.52 : 1);
+  const speedMult = replaySpeed ? Math.max(0.18, Math.min(2, 1 / replaySpeed)) : vit(1, 0.52);
   await animerDefilementLecture(scrollBox, code, cibleLines, {
     speedMult,
     qFactor,
@@ -6140,7 +6141,7 @@ async function animerEventailLectures(lot, vite) {
       dernierEvt = e;
     }
   }
-  if (!vite && ANIME && vitesseStudio !== 0 && fanNodes.length) {
+  if (animerPeut(vite) && fanNodes.length) {
     focusPanneau($('#pane-arbre'), sid);
     fanNodes.forEach((el, idx) => {
       setTimeout(() => pulseElement(el, 'arbre-fan-pulse', 650), idx * 28);
@@ -6154,7 +6155,7 @@ async function animerEventailLectures(lot, vite) {
     const plageTxt = e.debut ? `:${e.debut}${e.fin ? '-' + e.fin : '+'}` : '';
     const lblLu = t('ui.studio.cursor_read', { file: `${nomCourt}${plageTxt}` });
     focusPanneau($('#cadre-editeur'), sid);
-    const differeLecture = !vite && ANIME && vitesseStudio !== 0 && !vueMultiActive;
+    const differeLecture = animerPeut(vite) && !vueMultiActive;
     const ligneCible = await afficherFichierEditeur(dernierEntree, false, { differeLecture, pourLecture: true });
     await animerLectureEditeur(ligneCible, vite, sid, lblLu);
   } else {
@@ -6188,7 +6189,7 @@ async function jouerExtEvent(e, vite) {
     rendreApercuAdaptatif(true);
   }
   const mapNode = $('#studio-map [data-map-zone="ext"]');
-  if (mapNode && !vite && ANIME && vitesseStudio !== 0) {
+  if (mapNode && animerPeut(vite)) {
     await deplacerCurseurVers(mapNode, cible.slice(0, 32), true, vite, e.sessionId || '', 0.5, true, false, 'nav');
   }
 }
@@ -6198,7 +6199,7 @@ async function jouerWebEvent(e, vite) {
   ajouterFil('🌐', cible, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span>${echappeHtml(e.method || 'GET')}</span><span class="term-badge ${e.ok ? 'ok' : 'ko'}">${e.ok ? 'OK' : 'ERR'}</span>`, null);
   pousserTimeline({ type: 'web', label: cible.slice(0, 32), url: cible, method: e.method || 'GET', ok: e.ok !== false, sessionId: e.sessionId || '' });
   const mapNode = $('#studio-map [data-map-zone="web"]');
-  if (mapNode && !vite && ANIME && vitesseStudio !== 0) {
+  if (mapNode && animerPeut(vite)) {
     await deplacerCurseurVers(mapNode, cible.slice(0, 32), true, vite, e.sessionId || '', 0.5, true, false, 'search');
   }
 }
@@ -6210,7 +6211,7 @@ async function jouerMetaEvent(e, vite) {
   if (zone === 'host') majCarteSpatiale('host', cible, e.sessionId || '');
   ajouterFil(ico, cible, `${e.sessionId ? badgeSessionHtml(e.sessionId) : ''}<span>${echappeHtml(e.outil || zone)}</span><span class="term-badge ${e.ok ? 'ok' : 'ko'}">${e.ok ? 'OK' : 'ERR'}</span>`, null);
   pousserTimeline({ type: 'meta', label: cible.slice(0, 32), zone, cible, outil: e.outil || zone, ok: e.ok !== false, sessionId: e.sessionId || '' });
-  if (!vite && ANIME && vitesseStudio !== 0 && zone === 'host') {
+  if (animerPeut(vite) && zone === 'host') {
     const mapNode = $('#studio-map [data-map-zone="host"]');
     if (mapNode) await deplacerCurseurVers(mapNode, cible.slice(0, 32), true, vite, e.sessionId || '', 0.5, true, false, 'nav');
   }
@@ -6235,7 +6236,7 @@ async function jouerScene() {
   try {
     while (attente.length) {
       majQueue();
-      const e = attente.shift(), vite = !ANIME || vitesseStudio === 0 || attente.length >= RATTRAPAGE;
+      const e = attente.shift(), vite = !animerActif() || attente.length >= RATTRAPAGE;
       const actType = e.type === 'lu' ? 'read' : e.type === 'ecrit' ? 'write' : 'cmd';
       majStatutLive(true, e.sessionId ? [e.sessionId] : [], actType);
       if (e.type === 'lu') {
@@ -6277,7 +6278,7 @@ async function jouerScene() {
           pousserTimeline({ type: 'lu', label: `${nomCourt}${plageTxt}`, chemin: cheminLu, entree: entreeLu, sessionId: e.sessionId || '', outil: e.outil || 'read', motif: e.motif || '', isDir: estDir, zone: zoneLu, debut: e.debut || 0, fin: e.fin || 0 });
           if (suivreDirect) {
             focusPanneau($('#cadre-editeur'), e.sessionId || '');
-            const differeLecture = !vite && ANIME && vitesseStudio !== 0 && attente.length < RATTRAPAGE && !vueMultiActive;
+            const differeLecture = animerPeut(vite) && attente.length < RATTRAPAGE && !vueMultiActive;
             const ligneCible = await afficherFichierEditeur(entreeLu, false, { differeLecture, pourLecture: true });
             await animerLectureEditeur(ligneCible, vite, e.sessionId || '', lblLu);
           } else majOngletsEditeur();
@@ -7604,7 +7605,7 @@ function ingererSceneMulti(st, s) {
   }
   if (touched && wasSeen) {
     st.lastEventTs = Date.now();
-    if (vueMultiActive && ongletActuel === 'studio' && ANIME && vitesseStudio !== 0 && multiLiveFollow && !tlReplayActif) {
+    if (vueMultiActive && ongletActuel === 'studio' && animerActif() && multiLiveFollow && !tlReplayActif) {
       for (const e of evs.slice(-12)) {
         if (e.type === 'lu' || e.type === 'ecrit' || e.type === 'cmd' || e.type === 'ext' || e.type === 'web' || e.type === 'meta') {
           st.animQueue.push(e);
@@ -7681,8 +7682,13 @@ function programmerReposCurseurTuile(refs, st, modeApres = '') {
 async function deplacerCurseurTuile(refs, st, el, label, opts = {}) {
   if (!voirCurseur || !ANIME || !vueMultiActive || ongletActuel !== 'studio' || !refs || !refs.cursor || !el || !el.isConnected) return;
   const tile = refs.root, cur = refs.cursor;
+  // Layout reads grouped before writes (see deplacerCurseurVers).
   const tr = tile.getBoundingClientRect(), er = el.getBoundingClientRect();
   if ((!tr.width && !tr.height) || (!er.width && !er.height)) return;
+  const scrollParent = el.closest('.multi-tile-code, .multi-side-feed');
+  const sr = scrollParent ? scrollParent.getBoundingClientRect() : null;
+  const mainEl = tile.querySelector('.multi-tile-main');
+  const mainTop = mainEl ? mainEl.getBoundingClientRect().top : null;
   clearTimeout(st.curHideTm); st.curHideTm = null;
   clearTimeout(st.thinkTm); st.thinkTm = null;
   tile.classList.remove('pense');
@@ -7695,14 +7701,9 @@ async function deplacerCurseurTuile(refs, st, el, label, opts = {}) {
   if (label && txt && txt.textContent !== label) txt.textContent = label;
 
   const ratioX = opts.ratioX ?? 0.3;
-  const scrollParent = el.closest('.multi-tile-code, .multi-side-feed');
   let targetTop = er.top + er.height * 0.5;
-  if (scrollParent) {
-    const sr = scrollParent.getBoundingClientRect();
-    targetTop = Math.max(sr.top + 10, Math.min(sr.bottom - 10, targetTop));
-  }
-  const mainEl = refs.root.querySelector('.multi-tile-main');
-  const minY = mainEl ? Math.max(8, mainEl.getBoundingClientRect().top - tr.top + 8) : 8;
+  if (sr) targetTop = Math.max(sr.top + 10, Math.min(sr.bottom - 10, targetTop));
+  const minY = mainTop !== null ? Math.max(8, mainTop - tr.top + 8) : 8;
   const x = Math.max(8, Math.min(tr.width - 34, er.left - tr.left + Math.min(er.width * ratioX, 130)));
   const y = Math.max(minY, Math.min(tr.height - 26, targetTop - tr.top));
   const hasPrev = cur.dataset.cx !== undefined && cur.dataset.cy !== undefined;
@@ -7711,11 +7712,7 @@ async function deplacerCurseurTuile(refs, st, el, label, opts = {}) {
   cur.dataset.cx = String(Math.round(x));
   cur.dataset.cy = String(Math.round(y));
   const dist = Math.hypot(x - prevX, y - prevY);
-  const durMs = opts.durOverride > 0
-    ? Math.round(opts.durOverride)
-    : (opts.vite && dist < 44)
-      ? 85
-      : Math.round(Math.max(105, Math.min(250, 95 + dist * 0.34)) * (vitesseStudio === 2 ? 0.65 : 1));
+  const durMs = dureeCurseur(dist, { profil: 'multi', vite: opts.vite, vitesse: vitesseStudio, override: opts.durOverride });
   cur.classList.toggle('flip-x', x > tr.width - 175);
   cur.classList.toggle('flip-y', y > tr.height - 56);
   if (!hasPrev) {
@@ -7734,7 +7731,7 @@ async function deplacerCurseurTuile(refs, st, el, label, opts = {}) {
   if (opts.cliquer) {
     cur.classList.add('clic');
     ondeClicTuile(refs, x, y);
-    if (!opts.vite && vitesseStudio !== 0) await pause(vitesseStudio === 2 ? 24 : 42);
+    if (!opts.vite && vitesseStudio !== 0) await pause(vit(42, 24));
     cur.classList.remove('clic');
   }
 }
@@ -7760,7 +7757,7 @@ async function ouvrirCheminTuileMulti(refs, st, chemin, lbl, mode, effet, vite) 
     row.classList.remove('lu', 'ecrit', 'neuf', 'parti');
     requestAnimationFrame(() => { if (row.isConnected) row.classList.add(effet); });
   }
-  if (!vite && ANIME && vitesseStudio !== 0) {
+  if (animerPeut(vite)) {
     await deplacerCurseurTuile(refs, st, row, lbl, { cliquer: true, mode, vite: false, ratioX: 0.35 });
   }
   return row;
@@ -7773,7 +7770,7 @@ async function animerTerminalTuileMulti(refs, st, e, vite) {
   if (!bloc) return;
   const inv = bloc.querySelector('.invite');
   const sortieEl = bloc.querySelector('.term-sortie');
-  if (!vite && ANIME && vitesseStudio !== 0) {
+  if (animerPeut(vite)) {
     pulseElement(bloc, 'term-entree', 240);
     if (inv) {
       const fullCmd = '$ ' + (e.commande || '');
@@ -7781,7 +7778,7 @@ async function animerTerminalTuileMulti(refs, st, e, vite) {
       for (let i = 1; i <= fullCmd.length; i += step) {
         if (!inv.isConnected || !vueMultiActive) break;
         inv.textContent = fullCmd.slice(0, i);
-        await pause(vitesseStudio === 2 ? 4 : 8);
+        await pause(vit(8, 4));
       }
       if (inv.isConnected) inv.textContent = fullCmd;
     }
@@ -7789,7 +7786,7 @@ async function animerTerminalTuileMulti(refs, st, e, vite) {
       const lines = String(e.sortie).replace(/\s+$/, '').split('\n');
       if (lines.length <= 24) {
         sortieEl.replaceChildren();
-        const delay = Math.min(vitesseStudio === 2 ? 7 : 14, 180 / Math.max(1, lines.length));
+        const delay = Math.min(vit(14, 7), 180 / Math.max(1, lines.length));
         for (const l of lines) {
           if (!sortieEl.isConnected || !vueMultiActive) break;
           sortieEl.append(Object.assign(document.createElement('div'), { className: 'neuf', textContent: l }));
@@ -7808,7 +7805,7 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
   const token = ++st.codeRenderToken;
   const ext = (info.chemin.split('.').pop() || '').toLowerCase();
   const ops = Array.isArray(info.ops) ? info.ops : null;
-  if (!ops || !ops.length || vite || !ANIME || vitesseStudio === 0) {
+  if (!ops || !ops.length || vite || !animerActif()) {
     rendreCodeTuileMulti(refs, st);
     return;
   }
@@ -7855,7 +7852,7 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
   const nomCourt = info.chemin.split('/').pop();
   const lbl = info.etat === 'n' ? t('ui.studio.cursor_create', { file: nomCourt }) : t('ui.studio.cursor_edit', { file: nomCourt });
   const qFactor = st.animQueue.length >= 5 ? 0.3 : st.animQueue.length >= 2 ? 0.62 : 1;
-  const speedMult = vitesseStudio === 2 ? 0.48 : 1;
+  const speedMult = vit(1, 0.48);
 
   if (retirees.length) {
     await deplacerCurseurTuile(refs, st, retirees[0], `${lbl} -${retirees.length}`, { mode: 'edit', vite: false, ratioX: 0.24, garderTape: true });
@@ -7894,7 +7891,7 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
       const { o, text, el } = ajouts[idx];
       if (st.codeRenderToken !== token || !vueMultiActive) { caret.remove(); el.classList.remove('ligne-active'); return; }
       const htmlLigne = htmlLigneDiff(o, ext, '+');
-      if (performance.now() - animStart > duree + 160 || st.animQueue.length >= 6) {
+      if (performance.now() - animStart > duree + 160 || st.animQueue.length >= RATTRAPAGE_MULTI) {
         const restant = ajouts.length - idx;
         const parFrame = Math.max(3, Math.ceil(restant / 3));
         for (let k = idx; k < ajouts.length; k += parFrame) {
@@ -7958,7 +7955,7 @@ async function jouerSceneTuileMulti(st) {
       const e = st.animQueue.shift();
       const refs = multiTileEls.get(st.port);
       if (!refs || !refs.root.isConnected) continue;
-      const vite = !ANIME || vitesseStudio === 0 || st.animQueue.length >= 6;
+      const vite = !animerActif() || st.animQueue.length >= RATTRAPAGE_MULTI;
 
       if (e.type === 'ecrit') {
         dernierMode = 'edit';
@@ -8035,7 +8032,7 @@ async function jouerSceneTuileMulti(st) {
               info.winFin = fetched.fin || (info.winDebut + info.lignesHtml.length - 1);
             }
           }
-          const differeLecture = !vite && ANIME && vitesseStudio !== 0;
+          const differeLecture = animerPeut(vite);
           rendreCodeTuileMulti(refs, st, { differeLecture, pourLecture: true });
           const tabEl = [...refs.tabs.children].find(b => b.title === dernierLu.chemin);
           if (tabEl) await deplacerCurseurTuile(refs, st, tabEl, lbl, { cliquer: true, mode: modeLu, vite, ratioX: 0.45 });
@@ -8049,14 +8046,14 @@ async function jouerSceneTuileMulti(st) {
               await deplacerCurseurTuile(refs, st, first, lbl, { mode: modeLu, vite: false, ratioX: 0.22 });
               if (first.dataset.aLire === '1') { delete first.dataset.aLire; first.classList.add('ligne-lue'); }
               first.classList.add('ligne-scan-lu');
-              await pause(vitesseStudio === 2 ? 40 : 75);
+              await pause(vit(75, 40));
               first.classList.remove('ligne-scan-lu');
               revelerLignesALire(refs.code);
             } else {
               await deplacerCurseurTuile(refs, st, first, lbl, { mode: modeLu, vite: false, ratioX: 0.22 });
               if (st.animQueue.length < 6 && vueMultiActive && first.isConnected) {
                 const qFactor = st.animQueue.length >= 2 ? 0.5 : 1;
-                const speedMult = vitesseStudio === 2 ? 0.52 : 1;
+                const speedMult = vit(1, 0.52);
                 if (refs.edProgress && refs.edProgressFill) {
                   refs.root.dataset.animProgress = '1';
                   refs.edProgress.hidden = false;
@@ -8066,7 +8063,7 @@ async function jouerSceneTuileMulti(st) {
                   speedMult,
                   qFactor,
                   revealRead: aLire.length > 0,
-                  isCancelled: () => !vueMultiActive || ongletActuel !== 'studio' || st.animQueue.length >= 6,
+                  isCancelled: () => !vueMultiActive || ongletActuel !== 'studio' || st.animQueue.length >= RATTRAPAGE_MULTI,
                   onLine: (lineEl, idx, totalL) => {
                     if (refs.edProgressFill && totalL > 0) {
                       refs.edProgressFill.style.transform = `scaleX(${Math.min(1, (idx + 1) / totalL).toFixed(2)})`;
@@ -12334,10 +12331,13 @@ async function enregistrerChamp(el, ligne) {
 }
 
 // ---- Prefs sync, Host Tasks, GitHub Releases Updater, Integrate & Shortcuts ----
+// The system reduced-motion setting applies without a reload (same effect as the Studio setting).
+MQ_MOUVEMENT_REDUIT.addEventListener?.('change', () => { try { appliquerPrefsUI(); } catch { /* DOM not ready */ } });
 function appliquerPrefsUI() {
-  ANIME = !animationsReduites && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  ANIME = !animationsReduites && !MQ_MOUVEMENT_REDUIT.matches;
   document.body.classList.toggle('densite-compacte', densiteCompacte);
-  document.body.classList.toggle('animations-reduites', animationsReduites);
+  // The class mirrors the effective state (Studio setting OR system): a single CSS path (see "Motion policy").
+  document.body.classList.toggle('animations-reduites', !ANIME);
   if ($('#btn-densite-confort')) $('#btn-densite-confort').setAttribute('aria-pressed', String(!densiteCompacte));
   if ($('#btn-densite-compact')) $('#btn-densite-compact').setAttribute('aria-pressed', String(densiteCompacte));
   if ($('#ed-reduced-motion')) $('#ed-reduced-motion').checked = !!animationsReduites;
@@ -17155,6 +17155,7 @@ async function chargerConfig() {
       majPiluleTunnel(dernierMcp);
     });
 
+    document.body.classList.toggle('en-veille', document.hidden);
     document.addEventListener('visibilitychange', () => {
       const cache = document.hidden;
       document.body.classList.toggle('en-veille', cache);

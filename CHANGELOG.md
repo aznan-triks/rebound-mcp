@@ -3,6 +3,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.49.2] - 2026-12-21 — One Motion Policy for Studio
+
+### Changed
+
+**Plain** :
+- **Reduced motion follows your system setting right away**, without reloading the dashboard.
+- **The live Studio keeps animating when its window is visible but not focused** (second screen); animations pause when the page is hidden.
+
+**Technical** :
+- `interface/app.js`, `interface/scene-logique.js`: one animation policy shared by Solo and Multi (`peutAnimer`, `dureeCurseur`, `SEUILS_RATTRAPAGE`); layout reads grouped before writes in agent cursor moves; live `prefers-reduced-motion` listener.
+- `interface/app.css`: single motion policy for hidden / unfocused / reduced states, `--ease-pop` token, unused keyframes removed; `interface/index.html`: quieter screen-reader announcements for terminal and Multi grid.
+- `test-scene.js`, `test-ui-browser.js`: policy unit tests and a live reduced-motion browser check.
+
 ## [3.49.1] - 2026-12-21 — Respect Explicit [REBOUND_WAIT:Ns] Over mcp_busy_wait Backoff
 
 ### Fixed
