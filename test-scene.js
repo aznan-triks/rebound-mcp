@@ -1,7 +1,7 @@
 // Test of "Gemini Live" Studio: logic (diff, highlighting, windowing) and server scene feed (read, write, cmd, tree, secrets).
 const { spawn } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
-const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm, opType, opText, diffIntraLigne, marquerPlagesHtml, enrichirOpsDiffIntra } = require('./interface/scene-logique.js');
+const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm, opType, opText, diffIntraLigne, marquerPlagesHtml, enrichirOpsDiffIntra, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE } = require('./interface/scene-logique.js');
 const http = require('http'), net = require('net');
 const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); s.on('error', rej); });
 const res = []; const ok = (n, c, info = '') => res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n + (c ? '' : '  -> ' + String(info).slice(0, 400)));
@@ -47,6 +47,26 @@ ok('preview: shallowest index.html chosen', choisirEntree(['docs/a.html', 'web/i
   ok('recording: with ffmpeg uses resizable H.264 capped at 6 Mbps', avecFfmpeg.type.includes('avc3') && avecFfmpeg.debit <= 6e6 && avecFfmpeg.debit >= 2.5e6, JSON.stringify(avecFfmpeg));
   const fallback = choisirFilm(m => !m.includes('mp4') && !m.includes('h264'), false, 1280, 720);
   ok('recording: no MP4/H264 falls back to VP8 in webm', fallback.ext === 'webm' && fallback.type.includes('vp8'), JSON.stringify(fallback)); }
+
+// ---- Studio animation policy (one policy shared by Solo and Multi) ----
+{
+  ok('animation policy: animates only if motion allowed, speed is not instant and the queue is not catching up',
+    peutAnimer(true, 1, false) === true && peutAnimer(true, 2, false) === true && peutAnimer(false, 1, false) === false && peutAnimer(true, 0, false) === false && peutAnimer(true, 1, true) === false);
+  ok('animation policy: catch-up thresholds are named once (Solo 24, Multi 6) and frozen',
+    SEUILS_RATTRAPAGE.solo === 24 && SEUILS_RATTRAPAGE.multi === 6 && Object.isFrozen(SEUILS_RATTRAPAGE), JSON.stringify(SEUILS_RATTRAPAGE));
+  ok('cursor duration: explicit override wins, short hop while catching up is near-instant',
+    dureeCurseur(10, { override: 333 }) === 333 && dureeCurseur(10, { vite: true }) === 90 && dureeCurseur(10, { profil: 'multi', vite: true }) === 85 && dureeCurseur(100, { vite: true }) !== 90);
+  ok('cursor duration: clamped per profile, fast speed is x0.65',
+    dureeCurseur(0) === 115 && dureeCurseur(1e4) === 280 && dureeCurseur(0, { profil: 'multi' }) === 105 && dureeCurseur(1e4, { profil: 'multi' }) === 250 && dureeCurseur(1e4, { vitesse: 2 }) === Math.round(280 * 0.65));
+  // Refactor guard: identical to the former hard-coded Solo/Multi formulas for every distance and speed.
+  let identique = true;
+  for (let d = 0; d < 800; d += 3) for (const v of [1, 2]) {
+    const f = v === 2 ? 0.65 : 1;
+    if (dureeCurseur(d, { vitesse: v }) !== Math.round(Math.max(115, Math.min(280, 100 + d * 0.34)) * f)) identique = false;
+    if (dureeCurseur(d, { profil: 'multi', vitesse: v }) !== Math.round(Math.max(105, Math.min(250, 95 + d * 0.34)) * f)) identique = false;
+  }
+  ok('cursor duration: unchanged versus the former Solo/Multi formulas', identique);
+}
 
 // ---- frontend JS syntax check (server & preview tests migrated to rust/tests/scene_server.rs) ----
 {

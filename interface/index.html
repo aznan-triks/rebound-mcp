@@ -689,7 +689,7 @@
               <button type="button" class="mini-btn" id="vider-terminal" data-t="ui.studio.clear_terminal" data-t-title="ui.studio.clear_terminal_title" title="Clear the local terminal display">Clear</button>
             </div>
           </div>
-          <div class="terminal" id="terminal" data-t-aria-label="ui.studio.terminal_label" aria-label="Agent commands"></div>
+          <div class="terminal" id="terminal" role="log" aria-live="off" data-t-aria-label="ui.studio.terminal_label" aria-label="Agent commands"></div>
           <form class="ide-term-bar" id="ide-term-bar" hidden>
             <span class="ide-term-prompt" id="ide-term-prompt">$</span>
             <input type="text" class="ide-term-input" id="ide-term-input" autocomplete="off" spellcheck="false" data-t-placeholder="ui.studio.ide_term_ph" placeholder="Run a command in this project... (Enter = run, Up/Down = history)">
@@ -700,7 +700,7 @@
       </div>
 
       <!-- Multi-project live Studio grid -->
-      <div class="studio-multi-grid" id="studio-multi-grid" hidden aria-live="polite"></div>
+      <div class="studio-multi-grid" id="studio-multi-grid" hidden aria-live="off"></div>
 
       <!-- Studio Bottom Bar: Session Timeline / Auto-Replay + Saved Sessions + Direct Video Recording -->
       <div class="studio-timeline" id="studio-timeline" data-mode="live">
