@@ -1016,6 +1016,74 @@ async fn handle_ui_request(
         "/api/favoris" => handle_ui_favoris(&state, &method, &body),
         "/api/snippets" => handle_ui_snippets(&state, &query).await,
         "/api/aistudio/status" => Json(state.aistudio.status_json().await).into_response(),
+        "/api/aistudio/cdp-command" => {
+            let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let port = payload
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0);
+            if payload.get("probeOnly").and_then(|v| v.as_bool()) == Some(true) {
+                let connected = state.aistudio.has_connected_port(port.unwrap_or(0));
+                Json(json!({ "ok": true, "connected": connected, "port": port.unwrap_or(0) })).into_response()
+            } else {
+                let method = payload
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if method.is_empty() {
+                    Json(json!({ "ok": false, "error": "Missing CDP method" })).into_response()
+                } else {
+                    let session_id = payload
+                        .get("sessionId")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let timeout_ms = payload
+                        .get("timeoutMs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(8000)
+                        .clamp(500, 30_000);
+                    let wait_for_event = payload.get("waitForEvent").and_then(|ev| {
+                        let ev_sid = ev.get("sessionId").and_then(|v| v.as_str())?.to_string();
+                        let ev_method = ev.get("method").and_then(|v| v.as_str())?.to_string();
+                        if ev_sid.is_empty() || ev_method.is_empty() {
+                            None
+                        } else {
+                            Some((ev_sid, ev_method))
+                        }
+                    });
+                    let ev_timeout_ms = payload
+                        .pointer("/waitForEvent/timeoutMs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        .min(30_000);
+                    let total_timeout = Duration::from_millis(timeout_ms.saturating_add(ev_timeout_ms));
+                    match state
+                        .aistudio
+                        .send_raw_cdp_command(port, session_id, method, params, wait_for_event.clone(), total_timeout)
+                        .await
+                    {
+                        Ok(val) => {
+                            if wait_for_event.is_some() {
+                                Json(json!({
+                                    "ok": true,
+                                    "result": val.get("result").cloned().unwrap_or_else(|| json!({})),
+                                    "event": val.get("event").cloned().unwrap_or(Value::Null),
+                                }))
+                                .into_response()
+                            } else {
+                                Json(json!({ "ok": true, "result": val })).into_response()
+                            }
+                        }
+                        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
+                    }
+                }
+            }
+        }
         "/api/data-dir" => handle_ui_data_dir(&state, &method, &body),
         "/api/factory-reset" => handle_ui_factory_reset(&state, &method, &body).await,
         "/api/debug" => handle_ui_debug(&state, &method, &query, &body),

@@ -10,8 +10,20 @@ use super::*;
 /// Chromium ignores UIA `Invoke()` on unfocused security dialogs and during its initial
 /// input-protection window, so this script focuses the Allow button, restores the user's
 /// previous foreground window right after clicking, and retries until the dialog disappears.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+/// Process-wide lock serializing prompted CDP handshakes + Windows UIA modal approval
+/// so connecting two browsers simultaneously never races `SetForegroundWindow` or UIA focus.
+pub(crate) fn cdp_approval_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[allow(dead_code)]
 pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
+    build_windows_cdp_approver_script_for_pid(browser_hint, None)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn build_windows_cdp_approver_script_for_pid(browser_hint: &str, target_pid: Option<u32>) -> String {
     let fam = normalize_browser_family(browser_hint);
     let proc_filter = match fam.as_str() {
         "chrome" | "chrome-beta" | "chrome-canary" | "chromium" => "^chrome$",
@@ -20,6 +32,7 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
         "vivaldi" => "^vivaldi$",
         _ => "^(chrome|brave|msedge|vivaldi|chromium)$",
     };
+    let pid_val = target_pid.unwrap_or(0);
     format!(
         concat!(
             "$ErrorActionPreference='SilentlyContinue';",
@@ -27,6 +40,7 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
             "try{{Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class ReboundCdpWin32{{[DllImport(\"user32.dll\")]public static extern IntPtr GetForegroundWindow();[DllImport(\"user32.dll\")]public static extern bool SetForegroundWindow(IntPtr h);}}'}}catch{{}};",
             "$e=[char]0x00E9;$eg=[char]0x00E8;$a=[char]0x00E0;$o=[char]0x00F3;",
             "$reProc='{proc_filter}';",
+            "$targetPid=[int]{pid_val};",
             "$reOff=\"Turn off in settings|Open settings|D${{e}}sactiver dans les param${{eg}}tres|D${{e}}sactiver dans les r${{e}}glages|In den Einstellungen deaktivieren|Desactivar en la configuraci${{o}}n|Disattiva nelle impostazioni\";",
             "$reTitle=\"Allow remote debugging|remote debugging|Autoriser le d${{e}}bogage|D${{e}}bogage ${{a}} distance|D${{e}}bogage distant|Remote-Debugging|Permitir depuraci${{o}}n remota|Consentire il debug remoto\";",
             "$reAllow='^(Allow|Allow once|Autoriser|Autoriser une fois|Zulassen|Permitir|Consenti)$';",
@@ -37,7 +51,7 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
             "$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker;",
             "$procCache=@{{}};",
             "$deadline=[DateTime]::UtcNow.AddSeconds(24);",
-            "$lastWins=0;$attempts=0;$lastPn='';$lastBtn='';$prevFg=[IntPtr]::Zero;",
+            "$lastWins=0;$attempts=0;$scanPass=0;$lastPn='';$lastBtn='';$prevFg=[IntPtr]::Zero;",
             "function Find-ButtonsFast($node){{",
             "  $res=New-Object System.Collections.ArrayList;",
             "  $st=New-Object System.Collections.Stack;",
@@ -56,10 +70,12 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
             "  return $res;",
             "}}",
             "while([DateTime]::UtcNow -lt $deadline){{",
+            "  $scanPass++;",
             "  $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition);",
             "  $lastWins=0;$foundModal=$false;",
             "  foreach($w in $wins){{",
-            "    $pid0=$w.Current.ProcessId;",
+            "    $pid0=[int]$w.Current.ProcessId;",
+            "    if($targetPid -gt 0 -and $scanPass -le 3 -and $pid0 -ne $targetPid){{continue}};",
             "    if(-not $procCache.ContainsKey($pid0)){{",
             "      try{{$procCache[$pid0]=(Get-Process -Id $pid0 -ErrorAction Stop).ProcessName}}catch{{$procCache[$pid0]=''}};",
             "    }}",
@@ -95,6 +111,7 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
             "          $bn=$cb.Current.Name;",
             "          if($bn -match $reAllow){{",
             "            $foundModal=$true;$lastPn=$pn;$lastBtn=$bn;",
+            "            if(-not $cb.Current.IsEnabled){{break}};",
             "            if($attempts -eq 0){{try{{$prevFg=[ReboundCdpWin32]::GetForegroundWindow()}}catch{{}}}};",
             "            $attempts++;",
             "            if(-not $cb.Current.HasKeyboardFocus){{try{{$cb.SetFocus()}}catch{{}}; Start-Sleep -Milliseconds 120; if(-not $cb.Current.HasKeyboardFocus -and $wHwnd -ne [IntPtr]::Zero){{try{{[void][ReboundCdpWin32]::SetForegroundWindow($wHwnd)}}catch{{}}; Start-Sleep -Milliseconds 60; try{{$cb.SetFocus()}}catch{{}}; Start-Sleep -Milliseconds 100;}}}};",
@@ -124,12 +141,13 @@ pub fn build_windows_cdp_approver_script(browser_hint: &str) -> String {
             "}}",
             "Write-Output ('TIMEOUT:'+$lastWins+':tries='+$attempts);"
         ),
-        proc_filter = proc_filter
+        proc_filter = proc_filter,
+        pid_val = pid_val
     )
 }
 
 #[cfg(target_os = "windows")]
-pub(super) struct CdpApproverGuard {
+pub(crate) struct CdpApproverGuard {
     child: Arc<Mutex<Option<std::process::Child>>>,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -150,7 +168,7 @@ impl Drop for CdpApproverGuard {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(super) struct CdpApproverGuard;
+pub(crate) struct CdpApproverGuard;
 
 #[cfg(any(target_os = "windows", test))]
 pub(super) fn windows_powershell_exe() -> String {
@@ -162,12 +180,12 @@ pub(super) fn windows_powershell_exe() -> String {
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn spawn_cdp_prompt_auto_approver(browser_hint: &str) -> Option<CdpApproverGuard> {
+pub(crate) fn spawn_cdp_prompt_auto_approver(browser_hint: &str, target_pid: Option<u32>) -> Option<CdpApproverGuard> {
     use std::io::Read;
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let hint_owned = browser_hint.to_string();
-    let script = build_windows_cdp_approver_script(browser_hint);
+    let script = build_windows_cdp_approver_script_for_pid(browser_hint, target_pid);
     let mut utf16 = Vec::with_capacity(script.len() * 2);
     for u in script.encode_utf16() {
         utf16.extend_from_slice(&u.to_le_bytes());
@@ -224,7 +242,7 @@ pub(super) fn spawn_cdp_prompt_auto_approver(browser_hint: &str) -> Option<CdpAp
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(super) fn spawn_cdp_prompt_auto_approver(_browser_hint: &str) -> Option<CdpApproverGuard> {
+pub(crate) fn spawn_cdp_prompt_auto_approver(_browser_hint: &str, _target_pid: Option<u32>) -> Option<CdpApproverGuard> {
     None
 }
 

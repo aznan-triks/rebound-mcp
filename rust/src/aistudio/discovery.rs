@@ -98,40 +98,47 @@ pub(super) fn parse_devtools_active_port(content: &str) -> Option<(u16, String)>
     Some((port, path))
 }
 
-pub(super) fn candidate_devtools_active_port_files() -> Vec<(&'static str, PathBuf)> {
-    let mut out = Vec::new();
+pub(super) fn candidate_devtools_active_port_files() -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut push_candidate = |label: String, path: PathBuf| {
+        let norm = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        if seen_paths.insert(norm) {
+            out.push((label, path));
+        }
+    };
     #[cfg(target_os = "windows")]
     {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let base = PathBuf::from(local);
-            out.push(("Chrome", base.join(r"Google\Chrome\User Data\DevToolsActivePort")));
-            out.push(("Edge", base.join(r"Microsoft\Edge\User Data\DevToolsActivePort")));
-            out.push(("Brave", base.join(r"BraveSoftware\Brave-Browser\User Data\DevToolsActivePort")));
-            out.push(("Vivaldi", base.join(r"Vivaldi\User Data\DevToolsActivePort")));
-            out.push(("Edge Beta", base.join(r"Microsoft\Edge Beta\User Data\DevToolsActivePort")));
-            out.push(("Chrome Beta", base.join(r"Google\Chrome Beta\User Data\DevToolsActivePort")));
-            out.push(("Chrome Canary", base.join(r"Google\Chrome SxS\User Data\DevToolsActivePort")));
-            out.push(("Chromium", base.join(r"Chromium\User Data\DevToolsActivePort")));
+            push_candidate("Chrome".into(), base.join(r"Google\Chrome\User Data\DevToolsActivePort"));
+            push_candidate("Edge".into(), base.join(r"Microsoft\Edge\User Data\DevToolsActivePort"));
+            push_candidate("Brave".into(), base.join(r"BraveSoftware\Brave-Browser\User Data\DevToolsActivePort"));
+            push_candidate("Vivaldi".into(), base.join(r"Vivaldi\User Data\DevToolsActivePort"));
+            push_candidate("Edge Beta".into(), base.join(r"Microsoft\Edge Beta\User Data\DevToolsActivePort"));
+            push_candidate("Chrome Beta".into(), base.join(r"Google\Chrome Beta\User Data\DevToolsActivePort"));
+            push_candidate("Chrome Canary".into(), base.join(r"Google\Chrome SxS\User Data\DevToolsActivePort"));
+            push_candidate("Chromium".into(), base.join(r"Chromium\User Data\DevToolsActivePort"));
         }
     }
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = dirs::home_dir() {
             let sup = home.join("Library/Application Support");
-            out.push(("Chrome", sup.join("Google/Chrome/DevToolsActivePort")));
-            out.push(("Edge", sup.join("Microsoft Edge/DevToolsActivePort")));
-            out.push(("Brave", sup.join("BraveSoftware/Brave-Browser/DevToolsActivePort")));
-            out.push(("Chromium", sup.join("Chromium/DevToolsActivePort")));
+            push_candidate("Chrome".into(), sup.join("Google/Chrome/DevToolsActivePort"));
+            push_candidate("Edge".into(), sup.join("Microsoft Edge/DevToolsActivePort"));
+            push_candidate("Brave".into(), sup.join("BraveSoftware/Brave-Browser/DevToolsActivePort"));
+            push_candidate("Chromium".into(), sup.join("Chromium/DevToolsActivePort"));
         }
     }
     #[cfg(target_os = "linux")]
     {
         if let Some(home) = dirs::home_dir() {
             let cfg = home.join(".config");
-            out.push(("Chrome", cfg.join("google-chrome/DevToolsActivePort")));
-            out.push(("Edge", cfg.join("microsoft-edge/DevToolsActivePort")));
-            out.push(("Brave", cfg.join("BraveSoftware/Brave-Browser/DevToolsActivePort")));
-            out.push(("Chromium", cfg.join("chromium/DevToolsActivePort")));
+            push_candidate("Chrome".into(), cfg.join("google-chrome/DevToolsActivePort"));
+            push_candidate("Edge".into(), cfg.join("microsoft-edge/DevToolsActivePort"));
+            push_candidate("Brave".into(), cfg.join("BraveSoftware/Brave-Browser/DevToolsActivePort"));
+            push_candidate("Chromium".into(), cfg.join("chromium/DevToolsActivePort"));
         }
     }
     for (label, folder) in [
@@ -141,9 +148,33 @@ pub(super) fn candidate_devtools_active_port_files() -> Vec<(&'static str, PathB
         ("Vivaldi (AI Studio)", "aistudio-browser-vivaldi"),
         ("Chromium (AI Studio)", "aistudio-browser-chromium"),
     ] {
-        out.push((label, easy_mcp_home().join(folder).join("DevToolsActivePort")));
+        push_candidate(label.into(), easy_mcp_home().join(folder).join("DevToolsActivePort"));
+    }
+    // Dynamically include any running Chromium instance with a custom --user-data-dir=...
+    for (label, user_data_dir) in crate::platform::discover_chromium_custom_user_data_dirs() {
+        push_candidate(label, user_data_dir.join("DevToolsActivePort"));
     }
     out
+}
+
+/// Validates that a live process owning a `DevToolsActivePort` TCP port actually belongs to a
+/// Chromium-family browser (and matches the expected browser family when specific), rejecting
+/// stale `DevToolsActivePort` files whose ephemeral port was later recycled by an unrelated app.
+pub fn process_name_matches_expected_browser(proc_name: &str, expected_browser: &str) -> bool {
+    let Some(actual_label) = crate::platform::chromium_browser_label_from_proc_name(proc_name) else {
+        return false;
+    };
+    let expected_fam = normalize_browser_family(expected_browser);
+    if expected_fam.is_empty()
+        || expected_fam == "auto"
+        || expected_fam == "chromium"
+        || expected_fam == "ai studio window"
+        || expected_fam == "custom"
+    {
+        return true;
+    }
+    let actual_fam = normalize_browser_family(actual_label);
+    actual_fam == expected_fam
 }
 
 pub(super) async fn tcp_port_open(port: u16) -> bool {
@@ -255,7 +286,9 @@ pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpo
     let mut join_set: tokio::task::JoinSet<(usize, Option<CdpEndpoint>)> = tokio::task::JoinSet::new();
     let mut priority: usize = 0;
 
+    let mut probed_ports: HashSet<u16> = HashSet::new();
     if let Some(p) = preferred_port.filter(|&p| p > 0) {
+        probed_ports.insert(p);
         let idx = priority;
         priority += 1;
         let c = client.clone();
@@ -265,13 +298,24 @@ pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpo
     for (browser, file_path) in candidate_devtools_active_port_files() {
         if let Ok(raw) = fs::read_to_string(&file_path) {
             if let Some((port, ws_path)) = parse_devtools_active_port(&raw) {
+                probed_ports.insert(port);
                 let idx = priority;
                 priority += 1;
                 let c = client.clone();
-                let browser_name = browser.to_string();
+                let browser_name = browser;
                 join_set.spawn(async move {
                     if !tcp_port_open(port).await {
                         return (idx, None);
+                    }
+                    let pid = listening_pid(port);
+                    // Reject stale DevToolsActivePort files whose ephemeral port was recycled by an
+                    // unrelated process or a different browser family.
+                    if let Some(owner_pid) = pid {
+                        if let Some(proc_name) = crate::platform::process_name_for_pid(owner_pid) {
+                            if !process_name_matches_expected_browser(&proc_name, &browser_name) {
+                                return (idx, None);
+                            }
+                        }
                     }
                     // If an HTTP CDP /json/version endpoint responds on this port with a different
                     // ws_path, the DevToolsActivePort file is stale (another app now owns the port).
@@ -288,7 +332,7 @@ pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpo
                             port,
                             ws_path,
                             source: "DevToolsActivePort".to_string(),
-                            pid: listening_pid(port),
+                            pid,
                             profiles: Vec::new(),
                             window_titles: Vec::new(),
                         }),
@@ -299,10 +343,23 @@ pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpo
     }
 
     for port in [9222u16, DEFAULT_LAUNCH_CDP_PORT, 9223] {
+        probed_ports.insert(port);
         let idx = priority;
         priority += 1;
         let c = client.clone();
         join_set.spawn(async move { (idx, probe_http_cdp_port(&c, port, "Chromium").await) });
+    }
+
+    // Also probe any other loopback TCP port owned by a running Chromium-family process
+    // (discovers multi-instance browsers launched with custom --remote-debugging-port=<N>).
+    for (port, _pid, label) in crate::platform::chromium_loopback_listeners() {
+        if !probed_ports.insert(port) {
+            continue;
+        }
+        let idx = priority;
+        priority += 1;
+        let c = client.clone();
+        join_set.spawn(async move { (idx, probe_http_cdp_port(&c, port, &label).await) });
     }
 
     let mut ranked: Vec<(usize, CdpEndpoint)> = Vec::new();

@@ -1963,6 +1963,15 @@ async fn execute_single_tool(
                                 }
                                 match fs::read_to_string(&abs) {
                                     Ok(txt) => {
+                                        if let Some(skill_name) =
+                                            crate::hooks::skill_name_from_skill_md_path(&abs)
+                                        {
+                                            crate::hooks::record_transcript_tool_use(
+                                                session_id,
+                                                "Skill",
+                                                &json!({ "skill": skill_name, "file_path": path_for_hook(&abs) }),
+                                            );
+                                        }
                                         out.push_str(&with_hook_note(txt, hook_note));
                                         out.push_str("\n\n");
                                     }

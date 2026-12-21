@@ -3,6 +3,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.49.3] - 2026-12-21 — Single-Owner CDP Reuse, Multi-Instance Discovery, Strict Protocol Tag Parsing & Auto Continuation Merging
+
+### Fixed
+
+**Plain** :
+- **Fewer remote-debugging approval popups and multi-instance browser support**: `browser_upload` and `web_agent_sessions` now reuse the active bridge connection instead of opening new WebSockets, and multi-instance / custom-profile Chrome and Brave windows are discovered and verified automatically.
+- **No more false Ask / Done / Wait pauses**: mentioning `[REBOUND_ASK]`, `[REBOUND_DONE]`, `[REBOUND_WAIT:...]` or terms like `API key` in prose, tables, or explanations no longer stops Auto-Continue prematurely.
+- **Seamless user messages while Auto-Continue is ON**: queued drafts, idle auto-sent drafts, and manual messages sent with Auto enabled automatically include the continuation / Auto-Continue protocol instruction so the assistant keeps going without a second nudge.
+
+**Technical** :
+- `rust/src/platform.rs`, `rust/src/aistudio/discovery.rs`: added `--user-data-dir` process command-line parsing (`parse_user_data_dir_from_args`, `discover_chromium_custom_user_data_dirs`), live loopback Chromium listener scanning (`chromium_loopback_listeners`), and stale `DevToolsActivePort` owner validation (`process_name_for_pid`, `process_name_matches_expected_browser`).
+- `rust/src/aistudio/windows_cdp.rs`, `rust/src/aistudio.rs`, `rust/src/aistudio/ws.rs`, `rust/src/ui.rs`, `rust/src/browser_upload.rs`, `rust/src/web_agent_sessions.rs`: added serialized prompted-handshake approval (`cdp_approval_lock`) with PID-targeted UIA approval and `IsEnabled` check (`build_windows_cdp_approver_script_for_pid`); added single-owner CDP reuse (`CdpSessionClient` routing through authenticated loopback `POST /api/aistudio/cdp-command` / `CdpControlCmd::SendRaw` with `waitForEvent` capture and liveness-checked process-local WS pooling); added periodic multi-instance discovery rescanning, slot-collision avoidance on reconnect, and post-injection verification (`verifiedTabs`) with throttled self-healing re-injection on `bg_tick`.
+- `extensions/aistudio-bridge/autocontinue.js`: bumped `AUTOCONTINUE_VERSION` to `3.49.3`; unified strict terminal protocol tag matching in `findLiveProtocolTagMatch()` (rejecting prose meta-mentions, parenthetical explanations, Markdown tables, and non-terminal occurrences across `[REBOUND_DONE]`, `[REBOUND_ASK]`, `[REBOUND_CONTINUE]`, and `[REBOUND_WAIT:Ns]`); narrowed `hasBlockingUserQuestion()` to require explicit user-directed credential requests; added `mergeUserMessageWithContinuation()` wired into `sendExistingUserDraft()`, `onDocKeydown()`, and `onDocClick()` (with `manualMergeBypassSig` fail-safe and rich mention-chip protection).
+- `rust/src/aistudio/tests.rs`, `test-aistudio-bridge.js`, `regressions.json`: added Rust unit tests (`multi_instance_user_data_dir_parsing_and_stale_owner_validation`, `cdp_bridge_single_owner_raw_proxy_and_injection_verifier_self_heal`) and JS regression suite #86.
+
 ## [3.49.2] - 2026-12-21 — One Motion Policy for Studio
 
 ### Changed
