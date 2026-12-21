@@ -1751,3 +1751,227 @@ fn vague_1a_embeds_gemini_usage_main_and_isolates_profile_prompt_preset_keys() {
     let k_explicit = resolve_cdp_profile_key("Google Chrome", &["Profile 1".to_string()], "profile:work");
     assert_eq!(k_explicit, "profile:work");
 }
+
+#[test]
+fn multi_instance_user_data_dir_parsing_and_stale_owner_validation() {
+    let args1 = vec![
+        "chrome.exe".to_string(),
+        "--user-data-dir=C:\\Profiles\\Demo\\ChromeWork".to_string(),
+        "--remote-debugging-port=9225".to_string(),
+    ];
+    assert_eq!(
+        crate::platform::parse_user_data_dir_from_args(&args1),
+        Some(PathBuf::from(r"C:\Profiles\Demo\ChromeWork"))
+    );
+    let args2 = vec![
+        "brave.exe".to_string(),
+        "--user-data-dir".to_string(),
+        "\"D:\\Profiles\\Brave Alt\"".to_string(),
+    ];
+    assert_eq!(
+        crate::platform::parse_user_data_dir_from_args(&args2),
+        Some(PathBuf::from(r"D:\Profiles\Brave Alt"))
+    );
+    assert_eq!(crate::platform::parse_user_data_dir_from_args(&["chrome.exe".into()]), None);
+
+    // Reject stale DevToolsActivePort ports now owned by unrelated processes or different browser families
+    assert!(process_name_matches_expected_browser("chrome", "Chrome"));
+    assert!(process_name_matches_expected_browser("brave.exe", "Brave (AI Studio)"));
+    assert!(process_name_matches_expected_browser("msedge", "Edge"));
+    assert!(!process_name_matches_expected_browser("node", "Chrome"));
+    assert!(!process_name_matches_expected_browser("brave", "Chrome"));
+    assert!(!process_name_matches_expected_browser("chrome", "Brave"));
+    assert!(process_name_matches_expected_browser("brave", "AI Studio Window"));
+
+    // PID-targeted Windows CDP approver script checks targetPid and IsEnabled
+    let s_pid = build_windows_cdp_approver_script_for_pid("Chrome", Some(23124));
+    assert!(s_pid.contains("$targetPid=[int]23124;"));
+    assert!(s_pid.contains("$cb.Current.IsEnabled"));
+    assert!(s_pid.contains("^chrome$"));
+}
+
+#[tokio::test]
+async fn cdp_bridge_single_owner_raw_proxy_and_injection_verifier_self_heal() {
+    use std::sync::atomic::AtomicUsize;
+    let listener = TcpListener::bind(format!("{LOOPBACK_HOST}:0")).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = accepts.clone();
+    let (reinject_tx, reinject_rx) = tokio::sync::oneshot::channel::<bool>();
+
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await.unwrap();
+        let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\n\r\n";
+        sock.write_all(resp.as_bytes()).await.unwrap();
+
+        let m1: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+        assert_eq!(m1["method"], "Target.getTargets");
+        let mock_tab_url = format!("https://{GEMINI_WEB_HOST}/app/test-verify");
+        write_ws_server_text(
+            &mut sock,
+            &json!({
+                "id": m1["id"],
+                "result": {
+                    "targetInfos": [{
+                        "targetId": "T-VER",
+                        "type": "page",
+                        "title": "Gemini Verify",
+                        "url": mock_tab_url
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .await;
+
+        let m2: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+        assert_eq!(m2["method"], "Target.attachToTarget");
+        write_ws_server_text(
+            &mut sock,
+            &json!({ "id": m2["id"], "result": { "sessionId": "S-VER" } }).to_string(),
+        )
+        .await;
+
+        let mut initial_eval_id = 0u64;
+        for _ in 0..7 {
+            let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            if m["method"] == "Runtime.evaluate" {
+                initial_eval_id = m["id"].as_u64().unwrap_or(0);
+            }
+        }
+        assert!(initial_eval_id > 0);
+        // Simulate initial Runtime.evaluate throwing an exception -> bridge verifier must self-heal
+        write_ws_server_text(
+            &mut sock,
+            &json!({
+                "id": initial_eval_id,
+                "result": { "exceptionDetails": { "text": "Transient CSP race" } }
+            })
+            .to_string(),
+        )
+        .await;
+
+        let mut reinject_tx_opt = Some(reinject_tx);
+        loop {
+            let raw = read_ws_client_text(&mut sock).await;
+            if raw.is_empty() {
+                break;
+            }
+            let Ok(m) = serde_json::from_str::<Value>(&raw) else { continue; };
+            let id = m["id"].as_u64().unwrap_or(0);
+            let method = m["method"].as_str().unwrap_or("");
+            if method == "Runtime.evaluate" {
+                let expr = m["params"]["expression"].as_str().unwrap_or("");
+                let return_by_value = m["params"]["returnByValue"].as_bool().unwrap_or(false);
+                if return_by_value && expr.contains("__reboundCdpTick") {
+                    write_ws_server_text(
+                        &mut sock,
+                        &json!({ "id": id, "result": { "result": { "type": "boolean", "value": true } } }).to_string(),
+                    )
+                    .await;
+                } else if expr.contains("ReboundAutoContinue") {
+                    write_ws_server_text(
+                        &mut sock,
+                        &json!({ "id": id, "result": { "result": { "type": "undefined" } } }).to_string(),
+                    )
+                    .await;
+                    if let Some(tx) = reinject_tx_opt.take() {
+                        let _ = tx.send(true);
+                    }
+                } else if expr.contains("trigger-chooser") {
+                    // Emit event BEFORE reply to prove single-owner proxy captures early events
+                    write_ws_server_text(
+                        &mut sock,
+                        &json!({
+                            "sessionId": "S-EXT",
+                            "method": "Page.fileChooserOpened",
+                            "params": { "backendNodeId": 999, "mode": "selectSingle" }
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                    write_ws_server_text(
+                        &mut sock,
+                        &json!({ "id": id, "result": { "result": { "value": { "found": true } } } }).to_string(),
+                    )
+                    .await;
+                }
+            } else if method == "Browser.getVersion" {
+                write_ws_server_text(
+                    &mut sock,
+                    &json!({ "id": id, "result": { "product": "MockChrome/136" } }).to_string(),
+                )
+                .await;
+            } else if method == "Runtime.addBinding" {
+                write_ws_server_text(&mut sock, &json!({ "id": id, "result": {} }).to_string()).await;
+            }
+        }
+    });
+
+    let mgr = AiStudioManager::default();
+    let st = mgr
+        .start_with_endpoint(
+            CdpEndpoint {
+                browser: "MockChrome".to_string(),
+                port,
+                ws_path: "/devtools/browser/mock-verify".to_string(),
+                source: "test".to_string(),
+                pid: None,
+                profiles: Vec::new(),
+                window_titles: Vec::new(),
+            },
+            false,
+            true,
+            false,
+            "auto".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st["connected"], true);
+    assert!(mgr.has_connected_port(port));
+
+    // Wait for self-healing reinjection to complete and verify verifiedTabs == 1
+    let did_reinject = tokio::time::timeout(Duration::from_secs(3), reinject_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(did_reinject, "bridge verifier must re-inject when initial Runtime.evaluate fails");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let st_verified = mgr.status_json().await;
+    assert_eq!(st_verified["verifiedTabs"], 1);
+
+    // Send raw CDP commands over the single owned WebSocket (plain + wait_for_event)
+    let ver = mgr
+        .send_raw_cdp_command(
+            Some(port),
+            None,
+            "Browser.getVersion".to_string(),
+            json!({}),
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ver["product"], "MockChrome/136");
+
+    let with_ev = mgr
+        .send_raw_cdp_command(
+            Some(port),
+            Some("S-EXT".to_string()),
+            "Runtime.evaluate".to_string(),
+            json!({ "expression": "trigger-chooser" }),
+            Some(("S-EXT".to_string(), "Page.fileChooserOpened".to_string())),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(with_ev["event"]["params"]["backendNodeId"], 999);
+    assert_eq!(with_ev["result"]["result"]["value"]["found"], true);
+    assert_eq!(accepts.load(Ordering::SeqCst), 1, "single owned WebSocket must be reused with zero extra handshakes");
+
+    mgr.disconnect();
+}

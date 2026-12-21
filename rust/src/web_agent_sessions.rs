@@ -1,11 +1,11 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
-use crate::aistudio::ws::{connect_loopback_ws, WsEvent, WsReader, WsWriter};
+use crate::aistudio::ws::CdpSessionClient as CdpClient;
 use crate::aistudio::{discover_cdp_endpoints, probe_http_cdp_port, CdpEndpoint};
 
 pub const MAX_CONCURRENT_CHILDREN: usize = 3;
@@ -220,114 +220,6 @@ pub fn build_new_chat_url(
             base
         }
         WebSurfaceKind::ChatGpt => format!("{HTTPS_SCHEME}://{CHATGPT_HOST}/"),
-    }
-}
-
-struct CdpClient {
-    rx: WsReader,
-    tx: WsWriter,
-    next_id: u64,
-    queued_events: VecDeque<Value>,
-}
-
-impl CdpClient {
-    async fn connect(port: u16, ws_path: &str) -> Result<Self> {
-        let (rx, tx) = connect_loopback_ws(port, ws_path).await?;
-        Ok(Self {
-            rx,
-            tx,
-            next_id: 1,
-            queued_events: VecDeque::new(),
-        })
-    }
-
-    async fn send_cmd(
-        &mut self,
-        session_id: Option<&str>,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut msg = json!({
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        if let Some(sid) = session_id {
-            msg["sessionId"] = json!(sid);
-        }
-        self.tx.send_text(&msg.to_string()).await?;
-
-        let deadline = Instant::now() + timeout;
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                bail!("CDP '{method}' timed out after {} ms", timeout.as_millis());
-            }
-            let ev = tokio::time::timeout(rem, self.rx.next_event())
-                .await
-                .with_context(|| format!("CDP '{method}' timed out"))??;
-            match ev {
-                WsEvent::Ping(p) => {
-                    let _ = self.tx.send_pong(&p).await;
-                }
-                WsEvent::Closed => {
-                    bail!("CDP WebSocket closed while waiting for '{method}'");
-                }
-                WsEvent::Text(txt) => {
-                    let Ok(v) = serde_json::from_str::<Value>(&txt) else {
-                        continue;
-                    };
-                    if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
-                        if let Some(err) = v.get("error") {
-                            let emsg = err
-                                .get("message")
-                                .and_then(|m| m.as_str())
-                                .unwrap_or("unknown CDP error");
-                            bail!("CDP '{method}' failed: {emsg}");
-                        }
-                        return Ok(v.get("result").cloned().unwrap_or_else(|| json!({})));
-                    }
-                    if v.get("method").is_some() && self.queued_events.len() < 128 {
-                        self.queued_events.push_back(v);
-                    }
-                }
-            }
-        }
-    }
-
-    async fn eval_json(
-        &mut self,
-        session_id: &str,
-        expression: &str,
-        timeout: Duration,
-    ) -> Result<Value> {
-        let res = self
-            .send_cmd(
-                Some(session_id),
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": true,
-                }),
-                timeout,
-            )
-            .await?;
-        if let Some(exc) = res.get("exceptionDetails") {
-            let txt = exc
-                .pointer("/exception/description")
-                .or_else(|| exc.get("text"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("JS evaluation error");
-            bail!("Tab script failed: {txt}");
-        }
-        Ok(res
-            .pointer("/result/value")
-            .cloned()
-            .unwrap_or_else(|| json!({})))
     }
 }
 
@@ -844,13 +736,47 @@ pub async fn execute_web_agent_sessions(
     let step_timeout = budget.min(Duration::from_secs(8)).max(Duration::from_secs(2));
 
     let endpoints = resolve_cdp_endpoints(cdp_port).await?;
-    let ep = &endpoints[0];
-    let mut cdp = CdpClient::connect(ep.port, &ep.ws_path).await?;
-    let tabs = list_page_tabs(&mut cdp, step_timeout).await?;
+    let mut picked: Option<(CdpEndpoint, CdpClient, Vec<CdpTab>)> = None;
+    let mut last_conn_err: Option<anyhow::Error> = None;
+    for candidate in &endpoints {
+        match CdpClient::connect_for_endpoint(candidate).await {
+            Ok(mut c) => match list_page_tabs(&mut c, step_timeout).await {
+                Ok(t) => {
+                    let matches_target = target_id
+                        .filter(|s| !s.is_empty())
+                        .map(|tid| t.iter().any(|tab| tab.target_id == tid))
+                        .unwrap_or(false);
+                    let has_matching_tab = matches_target
+                        || find_target_tab(&t, target_id, url_contains, title, surface_arg).is_ok();
+                    if has_matching_tab || endpoints.len() == 1 {
+                        picked = Some((candidate.clone(), c, t));
+                        break;
+                    }
+                    if picked.is_none() {
+                        picked = Some((candidate.clone(), c, t));
+                    } else {
+                        c.close().await;
+                    }
+                }
+                Err(e) => {
+                    c.close().await;
+                    last_conn_err = Some(e);
+                }
+            },
+            Err(e) => {
+                last_conn_err = Some(e);
+            }
+        }
+    }
+    let (ep, mut cdp, tabs) = picked.ok_or_else(|| {
+        last_conn_err.unwrap_or_else(|| anyhow!("Failed to connect to any Chromium CDP endpoint."))
+    })?;
+    let ep = &ep;
 
     let open_ids: Vec<String> = tabs.iter().map(|t| t.target_id.clone()).collect();
     registry().lock().unwrap().prune_closed(&open_ids);
 
+    let action_res: Result<String> = async {
     match action.as_str() {
         "detect_surface" | "list" => {
             let web_tabs: Vec<Value> = tabs
@@ -1157,6 +1083,10 @@ pub async fn execute_web_agent_sessions(
             "Invalid web_agent_sessions action '{other}' (expected: detect_surface, list, spawn, configure, send, status, read, close)"
         ),
     }
+    }
+    .await;
+    cdp.close().await;
+    action_res
 }
 
 #[cfg(test)]

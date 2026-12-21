@@ -5026,6 +5026,95 @@ function freePort() {
           extHas: extRwPrompt85.includes('## Multi-agent delegation (browser rights active)'),
         })
       );
+
+      // 86. v3.49.3 Strict terminal protocol tag parsing (no false Ask/Done/Wait in prose/tables/parens or bare api-key mentions) + continuation merging for queued/idle/manual user messages when Auto is ON
+      const proseAskMid = 'J\'ai identifi\u00e9 le bug sur [REBOUND_ASK] dans autocontinue.js et je vais corriger les tests maintenant.';
+      const proseAskParen = 'D\u00e8s que tout est termin\u00e9, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).';
+      const proseAskTable = '| Tag | Effet |\n|---|---|\n| [REBOUND_ASK] | Stoppe pour choix humain |\n| [REBOUND_DONE] | Fin de t\u00e2che |';
+      const proseAskEndMeta = 'On ne doit pas d\u00e9clencher sur [REBOUND_ASK].';
+      const proseWaitMid = 'Le parseur [REBOUND_WAIT:30s] sera durci dans le lot suivant.';
+      const proseApiKeyReport = 'Audit s\u00e9curit\u00e9 : la cl\u00e9 API et le mot de passe sont bien masqu\u00e9s dans les journaux. Je passe aux tests unitaires.';
+      const realApiKeyAsk = 'Il manque une cl\u00e9 API requise pour poursuivre ce d\u00e9ploiement.';
+      const realTerminalAsk = 'Quelle strat\u00e9gie pr\u00e9f\u00e8res-tu ?\n[REBOUND_ASK]';
+      const realTerminalDone = 'Tout est v\u00e9rifi\u00e9 et livr\u00e9.\n[REBOUND_DONE]';
+      const realTerminalWait = 'Compilation Rust lanc\u00e9e en arri\u00e8re-plan.\n[REBOUND_WAIT:25s]';
+      const realCombinedTags = 'Capture enregistr\u00e9e. [REBOUND_EXTRACT: out/img.png] [REBOUND_DONE]';
+
+      const stProseAskMid = AC.classifyTurnState({ isGenerating: false, lastTurnText: proseAskMid }, { consecutiveCount: 1, maxConsecutive: 10 });
+      const stProseAskParen = AC.classifyTurnState({ isGenerating: false, lastTurnText: proseAskParen }, { consecutiveCount: 1, maxConsecutive: 10 });
+      const stProseAskTable = AC.classifyTurnState({ isGenerating: false, lastTurnText: proseAskTable }, { consecutiveCount: 1, maxConsecutive: 10 });
+      const stProseAskEndMeta = AC.classifyTurnState({ isGenerating: false, lastTurnText: proseAskEndMeta }, { consecutiveCount: 1, maxConsecutive: 10 });
+      const stProseApiKey = AC.classifyTurnState({ isGenerating: false, lastTurnText: proseApiKeyReport }, { consecutiveCount: 1, maxConsecutive: 10 });
+      const stRealApiKeyAsk = AC.classifyTurnState({ isGenerating: false, lastTurnText: realApiKeyAsk }, { consecutiveCount: 1, maxConsecutive: 10 });
+      const stRealTerminalAsk = AC.classifyTurnState({ isGenerating: false, lastTurnText: realTerminalAsk }, { consecutiveCount: 1, maxConsecutive: 10 });
+      const stRealTerminalDone = AC.classifyTurnState({ isGenerating: false, lastTurnText: realTerminalDone }, { consecutiveCount: 1, maxConsecutive: 10 });
+      const wProseMid = AC.parseWaitDirective(proseWaitMid);
+      const wRealTerminal = AC.parseWaitDirective(realTerminalWait);
+
+      // Continuation merging for queued/idle/manual user messages when Auto is ON
+      const contPrompt86 = AC.buildContinuationPrompt({ lastTurnText: '\u00c9tape 2 termin\u00e9e.' }, { promptPreset: 'dev' }, 2);
+      const mergedMid86 = AC.mergeUserMessageWithContinuation('@Rebound Mcp/easy-mcp v\u00e9rifie aussi Brave', contPrompt86, { isTerminalTurn: false });
+      const mergedTermFr86 = AC.mergeUserMessageWithContinuation('Corrige le bug sur les onglets', '', { isTerminalTurn: true });
+      const mergedTermEn86 = AC.mergeUserMessageWithContinuation('Fix the multi-tab discovery issue', '', { isTerminalTurn: true });
+      const skipSlash86 = AC.mergeUserMessageWithContinuation('/rebound-harness', contPrompt86, { isTerminalTurn: false });
+      const skipTagged86 = AC.mergeUserMessageWithContinuation('Fais le build et termine par [REBOUND_DONE]', contPrompt86, { isTerminalTurn: false });
+      const skipStale86 = AC.mergeUserMessageWithContinuation(contPrompt86, contPrompt86, { isTerminalTurn: false, lastSubmittedPrompt: contPrompt86 });
+      const staleFooterCheck86 = AC.isStaleAutoContinueText(
+        '[Auto-Continue active: work through to completion without stopping early; end with [REBOUND_DONE] when finished, [REBOUND_WAIT:30s] if a task is still running, or [REBOUND_ASK] if human input is needed.]',
+        '',
+        ''
+      );
+      const acSrc86 = fs.readFileSync(path.join(ROOT, 'extensions/aistudio-bridge/autocontinue.js'), 'utf8');
+
+      ok(
+        'v3.49.3 strict terminal protocol tag parsing eliminates false Ask/Done/Wait and merges user messages (queued/idle/manual) with Auto continuation',
+        AC.hasExplicitAskTag(proseAskMid) === false &&
+          AC.hasExplicitAskTag(proseAskParen) === false &&
+          AC.hasExplicitAskTag(proseAskTable) === false &&
+          AC.hasExplicitAskTag(proseAskEndMeta) === false &&
+          AC.hasExplicitDoneTag(proseAskParen) === false &&
+          AC.hasExplicitDoneTag(proseAskTable) === false &&
+          wProseMid === null &&
+          wRealTerminal && wRealTerminal.waitSeconds === 25 &&
+          AC.hasExplicitAskTag(realTerminalAsk) === true &&
+          AC.hasExplicitDoneTag(realTerminalDone) === true &&
+          AC.hasExplicitDoneTag(realCombinedTags) === true &&
+          stProseAskMid.action === 'send_prompt' &&
+          stProseAskParen.action === 'send_prompt' &&
+          stProseAskTable.action === 'send_prompt' &&
+          stProseAskEndMeta.action === 'send_prompt' &&
+          stProseApiKey.action === 'send_prompt' &&
+          stRealApiKeyAsk.action === 'stop' && stRealApiKeyAsk.reason === 'needs_user_input' &&
+          stRealTerminalAsk.action === 'stop' && stRealTerminalAsk.reason === 'needs_user_input' &&
+          stRealTerminalDone.action === 'stop' && stRealTerminalDone.reason === 'explicit_completion' &&
+          mergedMid86.merged === true &&
+          mergedMid86.text.startsWith('@Rebound Mcp/easy-mcp v\u00e9rifie aussi Brave\n\n') &&
+          mergedMid86.text.includes(contPrompt86) &&
+          mergedTermFr86.merged === true && mergedTermFr86.text.includes('[Auto-Continue actif') &&
+          mergedTermEn86.merged === true && mergedTermEn86.text.includes('[Auto-Continue active') &&
+          skipSlash86.merged === false && skipSlash86.reason === 'slash_command' &&
+          skipTagged86.merged === false && skipTagged86.reason === 'already_tagged' &&
+          skipStale86.merged === false && skipStale86.reason === 'already_continuation' &&
+          staleFooterCheck86 === true &&
+          acSrc86.includes("sendExistingUserDraft('manual_merged')") &&
+          acSrc86.includes('mergeUserMessageWithContinuation(draftTxt, baseCont'),
+        JSON.stringify({
+          stProseAskMid: stProseAskMid.action,
+          stProseAskParen: stProseAskParen.action,
+          stProseAskTable: stProseAskTable.action,
+          stProseAskEndMeta: stProseAskEndMeta.action,
+          stProseApiKey: stProseApiKey.action,
+          stRealApiKeyAsk,
+          wProseMid,
+          wRealTerminal,
+          mergedMid86: { merged: mergedMid86.merged, reason: mergedMid86.reason },
+          mergedTermFr86: { merged: mergedTermFr86.merged, reason: mergedTermFr86.reason },
+          skipSlash86,
+          skipTagged86,
+          skipStale86,
+          staleFooterCheck86,
+        })
+      );
     }
   }
 

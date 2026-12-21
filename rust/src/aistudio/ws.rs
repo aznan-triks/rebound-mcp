@@ -257,3 +257,461 @@ pub(crate) async fn connect_loopback_ws(port: u16, ws_path: &str) -> Result<(WsR
         WsWriter { tx },
     ))
 }
+
+// ---- Single-Owner CDP Client (UI-owned proxy reuse + process-local pooled WS) ----
+
+struct PooledDirectCdp {
+    rx: WsReader,
+    tx: WsWriter,
+    next_id: u64,
+    queued_events: std::collections::VecDeque<Value>,
+}
+
+fn shared_cdp_pool() -> &'static tokio::sync::Mutex<HashMap<(u16, String), PooledDirectCdp>> {
+    static POOL: std::sync::OnceLock<tokio::sync::Mutex<HashMap<(u16, String), PooledDirectCdp>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+fn load_live_ui_proxy_target() -> Option<(u16, String)> {
+    let raw = std::fs::read_to_string(crate::config::ui_server_file()).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+    let token = v.get("token").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if pid == 0 || port == 0 || token.is_empty() || !crate::platform::is_process_alive(pid) {
+        return None;
+    }
+    Some((port, token))
+}
+
+/// Reusable CDP command client shared by `browser_upload` and `web_agent_sessions`.
+/// Priority order:
+/// 1. Reuse the single CDP WebSocket already owned by `rebound-mcp ui` via loopback HTTP proxy
+///    (`/api/aistudio/cdp-command`) — ZERO extra WebSocket handshakes and ZERO extra Chrome/Brave
+///    "Allow remote debugging?" approval prompts.
+/// 2. Reuse a process-local pooled WebSocket for `(port, ws_path)` so consecutive tool calls
+///    in the same `rebound-mcp serve` process never re-open a fresh socket.
+/// 3. Open a fresh direct WebSocket (serialized via `cdp_approval_lock()` with optional auto-approver
+///    on `DevToolsActivePort`). Mock endpoints (`source == "test"`) always bypass proxy & pool.
+pub(crate) enum CdpSessionClient {
+    UiProxy {
+        ui_port: u16,
+        token: String,
+        cdp_port: u16,
+        http: reqwest::Client,
+    },
+    Direct {
+        pool_key: Option<(u16, String)>,
+        rx: WsReader,
+        tx: WsWriter,
+        next_id: u64,
+        queued_events: std::collections::VecDeque<Value>,
+        broken: bool,
+    },
+}
+
+impl CdpSessionClient {
+    pub(crate) async fn connect_for_endpoint(ep: &CdpEndpoint) -> Result<Self> {
+        let allow_shared = ep.source != "test";
+        if allow_shared {
+            if let Some((ui_port, token)) = load_live_ui_proxy_target() {
+                let http = reqwest::Client::builder()
+                    .no_proxy()
+                    .connect_timeout(Duration::from_millis(400))
+                    .timeout(Duration::from_secs(18))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
+                let probe_url = loopback_url(ui_port, "/api/aistudio/cdp-command");
+                if let Ok(resp) = http
+                    .post(&probe_url)
+                    .header("X-Easy-Mcp-Token", &token)
+                    .timeout(Duration::from_millis(500))
+                    .json(&json!({ "probeOnly": true, "port": ep.port }))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                                && val.get("connected").and_then(|v| v.as_bool()) == Some(true)
+                            {
+                                return Ok(Self::UiProxy {
+                                    ui_port,
+                                    token,
+                                    cdp_port: ep.port,
+                                    http,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            let key = (ep.port, ep.ws_path.clone());
+            if let Some(pooled) = shared_cdp_pool().lock().await.remove(&key) {
+                let mut candidate = Self::Direct {
+                    pool_key: Some(key.clone()),
+                    rx: pooled.rx,
+                    tx: pooled.tx,
+                    next_id: pooled.next_id,
+                    queued_events: pooled.queued_events,
+                    broken: false,
+                };
+                if candidate
+                    .send_cmd(None, "Browser.getVersion", json!({}), Duration::from_millis(400))
+                    .await
+                    .is_ok()
+                {
+                    return Ok(candidate);
+                }
+                // Stale/closed pooled socket: drop it and reconnect cleanly below.
+            }
+        }
+
+        let (rx, tx) = if allow_shared && ep.source == "DevToolsActivePort" {
+            let _guard = cdp_approval_lock().lock().await;
+            let auto_approve = load_aistudio_prefs().auto_approve_cdp_prompt;
+            let approver = if auto_approve {
+                spawn_cdp_prompt_auto_approver(&ep.browser, ep.pid)
+            } else {
+                None
+            };
+            let res = connect_loopback_ws(ep.port, &ep.ws_path).await;
+            if res.is_ok() && approver.is_some() {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            drop(approver);
+            res?
+        } else {
+            connect_loopback_ws(ep.port, &ep.ws_path).await?
+        };
+
+        Ok(Self::Direct {
+            pool_key: if allow_shared {
+                Some((ep.port, ep.ws_path.clone()))
+            } else {
+                None
+            },
+            rx,
+            tx,
+            next_id: 1,
+            queued_events: std::collections::VecDeque::new(),
+            broken: false,
+        })
+    }
+
+    pub(crate) async fn send_cmd(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        match self {
+            Self::UiProxy {
+                ui_port,
+                token,
+                cdp_port,
+                http,
+            } => {
+                let url = loopback_url(*ui_port, "/api/aistudio/cdp-command");
+                let body = json!({
+                    "port": *cdp_port,
+                    "sessionId": session_id,
+                    "method": method,
+                    "params": params,
+                    "timeoutMs": timeout.as_millis().min(30_000) as u64,
+                });
+                let resp = http
+                    .post(&url)
+                    .header("X-Easy-Mcp-Token", token.as_str())
+                    .timeout(timeout + Duration::from_secs(2))
+                    .json(&body)
+                    .send()
+                    .await
+                    .with_context(|| format!("UI CDP proxy request failed for '{method}'"))?;
+                let val: Value = resp
+                    .json()
+                    .await
+                    .with_context(|| format!("UI CDP proxy returned invalid JSON for '{method}'"))?;
+                if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                    let err = val
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown UI CDP proxy error");
+                    bail!("CDP '{method}' failed: {err}");
+                }
+                Ok(val.get("result").cloned().unwrap_or_else(|| json!({})))
+            }
+            Self::Direct {
+                rx,
+                tx,
+                next_id,
+                queued_events,
+                broken,
+                ..
+            } => {
+                let id = *next_id;
+                *next_id += 1;
+                let mut msg = json!({
+                    "id": id,
+                    "method": method,
+                    "params": params,
+                });
+                if let Some(sid) = session_id {
+                    msg["sessionId"] = json!(sid);
+                }
+                if let Err(e) = tx.send_text(&msg.to_string()).await {
+                    *broken = true;
+                    return Err(e);
+                }
+
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        *broken = true;
+                        bail!("CDP command '{method}' timed out after {} ms", timeout.as_millis());
+                    }
+                    let ev = match tokio::time::timeout(rem, rx.next_event()).await {
+                        Ok(Ok(ev)) => ev,
+                        Ok(Err(e)) => {
+                            *broken = true;
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            *broken = true;
+                            bail!("CDP command '{method}' timed out");
+                        }
+                    };
+                    match ev {
+                        WsEvent::Ping(p) => {
+                            let _ = tx.send_pong(&p).await;
+                        }
+                        WsEvent::Closed => {
+                            *broken = true;
+                            bail!("CDP WebSocket closed while waiting for '{method}'");
+                        }
+                        WsEvent::Text(txt) => {
+                            let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                                continue;
+                            };
+                            if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
+                                if let Some(err) = v.get("error") {
+                                    let emsg = err
+                                        .get("message")
+                                        .and_then(|m| m.as_str())
+                                        .unwrap_or("unknown CDP error");
+                                    bail!("CDP '{method}' failed: {emsg}");
+                                }
+                                return Ok(v.get("result").cloned().unwrap_or_else(|| json!({})));
+                            }
+                            if v.get("method").is_some() && queued_events.len() < 256 {
+                                queued_events.push_back(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn send_cmd_and_wait_event(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+        event_session_id: &str,
+        event_method: &str,
+        cmd_timeout: Duration,
+        event_timeout: Duration,
+    ) -> Result<(Value, Value)> {
+        match self {
+            Self::UiProxy {
+                ui_port,
+                token,
+                cdp_port,
+                http,
+            } => {
+                let url = loopback_url(*ui_port, "/api/aistudio/cdp-command");
+                let body = json!({
+                    "port": *cdp_port,
+                    "sessionId": session_id,
+                    "method": method,
+                    "params": params,
+                    "timeoutMs": cmd_timeout.as_millis().min(30_000) as u64,
+                    "waitForEvent": {
+                        "sessionId": event_session_id,
+                        "method": event_method,
+                        "timeoutMs": event_timeout.as_millis().min(30_000) as u64,
+                    }
+                });
+                let total_timeout = cmd_timeout + event_timeout + Duration::from_secs(2);
+                let resp = http
+                    .post(&url)
+                    .header("X-Easy-Mcp-Token", token.as_str())
+                    .timeout(total_timeout)
+                    .json(&body)
+                    .send()
+                    .await
+                    .with_context(|| format!("UI CDP proxy request failed for '{method}'"))?;
+                let val: Value = resp
+                    .json()
+                    .await
+                    .with_context(|| format!("UI CDP proxy returned invalid JSON for '{method}'"))?;
+                if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                    let err = val
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown UI CDP proxy error");
+                    bail!("{err}");
+                }
+                let result = val.get("result").cloned().unwrap_or_else(|| json!({}));
+                let event = val
+                    .get("event")
+                    .cloned()
+                    .filter(|e| !e.is_null())
+                    .ok_or_else(|| anyhow!("Timed out waiting for CDP event '{event_method}'"))?;
+                Ok((result, event))
+            }
+            Self::Direct { .. } => {
+                let cmd_res = self.send_cmd(session_id, method, params, cmd_timeout).await?;
+                let ev = self
+                    .wait_for_event_direct(event_session_id, event_method, event_timeout)
+                    .await?;
+                Ok((cmd_res, ev))
+            }
+        }
+    }
+
+    async fn wait_for_event_direct(
+        &mut self,
+        session_id: &str,
+        method: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let Self::Direct {
+            rx,
+            tx,
+            queued_events,
+            broken,
+            ..
+        } = self
+        else {
+            bail!("wait_for_event_direct called on UiProxy");
+        };
+        if let Some(pos) = queued_events.iter().position(|v| {
+            v.get("method").and_then(|m| m.as_str()) == Some(method)
+                && v.get("sessionId").and_then(|s| s.as_str()) == Some(session_id)
+        }) {
+            return Ok(queued_events.remove(pos).unwrap());
+        }
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                bail!(
+                    "Timed out after {} ms waiting for CDP event '{method}' (no file chooser opened)",
+                    timeout.as_millis()
+                );
+            }
+            let ev = match tokio::time::timeout(rem, rx.next_event()).await {
+                Ok(Ok(ev)) => ev,
+                Ok(Err(e)) => {
+                    *broken = true;
+                    return Err(e);
+                }
+                Err(_) => {
+                    bail!("Timed out waiting for CDP event '{method}'");
+                }
+            };
+            match ev {
+                WsEvent::Ping(p) => {
+                    let _ = tx.send_pong(&p).await;
+                }
+                WsEvent::Closed => {
+                    *broken = true;
+                    bail!("CDP WebSocket closed while waiting for '{method}'");
+                }
+                WsEvent::Text(txt) => {
+                    let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                        continue;
+                    };
+                    if v.get("method").and_then(|m| m.as_str()) == Some(method)
+                        && v.get("sessionId").and_then(|s| s.as_str()) == Some(session_id)
+                    {
+                        return Ok(v);
+                    }
+                    if v.get("method").is_some() && queued_events.len() < 256 {
+                        queued_events.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn eval_json(
+        &mut self,
+        session_id: &str,
+        expr: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let res = self
+            .send_cmd(
+                Some(session_id),
+                "Runtime.evaluate",
+                json!({
+                    "expression": expr,
+                    "returnByValue": true,
+                    "awaitPromise": true
+                }),
+                timeout,
+            )
+            .await?;
+        if let Some(exc) = res.get("exceptionDetails") {
+            let txt = exc
+                .pointer("/exception/description")
+                .or_else(|| exc.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("JS evaluation exception");
+            bail!("Tab script failed: {txt}");
+        }
+        Ok(res
+            .pointer("/result/value")
+            .cloned()
+            .unwrap_or_else(|| json!({})))
+    }
+
+    pub(crate) async fn close(self) {
+        if let Self::Direct {
+            pool_key,
+            rx,
+            mut tx,
+            next_id,
+            mut queued_events,
+            broken,
+        } = self
+        {
+            if let (Some(key), false) = (pool_key, broken) {
+                queued_events.clear();
+                let mut pool = shared_cdp_pool().lock().await;
+                if pool.len() >= 8 {
+                    pool.clear();
+                }
+                pool.insert(
+                    key,
+                    PooledDirectCdp {
+                        rx,
+                        tx,
+                        next_id,
+                        queued_events,
+                    },
+                );
+            } else {
+                let _ = tx.send_close().await;
+            }
+        }
+    }
+}

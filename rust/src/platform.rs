@@ -4,13 +4,14 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use sysinfo::{Pid, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 struct SysCache {
     sys: System,
     mem_gb: f64,
     mem_at: Option<Instant>,
     pid_cache: HashMap<u32, (bool, Instant)>,
+    chromium_dirs_cache: Option<(Instant, Vec<(String, std::path::PathBuf)>)>,
 }
 
 impl SysCache {
@@ -20,6 +21,7 @@ impl SysCache {
             mem_gb: 0.0,
             mem_at: None,
             pid_cache: HashMap::new(),
+            chromium_dirs_cache: None,
         }
     }
 }
@@ -1055,6 +1057,260 @@ pub fn parse_ss_listener_pid(stdout: &str) -> Option<u32> {
         }
     }
     None
+}
+
+/// Returns the lowercase process stem (without `.exe`) for a running PID, if available.
+pub fn process_name_for_pid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let mut cache = sys_cache().lock().unwrap();
+    let p = Pid::from_u32(pid);
+    cache
+        .sys
+        .refresh_processes_specifics(ProcessesToUpdate::Some(&[p]), true, ProcessRefreshKind::nothing());
+    let proc_info = cache.sys.process(p)?;
+    let raw = proc_info.name().to_string_lossy().trim().to_ascii_lowercase();
+    let stem = raw.strip_suffix(".exe").unwrap_or(&raw).to_string();
+    if stem.is_empty() { None } else { Some(stem) }
+}
+
+/// Maps a Chromium-family process stem to a human-readable browser label.
+pub fn chromium_browser_label_from_proc_name(name: &str) -> Option<&'static str> {
+    let low = name.trim().to_ascii_lowercase();
+    let stem = low.strip_suffix(".exe").unwrap_or(&low);
+    match stem {
+        "chrome" | "google-chrome" | "google-chrome-stable" | "google chrome" => Some("Chrome"),
+        "brave" | "brave-browser" | "brave browser" => Some("Brave"),
+        "msedge" | "microsoft-edge" | "microsoft edge" => Some("Edge"),
+        "vivaldi" | "vivaldi-bin" => Some("Vivaldi"),
+        "chromium" | "chromium-browser" => Some("Chromium"),
+        _ => None,
+    }
+}
+
+/// Parses `--user-data-dir=<path>` or `--user-data-dir <path>` from a process command line.
+pub fn parse_user_data_dir_from_args(args: &[String]) -> Option<std::path::PathBuf> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let trimmed = arg.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("--user-data-dir=")
+            .or_else(|| trimmed.strip_prefix("--User-Data-Dir="))
+        {
+            let clean = rest.trim().trim_matches('"').trim_matches('\'');
+            if !clean.is_empty() {
+                return Some(std::path::PathBuf::from(clean));
+            }
+        } else if trimmed.eq_ignore_ascii_case("--user-data-dir") {
+            if let Some(next) = iter.next() {
+                let clean = next.trim().trim_matches('"').trim_matches('\'');
+                if !clean.is_empty() {
+                    return Some(std::path::PathBuf::from(clean));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Discovers custom `--user-data-dir` directories of currently running Chromium main processes
+/// (enabling discovery of multiple simultaneous browser instances and custom profiles).
+pub fn discover_chromium_custom_user_data_dirs() -> Vec<(String, std::path::PathBuf)> {
+    let mut cache = sys_cache().lock().unwrap();
+    let now = Instant::now();
+    if let Some((ts, ref cached)) = cache.chromium_dirs_cache {
+        if now.duration_since(ts) < Duration::from_secs(3) {
+            return cached.clone();
+        }
+    }
+    // Pass 1: minimal snapshot (names/PIDs only) to locate Chromium-family processes cheaply.
+    cache
+        .sys
+        .refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let all_chromium: HashMap<Pid, &'static str> = cache
+        .sys
+        .processes()
+        .iter()
+        .filter_map(|(&pid, proc_info)| {
+            let pname = proc_info.name().to_string_lossy();
+            chromium_browser_label_from_proc_name(&pname).map(|label| (pid, label))
+        })
+        .collect();
+    // Only inspect root Chromium processes (parent is not another Chromium process),
+    // skipping dozens of renderer/gpu/utility child processes before reading command lines.
+    let chromium_pids: Vec<(Pid, &'static str)> = all_chromium
+        .iter()
+        .filter(|&(&pid, _)| {
+            cache
+                .sys
+                .process(pid)
+                .and_then(|p| p.parent())
+                .map(|ppid| !all_chromium.contains_key(&ppid))
+                .unwrap_or(true)
+        })
+        .map(|(&pid, &label)| (pid, label))
+        .collect();
+    let mut out = Vec::new();
+    if !chromium_pids.is_empty() {
+        // Pass 2: fetch command line only for Chromium PIDs (cached when already populated).
+        let pids_only: Vec<Pid> = chromium_pids.iter().map(|(p, _)| *p).collect();
+        cache.sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&pids_only),
+            true,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet),
+        );
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (pid, label) in chromium_pids {
+            let Some(proc_info) = cache.sys.process(pid) else {
+                continue;
+            };
+            let args: Vec<String> = proc_info
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+            // Skip renderer/gpu/utility child processes; main browser process owns DevToolsActivePort.
+            if args.iter().any(|a| a.starts_with("--type=")) {
+                continue;
+            }
+            if let Some(dir) = parse_user_data_dir_from_args(&args) {
+                let key = dir.to_string_lossy().to_ascii_lowercase();
+                if seen.insert(key) {
+                    out.push((label.to_string(), dir));
+                }
+            }
+        }
+    }
+    cache.chromium_dirs_cache = Some((now, out.clone()));
+    out
+}
+
+/// Lists all loopback TCP listening `(port, pid, browser_label)` owned by running Chromium-family browsers.
+/// Used as a dynamic discovery source for instances launched with arbitrary `--remote-debugging-port=<N>`.
+pub fn chromium_loopback_listeners() -> Vec<(u16, u32, String)> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::collections::{HashMap, HashSet};
+        use windows::Win32::Foundation::NO_ERROR;
+        use windows::Win32::NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+            TCP_TABLE_OWNER_PID_LISTENER,
+        };
+        use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+        let mut candidates: Vec<(u16, u32)> = Vec::new();
+        let mut seen_port: HashSet<u16> = HashSet::new();
+        unsafe {
+            let mut size = 0u32;
+            let _ = GetExtendedTcpTable(
+                None,
+                &mut size,
+                false,
+                AF_INET.0 as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            );
+            if size > 0 {
+                let mut buf = vec![0u8; size as usize];
+                if GetExtendedTcpTable(
+                    Some(buf.as_mut_ptr() as *mut _),
+                    &mut size,
+                    false,
+                    AF_INET.0 as u32,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                ) == NO_ERROR.0
+                {
+                    let tbl = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+                    let rows = std::slice::from_raw_parts(
+                        tbl.table.as_ptr(),
+                        tbl.dwNumEntries as usize,
+                    );
+                    for row in rows {
+                        let ip = std::net::Ipv4Addr::from(u32::from_be(row.dwLocalAddr));
+                        if !(ip.is_loopback() || ip.is_unspecified()) {
+                            continue;
+                        }
+                        let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                        if port >= 1024 && row.dwOwningPid > 0 && seen_port.insert(port) {
+                            candidates.push((port, row.dwOwningPid));
+                        }
+                    }
+                }
+            }
+            let mut size6 = 0u32;
+            let _ = GetExtendedTcpTable(
+                None,
+                &mut size6,
+                false,
+                AF_INET6.0 as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            );
+            if size6 > 0 {
+                let mut buf = vec![0u8; size6 as usize];
+                if GetExtendedTcpTable(
+                    Some(buf.as_mut_ptr() as *mut _),
+                    &mut size6,
+                    false,
+                    AF_INET6.0 as u32,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                ) == NO_ERROR.0
+                {
+                    let tbl = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+                    let rows = std::slice::from_raw_parts(
+                        tbl.table.as_ptr(),
+                        tbl.dwNumEntries as usize,
+                    );
+                    for row in rows {
+                        let ip = std::net::Ipv6Addr::from(row.ucLocalAddr);
+                        if !(ip.is_loopback() || ip.is_unspecified()) {
+                            continue;
+                        }
+                        let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                        if port >= 1024 && row.dwOwningPid > 0 && seen_port.insert(port) {
+                            candidates.push((port, row.dwOwningPid));
+                        }
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let unique_pids: Vec<Pid> = candidates
+            .iter()
+            .map(|(_, pid)| Pid::from_u32(*pid))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let mut cache = sys_cache().lock().unwrap();
+        cache.sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&unique_pids),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let mut pid_labels: HashMap<u32, &'static str> = HashMap::new();
+        for p in unique_pids {
+            if let Some(info) = cache.sys.process(p) {
+                let pname = info.name().to_string_lossy();
+                if let Some(label) = chromium_browser_label_from_proc_name(&pname) {
+                    pid_labels.insert(p.as_u32(), label);
+                }
+            }
+        }
+        drop(cache);
+        candidates
+            .into_iter()
+            .filter_map(|(port, pid)| pid_labels.get(&pid).map(|label| (port, pid, (*label).to_string())))
+            .collect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
 }
 
 /// Shows a native Yes/No confirmation dialog (No is the default button).

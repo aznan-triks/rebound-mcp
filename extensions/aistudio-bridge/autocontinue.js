@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.49.2';
+  const AUTOCONTINUE_VERSION = '3.49.3';
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -169,8 +169,8 @@
       /\b(?:tu\s+veux|veux-tu|souhaites-tu)\s+que\s+je\s+m['’]en\s+occupe\b/i,
       /\bdis-moi\s+si\s+tu\s+veux\s+que\s+j(?:e\s+(?:continue|lance|fasse|corrige|passe|publie)|['’](?:applique|enchaine|implemente))\b/i,
       /\blet\s+me\s+know\s+if\s+you\s+(?:want|would\s+like)\s+me\s+to\s+(?:continue|proceed|apply|run|fix|implement|go\s+ahead)\b/i,
-      /\[REBOUND_CONTINUE\]/i,
     ];
+    if (hasLiveProtocolTag(raw, /\[REBOUND_CONTINUE\]/i)) return true;
     return patterns.some(re => re.test(ascii));
   }
 
@@ -442,11 +442,44 @@
       : `Rebound Auto extracted and saved the generated media into the project: ${joined}. Continue remaining steps or end with [REBOUND_DONE].`;
   }
 
-  function parseWaitDirective(text) {
+  const PROTOCOL_TAG_ANY_RE = /\[REBOUND_(?:DONE|ASK|CONTINUE|WAIT(?::[^\]]*)?|ATTACH(?::[^\]]*)?|EXTRACT(?::[^\]]*)?)\]/gi;
+
+  function findLiveProtocolTagMatch(text, tagRe) {
     const raw = String(text || '');
     if (!raw.trim()) return null;
     const unquotedTail = stripQuotedProtocolTags(raw).slice(-1400);
-    const m = unquotedTail.match(/\[REBOUND_WAIT\s*:\s*(\d+)\s*(s|sec|secs|secondes?|m|min|mins|minutes?)?\]/i);
+    const re = new RegExp(tagRe.source, 'gi');
+    const metaBeforeRe = /(?:^|[\n.!?;:])[^\n.!?;:]{0,64}\b(?:sans|pas|non|without|not|no|par|with|avec|ou|or|comme|like|sur|pour|about|regarding|concerning|contre|entre|dans|de|du|des|emit(?:s|ting)?|emets?|emette|envoie|send(?:s|ing)?|balise|tag|marqueur|marker|mot-cle|keyword|literal|exemple|example|ecris|write|retourne|return(?:s|ing)?|ajoute|add(?:s|ing)?|contient|contains|mentionne|mentions|parse(?:r|s|ing)?|detecte|detects|declenche|triggers|ignore|ignores|faux|fausse|false|termine\s+par|end\s+with)\s*[:(]?\s*$/i;
+    let found = null;
+    let m;
+    while ((m = re.exec(unquotedTail)) !== null) {
+      const beforeRaw = unquotedTail.slice(Math.max(0, m.index - 80), m.index);
+      const beforeAscii = beforeRaw.normalize ? beforeRaw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : beforeRaw;
+      const lastLineBefore = beforeAscii.split('\n').pop() || '';
+      // Reject tags mentioned inside Markdown tables (e.g. "| [REBOUND_ASK] | description |")
+      if (lastLineBefore.includes('|')) continue;
+      // Reject tags inside parenthetical explanations (e.g. "(ou [REBOUND_ASK] si besoin)")
+      const openParens = (lastLineBefore.match(/\(/g) || []).length;
+      const closeParens = (lastLineBefore.match(/\)/g) || []).length;
+      if (openParens > closeParens) continue;
+      // Reject prose meta-mentions ("sans [REBOUND_DONE]", "termine par [REBOUND_ASK]", "bug sur [REBOUND_WAIT:30s]")
+      if (metaBeforeRe.test(lastLineBefore)) continue;
+      // Strict terminal directive check: after the tag, ONLY whitespace, other adjacent [REBOUND_*]
+      // protocol directives, and trivial trailing punctuation/markdown formatting (., *, _) are allowed.
+      const afterRaw = unquotedTail.slice(m.index + m[0].length);
+      const afterWithoutPeers = afterRaw.replace(PROTOCOL_TAG_ANY_RE, ' ');
+      const afterCleaned = afterWithoutPeers.replace(/[\s.*_]+/g, '').trim();
+      if (afterCleaned.length > 0) continue;
+      found = m;
+    }
+    return found;
+  }
+
+  function parseWaitDirective(text) {
+    const m = findLiveProtocolTagMatch(
+      text,
+      /\[REBOUND_WAIT\s*:\s*(\d+)\s*(s|sec|secs|secondes?|m|min|mins|minutes?)?\]/i
+    );
     if (!m) return null;
     const n = parseInt(m[1], 10);
     if (!Number.isFinite(n) || n <= 0) return null;
@@ -535,24 +568,7 @@
   }
 
   function hasLiveProtocolTag(text, tagRe) {
-    const raw = String(text || '');
-    if (!raw.trim()) return false;
-    const unquotedTail = stripQuotedProtocolTags(raw).slice(-900);
-    const re = new RegExp(tagRe.source, 'gi');
-    const metaBeforeRe = /(?:^|[\n.!?;:])[^\n.!?;:]{0,48}\b(?:sans|pas|non|without|not|no|par|with|avec|ou|or|comme|like|emit(?:s|ting)?|emets?|emette|envoie|send(?:s|ing)?|balise|tag|marqueur|marker|mot-cle|keyword|literal|exemple|example|ecris|write|retourne|return(?:s|ing)?|ajoute|add(?:s|ing)?)\s*[:(]?\s*$/i;
-    let m;
-    while ((m = re.exec(unquotedTail)) !== null) {
-      const beforeRaw = unquotedTail.slice(Math.max(0, m.index - 64), m.index);
-      const beforeAscii = beforeRaw.normalize ? beforeRaw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : beforeRaw;
-      const lastLineBefore = beforeAscii.split('\n').pop() || '';
-      if (metaBeforeRe.test(lastLineBefore)) continue;
-      const afterRaw = unquotedTail.slice(m.index + m[0].length);
-      const afterCompact = afterRaw.replace(/\s+/g, ' ').trim();
-      if (afterCompact.length > 220) continue;
-      if (afterCompact && hasExplicitContinueCue(afterCompact)) continue;
-      return true;
-    }
-    return false;
+    return Boolean(findLiveProtocolTagMatch(text, tagRe));
   }
 
   function hasExplicitDoneTag(text) {
@@ -598,8 +614,14 @@
     if (!raw.trim()) return false;
     if (hasExplicitAskTag(raw)) return true;
     if (hasExplicitContinueCue(raw)) return false;
-    const tail = raw.slice(-900);
-    const ascii = tail.normalize ? tail.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : tail;
+    const stripped = stripQuotedProtocolTags(raw);
+    const tail = stripped.slice(-900);
+    // Ignore Markdown table rows so technical comparison matrices never trigger false Ask.
+    const nonTableTail = tail
+      .split('\n')
+      .filter(line => !/^\s*\|.*\|\s*$/.test(line))
+      .join('\n');
+    const ascii = nonTableTail.normalize ? nonTableTail.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : nonTableTail;
     const hasQuestionMark = /\?/.test(ascii);
     // Open choice / preference questions where the user must pick a direction
     if (hasQuestionMark) {
@@ -610,9 +632,13 @@
       ];
       if (choicePatterns.some(re => re.test(ascii))) return true;
     }
-    // Owner-only / credentials / explicit confirmation before risky action
+    // Owner-only / credentials / explicit confirmation before risky action.
+    // Bare mentions of "api key" or "mot de passe" in code/reports never trigger Ask unless paired
+    // with an explicit request/requirement directed at the user.
     const ownerPatterns = [
-      /\b(?:action\s+proprietaire|owner-only|mot\s+de\s+passe|cle\s+api|api\s+key|identifiants?\s+requis|connecte-toi|autorise\s+oauth|authorize\s+oauth|please\s+(?:provide|share|enter|sign\s+in|log\s+in)|peux-tu\s+(?:me\s+)?(?:donner|fournir|partager|confirmer)|merci\s+de\s+(?:fournir|confirmer|te\s+connecter))\b/i,
+      /\b(?:action\s+proprietaire|owner-only|identifiants?\s+requis|connecte-toi|autorise\s+oauth|authorize\s+oauth|please\s+(?:provide|share|enter|sign\s+in|log\s+in)|peux-tu\s+(?:me\s+)?(?:donner|fournir|partager|confirmer)|merci\s+de\s+(?:fournir|confirmer|te\s+connecter))\b/i,
+      /\b(?:fournis|donne|entre|saisis|partage|manque|requis(?:e)?|manquant(?:e)?|besoin\s+d['’]|provide|enter|share|required|missing|need(?:s)?\s+(?:your|the|a))\b[^\n.!?;]{0,40}\b(?:mot\s+de\s+passe|cle\s+api|api\s+key)\b/i,
+      /\b(?:mot\s+de\s+passe|cle\s+api|api\s+key)\b[^\n.!?;]{0,30}\b(?:requis(?:e)?|manquant(?:e)?|demande(?:e)?|obligatoire|required|missing|needed)\b/i,
     ];
     return ownerPatterns.some(re => re.test(ascii));
   }
@@ -1869,6 +1895,7 @@
       if (/^(?:cl[\u00f4o]ture auto de session|auto session wrap-up)(?=\s|$|[.,:;!?(])/i.test(cand)) return true;
       if (/^(?:continue exactement l[\u00e0a] o[\u00f9u] tu t['\u2019]es arr[\u00eae]t[\u00e9e]|continue right where you left off)(?=\s|$|[.,:;!?])/i.test(cand)) return true;
       if (/^rebound auto (?:a joint directement|a enregistr[\u00e9e]|directly attached|saved)(?=\s|$|[.,:;!?])/i.test(cand)) return true;
+      if (/^\[auto-continue (?:actif|active)\s*:/i.test(cand)) return true;
       if (/^\/rebound-harness(?=\s|$)/i.test(cand)) return true;
     }
     return false;
@@ -1902,6 +1929,45 @@
       return { text: draft, mergedDraft: true, draft };
     }
     return { text: `${base}\n\n${draft}`, mergedDraft: true, draft };
+  }
+
+  /**
+   * Merges a user-authored message (queued draft, idle auto-sent draft, or manual Enter/Send while
+   * Auto-Continue is ON) with the continuation prompt / Auto-Continue protocol footer.
+   * Keeps the user's message FIRST (preserving leading @mentions and user priority), never merges
+   * slash commands, already-tagged messages, or stale auto-continue text.
+   */
+  function mergeUserMessageWithContinuation(userText, continuationPrompt, opts) {
+    const o = opts || {};
+    const user = String(userText || '').trim();
+    const cont = String(continuationPrompt || '').trim();
+    if (!user) return { text: '', merged: false, reason: 'empty' };
+    if (/^\/[a-z0-9_-]+/i.test(user)) {
+      return { text: user, merged: false, reason: 'slash_command' };
+    }
+    if (isStaleAutoContinueText(user, cont, o.lastSubmittedPrompt, o.extraStaleList)) {
+      return { text: user, merged: false, reason: 'already_continuation' };
+    }
+    if (
+      /\[REBOUND_(?:DONE|ASK|CONTINUE|WAIT(?::[^\]]*)?|ATTACH(?::[^\]]*)?|EXTRACT(?::[^\]]*)?)\]/i.test(user) ||
+      /\[Auto-Continue\s+(?:actif|active)\s*:/i.test(user) ||
+      /\b(?:relance auto|auto-continue)\s*#\d+/i.test(user)
+    ) {
+      return { text: user, merged: false, reason: 'already_tagged' };
+    }
+    if (!o.isTerminalTurn && cont) {
+      return { text: `${user}\n\n${cont}`, merged: true, reason: 'merged_continuation' };
+    }
+    const sample = `${user}\n${String(o.lastTurnText || '')}`;
+    const isFrench = typeof o.isFrench === 'boolean'
+      ? o.isFrench
+      : /\b(etapes?|suite|termines?|terminee?s?|verification|fichiers?|continuer|reprendre|corrige|verifie|ajoute|mets|lance|projet|dossier|tout|merci|aussi|avec|pour|dans|sans|avant|apres|maintenant|ensuite)\b/i.test(
+          sample.normalize ? sample.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : sample
+        );
+    const footer = isFrench
+      ? '[Auto-Continue actif : poursuis jusqu\u2019\u00e0 compl\u00e9tion sans t\u2019arr\u00eater ; termine par [REBOUND_DONE] quand tout est fini, [REBOUND_WAIT:30s] si une t\u00e2che tourne encore, ou [REBOUND_ASK] si un choix humain est requis.]'
+      : '[Auto-Continue active: work through to completion without stopping early; end with [REBOUND_DONE] when finished, [REBOUND_WAIT:30s] if a task is still running, or [REBOUND_ASK] if human input is needed.]';
+    return { text: `${user}\n\n${footer}`, merged: true, reason: 'merged_footer' };
   }
 
   // ---- Site Adapters (extensible: Gemini Web first, ready for Claude / ChatGPT / Le Chat) ----
@@ -4577,6 +4643,7 @@
       idleDraftSince: 0,
       idleDraftRemainingSec: 0,
       idleDraftPausedSig: '',
+      manualMergeBypassSig: '',
       lastSubmittedPrompt: '',
       autoInjectedPrompts: [],
       dismissedDraftSig: '',
@@ -5130,12 +5197,65 @@
       };
       state.inFlight = true;
       try {
-        let sendBtn = typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
+        let submitted = false;
+        let submittedFinalText = draftTxt;
+        let didMergeContinuation = false;
+
+        // When Auto-Continue is ON and the user has text in the composer (queued while streaming,
+        // idle auto-send, or manual Enter/Send), merge their message with the continuation prompt /
+        // protocol footer so the model stays in autonomous loop without needing a separate nudge.
+        const hasRichChip = Boolean(
+          comp && typeof comp.querySelector === 'function' &&
+          comp.querySelector('[contenteditable="false"], [data-lexical-decorator="true"]')
+        );
+        if (state.enabled && draftTxt && !hasRichChip && typeof adapter.submitPrompt === 'function') {
+          const turnsNow = adapter.findModelTurns(document);
+          const lastTurnEl = turnsNow.length ? turnsNow[turnsNow.length - 1] : null;
+          const lastTxtNow = lastTurnEl ? adapter.extractTurnText(lastTurnEl) : '';
+          const isTerminalNow = !lastTxtNow ||
+            hasExplicitAskTag(lastTxtNow) ||
+            hasExplicitDoneTag(lastTxtNow) ||
+            (hasExplicitCompletionCue(lastTxtNow) &&
+              !hasExplicitContinueCue(lastTxtNow) &&
+              !hasUnclosedCodeFence(lastTxtNow) &&
+              !hasOpenChecklistItems(lastTxtNow) &&
+              !parseWaitDirective(lastTxtNow));
+          const usageNow = getLiveUsageQuotaSnapshot(document);
+          const snapForMerge = {
+            lastTurnText: lastTxtNow,
+            groundTruth: state.groundTruth,
+            usageQuota: usageNow,
+            contextPct: usageNow ? usageNow.pct : 0,
+            chatTitle: typeof adapter.detectConversationTitle === 'function' ? adapter.detectConversationTitle(document) : '',
+          };
+          const baseCont = isTerminalNow ? '' : buildContinuationPrompt(snapForMerge, state, state.consecutiveCount + 1);
+          const mergedRes = mergeUserMessageWithContinuation(draftTxt, baseCont, {
+            isTerminalTurn: isTerminalNow,
+            lastTurnText: lastTxtNow,
+            lastSubmittedPrompt: state.lastSubmittedPrompt,
+            extraStaleList: state.autoInjectedPrompts,
+          });
+          if (mergedRes.merged && mergedRes.text) {
+            recordAutoInjectedPrompt(mergedRes.text);
+            const mSendRes = await adapter.submitPrompt(document, mergedRes.text, {
+              allowNonEmpty: true,
+              allowAttachments: hasAttachNow,
+              autoInjectedPrompts: state.autoInjectedPrompts,
+            });
+            if (mSendRes && (mSendRes === true || mSendRes.ok)) {
+              submitted = true;
+              submittedFinalText = mergedRes.text;
+              didMergeContinuation = true;
+              state.lastSubmittedPrompt = mergedRes.text;
+            }
+          }
+        }
+
+        let sendBtn = !submitted && typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
         const isSendConsumed = btn => Boolean(
           btn && (!btn.isConnected || btn.disabled || btn.getAttribute('aria-disabled') === 'true' || !adapter.findSendButton(document))
         );
-        let submitted = false;
-        if (sendBtn) {
+        if (!submitted && sendBtn) {
           sendBtn.click();
           const clickChecks = hasAttachNow ? 18 : 10;
           for (let i = 0; i < clickChecks; i++) {
@@ -5187,6 +5307,9 @@
           state.idleDraftSince = 0;
           state.idleDraftRemainingSec = 0;
           state.idleDraftPausedSig = (draftNow && draftNow.signature) || '';
+          if (trigger === 'manual_merged') {
+            state.manualMergeBypassSig = (draftNow && draftNow.signature) || (draftTxt ? `txt:${fnv1aHex(normalizeForCompare(draftTxt))}` : '');
+          }
           state.lastDraftInfo = draftNow && draftNow.hasDraft ? draftNow : null;
           state.status = draftNow && draftNow.kind === 'attachment' ? 'composer_attachment' : 'composer_draft';
           state.statusReason = 'Draft auto-send did not submit — click Send or submit manually';
@@ -5200,12 +5323,13 @@
         state.idleDraftSince = 0;
         state.idleDraftRemainingSec = 0;
         state.idleDraftPausedSig = '';
+        state.manualMergeBypassSig = '';
         state.lastComposerInputAt = 0;
         state.lastComposerAttachAt = 0;
         state.dismissedDraftSig = '';
         state.lastDraftInfo = null;
         state.lastUserSubmitAt = Date.now();
-        state.lastUserSubmittedText = draftTxt;
+        state.lastUserSubmittedText = submittedFinalText;
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
         state.allowCount = 0;
@@ -5216,18 +5340,23 @@
         clearDelayState();
         state.previousTexts = [];
         state.status = 'awaiting_response';
+        const mergeNote = didMergeContinuation ? ' + Auto continuation' : '';
         state.statusReason = trigger === 'queued'
-          ? 'Sent queued draft — waiting for model response...'
+          ? `Sent queued draft${mergeNote} — waiting for model response...`
           : trigger === 'idle_auto'
-            ? 'Auto-sent idle draft — waiting for model response...'
-            : 'Sent user draft — waiting for model response...';
+            ? `Auto-sent idle draft${mergeNote} — waiting for model response...`
+            : trigger === 'manual_merged'
+              ? `Sent message${mergeNote} — waiting for model response...`
+              : `Sent user draft${mergeNote} — waiting for model response...`;
         addLog(
           'info',
           trigger === 'queued'
-            ? 'Sent queued user draft automatically — resuming'
+            ? `Sent queued user draft${mergeNote} automatically — resuming`
             : trigger === 'idle_auto'
-              ? 'Auto-sent idle user draft — resuming'
-              : 'Sent user draft — resuming',
+              ? `Auto-sent idle user draft${mergeNote} — resuming`
+              : trigger === 'manual_merged'
+                ? `Sent manual message${mergeNote} — watching`
+                : `Sent user draft${mergeNote} — resuming`,
           true
         );
         render();
@@ -6428,6 +6557,7 @@
       state.idleDraftSince = 0;
       state.idleDraftRemainingSec = 0;
       state.idleDraftPausedSig = '';
+      state.manualMergeBypassSig = '';
       const draftNow = inspectLiveDraft(false);
       if (state.queuedDraftSig) {
         const curSig = draftNow.hasDraft ? draftNow.signature : '';
@@ -6480,6 +6610,28 @@
         }
         return;
       }
+      if (state.enabled && submittedTxt) {
+        const curManualSig = `txt:${fnv1aHex(normalizeForCompare(submittedTxt))}`;
+        const hasRichChip = Boolean(
+          composer && typeof composer.querySelector === 'function' &&
+          composer.querySelector('[contenteditable="false"], [data-lexical-decorator="true"]')
+        );
+        const probeMerge = (!hasRichChip && state.manualMergeBypassSig !== curManualSig)
+          ? mergeUserMessageWithContinuation(submittedTxt, '', {
+              isTerminalTurn: true,
+              lastSubmittedPrompt: state.lastSubmittedPrompt,
+              extraStaleList: state.autoInjectedPrompts,
+            })
+          : { merged: false };
+        if (probeMerge.merged) {
+          ev.preventDefault();
+          if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+          ev.stopPropagation();
+          sendExistingUserDraft('manual_merged').catch(() => {});
+          return;
+        }
+      }
+      state.manualMergeBypassSig = '';
       state.composerDraftArmed = false;
       state.queuedDraftSig = '';
       state.queuedDraftAt = 0;
@@ -6536,12 +6688,35 @@
           submittedTxt ||
           (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document))
         );
+        if (state.enabled && submittedTxt && !adapter.isGenerating(document)) {
+          const curManualSig = `txt:${fnv1aHex(normalizeForCompare(submittedTxt))}`;
+          const hasRichChip = Boolean(
+            comp && typeof comp.querySelector === 'function' &&
+            comp.querySelector('[contenteditable="false"], [data-lexical-decorator="true"]')
+          );
+          const probeMerge = (!hasRichChip && state.manualMergeBypassSig !== curManualSig)
+            ? mergeUserMessageWithContinuation(submittedTxt, '', {
+                isTerminalTurn: true,
+                lastSubmittedPrompt: state.lastSubmittedPrompt,
+                extraStaleList: state.autoInjectedPrompts,
+              })
+            : { merged: false };
+          if (probeMerge.merged) {
+            ev.preventDefault();
+            if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+            ev.stopPropagation();
+            sendExistingUserDraft('manual_merged').catch(() => {});
+            return;
+          }
+        }
+        state.manualMergeBypassSig = '';
         state.composerDraftArmed = false;
         state.queuedDraftSig = '';
         state.queuedDraftAt = 0;
         state.idleDraftSince = 0;
         state.idleDraftRemainingSec = 0;
         state.idleDraftPausedSig = '';
+        state.manualMergeBypassSig = '';
         state.lastComposerInputAt = 0;
         state.lastComposerAttachAt = 0;
         state.dismissedDraftSig = '';
@@ -7875,6 +8050,7 @@
     resolveQueuedDraftAction,
     isStaleAutoContinueText,
     mergePromptWithComposerDraft,
+    mergeUserMessageWithContinuation,
     normalizeTurnCap,
     formatTurnCap,
     formatPillSummary,

@@ -1,11 +1,10 @@
-use std::collections::VecDeque;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use crate::aistudio::ws::{connect_loopback_ws, WsEvent, WsReader, WsWriter};
+use crate::aistudio::ws::CdpSessionClient as CdpClient;
 use crate::aistudio::{discover_cdp_endpoints, probe_http_cdp_port, CdpEndpoint};
 use crate::config::RulesConfig;
 use crate::security::resolve_browser_upload_paths;
@@ -36,137 +35,6 @@ pub struct CdpTabInfo {
     pub target_id: String,
     pub title: String,
     pub url: String,
-}
-
-struct CdpClient {
-    rx: WsReader,
-    tx: WsWriter,
-    next_id: u64,
-    queued_events: VecDeque<Value>,
-}
-
-impl CdpClient {
-    async fn connect(port: u16, ws_path: &str) -> Result<Self> {
-        let (rx, tx) = connect_loopback_ws(port, ws_path).await?;
-        Ok(Self {
-            rx,
-            tx,
-            next_id: 1,
-            queued_events: VecDeque::new(),
-        })
-    }
-
-    async fn send_cmd(
-        &mut self,
-        session_id: Option<&str>,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut msg = json!({
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        if let Some(sid) = session_id {
-            msg["sessionId"] = json!(sid);
-        }
-        self.tx.send_text(&msg.to_string()).await?;
-
-        let deadline = Instant::now() + timeout;
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                bail!("CDP command '{method}' timed out after {} ms", timeout.as_millis());
-            }
-            let ev = tokio::time::timeout(rem, self.rx.next_event())
-                .await
-                .with_context(|| format!("CDP command '{method}' timed out"))??;
-            match ev {
-                WsEvent::Ping(p) => {
-                    let _ = self.tx.send_pong(&p).await;
-                }
-                WsEvent::Closed => {
-                    bail!("CDP WebSocket closed while waiting for '{method}'");
-                }
-                WsEvent::Text(txt) => {
-                    let Ok(v) = serde_json::from_str::<Value>(&txt) else {
-                        continue;
-                    };
-                    if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
-                        if let Some(err) = v.get("error") {
-                            let emsg = err
-                                .get("message")
-                                .and_then(|m| m.as_str())
-                                .unwrap_or("unknown CDP error");
-                            bail!("CDP '{method}' failed: {emsg}");
-                        }
-                        return Ok(v.get("result").cloned().unwrap_or_else(|| json!({})));
-                    }
-                    if v.get("method").is_some() {
-                        if self.queued_events.len() < 256 {
-                            self.queued_events.push_back(v);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    async fn wait_for_event(
-        &mut self,
-        session_id: &str,
-        method: &str,
-        timeout: Duration,
-    ) -> Result<Value> {
-        if let Some(pos) = self.queued_events.iter().position(|v| {
-            v.get("method").and_then(|m| m.as_str()) == Some(method)
-                && v.get("sessionId").and_then(|s| s.as_str()) == Some(session_id)
-        }) {
-            return Ok(self.queued_events.remove(pos).unwrap());
-        }
-
-        let deadline = Instant::now() + timeout;
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                bail!(
-                    "Timed out after {} ms waiting for CDP event '{method}' (no file chooser opened)",
-                    timeout.as_millis()
-                );
-            }
-            let ev = tokio::time::timeout(rem, self.rx.next_event())
-                .await
-                .with_context(|| format!("Timed out waiting for CDP event '{method}'"))??;
-            match ev {
-                WsEvent::Ping(p) => {
-                    let _ = self.tx.send_pong(&p).await;
-                }
-                WsEvent::Closed => {
-                    bail!("CDP WebSocket closed while waiting for '{method}'");
-                }
-                WsEvent::Text(txt) => {
-                    let Ok(v) = serde_json::from_str::<Value>(&txt) else {
-                        continue;
-                    };
-                    if v.get("method").and_then(|m| m.as_str()) == Some(method)
-                        && v.get("sessionId").and_then(|s| s.as_str()) == Some(session_id)
-                    {
-                        return Ok(v);
-                    }
-                    if v.get("method").is_some() && self.queued_events.len() < 256 {
-                        self.queued_events.push_back(v);
-                    }
-                }
-            }
-        }
-    }
-
-    async fn close(mut self) {
-        let _ = self.tx.send_close().await;
-    }
 }
 
 pub fn parse_browser_upload_options(args: &Value) -> Result<BrowserUploadOptions> {
@@ -453,8 +321,8 @@ async fn upload_via_file_chooser(
         bail!("Dynamic file chooser upload requires 'trigger_selector', 'trigger_text', or a clickable 'selector'");
     };
 
-    let eval_res = cdp
-        .send_cmd(
+    let eval_and_ev = cdp
+        .send_cmd_and_wait_event(
             Some(session_id),
             "Runtime.evaluate",
             json!({
@@ -463,12 +331,15 @@ async fn upload_via_file_chooser(
                 "returnByValue": true,
                 "awaitPromise": false,
             }),
+            session_id,
+            "Page.fileChooserOpened",
             cmd_timeout,
+            timeout,
         )
         .await;
 
     let mut outcome: Result<String> = (|| async {
-        let eval_val = eval_res?;
+        let (eval_val, chooser_ev) = eval_and_ev?;
         if let Some(exc) = eval_val.get("exceptionDetails") {
             bail!("Trigger click JS threw exception: {exc}");
         }
@@ -484,9 +355,6 @@ async fn upload_via_file_chooser(
             );
         }
 
-        let chooser_ev = cdp
-            .wait_for_event(session_id, "Page.fileChooserOpened", timeout)
-            .await?;
         let backend_node_id = chooser_ev
             .pointer("/params/backendNodeId")
             .and_then(|v| v.as_i64())
@@ -577,7 +445,7 @@ pub async fn execute_browser_upload_on_endpoint(
     remaining: Duration,
 ) -> Result<BrowserUploadResult> {
     let cmd_timeout = remaining.min(Duration::from_secs(4));
-    let mut cdp = CdpClient::connect(ep.port, &ep.ws_path).await?;
+    let mut cdp = CdpClient::connect_for_endpoint(ep).await?;
 
     let tabs = list_page_tabs(&mut cdp, cmd_timeout).await?;
     let tab = select_matching_tab(&tabs, opts.url_contains.as_deref(), opts.title.as_deref())?.clone();
