@@ -4779,6 +4779,17 @@ button.barre-statut-pill:not(:disabled):hover { filter: brightness(1.12); }
 .multi-tile-plan-pop[hidden] { display: none !important; opacity: 0; transform: translateY(-5px) scale(.96); pointer-events: none; }
 
 /* Animated binary / non-text file notice in Studio Solo & Multi */
+.studio-image {
+  display: block;
+  max-width: calc(100% - 24px);
+  height: auto;
+  margin: 12px;
+  animation: studioImageReveal .6s ease-out both;
+}
+@keyframes studioImageReveal {
+  from { clip-path: inset(0 0 100% 0); }
+  to { clip-path: inset(0); }
+}
 .studio-binary-notice {
   position: relative;
   overflow: hidden;
