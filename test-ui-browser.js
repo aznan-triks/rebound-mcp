@@ -1408,6 +1408,25 @@ function killProc(p) {
       JSON.stringify({ motionOff, motionOn })
     );
 
+    // 6b3. Editor shows images, and the text of a source file above the 200 KiB event limit
+    for (const dir of [projA, projB]) {
+      fs.writeFileSync(path.join(dir, 'pic.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhWpXdQAAAABJRU5ErkJggg==', 'base64'));
+      fs.writeFileSync(path.join(dir, 'big.rs'), 'fn big() {}\n'.repeat(20000));
+    }
+    const viewer = await cdp.evalJson(`(async () => {
+      const open = async chemin => {
+        await afficherFichierEditeur({ chemin, existe: true, avant: null, apres: null, outil: 'read_file', etat: 'r' }, false);
+        await new Promise(r => setTimeout(r, 700));
+      };
+      document.querySelector('[data-onglet="studio"]')?.click();
+      await open('pic.png');
+      const imageWidth = document.querySelector('#ed-code img')?.naturalWidth || 0;
+      await open('big.rs');
+      const text = document.querySelector('#ed-code').textContent;
+      return { imageWidth, rustShown: text.includes('big'), start: text.slice(0, 120) };
+    })()`);
+    ok('6b3. Editor renders an image and a large Rust file', viewer.imageWidth > 0 && viewer.rustShown, JSON.stringify(viewer));
+
     // 6c. Changelog modal: technical details unchecked by default, tech block hidden, summaries present,
     // no internal decision IDs (D-0xxx) in non-technical view, pagination & < 100ms open/filter perf on 50 releases
     const changelogRes = await cdp.evalJson(`(async () => {

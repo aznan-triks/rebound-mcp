@@ -575,6 +575,23 @@ function mcpQuery(extra = '') {
   const s = p.toString();
   return s ? '?' + s : '';
 }
+const IMAGE_STUDIO = /\.(png|jpe?g|gif|webp|bmp|ico)$/i;
+// <img> node for an image file shown in the editor, the preview or a Multi tile (served by /api/scene-raw).
+// An <img src> cannot send the X-Token header, so the bytes are fetched and shown through a blob URL.
+function imageStudio(chemin, port) {
+  const url = port
+    ? `./api/scene-raw?${new URLSearchParams({ path: chemin, port: String(port) })}`
+    : `./api/scene-raw${mcpQuery(`path=${encodeURIComponent(chemin)}`)}`;
+  const img = Object.assign(document.createElement('img'), { className: 'studio-image', alt: chemin });
+  fetch(url, { headers: { 'X-Token': JETON } })
+    .then(r => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
+    .then(blob => {
+      img.onload = () => URL.revokeObjectURL(img.src);
+      img.src = URL.createObjectURL(blob);
+    })
+    .catch(() => img.replaceWith(Object.assign(document.createElement('div'), { className: 'l saut', textContent: chemin })));
+  return img;
+}
 function resetVueStudio() {
   arreterReflexion();
   effacerCurseurs();
@@ -2302,10 +2319,8 @@ async function rendreApercuAdaptatif(flash = false) {
     if (st) { st.hidden = false; st.className = 'apercu-statut ok'; st.textContent = t('ui.studio.preview_file_badge'); }
     rich.hidden = false;
     if (/^(png|jpe?g|gif|webp|svg|ico)$/.test(ext)) {
-      const imgUrl = `/api/scene-raw${mcpQuery(`path=${encodeURIComponent(ch)}`)}&_t=${Date.now()}`;
-      if (lien) { lien.href = imgUrl; lien.hidden = false; }
-      const img = Object.assign(document.createElement('img'), { src: imgUrl, alt: ch });
-      rich.replaceChildren(img);
+      if (lien) lien.hidden = true;
+      rich.replaceChildren(imageStudio(ch));
     } else {
       if (lien) lien.hidden = true;
       let txt = fichierAffiche.apres ?? fichierAffiche.avant ?? null;
@@ -4635,7 +4650,7 @@ async function afficherFichierEditeur(e, animer, opts = {}) {
       majStatsDiff(0, 0);
       $('#reperes').replaceChildren();
       $('#ed-copier').disabled = true;
-      code.replaceChildren(Object.assign(document.createElement('div'), {
+      code.replaceChildren(e.existe && IMAGE_STUDIO.test(e.chemin) ? imageStudio(e.chemin) : Object.assign(document.createElement('div'), {
         className: 'l saut' + (e.raison === 'binary' ? ' studio-binary-notice' : ''),
         textContent: raisonTexteStudio(e)
       }));
@@ -9160,7 +9175,7 @@ function rendreCodeTuileMulti(refs, st, opts = {}) {
         });
         return;
       }
-      code.replaceChildren(refs.codePin, Object.assign(document.createElement('div'), {
+      code.replaceChildren(refs.codePin, info.existe !== false && IMAGE_STUDIO.test(info.chemin) ? imageStudio(info.chemin, st.port) : Object.assign(document.createElement('div'), {
         className: 'multi-code-vide' + (info.raison === 'binary' ? ' studio-binary-notice' : ''),
         textContent: raisonTexteStudio(info)
       }));

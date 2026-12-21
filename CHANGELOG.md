@@ -3,6 +3,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.49.5] - 2026-12-21 — Studio Shows Images and Job Output
+
+### Fixed
+
+**Plain** :
+- **Images now appear in the Studio** (editor, preview panel and Multi tiles) instead of "binary file"; the dashboard server refused them before.
+
+### Added
+
+**Plain** :
+- **Output of long background commands shows in the Studio terminal** when the agent checks on them, instead of staying invisible.
+
+**Technical** :
+- `interface/app.js`: `imageStudio()` fetches `/api/scene-raw` with the `X-Token` header and displays a blob URL (an `<img src>` cannot send the token: 401); reveal sweep in `interface/app.css`.
+- `rust/src/tools.rs`: `job_status` / `interact_job` emit a `cmd` scene event when they carry new output or an exit code (`job_poll_has_news`, `parse_job_exit`), never for empty polls.
+- `test-ui-browser.js` (6b3) and a unit test cover both.
+
 ## [3.49.4] - 2026-12-21 — Same-Profile Child Web Agent Sessions, Gemini Web DOM Fixes & Multi-Agent Workflow Guidance
 
 ### Fixed

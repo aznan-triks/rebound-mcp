@@ -1143,6 +1143,25 @@ fn parse_listed_entries(name: &str, shown: &str, text: &str) -> Vec<String> {
     out
 }
 
+/// A job poll is worth showing in the Studio only when it carries something new: output or an exit.
+fn job_poll_has_news(text: &str) -> bool {
+    let t = text.to_lowercase();
+    if t.contains("(no new output)") {
+        return false;
+    }
+    !(t.contains(": running") && !t.contains("output"))
+}
+
+fn parse_job_exit(text: &str) -> Option<i32> {
+    text.split("(exit ")
+        .nth(1)?
+        .split(')')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 fn record_scene_call(
     ctx: &ToolContext,
     name: &str,
@@ -1152,10 +1171,18 @@ fn record_scene_call(
     skip_jail: bool,
     session_id: &str,
 ) {
-    if is_shell_tool(name) && (name == "execute_command" || name == "start_job") {
-        let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+    let job_poll = matches!(name, "job_status" | "interact_job") && job_poll_has_news(text);
+    if job_poll || (is_shell_tool(name) && (name == "execute_command" || name == "start_job")) {
+        let cmd_str = if job_poll {
+            format!("{name} {}", args.get("id").and_then(|v| v.as_str()).unwrap_or(""))
+        } else {
+            args.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string()
+        };
+        let cmd_str = cmd_str.as_str();
         let exit_code = if name == "execute_command" {
             parse_exit_code(text)
+        } else if job_poll {
+            parse_job_exit(text)
         } else {
             None
         };
@@ -4692,6 +4719,16 @@ mod edit_hint_tests {
         let err = attach_image("big.png", "image/png", &png, 10, &mut imgs).unwrap_err();
         assert!(err.to_string().contains("imageMaxBytes"));
         assert_eq!(imgs.len(), 1, "an oversized image is never attached");
+    }
+
+    #[test]
+    fn job_polls_reach_the_studio_only_with_news() {
+        assert!(!job_poll_has_news("job-1: running\n\n(no new output)"));
+        assert!(!job_poll_has_news("job-1: running\nCommand: x\nStarted: t\n"));
+        assert!(job_poll_has_news("job-1: running\nRecent output:\nline"));
+        assert!(job_poll_has_news("job-1: exited (exit 3)"));
+        assert_eq!(parse_job_exit("job-1: exited (exit 3)"), Some(3));
+        assert_eq!(parse_job_exit("job-1: running"), None);
     }
 
     #[test]
