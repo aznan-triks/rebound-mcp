@@ -3,6 +3,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.49.4] - 2026-12-21 — Same-Profile Child Web Agent Sessions, Gemini Web DOM Fixes & Multi-Agent Workflow Guidance
+
+### Fixed
+
+**Plain** :
+- **Child AI chats always open in your active Chrome profile**: parallel delegated tabs now open in the exact same Chrome profile and window instead of jumping to an unrelated default profile.
+- **Reliable Gemini Web reading, sending, and effort detection**: fixed model/effort parsing (no more false `more_vert` or refresh icons blocking sends), message reading, and composer readiness waiting.
+- **Clearer multi-agent delegation instructions**: agents now follow a clear detect, spawn, wait/read, and close workflow in the same Chrome profile, and avoid launching Playwright for sibling AI chats.
+
+**Technical** :
+- `rust/src/web_agent_sessions.rs`: added `WebSessionContext` and multi-browser CDP scanning across all active Chromium endpoints; added caller tab scoring (`score_parent_tab_candidate`, `select_best_tab_index`) using project slug/name, active streaming state, session title, and visibility; replaced bare `Target.createTarget` with in-page background Ctrl/Cmd+Click `<a target="_blank" rel="noopener noreferrer">` from the parent tab plus strict `browserContextId` verification (`verify_spawned_profile`) that automatically closes any stray cross-profile tab; added `parent_target_id` and `browser_context_id` inputs; added dynamic composer readiness polling (`wait_for_composer_ready`) and repaired Gemini Web DOM selectors (`.gm-effort-badge`, `[data-test-id="bard-mode-menu-button"]`, `model-response > message-content`, junk UI icon filtering via `is_junk_ui_token`).
+- `rust/src/aistudio/ws.rs`, `rust/src/ui/security_http.rs`: fixed single-owner UI CDP proxy authentication header (`X-Token` with backward-compatible `x-easy-mcp-token` acceptance) so `web_agent_sessions` and `browser_upload` reuse the UI-owned CDP WebSocket cleanly.
+- `rust/src/mcp.rs`, `rust/src/tools.rs`, `rust/src/hooks.rs`, `extensions/aistudio-bridge/protocol.js`: passed session/project context to `web_agent_sessions`, upgraded tool schema and system/session guidance with the exact parallel delegation workflow and explicit warning against external browser MCPs for sibling AI chats.
+- `rust/src/web_agent_sessions.rs`, `test-aistudio-bridge.js`, `regressions.json`: added unit and mock bi-profile CDP tests (`verify_spawned_profile_blocks_cross_profile_tab`, `parent_tab_scoring_prefers_caller_profile_over_unrelated_default_profile`, `spawn_in_parent_profile_preserves_context_and_aborts_on_mismatch`) and JS guidance assertions.
+
 ## [3.49.3] - 2026-12-21 — Single-Owner CDP Reuse, Multi-Instance Discovery, Strict Protocol Tag Parsing & Auto Continuation Merging
 
 ### Fixed

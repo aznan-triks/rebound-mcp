@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -17,6 +17,15 @@ const GEMINI_HOST: &str = "gemini.google.com";
 const CLAUDE_HOST: &str = "claude.ai";
 const AISTUDIO_HOST: &str = "aistudio.google.com";
 const CHATGPT_HOST: &str = "chatgpt.com";
+
+#[derive(Debug, Clone, Default)]
+pub struct WebSessionContext {
+    pub session_id: String,
+    pub session_title: String,
+    pub project_name: String,
+    pub project_slug: String,
+    pub client_name: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebSurfaceKind {
@@ -45,24 +54,53 @@ impl WebSurfaceKind {
             _ => None,
         }
     }
+
+    pub fn from_client_name(client_name: &str) -> Option<Self> {
+        let low = client_name.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return None;
+        }
+        if low.contains("aistudio") || low.contains("ai studio") {
+            Some(Self::AiStudio)
+        } else if low.contains("gemini") {
+            Some(Self::GeminiWeb)
+        } else if low.contains("claude") {
+            Some(Self::ClaudeWeb)
+        } else if low.contains("chatgpt") || low.contains("openai") {
+            Some(Self::ChatGpt)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct CdpTab {
     pub target_id: String,
+    pub browser_context_id: String,
     pub title: String,
     pub url: String,
     pub surface: Option<WebSurfaceKind>,
+    pub cdp_port: u16,
+    pub browser: String,
+    pub account_label: String,
+    pub streaming: Option<bool>,
+    pub visible: Option<bool>,
+    pub has_focus: Option<bool>,
+    pub mentions_project: bool,
+    pub match_score: i32,
 }
 
 #[derive(Debug, Clone)]
 pub struct SpawnedChild {
     pub target_id: String,
+    pub browser_context_id: String,
     pub surface: WebSurfaceKind,
     pub url: String,
     pub model: String,
     pub effort: String,
     pub cdp_port: u16,
+    pub parent_target_id: String,
     pub parent_session: String,
     pub depth: u8,
     pub role: String,
@@ -116,9 +154,12 @@ impl WebSessionRegistry {
         self.children.contains_key(target_id)
     }
 
-    pub fn prune_closed(&mut self, open_target_ids: &[String]) {
-        self.children
-            .retain(|tid, _| open_target_ids.iter().any(|o| o == tid));
+    pub fn id_set(&self) -> HashSet<String> {
+        self.children.keys().cloned().collect()
+    }
+
+    pub fn prune_closed(&mut self, open_target_ids: &HashSet<String>) {
+        self.children.retain(|tid, _| open_target_ids.contains(tid));
     }
 
     pub fn list(&self) -> Vec<SpawnedChild> {
@@ -180,7 +221,37 @@ pub fn normalize_effort(raw: Option<&str>) -> Result<String> {
     }
 }
 
+pub fn is_junk_ui_token(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    matches!(
+        low.as_str(),
+        "more_vert"
+            | "more_horiz"
+            | "refresh"
+            | "sync"
+            | "menu"
+            | "close"
+            | "expand_more"
+            | "expand_less"
+            | "keyboard_arrow_down"
+            | "keyboard_arrow_up"
+            | "arrow_drop_down"
+            | "settings"
+            | "tune"
+            | "add"
+            | "mic"
+            | "send"
+            | "stop"
+    ) || low.chars().all(|c| !c.is_ascii_alphanumeric())
+}
+
 pub fn is_high_effort_label(label: &str) -> bool {
+    if is_junk_ui_token(label) {
+        return false;
+    }
     let low = label.trim().to_ascii_lowercase();
     low.contains("high")
         || low.contains("xhigh")
@@ -189,6 +260,7 @@ pub fn is_high_effort_label(label: &str) -> bool {
         || low.contains("deep")
         || low.contains("pro")
         || low.contains("thinking")
+        || low.contains("neon")
         || low.contains("on")
         || low == "true"
 }
@@ -223,6 +295,157 @@ pub fn build_new_chat_url(
     }
 }
 
+/// Hard safety invariant: if both parent and spawned child expose a Chromium `browserContextId`,
+/// they MUST match so a child chat can never silently open in another Chrome profile.
+pub fn verify_spawned_profile(parent_ctx: &str, child_ctx: &str) -> Result<()> {
+    let p = parent_ctx.trim();
+    let c = child_ctx.trim();
+    if !p.is_empty() && !c.is_empty() && p != c {
+        bail!(
+            "Aborted spawn: Chromium opened the new tab in a different browser profile (expected browserContextId='{p}', got '{c}'). Closed the stray tab automatically."
+        );
+    }
+    Ok(())
+}
+
+fn token_overlap_score(haystack: &str, needle: &str) -> i32 {
+    let h = haystack.to_ascii_lowercase();
+    let n = needle.trim().to_ascii_lowercase();
+    if n.is_empty() || h.is_empty() {
+        return 0;
+    }
+    if h.contains(&n) {
+        return 45;
+    }
+    let words: Vec<&str> = n
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 4)
+        .collect();
+    if words.is_empty() {
+        return 0;
+    }
+    let hits = words.iter().filter(|w| h.contains(**w)).count();
+    if hits == 0 {
+        return 0;
+    }
+    ((hits as i32) * 12).min(36)
+}
+
+/// Scores how likely `tab` is to be the caller's own active AI chat tab so multi-profile /
+/// multi-browser setups (e.g. Chrome with 17 profiles + Brave) inherit the right profile.
+pub fn score_parent_tab_candidate(
+    tab: &CdpTab,
+    ctx: &WebSessionContext,
+    is_spawned_child: bool,
+) -> i32 {
+    let mut score: i32 = 0;
+    if is_spawned_child {
+        score -= 120;
+    }
+    if tab.surface.is_some() {
+        score += 10;
+    }
+    if let Some(expected_surf) = WebSurfaceKind::from_client_name(&ctx.client_name) {
+        if tab.surface == Some(expected_surf) {
+            score += 25;
+        }
+    }
+    if tab.mentions_project {
+        score += 70;
+    }
+    if tab.streaming == Some(true) {
+        score += 35;
+    }
+    if tab.title.contains('\u{23f3}') {
+        // Hourglass indicator from active streaming title
+        score += 20;
+    }
+    if tab.visible == Some(true) {
+        score += 10;
+    }
+    if tab.has_focus == Some(true) {
+        score += 10;
+    }
+    score += token_overlap_score(&tab.title, &ctx.session_title);
+    if !ctx.project_slug.is_empty() {
+        score += token_overlap_score(&tab.title, &ctx.project_slug);
+    }
+    if !ctx.project_name.is_empty() && ctx.project_name != ctx.project_slug {
+        score += token_overlap_score(&tab.title, &ctx.project_name);
+    }
+    score
+}
+
+pub fn select_best_tab_index(
+    tabs: &[CdpTab],
+    target_id: Option<&str>,
+    browser_context_id: Option<&str>,
+    url_contains: Option<&str>,
+    title: Option<&str>,
+    surface_filter: Option<WebSurfaceKind>,
+    exclude_spawned: Option<&HashSet<String>>,
+) -> Result<usize> {
+    if let Some(tid) = target_id.filter(|s| !s.trim().is_empty()) {
+        return tabs
+            .iter()
+            .position(|t| t.target_id == tid)
+            .ok_or_else(|| anyhow!("Tab target_id '{tid}' not found in any active Chromium profile"));
+    }
+    let ctx_q = browser_context_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let uq = url_contains
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let tq = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+
+    let mut candidates: Vec<(usize, i32)> = tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            if let Some(sp) = exclude_spawned {
+                if sp.contains(&t.target_id) {
+                    return false;
+                }
+            }
+            if let Some(cq) = ctx_q {
+                if t.browser_context_id != cq {
+                    return false;
+                }
+            }
+            if let Some(sf) = surface_filter {
+                if t.surface != Some(sf) {
+                    return false;
+                }
+            } else if uq.is_none() && tq.is_none() && t.surface.is_none() {
+                return false;
+            }
+            if let Some(ref u) = uq {
+                if !t.url.to_ascii_lowercase().contains(u) {
+                    return false;
+                }
+            }
+            if let Some(ref tt) = tq {
+                if !t.title.to_ascii_lowercase().contains(tt) {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|(idx, t)| (idx, t.match_score))
+        .collect();
+
+    if candidates.is_empty() {
+        bail!("No matching web AI chat tab found in active Chromium profiles.");
+    }
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(candidates[0].0)
+}
+
 async fn resolve_cdp_endpoints(explicit_port: Option<u16>) -> Result<Vec<CdpEndpoint>> {
     if let Some(port) = explicit_port {
         let client = reqwest::Client::builder()
@@ -253,7 +476,11 @@ async fn resolve_cdp_endpoints(explicit_port: Option<u16>) -> Result<Vec<CdpEndp
     Ok(eps)
 }
 
-async fn list_page_tabs(cdp: &mut CdpClient, timeout: Duration) -> Result<Vec<CdpTab>> {
+async fn list_page_tabs(
+    cdp: &mut CdpClient,
+    ep: &CdpEndpoint,
+    timeout: Duration,
+) -> Result<Vec<CdpTab>> {
     let res = cdp.send_cmd(None, "Target.getTargets", json!({}), timeout).await?;
     let mut tabs = Vec::new();
     if let Some(arr) = res.get("targetInfos").and_then(|v| v.as_array()) {
@@ -269,6 +496,11 @@ async fn list_page_tabs(cdp: &mut CdpClient, timeout: Duration) -> Result<Vec<Cd
             if target_id.is_empty() {
                 continue;
             }
+            let browser_context_id = t
+                .get("browserContextId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let url = t
                 .get("url")
                 .and_then(|v| v.as_str())
@@ -277,6 +509,7 @@ async fn list_page_tabs(cdp: &mut CdpClient, timeout: Duration) -> Result<Vec<Cd
             let surface = detect_surface_kind(&url);
             tabs.push(CdpTab {
                 target_id,
+                browser_context_id,
                 title: t
                     .get("title")
                     .and_then(|v| v.as_str())
@@ -284,6 +517,14 @@ async fn list_page_tabs(cdp: &mut CdpClient, timeout: Duration) -> Result<Vec<Cd
                     .to_string(),
                 url,
                 surface,
+                cdp_port: ep.port,
+                browser: ep.browser.clone(),
+                account_label: String::new(),
+                streaming: None,
+                visible: None,
+                has_focus: None,
+                mentions_project: false,
+                match_score: 0,
             });
         }
     }
@@ -318,49 +559,126 @@ async fn attach_tab(cdp: &mut CdpClient, target_id: &str, timeout: Duration) -> 
     Ok(sid)
 }
 
-fn find_target_tab<'a>(
-    tabs: &'a [CdpTab],
-    target_id: Option<&str>,
-    url_contains: Option<&str>,
-    title: Option<&str>,
-    surface_filter: Option<WebSurfaceKind>,
-) -> Result<&'a CdpTab> {
-    if let Some(tid) = target_id.filter(|s| !s.trim().is_empty()) {
-        return tabs
-            .iter()
-            .find(|t| t.target_id == tid)
-            .ok_or_else(|| anyhow!("Tab target_id '{tid}' not found in active browser profile"));
-    }
-    let uq = url_contains.map(|s| s.to_ascii_lowercase());
-    let tq = title.map(|s| s.to_ascii_lowercase());
-    let matches: Vec<&CdpTab> = tabs
+fn js_caller_probe_script(surface: WebSurfaceKind, project_needles: &[String]) -> String {
+    let surf = surface.as_str();
+    let needles: Vec<String> = project_needles
         .iter()
-        .filter(|t| {
-            if let Some(sf) = surface_filter {
-                if t.surface != Some(sf) {
-                    return false;
-                }
-            } else if uq.is_none() && tq.is_none() && t.surface.is_none() {
-                return false;
-            }
-            if let Some(ref u) = uq {
-                if !t.url.to_ascii_lowercase().contains(u) {
-                    return false;
-                }
-            }
-            if let Some(ref tt) = tq {
-                if !t.title.to_ascii_lowercase().contains(tt) {
-                    return false;
-                }
-            }
-            true
-        })
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() >= 3)
         .collect();
-    if let Some(first) = matches.first() {
-        Ok(*first)
-    } else {
-        bail!("No matching web AI chat tab found in the active Chromium profile.")
+    let needles_json = serde_json::to_string(&needles).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        r#"(function() {{
+  const surface = {surf:?};
+  const needles = {needles_json};
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const isVisible = (el) => {{
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== 'none' && cs.visibility !== 'hidden';
+  }};
+  let accountLabel = '';
+  const acctNodes = Array.from(document.querySelectorAll('a[aria-label*="Google" i], button[aria-label*="Google" i], button[aria-label*="Account" i], button[aria-label*="Compte" i], [data-testid="user-menu-button"]'));
+  for (const el of acctNodes) {{
+    const lbl = norm(el.getAttribute('aria-label') || el.innerText);
+    if (/@/.test(lbl)) {{ accountLabel = lbl.slice(0, 120); break; }}
+  }}
+  const stopRe = /\b(stop|cancel|arr\u00eater|annuler)\b/i;
+  let streaming = false;
+  if (surface === 'claude_web' || surface === 'chatgpt') {{
+    const sb = document.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i]');
+    streaming = Boolean(sb && isVisible(sb));
+  }} else {{
+    const sb = Array.from(document.querySelectorAll('button')).find(b => isVisible(b) && stopRe.test(norm(b.getAttribute('aria-label') || b.innerText)));
+    streaming = Boolean(sb);
+  }}
+  let tailText = '';
+  if (surface === 'gemini_web') {{
+    const turns = Array.from(document.querySelectorAll('user-query, model-response'));
+    tailText = turns.slice(-4).map(n => norm(n.innerText)).join(' ').slice(0, 4000).toLowerCase();
+  }} else if (surface === 'claude_web') {{
+    const turns = Array.from(document.querySelectorAll('[data-is-streaming], .font-claude-response, .font-user-message'));
+    tailText = turns.slice(-4).map(n => norm(n.innerText)).join(' ').slice(0, 4000).toLowerCase();
+  }} else if (surface === 'ai_studio') {{
+    const turns = Array.from(document.querySelectorAll('ms-chat-turn'));
+    tailText = turns.slice(-4).map(n => norm(n.innerText)).join(' ').slice(0, 4000).toLowerCase();
+  }} else {{
+    const turns = Array.from(document.querySelectorAll('[data-message-author-role]'));
+    tailText = turns.slice(-4).map(n => norm(n.innerText)).join(' ').slice(0, 4000).toLowerCase();
+  }}
+  const titleLow = String(document.title || '').toLowerCase();
+  const mentionsProject = needles.some(n => tailText.includes(n) || titleLow.includes(n));
+  return {{
+    accountLabel,
+    streaming,
+    visible: document.visibilityState === 'visible',
+    hasFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : false,
+    mentionsProject
+  }};
+}})()"#
+    )
+}
+
+fn js_open_sibling_tab_script(new_url: &str, background_modifier: bool) -> String {
+    let bg = if background_modifier { "true" } else { "false" };
+    format!(
+        r#"(function() {{
+  try {{
+    const a = document.createElement('a');
+    a.href = {new_url:?};
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    if ({bg}) {{
+      const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+      a.dispatchEvent(new MouseEvent('click', {{
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        ctrlKey: !isMac,
+        metaKey: isMac
+      }}));
+    }} else {{
+      a.click();
+    }}
+    a.remove();
+    return {{ ok: true }};
+  }} catch (e) {{
+    return {{ ok: false, error: String(e && e.message || e) }};
+  }}
+}})()"#
+    )
+}
+
+fn js_composer_ready_script() -> &'static str {
+    r#"(function() {
+  const isVisible = (el) => {
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== 'none' && cs.visibility !== 'hidden';
+  };
+  const selectors = [
+    'div.ql-editor[contenteditable="true"]',
+    '[data-lexical-editor="true"][contenteditable="true"]',
+    'div.ProseMirror[contenteditable="true"]',
+    '[role="textbox"][contenteditable="true"]',
+    'textarea[aria-label*="prompt" i]',
+    'textarea[placeholder]',
+    'textarea'
+  ];
+  for (const sel of selectors) {
+    const el = document.querySelector(sel);
+    if (el && isVisible(el)) {
+      return { ready: true, selector: sel, readyState: document.readyState };
     }
+  }
+  return { ready: false, readyState: document.readyState };
+})()"#
 }
 
 fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
@@ -377,34 +695,99 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     const cs = getComputedStyle(el);
     return cs.display !== 'none' && cs.visibility !== 'hidden';
   }};
+  const isJunk = (s) => {{
+    const low = norm(s).toLowerCase();
+    if (!low) return true;
+    if (/^(more_vert|more_horiz|refresh|sync|menu|close|expand_more|expand_less|keyboard_arrow_down|arrow_drop_down|settings|tune|add|mic|send|stop)$/.test(low)) return true;
+    return !/[a-z0-9]/i.test(low);
+  }};
+  const firstVisible = (selectors, excludeFn) => {{
+    for (const sel of selectors) {{
+      const els = Array.from(document.querySelectorAll(sel));
+      for (const el of els) {{
+        if (!isVisible(el)) continue;
+        if (excludeFn && excludeFn(el)) continue;
+        return el;
+      }}
+    }}
+    return null;
+  }};
+  const stopRe = /\b(stop|cancel|arr\u00eater|annuler)\b/i;
 
   let model = '';
   let effort = '';
   let streaming = false;
   let assistantTexts = [];
+  let accountLabel = '';
+
+  const acctNodes = Array.from(document.querySelectorAll('a[aria-label*="Google" i], button[aria-label*="Google" i], button[aria-label*="Account" i], button[aria-label*="Compte" i]'));
+  for (const el of acctNodes) {{
+    const lbl = norm(el.getAttribute('aria-label') || el.innerText);
+    if (/@/.test(lbl)) {{ accountLabel = lbl.slice(0, 120); break; }}
+  }}
 
   if (surface === 'gemini_web') {{
-    const modelBtn = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="model" i], button[aria-label*="mode" i], .input-area-switch button');
-    if (modelBtn) model = norm(modelBtn.innerText || modelBtn.getAttribute('aria-label'));
-    const effortEl = document.querySelector('[data-effort], #gemini-effort-slider-pill, [aria-label*="thinking" i], [aria-label*="effort" i], [title*="effort" i]');
-    if (effortEl) effort = norm(effortEl.getAttribute('data-effort') || effortEl.innerText || effortEl.getAttribute('aria-label'));
-    if (!effort && /thinking|pro|deep/i.test(model)) effort = 'high';
-    const stopBtn = Array.from(document.querySelectorAll('button')).find(b => isVisible(b) && /\b(stop|cancel)\b/i.test(norm(b.getAttribute('aria-label') || b.innerText)));
+    const isRefresh = (el) => /resync|refresh|reload/i.test(norm((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.className || '')));
+    const modelBtn = firstVisible([
+      '[data-test-id="bard-mode-menu-button"]',
+      'button.gm-pill-btn[aria-pressed="true"]',
+      'button.gm-pill-btn.active',
+      'button[aria-label*="mode picker" i]',
+      'button[aria-label*="model" i]',
+      '.input-area-switch button'
+    ], isRefresh);
+    if (modelBtn) {{
+      const txt = norm(modelBtn.innerText);
+      const aria = norm(modelBtn.getAttribute('aria-label'));
+      model = !isJunk(txt) ? txt : (!isJunk(aria) ? aria : '');
+    }}
+
+    const effortBadge = firstVisible([
+      '.gm-effort-badge',
+      '#gemini-effort-slider-pill',
+      '[data-effort]',
+      'button[aria-label*="reasoning effort" i]',
+      'button[aria-label*="thinking" i]'
+    ], (el) => isRefresh(el) || /more_vert|more_horiz/i.test(norm(el.innerText)));
+    if (effortBadge) {{
+      const raw = norm(effortBadge.getAttribute('data-effort') || effortBadge.innerText || effortBadge.getAttribute('aria-label'));
+      if (!isJunk(raw)) {{
+        const m = raw.match(/\b(xhigh|max|high|medium|low|extended|deep)\b/i);
+        effort = m ? m[1].toLowerCase() : raw;
+      }}
+    }}
+    if (!effort && model) {{
+      const m = model.match(/\b(xhigh|max|high|medium|low|thinking|pro|deep|neon)\b/i);
+      if (m) effort = m[1].toLowerCase();
+    }}
+
+    const stopBtn = Array.from(document.querySelectorAll('button')).find(b => isVisible(b) && stopRe.test(norm(b.getAttribute('aria-label') || b.innerText)));
     streaming = Boolean(stopBtn);
-    const nodes = document.querySelectorAll('model-response, message-content, [data-message-author-role="model"], .model-response-text');
-    for (const n of nodes) {{
-      const t = norm(n.innerText);
-      if (t) assistantTexts.push(t);
+
+    const respWrappers = Array.from(document.querySelectorAll('model-response'));
+    if (respWrappers.length > 0) {{
+      for (const r of respWrappers) {{
+        const inner = r.querySelector('message-content') || r.querySelector('.markdown, .model-response-text');
+        let t = norm(inner ? inner.innerText : r.innerText);
+        t = t.replace(/^Gemini said\s*/i, '').trim();
+        if (t && !/^Connecting to\b/i.test(t)) assistantTexts.push(t);
+      }}
+    }} else {{
+      const nodes = document.querySelectorAll('message-content, [data-message-author-role="model"], .model-response-text');
+      for (const n of nodes) {{
+        const t = norm(n.innerText);
+        if (t) assistantTexts.push(t);
+      }}
     }}
   }} else if (surface === 'claude_web') {{
-    const modelBtn = document.querySelector('[data-testid="model-selector-dropdown"], button[aria-label*="model" i]');
+    const modelBtn = firstVisible(['[data-testid="model-selector-dropdown"]', 'button[aria-label*="model" i]']);
     if (modelBtn) model = norm(modelBtn.innerText || modelBtn.getAttribute('aria-label'));
-    const extBtn = Array.from(document.querySelectorAll('button')).find(b => /extended|thinking|effort/i.test(norm(b.innerText || b.getAttribute('aria-label'))));
+    const extBtn = Array.from(document.querySelectorAll('button')).find(b => isVisible(b) && /extended|thinking|effort/i.test(norm(b.innerText || b.getAttribute('aria-label'))));
     if (extBtn) {{
       const pressed = extBtn.getAttribute('aria-pressed') || extBtn.getAttribute('data-state') || '';
       effort = norm((extBtn.innerText || extBtn.getAttribute('aria-label') || '') + ' ' + pressed);
     }}
-    const stopBtn = document.querySelector('button[aria-label*="Stop" i], button[data-testid="stop-button"]');
+    const stopBtn = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], button[data-testid="stop-button"]');
     streaming = Boolean(stopBtn && isVisible(stopBtn));
     const nodes = document.querySelectorAll('[data-is-streaming], .font-claude-response, .font-claude-message');
     for (const n of nodes) {{
@@ -412,11 +795,11 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
       if (t) assistantTexts.push(t);
     }}
   }} else if (surface === 'ai_studio') {{
-    const modelBtn = document.querySelector('[data-test-id="model-selector"], .model-selector-card, button[aria-label*="model" i]');
+    const modelBtn = firstVisible(['[data-test-id="model-selector"]', '.model-selector-card', 'button[aria-label*="model" i]']);
     if (modelBtn) model = norm(modelBtn.innerText || modelBtn.getAttribute('aria-label'));
-    const thinkEl = document.querySelector('[data-test-id="thinking-level-select"], [aria-label*="thinking" i]');
+    const thinkEl = firstVisible(['[data-test-id="thinking-level-select"]', '[aria-label*="thinking" i]']);
     if (thinkEl) effort = norm(thinkEl.innerText || thinkEl.value || thinkEl.getAttribute('aria-label'));
-    const stopBtn = Array.from(document.querySelectorAll('button')).find(b => isVisible(b) && /\bstop\b/i.test(norm(b.innerText || b.getAttribute('aria-label'))));
+    const stopBtn = Array.from(document.querySelectorAll('button')).find(b => isVisible(b) && stopRe.test(norm(b.innerText || b.getAttribute('aria-label'))));
     streaming = Boolean(stopBtn);
     const nodes = document.querySelectorAll('ms-chat-turn[data-turn-role="Model"], .model-prompt-container');
     for (const n of nodes) {{
@@ -424,9 +807,9 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
       if (t) assistantTexts.push(t);
     }}
   }} else {{
-    const modelBtn = document.querySelector('[data-testid="model-switcher-dropdown-button"], button[aria-label*="Model" i]');
+    const modelBtn = firstVisible(['[data-testid="model-switcher-dropdown-button"]', 'button[aria-label*="Model" i]']);
     if (modelBtn) model = norm(modelBtn.innerText || modelBtn.getAttribute('aria-label'));
-    const stopBtn = document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop" i]');
+    const stopBtn = document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i]');
     streaming = Boolean(stopBtn && isVisible(stopBtn));
     const nodes = document.querySelectorAll('[data-message-author-role="assistant"]');
     for (const n of nodes) {{
@@ -447,6 +830,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     surface,
     url: location.href,
     title: document.title,
+    accountLabel,
     status,
     model,
     effort,
@@ -475,7 +859,20 @@ fn js_configure_tab_script(
   const isVisible = (el) => {{
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 && getComputedStyle(el).display !== 'none';
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== 'none' && cs.visibility !== 'hidden';
+  }};
+  const firstVisible = (selectors, excludeFn) => {{
+    for (const sel of selectors) {{
+      const els = Array.from(document.querySelectorAll(sel));
+      for (const el of els) {{
+        if (!isVisible(el)) continue;
+        if (excludeFn && excludeFn(el)) continue;
+        return el;
+      }}
+    }}
+    return null;
   }};
   const actions = [];
 
@@ -490,46 +887,85 @@ fn js_configure_tab_script(
   }}
 
   if (wantModel) {{
-    let trigger = null;
+    let handledDirect = false;
     if (surface === 'gemini_web') {{
-      trigger = document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="model" i], button[aria-label*="mode" i], .input-area-switch button');
-    }} else if (surface === 'claude_web') {{
-      trigger = document.querySelector('[data-testid="model-selector-dropdown"], button[aria-label*="model" i]');
-    }} else if (surface === 'ai_studio') {{
-      trigger = document.querySelector('[data-test-id="model-selector"], .model-selector-card, button[aria-label*="model" i]');
-    }} else {{
-      trigger = document.querySelector('[data-testid="model-switcher-dropdown-button"], button[aria-label*="Model" i]');
-    }}
-    if (trigger && isVisible(trigger)) {{
-      const cur = norm(trigger.innerText || trigger.getAttribute('aria-label'));
-      if (!cur.toLowerCase().includes(wantModel.toLowerCase())) {{
-        trigger.click();
-        await sleep(300);
-        const picked = await clickMatchingOption(wantModel);
-        actions.push(picked ? 'model_selected:' + wantModel : 'model_option_not_found:' + wantModel);
-      }} else {{
-        actions.push('model_already_active:' + cur);
+      const pills = Array.from(document.querySelectorAll('button.gm-pill-btn')).filter(isVisible);
+      const pill = pills.find(p => norm((p.innerText || '') + ' ' + (p.getAttribute('title') || '')).toLowerCase().includes(wantModel.toLowerCase()));
+      if (pill) {{
+        pill.click();
+        await sleep(250);
+        actions.push('model_pill_clicked:' + norm(pill.innerText));
+        handledDirect = true;
       }}
-    }} else {{
-      actions.push('model_selector_not_found');
+    }}
+    if (!handledDirect) {{
+      const isRefresh = (el) => /resync|refresh|reload/i.test(norm((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.className || '')));
+      let trigger = null;
+      if (surface === 'gemini_web') {{
+        trigger = firstVisible(['[data-test-id="bard-mode-menu-button"]', 'button[aria-label*="mode picker" i]', 'button[aria-label*="model" i]', '.input-area-switch button'], isRefresh);
+      }} else if (surface === 'claude_web') {{
+        trigger = firstVisible(['[data-testid="model-selector-dropdown"]', 'button[aria-label*="model" i]']);
+      }} else if (surface === 'ai_studio') {{
+        trigger = firstVisible(['[data-test-id="model-selector"]', '.model-selector-card', 'button[aria-label*="model" i]']);
+      }} else {{
+        trigger = firstVisible(['[data-testid="model-switcher-dropdown-button"]', 'button[aria-label*="Model" i]']);
+      }}
+      if (trigger) {{
+        const cur = norm(trigger.innerText || trigger.getAttribute('aria-label'));
+        if (!cur.toLowerCase().includes(wantModel.toLowerCase())) {{
+          trigger.click();
+          await sleep(300);
+          const picked = await clickMatchingOption(wantModel);
+          actions.push(picked ? 'model_selected:' + wantModel : 'model_option_not_found:' + wantModel);
+        }} else {{
+          actions.push('model_already_active:' + cur);
+        }}
+      }} else {{
+        actions.push('model_selector_not_found');
+      }}
     }}
   }}
 
   const wantHigh = /^(high|max|xhigh)$/i.test(wantEffort);
   if (surface === 'gemini_web') {{
-    const sliderPill = document.querySelector('[data-effort], #gemini-effort-slider-pill, [aria-label*="effort" i], [title*="effort" i]');
-    if (sliderPill && isVisible(sliderPill)) {{
-      const curEff = norm(sliderPill.getAttribute('data-effort') || sliderPill.innerText);
-      if (!curEff.toLowerCase().includes(wantEffort.toLowerCase())) {{
-        sliderPill.click();
-        await sleep(250);
-        const picked = await clickMatchingOption(wantEffort) || (wantHigh && (await clickMatchingOption('high') || await clickMatchingOption('max')));
-        actions.push(picked ? 'effort_selected:' + wantEffort : 'effort_control_seen:' + curEff);
-      }} else {{
+    const badge = firstVisible(['.gm-effort-badge']);
+    if (badge) {{
+      const matchesWant = (txt) => {{
+        const low = norm(txt).toLowerCase();
+        if (low.includes(wantEffort.toLowerCase())) return true;
+        return wantHigh && /\b(high|max|xhigh)\b/.test(low);
+      }};
+      let curEff = norm(badge.innerText || badge.getAttribute('aria-label'));
+      if (matchesWant(curEff)) {{
         actions.push('effort_already_active:' + curEff);
+      }} else {{
+        let matched = false;
+        for (let step = 0; step < 5; step++) {{
+          badge.click();
+          await sleep(200);
+          curEff = norm(badge.innerText || badge.getAttribute('aria-label'));
+          if (matchesWant(curEff)) {{
+            matched = true;
+            break;
+          }}
+        }}
+        actions.push(matched ? 'effort_cycled:' + curEff : 'effort_cycle_ended:' + curEff);
       }}
     }} else {{
-      actions.push('effort_uses_native_mode');
+      const sliderPill = firstVisible(['#gemini-effort-slider-pill', '[data-effort]']);
+      if (sliderPill) {{
+        const curEff = norm(sliderPill.getAttribute('data-effort') || sliderPill.innerText);
+        if (!curEff.toLowerCase().includes(wantEffort.toLowerCase())) {{
+          sliderPill.click();
+          await sleep(250);
+          const picked = await clickMatchingOption(wantEffort) || (wantHigh && (await clickMatchingOption('high') || await clickMatchingOption('max')));
+          actions.push(picked ? 'effort_selected:' + wantEffort : 'effort_control_seen:' + curEff);
+        }} else {{
+          actions.push('effort_already_active:' + curEff);
+        }}
+      }} else {{
+        actions.push('effort_uses_native_mode');
+      }}
     }}
   }} else if (surface === 'claude_web') {{
     const extBtn = Array.from(document.querySelectorAll('button')).find(b => isVisible(b) && /extended|thinking|effort/i.test(norm(b.innerText || b.getAttribute('aria-label'))));
@@ -547,8 +983,8 @@ fn js_configure_tab_script(
       actions.push('claude_effort_control_not_found');
     }}
   }} else if (surface === 'ai_studio') {{
-    const thinkSel = document.querySelector('[data-test-id="thinking-level-select"], [aria-label*="thinking" i]');
-    if (thinkSel && isVisible(thinkSel)) {{
+    const thinkSel = firstVisible(['[data-test-id="thinking-level-select"]', '[aria-label*="thinking" i]']);
+    if (thinkSel) {{
       thinkSel.click();
       await sleep(250);
       const picked = await clickMatchingOption(wantEffort) || (wantHigh && (await clickMatchingOption('high') || await clickMatchingOption('xhigh')));
@@ -568,7 +1004,9 @@ fn js_focus_composer_script() -> &'static str {
   const isVisible = (el) => {
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 && getComputedStyle(el).display !== 'none';
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== 'none' && cs.visibility !== 'hidden';
   };
   const selectors = [
     'div.ql-editor[contenteditable="true"]',
@@ -599,9 +1037,22 @@ fn js_submit_composer_script(expected_prefix: &str) -> String {
   const isVisible = (el) => {{
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 && getComputedStyle(el).display !== 'none';
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== 'none' && cs.visibility !== 'hidden';
   }};
-  const composer = document.querySelector('div.ql-editor[contenteditable="true"], [data-lexical-editor="true"][contenteditable="true"], div.ProseMirror[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
+  const composerSelectors = [
+    'div.ql-editor[contenteditable="true"]',
+    '[data-lexical-editor="true"][contenteditable="true"]',
+    'div.ProseMirror[contenteditable="true"]',
+    '[role="textbox"][contenteditable="true"]',
+    'textarea'
+  ];
+  let composer = null;
+  for (const sel of composerSelectors) {{
+    const el = document.querySelector(sel);
+    if (el && isVisible(el)) {{ composer = el; break; }}
+  }}
   const curText = composer ? norm(composer.value !== undefined ? composer.value : composer.innerText) : '';
   const textConfirmed = expected ? curText.includes(norm(expected).slice(0, 24)) : curText.length > 0;
   if (!textConfirmed) {{
@@ -609,10 +1060,11 @@ fn js_submit_composer_script(expected_prefix: &str) -> String {
   }}
   const isDictate = (b) => {{
     const label = norm((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
-    return /dictat|microphone|voice|speech/.test(label) || b.getAttribute('aria-pressed') !== null;
+    return /dictat|microphone|voice|speech|\bmicro\b|voix/.test(label) || b.getAttribute('aria-pressed') !== null;
   }};
   const sendSelectors = [
     'button[aria-label*="Send" i]',
+    'button[aria-label*="Envoyer" i]',
     'button[data-testid="send-button"]',
     'button.send-button',
     'button[type="submit"]'
@@ -628,6 +1080,27 @@ fn js_submit_composer_script(expected_prefix: &str) -> String {
   return {{ ok: true, method: 'need_enter', textConfirmed: true }};
 }})()"#
     )
+}
+
+async fn wait_for_composer_ready(
+    cdp: &mut CdpClient,
+    session_id: &str,
+    max_wait: Duration,
+    step_timeout: Duration,
+) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < max_wait {
+        if let Ok(val) = cdp
+            .eval_json(session_id, js_composer_ready_script(), step_timeout.min(Duration::from_secs(2)))
+            .await
+        {
+            if val.get("ready").and_then(|v| v.as_bool()) == Some(true) {
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    false
 }
 
 async fn send_prompt_to_tab(
@@ -653,7 +1126,7 @@ async fn send_prompt_to_tab(
         timeout,
     )
     .await?;
-    tokio::time::sleep(Duration::from_millis(180)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     let sub = cdp
         .eval_json(session_id, &js_submit_composer_script(prompt), timeout)
@@ -698,9 +1171,319 @@ async fn send_prompt_to_tab(
     Ok(sub)
 }
 
+async fn poll_new_tab_after_open(
+    cdp: &mut CdpClient,
+    ep: &CdpEndpoint,
+    before_ids: &HashSet<String>,
+    parent_ctx: &str,
+    max_wait: Duration,
+    step_timeout: Duration,
+) -> Option<CdpTab> {
+    let start = Instant::now();
+    while start.elapsed() < max_wait {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Ok(after_tabs) = list_page_tabs(cdp, ep, step_timeout.min(Duration::from_secs(2))).await {
+            let added: Vec<CdpTab> = after_tabs
+                .into_iter()
+                .filter(|t| !before_ids.contains(&t.target_id))
+                .collect();
+            if added.is_empty() {
+                continue;
+            }
+            if !parent_ctx.is_empty() {
+                if let Some(matched) = added.iter().find(|t| t.browser_context_id == parent_ctx) {
+                    return Some(matched.clone());
+                }
+            }
+            return added.into_iter().next();
+        }
+    }
+    None
+}
+
+/// Opens a new tab inside the parent tab's EXACT Chromium profile & window.
+/// Uses an in-page background Ctrl/Cmd+Click on `<a target="_blank" rel="noopener noreferrer">`
+/// with `userGesture: true` because Chromium's `Target.createTarget` opens in the default profile
+/// and rejects existing user-profile `browserContextId`s. Verifies `browserContextId` strictly
+/// after creation and closes any stray tab immediately if a mismatch ever occurs.
+async fn spawn_tab_in_parent_profile(
+    cdp: &mut CdpClient,
+    ep: &CdpEndpoint,
+    parent_tab: Option<&CdpTab>,
+    new_url: &str,
+    step_timeout: Duration,
+) -> Result<(String, String, String)> {
+    let before_tabs = list_page_tabs(cdp, ep, step_timeout).await?;
+    let before_ids: HashSet<String> = before_tabs.iter().map(|t| t.target_id.clone()).collect();
+    let parent_ctx = parent_tab
+        .map(|t| t.browser_context_id.as_str())
+        .unwrap_or("");
+
+    if let Some(parent) = parent_tab {
+        if let Ok(parent_sid) = attach_tab(cdp, &parent.target_id, step_timeout).await {
+            // Attempt 1: background Ctrl/Cmd+Click inside the parent tab (keeps parent visible & same profile/window).
+            let expr_bg = js_open_sibling_tab_script(new_url, true);
+            let _ = cdp
+                .send_cmd(
+                    Some(&parent_sid),
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expr_bg,
+                        "returnByValue": true,
+                        "userGesture": true
+                    }),
+                    step_timeout,
+                )
+                .await;
+            if let Some(child) = poll_new_tab_after_open(
+                cdp,
+                ep,
+                &before_ids,
+                parent_ctx,
+                Duration::from_millis(1800),
+                step_timeout,
+            )
+            .await
+            {
+                if let Err(err) = verify_spawned_profile(parent_ctx, &child.browser_context_id) {
+                    let _ = cdp
+                        .send_cmd(
+                            None,
+                            "Target.closeTarget",
+                            json!({ "targetId": child.target_id }),
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                    return Err(err);
+                }
+                return Ok((
+                    child.target_id,
+                    child.browser_context_id,
+                    "parent_anchor_background".to_string(),
+                ));
+            }
+
+            // Attempt 2: plain anchor click inside the parent tab, then re-activate parent tab.
+            let expr_fg = js_open_sibling_tab_script(new_url, false);
+            let _ = cdp
+                .send_cmd(
+                    Some(&parent_sid),
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expr_fg,
+                        "returnByValue": true,
+                        "userGesture": true
+                    }),
+                    step_timeout,
+                )
+                .await;
+            if let Some(child) = poll_new_tab_after_open(
+                cdp,
+                ep,
+                &before_ids,
+                parent_ctx,
+                Duration::from_millis(1500),
+                step_timeout,
+            )
+            .await
+            {
+                let _ = cdp
+                    .send_cmd(
+                        None,
+                        "Target.activateTarget",
+                        json!({ "targetId": parent.target_id }),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+                if let Err(err) = verify_spawned_profile(parent_ctx, &child.browser_context_id) {
+                    let _ = cdp
+                        .send_cmd(
+                            None,
+                            "Target.closeTarget",
+                            json!({ "targetId": child.target_id }),
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                    return Err(err);
+                }
+                return Ok((
+                    child.target_id,
+                    child.browser_context_id,
+                    "parent_anchor_click".to_string(),
+                ));
+            }
+        }
+    } else {
+        // No parent tab: refuse to guess when multiple distinct Chrome profiles are open.
+        let distinct_ctxs: HashSet<&str> = before_tabs
+            .iter()
+            .map(|t| t.browser_context_id.as_str())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if distinct_ctxs.len() > 1 {
+            bail!(
+                "Cannot determine which Chrome profile to open the child chat in ({} distinct Chrome profiles are open). Call web_agent_sessions(action='detect_surface') first and pass parent_target_id (or browser_context_id).",
+                distinct_ctxs.len()
+            );
+        }
+    }
+
+    // Attempt 3: Target.createTarget fallback (with strict profile verification when parent_ctx is known).
+    let created = if !parent_ctx.is_empty() {
+        match cdp
+            .send_cmd(
+                None,
+                "Target.createTarget",
+                json!({ "url": new_url, "browserContextId": parent_ctx, "background": true }),
+                step_timeout,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                cdp.send_cmd(
+                    None,
+                    "Target.createTarget",
+                    json!({ "url": new_url, "background": true }),
+                    step_timeout,
+                )
+                .await?
+            }
+        }
+    } else {
+        cdp.send_cmd(
+            None,
+            "Target.createTarget",
+            json!({ "url": new_url, "background": true }),
+            step_timeout,
+        )
+        .await?
+    };
+
+    let new_tid = created
+        .get("targetId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if new_tid.is_empty() {
+        bail!("Target.createTarget returned an empty targetId");
+    }
+
+    let mut actual_ctx = String::new();
+    if let Ok(after_tabs) = list_page_tabs(cdp, ep, step_timeout.min(Duration::from_secs(3))).await {
+        if let Some(found) = after_tabs.iter().find(|t| t.target_id == new_tid) {
+            actual_ctx = found.browser_context_id.clone();
+        }
+    }
+    if let Err(err) = verify_spawned_profile(parent_ctx, &actual_ctx) {
+        let _ = cdp
+            .send_cmd(
+                None,
+                "Target.closeTarget",
+                json!({ "targetId": new_tid }),
+                Duration::from_secs(2),
+            )
+            .await;
+        return Err(err);
+    }
+
+    Ok((new_tid, actual_ctx, "cdp_create_target".to_string()))
+}
+
+struct ConnectedBrowser {
+    ep: CdpEndpoint,
+    cdp: CdpClient,
+    tabs: Vec<CdpTab>,
+}
+
+async fn connect_all_endpoints(
+    endpoints: &[CdpEndpoint],
+    step_timeout: Duration,
+) -> Result<Vec<ConnectedBrowser>> {
+    let mut connected = Vec::new();
+    let mut last_err: Option<anyhow::Error> = None;
+    for ep in endpoints {
+        match CdpClient::connect_for_endpoint(ep).await {
+            Ok(mut c) => match list_page_tabs(&mut c, ep, step_timeout).await {
+                Ok(tabs) => connected.push(ConnectedBrowser {
+                    ep: ep.clone(),
+                    cdp: c,
+                    tabs,
+                }),
+                Err(e) => {
+                    c.close().await;
+                    last_err = Some(e);
+                }
+            },
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    if connected.is_empty() {
+        return Err(last_err
+            .unwrap_or_else(|| anyhow!("Failed to connect to any Chromium CDP endpoint.")));
+    }
+    Ok(connected)
+}
+
+async fn close_all_browsers(mut browsers: Vec<ConnectedBrowser>) {
+    for b in browsers.drain(..) {
+        b.cdp.close().await;
+    }
+}
+
+async fn probe_web_tabs(
+    browsers: &mut [ConnectedBrowser],
+    ctx: &WebSessionContext,
+    spawned_ids: &HashSet<String>,
+    step_timeout: Duration,
+    do_dom_probe: bool,
+) {
+    let mut needles = Vec::new();
+    if !ctx.project_slug.is_empty() {
+        needles.push(ctx.project_slug.clone());
+    }
+    if !ctx.project_name.is_empty() && ctx.project_name != ctx.project_slug {
+        needles.push(ctx.project_name.clone());
+    }
+
+    let mut probed_count = 0usize;
+    let probe_timeout = step_timeout.min(Duration::from_secs(2));
+    for b in browsers.iter_mut() {
+        for tab in b.tabs.iter_mut() {
+            let is_child = spawned_ids.contains(&tab.target_id);
+            if do_dom_probe && probed_count < 12 {
+                if let Some(surf) = tab.surface {
+                    probed_count += 1;
+                    if let Ok(sid) = attach_tab(&mut b.cdp, &tab.target_id, probe_timeout).await {
+                        if let Ok(val) = b
+                            .cdp
+                            .eval_json(&sid, &js_caller_probe_script(surf, &needles), probe_timeout)
+                            .await
+                        {
+                            if let Some(acct) = val.get("accountLabel").and_then(|v| v.as_str()) {
+                                tab.account_label = acct.to_string();
+                            }
+                            tab.streaming = val.get("streaming").and_then(|v| v.as_bool());
+                            tab.visible = val.get("visible").and_then(|v| v.as_bool());
+                            tab.has_focus = val.get("hasFocus").and_then(|v| v.as_bool());
+                            tab.mentions_project = val
+                                .get("mentionsProject")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                        }
+                    }
+                }
+            }
+            tab.match_score = score_parent_tab_candidate(tab, ctx, is_child);
+        }
+    }
+}
+
 pub async fn execute_web_agent_sessions(
     args: &Value,
-    caller_session_id: &str,
+    ctx: &WebSessionContext,
     budget: Duration,
 ) -> Result<String> {
     let action = args
@@ -716,9 +1499,31 @@ pub async fn execute_web_agent_sessions(
         .and_then(|v| v.as_u64())
         .and_then(|p| u16::try_from(p).ok())
         .filter(|&p| p > 0);
-    let target_id = args.get("target_id").and_then(|v| v.as_str()).map(str::trim);
-    let url_contains = args.get("url_contains").and_then(|v| v.as_str()).map(str::trim);
-    let title = args.get("title").and_then(|v| v.as_str()).map(str::trim);
+    let target_id = args
+        .get("target_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let parent_target_id = args
+        .get("parent_target_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let browser_context_id = args
+        .get("browser_context_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let url_contains = args
+        .get("url_contains")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title = args
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let surface_arg = args
         .get("surface")
         .and_then(|v| v.as_str())
@@ -736,362 +1541,593 @@ pub async fn execute_web_agent_sessions(
     let step_timeout = budget.min(Duration::from_secs(8)).max(Duration::from_secs(2));
 
     let endpoints = resolve_cdp_endpoints(cdp_port).await?;
-    let mut picked: Option<(CdpEndpoint, CdpClient, Vec<CdpTab>)> = None;
-    let mut last_conn_err: Option<anyhow::Error> = None;
-    for candidate in &endpoints {
-        match CdpClient::connect_for_endpoint(candidate).await {
-            Ok(mut c) => match list_page_tabs(&mut c, step_timeout).await {
-                Ok(t) => {
-                    let matches_target = target_id
-                        .filter(|s| !s.is_empty())
-                        .map(|tid| t.iter().any(|tab| tab.target_id == tid))
-                        .unwrap_or(false);
-                    let has_matching_tab = matches_target
-                        || find_target_tab(&t, target_id, url_contains, title, surface_arg).is_ok();
-                    if has_matching_tab || endpoints.len() == 1 {
-                        picked = Some((candidate.clone(), c, t));
-                        break;
-                    }
-                    if picked.is_none() {
-                        picked = Some((candidate.clone(), c, t));
-                    } else {
-                        c.close().await;
-                    }
-                }
-                Err(e) => {
-                    c.close().await;
-                    last_conn_err = Some(e);
-                }
-            },
-            Err(e) => {
-                last_conn_err = Some(e);
-            }
+    let mut browsers = connect_all_endpoints(&endpoints, step_timeout).await?;
+
+    let all_open_ids: HashSet<String> = browsers
+        .iter()
+        .flat_map(|b| b.tabs.iter().map(|t| t.target_id.clone()))
+        .collect();
+    registry().lock().unwrap().prune_closed(&all_open_ids);
+    let spawned_ids = registry().lock().unwrap().id_set();
+
+    let need_dom_probe = matches!(action.as_str(), "detect_surface" | "list")
+        || (action == "spawn" && parent_target_id.is_none() && target_id.is_none())
+        || (target_id.is_none() && matches!(action.as_str(), "configure" | "send" | "status" | "read"));
+
+    probe_web_tabs(&mut browsers, ctx, &spawned_ids, step_timeout, need_dom_probe).await;
+
+    // Flatten tabs with index back to owning browser
+    let mut flat_tabs: Vec<CdpTab> = Vec::new();
+    let mut tab_owner: Vec<usize> = Vec::new();
+    for (b_idx, b) in browsers.iter().enumerate() {
+        for t in &b.tabs {
+            flat_tabs.push(t.clone());
+            tab_owner.push(b_idx);
         }
     }
-    let (ep, mut cdp, tabs) = picked.ok_or_else(|| {
-        last_conn_err.unwrap_or_else(|| anyhow!("Failed to connect to any Chromium CDP endpoint."))
-    })?;
-    let ep = &ep;
-
-    let open_ids: Vec<String> = tabs.iter().map(|t| t.target_id.clone()).collect();
-    registry().lock().unwrap().prune_closed(&open_ids);
 
     let action_res: Result<String> = async {
-    match action.as_str() {
-        "detect_surface" | "list" => {
-            let web_tabs: Vec<Value> = tabs
-                .iter()
-                .filter(|t| t.surface.is_some())
-                .map(|t| {
-                    let acct = extract_google_account_prefix(&t.url);
-                    json!({
-                        "targetId": t.target_id,
-                        "surface": t.surface.map(|s| s.as_str()).unwrap_or(""),
-                        "accountPrefix": acct,
-                        "title": t.title,
-                        "url": t.url,
-                        "isSpawnedChild": registry().lock().unwrap().contains(&t.target_id),
-                    })
-                })
-                .collect();
-
-            let mut active_inspection = Value::Null;
-            if action == "detect_surface" {
-                if let Ok(tab) = find_target_tab(&tabs, target_id, url_contains, title, surface_arg) {
-                    if let Some(surf) = tab.surface {
-                        if let Ok(sid) = attach_tab(&mut cdp, &tab.target_id, step_timeout).await {
-                            if let Ok(info) = cdp
-                                .eval_json(&sid, &js_inspect_tab_script(surf, 280), step_timeout)
-                                .await
-                            {
-                                active_inspection = info;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let children: Vec<Value> = registry()
-                .lock()
-                .unwrap()
-                .list()
-                .into_iter()
-                .map(|c| {
-                    json!({
-                        "targetId": c.target_id,
-                        "surface": c.surface.as_str(),
-                        "role": c.role,
-                        "model": c.model,
-                        "effort": c.effort,
-                        "depth": c.depth,
-                        "cdpPort": c.cdp_port,
-                        "parentSession": c.parent_session,
-                        "url": c.url,
-                    })
-                })
-                .collect();
-
-            let out = json!({
-                "ok": true,
-                "action": action,
-                "browser": ep.browser,
-                "cdpPort": ep.port,
-                "webOrchestrationAvailable": !web_tabs.is_empty(),
-                "limits": {
-                    "maxConcurrentChildren": MAX_CONCURRENT_CHILDREN,
-                    "maxDepth": MAX_SPAWN_DEPTH,
-                    "defaultEffort": DEFAULT_EFFORT,
-                },
-                "activeTab": active_inspection,
-                "openWebAiTabs": web_tabs,
-                "spawnedChildren": children,
-            });
-            Ok(serde_json::to_string_pretty(&out)?)
-        }
-
-        "spawn" => {
-            let depth = args.get("parent_depth").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
-            registry().lock().unwrap().can_spawn(depth)?;
-
-            let parent_tab = find_target_tab(&tabs, target_id, url_contains, title, surface_arg).ok();
-            let surface = surface_arg
-                .or_else(|| parent_tab.and_then(|t| t.surface))
-                .unwrap_or(WebSurfaceKind::GeminiWeb);
-            let acct_prefix = args
-                .get("account_prefix")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| s.starts_with("/u/"))
-                .map(String::from)
-                .or_else(|| parent_tab.map(|t| extract_google_account_prefix(&t.url)))
-                .unwrap_or_default();
-
-            let new_url = build_new_chat_url(surface, &acct_prefix, model_arg);
-            let created = cdp
-                .send_cmd(None, "Target.createTarget", json!({ "url": new_url }), step_timeout)
-                .await?;
-            let new_tid = created
-                .get("targetId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if new_tid.is_empty() {
-                bail!("Target.createTarget returned an empty targetId");
-            }
-
-            let role = args
-                .get("role")
-                .and_then(|v| v.as_str())
-                .unwrap_or("worker")
-                .trim()
-                .to_string();
-
-            registry().lock().unwrap().register(SpawnedChild {
-                target_id: new_tid.clone(),
-                surface,
-                url: new_url.clone(),
-                model: model_arg.unwrap_or("").to_string(),
-                effort: effort_arg.clone(),
-                cdp_port: ep.port,
-                parent_session: caller_session_id.to_string(),
-                depth: depth + 1,
-                role: role.clone(),
-                created_at_ms: now_ms(),
-            });
-
-            let seed_prompt = args
-                .get("prompt")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            let mut config_result = Value::Null;
-            let mut send_result = Value::Null;
-            if model_arg.is_some() || seed_prompt.is_some() {
-                tokio::time::sleep(Duration::from_millis(1200)).await;
-                if let Ok(sid) = attach_tab(&mut cdp, &new_tid, step_timeout).await {
-                    if let Ok(cfg) = cdp
-                        .eval_json(
-                            &sid,
-                            &js_configure_tab_script(surface, model_arg, &effort_arg),
-                            step_timeout,
+        match action.as_str() {
+            "detect_surface" | "list" => {
+                let mut web_tabs: Vec<(i32, Value)> = flat_tabs
+                    .iter()
+                    .filter(|t| t.surface.is_some())
+                    .map(|t| {
+                        let acct = extract_google_account_prefix(&t.url);
+                        let is_child = spawned_ids.contains(&t.target_id);
+                        (
+                            t.match_score,
+                            json!({
+                                "targetId": t.target_id,
+                                "browserContextId": t.browser_context_id,
+                                "browser": t.browser,
+                                "cdpPort": t.cdp_port,
+                                "surface": t.surface.map(|s| s.as_str()).unwrap_or(""),
+                                "accountPrefix": acct,
+                                "accountLabel": t.account_label,
+                                "streaming": t.streaming,
+                                "mentionsProject": t.mentions_project,
+                                "matchScore": t.match_score,
+                                "title": t.title,
+                                "url": t.url,
+                                "isSpawnedChild": is_child,
+                            }),
                         )
-                        .await
-                    {
-                        config_result = cfg;
-                    }
-                    if let Some(p) = seed_prompt {
-                        match send_prompt_to_tab(&mut cdp, &sid, p, step_timeout).await {
-                            Ok(sr) => send_result = sr,
-                            Err(e) => {
-                                send_result = json!({
-                                    "ok": false,
-                                    "pending": true,
-                                    "note": format!("Tab opened in same Chrome profile; call web_agent_sessions(action='configure'/'send', target_id='{new_tid}') once page finishes loading ({e})")
-                                });
+                    })
+                    .collect();
+                web_tabs.sort_by(|a, b| b.0.cmp(&a.0));
+                let web_tabs_json: Vec<Value> = web_tabs.into_iter().map(|(_, v)| v).collect();
+
+                let recommended_idx = select_best_tab_index(
+                    &flat_tabs,
+                    parent_target_id.or(target_id),
+                    browser_context_id,
+                    url_contains,
+                    title,
+                    surface_arg,
+                    Some(&spawned_ids),
+                )
+                .ok()
+                .or_else(|| {
+                    select_best_tab_index(
+                        &flat_tabs,
+                        target_id,
+                        browser_context_id,
+                        url_contains,
+                        title,
+                        surface_arg,
+                        None,
+                    )
+                    .ok()
+                });
+
+                let mut active_inspection = Value::Null;
+                let mut rec_tid = String::new();
+                let mut rec_ctx = String::new();
+                let mut rec_port: u16 = browsers[0].ep.port;
+                let mut rec_browser = browsers[0].ep.browser.clone();
+
+                if let Some(idx) = recommended_idx {
+                    let tab = &flat_tabs[idx];
+                    let b_idx = tab_owner[idx];
+                    rec_tid = tab.target_id.clone();
+                    rec_ctx = tab.browser_context_id.clone();
+                    rec_port = tab.cdp_port;
+                    rec_browser = tab.browser.clone();
+                    if action == "detect_surface" {
+                        if let Some(surf) = tab.surface {
+                            if let Ok(sid) =
+                                attach_tab(&mut browsers[b_idx].cdp, &tab.target_id, step_timeout)
+                                    .await
+                            {
+                                if let Ok(info) = browsers[b_idx]
+                                    .cdp
+                                    .eval_json(
+                                        &sid,
+                                        &js_inspect_tab_script(surf, 280),
+                                        step_timeout,
+                                    )
+                                    .await
+                                {
+                                    active_inspection = info;
+                                }
                             }
                         }
                     }
                 }
+
+                let children: Vec<Value> = registry()
+                    .lock()
+                    .unwrap()
+                    .list()
+                    .into_iter()
+                    .map(|c| {
+                        json!({
+                            "targetId": c.target_id,
+                            "browserContextId": c.browser_context_id,
+                            "parentTargetId": c.parent_target_id,
+                            "surface": c.surface.as_str(),
+                            "role": c.role,
+                            "model": c.model,
+                            "effort": c.effort,
+                            "depth": c.depth,
+                            "cdpPort": c.cdp_port,
+                            "parentSession": c.parent_session,
+                            "url": c.url,
+                        })
+                    })
+                    .collect();
+
+                let scanned: Vec<Value> = browsers
+                    .iter()
+                    .map(|b| {
+                        json!({
+                            "browser": b.ep.browser,
+                            "cdpPort": b.ep.port,
+                            "pageCount": b.tabs.len(),
+                        })
+                    })
+                    .collect();
+
+                let out = json!({
+                    "ok": true,
+                    "action": action,
+                    "browser": rec_browser,
+                    "cdpPort": rec_port,
+                    "browsersScanned": scanned,
+                    "recommendedParentTargetId": rec_tid,
+                    "recommendedBrowserContextId": rec_ctx,
+                    "webOrchestrationAvailable": !web_tabs_json.is_empty(),
+                    "limits": {
+                        "maxConcurrentChildren": MAX_CONCURRENT_CHILDREN,
+                        "maxDepth": MAX_SPAWN_DEPTH,
+                        "defaultEffort": DEFAULT_EFFORT,
+                    },
+                    "workflowHint": "To spawn a parallel worker in YOUR exact Chrome profile & window: call action='spawn' with parent_target_id=recommendedParentTargetId, role='<label>', prompt='<self-contained task>'. Poll action='status', read with action='read', then action='close'.",
+                    "activeTab": active_inspection,
+                    "openWebAiTabs": web_tabs_json,
+                    "spawnedChildren": children,
+                });
+                Ok(serde_json::to_string_pretty(&out)?)
             }
 
-            let out = json!({
-                "ok": true,
-                "action": "spawn",
-                "targetId": new_tid,
-                "surface": surface.as_str(),
-                "url": new_url,
-                "accountPrefix": acct_prefix,
-                "role": role,
-                "requestedModel": model_arg.unwrap_or(""),
-                "requestedEffort": effort_arg,
-                "depth": depth + 1,
-                "cdpPort": ep.port,
-                "configure": config_result,
-                "send": send_result,
-            });
-            Ok(serde_json::to_string_pretty(&out)?)
-        }
+            "spawn" => {
+                let depth = args.get("parent_depth").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+                registry().lock().unwrap().can_spawn(depth)?;
 
-        "configure" => {
-            let tab = find_target_tab(&tabs, target_id, url_contains, title, surface_arg)?;
-            let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
-            let sid = attach_tab(&mut cdp, &tab.target_id, step_timeout).await?;
-            let res = cdp
-                .eval_json(
-                    &sid,
-                    &js_configure_tab_script(surf, model_arg, &effort_arg),
+                let parent_idx = select_best_tab_index(
+                    &flat_tabs,
+                    parent_target_id.or(target_id),
+                    browser_context_id,
+                    url_contains,
+                    title,
+                    surface_arg,
+                    if parent_target_id.is_some() || target_id.is_some() {
+                        None
+                    } else {
+                        Some(&spawned_ids)
+                    },
+                )
+                .ok();
+
+                let (b_idx, parent_tab_opt) = match parent_idx {
+                    Some(idx) => (tab_owner[idx], Some(flat_tabs[idx].clone())),
+                    None => (0usize, None),
+                };
+
+                let surface = surface_arg
+                    .or_else(|| parent_tab_opt.as_ref().and_then(|t| t.surface))
+                    .unwrap_or(WebSurfaceKind::GeminiWeb);
+                let acct_prefix = args
+                    .get("account_prefix")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("/u/"))
+                    .map(String::from)
+                    .or_else(|| {
+                        parent_tab_opt
+                            .as_ref()
+                            .map(|t| extract_google_account_prefix(&t.url))
+                    })
+                    .unwrap_or_default();
+
+                let new_url = build_new_chat_url(surface, &acct_prefix, model_arg);
+                let ep_clone = browsers[b_idx].ep.clone();
+                let (new_tid, child_ctx, spawn_method) = spawn_tab_in_parent_profile(
+                    &mut browsers[b_idx].cdp,
+                    &ep_clone,
+                    parent_tab_opt.as_ref(),
+                    &new_url,
                     step_timeout,
                 )
                 .await?;
-            let state = cdp
-                .eval_json(&sid, &js_inspect_tab_script(surf, 200), step_timeout)
-                .await?;
-            let observed_effort = state.get("effort").and_then(|v| v.as_str()).unwrap_or("");
-            let effort_ok = !require_max_effort
-                || observed_effort.is_empty()
-                || is_high_effort_label(observed_effort);
-            registry()
-                .lock()
-                .unwrap()
-                .update_config(&tab.target_id, model_arg, Some(&effort_arg));
-            let out = json!({
-                "ok": effort_ok,
-                "action": "configure",
-                "targetId": tab.target_id,
-                "surface": surf.as_str(),
-                "requestedModel": model_arg.unwrap_or(""),
-                "requestedEffort": effort_arg,
-                "effortGuardPassed": effort_ok,
-                "details": res,
-                "observed": state,
-            });
-            Ok(serde_json::to_string_pretty(&out)?)
-        }
 
-        "send" => {
-            let prompt = args
-                .get("prompt")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .context("Missing 'prompt' for action='send'")?;
-            let tab = find_target_tab(&tabs, target_id, url_contains, title, surface_arg)?;
-            let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
-            let sid = attach_tab(&mut cdp, &tab.target_id, step_timeout).await?;
+                let role = args
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("worker")
+                    .trim()
+                    .to_string();
+                let parent_tid_str = parent_tab_opt
+                    .as_ref()
+                    .map(|t| t.target_id.clone())
+                    .unwrap_or_default();
+                let parent_ctx_str = parent_tab_opt
+                    .as_ref()
+                    .map(|t| t.browser_context_id.clone())
+                    .unwrap_or_default();
+                let same_profile_verified = !parent_ctx_str.is_empty()
+                    && !child_ctx.is_empty()
+                    && parent_ctx_str == child_ctx;
 
-            if model_arg.is_some() || require_max_effort {
-                let _ = cdp
+                registry().lock().unwrap().register(SpawnedChild {
+                    target_id: new_tid.clone(),
+                    browser_context_id: child_ctx.clone(),
+                    surface,
+                    url: new_url.clone(),
+                    model: model_arg.unwrap_or("").to_string(),
+                    effort: effort_arg.clone(),
+                    cdp_port: ep_clone.port,
+                    parent_target_id: parent_tid_str.clone(),
+                    parent_session: ctx.session_id.clone(),
+                    depth: depth + 1,
+                    role: role.clone(),
+                    created_at_ms: now_ms(),
+                });
+
+                let seed_prompt = args
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let mut config_result = Value::Null;
+                let mut send_result = Value::Null;
+                let mut composer_ready = false;
+
+                if model_arg.is_some() || seed_prompt.is_some() {
+                    if let Ok(sid) =
+                        attach_tab(&mut browsers[b_idx].cdp, &new_tid, step_timeout).await
+                    {
+                        let wait_cap = budget.min(Duration::from_secs(6));
+                        composer_ready = wait_for_composer_ready(
+                            &mut browsers[b_idx].cdp,
+                            &sid,
+                            wait_cap,
+                            step_timeout,
+                        )
+                        .await;
+                        if composer_ready {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                        }
+                        if let Ok(cfg) = browsers[b_idx]
+                            .cdp
+                            .eval_json(
+                                &sid,
+                                &js_configure_tab_script(surface, model_arg, &effort_arg),
+                                step_timeout,
+                            )
+                            .await
+                        {
+                            config_result = cfg;
+                        }
+                        if let Some(p) = seed_prompt {
+                            let mut effort_blocked: Option<String> = None;
+                            if require_max_effort {
+                                if let Ok(st) = browsers[b_idx]
+                                    .cdp
+                                    .eval_json(&sid, &js_inspect_tab_script(surface, 120), step_timeout)
+                                    .await
+                                {
+                                    let eff = st.get("effort").and_then(|v| v.as_str()).unwrap_or("");
+                                    if !eff.is_empty()
+                                        && !is_junk_ui_token(eff)
+                                        && !is_high_effort_label(eff)
+                                    {
+                                        effort_blocked = Some(eff.to_string());
+                                    }
+                                }
+                            }
+                            if let Some(low_eff) = effort_blocked {
+                                send_result = json!({
+                                    "ok": false,
+                                    "effortGuardBlocked": true,
+                                    "observedEffort": low_eff,
+                                    "note": format!("Effort guard held prompt on '{new_tid}' because observed effort '{low_eff}' is below high/max. Call configure/send or pass require_max_effort=false.")
+                                });
+                            } else {
+                                match send_prompt_to_tab(
+                                    &mut browsers[b_idx].cdp,
+                                    &sid,
+                                    p,
+                                    step_timeout,
+                                )
+                                .await
+                                {
+                                    Ok(sr) => send_result = sr,
+                                    Err(e) => {
+                                        send_result = json!({
+                                            "ok": false,
+                                            "pending": true,
+                                            "note": format!("Tab opened in same Chrome profile; call web_agent_sessions(action='send', target_id='{new_tid}', prompt=...) once page finishes loading ({e})")
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let out = json!({
+                    "ok": true,
+                    "action": "spawn",
+                    "targetId": new_tid,
+                    "parentTargetId": parent_tid_str,
+                    "browserContextId": child_ctx,
+                    "sameProfileVerified": same_profile_verified,
+                    "spawnMethod": spawn_method,
+                    "browser": ep_clone.browser,
+                    "cdpPort": ep_clone.port,
+                    "surface": surface.as_str(),
+                    "url": new_url,
+                    "accountPrefix": acct_prefix,
+                    "accountLabel": parent_tab_opt.as_ref().map(|t| t.account_label.as_str()).unwrap_or(""),
+                    "role": role,
+                    "requestedModel": model_arg.unwrap_or(""),
+                    "requestedEffort": effort_arg,
+                    "composerReady": composer_ready,
+                    "depth": depth + 1,
+                    "configure": config_result,
+                    "send": send_result,
+                });
+                Ok(serde_json::to_string_pretty(&out)?)
+            }
+
+            "configure" => {
+                let idx = select_best_tab_index(
+                    &flat_tabs,
+                    target_id,
+                    browser_context_id,
+                    url_contains,
+                    title,
+                    surface_arg,
+                    None,
+                )?;
+                let tab = &flat_tabs[idx];
+                let b_idx = tab_owner[idx];
+                let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
+                let sid = attach_tab(&mut browsers[b_idx].cdp, &tab.target_id, step_timeout).await?;
+                let res = browsers[b_idx]
+                    .cdp
                     .eval_json(
                         &sid,
                         &js_configure_tab_script(surf, model_arg, &effort_arg),
                         step_timeout,
                     )
-                    .await;
-                if require_max_effort {
-                    let st = cdp
-                        .eval_json(&sid, &js_inspect_tab_script(surf, 120), step_timeout)
-                        .await?;
-                    let eff = st.get("effort").and_then(|v| v.as_str()).unwrap_or("");
-                    if !eff.is_empty() && !is_high_effort_label(eff) {
-                        bail!(
-                            "Effort guard refused send on target '{}': observed effort '{}' is below required high/max effort. Re-run configure or pass require_max_effort=false.",
-                            tab.target_id,
-                            eff
-                        );
+                    .await?;
+                let state = browsers[b_idx]
+                    .cdp
+                    .eval_json(&sid, &js_inspect_tab_script(surf, 200), step_timeout)
+                    .await?;
+                let observed_effort = state.get("effort").and_then(|v| v.as_str()).unwrap_or("");
+                let effort_ok = !require_max_effort
+                    || observed_effort.is_empty()
+                    || is_junk_ui_token(observed_effort)
+                    || is_high_effort_label(observed_effort);
+                registry()
+                    .lock()
+                    .unwrap()
+                    .update_config(&tab.target_id, model_arg, Some(&effort_arg));
+                let out = json!({
+                    "ok": effort_ok,
+                    "action": "configure",
+                    "targetId": tab.target_id,
+                    "browserContextId": tab.browser_context_id,
+                    "cdpPort": tab.cdp_port,
+                    "surface": surf.as_str(),
+                    "requestedModel": model_arg.unwrap_or(""),
+                    "requestedEffort": effort_arg,
+                    "effortGuardPassed": effort_ok,
+                    "details": res,
+                    "observed": state,
+                });
+                Ok(serde_json::to_string_pretty(&out)?)
+            }
+
+            "send" => {
+                let prompt = args
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("Missing 'prompt' for action='send'")?;
+                let idx = select_best_tab_index(
+                    &flat_tabs,
+                    target_id,
+                    browser_context_id,
+                    url_contains,
+                    title,
+                    surface_arg,
+                    None,
+                )?;
+                let tab = &flat_tabs[idx];
+                let b_idx = tab_owner[idx];
+                let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
+                let sid = attach_tab(&mut browsers[b_idx].cdp, &tab.target_id, step_timeout).await?;
+
+                let _ = wait_for_composer_ready(
+                    &mut browsers[b_idx].cdp,
+                    &sid,
+                    budget.min(Duration::from_secs(4)),
+                    step_timeout,
+                )
+                .await;
+
+                if model_arg.is_some() || require_max_effort {
+                    let _ = browsers[b_idx]
+                        .cdp
+                        .eval_json(
+                            &sid,
+                            &js_configure_tab_script(surf, model_arg, &effort_arg),
+                            step_timeout,
+                        )
+                        .await;
+                    if require_max_effort {
+                        let st = browsers[b_idx]
+                            .cdp
+                            .eval_json(&sid, &js_inspect_tab_script(surf, 120), step_timeout)
+                            .await?;
+                        let eff = st.get("effort").and_then(|v| v.as_str()).unwrap_or("");
+                        if !eff.is_empty() && !is_junk_ui_token(eff) && !is_high_effort_label(eff) {
+                            bail!(
+                                "Effort guard refused send on target '{}': observed effort '{}' is below required high/max effort. Re-run configure or pass require_max_effort=false.",
+                                tab.target_id,
+                                eff
+                            );
+                        }
                     }
                 }
+
+                let sent =
+                    send_prompt_to_tab(&mut browsers[b_idx].cdp, &sid, prompt, step_timeout).await?;
+                let out = json!({
+                    "ok": true,
+                    "action": "send",
+                    "targetId": tab.target_id,
+                    "browserContextId": tab.browser_context_id,
+                    "cdpPort": tab.cdp_port,
+                    "surface": surf.as_str(),
+                    "promptChars": prompt.chars().count(),
+                    "submit": sent,
+                });
+                Ok(serde_json::to_string_pretty(&out)?)
             }
 
-            let sent = send_prompt_to_tab(&mut cdp, &sid, prompt, step_timeout).await?;
-            let out = json!({
-                "ok": true,
-                "action": "send",
-                "targetId": tab.target_id,
-                "surface": surf.as_str(),
-                "promptChars": prompt.chars().count(),
-                "submit": sent,
-            });
-            Ok(serde_json::to_string_pretty(&out)?)
-        }
-
-        "status" | "read" => {
-            let tab = find_target_tab(&tabs, target_id, url_contains, title, surface_arg)?;
-            let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
-            let max_chars = args
-                .get("max_chars")
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(200, 64_000))
-                .unwrap_or(if action == "read" { 16_000 } else { 400 });
-            let sid = attach_tab(&mut cdp, &tab.target_id, step_timeout).await?;
-            let mut info = cdp
-                .eval_json(&sid, &js_inspect_tab_script(surf, max_chars), step_timeout)
-                .await?;
-            if let Some(obj) = info.as_object_mut() {
-                obj.insert("ok".into(), json!(true));
-                obj.insert("action".into(), json!(action));
-                obj.insert("targetId".into(), json!(tab.target_id));
+            "status" | "read" => {
+                let idx = select_best_tab_index(
+                    &flat_tabs,
+                    target_id,
+                    browser_context_id,
+                    url_contains,
+                    title,
+                    surface_arg,
+                    None,
+                )?;
+                let tab = &flat_tabs[idx];
+                let b_idx = tab_owner[idx];
+                let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
+                let max_chars = args
+                    .get("max_chars")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(200, 64_000))
+                    .unwrap_or(if action == "read" { 16_000 } else { 400 });
+                let sid = attach_tab(&mut browsers[b_idx].cdp, &tab.target_id, step_timeout).await?;
+                let mut info = browsers[b_idx]
+                    .cdp
+                    .eval_json(&sid, &js_inspect_tab_script(surf, max_chars), step_timeout)
+                    .await?;
+                if let Some(obj) = info.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("action".into(), json!(action));
+                    obj.insert("targetId".into(), json!(tab.target_id));
+                    obj.insert("browserContextId".into(), json!(tab.browser_context_id));
+                    obj.insert("cdpPort".into(), json!(tab.cdp_port));
+                }
+                Ok(serde_json::to_string_pretty(&info)?)
             }
-            Ok(serde_json::to_string_pretty(&info)?)
-        }
 
-        "close" => {
-            let tid = target_id
-                .filter(|s| !s.is_empty())
-                .context("Missing 'target_id' for action='close'")?;
-            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-            let tracked = registry().lock().unwrap().contains(tid);
-            if !tracked && !force {
-                bail!(
-                    "Refused to close untracked tab '{tid}' without force=true (only child tabs spawned by web_agent_sessions are closed by default)."
-                );
+            "close" => {
+                let tid = target_id.context("Missing 'target_id' for action='close'")?;
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                let tracked = registry().lock().unwrap().contains(tid);
+                if !tracked && !force {
+                    bail!(
+                        "Refused to close untracked tab '{tid}' without force=true (only child tabs spawned by web_agent_sessions are closed by default)."
+                    );
+                }
+                let idx = select_best_tab_index(
+                    &flat_tabs,
+                    Some(tid),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                let b_idx = tab_owner[idx];
+                let closed = browsers[b_idx]
+                    .cdp
+                    .send_cmd(None, "Target.closeTarget", json!({ "targetId": tid }), step_timeout)
+                    .await?;
+                registry().lock().unwrap().remove(tid);
+                let out = json!({
+                    "ok": true,
+                    "action": "close",
+                    "targetId": tid,
+                    "cdpPort": browsers[b_idx].ep.port,
+                    "result": closed,
+                });
+                Ok(serde_json::to_string_pretty(&out)?)
             }
-            let closed = cdp
-                .send_cmd(None, "Target.closeTarget", json!({ "targetId": tid }), step_timeout)
-                .await?;
-            registry().lock().unwrap().remove(tid);
-            let out = json!({
-                "ok": true,
-                "action": "close",
-                "targetId": tid,
-                "result": closed,
-            });
-            Ok(serde_json::to_string_pretty(&out)?)
-        }
 
-        other => bail!(
-            "Invalid web_agent_sessions action '{other}' (expected: detect_surface, list, spawn, configure, send, status, read, close)"
-        ),
-    }
+            other => bail!(
+                "Invalid web_agent_sessions action '{other}' (expected: detect_surface, list, spawn, configure, send, status, read, close)"
+            ),
+        }
     }
     .await;
-    cdp.close().await;
+
+    close_all_browsers(browsers).await;
     action_res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mk_tab(
+        target_id: &str,
+        browser_context_id: &str,
+        title: &str,
+        url: &str,
+        cdp_port: u16,
+    ) -> CdpTab {
+        CdpTab {
+            target_id: target_id.to_string(),
+            browser_context_id: browser_context_id.to_string(),
+            title: title.to_string(),
+            url: url.to_string(),
+            surface: detect_surface_kind(url),
+            cdp_port,
+            browser: "Chrome".to_string(),
+            account_label: String::new(),
+            streaming: None,
+            visible: None,
+            has_focus: None,
+            mentions_project: false,
+            match_score: 0,
+        }
+    }
 
     #[test]
     fn surface_detection_and_account_prefix_urls() {
@@ -1120,17 +2156,101 @@ mod tests {
     }
 
     #[test]
-    fn effort_normalization_and_max_guard() {
+    fn effort_normalization_junk_filter_and_max_guard() {
         assert_eq!(normalize_effort(None).unwrap(), "high");
         assert_eq!(normalize_effort(Some("max")).unwrap(), "max");
         assert_eq!(normalize_effort(Some("xhigh")).unwrap(), "xhigh");
         assert!(normalize_effort(Some("turbo")).is_err());
 
+        assert!(is_junk_ui_token("more_vert"));
+        assert!(is_junk_ui_token("\u{21bb}"));
+        assert!(!is_junk_ui_token("High"));
+
         assert!(is_high_effort_label("High"));
         assert!(is_high_effort_label("xhigh"));
+        assert!(is_high_effort_label("Neon High"));
         assert!(is_high_effort_label("Extended thinking on"));
+        assert!(!is_high_effort_label("more_vert"));
         assert!(!is_high_effort_label("low"));
         assert!(!is_high_effort_label("off"));
+    }
+
+    #[test]
+    fn verify_spawned_profile_blocks_cross_profile_tab() {
+        assert!(verify_spawned_profile("CTX_PROFILE_B", "CTX_PROFILE_B").is_ok());
+        assert!(verify_spawned_profile("", "CTX_PROFILE_A").is_ok());
+        assert!(verify_spawned_profile("CTX_PROFILE_B", "").is_ok());
+        let err = verify_spawned_profile("CTX_PROFILE_B", "CTX_PROFILE_A")
+            .expect_err("different Chrome browserContextId must be rejected");
+        assert!(err.to_string().contains("different browser profile"));
+    }
+
+    #[test]
+    fn parent_tab_scoring_prefers_caller_profile_over_unrelated_default_profile() {
+        let ctx = WebSessionContext {
+            session_id: "s1".into(),
+            session_title: "Fix web_agent_sessions profile".into(),
+            project_name: "rebound-mcp".into(),
+            project_slug: "easy-mcp".into(),
+            client_name: "Gemini Web".into(),
+        };
+        let mut wrong_profile_tab = mk_tab(
+            "TAB_OTHER_PROFILE",
+            "CTX_DEFAULT_PROFILE",
+            "UI V6.4 Lore Modes",
+            &format!("{HTTPS_SCHEME}://{GEMINI_HOST}/app/aaa"),
+            9224,
+        );
+        wrong_profile_tab.streaming = Some(false);
+        wrong_profile_tab.visible = Some(true);
+
+        let mut caller_profile_tab = mk_tab(
+            "TAB_CALLER_PROFILE",
+            "CTX_CALLER_PROFILE",
+            "Fix Chrome agent profile",
+            &format!("{HTTPS_SCHEME}://{GEMINI_HOST}/app/bbb"),
+            9224,
+        );
+        caller_profile_tab.streaming = Some(true);
+        caller_profile_tab.visible = Some(true);
+        caller_profile_tab.mentions_project = true;
+
+        let mut spawned_child_tab = mk_tab(
+            "TAB_CHILD",
+            "CTX_CALLER_PROFILE",
+            "Worker chat",
+            &format!("{HTTPS_SCHEME}://{GEMINI_HOST}/app/ccc"),
+            9224,
+        );
+        spawned_child_tab.streaming = Some(true);
+        spawned_child_tab.mentions_project = true;
+
+        let mut spawned = HashSet::new();
+        spawned.insert("TAB_CHILD".to_string());
+
+        wrong_profile_tab.match_score = score_parent_tab_candidate(&wrong_profile_tab, &ctx, false);
+        caller_profile_tab.match_score =
+            score_parent_tab_candidate(&caller_profile_tab, &ctx, false);
+        spawned_child_tab.match_score = score_parent_tab_candidate(&spawned_child_tab, &ctx, true);
+
+        let tabs = vec![wrong_profile_tab, caller_profile_tab, spawned_child_tab];
+        let picked = select_best_tab_index(&tabs, None, None, None, None, None, Some(&spawned))
+            .expect("should pick caller tab");
+        assert_eq!(tabs[picked].target_id, "TAB_CALLER_PROFILE");
+        assert_eq!(tabs[picked].browser_context_id, "CTX_CALLER_PROFILE");
+
+        // Explicit browser_context_id filter restricts selection to that profile.
+        let filtered = select_best_tab_index(
+            &tabs,
+            None,
+            Some("CTX_DEFAULT_PROFILE"),
+            None,
+            None,
+            None,
+            Some(&spawned),
+        )
+        .expect("should honor explicit browser_context_id");
+        assert_eq!(tabs[filtered].target_id, "TAB_OTHER_PROFILE");
     }
 
     #[test]
@@ -1143,11 +2263,13 @@ mod tests {
             assert!(reg.can_spawn(0).is_ok());
             reg.register(SpawnedChild {
                 target_id: format!("t-{i}"),
+                browser_context_id: "CTX_1".into(),
                 surface: WebSurfaceKind::GeminiWeb,
                 url: format!("{HTTPS_SCHEME}://{GEMINI_HOST}/app"),
                 model: "Pro".into(),
                 effort: "high".into(),
                 cdp_port: 9222,
+                parent_target_id: "parent-0".into(),
                 parent_session: "s0".into(),
                 depth: 1,
                 role: "worker".into(),
@@ -1157,5 +2279,253 @@ mod tests {
         assert!(reg.can_spawn(0).is_err());
         assert!(reg.remove("t-0").is_some());
         assert!(reg.can_spawn(0).is_ok());
+    }
+
+    #[tokio::test]
+    async fn spawn_in_parent_profile_preserves_context_and_aborts_on_mismatch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Spin up a local mock CDP WebSocket server simulating a two-profile Chrome instance:
+        // Profile A (default, CTX_A) and Profile B (caller, CTX_B).
+        async fn start_mock_cdp(force_wrong_ctx_on_create: bool) -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let wrong_mode = force_wrong_ctx_on_create;
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let _req = String::from_utf8_lossy(&buf[..n]);
+                        let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock-accept\r\n\r\n";
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let mut spawned_child: Option<(String, String, String)> = None;
+                        let mut closed_ids: Vec<String> = Vec::new();
+                        loop {
+                            let Some(frame) = read_ws_client_text(&mut stream).await else {
+                                break;
+                            };
+                            let Ok(v) = serde_json::from_str::<Value>(&frame) else {
+                                continue;
+                            };
+                            let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
+                            let reply = match method {
+                                "Target.getTargets" => {
+                                    let mut infos = vec![
+                                        json!({
+                                            "targetId": "T_PROF_A",
+                                            "type": "page",
+                                            "title": "Other profile tab",
+                                            "url": "https://gemini.google.com/app/other",
+                                            "browserContextId": "CTX_A"
+                                        }),
+                                        json!({
+                                            "targetId": "T_PROF_B",
+                                            "type": "page",
+                                            "title": "Caller profile tab",
+                                            "url": "https://gemini.google.com/u/2/app/caller",
+                                            "browserContextId": "CTX_B"
+                                        }),
+                                    ];
+                                    if let Some((ref tid, ref ctx_id, ref url)) = spawned_child {
+                                        if !closed_ids.contains(tid) {
+                                            infos.push(json!({
+                                                "targetId": tid,
+                                                "type": "page",
+                                                "title": "New Gemini Chat",
+                                                "url": url,
+                                                "browserContextId": ctx_id
+                                            }));
+                                        }
+                                    }
+                                    json!({ "id": id, "result": { "targetInfos": infos } })
+                                }
+                                "Target.attachToTarget" => {
+                                    json!({ "id": id, "result": { "sessionId": "SID_PARENT" } })
+                                }
+                                "Emulation.setFocusEmulationEnabled" | "Target.activateTarget" => {
+                                    json!({ "id": id, "result": {} })
+                                }
+                                "Runtime.evaluate" => {
+                                    let expr = v
+                                        .pointer("/params/expression")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("");
+                                    if expr.contains("createElement('a')") {
+                                        if !wrong_mode {
+                                            spawned_child = Some((
+                                                "T_CHILD_B".into(),
+                                                "CTX_B".into(),
+                                                "https://gemini.google.com/u/2/app".into(),
+                                            ));
+                                        }
+                                        json!({ "id": id, "result": { "result": { "value": { "ok": true } } } })
+                                    } else {
+                                        json!({ "id": id, "result": { "result": { "value": {} } } })
+                                    }
+                                }
+                                "Target.createTarget" => {
+                                    let req_ctx = v
+                                        .pointer("/params/browserContextId")
+                                        .and_then(|x| x.as_str());
+                                    if req_ctx.is_some() {
+                                        // Simulate real Chrome rejecting existing profile browserContextId
+                                        json!({
+                                            "id": id,
+                                            "error": { "code": -32602, "message": "Failed to find browser context" }
+                                        })
+                                    } else {
+                                        spawned_child = Some((
+                                            "T_STRAY_A".into(),
+                                            "CTX_A".into(),
+                                            "https://gemini.google.com/u/2/app".into(),
+                                        ));
+                                        json!({ "id": id, "result": { "targetId": "T_STRAY_A" } })
+                                    }
+                                }
+                                "Target.closeTarget" => {
+                                    if let Some(tid) =
+                                        v.pointer("/params/targetId").and_then(|x| x.as_str())
+                                    {
+                                        closed_ids.push(tid.to_string());
+                                    }
+                                    json!({ "id": id, "result": { "success": true } })
+                                }
+                                _ => json!({ "id": id, "result": {} }),
+                            };
+                            if write_ws_server_text(&mut stream, &reply.to_string())
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            port
+        }
+
+        async fn read_ws_client_text(stream: &mut tokio::net::TcpStream) -> Option<String> {
+            let mut hdr = [0u8; 2];
+            stream.read_exact(&mut hdr).await.ok()?;
+            let opcode = hdr[0] & 0x0f;
+            if opcode == 0x8 {
+                return None;
+            }
+            let masked = (hdr[1] & 0x80) != 0;
+            let mut len = (hdr[1] & 0x7f) as usize;
+            if len == 126 {
+                let mut b = [0u8; 2];
+                stream.read_exact(&mut b).await.ok()?;
+                len = u16::from_be_bytes(b) as usize;
+            } else if len == 127 {
+                let mut b = [0u8; 8];
+                stream.read_exact(&mut b).await.ok()?;
+                len = u64::from_be_bytes(b) as usize;
+            }
+            let mut mask = [0u8; 4];
+            if masked {
+                stream.read_exact(&mut mask).await.ok()?;
+            }
+            let mut payload = vec![0u8; len];
+            stream.read_exact(&mut payload).await.ok()?;
+            if masked {
+                for (i, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= mask[i % 4];
+                }
+            }
+            String::from_utf8(payload).ok()
+        }
+
+        async fn write_ws_server_text(
+            stream: &mut tokio::net::TcpStream,
+            text: &str,
+        ) -> std::io::Result<()> {
+            let bytes = text.as_bytes();
+            let mut frame = Vec::with_capacity(bytes.len() + 10);
+            frame.push(0x81);
+            if bytes.len() < 126 {
+                frame.push(bytes.len() as u8);
+            } else if bytes.len() <= 65535 {
+                frame.push(126);
+                frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            } else {
+                frame.push(127);
+                frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            }
+            frame.extend_from_slice(bytes);
+            stream.write_all(&frame).await
+        }
+
+        // Case 1: Parent anchor click opens child in the EXACT SAME profile (CTX_B)
+        let port_ok = start_mock_cdp(false).await;
+        let ep_ok = CdpEndpoint {
+            browser: "Chrome".into(),
+            port: port_ok,
+            ws_path: "/devtools/browser/test".into(),
+            source: "test".into(),
+            pid: None,
+            profiles: Vec::new(),
+            window_titles: Vec::new(),
+        };
+        let mut cdp_ok = CdpClient::connect_for_endpoint(&ep_ok).await.unwrap();
+        let parent = mk_tab(
+            "T_PROF_B",
+            "CTX_B",
+            "Caller profile tab",
+            "https://gemini.google.com/u/2/app/caller",
+            port_ok,
+        );
+        let (tid, ctx_id, method) = spawn_tab_in_parent_profile(
+            &mut cdp_ok,
+            &ep_ok,
+            Some(&parent),
+            "https://gemini.google.com/u/2/app",
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("spawn in same profile should succeed");
+        assert_eq!(tid, "T_CHILD_B");
+        assert_eq!(ctx_id, "CTX_B");
+        assert_eq!(method, "parent_anchor_background");
+        cdp_ok.close().await;
+
+        // Case 2: If anchor click fails and fallback Target.createTarget opens in wrong profile (CTX_A),
+        // the guard MUST abort and close the stray tab automatically.
+        let port_bad = start_mock_cdp(true).await;
+        let ep_bad = CdpEndpoint {
+            browser: "Chrome".into(),
+            port: port_bad,
+            ws_path: "/devtools/browser/test".into(),
+            source: "test".into(),
+            pid: None,
+            profiles: Vec::new(),
+            window_titles: Vec::new(),
+        };
+        let mut cdp_bad = CdpClient::connect_for_endpoint(&ep_bad).await.unwrap();
+        let err = spawn_tab_in_parent_profile(
+            &mut cdp_bad,
+            &ep_bad,
+            Some(&parent),
+            "https://gemini.google.com/u/2/app",
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("wrong-profile fallback must be rejected");
+        assert!(err.to_string().contains("different browser profile"));
+        // Verify the stray tab was closed on the server
+        let remaining = list_page_tabs(&mut cdp_bad, &ep_bad, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(
+            !remaining.iter().any(|t| t.target_id == "T_STRAY_A"),
+            "stray tab in wrong profile must be closed automatically"
+        );
+        cdp_bad.close().await;
     }
 }

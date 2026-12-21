@@ -185,7 +185,11 @@ pub(super) fn extract_request_token<'a>(
     query: &'a HashMap<String, String>,
     allow_query: bool,
 ) -> &'a str {
-    if let Some(v) = headers.get("x-token").and_then(|v| v.to_str().ok()) {
+    if let Some(v) = headers
+        .get("x-token")
+        .or_else(|| headers.get("x-easy-mcp-token"))
+        .and_then(|v| v.to_str().ok())
+    {
         if !v.is_empty() {
             return v;
         }

@@ -1119,7 +1119,8 @@
       lines.push(
         '',
         '## Multi-agent delegation (browser rights active)',
-        `Because you have browser interaction rights, you can invoke and coordinate other AI agents in parallel using ${invokeTools.join(' or ')} (delegate subtasks, independent reviews, or cross-model checks, collect replies, and close worker tabs when done).`
+        `Because you have browser interaction rights, you can invoke and coordinate other AI agents in parallel using ${invokeTools.join(' or ')} (delegate subtasks, independent reviews, or cross-model checks, collect replies, and close worker tabs when done).`,
+        'When using web_agent_sessions: ALWAYS start with action="detect_surface" to get your recommendedParentTargetId (same Chrome profile/window), then call action="spawn" with parent_target_id + role + self-contained prompt (background tab in the exact same browserContextId, up to 3 concurrent workers at high/max effort), poll action="status", collect action="read", and clean up with action="close". Never use Playwright or external browser MCPs to open sibling AI chats (they launch a different profile). If parallel workers will edit the same Git repo, tell them to call manage_worktree(action="enter", name="<task>") first.'
       );
     }
     lines.push('', '## AI Studio self-control tools (dynamic runtime, bidirectional media & human-like UI)');
