@@ -1992,3 +1992,59 @@ async fn cdp_bridge_single_owner_raw_proxy_and_injection_verifier_self_heal() {
 
     mgr.disconnect();
 }
+
+#[test]
+fn cdp_prompt_spam_guards_and_approver_focus_activation_fix() {
+    // 1. Third-party automation browsers (bladebro, chercheur-chrome, headless, playwright) must be excluded
+    assert!(crate::platform::is_third_party_automation_chromium_args(&[
+        "chrome.exe".into(),
+        "--disable-extensions".into(),
+        "--user-data-dir=C:/Profiles/bladebro/claude\\profiles\\sess-13196".into(),
+    ]));
+    assert!(crate::platform::is_third_party_automation_chromium_args(&[
+        "chrome.exe".into(),
+        "--user-data-dir=C:/Profiles/chercheur-chrome".into(),
+        "--remote-debugging-port=9225".into(),
+    ]));
+    assert!(crate::platform::is_third_party_automation_chromium_args(&[
+        "chrome.exe".into(),
+        "--headless=new".into(),
+    ]));
+    // User's own Chrome/Brave & rebound-mcp's dedicated aistudio-browser are NEVER excluded
+    assert!(!crate::platform::is_third_party_automation_chromium_args(&[
+        "chrome.exe".into(),
+    ]));
+    assert!(!crate::platform::is_third_party_automation_chromium_args(&[
+        "chrome.exe".into(),
+        "--user-data-dir=C:\\Profiles\\Demo\\AppData\\Local\\Google\\Chrome\\User Data".into(),
+    ]));
+    assert!(!crate::platform::is_third_party_automation_chromium_args(&[
+        "chrome.exe".into(),
+        "--user-data-dir=C:\\Profiles\\Demo\\easy-mcp\\aistudio-browser".into(),
+    ]));
+
+    // 2. Strict single-owner rule: never open a direct prompted DevToolsActivePort WS when UI is live & unconnected
+    assert!(should_refuse_direct_prompted_cdp_when_ui_live("DevToolsActivePort", true, false));
+    assert!(!should_refuse_direct_prompted_cdp_when_ui_live("DevToolsActivePort", true, true));
+    assert!(!should_refuse_direct_prompted_cdp_when_ui_live("DevToolsActivePort", false, false));
+    assert!(!should_refuse_direct_prompted_cdp_when_ui_live("http:9225", true, false));
+
+    // 3. Prompted watcher failure circuit-breaks for 24h (no 12s/30s infinite modal loop)
+    assert!(is_cdp_handshake_rejection(
+        "Timed out waiting for Chrome/Edge/Brave to approve remote debugging or attach to AI Studio."
+    ));
+    assert_eq!(watcher_failure_backoff_secs("DevToolsActivePort", "timeout"), 86_400);
+    assert!(watcher_failure_backoff_secs("http:9225", "connection refused") < 600);
+
+    // 4. Windows CDP approver uses SwitchToThisWindow + IsIconic/ShowWindow + AttachThreadInput + 560ms activation delay,
+    //    and restores previous foreground window ONLY on dismissal/finally (never inside retry loop).
+    let s = build_windows_cdp_approver_script_for_pid("Chrome", Some(23124));
+    assert!(s.contains("SwitchToThisWindow"));
+    assert!(s.contains("IsIconic"));
+    assert!(s.contains("ShowWindow"));
+    assert!(s.contains("AttachThreadInput"));
+    assert!(s.contains("Start-Sleep -Milliseconds 560"));
+    assert!(s.contains("Restore-PrevWindow"));
+    assert!(s.contains("finally{{Restore-PrevWindow;}}") || s.contains("finally{Restore-PrevWindow;}"));
+    assert!(!s.contains("Start-Sleep -Milliseconds 40; try{[void][ReboundCdpWin32]::SetForegroundWindow($prevFg)}"));
+}

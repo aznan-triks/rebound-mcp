@@ -2,7 +2,20 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.50.0';
+  const BRIDGE_VERSION = '3.50.1';
+  function compareBridgeSemver(a, b) {
+    const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
+    const pa = parse(a);
+    const pb = parse(b);
+    const len = Math.max(pa.length, pb.length, 3);
+    for (let i = 0; i < len; i++) {
+      const da = pa[i] || 0;
+      const db = pb[i] || 0;
+      if (da > db) return 1;
+      if (da < db) return -1;
+    }
+    return 0;
+  }
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -12,15 +25,25 @@
     if (existingOwner && document.getElementById('rebound-aistudio-host')) {
       // Direct CDP always takes precedence over the browser extension on the same tab to prevent duplicate execution.
       if (existingTransport === 'cdp' && transportKind !== 'cdp') return;
-      if (existingTransport === transportKind && existingVersion === BRIDGE_VERSION) return;
+      if (existingTransport === transportKind && existingVersion && compareBridgeSemver(existingVersion, BRIDGE_VERSION) >= 0) return;
     }
   }
   if (
     window.__reboundAiStudioBridgeLoaded &&
-    window.__reboundAiStudioBridgeVersion === BRIDGE_VERSION &&
-    window.__reboundAiStudioBridgeTransport === transportKind
+    window.__reboundAiStudioBridgeTransport === transportKind &&
+    window.__reboundAiStudioBridgeVersion &&
+    compareBridgeSemver(window.__reboundAiStudioBridgeVersion, BRIDGE_VERSION) >= 0
   ) {
     return;
+  }
+  let carryoverAiStudioState = null;
+  if (docRoot && docRoot.dataset && docRoot.dataset.reboundAcState) {
+    try {
+      const prev = JSON.parse(docRoot.dataset.reboundAcState);
+      if (prev && typeof prev === 'object' && prev.surface === 'ai_studio') {
+        carryoverAiStudioState = prev;
+      }
+    } catch { /* ignore */ }
   }
   if (typeof window.__reboundAiStudioBridgeUnmount === 'function') {
     try { window.__reboundAiStudioBridgeUnmount(); } catch { /* ignore */ }
@@ -80,8 +103,12 @@
     stateVersion: '',
   };
 
-  let tabMaxTurnsOverride = null;
-  let tabAutoModeOverride = '';
+  let tabMaxTurnsOverride = (carryoverAiStudioState && Number.isFinite(Number(carryoverAiStudioState.maxConsecutive)))
+    ? Math.max(0, Math.round(Number(carryoverAiStudioState.maxConsecutive)))
+    : null;
+  let tabAutoModeOverride = (carryoverAiStudioState && (carryoverAiStudioState.mode === 'full_auto' || carryoverAiStudioState.mode === 'manual' || carryoverAiStudioState.mode === 'read_auto'))
+    ? carryoverAiStudioState.mode
+    : '';
 
   function getEffectiveMode() {
     if (tabAutoModeOverride === 'full_auto' || tabAutoModeOverride === 'manual' || tabAutoModeOverride === 'read_auto') {

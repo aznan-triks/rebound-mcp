@@ -319,19 +319,25 @@ pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpo
                     }
                     // If an HTTP CDP /json/version endpoint responds on this port with a different
                     // ws_path, the DevToolsActivePort file is stale (another app now owns the port).
-                    // Note: chrome://inspect/#remote-debugging does not serve /json/version -> None -> valid.
-                    if let Some(live_ws_path) = probe_http_ws_path(&c, port).await {
+                    // If it responds with the SAME ws_path, this instance was launched with
+                    // `--remote-debugging-port` (no approval modal) -> classify as `http:<port>` so
+                    // we never spawn the UIA modal approver or treat it as prompted.
+                    // Note: chrome://inspect/#remote-debugging does not serve /json/version -> None -> prompted.
+                    let source = if let Some(live_ws_path) = probe_http_ws_path(&c, port).await {
                         if live_ws_path != ws_path {
                             return (idx, None);
                         }
-                    }
+                        format!("http:{port}")
+                    } else {
+                        "DevToolsActivePort".to_string()
+                    };
                     (
                         idx,
                         Some(CdpEndpoint {
                             browser: browser_name,
                             port,
                             ws_path,
-                            source: "DevToolsActivePort".to_string(),
+                            source,
                             pid,
                             profiles: Vec::new(),
                             window_titles: Vec::new(),

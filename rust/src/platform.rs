@@ -1114,6 +1114,86 @@ pub fn parse_user_data_dir_from_args(args: &[String]) -> Option<std::path::PathB
     None
 }
 
+/// Returns true when a Chromium process command line belongs to a third-party automation/test
+/// browser (e.g. headless, Playwright/Puppeteer, BladeBro, scratch temp profiles, or custom
+/// `--disable-extensions` profiles outside standard user profiles and rebound-mcp's own
+/// `aistudio-browser*` folders).
+pub fn is_third_party_automation_chromium_args(args: &[String]) -> bool {
+    let has_headless_or_test = args.iter().any(|a| {
+        let low = a.trim().to_ascii_lowercase();
+        low == "--headless"
+            || low.starts_with("--headless=")
+            || low == "--test-type"
+            || low.starts_with("--test-type=")
+            || low == "--enable-automation"
+    });
+    if has_headless_or_test {
+        return true;
+    }
+    let Some(dir) = parse_user_data_dir_from_args(args) else {
+        return false;
+    };
+    let norm = dir.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    if norm.contains("aistudio-browser") {
+        return false;
+    }
+    let is_standard_user_dir = norm.contains("/google/chrome/user data")
+        || norm.contains("/google/chrome beta/user data")
+        || norm.contains("/google/chrome sxs/user data")
+        || norm.contains("/bravesoftware/brave-browser/user data")
+        || norm.contains("/microsoft/edge/user data")
+        || norm.contains("/vivaldi/user data")
+        || norm.contains("/application support/google/chrome")
+        || norm.contains("/.config/google-chrome")
+        || norm.contains("/.config/bravesoftware/brave-browser");
+    if is_standard_user_dir {
+        return false;
+    }
+    let automation_dir_markers = [
+        "bladebro",
+        "playwright",
+        "puppeteer",
+        "selenium",
+        "chromedriver",
+        "chercheur-chrome",
+        "easymcp-",
+        "rebound-qa",
+        "/temp/",
+        "/tmp/",
+    ];
+    if automation_dir_markers.iter().any(|m| norm.contains(m)) {
+        return true;
+    }
+    args.iter()
+        .any(|a| a.trim().eq_ignore_ascii_case("--disable-extensions"))
+}
+
+/// Checks whether a running Chromium PID was launched as a third-party automation/test browser.
+pub fn is_third_party_automation_chromium_pid(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let mut cache = sys_cache().lock().unwrap();
+    let p = Pid::from_u32(pid);
+    cache.sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[p]),
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet),
+    );
+    let Some(proc_info) = cache.sys.process(p) else {
+        return false;
+    };
+    let args: Vec<String> = proc_info
+        .cmd()
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    if args.is_empty() {
+        return false;
+    }
+    is_third_party_automation_chromium_args(&args)
+}
+
 /// Discovers custom `--user-data-dir` directories of currently running Chromium main processes
 /// (enabling discovery of multiple simultaneous browser instances and custom profiles).
 pub fn discover_chromium_custom_user_data_dirs() -> Vec<(String, std::path::PathBuf)> {
@@ -1172,6 +1252,9 @@ pub fn discover_chromium_custom_user_data_dirs() -> Vec<(String, std::path::Path
                 .collect();
             // Skip renderer/gpu/utility child processes; main browser process owns DevToolsActivePort.
             if args.iter().any(|a| a.starts_with("--type=")) {
+                continue;
+            }
+            if is_third_party_automation_chromium_args(&args) {
                 continue;
             }
             if let Some(dir) = parse_user_data_dir_from_args(&args) {

@@ -13,7 +13,72 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.50.0';
+  const AUTOCONTINUE_VERSION = '3.50.1';
+
+  function compareSemver(a, b) {
+    const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
+    const pa = parse(a);
+    const pb = parse(b);
+    const len = Math.max(pa.length, pb.length, 3);
+    for (let i = 0; i < len; i++) {
+      const da = pa[i] || 0;
+      const db = pb[i] || 0;
+      if (da > db) return 1;
+      if (da < db) return -1;
+    }
+    return 0;
+  }
+
+  function shouldYieldAutoContinueMount(opts) {
+    const o = opts || {};
+    const hasCdp = Boolean(o.hasCdpBridge);
+    const existingOwner = String(o.existingOwner || '').trim();
+    const existingVer = String(o.existingVer || '').trim();
+    const existingHasCdp = Boolean(o.existingHasCdp);
+    const hostConnected = Boolean(o.hostConnected);
+    const curVer = String(o.currentVersion || AUTOCONTINUE_VERSION).trim();
+    if (existingOwner && hostConnected) {
+      // Never let a non-CDP extension instance displace an active CDP-backed instance.
+      if (!hasCdp && existingHasCdp) return true;
+      // Same transport class: yield whenever existing version is equal or newer.
+      if (hasCdp === existingHasCdp && existingVer && compareSemver(existingVer, curVer) >= 0) {
+        return true;
+      }
+    }
+    if (o.sameWorldMounted && !(hasCdp && !existingHasCdp)) {
+      const sameWorldVer = String(o.sameWorldVersion || '').trim();
+      if (sameWorldVer && compareSemver(sameWorldVer, curVer) >= 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function extractCarryoverAutoState(rawState, currentUrl) {
+    if (!rawState) return null;
+    let parsed = null;
+    if (typeof rawState === 'string') {
+      try { parsed = JSON.parse(rawState); } catch { return null; }
+    } else if (typeof rawState === 'object') {
+      parsed = rawState;
+    }
+    if (!parsed || typeof parsed !== 'object') return null;
+    const prevUrl = String(parsed.boundConversationUrl || '').trim();
+    if (prevUrl && currentUrl && !isSameConversationUrl(prevUrl, currentUrl)) {
+      return null;
+    }
+    return {
+      enabled: Boolean(parsed.enabled),
+      maxConsecutive: parsed.maxConsecutive !== undefined ? normalizeTurnCap(parsed.maxConsecutive, DEFAULT_CONFIG.maxConsecutive) : undefined,
+      autoAllow: typeof parsed.autoAllow === 'boolean' ? parsed.autoAllow : undefined,
+      continueMode: (parsed.continueMode === 'until_done' || parsed.continueMode === 'cues_only') ? parsed.continueMode : undefined,
+      promptPreset: typeof parsed.promptPreset === 'string' && parsed.promptPreset.trim() ? normalizePromptPreset(parsed.promptPreset) : undefined,
+      minDelaySec: Number.isFinite(Number(parsed.minDelaySec)) ? Math.max(0, Math.min(300, Math.round(Number(parsed.minDelaySec)))) : undefined,
+      consecutiveCount: Number.isFinite(Number(parsed.consecutiveCount)) ? Math.max(0, Math.round(Number(parsed.consecutiveCount))) : 0,
+      sessionWrapUpSent: Boolean(parsed.sessionWrapUpSent),
+      boundConversationUrl: prevUrl,
+    };
+  }
 
   function normalizeExternalAutoConfig(raw) {
     if (!raw || typeof raw !== 'object') return {};
@@ -239,6 +304,12 @@
       if (gemNew && p2.toLowerCase().startsWith(`${gemNew[1].toLowerCase()}/`)) {
         const rest = p2.slice(gemNew[1].length + 1);
         return Boolean(rest && !rest.includes('/'));
+      }
+      if (/^\/new$/i.test(p1) && /^\/chat\/[^/]+$/i.test(p2)) {
+        return true;
+      }
+      if ((!p1 || p1 === '/') && /^\/c\/[^/]+$/i.test(p2)) {
+        return true;
       }
       return false;
     } catch {
@@ -1377,7 +1448,17 @@
       });
     };
 
-    const stag = detectStagnation(text, hist.previousTexts);
+    const waitDirective = parseWaitDirective(text);
+    const asyncCueEarly = !waitDirective
+      ? detectAsyncProcessWaitCue(text, {
+          defaultSec: hist.asyncWaitDefaultSec,
+          maxSec: hist.maxAsyncWaitSec,
+          streak: hist.asyncWaitStreak,
+          backoffEnabled: hist.backoffEnabled,
+        })
+      : null;
+    const isWaitingTurn = Boolean(waitDirective || mcpBusyEscalated || asyncCueEarly);
+    const stag = isWaitingTurn ? { stagnated: false, reason: '' } : detectStagnation(text, hist.previousTexts);
     if (stag.stagnated) {
       return { state: 'stagnated', action: 'stop', reason: stag.reason };
     }
@@ -1393,7 +1474,6 @@
     const openChecklist = hasOpenChecklistItems(text);
     const explicitDone = hasExplicitCompletionCue(text);
     const continueMode = String(hist.continueMode || DEFAULT_CONFIG.continueMode).toLowerCase();
-    const waitDirective = parseWaitDirective(text);
     const attachDir = hist.autoAttach !== false && !hist.alreadyAttachedTurn ? parseAttachDirectives(text) : null;
     const extractDir = hist.autoExtract !== false && !hist.alreadyExtractedTurn ? parseExtractDirectives(text) : null;
     const queuedAttach = hist.autoAttach !== false && !hist.alreadyAttachedTurn
@@ -4602,22 +4682,25 @@
     const existingVer = docRoot && docRoot.dataset ? docRoot.dataset.reboundAcVersion : '';
     const existingOwner = docRoot && docRoot.dataset ? docRoot.dataset.reboundAcOwner : '';
     const existingHasCdp = docRoot && docRoot.dataset ? docRoot.dataset.reboundAcHasCdp === '1' : false;
-    const shouldUpgradeToCdp = hasCdpBridge && !existingHasCdp;
+    const hostConnected = Boolean(document.getElementById('rebound-autocontinue-host'));
     if (
-      existingOwner &&
-      existingVer === AUTOCONTINUE_VERSION &&
-      !shouldUpgradeToCdp &&
-      document.getElementById('rebound-autocontinue-host')
+      shouldYieldAutoContinueMount({
+        hasCdpBridge,
+        existingOwner,
+        existingVer,
+        existingHasCdp,
+        hostConnected,
+        sameWorldMounted: Boolean(window.__reboundAutoContinueMounted),
+        sameWorldVersion: window.__reboundAutoContinueVersion || '',
+        currentVersion: AUTOCONTINUE_VERSION,
+      })
     ) {
       return;
     }
-    if (
-      window.__reboundAutoContinueMounted &&
-      window.__reboundAutoContinueVersion === AUTOCONTINUE_VERSION &&
-      !shouldUpgradeToCdp
-    ) {
-      return;
-    }
+    const carryover = extractCarryoverAutoState(
+      docRoot && docRoot.dataset ? docRoot.dataset.reboundAcState : '',
+      typeof location !== 'undefined' ? location.href : ''
+    );
     if (typeof window.__reboundAutoContinueUnmount === 'function') {
       try { window.__reboundAutoContinueUnmount(); } catch { /* ignore */ }
     }
@@ -4677,6 +4760,7 @@
       customPrompt: '',
       consecutiveCount: 0,
       consecutiveRetries: 0,
+      consecutiveSubmitFails: 0,
       allowCount: 0,
       asyncWaitStreak: 0,
       status: 'off', // off | watching | generating | allowing | cooldown | waiting | sent | stopped | paused_manual_stop | done
@@ -5396,6 +5480,7 @@
         state.lastUserSubmittedText = submittedFinalText;
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
+        state.consecutiveSubmitFails = 0;
         state.allowCount = 0;
         state.asyncWaitStreak = 0;
         state.sessionWrapUpSent = false;
@@ -5440,6 +5525,7 @@
       if (want) {
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
+        state.consecutiveSubmitFails = 0;
         state.allowCount = 0;
         state.asyncWaitStreak = 0;
         state.mcpBusySince = 0;
@@ -6467,6 +6553,7 @@
           });
           const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
           if (sentOk) {
+            state.consecutiveSubmitFails = 0;
             state.lastSubmittedPrompt = basePrompt;
             state.composerDraftArmed = false;
             if (cleanText) {
@@ -6493,7 +6580,16 @@
               state.status = 'composer_attachment';
               state.statusReason = formatDraftReason(dNow) || 'Waiting: unsent attachment in composer';
             } else {
-              stopNow((sendRes && sendRes.reason) || 'Could not submit retry prompt', true);
+              state.consecutiveSubmitFails = Number(state.consecutiveSubmitFails || 0) + 1;
+              if (state.consecutiveSubmitFails < 3) {
+                state.consecutiveRetries = Math.max(0, state.consecutiveRetries - 1);
+                state.status = 'waiting';
+                state.statusReason = `Transient submit retry (${state.consecutiveSubmitFails}/2): ${(sendRes && sendRes.reason) || 'composer busy'}`;
+                addLog('retry', state.statusReason, true);
+                setTimeout(() => { if (state.enabled && !state.inFlight) evaluatePage().catch(() => {}); }, 2500);
+              } else {
+                stopNow((sendRes && sendRes.reason) || 'Could not submit retry prompt', true);
+              }
             }
           }
           return;
@@ -6574,6 +6670,7 @@
               return;
             }
             if (adapter.isGenerating(document)) {
+              state.consecutiveSubmitFails = 0;
               state.lastSubmittedPrompt = basePrompt;
               state.consecutiveCount = nextNum;
               state.lastActionAt = Date.now();
@@ -6582,9 +6679,18 @@
               state.statusReason = 'Model responding...';
               return;
             }
+            state.consecutiveSubmitFails = Number(state.consecutiveSubmitFails || 0) + 1;
+            if (state.consecutiveSubmitFails < 3) {
+              state.status = 'waiting';
+              state.statusReason = `Transient submit retry (${state.consecutiveSubmitFails}/2): ${(sendRes && sendRes.reason) || 'composer busy'}`;
+              addLog('retry', state.statusReason, true);
+              setTimeout(() => { if (state.enabled && !state.inFlight) evaluatePage().catch(() => {}); }, 2500);
+              return;
+            }
             stopNow((sendRes && sendRes.reason) || 'Could not submit continuation prompt', true);
             return;
           }
+          state.consecutiveSubmitFails = 0;
           state.lastSubmittedPrompt = basePrompt;
           state.composerDraftArmed = false;
           state.consecutiveCount = nextNum;
@@ -6801,6 +6907,7 @@
         }
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
+        state.consecutiveSubmitFails = 0;
         state.allowCount = 0;
         state.sessionWrapUpSent = false;
         state.sessionActivitySinceMs = Date.now();
@@ -7032,6 +7139,8 @@
         continueMode: String(state.continueMode || DEFAULT_CONFIG.continueMode),
         promptPreset: normalizePromptPreset(state.promptPreset),
         minDelaySec: Number(state.minDelaySec || 0),
+        sessionWrapUpSent: Boolean(state.sessionWrapUpSent),
+        boundConversationUrl: String(state.boundConversationUrl || ''),
         updatedAtMs: Date.now(),
       };
     }
@@ -7070,6 +7179,7 @@
       if (cfg.resetCounters) {
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
+        state.consecutiveSubmitFails = 0;
         state.allowCount = 0;
         state.asyncWaitStreak = 0;
       }
@@ -7897,6 +8007,7 @@
       bReset.addEventListener('click', () => {
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
+        state.consecutiveSubmitFails = 0;
         state.allowCount = 0;
         state.asyncWaitStreak = 0;
         state.sessionWrapUpSent = false;
@@ -8028,6 +8139,23 @@
     });
 
     snapshotCurrentTurns();
+    if (carryover) {
+      if (carryover.maxConsecutive !== undefined) state.maxConsecutive = carryover.maxConsecutive;
+      if (carryover.autoAllow !== undefined) state.autoAllow = carryover.autoAllow;
+      if (carryover.continueMode !== undefined) state.continueMode = carryover.continueMode;
+      if (carryover.promptPreset !== undefined) {
+        promptPresetExplicit = true;
+        state.promptPreset = carryover.promptPreset;
+      }
+      if (carryover.minDelaySec !== undefined) state.minDelaySec = carryover.minDelaySec;
+      if (carryover.enabled) {
+        setEnabled(true);
+        state.consecutiveCount = carryover.consecutiveCount || 0;
+        state.sessionWrapUpSent = Boolean(carryover.sessionWrapUpSent);
+        state.justEnabled = false;
+        addLog('info', 'Preserved Auto-Continue ON across bridge reload/upgrade', true);
+      }
+    }
     consumePendingExternalConfig(null);
     render();
     fetchGroundTruth().then(gt => { if (gt) render(); });
@@ -8229,6 +8357,9 @@
     mergeUserMessageWithContinuation,
     normalizeTurnCap,
     normalizeExternalAutoConfig,
+    compareSemver,
+    shouldYieldAutoContinueMount,
+    extractCarryoverAutoState,
     formatTurnCap,
     formatPillSummary,
     autoBoot,
