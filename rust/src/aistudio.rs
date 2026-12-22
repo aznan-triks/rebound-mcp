@@ -3617,9 +3617,19 @@ impl AiStudioManager {
                 if !prefs.persistent && prefs.auto_link_browsers.is_empty() {
                     break;
                 }
-                // Even when every wanted browser family already has one active slot, rescan every 3rd
-                // tick (~12s) so newly opened second instances (distinct PID/port) get attached too.
-                if mgr.all_wanted_browsers_have_active_slots(&prefs) && (tick_count % 3 != 0) {
+                // Throttle background discovery to every 3rd tick (~12s) once every wanted
+                // browser family has an active slot OR any prompted browser is in active backoff,
+                // avoiding unnecessary loopback TCP TimeWait churn every 4s.
+                let now_pre = Instant::now();
+                let has_backoff = mgr
+                    .failed_backoff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .any(|until| *until > now_pre);
+                if (mgr.all_wanted_browsers_have_active_slots(&prefs) || has_backoff)
+                    && (tick_count % 3 != 0)
+                {
                     continue;
                 }
                 let endpoints = discover_cdp_endpoints(None).await;
@@ -3747,7 +3757,6 @@ impl AiStudioManager {
         if !prefs.persistent && prefs.auto_link_browsers.is_empty() {
             return;
         }
-        self.ensure_auto_link_watcher();
         let mgr = self.clone();
         tokio::spawn(async move {
             let _ = mgr
@@ -3759,6 +3768,9 @@ impl AiStudioManager {
                     Some(prefs.auto_approve_cdp_prompt),
                 )
                 .await;
+            // Start the background watcher only AFTER the initial connect pass finishes so startup
+            // never races two browsers onto `cdp_approval_lock()` and starves the second ready timeout.
+            mgr.ensure_auto_link_watcher();
         });
     }
 
@@ -3832,6 +3844,8 @@ impl AiStudioManager {
                 continue;
             }
             let open_here = auto_open_tab && (!multi || idx == 0);
+            let ep_key = endpoint_identity_key(&ep);
+            let ep_source = ep.source.clone();
             match self
                 .attach_endpoint_slot(
                     ep,
@@ -3845,8 +3859,17 @@ impl AiStudioManager {
             {
                 Ok(_) => {
                     connected_any = true;
+                    self.failed_backoff
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&ep_key);
                 }
                 Err(e) => {
+                    let wait_secs = watcher_failure_backoff_secs(&ep_source, &e.to_string());
+                    self.failed_backoff
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(ep_key, Instant::now() + Duration::from_secs(wait_secs));
                     last_err = Some(e);
                 }
             }
@@ -4175,8 +4198,12 @@ impl AiStudioManager {
             done_for_task.notify_waiters();
         });
 
+        // Prompted DevToolsActivePort handshakes serialize on `cdp_approval_lock()` and run their
+        // own 24s per-browser handshake timeout inside `run_cdp_bridge_loop` (longer than the 20s
+        // Windows UIA approver deadline). Keep the outer ready_timeout generous (55s) so waiting
+        // behind another browser on the lock never kills the approver mid-modal.
         let ready_timeout = if ep.source == "DevToolsActivePort" {
-            Duration::from_secs(18)
+            Duration::from_secs(55)
         } else {
             Duration::from_secs(30)
         };
@@ -4233,7 +4260,11 @@ async fn run_cdp_bridge_loop(
         };
         let res = tokio::select! {
             _ = stop.cancelled() => Err(anyhow!("CDP bridge stopped while waiting for remote debugging approval.")),
-            res = connect_loopback_ws(ep.port, &ep.ws_path) => res,
+            res = tokio::time::timeout(Duration::from_secs(24), connect_loopback_ws(ep.port, &ep.ws_path)) => {
+                res.unwrap_or_else(|_| Err(anyhow!(
+                    "Timeout waiting for CDP WebSocket handshake (if your browser displayed a remote-debugging approval dialog, click Allow and retry)"
+                )))
+            }
         };
         if res.is_ok() && approver.is_some() {
             // Brief grace window so the approver finishes restoring the previous foreground window

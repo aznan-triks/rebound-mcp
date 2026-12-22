@@ -814,8 +814,9 @@ function killProc(p) {
         const betaCopyLabel = betaCopyBtn?.textContent?.trim() || '';
         const betaCopyTitle = betaCopyBtn?.title || '';
         const betaCopyUrl = betaCopyBtn?.dataset?.copyUrl || '';
+        const lenBeforeBetaCopy = copiedLog.length;
         betaCopyBtn?.click();
-        await wait(180);
+        for (let i = 0; i < 30 && copiedLog.length === lenBeforeBetaCopy; i++) await wait(50);
         const copiedBeta = copiedLog[copiedLog.length - 1] || '';
 
         // Copy all links button
@@ -990,7 +991,7 @@ function killProc(p) {
         const filterBtn = row?.querySelector('.session-row-filter');
         out.filterLabelSolo = Boolean(filterBtn) && (filterBtn.textContent || '').trim() === t('ui.session.filter_in_solo');
         filterBtn?.click();
-        await wait(250);
+        for (let i = 0; i < 30 && !(!vueMultiActive && instancePort === portB && Boolean(sessionFiltre)); i++) await wait(60);
         out.filterOpensSoloB = !vueMultiActive && instancePort === portB && Boolean(sessionFiltre);
       } finally {
         window.fetch = origFetch;
@@ -1006,7 +1007,7 @@ function killProc(p) {
       const ideCb = document.querySelector('#toggle-ide-mode');
       out.ideEnabledInMulti = Boolean(ideCb) && !ideCb.disabled;
       if (ideCb && !ideCb.disabled) { ideCb.checked = true; ideCb.dispatchEvent(new Event('change', { bubbles: true })); }
-      await wait(300);
+      for (let i = 0; i < 30 && !(!vueMultiActive && instancePort === portA && document.querySelector('#zone-studio')?.classList.contains('ide-actif')); i++) await wait(60);
       out.ideOpensSoloA = !vueMultiActive && instancePort === portA && document.querySelector('#zone-studio')?.classList.contains('ide-actif');
       if (ideCb && ideCb.checked) { ideCb.checked = false; ideCb.dispatchEvent(new Event('change', { bubbles: true })); }
       await wait(150);
@@ -1218,12 +1219,19 @@ function killProc(p) {
       inp.value = '37';
       inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
       inp.dispatchEvent(new Event('blur', { bubbles: true }));
-      await wait(260);
+      for (let i = 0; i < 25; i++) {
+        await wait(60);
+        if (await getStatusTurns() === 37) break;
+      }
       catBtns[0]?.click();
       await wait(140);
       catBtns[1]?.click();
-      await wait(320);
-      const reloadedInp = document.querySelector('#integrer-blocs input[data-role="max-turns-input"]');
+      let reloadedInp = null;
+      for (let i = 0; i < 30; i++) {
+        await wait(60);
+        reloadedInp = document.querySelector('#integrer-blocs input[data-role="max-turns-input"]');
+        if (reloadedInp && reloadedInp.value === '37') break;
+      }
       const persistedUi = reloadedInp ? reloadedInp.value : null;
 
       return {
@@ -1317,15 +1325,23 @@ function killProc(p) {
     const guideRes = await cdp.evalJson(`(async () => {
       document.querySelector('[data-onglet="reglages"]')?.click();
       await new Promise(r => setTimeout(r, 120));
+      const envGrid = document.querySelector('#guide-env-grid');
+      if (envGrid) {
+        const s = document.createElement('span');
+        s.id = 'qa-guide-env-sentinel';
+        envGrid.appendChild(s);
+      }
       document.querySelector('#btn-nav-guide')?.click();
       const modal = document.querySelector('#modal-guide');
-      const opDeadline = Date.now() + 900;
+      const opDeadline = Date.now() + 8000;
       let opacity = 0;
       while (Date.now() < opDeadline) {
         await new Promise(r => setTimeout(r, 40));
         opacity = modal ? Number(getComputedStyle(modal).opacity) : 0;
-        if (modal?.hidden === false && opacity >= 0.99) break;
+        const envReady = !document.querySelector('#qa-guide-env-sentinel');
+        if (modal?.hidden === false && opacity >= 0.99 && envReady) break;
       }
+      await new Promise(r => setTimeout(r, 40));
       const opened = modal?.hidden === false;
       document.querySelector('[data-guide-step="2"]')?.click();
       await new Promise(r => setTimeout(r, 120));
@@ -1364,7 +1380,7 @@ function killProc(p) {
       await new Promise(r => setTimeout(r, 100));
       const bothHiddenWhenNone = document.querySelector('#guide-cf-opts')?.hidden === true && document.querySelector('#guide-ts-opts')?.hidden === true;
       document.querySelector('[data-guide-step="3"]')?.click();
-      await new Promise(r => setTimeout(r, 120));
+      for (let i = 0; i < 20 && document.querySelector('[data-guide-page="3"]')?.hidden !== false; i++) await new Promise(r => setTimeout(r, 50));
       const step4Visible = document.querySelector('[data-guide-page="3"]')?.hidden === false;
       document.querySelector('#guide-fermer')?.click();
       await new Promise(r => setTimeout(r, 100));
@@ -1607,7 +1623,7 @@ function killProc(p) {
       await wait(150);
       const confirmShown = document.querySelector('#bandeau-confirm')?.hidden === false;
       document.querySelector('#btn-confirm-ok')?.click();
-      await wait(600);
+      for (let i = 0; i < 40 && (document.querySelector('#c-easy_tunnel')?.value || '') !== initialTun; i++) await wait(100);
       const afterRestoreTun = document.querySelector('#c-easy_tunnel')?.value || '';
 
       return {
@@ -2324,12 +2340,12 @@ function killProc(p) {
         await sleepMs(250);
         document.getElementById('sessions-save-title').value = 'QA Archive Check';
         document.getElementById('sessions-save-go').click();
-        await sleepMs(350);
+        for (let i = 0; i < 30 && (savedSessionsList.length === 0 || !document.querySelector('#sessions-archive-list .session-arch-item .principal')); i++) await sleepMs(100);
         const savedCount = savedSessionsList.length;
         const savedId = savedSessionsList[0]?.id || '';
         const loadBtn = document.querySelector('#sessions-archive-list .session-arch-item .principal');
         if (loadBtn) loadBtn.click();
-        await sleepMs(350);
+        for (let i = 0; i < 30 && document.getElementById('studio-timeline')?.dataset?.mode !== 'archive'; i++) await sleepMs(100);
         const inArchiveMode = document.getElementById('studio-timeline')?.dataset?.mode === 'archive';
         const archiveBadgeVisible = !document.getElementById('tl-archive-badge')?.hidden;
         const liveBtnTxtInArchive = (document.getElementById('tl-live')?.textContent || '').trim();
@@ -2506,9 +2522,10 @@ function killProc(p) {
       };
       dernierMcp = fakeMcp;
       // 1. Default threshold (5 min): 7 min idle must show alert banner + warn class on #live-statut
+      // Read synchronously right after render so live SSE/poll ticks cannot overwrite fakeMcp mid-assertion.
+      if (typeof arreterReflexion === 'function') arreterReflexion(false);
       evaluerAlertesBlocage(fakeMcp);
       majStatutLive(false, []);
-      await wait(60);
       const box = document.querySelector('#bandeau-bloque');
       const liveStatut = document.querySelector('#live-statut');
       const liveTxt = document.querySelector('#live-texte')?.textContent.trim() || '';
@@ -2517,11 +2534,11 @@ function killProc(p) {
       const liveHasWarn5m = Boolean(liveStatut && liveStatut.classList.contains('inactif-alerte'));
 
       // 2. Raise threshold to 10 min via UI input: alert must disappear and persist to localStorage
+      dernierMcp = fakeMcp;
       if (inp) {
         inp.value = '10';
         inp.dispatchEvent(new Event('change', { bubbles: true }));
       }
-      await wait(80);
       const saved10 = localStorage.getItem('agent_idle_alert_min');
       const bannerHidden10m = Boolean(box && box.hidden);
       const liveWarnCleared10m = Boolean(liveStatut && !liveStatut.classList.contains('inactif-alerte'));

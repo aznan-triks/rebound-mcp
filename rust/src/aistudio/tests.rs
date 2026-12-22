@@ -2036,9 +2036,17 @@ fn cdp_prompt_spam_guards_and_approver_focus_activation_fix() {
     assert_eq!(watcher_failure_backoff_secs("DevToolsActivePort", "timeout"), 86_400);
     assert!(watcher_failure_backoff_secs("http:9225", "connection refused") < 600);
 
-    // 4. Windows CDP approver uses SwitchToThisWindow + IsIconic/ShowWindow + AttachThreadInput + 560ms activation delay,
-    //    and restores previous foreground window ONLY on dismissal/finally (never inside retry loop).
+    // 4. Windows CDP approver uses background-first Invoke + real modal HWND PostClick + lazy Win32,
+    //    script-scoped prevFg/wasIconic restoration ONLY on dismissal/finally (never inside retry loop),
+    //    and focuses the real modal HWND ($dlgHwnd) instead of the disabled parent window.
     let s = build_windows_cdp_approver_script_for_pid("Chrome", Some(23124));
+    assert!(s.contains("Get-ModalHwnd"));
+    assert!(s.contains("PostClick-Button"));
+    assert!(s.contains("Ensure-Win32"));
+    assert!(s.contains("Focus-CdpWindow $dlgHwnd $wHwnd"));
+    assert!(s.contains("$script:prevFg"));
+    assert!(s.contains("$script:wasIconic"));
+    assert!(s.contains("AddSeconds(20)"));
     assert!(s.contains("SwitchToThisWindow"));
     assert!(s.contains("IsIconic"));
     assert!(s.contains("ShowWindow"));
