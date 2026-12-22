@@ -3,6 +3,28 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.50.3] - 2026-12-22 — Hardened Multi-Browser Session Isolation, Compact External Schemas & Workspace Health Summary
+
+### Fixed
+
+**Plain** :
+- **Zero accidental writes to user tabs or other browsers**: `send` and `configure` on `web_agent_sessions` target spawned child sessions by default, refusing untracked user tabs unless `force=true` is explicitly passed.
+- **No cross-browser parent guessing or focus pollution**: read/probe actions stop enabling focus emulation on every tab, scan Chrome and Brave fairly, ignore AI Studio *Stop sequences* buttons, and refuse ambiguous cross-browser spawns.
+
+**Technical** :
+- `rust/src/web_agent_sessions.rs`: added `verify_write_target_allowed` (tracked `SpawnedChild` ownership + `cdp_port`/`browserContextId` check on `send`/`configure`, `force=true` opt-in for untracked tabs) and `check_spawn_parent_ambiguity` (fail-closed cross-browser spawn guard requiring a unique `mentions_project` winner with margin >= 25 when `parent_target_id`/`browser`/`browser_context_id` are omitted); skipped `Emulation.setFocusEmulationEnabled(true)` on read-only probes in `attach_tab(..., emulate_focus)`; switched `probe_web_tabs` to round-robin across browsers (cap 24), expanded `mentionsProject` to first 2 + last 4 turns, and narrowed `isStopBtn` to exclude AI Studio *Stop sequences* buttons.
+- `rust/src/web_agent_sessions.rs`, `regressions.json`: added unit regression test `write_target_guard_and_cross_browser_spawn_disambiguation`.
+
+### Added
+
+**Plain** :
+- **Compact external MCP schemas**: `ext_search(include_schema=true)` trims verbose nested schema descriptions and metadata so large external servers no longer flood agent context.
+- **Workspace health & access summary**: `get_current_project` now reports shell, jail, auto-approve mode, task counts, session-approved grants, and pending UI approval requests in one call.
+
+**Technical** :
+- `rust/src/mcp_hub.rs`: added `compact_tool_schema` + `prune_schema_value` in `search_tools` when `include_schema=true` (adaptive char budget 2400 filtered / 480 wide / 1200 default while preserving types, `required`, enums, and property names) + unit test `compact_tool_schema_trims_verbose_descriptions_and_preserves_structure`.
+- `rust/src/tools.rs`, `rust/tests/mcp_security_git.rs`: extended `get_current_project` with `Workspace health:` and `Access:` summary lines, updated `web_agent_sessions` `force` description, and added E2E assertions.
+
 ## [3.50.2] - 2026-12-22 — Background-First Chrome Modal Auto-Approval & Startup Lock Fix
 
 ### Fixed
