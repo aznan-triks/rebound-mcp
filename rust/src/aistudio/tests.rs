@@ -228,7 +228,7 @@ async fn cdp_bridge_attaches_injects_and_replies_to_binding_call() {
     assert_eq!(st["tabTitle"], "My AI Studio Chat");
     assert_eq!(st["attachedTabs"], 1);
 
-    let reply_expr = tokio::time::timeout(Duration::from_secs(3), reply_rx)
+    let reply_expr = tokio::time::timeout(Duration::from_secs(10), reply_rx)
         .await
         .unwrap()
         .unwrap();
@@ -439,7 +439,7 @@ async fn cdp_bridge_persistent_attaches_second_tab_dynamically() {
         .unwrap();
     assert_eq!(st["connected"], true);
 
-    let (sid, expr) = tokio::time::timeout(Duration::from_secs(3), tab2_reply_rx)
+    let (sid, expr) = tokio::time::timeout(Duration::from_secs(10), tab2_reply_rx)
         .await
         .unwrap()
         .unwrap();

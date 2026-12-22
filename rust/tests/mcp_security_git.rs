@@ -724,6 +724,10 @@ async fn budget_find_files_subfolder_git_hooks_and_trust_mode() {
     // 3. Subfolder git & multi-repo selection
     let cur = srv.call_tool("get_current_project", json!({}), None).await;
     assert!(cur.contains("Git repositories: game"), "get_current_project: {cur}");
+    assert!(
+        cur.contains("Workspace health: shell=") && cur.contains("jail=") && cur.contains("autoApprove="),
+        "get_current_project missing workspace health summary: {cur}"
+    );
     let gs = srv.call_tool("git_status", json!({}), None).await;
     assert!(gs.contains("src/"), "git_status: {gs}");
     let _ = srv

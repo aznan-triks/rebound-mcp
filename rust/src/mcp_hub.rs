@@ -1108,6 +1108,7 @@ impl ExternalMcpHub {
                         matched.len(),
                         cfg.policy
                     ));
+                    let matched_len = matched.len();
                     for info in matched {
                         let short_desc: String = info.description.chars().take(180).collect();
                         out.push_str(&format!(
@@ -1115,9 +1116,16 @@ impl ExternalMcpHub {
                             info.server, info.name, info.policy, short_desc
                         ));
                         if include_schema {
+                            let schema_budget = if server_filter.is_some() || !q.is_empty() {
+                                2400
+                            } else if matched_len > 8 {
+                                480
+                            } else {
+                                1200
+                            };
                             out.push_str(&format!(
                                 "  schema: {}\n",
-                                serde_json::to_string(&info.input_schema).unwrap_or_default()
+                                compact_tool_schema(&info.input_schema, schema_budget)
                             ));
                         }
                     }
@@ -2469,6 +2477,82 @@ fn collect_claude_desktop_msix_mcp_files() -> Vec<PathBuf> {
     out
 }
 
+fn prune_schema_value(val: &Value, desc_limit: usize, depth: usize) -> Value {
+    if depth >= 5 {
+        return json!({ "type": val.get("type").and_then(|v| v.as_str()).unwrap_or("object") });
+    }
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if matches!(k.as_str(), "$schema" | "$id" | "examples" | "title" | "$comment") {
+                    continue;
+                }
+                if k == "description" {
+                    if let Some(s) = v.as_str() {
+                        let compact: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let clipped: String = compact.chars().take(desc_limit).collect();
+                        let final_s = if compact.chars().count() > desc_limit {
+                            format!("{clipped}...")
+                        } else {
+                            clipped
+                        };
+                        if !final_s.is_empty() {
+                            out.insert(k.clone(), Value::String(final_s));
+                        }
+                    }
+                    continue;
+                }
+                if k == "properties" {
+                    if let Some(props) = v.as_object() {
+                        let mut p_out = serde_json::Map::new();
+                        for (pk, pv) in props {
+                            p_out.insert(pk.clone(), prune_schema_value(pv, desc_limit, depth + 1));
+                        }
+                        out.insert(k.clone(), Value::Object(p_out));
+                    }
+                    continue;
+                }
+                out.insert(k.clone(), prune_schema_value(v, desc_limit, depth + 1));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => {
+            let capped: Vec<Value> = arr
+                .iter()
+                .take(16)
+                .map(|x| prune_schema_value(x, desc_limit, depth + 1))
+                .collect();
+            Value::Array(capped)
+        }
+        _ => val.clone(),
+    }
+}
+
+/// Formats an external MCP tool inputSchema cleanly for `ext_search(include_schema=true)`.
+/// Returns the raw schema verbatim when it already fits `max_chars`; otherwise strips verbose
+/// prose/metadata while preserving types, required fields, enums, and property names.
+pub fn compact_tool_schema(schema: &Value, max_chars: usize) -> String {
+    let raw = serde_json::to_string(schema).unwrap_or_default();
+    if raw.chars().count() <= max_chars {
+        return raw;
+    }
+    let pruned = prune_schema_value(schema, 80, 0);
+    let compact = serde_json::to_string(&pruned).unwrap_or(raw);
+    if compact.chars().count() <= max_chars {
+        return compact;
+    }
+    let tighter = prune_schema_value(schema, 0, 0);
+    let tight_str = serde_json::to_string(&tighter).unwrap_or(compact);
+    if tight_str.chars().count() <= max_chars {
+        return tight_str;
+    }
+    let suffix = "... (truncated; filter ext_search by server/query for full schema)";
+    let keep = max_chars.saturating_sub(suffix.len()).max(64);
+    let prefix: String = tight_str.chars().take(keep).collect();
+    format!("{prefix}{suffix}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2827,5 +2911,44 @@ other_section:
         assert!(files[0].to_string_lossy().contains("on"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compact_tool_schema_trims_verbose_descriptions_and_preserves_structure() {
+        let small = json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": { "path": { "type": "string" } }
+        });
+        assert_eq!(
+            compact_tool_schema(&small, 500),
+            serde_json::to_string(&small).unwrap()
+        );
+
+        let huge_desc = "Very verbose external MCP tool field documentation ".repeat(20);
+        let verbose = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "title": "MeshyTextTo3DInput",
+            "type": "object",
+            "required": ["prompt", "art_style"],
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": huge_desc,
+                    "examples": ["a medieval castle", "a sci-fi drone"]
+                },
+                "art_style": {
+                    "type": "string",
+                    "enum": ["realistic", "sculpture"],
+                    "description": huge_desc
+                }
+            }
+        });
+        let compacted = compact_tool_schema(&verbose, 480);
+        assert!(compacted.chars().count() <= 480, "compacted len: {}", compacted.len());
+        assert!(compacted.contains("\"required\":[\"prompt\",\"art_style\"]"));
+        assert!(compacted.contains("\"realistic\""));
+        assert!(!compacted.contains("$schema"));
+        assert!(!compacted.contains("examples"));
     }
 }
