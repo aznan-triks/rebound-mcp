@@ -3,6 +3,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.50.2] - 2026-12-22 — Background-First Chrome Modal Auto-Approval & Startup Lock Fix
+
+### Fixed
+
+**Plain** :
+- **Chrome remote-debugging prompt validates reliably in the background**: approval now clicks the real modal dialog in the background without stealing focus or stalling on minimized windows.
+- **No startup timeout race between Brave and Chrome**: multi-browser auto-connect now finishes cleanly without cutting Chrome's approval short behind Brave, and stops unnecessary 4-second port probes during backoff.
+
+**Technical** :
+- `rust/src/aistudio/windows_cdp.rs`: rewrote the Windows UIA CDP modal auto-approver to resolve the actual child modal HWND (`Get-ModalHwnd`) instead of targeting Chrome's disabled parent window (`IsEnabled=False`), perform background-first `InvokePattern.Invoke()` on attempt 1 (lazy `Ensure-Win32` compilation, zero focus steal on background/occluded windows, `ShowWindow(SW_RESTORE)` only when minimized/offscreen), fall back to `PostClick-Button` (`PostMessage` `WM_LBUTTONDOWN`/`WM_LBUTTONUP` on `$dlgHwnd`) on attempt 2, focus `$dlgHwnd` only from attempt 3+, fix PowerShell `$script:` scoping on `prevFg`/`restoredHwnd`/`wasIconic`, raise the approver deadline to `20s`, and log real `stderr` errors on timeout/failure.
+- `rust/src/aistudio.rs`, `rust/src/aistudio/ws.rs`: started `ensure_auto_link_watcher()` only after the initial `connect_auto()` pass completes in `start_persistent_background()`, recorded `connect_auto()` prompted failures in `failed_backoff` (24h per PID), throttled background discovery ticks to 12s while backoff is active, raised outer `ready_timeout` for `DevToolsActivePort` to `55s` with a dedicated `24s` per-browser handshake timeout inside `cdp_approval_lock()`.
+- `rust/src/aistudio/tests.rs`, `regressions.json`: extended `cdp_prompt_spam_guards_and_approver_focus_activation_fix` and verified live against isolated Chrome 148 across foreground, background, minimized, and occluded scenarios (`4/4` `HTTP/1.1 101` on `tries=1`).
+
 ## [3.50.1] - 2026-12-22 — Prevent Auto-Continue Turning Off & Stop Chrome Remote-Debugging Prompt Spam
 
 ### Fixed

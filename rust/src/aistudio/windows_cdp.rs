@@ -37,7 +37,6 @@ pub fn build_windows_cdp_approver_script_for_pid(browser_hint: &str, target_pid:
         concat!(
             "$ErrorActionPreference='SilentlyContinue';",
             "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;",
-            "try{{Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class ReboundCdpWin32{{[DllImport(\"user32.dll\")]public static extern IntPtr GetForegroundWindow();[DllImport(\"user32.dll\")]public static extern bool SetForegroundWindow(IntPtr h);[DllImport(\"user32.dll\")]public static extern bool BringWindowToTop(IntPtr h);[DllImport(\"user32.dll\")]public static extern bool ShowWindow(IntPtr h,int n);[DllImport(\"user32.dll\")]public static extern bool IsIconic(IntPtr h);[DllImport(\"user32.dll\")]public static extern void SwitchToThisWindow(IntPtr h,bool fAltTab);[DllImport(\"user32.dll\")]public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);[DllImport(\"user32.dll\")]public static extern bool AttachThreadInput(uint idAttach,uint idAttachTo,bool fAttach);[DllImport(\"kernel32.dll\")]public static extern uint GetCurrentThreadId();}}'}}catch{{}};",
             "$e=[char]0x00E9;$eg=[char]0x00E8;$a=[char]0x00E0;$o=[char]0x00F3;",
             "$reProc='{proc_filter}';",
             "$targetPid=[int]{pid_val};",
@@ -50,25 +49,57 @@ pub fn build_windows_cdp_approver_script_for_pid(browser_hint: &str, target_pid:
             "$btnType=[System.Windows.Automation.ControlType]::Button;",
             "$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker;",
             "$procCache=@{{}};",
-            "$deadline=[DateTime]::UtcNow.AddSeconds(15);",
-            "$lastWins=0;$attempts=0;$scanPass=0;$lastPn='';$lastBtn='';$prevFg=[IntPtr]::Zero;$restoredHwnd=[IntPtr]::Zero;$wasIconic=$false;",
-            "function Focus-CdpWindow([IntPtr]$hwnd){{",
-            "  if($hwnd -eq [IntPtr]::Zero){{return}};",
+            "$deadline=[DateTime]::UtcNow.AddSeconds(20);",
+            "$lastWins=0;$attempts=0;$scanPass=0;$lastPn='';$lastBtn='';$script:prevFg=[IntPtr]::Zero;$script:restoredHwnd=[IntPtr]::Zero;$script:wasIconic=$false;$script:win32Ready=$false;",
+            "function Ensure-Win32(){{",
+            "  if($script:win32Ready){{return}};",
+            "  try{{Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class ReboundCdpWin32{{[DllImport(\"user32.dll\")]public static extern IntPtr GetForegroundWindow();[DllImport(\"user32.dll\")]public static extern bool SetForegroundWindow(IntPtr h);[DllImport(\"user32.dll\")]public static extern bool BringWindowToTop(IntPtr h);[DllImport(\"user32.dll\")]public static extern bool ShowWindow(IntPtr h,int n);[DllImport(\"user32.dll\")]public static extern bool IsIconic(IntPtr h);[DllImport(\"user32.dll\")]public static extern void SwitchToThisWindow(IntPtr h,bool fAltTab);[DllImport(\"user32.dll\")]public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);[DllImport(\"user32.dll\")]public static extern bool AttachThreadInput(uint idAttach,uint idAttachTo,bool fAttach);[DllImport(\"kernel32.dll\")]public static extern uint GetCurrentThreadId();[DllImport(\"user32.dll\")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);[DllImport(\"user32.dll\")]public static extern bool ScreenToClient(IntPtr h,ref POINT p);[StructLayout(LayoutKind.Sequential)]public struct POINT{{public int X;public int Y;}}}}'}}catch{{}};",
+            "  $script:win32Ready=$true;",
+            "}}",
+            "function Get-ModalHwnd($el,[IntPtr]$fallbackHwnd){{",
+            "  $cur=$el;",
+            "  for($k=0;$k -lt 14;$k++){{",
+            "    if($cur -eq $null -or $cur -eq $root){{break}};",
+            "    try{{$h=[IntPtr]$cur.Current.NativeWindowHandle; if($h -ne [IntPtr]::Zero){{return $h}}}}catch{{}};",
+            "    $cur=$walker.GetParent($cur);",
+            "  }}",
+            "  return $fallbackHwnd;",
+            "}}",
+            "function PostClick-Button($btn,[IntPtr]$targetHwnd){{",
+            "  if($targetHwnd -eq [IntPtr]::Zero){{return}};",
+            "  Ensure-Win32;",
             "  try{{",
-            "    if([ReboundCdpWin32]::IsIconic($hwnd)){{if($restoredHwnd -eq [IntPtr]::Zero){{$restoredHwnd=$hwnd;$wasIconic=$true}}; [void][ReboundCdpWin32]::ShowWindow($hwnd,9); Start-Sleep -Milliseconds 120;}};",
+            "    $r=$btn.Current.BoundingRectangle;",
+            "    if($r.Width -le 0 -or $r.Height -le 0){{return}};",
+            "    $pt=New-Object ReboundCdpWin32+POINT;",
+            "    $pt.X=[int]($r.X+($r.Width/2));$pt.Y=[int]($r.Y+($r.Height/2));",
+            "    if([ReboundCdpWin32]::ScreenToClient($targetHwnd,[ref]$pt)){{",
+            "      $lp=[IntPtr](($pt.Y -shl 16) -bor ($pt.X -band 0xFFFF));",
+            "      [void][ReboundCdpWin32]::PostMessage($targetHwnd,0x0201,[IntPtr]1,$lp);",
+            "      Start-Sleep -Milliseconds 30;",
+            "      [void][ReboundCdpWin32]::PostMessage($targetHwnd,0x0202,[IntPtr]0,$lp);",
+            "    }}",
+            "  }}catch{{}};",
+            "}}",
+            "function Focus-CdpWindow([IntPtr]$dlgHwnd,[IntPtr]$parentHwnd){{",
+            "  Ensure-Win32;",
+            "  $target=if($dlgHwnd -ne [IntPtr]::Zero){{$dlgHwnd}}else{{$parentHwnd}};",
+            "  if($target -eq [IntPtr]::Zero){{return}};",
+            "  try{{",
+            "    if($parentHwnd -ne [IntPtr]::Zero -and [ReboundCdpWin32]::IsIconic($parentHwnd)){{if($script:restoredHwnd -eq [IntPtr]::Zero){{$script:restoredHwnd=$parentHwnd;$script:wasIconic=$true}}; [void][ReboundCdpWin32]::ShowWindow($parentHwnd,9); Start-Sleep -Milliseconds 140;}};",
             "    $fg=[ReboundCdpWin32]::GetForegroundWindow();",
-            "    if($fg -ne $hwnd){{",
+            "    if($fg -ne $target){{",
             "      $curTid=[ReboundCdpWin32]::GetCurrentThreadId();",
             "      [uint32]$p1=0;[uint32]$p2=0;",
             "      $fgTid=if($fg -ne [IntPtr]::Zero){{[ReboundCdpWin32]::GetWindowThreadProcessId($fg,[ref]$p1)}}else{{0}};",
-            "      $tgTid=[ReboundCdpWin32]::GetWindowThreadProcessId($hwnd,[ref]$p2);",
+            "      $tgTid=[ReboundCdpWin32]::GetWindowThreadProcessId($target,[ref]$p2);",
             "      $att1=$false;$att2=$false;",
             "      if($fgTid -ne 0 -and $fgTid -ne $curTid){{$att1=[ReboundCdpWin32]::AttachThreadInput($curTid,$fgTid,$true)}};",
             "      if($tgTid -ne 0 -and $tgTid -ne $curTid -and $tgTid -ne $fgTid){{$att2=[ReboundCdpWin32]::AttachThreadInput($curTid,$tgTid,$true)}};",
             "      try{{",
-            "        [ReboundCdpWin32]::SwitchToThisWindow($hwnd,$true);",
-            "        [void][ReboundCdpWin32]::BringWindowToTop($hwnd);",
-            "        [void][ReboundCdpWin32]::SetForegroundWindow($hwnd);",
+            "        [ReboundCdpWin32]::SwitchToThisWindow($target,$true);",
+            "        [void][ReboundCdpWin32]::BringWindowToTop($target);",
+            "        [void][ReboundCdpWin32]::SetForegroundWindow($target);",
             "      }}finally{{",
             "        if($att2){{[void][ReboundCdpWin32]::AttachThreadInput($curTid,$tgTid,$false)}};",
             "        if($att1){{[void][ReboundCdpWin32]::AttachThreadInput($curTid,$fgTid,$false)}};",
@@ -77,8 +108,9 @@ pub fn build_windows_cdp_approver_script_for_pid(browser_hint: &str, target_pid:
             "  }}catch{{}};",
             "}}",
             "function Restore-PrevWindow(){{",
-            "  if($wasIconic -and $restoredHwnd -ne [IntPtr]::Zero){{try{{[void][ReboundCdpWin32]::ShowWindow($restoredHwnd,6)}}catch{{}}; $wasIconic=$false;}};",
-            "  if($prevFg -ne [IntPtr]::Zero){{try{{[void][ReboundCdpWin32]::SetForegroundWindow($prevFg)}}catch{{}}; $prevFg=[IntPtr]::Zero;}};",
+            "  if(-not $script:win32Ready){{return}};",
+            "  if($script:wasIconic -and $script:restoredHwnd -ne [IntPtr]::Zero){{try{{[void][ReboundCdpWin32]::ShowWindow($script:restoredHwnd,6)}}catch{{}}; $script:wasIconic=$false;}};",
+            "  if($script:prevFg -ne [IntPtr]::Zero){{try{{[void][ReboundCdpWin32]::SetForegroundWindow($script:prevFg)}}catch{{}}; $script:prevFg=[IntPtr]::Zero;}};",
             "}}",
             "function Find-ButtonsFast($node){{",
             "  $res=New-Object System.Collections.ArrayList;",
@@ -144,17 +176,34 @@ pub fn build_windows_cdp_approver_script_for_pid(browser_hint: &str, target_pid:
             "          if($bn -match $reAllow){{",
             "            $foundModal=$true;$lastPn=$pn;$lastBtn=$bn;",
             "            if(-not $cb.Current.IsEnabled){{break}};",
-            "            if($attempts -eq 0){{try{{$prevFg=[ReboundCdpWin32]::GetForegroundWindow()}}catch{{}}}};",
+            "            $dlgHwnd=Get-ModalHwnd $cb $wHwnd;",
             "            $attempts++;",
-            "            if(-not $cb.Current.HasKeyboardFocus){{Focus-CdpWindow $wHwnd; try{{$cb.SetFocus()}}catch{{}};}};",
-            "            if($attempts -eq 1){{Start-Sleep -Milliseconds 560}}else{{Start-Sleep -Milliseconds 140}};",
-            "            $inv=$null;",
-            "            $didInv=$false;",
-            "            if($cb.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$inv)){{",
-            "              try{{$inv.Invoke();$didInv=$true}}catch{{}};",
-            "            }}",
-            "            if(((-not $didInv) -or ($attempts -ge 3)) -and ($cb.Current.HasKeyboardFocus -or ([ReboundCdpWin32]::GetForegroundWindow() -eq $wHwnd))){{",
-            "              try{{$cb.SetFocus(); Start-Sleep -Milliseconds 60; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait(' ');}}catch{{}};",
+            "            if($attempts -eq 1){{",
+            "              if($w.Current.IsOffscreen -or $cb.Current.IsOffscreen){{",
+            "                Ensure-Win32;",
+            "                try{{if($script:prevFg -eq [IntPtr]::Zero){{$script:prevFg=[ReboundCdpWin32]::GetForegroundWindow()}}; if([ReboundCdpWin32]::IsIconic($wHwnd)){{$script:restoredHwnd=$wHwnd;$script:wasIconic=$true;[void][ReboundCdpWin32]::ShowWindow($wHwnd,9);}}}}catch{{}};",
+            "                Start-Sleep -Milliseconds 650;",
+            "              }}else{{",
+            "                Start-Sleep -Milliseconds 560;",
+            "              }}",
+            "              $inv=$null;",
+            "              if($cb.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$inv)){{try{{$inv.Invoke()}}catch{{}}}};",
+            "            }}elseif($attempts -eq 2){{",
+            "              PostClick-Button $cb $dlgHwnd;",
+            "              $inv=$null;",
+            "              if($cb.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$inv)){{try{{$inv.Invoke()}}catch{{}}}};",
+            "            }}else{{",
+            "              Ensure-Win32;",
+            "              if($script:prevFg -eq [IntPtr]::Zero){{try{{$script:prevFg=[ReboundCdpWin32]::GetForegroundWindow()}}catch{{}}}};",
+            "              if(-not $cb.Current.HasKeyboardFocus){{Focus-CdpWindow $dlgHwnd $wHwnd; try{{$cb.SetFocus()}}catch{{}};}};",
+            "              Start-Sleep -Milliseconds 600;",
+            "              $inv=$null;",
+            "              $didInv=$false;",
+            "              if($cb.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$inv)){{try{{$inv.Invoke();$didInv=$true}}catch{{}}}};",
+            "              PostClick-Button $cb $dlgHwnd;",
+            "              if(((-not $didInv) -or ($attempts -ge 4)) -and ($cb.Current.HasKeyboardFocus -or ([ReboundCdpWin32]::GetForegroundWindow() -eq $dlgHwnd))){{",
+            "                try{{$cb.SetFocus(); Start-Sleep -Milliseconds 60; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait(' ');}}catch{{}};",
+            "              }}",
             "            }}",
             "            break;",
             "          }}",
@@ -247,6 +296,7 @@ pub(crate) fn spawn_cdp_prompt_auto_approver(browser_hint: &str, target_pid: Opt
         }
     };
     let stdout = spawned.stdout.take();
+    let stderr = spawned.stderr.take();
     let child_arc = Arc::new(Mutex::new(Some(spawned)));
     let child_for_wait = child_arc.clone();
     let handle = tokio::task::spawn_blocking(move || {
@@ -254,18 +304,27 @@ pub(crate) fn spawn_cdp_prompt_auto_approver(browser_hint: &str, target_pid: Opt
         if let Some(mut s) = stdout {
             let _ = s.read_to_string(&mut out_str);
         }
+        let mut err_str = String::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_string(&mut err_str);
+        }
         if let Ok(mut slot) = child_for_wait.lock() {
             if let Some(mut ch) = slot.take() {
                 let _ = ch.wait();
             }
         }
         let txt = out_str.trim();
+        let err_clean = err_str.trim();
+        let has_real_err = !err_clean.is_empty() && !err_clean.starts_with("#< CLIXML");
         if !txt.is_empty() {
             if txt.starts_with("TIMEOUT:") {
-                crate::debug_log::warn("aistudio.approver", format!("[{hint_owned}] {txt}"));
+                let detail = if has_real_err { format!("{txt} | stderr={err_clean}") } else { txt.to_string() };
+                crate::debug_log::warn("aistudio.approver", format!("[{hint_owned}] {detail}"));
             } else {
                 crate::debug_log::info("aistudio.approver", format!("[{hint_owned}] {txt}"));
             }
+        } else if has_real_err {
+            crate::debug_log::warn("aistudio.approver", format!("[{hint_owned}] stderr={err_clean}"));
         }
     });
     Some(CdpApproverGuard {

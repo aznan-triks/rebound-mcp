@@ -424,7 +424,7 @@ impl CdpSessionClient {
                 None
             };
             let res = tokio::time::timeout(
-                Duration::from_secs(18),
+                Duration::from_secs(24),
                 connect_loopback_ws(ep.port, &ep.ws_path),
             )
             .await
