@@ -1120,7 +1120,7 @@
         '',
         '## Multi-agent delegation (browser rights active)',
         `Because you have browser interaction rights, you can invoke and coordinate other AI agents in parallel using ${invokeTools.join(' or ')} (delegate subtasks, independent reviews, or cross-model checks, collect replies, and close worker tabs when done).`,
-        'When using web_agent_sessions: ALWAYS start with action="detect_surface" to get your recommendedParentTargetId (same Chrome profile/window), then call action="spawn" with parent_target_id + role + self-contained prompt (background tab in the exact same browserContextId, up to 3 concurrent workers at high/max effort), poll action="status", collect action="read", and clean up with action="close". Never use Playwright or external browser MCPs to open sibling AI chats (they launch a different profile). If parallel workers will edit the same Git repo, tell them to call manage_worktree(action="enter", name="<task>") first.'
+        'When using web_agent_sessions: ALWAYS start with action="detect_surface" to get your recommendedParentTargetId (same browser/profile/window), then call action="spawn" with parent_target_id + role + self-contained prompt + calibrated effort ("low"/"medium" for simple tasks, "high"/"max"/"xhigh" for complex code/audits) + auto_continue (true for multi-turn, false for 1-turn) + estimated max_turns (e.g. 4-8 review, 12-25 coding+tests, 0=unlimited) + prompt_preset ("dev" or "general"). Poll action="status" (shows live autoContinue progress), adjust via action="configure" if needed, collect action="read", and clean up with action="close". Always pass exact target_id (and call browser_upload(action="list_tabs") -> target_id before uploading) so nothing ever hits the wrong browser, profile, or active tab. Never use Playwright or external browser MCPs to open sibling AI chats (they launch a different profile). If parallel workers will edit the same Git repo, tell them to call manage_worktree(action="enter", name="<task>") first.'
       );
     }
     lines.push('', '## AI Studio self-control tools (dynamic runtime, bidirectional media & human-like UI)');
@@ -1579,23 +1579,25 @@
     return `<aistudio_state ${attrs.join(' ')} />`;
   }
 
-  function buildTurnLimitWrapUpNotice(usedTurns, maxTurns) {
+  function buildTurnLimitWrapUpNotice(usedTurns, maxTurns, opts) {
+    const mcpHint = opts && opts.mcpName ? String(opts.mcpName).trim() : 'Rebound MCP / @Rebound Mcp/<project>';
     const cap = Number(maxTurns || 0);
     const used = Number(usedTurns || 0);
     if (!Number.isFinite(cap) || cap <= 0 || used < cap) return '';
-    return `<rebound_notice type="turn_limit_reached" turns="${used}/${cap}">\nTURN LIMIT REACHED (${used}/${cap}): Automated execution is ending now because your configured Rebound MCP turn limit is reached. Wrap up cleanly for the next session: summarize what is completed, state exact current status and remaining next steps for the next session (noting any NEXT_SESSION.md / plan_manage updates needed), do NOT start new work or emit further <rebound_call> blocks, and end with a concise handoff response plus [REBOUND_DONE].\n</rebound_notice>`;
+    return `<rebound_notice type="turn_limit_reached" turns="${used}/${cap}">\nTURN LIMIT REACHED (${used}/${cap}): Automated execution is ending now because your configured Rebound MCP turn limit is reached. Wrap up cleanly for the next session: summarize what is completed, state exact current status and remaining next steps for the next session (noting any NEXT_SESSION.md / plan_manage updates needed), do NOT start new work or emit further <rebound_call> blocks, give a short, simple copy-paste prompt for the next session that explicitly mentions the MCP (${mcpHint}), and end with [REBOUND_DONE].\n</rebound_notice>`;
   }
 
-  function buildSessionQuotaWrapUpNotice(quotaPct, thresholdPct, reason) {
+  function buildSessionQuotaWrapUpNotice(quotaPct, thresholdPct, reason, opts) {
+    const mcpHint = opts && opts.mcpName ? String(opts.mcpName).trim() : 'Rebound MCP / @Rebound Mcp/<project>';
     const pct = Math.round(Number(quotaPct || 0));
     const thr = Math.max(50, Math.min(99, Math.round(Number(thresholdPct || 90) || 90)));
     if (!Number.isFinite(pct) || pct < thr) return '';
     const why = String(reason || 'session_quota').replace(/"/g, "'");
     const turnsMatch = /^turns_(\d+)_of_(\d+)$/.exec(why);
     if (turnsMatch) {
-      return `<rebound_notice type="session_quota_wrap_up" quota="${pct}%" threshold="${thr}%" reason="${why}">\nTURN LIMIT WRAP-UP (${turnsMatch[1]}/${turnsMatch[2]} — ${pct}% >= ${thr}% of configured Rebound MCP turn limit): Approaching your configured turn cap. Wrap up cleanly for the next session now: finish or safely checkpoint any in-progress edit, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, do NOT start new tasks, and end with a concise handoff summary plus [REBOUND_DONE].\n</rebound_notice>`;
+      return `<rebound_notice type="session_quota_wrap_up" quota="${pct}%" threshold="${thr}%" reason="${why}">\nTURN LIMIT WRAP-UP (${turnsMatch[1]}/${turnsMatch[2]} — ${pct}% >= ${thr}% of configured Rebound MCP turn limit): Approaching your configured turn cap. Wrap up cleanly for the next session now: finish or safely checkpoint any in-progress edit, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, do NOT start new tasks, then give a short, simple copy-paste prompt for the next session that explicitly mentions the MCP (${mcpHint}), and end with [REBOUND_DONE].\n</rebound_notice>`;
     }
-    return `<rebound_notice type="session_quota_wrap_up" quota="${pct}%" threshold="${thr}%" reason="${why}">\nSESSION QUOTA WRAP-UP (${pct}% >= ${thr}% — anti-model-degradation): To preserve reasoning quality before context saturation, wrap up this session cleanly now: finish or safely checkpoint any in-progress edit, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, do NOT start new tasks, and end with a concise handoff summary plus [REBOUND_DONE].\n</rebound_notice>`;
+    return `<rebound_notice type="session_quota_wrap_up" quota="${pct}%" threshold="${thr}%" reason="${why}">\nSESSION QUOTA WRAP-UP (${pct}% >= ${thr}% — anti-model-degradation): To preserve reasoning quality before context saturation, wrap up this session cleanly now: finish or safely checkpoint any in-progress edit, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, do NOT start new tasks, then give a short, simple copy-paste prompt for the next session that explicitly mentions the MCP (${mcpHint}), and end with [REBOUND_DONE].\n</rebound_notice>`;
   }
 
   function compareSemver(a, b) {

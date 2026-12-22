@@ -13,7 +13,48 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.49.3';
+  const AUTOCONTINUE_VERSION = '3.50.0';
+
+  function normalizeExternalAutoConfig(raw) {
+    if (!raw || typeof raw !== 'object') return {};
+    const out = {};
+    const rawEnabled = raw.enabled !== undefined
+      ? raw.enabled
+      : (raw.autoContinue !== undefined ? raw.autoContinue : raw.auto_continue);
+    if (typeof rawEnabled === 'boolean') out.enabled = rawEnabled;
+
+    const rawMax = raw.maxConsecutive !== undefined
+      ? raw.maxConsecutive
+      : (raw.maxTurns !== undefined ? raw.maxTurns : raw.max_turns);
+    if (rawMax !== undefined && rawMax !== null && rawMax !== '') {
+      out.maxConsecutive = normalizeTurnCap(rawMax, DEFAULT_CONFIG.maxConsecutive);
+    }
+
+    const rawAllow = raw.autoAllow !== undefined ? raw.autoAllow : raw.auto_allow;
+    if (typeof rawAllow === 'boolean') out.autoAllow = rawAllow;
+
+    const rawMode = raw.continueMode !== undefined ? raw.continueMode : raw.continue_mode;
+    if (typeof rawMode === 'string') {
+      const m = rawMode.trim().toLowerCase();
+      if (m === 'until_done' || m === 'cues_only') out.continueMode = m;
+    }
+
+    const rawPreset = raw.promptPreset !== undefined ? raw.promptPreset : raw.prompt_preset;
+    if (typeof rawPreset === 'string' && rawPreset.trim()) {
+      out.promptPreset = normalizePromptPreset(rawPreset);
+    }
+
+    const rawDelay = raw.minDelaySec !== undefined ? raw.minDelaySec : raw.min_delay_sec;
+    if (rawDelay !== undefined && rawDelay !== null && rawDelay !== '') {
+      const n = Number(rawDelay);
+      if (Number.isFinite(n) && n >= 0) {
+        out.minDelaySec = Math.max(0, Math.min(300, Math.round(n)));
+      }
+    }
+
+    if (typeof raw.resetCounters === 'boolean') out.resetCounters = raw.resetCounters;
+    return out;
+  }
 
   const TURN_CAP_PRESETS = [
     { value: 8, label: '8 turns' },
@@ -1183,6 +1224,7 @@
       count + 1
     );
     const sessionWrapUpSent = Boolean(hist.sessionWrapUpSent);
+    const justEnabled = Boolean(hist.justEnabled);
     const rateLimit = (snap.rateLimit && snap.rateLimit.limited)
       ? snap.rateLimit
       : parseRateLimitBanner(errText, hist.nowMs);
@@ -1282,6 +1324,16 @@
         return gateRateLimit({ state: 'needs_continue_prompt', action: 'send_prompt', reason: 'rate_limit' });
       }
       return { state: 'idle', action: 'wait', reason: 'no_turn_text' };
+    }
+
+    if (justEnabled && quotaEval.triggered && !sessionWrapUpSent) {
+      if (rateLimit && rateLimit.limited) {
+        return gateRateLimit({ state: 'needs_wrap_up', action: 'send_prompt', reason: 'quota_wrap_up_on_enable (' + quotaEval.source + '=' + quotaEval.pct + '% >= ' + quotaEval.threshold + '%)', isWrapUp: true, quotaEval });
+      }
+      if (quotaEval.exhausted) {
+        return { state: 'quota_exhausted', action: 'stop', reason: 'quota_exhausted (' + quotaEval.source + '=' + quotaEval.pct + '% >= 98%)' };
+      }
+      return { state: 'needs_wrap_up', action: 'send_prompt', reason: 'quota_wrap_up_on_enable (' + quotaEval.source + '=' + quotaEval.pct + '% >= ' + quotaEval.threshold + '%)', isWrapUp: true, quotaEval };
     }
 
     const withDelay = decision => {
@@ -1704,12 +1756,14 @@
         } else if (srvSessions.length === 1) {
           const onlySess = srvSessions[0] || {};
           const onlyTitle = String(onlySess.title || onlySess.autoFocus || '').trim();
+          const normChatTitle = normalizeMatchToken(chatTitleRaw);
+          const normOnlyTitle = normalizeMatchToken(onlyTitle);
+          const isGenericTabTitle = !normChatTitle || /^(?:gemini|google gemini|new chat|nouvelle discussion|claude|ai studio|google ai studio|chatgpt)$/.test(normChatTitle);
           const titleConflict = Boolean(
-            chatTitleRaw &&
-            onlyTitle &&
-            normalizeMatchToken(chatTitleRaw).length >= 4 &&
-            normalizeMatchToken(onlyTitle).length >= 4 &&
-            titleMatchScore(chatTitleRaw, onlyTitle) === 0
+            normOnlyTitle.length >= 4 && (
+              (normChatTitle.length >= 4 && titleMatchScore(chatTitleRaw, onlyTitle) === 0) ||
+              (isGenericTabTitle && rawAtts.some(a => a && String(a.sessionId || '').trim()))
+            )
           );
           scopedAtts = titleConflict ? [] : rawAtts;
         } else {
@@ -1836,26 +1890,34 @@
       const wrapThreshold = quotaEval.threshold;
       const quotaPct = quotaEval.pct;
       const maxCons = quotaEval.maxCons;
+      const explicitMcps = extractExplicitConnectorNames((snapshot && snapshot.connectorHints) || (config && config.connectorHints) || '');
+      let mcpMention = explicitMcps.length ? ('@Rebound Mcp/' + explicitMcps[0]) : '';
+      if (!mcpMention && gt) {
+        if (gt.serverName && String(gt.serverName).trim()) mcpMention = '@Rebound Mcp/' + String(gt.serverName).trim();
+        else if (Array.isArray(gt.servers) && gt.servers.length === 1 && gt.servers[0] && gt.servers[0].name) mcpMention = '@Rebound Mcp/' + String(gt.servers[0].name).trim();
+      }
+      const nextPromptFr = mcpMention ? ('donne un prompt court et simple pr\u00eat \u00e0 copier-coller pour la prochaine session en mentionnant bien le MCP (' + mcpMention + '), puis termine par [REBOUND_DONE].') : 'donne un prompt court et simple pr\u00eat \u00e0 copier-coller pour la prochaine session en mentionnant bien le MCP (ex. @Rebound Mcp/<projet>), puis termine par [REBOUND_DONE].';
+      const nextPromptEn = mcpMention ? ('give a short, simple copy-paste prompt for the next session that explicitly mentions the MCP (' + mcpMention + '), then end with [REBOUND_DONE].') : 'give a short, simple copy-paste prompt for the next session that explicitly mentions the MCP (e.g. @Rebound Mcp/<project>), then end with [REBOUND_DONE].';
       if (quotaEval.source === 'claude_banner') {
         return isFrench
-          ? `Cl\u00f4ture auto de session (alerte quota Claude ${quotaPct}% >= ${wrapThreshold}% \u2014 ARR\u00caT OBLIGATOIRE / anti-d\u00e9gradation) : n'ouvre aucun nouveau chantier et ne lance aucune \u00e9tape longue ; sauvegarde imm\u00e9diatement l'\u00e9tat exact et les prochaines \u00e9tapes dans NEXT_SESSION.md et plan_manage, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
-          : `Auto session wrap-up (Claude usage alert ${quotaPct}% >= ${wrapThreshold}% \u2014 MANDATORY STOP / limit approaching): do not start new work or long steps; immediately checkpoint current state and exact remaining steps in NEXT_SESSION.md and plan_manage, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`;
+          ? `Cl\u00f4ture auto de session (alerte quota Claude ${quotaPct}% >= ${wrapThreshold}% \u2014 ARR\u00caT OBLIGATOIRE / anti-d\u00e9gradation) : n'ouvre aucun nouveau chantier et ne lance aucune \u00e9tape longue ; sauvegarde imm\u00e9diatement l'\u00e9tat exact et les prochaines \u00e9tapes dans NEXT_SESSION.md et plan_manage, puis ${nextPromptFr}`
+          : `Auto session wrap-up (Claude usage alert ${quotaPct}% >= ${wrapThreshold}% \u2014 MANDATORY STOP / limit approaching): do not start new work or long steps; immediately checkpoint current state and exact remaining steps in NEXT_SESSION.md and plan_manage, then ${nextPromptEn}`;
       }
       if (quotaEval.source === 'gemini_5h' || quotaEval.source === 'gemini_7d') {
         const winLabelFr = quotaEval.source === 'gemini_7d' ? '7j' : '5h';
         const winLabelEn = quotaEval.source === 'gemini_7d' ? '7d' : '5h';
         return isFrench
-          ? `Cl\u00f4ture auto de session (quota Gemini ${winLabelFr} ${quotaPct}% >= ${wrapThreshold}% \u2014 ARR\u00caT OBLIGATOIRE / anti-d\u00e9gradation) : n'ouvre aucun nouveau chantier et ne lance aucune \u00e9tape longue ; sauvegarde imm\u00e9diatement l'\u00e9tat exact et les prochaines \u00e9tapes dans NEXT_SESSION.md et plan_manage, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
-          : `Auto session wrap-up (Gemini ${winLabelEn} usage quota ${quotaPct}% >= ${wrapThreshold}% \u2014 MANDATORY STOP / limit approaching): do not start new work or long steps; immediately checkpoint current state and exact remaining steps in NEXT_SESSION.md and plan_manage, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`;
+          ? `Cl\u00f4ture auto de session (quota Gemini ${winLabelFr} ${quotaPct}% >= ${wrapThreshold}% \u2014 ARR\u00caT OBLIGATOIRE / anti-d\u00e9gradation) : n'ouvre aucun nouveau chantier et ne lance aucune \u00e9tape longue ; sauvegarde imm\u00e9diatement l'\u00e9tat exact et les prochaines \u00e9tapes dans NEXT_SESSION.md et plan_manage, puis ${nextPromptFr}`
+          : `Auto session wrap-up (Gemini ${winLabelEn} usage quota ${quotaPct}% >= ${wrapThreshold}% \u2014 MANDATORY STOP / limit approaching): do not start new work or long steps; immediately checkpoint current state and exact remaining steps in NEXT_SESSION.md and plan_manage, then ${nextPromptEn}`;
       }
       const isCtxTriggered = quotaEval.source === 'context';
       return isFrench
         ? (isCtxTriggered
-          ? `Cl\u00f4ture auto de session (contexte ${quotaPct}% >= ${wrapThreshold}% \u2014 anti-d\u00e9gradation du mod\u00e8le) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`
-          : `Cl\u00f4ture auto de session (limite de relances auto ${stepNum}/${maxCons} \u2014 anti-d\u00e9gradation du mod\u00e8le) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis r\u00e9sume la passation pour une nouvelle session et termine par [REBOUND_DONE].`)
+          ? `Cl\u00f4ture auto de session (contexte ${quotaPct}% >= ${wrapThreshold}% \u2014 anti-d\u00e9gradation du mod\u00e8le) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis ${nextPromptFr}`
+          : `Cl\u00f4ture auto de session (limite de relances auto ${stepNum}/${maxCons} \u2014 anti-d\u00e9gradation du mod\u00e8le) : termine proprement l'\u00e9tape en cours sans ouvrir de nouveau chantier, mets \u00e0 jour NEXT_SESSION.md et plan_manage avec l'\u00e9tat exact et les prochaines \u00e9tapes, lance la v\u00e9rification/commit si pr\u00eat, puis ${nextPromptFr}`)
         : (isCtxTriggered
-          ? `Auto session wrap-up (${quotaPct}% >= ${wrapThreshold}% context quota \u2014 anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`
-          : `Auto session wrap-up (${quotaPct}% >= ${wrapThreshold}% \u2014 turn ${stepNum}/${maxCons}, anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then provide a concise handoff summary for a fresh session and end with [REBOUND_DONE].`);
+          ? `Auto session wrap-up (${quotaPct}% >= ${wrapThreshold}% context quota \u2014 anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then ${nextPromptEn}`
+          : `Auto session wrap-up (${quotaPct}% >= ${wrapThreshold}% \u2014 turn ${stepNum}/${maxCons}, anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then ${nextPromptEn}`);
     }
 
     if (custom) return custom;
@@ -4611,6 +4673,7 @@
         }
       })(),
       sessionWrapUpSent: false,
+      justEnabled: false,
       customPrompt: '',
       consecutiveCount: 0,
       consecutiveRetries: 0,
@@ -4674,12 +4737,13 @@
       log: [],
     };
 
+    let promptPresetExplicit = false;
     // Load default prompt style (general / dev) persisted per Chrome profile
     loadPromptPresetForProfile({
       hostname: typeof location !== 'undefined' ? location.hostname : '',
       accountId: adapter && adapter.id === 'gemini' ? getGeminiAccountContext(typeof location !== 'undefined' ? location.pathname : '/').accountId : '',
     }).then(res => {
-      if (res && res.preset) {
+      if (res && res.preset && !promptPresetExplicit) {
         state.promptPreset = normalizePromptPreset(res.preset);
         if (res.profileKey) state.profileKey = res.profileKey;
         render();
@@ -5380,6 +5444,7 @@
         state.asyncWaitStreak = 0;
         state.mcpBusySince = 0;
         state.sessionWrapUpSent = false;
+        state.justEnabled = true;
         state.dismissedDraftSig = '';
         state.queuedDraftSig = '';
         state.queuedDraftAt = 0;
@@ -5410,6 +5475,7 @@
         addLog('info', `Enabled on ${adapter.label} (max ${state.maxConsecutive})`, true);
         evaluatePage().catch(() => {});
       } else {
+        state.justEnabled = false;
         state.status = 'off';
         state.statusReason = '';
         disconnectObserver();
@@ -5799,8 +5865,10 @@
           : null;
         if (obs) obs.observe(observeRoot, { childList: true, subtree: true });
         try {
+          const matchedPortForAttach = (state.groundTruth && Number(state.groundTruth.matchedPort || 0)) || 0;
           const cdpResp = await window.__reboundCdpSend({
             type: 'CDP_ATTACH_FILES',
+            port: matchedPortForAttach,
             project: projName,
             paths,
             capturePaths,
@@ -5969,12 +6037,13 @@
       }
       const isTypingDraft = Boolean(hasUserDraft && draftSettle.isTyping);
 
-      if (geminiAcct && (Date.now() - Number(state.geminiUsage.updatedAtMs || 0) > 8000)) {
+      if (geminiAcct && (state.justEnabled || (Date.now() - Number(state.geminiUsage.updatedAtMs || 0) > 8000))) {
         await Promise.race([pollGeminiUsage(false), bgSleep(1500)]).catch(() => {});
       }
       const usageQuota = getLiveUsageQuotaSnapshot(document);
       const modelDowngrade = typeof adapter.detectModelDowngrade === 'function' ? adapter.detectModelDowngrade(document) : null;
       const chatTitleNow = typeof adapter.detectConversationTitle === 'function' ? adapter.detectConversationTitle(document) : '';
+      const connectorHintsNow = typeof adapter.detectConnectorHints === 'function' ? adapter.detectConnectorHints(document) : '';
       const snapshot = {
         isGenerating: false,
         pendingUserTurn: typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document),
@@ -5990,6 +6059,7 @@
         usageQuota,
         contextPct: usageQuota ? usageQuota.pct : 0,
         chatTitle: chatTitleNow,
+        connectorHints: connectorHintsNow,
         lastTurnText: cleanText,
         groundTruth,
       };
@@ -6013,11 +6083,15 @@
         autoWrapUpEnabled: state.autoWrapUpEnabled !== false,
         autoWrapUpPct: state.autoWrapUpPct,
         sessionWrapUpSent: state.sessionWrapUpSent,
+        justEnabled: Boolean(state.justEnabled),
         mcpBusyElapsedMs: state.mcpBusySince ? (Date.now() - state.mcpBusySince) : 0,
         sessionActivitySinceMs: state.sessionActivitySinceMs,
       });
 
       const effectiveDecision = decision;
+      if (effectiveDecision.action !== 'wait' || effectiveDecision.reason === 'no_turn_text') {
+        state.justEnabled = false;
+      }
 
       if (effectiveDecision.action === 'wait') {
         state.status = effectiveDecision.state === 'mcp_busy'
@@ -6944,7 +7018,94 @@
       return [];
     }
 
+    function getAutoStateSnapshot() {
+      return {
+        version: AUTOCONTINUE_VERSION,
+        adapter: adapter ? adapter.id : '',
+        enabled: Boolean(state.enabled),
+        status: String(state.status || 'off'),
+        statusReason: String(state.statusReason || ''),
+        consecutiveCount: Number(state.consecutiveCount || 0),
+        maxConsecutive: normalizeTurnCap(state.maxConsecutive, DEFAULT_CONFIG.maxConsecutive),
+        maxTurns: normalizeTurnCap(state.maxConsecutive, DEFAULT_CONFIG.maxConsecutive),
+        autoAllow: Boolean(state.autoAllow),
+        continueMode: String(state.continueMode || DEFAULT_CONFIG.continueMode),
+        promptPreset: normalizePromptPreset(state.promptPreset),
+        minDelaySec: Number(state.minDelaySec || 0),
+        updatedAtMs: Date.now(),
+      };
+    }
+
+    function publishAutoState() {
+      if (!docRoot || !docRoot.dataset) return;
+      try {
+        docRoot.dataset.reboundAcState = JSON.stringify(getAutoStateSnapshot());
+      } catch { /* ignore */ }
+    }
+
+    function applyExternalConfig(raw) {
+      const cfg = normalizeExternalAutoConfig(raw);
+      const changed = [];
+      if (cfg.maxConsecutive !== undefined) {
+        state.maxConsecutive = cfg.maxConsecutive;
+        changed.push(`maxTurns=${formatTurnCap(cfg.maxConsecutive)}`);
+      }
+      if (cfg.autoAllow !== undefined) {
+        state.autoAllow = cfg.autoAllow;
+        changed.push(`autoAllow=${cfg.autoAllow}`);
+      }
+      if (cfg.continueMode !== undefined) {
+        state.continueMode = cfg.continueMode;
+        changed.push(`mode=${cfg.continueMode}`);
+      }
+      if (cfg.promptPreset !== undefined) {
+        promptPresetExplicit = true;
+        state.promptPreset = cfg.promptPreset;
+        changed.push(`preset=${cfg.promptPreset}`);
+      }
+      if (cfg.minDelaySec !== undefined) {
+        state.minDelaySec = cfg.minDelaySec;
+        changed.push(`delay=${cfg.minDelaySec}s`);
+      }
+      if (cfg.resetCounters) {
+        state.consecutiveCount = 0;
+        state.consecutiveRetries = 0;
+        state.allowCount = 0;
+        state.asyncWaitStreak = 0;
+      }
+      if (cfg.enabled !== undefined) {
+        changed.push(`auto=${cfg.enabled ? 'ON' : 'OFF'}`);
+        if (cfg.enabled !== state.enabled) {
+          setEnabled(cfg.enabled);
+        } else if (cfg.enabled) {
+          evaluatePage().catch(() => {});
+        }
+      }
+      if (changed.length) {
+        addLog('info', `Agent config: ${changed.join(', ')}`, true);
+      }
+      render();
+      publishAutoState();
+      return getAutoStateSnapshot();
+    }
+
+    function consumePendingExternalConfig(detail) {
+      let payload = (detail && typeof detail === 'object') ? detail : null;
+      if (!payload && docRoot && docRoot.dataset && docRoot.dataset.reboundAcPendingConfig) {
+        try {
+          payload = JSON.parse(docRoot.dataset.reboundAcPendingConfig);
+        } catch {
+          payload = null;
+        }
+        delete docRoot.dataset.reboundAcPendingConfig;
+      }
+      if (payload) {
+        applyExternalConfig(payload);
+      }
+    }
+
     function render() {
+      publishAutoState();
       const dotCls = !state.enabled
         ? (state.pausedByManualStop || state.status === 'paused_manual_stop' ? 'warn' : '')
         : state.status === 'generating' || state.status === 'awaiting_response' || state.status === 'waiting' || state.status === 'allowing' || state.status === 'mcp_busy' || state.status === 'cooldown'
@@ -7867,8 +8028,20 @@
     });
 
     snapshotCurrentTurns();
+    consumePendingExternalConfig(null);
     render();
     fetchGroundTruth().then(gt => { if (gt) render(); });
+    const onExternalConfigure = ev => {
+      if (docRoot && docRoot.dataset && docRoot.dataset.reboundAcOwner && docRoot.dataset.reboundAcOwner !== instanceId) {
+        return;
+      }
+      consumePendingExternalConfig(ev && ev.detail);
+    };
+    document.addEventListener('rebound-autocontinue-configure', onExternalConfigure);
+    window.__reboundAutoContinueControl = {
+      configure: applyExternalConfig,
+      getState: getAutoStateSnapshot,
+    };
     const onTakeover = ev => {
       const otherId = (ev && ev.detail && ev.detail.instanceId)
         || (docRoot && docRoot.dataset ? docRoot.dataset.reboundAcOwner : '');
@@ -7964,13 +8137,16 @@
       document.removeEventListener('keydown', onDocKeydown, true);
       document.removeEventListener('click', onDocClick, true);
       document.removeEventListener('rebound-autocontinue-takeover', onTakeover);
+      document.removeEventListener('rebound-autocontinue-configure', onExternalConfigure);
       if (host.isConnected) host.remove();
       if (docRoot && docRoot.dataset && docRoot.dataset.reboundAcOwner === instanceId) {
         delete docRoot.dataset.reboundAcOwner;
         delete docRoot.dataset.reboundAcVersion;
         delete docRoot.dataset.reboundAcHasCdp;
+        delete docRoot.dataset.reboundAcState;
       }
       window.__reboundAutoContinueMounted = false;
+      delete window.__reboundAutoContinueControl;
     }
 
     window.__reboundAutoContinueUnmount = unmountSelf;
@@ -8052,6 +8228,7 @@
     mergePromptWithComposerDraft,
     mergeUserMessageWithContinuation,
     normalizeTurnCap,
+    normalizeExternalAutoConfig,
     formatTurnCap,
     formatPillSummary,
     autoBoot,

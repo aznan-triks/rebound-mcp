@@ -3,6 +3,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.50.0] - 2026-12-22 — Strict Multi-Browser/Profile Targeting & Autonomous Child-Session Controls
+
+### Added
+
+**Plain** :
+- **Zero wrong-browser or wrong-tab file uploads**: background uploads now scan all open browsers and profiles, list available tabs first, and refuse to guess when two tabs share the same site.
+- **Autonomous child sessions with turn budgets and effort control**: spawned sibling chats can now turn Auto-Continue on or off, set a turn limit, choose a coding or general style, and pick low to maximum reasoning effort.
+- **Stricter window and tab isolation**: background browser and window tools now refuse ambiguous matches when several tabs or windows match, and generic chat titles can no longer steal another session's pending files.
+- **Instant wrap-up above 90% when turning Auto ON**: enabling Auto-Continue above 90% quota now sends the wrap-up message immediately and asks for a short, simple next-session prompt mentioning the MCP.
+
+**Technical** :
+- `rust/src/browser_upload.rs`, `rust/src/tools.rs`: added multi-browser CDP scanning (`connect_all_upload_endpoints`), read-only `action="list_tabs"` (permitted in read-only mode), exact filtering by `target_id`, `browser`, `browser_context_id`, and `account_prefix`, DOM identity probing (`accountLabel`, `visible`, `hasFocus`), and strict fail-closed `select_matching_tab_strict` refusing any `matches.len() > 1` match; upgraded static `<input type="file">` deep query to skip `webkitdirectory` and `capture` inputs.
+- `extensions/aistudio-bridge/autocontinue.js`, `extensions/aistudio-bridge/content.js`, `rust/src/aistudio.rs`: bumped `AUTOCONTINUE_VERSION` and `BRIDGE_VERSION` to `3.50.0`; added cross-world external control channel (`dataset.reboundAcPendingConfig`, `rebound-autocontinue-configure`, `dataset.reboundAcState`, `window.__reboundAutoContinueControl`, `normalizeExternalAutoConfig`) supporting `auto_continue`, `max_turns`, `auto_allow`, `continue_mode`, `prompt_preset` (protected from async profile overwrite), and `min_delay_sec` on Gemini Web, Claude.ai, and Google AI Studio; tightened `resolveScopedGroundTruth` single-session `pendingAttachments` isolation against generic tab titles; added explicit `port` routing to `CDP_ATTACH_FILES`.
+- `rust/src/web_agent_sessions.rs`, `rust/src/virtual_mouse.rs`: added `AutoContinueConfig` (`parse_auto_continue_config`, `js_configure_auto_continue_script`), smart `resolve_require_max_effort` (`true` for `high`/`max`/`xhigh`, `false` for `medium`/`low`), exact Gemini Web `high` vs `max`/`xhigh` effort cycling and Claude Web Extended Thinking disable support, `autoContinue` live telemetry in `status`/`read`/`list`, `browser` filter, strict `select_tab_index_with_policy(..., strict_unique=true)` on `configure`/`send`/`status`/`read` plus decisive-margin guard on multi-profile `spawn`, and fail-closed `virtual_mouse::win_impl::select_unique_window`.
+- `extensions/aistudio-bridge/autocontinue.js`, `extensions/aistudio-bridge/content.js`, `extensions/aistudio-bridge/protocol.js`: added `justEnabled` immediate >=90% wrap-up trigger on Auto activation (Gemini Web, Claude.ai, and AI Studio `maybeSendImmediateQuotaWrapUpOnAutoEnable`) and updated wrap-up prompts/notices to request a short, simple copy-paste next-session prompt explicitly mentioning the active MCP connector.
+- `rust/src/mcp.rs`, `rust/src/tools.rs`, `extensions/aistudio-bridge/protocol.js`, `LLM-GUIDE.md`, `test-aistudio-bridge.js`, `regressions.json`: updated multi-agent and strict-targeting instructions and added Rust + JS (#87, #88) regression tests.
+
 ## [3.49.5] - 2026-12-21 — Studio Shows Images and Job Output
 
 ### Fixed

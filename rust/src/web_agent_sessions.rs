@@ -3,14 +3,190 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::aistudio::normalize_browser_family;
 use crate::aistudio::ws::CdpSessionClient as CdpClient;
 use crate::aistudio::{discover_cdp_endpoints, probe_http_cdp_port, CdpEndpoint};
 
 pub const MAX_CONCURRENT_CHILDREN: usize = 3;
 pub const MAX_SPAWN_DEPTH: u8 = 1;
 pub const DEFAULT_EFFORT: &str = "high";
+pub const DEFAULT_CHILD_MAX_TURNS: u32 = 8;
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoContinueConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_allow: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continue_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_preset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_delay_sec: Option<u32>,
+}
+
+impl AutoContinueConfig {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.max_turns.is_none()
+            && self.auto_allow.is_none()
+            && self.continue_mode.is_none()
+            && self.prompt_preset.is_none()
+            && self.min_delay_sec.is_none()
+    }
+
+    pub fn to_js_payload(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        if let Some(v) = self.enabled {
+            obj.insert("enabled".into(), json!(v));
+        }
+        if let Some(v) = self.max_turns {
+            obj.insert("maxConsecutive".into(), json!(v));
+            obj.insert("maxTurns".into(), json!(v));
+        }
+        if let Some(v) = self.auto_allow {
+            obj.insert("autoAllow".into(), json!(v));
+        }
+        if let Some(ref v) = self.continue_mode {
+            obj.insert("continueMode".into(), json!(v));
+        }
+        if let Some(ref v) = self.prompt_preset {
+            obj.insert("promptPreset".into(), json!(v));
+        }
+        if let Some(v) = self.min_delay_sec {
+            obj.insert("minDelaySec".into(), json!(v));
+        }
+        Value::Object(obj)
+    }
+}
+
+pub fn parse_auto_continue_config(
+    args: &Value,
+    is_spawn: bool,
+    has_seed_prompt: bool,
+) -> Result<AutoContinueConfig> {
+    let explicit_enabled = args.get("auto_continue").and_then(|v| v.as_bool());
+    let max_turns = if let Some(raw) = args.get("max_turns") {
+        if raw.is_null() {
+            None
+        } else if let Some(n) = raw.as_u64() {
+            Some((n.min(5000)) as u32)
+        } else {
+            bail!("Invalid 'max_turns' (expected integer 0..5000 where 0 = unlimited)");
+        }
+    } else {
+        None
+    };
+    let explicit_auto_allow = args.get("auto_allow").and_then(|v| v.as_bool());
+    let continue_mode = if let Some(raw) = args
+        .get("continue_mode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let low = raw.to_ascii_lowercase();
+        match low.as_str() {
+            "until_done" | "cues_only" => Some(low),
+            other => bail!("Invalid 'continue_mode' '{other}' (expected: until_done, cues_only)"),
+        }
+    } else {
+        None
+    };
+    let prompt_preset = if let Some(raw) = args
+        .get("prompt_preset")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let low = raw.to_ascii_lowercase();
+        match low.as_str() {
+            "general" | "dev" => Some(low),
+            other => bail!("Invalid 'prompt_preset' '{other}' (expected: general, dev)"),
+        }
+    } else {
+        None
+    };
+    let min_delay_sec = if let Some(raw) = args.get("min_delay_sec") {
+        if raw.is_null() {
+            None
+        } else if let Some(n) = raw.as_u64() {
+            Some((n.min(300)) as u32)
+        } else {
+            bail!("Invalid 'min_delay_sec' (expected integer 0..300)");
+        }
+    } else {
+        None
+    };
+
+    let enabled = if let Some(b) = explicit_enabled {
+        Some(b)
+    } else if is_spawn {
+        if max_turns == Some(1) {
+            // Single-turn task explicitly estimated at 1 turn -> no multi-turn auto-continuation needed.
+            Some(false)
+        } else if has_seed_prompt || max_turns.is_some() {
+            // Autonomous worker spawned with a task or turn budget -> enable Auto-Continue by default.
+            Some(true)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let eff_max_turns = if max_turns.is_some() {
+        max_turns
+    } else if is_spawn && enabled == Some(true) {
+        Some(DEFAULT_CHILD_MAX_TURNS)
+    } else {
+        None
+    };
+
+    let eff_auto_allow = if explicit_auto_allow.is_some() {
+        explicit_auto_allow
+    } else if is_spawn && enabled == Some(true) {
+        Some(true)
+    } else {
+        None
+    };
+
+    Ok(AutoContinueConfig {
+        enabled,
+        max_turns: eff_max_turns,
+        auto_allow: eff_auto_allow,
+        continue_mode,
+        prompt_preset,
+        min_delay_sec,
+    })
+}
+
+pub fn resolve_require_max_effort(effort: &str, explicit: Option<bool>) -> bool {
+    if let Some(v) = explicit {
+        return v;
+    }
+    matches!(effort, "high" | "max" | "xhigh")
+}
+
+fn browser_matches_filter(tab_browser: &str, filter: &str) -> bool {
+    let fq = filter.trim().to_ascii_lowercase();
+    if fq.is_empty() || fq == "auto" {
+        return true;
+    }
+    let tb = tab_browser.trim().to_ascii_lowercase();
+    if tb.contains(&fq) {
+        return true;
+    }
+    let fam_f = normalize_browser_family(&fq);
+    let fam_t = normalize_browser_family(&tb);
+    !fam_f.is_empty() && fam_f != "auto" && fam_f == fam_t
+}
 
 const HTTPS_SCHEME: &str = "https";
 const GEMINI_HOST: &str = "gemini.google.com";
@@ -99,6 +275,8 @@ pub struct SpawnedChild {
     pub url: String,
     pub model: String,
     pub effort: String,
+    pub auto_continue: Option<bool>,
+    pub max_turns: Option<u32>,
     pub cdp_port: u16,
     pub parent_target_id: String,
     pub parent_session: String,
@@ -135,13 +313,27 @@ impl WebSessionRegistry {
         self.children.insert(child.target_id.clone(), child);
     }
 
-    pub fn update_config(&mut self, target_id: &str, model: Option<&str>, effort: Option<&str>) {
+    pub fn update_config(
+        &mut self,
+        target_id: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        auto_cfg: Option<&AutoContinueConfig>,
+    ) {
         if let Some(c) = self.children.get_mut(target_id) {
             if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
                 c.model = m.trim().to_string();
             }
             if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
                 c.effort = e.trim().to_string();
+            }
+            if let Some(ac) = auto_cfg {
+                if let Some(en) = ac.enabled {
+                    c.auto_continue = Some(en);
+                }
+                if let Some(mt) = ac.max_turns {
+                    c.max_turns = Some(mt);
+                }
             }
         }
     }
@@ -385,12 +577,55 @@ pub fn select_best_tab_index(
     surface_filter: Option<WebSurfaceKind>,
     exclude_spawned: Option<&HashSet<String>>,
 ) -> Result<usize> {
+    select_tab_index_with_policy(
+        tabs,
+        target_id,
+        None,
+        browser_context_id,
+        url_contains,
+        title,
+        surface_filter,
+        exclude_spawned,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn select_tab_index_with_policy(
+    tabs: &[CdpTab],
+    target_id: Option<&str>,
+    browser_filter: Option<&str>,
+    browser_context_id: Option<&str>,
+    url_contains: Option<&str>,
+    title: Option<&str>,
+    surface_filter: Option<WebSurfaceKind>,
+    exclude_spawned: Option<&HashSet<String>>,
+    strict_unique: bool,
+) -> Result<usize> {
     if let Some(tid) = target_id.filter(|s| !s.trim().is_empty()) {
-        return tabs
+        let idx = tabs
             .iter()
             .position(|t| t.target_id == tid)
-            .ok_or_else(|| anyhow!("Tab target_id '{tid}' not found in any active Chromium profile"));
+            .ok_or_else(|| anyhow!("Tab target_id '{tid}' not found in any active Chromium profile"))?;
+        if let Some(bf) = browser_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            if !browser_matches_filter(&tabs[idx].browser, bf) {
+                bail!(
+                    "Tab target_id '{tid}' belongs to browser '{}', not requested browser '{bf}'. Call action='list' to confirm the exact target_id.",
+                    tabs[idx].browser
+                );
+            }
+        }
+        if let Some(cq) = browser_context_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if !tabs[idx].browser_context_id.is_empty() && tabs[idx].browser_context_id != cq {
+                bail!(
+                    "Tab target_id '{tid}' belongs to browserContextId '{}', not requested '{cq}'.",
+                    tabs[idx].browser_context_id
+                );
+            }
+        }
+        return Ok(idx);
     }
+    let bf_q = browser_filter.map(str::trim).filter(|s| !s.is_empty());
     let ctx_q = browser_context_id
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -409,6 +644,11 @@ pub fn select_best_tab_index(
         .filter(|(_, t)| {
             if let Some(sp) = exclude_spawned {
                 if sp.contains(&t.target_id) {
+                    return false;
+                }
+            }
+            if let Some(bf) = bf_q {
+                if !browser_matches_filter(&t.browser, bf) {
                     return false;
                 }
             }
@@ -443,6 +683,32 @@ pub fn select_best_tab_index(
         bail!("No matching web AI chat tab found in active Chromium profiles.");
     }
     candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    if strict_unique && candidates.len() > 1 {
+        let listed: Vec<String> = candidates
+            .iter()
+            .take(12)
+            .map(|(idx, _)| {
+                let t = &tabs[*idx];
+                format!(
+                    "  - \"{}\" ({}) [browser={}, cdp_port={}, browser_context_id={}, account=\"{}\", target_id={}]",
+                    t.title,
+                    t.url,
+                    t.browser,
+                    t.cdp_port,
+                    t.browser_context_id,
+                    t.account_label,
+                    t.target_id
+                )
+            })
+            .collect();
+        bail!(
+            "Refused ambiguous target: {} matching web AI tabs exist across active browsers/profiles. Pass exact 'target_id' (from detect_surface/list/spawn) so prompts or settings are never sent to the wrong tab:\n{}",
+            candidates.len(),
+            listed.join("\n")
+        );
+    }
+
     Ok(candidates[0].0)
 }
 
@@ -818,6 +1084,15 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     }}
   }}
 
+  let autoContinue = null;
+  try {{
+    if (window.__reboundAutoContinueControl && typeof window.__reboundAutoContinueControl.getState === 'function') {{
+      autoContinue = window.__reboundAutoContinueControl.getState();
+    }} else if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.reboundAcState) {{
+      autoContinue = JSON.parse(document.documentElement.dataset.reboundAcState);
+    }}
+  }} catch (e) {{ autoContinue = null; }}
+
   const lastReply = assistantTexts.length ? assistantTexts[assistantTexts.length - 1] : '';
   const status = document.readyState !== 'complete'
     ? 'loading'
@@ -834,6 +1109,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     status,
     model,
     effort,
+    autoContinue,
     messageCount: assistantTexts.length,
     lastReply: lastReply.slice(0, maxChars),
     preview: lastReply.slice(0, 280),
@@ -927,20 +1203,24 @@ fn js_configure_tab_script(
   }}
 
   const wantHigh = /^(high|max|xhigh)$/i.test(wantEffort);
+  const wantMaxExact = /^(max|xhigh)$/i.test(wantEffort);
   if (surface === 'gemini_web') {{
     const badge = firstVisible(['.gm-effort-badge']);
     if (badge) {{
       const matchesWant = (txt) => {{
         const low = norm(txt).toLowerCase();
-        if (low.includes(wantEffort.toLowerCase())) return true;
-        return wantHigh && /\b(high|max|xhigh)\b/.test(low);
+        if (wantMaxExact) return /\b(max|xhigh)\b/.test(low);
+        if (wantEffort.toLowerCase() === 'high') return /\bhigh\b/.test(low) && !/\b(xhigh|max)\b/.test(low);
+        if (wantEffort.toLowerCase() === 'medium') return /\b(med|medium)\b/.test(low);
+        if (wantEffort.toLowerCase() === 'low') return /\blow\b/.test(low);
+        return low.includes(wantEffort.toLowerCase());
       }};
       let curEff = norm(badge.innerText || badge.getAttribute('aria-label'));
       if (matchesWant(curEff)) {{
         actions.push('effort_already_active:' + curEff);
       }} else {{
         let matched = false;
-        for (let step = 0; step < 5; step++) {{
+        for (let step = 0; step < 6; step++) {{
           badge.click();
           await sleep(200);
           curEff = norm(badge.innerText || badge.getAttribute('aria-label'));
@@ -958,7 +1238,7 @@ fn js_configure_tab_script(
         if (!curEff.toLowerCase().includes(wantEffort.toLowerCase())) {{
           sliderPill.click();
           await sleep(250);
-          const picked = await clickMatchingOption(wantEffort) || (wantHigh && (await clickMatchingOption('high') || await clickMatchingOption('max')));
+          const picked = await clickMatchingOption(wantEffort) || (wantMaxExact && (await clickMatchingOption('xhigh') || await clickMatchingOption('max'))) || (wantHigh && await clickMatchingOption('high'));
           actions.push(picked ? 'effort_selected:' + wantEffort : 'effort_control_seen:' + curEff);
         }} else {{
           actions.push('effort_already_active:' + curEff);
@@ -976,8 +1256,12 @@ fn js_configure_tab_script(
         extBtn.click();
         await sleep(250);
         actions.push('claude_extended_thinking_enabled');
+      }} else if (!wantHigh && isOn) {{
+        extBtn.click();
+        await sleep(250);
+        actions.push('claude_extended_thinking_disabled');
       }} else {{
-        actions.push('claude_thinking_state:' + (isOn ? 'on' : pressed || 'observed'));
+        actions.push('claude_thinking_state:' + (isOn ? 'on' : pressed || 'off'));
       }}
     }} else {{
       actions.push('claude_effort_control_not_found');
@@ -987,7 +1271,7 @@ fn js_configure_tab_script(
     if (thinkSel) {{
       thinkSel.click();
       await sleep(250);
-      const picked = await clickMatchingOption(wantEffort) || (wantHigh && (await clickMatchingOption('high') || await clickMatchingOption('xhigh')));
+      const picked = await clickMatchingOption(wantEffort) || (wantMaxExact && (await clickMatchingOption('xhigh') || await clickMatchingOption('max'))) || (wantHigh && await clickMatchingOption('high'));
       actions.push(picked ? 'aistudio_thinking_selected:' + wantEffort : 'aistudio_thinking_unchanged');
     }} else {{
       actions.push('aistudio_thinking_control_not_found');
@@ -995,6 +1279,43 @@ fn js_configure_tab_script(
   }}
 
   return {{ ok: true, actions }};
+}})()"#
+    )
+}
+
+pub fn js_configure_auto_continue_script(cfg: &AutoContinueConfig) -> String {
+    let payload_json = serde_json::to_string(&cfg.to_js_payload()).unwrap_or_else(|_| "{}".to_string());
+    format!(
+        r#"(function() {{
+  const cfg = {payload_json};
+  const docRoot = document.documentElement;
+  let directState = null;
+  if (docRoot && docRoot.dataset) {{
+    docRoot.dataset.reboundAcPendingConfig = JSON.stringify(cfg);
+  }}
+  if (window.__reboundAutoContinueControl && typeof window.__reboundAutoContinueControl.configure === 'function') {{
+    try {{
+      directState = window.__reboundAutoContinueControl.configure(cfg);
+      if (docRoot && docRoot.dataset) delete docRoot.dataset.reboundAcPendingConfig;
+    }} catch (e) {{}}
+  }} else {{
+    try {{
+      document.dispatchEvent(new CustomEvent('rebound-autocontinue-configure', {{ detail: cfg }}));
+    }} catch (e) {{}}
+  }}
+  let liveState = directState;
+  if (!liveState && docRoot && docRoot.dataset && docRoot.dataset.reboundAcState) {{
+    try {{ liveState = JSON.parse(docRoot.dataset.reboundAcState); }} catch (e) {{}}
+  }}
+  const pendingQueued = Boolean(docRoot && docRoot.dataset && docRoot.dataset.reboundAcPendingConfig);
+  return {{
+    ok: true,
+    applied: Boolean(liveState) || pendingQueued,
+    live: Boolean(liveState),
+    pending: pendingQueued,
+    requested: cfg,
+    state: liveState
+  }};
 }})()"#
     )
 }
@@ -1509,6 +1830,11 @@ pub async fn execute_web_agent_sessions(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let browser_filter = args
+        .get("browser")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let browser_context_id = args
         .get("browser_context_id")
         .and_then(|v| v.as_str())
@@ -1533,11 +1859,22 @@ pub async fn execute_web_agent_sessions(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let effort_arg = normalize_effort(args.get("effort").and_then(|v| v.as_str()))?;
-    let require_max_effort = args
-        .get("require_max_effort")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let effort_explicit = args
+        .get("effort")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effort_arg = normalize_effort(effort_explicit)?;
+    let require_max_effort = resolve_require_max_effort(
+        &effort_arg,
+        args.get("require_max_effort").and_then(|v| v.as_bool()),
+    );
+    let has_prompt_arg = args
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let auto_cfg = parse_auto_continue_config(args, action == "spawn", has_prompt_arg)?;
     let step_timeout = budget.min(Duration::from_secs(8)).max(Duration::from_secs(2));
 
     let endpoints = resolve_cdp_endpoints(cdp_port).await?;
@@ -1598,25 +1935,29 @@ pub async fn execute_web_agent_sessions(
                 web_tabs.sort_by(|a, b| b.0.cmp(&a.0));
                 let web_tabs_json: Vec<Value> = web_tabs.into_iter().map(|(_, v)| v).collect();
 
-                let recommended_idx = select_best_tab_index(
+                let recommended_idx = select_tab_index_with_policy(
                     &flat_tabs,
                     parent_target_id.or(target_id),
+                    browser_filter,
                     browser_context_id,
                     url_contains,
                     title,
                     surface_arg,
                     Some(&spawned_ids),
+                    false,
                 )
                 .ok()
                 .or_else(|| {
-                    select_best_tab_index(
+                    select_tab_index_with_policy(
                         &flat_tabs,
                         target_id,
+                        browser_filter,
                         browser_context_id,
                         url_contains,
                         title,
                         surface_arg,
                         None,
+                        false,
                     )
                     .ok()
                 });
@@ -1670,6 +2011,8 @@ pub async fn execute_web_agent_sessions(
                             "role": c.role,
                             "model": c.model,
                             "effort": c.effort,
+                            "autoContinue": c.auto_continue,
+                            "maxTurns": c.max_turns,
                             "depth": c.depth,
                             "cdpPort": c.cdp_port,
                             "parentSession": c.parent_session,
@@ -1702,8 +2045,9 @@ pub async fn execute_web_agent_sessions(
                         "maxConcurrentChildren": MAX_CONCURRENT_CHILDREN,
                         "maxDepth": MAX_SPAWN_DEPTH,
                         "defaultEffort": DEFAULT_EFFORT,
+                        "defaultChildMaxTurns": DEFAULT_CHILD_MAX_TURNS,
                     },
-                    "workflowHint": "To spawn a parallel worker in YOUR exact Chrome profile & window: call action='spawn' with parent_target_id=recommendedParentTargetId, role='<label>', prompt='<self-contained task>'. Poll action='status', read with action='read', then action='close'.",
+                    "workflowHint": "To spawn a parallel worker in YOUR exact browser profile & window: call action='spawn' with parent_target_id=recommendedParentTargetId, role='<label>', effort='high'|'max'|'medium'|'low', auto_continue=true|false, max_turns=<estimated turns, 0=unlimited>, prompt_preset='dev'|'general', and prompt='<self-contained task>'. Always pass exact target_id on configure/send/status/read/close.",
                     "activeTab": active_inspection,
                     "openWebAiTabs": web_tabs_json,
                     "spawnedChildren": children,
@@ -1715,20 +2059,72 @@ pub async fn execute_web_agent_sessions(
                 let depth = args.get("parent_depth").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
                 registry().lock().unwrap().can_spawn(depth)?;
 
-                let parent_idx = select_best_tab_index(
+                let explicit_parent = parent_target_id.or(target_id);
+                let parent_idx = select_tab_index_with_policy(
                     &flat_tabs,
-                    parent_target_id.or(target_id),
+                    explicit_parent,
+                    browser_filter,
                     browser_context_id,
                     url_contains,
                     title,
                     surface_arg,
-                    if parent_target_id.is_some() || target_id.is_some() {
+                    if explicit_parent.is_some() {
                         None
                     } else {
                         Some(&spawned_ids)
                     },
+                    false,
                 )
                 .ok();
+
+                // When multiple distinct (browser port, Chrome profile) pairs have open AI tabs and
+                // the caller omitted parent_target_id/browser_context_id, refuse to guess unless
+                // a single parent tab wins decisively by score.
+                if explicit_parent.is_none() && browser_context_id.is_none() {
+                    let mut scored_ai: Vec<&CdpTab> = flat_tabs
+                        .iter()
+                        .filter(|t| {
+                            t.surface.is_some()
+                                && !spawned_ids.contains(&t.target_id)
+                                && browser_filter
+                                    .map(|bf| browser_matches_filter(&t.browser, bf))
+                                    .unwrap_or(true)
+                        })
+                        .collect();
+                    let distinct_profiles: HashSet<(u16, &str)> = scored_ai
+                        .iter()
+                        .map(|t| (t.cdp_port, t.browser_context_id.as_str()))
+                        .collect();
+                    if distinct_profiles.len() > 1 {
+                        scored_ai.sort_by(|a, b| b.match_score.cmp(&a.match_score));
+                        let top = scored_ai[0].match_score;
+                        let second = scored_ai.get(1).map(|t| t.match_score).unwrap_or(i32::MIN);
+                        if top < 40 || (top - second) < 20 {
+                            let listed: Vec<String> = scored_ai
+                                .iter()
+                                .take(10)
+                                .map(|t| {
+                                    format!(
+                                        "  - \"{}\" ({}) [browser={}, cdp_port={}, browser_context_id={}, account=\"{}\", score={}, target_id={}]",
+                                        t.title,
+                                        t.url,
+                                        t.browser,
+                                        t.cdp_port,
+                                        t.browser_context_id,
+                                        t.account_label,
+                                        t.match_score,
+                                        t.target_id
+                                    )
+                                })
+                                .collect();
+                            bail!(
+                                "Refused ambiguous spawn across {} distinct browser profiles (no single parent tab matched decisively). Call web_agent_sessions(action='detect_surface') first and pass parent_target_id:\n{}",
+                                distinct_profiles.len(),
+                                listed.join("\n")
+                            );
+                        }
+                    }
+                }
 
                 let (b_idx, parent_tab_opt) = match parent_idx {
                     Some(idx) => (tab_owner[idx], Some(flat_tabs[idx].clone())),
@@ -1787,6 +2183,8 @@ pub async fn execute_web_agent_sessions(
                     url: new_url.clone(),
                     model: model_arg.unwrap_or("").to_string(),
                     effort: effort_arg.clone(),
+                    auto_continue: auto_cfg.enabled,
+                    max_turns: auto_cfg.max_turns,
                     cdp_port: ep_clone.port,
                     parent_target_id: parent_tid_str.clone(),
                     parent_session: ctx.session_id.clone(),
@@ -1802,76 +2200,88 @@ pub async fn execute_web_agent_sessions(
                     .filter(|s| !s.is_empty());
 
                 let mut config_result = Value::Null;
+                let mut auto_continue_result = Value::Null;
                 let mut send_result = Value::Null;
                 let mut composer_ready = false;
 
-                if model_arg.is_some() || seed_prompt.is_some() {
-                    if let Ok(sid) =
-                        attach_tab(&mut browsers[b_idx].cdp, &new_tid, step_timeout).await
-                    {
-                        let wait_cap = budget.min(Duration::from_secs(6));
-                        composer_ready = wait_for_composer_ready(
-                            &mut browsers[b_idx].cdp,
+                if let Ok(sid) =
+                    attach_tab(&mut browsers[b_idx].cdp, &new_tid, step_timeout).await
+                {
+                    let wait_cap = budget.min(Duration::from_secs(6));
+                    composer_ready = wait_for_composer_ready(
+                        &mut browsers[b_idx].cdp,
+                        &sid,
+                        wait_cap,
+                        step_timeout,
+                    )
+                    .await;
+                    if composer_ready {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                    if let Ok(cfg) = browsers[b_idx]
+                        .cdp
+                        .eval_json(
                             &sid,
-                            wait_cap,
+                            &js_configure_tab_script(surface, model_arg, &effort_arg),
                             step_timeout,
                         )
-                        .await;
-                        if composer_ready {
-                            tokio::time::sleep(Duration::from_millis(350)).await;
-                        }
-                        if let Ok(cfg) = browsers[b_idx]
+                        .await
+                    {
+                        config_result = cfg;
+                    }
+                    if !auto_cfg.is_empty() {
+                        if let Ok(ac_res) = browsers[b_idx]
                             .cdp
                             .eval_json(
                                 &sid,
-                                &js_configure_tab_script(surface, model_arg, &effort_arg),
+                                &js_configure_auto_continue_script(&auto_cfg),
                                 step_timeout,
                             )
                             .await
                         {
-                            config_result = cfg;
+                            auto_continue_result = ac_res;
                         }
-                        if let Some(p) = seed_prompt {
-                            let mut effort_blocked: Option<String> = None;
-                            if require_max_effort {
-                                if let Ok(st) = browsers[b_idx]
-                                    .cdp
-                                    .eval_json(&sid, &js_inspect_tab_script(surface, 120), step_timeout)
-                                    .await
+                    }
+                    if let Some(p) = seed_prompt {
+                        let mut effort_blocked: Option<String> = None;
+                        if require_max_effort {
+                            if let Ok(st) = browsers[b_idx]
+                                .cdp
+                                .eval_json(&sid, &js_inspect_tab_script(surface, 120), step_timeout)
+                                .await
+                            {
+                                let eff = st.get("effort").and_then(|v| v.as_str()).unwrap_or("");
+                                if !eff.is_empty()
+                                    && !is_junk_ui_token(eff)
+                                    && !is_high_effort_label(eff)
                                 {
-                                    let eff = st.get("effort").and_then(|v| v.as_str()).unwrap_or("");
-                                    if !eff.is_empty()
-                                        && !is_junk_ui_token(eff)
-                                        && !is_high_effort_label(eff)
-                                    {
-                                        effort_blocked = Some(eff.to_string());
-                                    }
+                                    effort_blocked = Some(eff.to_string());
                                 }
                             }
-                            if let Some(low_eff) = effort_blocked {
-                                send_result = json!({
-                                    "ok": false,
-                                    "effortGuardBlocked": true,
-                                    "observedEffort": low_eff,
-                                    "note": format!("Effort guard held prompt on '{new_tid}' because observed effort '{low_eff}' is below high/max. Call configure/send or pass require_max_effort=false.")
-                                });
-                            } else {
-                                match send_prompt_to_tab(
-                                    &mut browsers[b_idx].cdp,
-                                    &sid,
-                                    p,
-                                    step_timeout,
-                                )
-                                .await
-                                {
-                                    Ok(sr) => send_result = sr,
-                                    Err(e) => {
-                                        send_result = json!({
-                                            "ok": false,
-                                            "pending": true,
-                                            "note": format!("Tab opened in same Chrome profile; call web_agent_sessions(action='send', target_id='{new_tid}', prompt=...) once page finishes loading ({e})")
-                                        });
-                                    }
+                        }
+                        if let Some(low_eff) = effort_blocked {
+                            send_result = json!({
+                                "ok": false,
+                                "effortGuardBlocked": true,
+                                "observedEffort": low_eff,
+                                "note": format!("Effort guard held prompt on '{new_tid}' because observed effort '{low_eff}' is below high/max. Call configure/send or pass effort='medium'/'low' or require_max_effort=false.")
+                            });
+                        } else {
+                            match send_prompt_to_tab(
+                                &mut browsers[b_idx].cdp,
+                                &sid,
+                                p,
+                                step_timeout,
+                            )
+                            .await
+                            {
+                                Ok(sr) => send_result = sr,
+                                Err(e) => {
+                                    send_result = json!({
+                                        "ok": false,
+                                        "pending": true,
+                                        "note": format!("Tab opened in same Chrome profile; call web_agent_sessions(action='send', target_id='{new_tid}', prompt=...) once page finishes loading ({e})")
+                                    });
                                 }
                             }
                         }
@@ -1895,6 +2305,9 @@ pub async fn execute_web_agent_sessions(
                     "role": role,
                     "requestedModel": model_arg.unwrap_or(""),
                     "requestedEffort": effort_arg,
+                    "requireMaxEffort": require_max_effort,
+                    "requestedAutoContinue": auto_cfg,
+                    "autoContinue": auto_continue_result,
                     "composerReady": composer_ready,
                     "depth": depth + 1,
                     "configure": config_result,
@@ -1904,49 +2317,74 @@ pub async fn execute_web_agent_sessions(
             }
 
             "configure" => {
-                let idx = select_best_tab_index(
+                let idx = select_tab_index_with_policy(
                     &flat_tabs,
                     target_id,
+                    browser_filter,
                     browser_context_id,
                     url_contains,
                     title,
                     surface_arg,
                     None,
+                    true,
                 )?;
                 let tab = &flat_tabs[idx];
                 let b_idx = tab_owner[idx];
                 let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
                 let sid = attach_tab(&mut browsers[b_idx].cdp, &tab.target_id, step_timeout).await?;
-                let res = browsers[b_idx]
-                    .cdp
-                    .eval_json(
-                        &sid,
-                        &js_configure_tab_script(surf, model_arg, &effort_arg),
-                        step_timeout,
-                    )
-                    .await?;
+                let res = if model_arg.is_some() || effort_explicit.is_some() || auto_cfg.is_empty() {
+                    browsers[b_idx]
+                        .cdp
+                        .eval_json(
+                            &sid,
+                            &js_configure_tab_script(surf, model_arg, &effort_arg),
+                            step_timeout,
+                        )
+                        .await?
+                } else {
+                    json!({ "ok": true, "actions": ["model_effort_unchanged"] })
+                };
+                let auto_res = if !auto_cfg.is_empty() {
+                    browsers[b_idx]
+                        .cdp
+                        .eval_json(
+                            &sid,
+                            &js_configure_auto_continue_script(&auto_cfg),
+                            step_timeout,
+                        )
+                        .await?
+                } else {
+                    Value::Null
+                };
                 let state = browsers[b_idx]
                     .cdp
                     .eval_json(&sid, &js_inspect_tab_script(surf, 200), step_timeout)
                     .await?;
                 let observed_effort = state.get("effort").and_then(|v| v.as_str()).unwrap_or("");
                 let effort_ok = !require_max_effort
+                    || (model_arg.is_none() && effort_explicit.is_none() && !auto_cfg.is_empty())
                     || observed_effort.is_empty()
                     || is_junk_ui_token(observed_effort)
                     || is_high_effort_label(observed_effort);
-                registry()
-                    .lock()
-                    .unwrap()
-                    .update_config(&tab.target_id, model_arg, Some(&effort_arg));
+                registry().lock().unwrap().update_config(
+                    &tab.target_id,
+                    model_arg,
+                    effort_explicit.map(|_| effort_arg.as_str()),
+                    if auto_cfg.is_empty() { None } else { Some(&auto_cfg) },
+                );
                 let out = json!({
                     "ok": effort_ok,
                     "action": "configure",
                     "targetId": tab.target_id,
+                    "browser": tab.browser,
                     "browserContextId": tab.browser_context_id,
                     "cdpPort": tab.cdp_port,
                     "surface": surf.as_str(),
                     "requestedModel": model_arg.unwrap_or(""),
-                    "requestedEffort": effort_arg,
+                    "requestedEffort": effort_explicit.unwrap_or(""),
+                    "requireMaxEffort": require_max_effort,
+                    "requestedAutoContinue": auto_cfg,
+                    "autoContinue": auto_res,
                     "effortGuardPassed": effort_ok,
                     "details": res,
                     "observed": state,
@@ -1961,14 +2399,16 @@ pub async fn execute_web_agent_sessions(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("Missing 'prompt' for action='send'")?;
-                let idx = select_best_tab_index(
+                let idx = select_tab_index_with_policy(
                     &flat_tabs,
                     target_id,
+                    browser_filter,
                     browser_context_id,
                     url_contains,
                     title,
                     surface_arg,
                     None,
+                    true,
                 )?;
                 let tab = &flat_tabs[idx];
                 let b_idx = tab_owner[idx];
@@ -1983,7 +2423,7 @@ pub async fn execute_web_agent_sessions(
                 )
                 .await;
 
-                if model_arg.is_some() || require_max_effort {
+                if model_arg.is_some() || effort_explicit.is_some() || require_max_effort {
                     let _ = browsers[b_idx]
                         .cdp
                         .eval_json(
@@ -2000,12 +2440,33 @@ pub async fn execute_web_agent_sessions(
                         let eff = st.get("effort").and_then(|v| v.as_str()).unwrap_or("");
                         if !eff.is_empty() && !is_junk_ui_token(eff) && !is_high_effort_label(eff) {
                             bail!(
-                                "Effort guard refused send on target '{}': observed effort '{}' is below required high/max effort. Re-run configure or pass require_max_effort=false.",
+                                "Effort guard refused send on target '{}': observed effort '{}' is below required high/max effort. Re-run configure or pass effort='medium'/'low' or require_max_effort=false.",
                                 tab.target_id,
                                 eff
                             );
                         }
                     }
+                }
+
+                let mut auto_res = Value::Null;
+                if !auto_cfg.is_empty() {
+                    if let Ok(r) = browsers[b_idx]
+                        .cdp
+                        .eval_json(
+                            &sid,
+                            &js_configure_auto_continue_script(&auto_cfg),
+                            step_timeout,
+                        )
+                        .await
+                    {
+                        auto_res = r;
+                    }
+                    registry().lock().unwrap().update_config(
+                        &tab.target_id,
+                        model_arg,
+                        effort_explicit.map(|_| effort_arg.as_str()),
+                        Some(&auto_cfg),
+                    );
                 }
 
                 let sent =
@@ -2014,24 +2475,28 @@ pub async fn execute_web_agent_sessions(
                     "ok": true,
                     "action": "send",
                     "targetId": tab.target_id,
+                    "browser": tab.browser,
                     "browserContextId": tab.browser_context_id,
                     "cdpPort": tab.cdp_port,
                     "surface": surf.as_str(),
                     "promptChars": prompt.chars().count(),
+                    "autoContinue": auto_res,
                     "submit": sent,
                 });
                 Ok(serde_json::to_string_pretty(&out)?)
             }
 
             "status" | "read" => {
-                let idx = select_best_tab_index(
+                let idx = select_tab_index_with_policy(
                     &flat_tabs,
                     target_id,
+                    browser_filter,
                     browser_context_id,
                     url_contains,
                     title,
                     surface_arg,
                     None,
+                    true,
                 )?;
                 let tab = &flat_tabs[idx];
                 let b_idx = tab_owner[idx];
@@ -2050,6 +2515,7 @@ pub async fn execute_web_agent_sessions(
                     obj.insert("ok".into(), json!(true));
                     obj.insert("action".into(), json!(action));
                     obj.insert("targetId".into(), json!(tab.target_id));
+                    obj.insert("browser".into(), json!(tab.browser));
                     obj.insert("browserContextId".into(), json!(tab.browser_context_id));
                     obj.insert("cdpPort".into(), json!(tab.cdp_port));
                 }
@@ -2268,6 +2734,8 @@ mod tests {
                 url: format!("{HTTPS_SCHEME}://{GEMINI_HOST}/app"),
                 model: "Pro".into(),
                 effort: "high".into(),
+                auto_continue: Some(true),
+                max_turns: Some(12),
                 cdp_port: 9222,
                 parent_target_id: "parent-0".into(),
                 parent_session: "s0".into(),
@@ -2527,5 +2995,120 @@ mod tests {
             "stray tab in wrong profile must be closed automatically"
         );
         cdp_bad.close().await;
+    }
+
+    #[test]
+    fn auto_continue_config_parsing_smart_effort_and_strict_disambiguation() {
+        // 1. Spawn with prompt defaults to auto_continue=true, max_turns=8, auto_allow=true.
+        let cfg_default = parse_auto_continue_config(&json!({ "prompt": "Implement tests" }), true, true).unwrap();
+        assert_eq!(cfg_default.enabled, Some(true));
+        assert_eq!(cfg_default.max_turns, Some(DEFAULT_CHILD_MAX_TURNS));
+        assert_eq!(cfg_default.auto_allow, Some(true));
+
+        // 2. Spawn estimated at 1 turn defaults to auto_continue=false.
+        let cfg_single = parse_auto_continue_config(&json!({ "prompt": "One-shot summary", "max_turns": 1 }), true, true).unwrap();
+        assert_eq!(cfg_single.enabled, Some(false));
+        assert_eq!(cfg_single.max_turns, Some(1));
+
+        // 3. Spawn with explicit autonomy calibration (dev preset, 20 turns, auto_allow, delay).
+        let cfg_dev = parse_auto_continue_config(
+            &json!({
+                "auto_continue": true,
+                "max_turns": 20,
+                "auto_allow": true,
+                "continue_mode": "until_done",
+                "prompt_preset": "dev",
+                "min_delay_sec": 5
+            }),
+            true,
+            true,
+        )
+        .unwrap();
+        let js_payload = cfg_dev.to_js_payload();
+        assert_eq!(js_payload["enabled"], json!(true));
+        assert_eq!(js_payload["maxConsecutive"], json!(20));
+        assert_eq!(js_payload["promptPreset"], json!("dev"));
+        assert_eq!(js_payload["continueMode"], json!("until_done"));
+        assert_eq!(js_payload["minDelaySec"], json!(5));
+        let script = js_configure_auto_continue_script(&cfg_dev);
+        assert!(script.contains("reboundAcPendingConfig"));
+        assert!(script.contains("rebound-autocontinue-configure"));
+
+        // 4. Configure with no auto params produces empty config (never clobbers live Auto state).
+        let cfg_noop = parse_auto_continue_config(&json!({ "model": "Pro" }), false, false).unwrap();
+        assert!(cfg_noop.is_empty());
+
+        // 5. Smart require_max_effort: true for high/max/xhigh, false for medium/low unless overridden.
+        assert!(resolve_require_max_effort("high", None));
+        assert!(resolve_require_max_effort("max", None));
+        assert!(resolve_require_max_effort("xhigh", None));
+        assert!(!resolve_require_max_effort("medium", None));
+        assert!(!resolve_require_max_effort("low", None));
+        assert!(resolve_require_max_effort("low", Some(true)));
+        assert!(!resolve_require_max_effort("high", Some(false)));
+
+        // 6. Strict disambiguation refuses ambiguous same-site tabs across profiles/browsers.
+        let mut t1 = mk_tab(
+            "T_AI_1",
+            "CTX_1",
+            "Google AI Studio",
+            "https://aistudio.google.com/u/0/prompts/new_chat",
+            9224,
+        );
+        t1.browser = "Chrome".into();
+        let mut t2 = mk_tab(
+            "T_AI_2",
+            "CTX_2",
+            "Google AI Studio",
+            "https://aistudio.google.com/u/2/prompts/new_chat",
+            9225,
+        );
+        t2.browser = "Brave".into();
+        let tabs = vec![t1, t2];
+
+        let err = select_tab_index_with_policy(
+            &tabs,
+            None,
+            None,
+            None,
+            Some("aistudio.google.com"),
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect_err("ambiguous AI Studio tabs must be rejected in strict mode");
+        assert!(err.to_string().contains("Refused ambiguous target"));
+        assert!(err.to_string().contains("T_AI_1"));
+        assert!(err.to_string().contains("T_AI_2"));
+
+        // Filtering by browser disambiguates cleanly.
+        let picked_brave = select_tab_index_with_policy(
+            &tabs,
+            None,
+            Some("brave"),
+            None,
+            Some("aistudio.google.com"),
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(tabs[picked_brave].target_id, "T_AI_2");
+
+        // Exact target_id with mismatched browser is rejected.
+        let mismatch = select_tab_index_with_policy(
+            &tabs,
+            Some("T_AI_1"),
+            Some("brave"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        );
+        assert!(mismatch.is_err());
     }
 }

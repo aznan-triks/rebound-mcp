@@ -358,8 +358,14 @@ async fn cdp_bridge_persistent_attaches_second_tab_dynamically() {
         )
         .await;
 
-        // 5. Expect Target.attachToTarget for T2
-        let m_att2: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+        // 5. Expect Target.attachToTarget for T2 (skip any concurrent background Runtime.evaluate tick/verifier on S-TAB-1)
+        let m_att2: Value = loop {
+            let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            if m["method"] == "Runtime.evaluate" && m["sessionId"] == "S-TAB-1" {
+                continue;
+            }
+            break m;
+        };
         assert_eq!(m_att2["method"], "Target.attachToTarget");
         assert_eq!(m_att2["params"]["targetId"], "T2");
         write_ws_server_text(
@@ -368,14 +374,19 @@ async fn cdp_bridge_persistent_attaches_second_tab_dynamically() {
         )
         .await;
 
-        // 6. Expect 6 setup commands targeting S-TAB-2
+        // 6. Expect 6 setup commands targeting S-TAB-2 (ignore concurrent background ticks on S-TAB-1)
         let mut saw_tab2_inject = false;
-        for _ in 0..6 {
+        let mut tab2_setup_count = 0;
+        while tab2_setup_count < 6 {
             let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            if m["method"] == "Runtime.evaluate" && m["sessionId"] == "S-TAB-1" {
+                continue;
+            }
             assert_eq!(m["sessionId"], "S-TAB-2");
             if m["method"] == "Page.addScriptToEvaluateOnNewDocument" {
                 saw_tab2_inject = true;
             }
+            tab2_setup_count += 1;
         }
         assert!(saw_tab2_inject);
 
@@ -840,11 +851,17 @@ async fn cdp_bridge_injects_autocontinue_into_gemini_web_tab() {
             .to_string(),
         )
         .await;
-        let sleep_reply: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
-        let sleep_ok = sleep_reply["params"]["expression"]
-            .as_str()
-            .unwrap_or("")
-            .contains("__reboundCdpReply(\"cdp_sleep\"");
+        let sleep_ok = loop {
+            let sleep_reply: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            let expr = sleep_reply["params"]["expression"].as_str().unwrap_or("");
+            if expr.contains("__reboundCdpReply(\"cdp_sleep\"") {
+                break true;
+            }
+            if expr.contains("__reboundCdpTick") || expr.contains("__reboundAutoContinueInstalled") || expr.contains("__reboundAiStudioBridgeInstalled") {
+                continue;
+            }
+            break false;
+        };
         let _ = done_tx.send(saw_focus && saw_autocontinue && saw_binding && saw_discover && sleep_ok);
     });
 

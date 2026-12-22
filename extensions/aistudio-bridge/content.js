@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.45.3';
+  const BRIDGE_VERSION = '3.50.0';
   const transportKind = typeof window.__reboundCdpSend === 'function' ? 'cdp' : 'ext';
   const docRoot = typeof document !== 'undefined' ? document.documentElement : null;
   if (docRoot && docRoot.dataset) {
@@ -80,11 +80,129 @@
     stateVersion: '',
   };
 
+  let tabMaxTurnsOverride = null;
+  let tabAutoModeOverride = '';
+
+  function getEffectiveMode() {
+    if (tabAutoModeOverride === 'full_auto' || tabAutoModeOverride === 'manual' || tabAutoModeOverride === 'read_auto') {
+      return tabAutoModeOverride;
+    }
+    return (bridgeState.settings && bridgeState.settings.mode) || 'full_auto';
+  }
+
   function getTurnCap() {
+    if (tabMaxTurnsOverride !== null) return tabMaxTurnsOverride;
     const raw = bridgeState.settings && bridgeState.settings.maxConsecutiveTurns;
     if (raw === 0 || raw === '0') return 0; // unlimited
     const n = Number(raw);
     return Number.isFinite(n) && n >= 0 ? Math.round(n) : 25;
+  }
+
+  function getAiStudioAutoStateSnapshot() {
+    const mode = getEffectiveMode();
+    const cap = getTurnCap();
+    return {
+      surface: 'ai_studio',
+      version: BRIDGE_VERSION,
+      enabled: mode !== 'manual',
+      mode,
+      status: executing ? 'executing' : (aborted ? 'stopped' : 'watching'),
+      consecutiveCount: consecutiveAutoTurns,
+      maxConsecutive: cap,
+      maxTurns: cap,
+      thinkingLevel: currentThinkingLevel,
+      updatedAtMs: Date.now(),
+    };
+  }
+
+  function publishAiStudioAutoState() {
+    if (!docRoot || !docRoot.dataset) return;
+    try {
+      docRoot.dataset.reboundAcState = JSON.stringify(getAiStudioAutoStateSnapshot());
+    } catch { /* ignore */ }
+  }
+
+  function applyAiStudioExternalConfig(raw) {
+    if (!raw || typeof raw !== 'object') return getAiStudioAutoStateSnapshot();
+    const rawEnabled = raw.enabled !== undefined
+      ? raw.enabled
+      : (raw.autoContinue !== undefined ? raw.autoContinue : raw.auto_continue);
+    if (typeof rawEnabled === 'boolean') {
+      tabAutoModeOverride = rawEnabled ? 'full_auto' : 'manual';
+      if (rawEnabled) {
+        aborted = false;
+        pausedByManualStop = false;
+      }
+    }
+    const rawMax = raw.maxConsecutive !== undefined
+      ? raw.maxConsecutive
+      : (raw.maxTurns !== undefined ? raw.maxTurns : raw.max_turns);
+    if (rawMax !== undefined && rawMax !== null && rawMax !== '') {
+      const n = Number(rawMax);
+      if (Number.isFinite(n) && n >= 0) {
+        tabMaxTurnsOverride = Math.min(5000, Math.round(n));
+      }
+    }
+    if (raw.resetCounters === true) {
+      consecutiveAutoTurns = 0;
+      turnLimitWrapUpSent = false;
+    }
+    publishAiStudioAutoState();
+    try { renderUI(); } catch { /* ignore before UI mounts */ }
+    if (tabAutoModeOverride === 'full_auto') {
+      try { maybeSendImmediateQuotaWrapUpOnAutoEnable().then(sent => { if (!sent) scanLatestTurn().catch(() => {}); }).catch(() => {}); } catch { /* ignore */ }
+    }
+    return getAiStudioAutoStateSnapshot();
+  }
+
+  function consumeAiStudioPendingConfig(detail) {
+    let payload = (detail && typeof detail === 'object') ? detail : null;
+    if (!payload && docRoot && docRoot.dataset && docRoot.dataset.reboundAcPendingConfig) {
+      try {
+        payload = JSON.parse(docRoot.dataset.reboundAcPendingConfig);
+      } catch {
+        payload = null;
+      }
+      delete docRoot.dataset.reboundAcPendingConfig;
+    }
+    if (payload) applyAiStudioExternalConfig(payload);
+  }
+
+  function resolveWrapUpMcpName() {
+    const defProj = typeof resolveDefaultProjectName === 'function' ? resolveDefaultProjectName() : '';
+    if (defProj) return '@Rebound Mcp/' + defProj;
+    const list = (bridgeState && Array.isArray(bridgeState.projects)) ? bridgeState.projects : [];
+    const first = list.find(p => p && p.enabled !== false && p.connected && p.name);
+    if (first && first.name) return '@Rebound Mcp/' + first.name;
+    return 'Rebound MCP / @Rebound Mcp/<project>';
+  }
+
+  async function maybeSendImmediateQuotaWrapUpOnAutoEnable() {
+    if (!isOwnerActive() || executing || aborted) return false;
+    if (getEffectiveMode() !== 'full_auto') return false;
+    const wrapEnabled = !(bridgeState.settings && bridgeState.settings.autoWrapUpEnabled === false);
+    if (!wrapEnabled || sessionWrapUpSent) return false;
+    if (typeof P.buildSessionQuotaWrapUpNotice !== 'function') return false;
+    if (typeof findModelTurns !== 'function' || !findModelTurns().length) return false;
+    if (typeof findStopButton === 'function' && findStopButton()) return false;
+    if (PWR && typeof PWR.readDomTokenCount === 'function') {
+      const domTok = PWR.readDomTokenCount(document);
+      if (domTok && domTok.totalTokens > 0) {
+        updateTelemetry({ totalTokens: Math.max(Number(liveTelemetry.totalTokens || 0), domTok.totalTokens), contextWindow: domTok.contextWindow || liveTelemetry.contextWindow });
+      }
+    }
+    const wrapThreshold = Math.max(50, Math.min(99, Number(bridgeState.settings && bridgeState.settings.autoWrapUpPct) || 90));
+    const ctxLimitNow = Number(liveTelemetry.contextWindow || 1048576) || 1048576;
+    const ctxPctNow = liveTelemetry.totalTokens ? Math.round((liveTelemetry.totalTokens / ctxLimitNow) * 100) : 0;
+    if (ctxPctNow < wrapThreshold) return false;
+    const qNotice = P.buildSessionQuotaWrapUpNotice(ctxPctNow, wrapThreshold, 'context_' + ctxPctNow + 'pct', { mcpName: resolveWrapUpMcpName() });
+    if (!qNotice) return false;
+    const okSent = await submitPromptToAiStudio(qNotice, []);
+    if (!okSent) return false;
+    sessionWrapUpSent = true;
+    addLog({ kind: 'info', label: 'Auto wrap-up sent on Auto enable (' + ctxPctNow + '% >= ' + wrapThreshold + '% context quota)', ok: true });
+    renderUI(true);
+    return true;
   }
 
   function syncRuntimeFromBridgeSettings() {
@@ -2657,7 +2775,7 @@
       let activeWrapNotice = '';
 
       if (maxTurnsNow > 0 && nextTurnNum >= maxTurnsNow && typeof P.buildTurnLimitWrapUpNotice === 'function') {
-        const wrapNotice = P.buildTurnLimitWrapUpNotice(nextTurnNum, maxTurnsNow);
+        const wrapNotice = P.buildTurnLimitWrapUpNotice(nextTurnNum, maxTurnsNow, { mcpName: resolveWrapUpMcpName() });
         if (wrapNotice) {
           activeWrapNotice = wrapNotice;
           formattedPayload = formattedPayload.endsWith('</rebound_results>')
@@ -2671,7 +2789,7 @@
         const effPct = quotaPctNow >= wrapThreshold ? quotaPctNow : turnPctNow;
         const effThr = quotaPctNow >= wrapThreshold ? wrapThreshold : Math.max(50, Math.min(wrapThreshold, turnPctNow));
         const effReason = quotaPctNow >= wrapThreshold ? quotaReason : `turns_${nextTurnNum}_of_${maxTurnsNow}`;
-        const qNotice = P.buildSessionQuotaWrapUpNotice(effPct, effThr, effReason);
+        const qNotice = P.buildSessionQuotaWrapUpNotice(effPct, effThr, effReason, { mcpName: resolveWrapUpMcpName() });
         if (qNotice) {
           activeWrapNotice = qNotice;
           formattedPayload = formattedPayload.endsWith('</rebound_results>')
@@ -3009,7 +3127,7 @@
       if (
         liveTelemetry.finishReason === 'MAX_TOKENS' &&
         bridgeState.settings &&
-        bridgeState.settings.mode === 'full_auto' &&
+        getEffectiveMode() === 'full_auto' &&
         bridgeState.settings.autoMaxOutput !== false &&
         !maxTokensRecoveredTurns.has(maxTokKey) &&
         rawText.trim().length > 200
@@ -3095,7 +3213,7 @@
       return;
     }
 
-    const mode = bridgeState.settings.mode || 'full_auto';
+    const mode = getEffectiveMode();
     const webToolsActive = hasActiveWebTools();
     const effectiveMode = (webToolsActive && mode !== 'manual') ? 'read_auto' : mode;
     const maxTurns = getTurnCap(); // 0 = unlimited
@@ -3109,7 +3227,7 @@
       !turnLimitWrapUpSent &&
       typeof P.buildTurnLimitWrapUpNotice === 'function'
     ) {
-      const wrapNotice = P.buildTurnLimitWrapUpNotice(consecutiveAutoTurns, maxTurns);
+      const wrapNotice = P.buildTurnLimitWrapUpNotice(consecutiveAutoTurns, maxTurns, { mcpName: resolveWrapUpMcpName() });
       if (wrapNotice) {
         executing = true;
         executingStartedAt = Date.now();
@@ -3574,7 +3692,8 @@
   }
 
   function renderUI(forceRebuild) {
-    const mode = bridgeState.settings.mode || 'full_auto';
+    publishAiStudioAutoState();
+    const mode = getEffectiveMode();
     const { connectedProjects, targetConfig, instStatus, retryWaitSec } = renderPill();
 
     drawer.hidden = !drawerOpen;
@@ -3696,7 +3815,7 @@
           seenTurnSignatures.add(pm.turnSig);
           pendingManual = null;
           renderUI();
-          const notice = P.buildTurnLimitWrapUpNotice(pm.maxTurns || consecutiveAutoTurns, pm.maxTurns || consecutiveAutoTurns);
+          const notice = P.buildTurnLimitWrapUpNotice(pm.maxTurns || consecutiveAutoTurns, pm.maxTurns || consecutiveAutoTurns, { mcpName: resolveWrapUpMcpName() });
           if (notice) {
             sessionWrapUpSent = true;
             turnLimitWrapUpSent = true;
@@ -3987,9 +4106,15 @@
       mb.setAttribute('aria-pressed', String(val === mode));
       mb.addEventListener('click', async ev => {
         ev.stopPropagation();
+        const wasFullAuto = getEffectiveMode() === 'full_auto';
+        tabAutoModeOverride = null;
         const r = await sendBg({ type: 'SET_SETTINGS', patch: { mode: val } });
         if (r && r.state) { bridgeState = r.state; syncRuntimeFromBridgeSettings(); }
         renderUI(true);
+        if (val === 'full_auto' && !wasFullAuto) {
+          sessionWrapUpSent = false;
+          maybeSendImmediateQuotaWrapUpOnAutoEnable().catch(() => {});
+        }
       });
       modeSeg.append(mb);
     }
@@ -4671,6 +4796,8 @@
       syncRuntimeFromBridgeSettings();
     }
     lastStateRefreshAt = Date.now();
+    consumeAiStudioPendingConfig(null);
+    publishAiStudioAutoState();
     renderUI();
     deliverPendingSeedPrompt().catch(() => {});
     if (bridgeState.systemPrompt && bridgeState.settings && bridgeState.settings.autoInject) {
@@ -4739,6 +4866,16 @@
       scanLatestTurn().catch(() => {});
     }, 1500);
 
+    const onExternalConfigure = ev => {
+      if (!isOwnerActive()) return;
+      consumeAiStudioPendingConfig(ev && ev.detail);
+    };
+    document.addEventListener('rebound-autocontinue-configure', onExternalConfigure);
+    window.__reboundAutoContinueControl = {
+      configure: applyAiStudioExternalConfig,
+      getState: getAiStudioAutoStateSnapshot,
+    };
+
     const onTakeover = ev => {
       const det = ev && ev.detail;
       if (!det || det.instanceId === instanceId) return;
@@ -4765,13 +4902,16 @@
       document.removeEventListener('keydown', onDocKeydown, true);
       document.removeEventListener('click', onDocClick, true);
       document.removeEventListener('rebound-aistudio-takeover', onTakeover);
+      document.removeEventListener('rebound-autocontinue-configure', onExternalConfigure);
       if (host.isConnected) host.remove();
       if (docRoot && docRoot.dataset && docRoot.dataset.reboundAistudioOwner === instanceId) {
         delete docRoot.dataset.reboundAistudioOwner;
         delete docRoot.dataset.reboundAistudioTransport;
         delete docRoot.dataset.reboundAistudioVersion;
+        delete docRoot.dataset.reboundAcState;
       }
       window.__reboundAiStudioBridgeLoaded = false;
+      delete window.__reboundAutoContinueControl;
     }
 
     window.__reboundAiStudioBridgeUnmount = unmountSelf;
