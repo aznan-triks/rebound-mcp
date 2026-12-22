@@ -1,6 +1,7 @@
 [package]
 name = "easy-mcp"
-version = "3.49.5"
+version = "3.50.0"
+
 edition = "2024"
 description = "Cross-platform rebound-mcp server, Studio UI server, supervisor, and Docker sandbox controller"
 license = "MIT"

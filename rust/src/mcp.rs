@@ -1019,7 +1019,7 @@ pub fn browser_agent_invocation_guidance(
         return None;
     }
     let browser_mcps = enabled_browser_mcp_servers(ext_servers);
-    let base = "Browser-based multi-agent invocation (browser rights active): you can invoke and coordinate other AI agents in parallel to offload subtasks, independent reviews, or parallel research using web_agent_sessions (NEVER launch a separate browser for sibling AI chats). Workflow: (1) call web_agent_sessions(action=\"detect_surface\") to identify your own tab & Chrome profile (recommendedParentTargetId), (2) call action=\"spawn\" (pass parent_target_id, role, and a self-contained prompt — opens a background tab in the EXACT same Chrome profile/window and /u/N/ account, up to 3 concurrent workers at high/max effort), (3) continue your own work or wait via [REBOUND_WAIT:30s], (4) poll action=\"status\" and collect replies with action=\"read\", (5) clean up with action=\"close\". If delegated workers will edit files in the same Git repo, instruct each worker to call manage_worktree(action=\"enter\", name=\"<task>\") first";
+    let base = "Browser-based multi-agent invocation (browser rights active): you can invoke and coordinate other AI agents in parallel to offload subtasks, independent reviews, or parallel research using web_agent_sessions (NEVER launch a separate browser for sibling AI chats). Workflow: (1) call web_agent_sessions(action=\"detect_surface\") to identify your own tab, browser & Chrome profile (recommendedParentTargetId), (2) call action=\"spawn\" passing parent_target_id, role, a self-contained prompt, AND calibrated autonomy settings: effort (\"low\"/\"medium\" for quick reads/summaries, \"high\"/\"max\"/\"xhigh\" for complex code/debug/audits), auto_continue (true for multi-turn tasks, false for 1-turn queries), max_turns (estimated turn budget, e.g. 4-8 for focused tool review, 12-25 for coding+tests, 0=unlimited), auto_allow=true, and prompt_preset (\"dev\" for code/tests, \"general\" otherwise) — opens a background tab in the EXACT same Chrome profile/window and /u/N/ account (up to 3 concurrent workers), (3) continue your own work or wait via [REBOUND_WAIT:30s], (4) poll action=\"status\" (checks live autoContinue turns/status) and adjust with action=\"configure\" if needed, (5) collect replies with action=\"read\" and clean up with action=\"close\". STRICT TARGETING: ALWAYS pass exact target_id on web_agent_sessions(configure/send/status/read/close), ALWAYS call browser_upload(action=\"list_tabs\") first and pass target_id (plus browser/browser_context_id when helpful) before uploading files, and ALWAYS pass exact hwnd from virtual_mouse(action=\"list_windows\") — never rely on bare URL/title matching when multiple browsers or tabs on the same site (e.g. 2 AI Studio tabs) are open. If delegated workers will edit files in the same Git repo, instruct each worker to call manage_worktree(action=\"enter\", name=\"<task>\") first";
     if browser_mcps.is_empty() {
         Some(format!("{base}."))
     } else {
@@ -1927,6 +1927,10 @@ mod tests {
         assert!(base_msg.contains("web_agent_sessions"));
         assert!(base_msg.contains("recommendedParentTargetId"));
         assert!(base_msg.contains("parent_target_id"));
+        assert!(base_msg.contains("auto_continue"));
+        assert!(base_msg.contains("max_turns"));
+        assert!(base_msg.contains("prompt_preset"));
+        assert!(base_msg.contains("list_tabs"));
         assert!(base_msg.contains("manage_worktree"));
         assert!(!base_msg.contains("ext_call"));
 

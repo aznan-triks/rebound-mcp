@@ -5548,6 +5548,7 @@ async fn run_cdp_bridge_loop(
                                         continue;
                                     }
                                     if msg_type == "CDP_ATTACH_FILES" {
+                                        let req_port = msg.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
                                         let req_proj = msg["project"].as_str().unwrap_or("").trim().to_string();
                                         let include_studio = msg.get("includeLatestStudioMedia").and_then(|v| v.as_bool()).unwrap_or(false);
                                         let rel_paths: Vec<String> = msg
@@ -5580,11 +5581,20 @@ async fn run_cdp_bridge_loop(
                                             let folder_opt = if !rel_paths.is_empty() {
                                                 let mut b = b_clone.lock().await;
                                                 b.refresh_projects_if_stale(Duration::from_secs(5)).await;
-                                                match b.resolve_project_id(&req_proj) {
-                                                    Ok((pid, _)) => b.projects.get(&pid).map(|p| PathBuf::from(&p.folder)),
-                                                    Err(e) => {
-                                                        warnings.push(e);
-                                                        None
+                                                let by_port = if req_port > 0 {
+                                                    b.projects.values().find(|p| p.port == req_port).map(|p| PathBuf::from(&p.folder))
+                                                } else {
+                                                    None
+                                                };
+                                                if by_port.is_some() {
+                                                    by_port
+                                                } else {
+                                                    match b.resolve_project_id(&req_proj) {
+                                                        Ok((pid, _)) => b.projects.get(&pid).map(|p| PathBuf::from(&p.folder)),
+                                                        Err(e) => {
+                                                            warnings.push(e);
+                                                            None
+                                                        }
                                                     }
                                                 }
                                             } else {

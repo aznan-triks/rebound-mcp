@@ -1227,6 +1227,36 @@ mod win_impl {
             .collect()
     }
 
+    pub fn select_unique_window(
+        wins: Vec<WinWindowInfo>,
+        title_opt: Option<&str>,
+        pid_opt: Option<u32>,
+    ) -> Result<WinWindowInfo> {
+        if wins.is_empty() {
+            bail!("No matching window found. Call virtual_mouse(action='list_windows') first to obtain a valid hwnd.");
+        }
+        if wins.len() > 1 {
+            let listed: Vec<String> = wins
+                .iter()
+                .take(12)
+                .map(|w| {
+                    format!(
+                        "  - hwnd={} pid={} process=\"{}\" title=\"{}\"",
+                        w.hwnd, w.pid, w.process, w.title
+                    )
+                })
+                .collect();
+            bail!(
+                "Refused ambiguous window match ({} windows matched title={:?} pid={:?}). Pass the exact 'hwnd' from virtual_mouse(action='list_windows') so input never goes to the wrong window:\n{}",
+                wins.len(),
+                title_opt.unwrap_or(""),
+                pid_opt,
+                listed.join("\n")
+            );
+        }
+        Ok(wins.into_iter().next().unwrap())
+    }
+
     pub fn resolve_target_window(
         hwnd_opt: Option<u64>,
         pid_opt: Option<u32>,
@@ -1269,10 +1299,7 @@ mod win_impl {
             });
         }
         let wins = list_windows(title_opt, pid_opt);
-        if let Some(first) = wins.into_iter().next() {
-            return Ok(first);
-        }
-        bail!("No matching window found. Call virtual_mouse(action='list_windows') first to obtain a valid hwnd.")
+        select_unique_window(wins, title_opt, pid_opt)
     }
 
     /// Resolves the deepest child HWND at a window-local point and returns (child_hwnd, client_x, client_y).
@@ -2475,5 +2502,40 @@ mod tests {
             }
         }
         let _ = wins;
+
+        // Ambiguous window list without hwnd must fail closed rather than picking wins[0].
+        let mk_w = |hwnd: u64, title: &str| win_impl::WinWindowInfo {
+            hwnd,
+            pid: 1000 + hwnd as u32,
+            process: "chrome.exe".into(),
+            title: title.into(),
+            class_name: "Chrome_WidgetWin_1".into(),
+            is_chromium: true,
+            x: 0,
+            y: 0,
+            width: 1200,
+            height: 800,
+            minimized: false,
+            visible: true,
+        };
+        let ambig = win_impl::select_unique_window(
+            vec![
+                mk_w(11, "Google AI Studio - Chrome"),
+                mk_w(22, "Google AI Studio - Chrome"),
+            ],
+            Some("AI Studio"),
+            None,
+        );
+        assert!(ambig.is_err());
+        let ambig_msg = ambig.unwrap_err().to_string();
+        assert!(ambig_msg.contains("Refused ambiguous window match"));
+        assert!(ambig_msg.contains("hwnd=11") && ambig_msg.contains("hwnd=22"));
+        let uniq = win_impl::select_unique_window(
+            vec![mk_w(22, "Google AI Studio - Chrome")],
+            Some("AI Studio"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(uniq.hwnd, 22);
     }
 }

@@ -1,9 +1,10 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
+use crate::aistudio::normalize_browser_family;
 use crate::aistudio::ws::CdpSessionClient as CdpClient;
 use crate::aistudio::{discover_cdp_endpoints, probe_http_cdp_port, CdpEndpoint};
 use crate::config::RulesConfig;
@@ -11,7 +12,12 @@ use crate::security::resolve_browser_upload_paths;
 
 #[derive(Debug, Clone)]
 pub struct BrowserUploadOptions {
+    pub action: String, // "upload" | "list_tabs"
     pub paths: Vec<String>,
+    pub target_id: Option<String>,
+    pub browser: Option<String>,
+    pub browser_context_id: Option<String>,
+    pub account_prefix: Option<String>,
     pub url_contains: Option<String>,
     pub title: Option<String>,
     pub selector: Option<String>,
@@ -25,6 +31,9 @@ pub struct BrowserUploadOptions {
 pub struct BrowserUploadResult {
     pub tab_title: String,
     pub tab_url: String,
+    pub target_id: String,
+    pub browser_context_id: String,
+    pub browser: String,
     pub mode: String,
     pub uploaded_rel_paths: Vec<String>,
     pub cdp_port: u16,
@@ -33,11 +42,102 @@ pub struct BrowserUploadResult {
 #[derive(Debug, Clone)]
 pub struct CdpTabInfo {
     pub target_id: String,
+    pub browser_context_id: String,
+    pub browser: String,
+    pub cdp_port: u16,
     pub title: String,
     pub url: String,
+    pub account_prefix: String,
+    pub account_label: String,
+    pub visible: Option<bool>,
+    pub has_focus: Option<bool>,
+}
+
+pub fn is_read_only_browser_upload_action(action: &str) -> bool {
+    matches!(
+        action.trim().to_ascii_lowercase().as_str(),
+        "list_tabs" | "list"
+    )
+}
+
+pub fn normalize_account_prefix_filter(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("/u/") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return Some(format!("/u/{digits}"));
+        }
+    } else if let Some(rest) = s.strip_prefix("u/") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return Some(format!("/u/{digits}"));
+        }
+    } else if s.chars().all(|c| c.is_ascii_digit()) {
+        return Some(format!("/u/{s}"));
+    }
+    None
+}
+
+fn extract_url_account_prefix(url: &str) -> String {
+    let low = url.to_ascii_lowercase();
+    if let Some(idx) = low.find("/u/") {
+        let after = &url[idx + 3..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return format!("/u/{digits}");
+        }
+    }
+    String::new()
+}
+
+fn browser_matches_filter(tab_browser: &str, filter: &str) -> bool {
+    let fq = filter.trim().to_ascii_lowercase();
+    if fq.is_empty() || fq == "auto" {
+        return true;
+    }
+    let tb = tab_browser.trim().to_ascii_lowercase();
+    if tb.contains(&fq) {
+        return true;
+    }
+    let fam_f = normalize_browser_family(&fq);
+    let fam_t = normalize_browser_family(&tb);
+    !fam_f.is_empty() && fam_f != "auto" && fam_f == fam_t
+}
+
+fn account_prefix_matches(tab_url: &str, tab_acct: &str, filter: &str) -> bool {
+    let want = match normalize_account_prefix_filter(filter) {
+        Some(w) => w,
+        None => return tab_url.to_ascii_lowercase().contains(&filter.to_ascii_lowercase()),
+    };
+    let actual = if !tab_acct.is_empty() {
+        tab_acct.to_ascii_lowercase()
+    } else {
+        extract_url_account_prefix(tab_url)
+    };
+    if want == "/u/0" {
+        actual.is_empty() || actual == "/u/0"
+    } else {
+        actual == want
+    }
 }
 
 pub fn parse_browser_upload_options(args: &Value) -> Result<BrowserUploadOptions> {
+    let raw_action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("upload")
+        .to_ascii_lowercase();
+    let action = match raw_action.as_str() {
+        "upload" => "upload".to_string(),
+        "list_tabs" | "list" => "list_tabs".to_string(),
+        other => bail!("Invalid browser_upload action '{other}' (expected: upload, list_tabs)"),
+    };
+
     let mut paths: Vec<String> = Vec::new();
     if let Some(arr) = args.get("paths").and_then(|v| v.as_array()) {
         for item in arr {
@@ -54,8 +154,8 @@ pub fn parse_browser_upload_options(args: &Value) -> Result<BrowserUploadOptions
             paths.push(t.to_string());
         }
     }
-    if paths.is_empty() {
-        bail!("Missing 'paths': provide at least one project-relative file path to upload");
+    if action == "upload" && paths.is_empty() {
+        bail!("Missing 'paths': provide at least one project-relative file path to upload (or pass action='list_tabs' to inspect open tabs first)");
     }
 
     let opt_str = |k: &str| -> Option<String> {
@@ -79,7 +179,12 @@ pub fn parse_browser_upload_options(args: &Value) -> Result<BrowserUploadOptions
         .clamp(500, 12_000);
 
     Ok(BrowserUploadOptions {
+        action,
         paths,
+        target_id: opt_str("target_id"),
+        browser: opt_str("browser"),
+        browser_context_id: opt_str("browser_context_id"),
+        account_prefix: opt_str("account_prefix"),
         url_contains: opt_str("url_contains"),
         title: opt_str("title"),
         selector: opt_str("selector"),
@@ -90,29 +195,85 @@ pub fn parse_browser_upload_options(args: &Value) -> Result<BrowserUploadOptions
     })
 }
 
-pub fn select_matching_tab<'a>(
+fn is_internal_browser_url(u: &str) -> bool {
+    let low = u.to_ascii_lowercase();
+    low.starts_with("devtools://")
+        || low.starts_with("chrome-extension://")
+        || low.starts_with("chrome://")
+        || low.starts_with("edge://")
+        || low.starts_with("brave://")
+        || low == "about:blank"
+}
+
+fn format_tab_summary_line(t: &CdpTabInfo) -> String {
+    let mut meta = Vec::new();
+    if !t.browser.is_empty() {
+        meta.push(format!("browser={}", t.browser));
+    }
+    if t.cdp_port > 0 {
+        meta.push(format!("cdp_port={}", t.cdp_port));
+    }
+    if !t.browser_context_id.is_empty() {
+        meta.push(format!("browser_context_id={}", t.browser_context_id));
+    }
+    if !t.account_prefix.is_empty() {
+        meta.push(format!("account={}", t.account_prefix));
+    }
+    if !t.account_label.is_empty() {
+        meta.push(format!("profile=\"{}\"", t.account_label));
+    }
+    if t.has_focus == Some(true) {
+        meta.push("FOCUSED".to_string());
+    } else if t.visible == Some(true) {
+        meta.push("visible".to_string());
+    }
+    meta.push(format!("target_id={}", t.target_id));
+    format!("  - \"{}\" ({}) [{}]", t.title, t.url, meta.join(", "))
+}
+
+/// Filters tabs across all discovered browsers/profiles using every supplied criterion.
+pub fn filter_matching_tabs<'a>(
     tabs: &'a [CdpTabInfo],
-    url_contains: Option<&str>,
-    title: Option<&str>,
-) -> Result<&'a CdpTabInfo> {
-    let url_q = url_contains.map(|s| s.to_ascii_lowercase());
-    let title_q = title.map(|s| s.to_ascii_lowercase());
+    opts: &BrowserUploadOptions,
+) -> Vec<&'a CdpTabInfo> {
+    let url_q = opts.url_contains.as_deref().map(|s| s.to_ascii_lowercase());
+    let title_q = opts.title.as_deref().map(|s| s.to_ascii_lowercase());
+    let has_any_filter = opts.target_id.is_some()
+        || opts.browser.is_some()
+        || opts.browser_context_id.is_some()
+        || opts.account_prefix.is_some()
+        || url_q.is_some()
+        || title_q.is_some();
 
-    let is_internal = |u: &str| -> bool {
-        let low = u.to_ascii_lowercase();
-        low.starts_with("devtools://")
-            || low.starts_with("chrome-extension://")
-            || low.starts_with("chrome://")
-            || low.starts_with("edge://")
-            || low.starts_with("brave://")
-            || low == "about:blank"
-    };
-
-    let mut matches: Vec<&CdpTabInfo> = tabs
-        .iter()
+    tabs.iter()
         .filter(|t| {
-            if url_q.is_none() && title_q.is_none() && is_internal(&t.url) {
+            if !has_any_filter && is_internal_browser_url(&t.url) {
                 return false;
+            }
+            if let Some(tid) = opts.target_id.as_deref() {
+                if t.target_id != tid {
+                    return false;
+                }
+            }
+            if let Some(port) = opts.cdp_port {
+                if t.cdp_port > 0 && t.cdp_port != port {
+                    return false;
+                }
+            }
+            if let Some(ref b) = opts.browser {
+                if !browser_matches_filter(&t.browser, b) {
+                    return false;
+                }
+            }
+            if let Some(ref ctx) = opts.browser_context_id {
+                if t.browser_context_id != *ctx {
+                    return false;
+                }
+            }
+            if let Some(ref acct) = opts.account_prefix {
+                if !account_prefix_matches(&t.url, &t.account_prefix, acct) {
+                    return false;
+                }
             }
             if let Some(ref uq) = url_q {
                 if !t.url.to_ascii_lowercase().contains(uq) {
@@ -126,13 +287,24 @@ pub fn select_matching_tab<'a>(
             }
             true
         })
-        .collect();
+        .collect()
+}
+
+/// Strictly selects a SINGLE matching tab. Fails closed whenever 0 or >1 tabs match
+/// (even when `url_contains` or `title` was provided!) so files are NEVER uploaded into
+/// the wrong browser, wrong Chrome profile, or the user's currently active tab on the same site.
+pub fn select_matching_tab_strict<'a>(
+    tabs: &'a [CdpTabInfo],
+    opts: &BrowserUploadOptions,
+) -> Result<&'a CdpTabInfo> {
+    let matches = filter_matching_tabs(tabs, opts);
 
     if matches.is_empty() {
         let listed: Vec<String> = tabs
             .iter()
-            .take(10)
-            .map(|t| format!("  - \"{}\" ({})", t.title, t.url))
+            .filter(|t| !is_internal_browser_url(&t.url))
+            .take(15)
+            .map(format_tab_summary_line)
             .collect();
         let avail = if listed.is_empty() {
             "  (no open page tabs)".to_string()
@@ -140,31 +312,98 @@ pub fn select_matching_tab<'a>(
             listed.join("\n")
         };
         bail!(
-            "No browser tab matched url_contains={:?} title={:?}. Open tabs:\n{avail}",
-            url_contains.unwrap_or(""),
-            title.unwrap_or("")
+            "No browser tab matched filters (target_id={:?}, browser={:?}, browser_context_id={:?}, account_prefix={:?}, url_contains={:?}, title={:?}). Call browser_upload(action='list_tabs') to inspect open tabs. Open tabs:\n{avail}",
+            opts.target_id.as_deref().unwrap_or(""),
+            opts.browser.as_deref().unwrap_or(""),
+            opts.browser_context_id.as_deref().unwrap_or(""),
+            opts.account_prefix.as_deref().unwrap_or(""),
+            opts.url_contains.as_deref().unwrap_or(""),
+            opts.title.as_deref().unwrap_or("")
         );
     }
 
-    if url_q.is_none() && title_q.is_none() && matches.len() > 1 {
+    if matches.len() > 1 {
         let listed: Vec<String> = matches
             .iter()
-            .take(10)
-            .map(|t| format!("  - \"{}\" ({})", t.title, t.url))
+            .take(15)
+            .map(|t| format_tab_summary_line(t))
             .collect();
         bail!(
-            "Multiple browser tabs are open ({}); specify 'url_contains' or 'title' to target the right tab:\n{}",
+            "Refused ambiguous browser_upload: {} tabs matched your filters across active browsers/profiles. To prevent uploading into the wrong browser/profile or the user's active tab, re-call browser_upload with the exact 'target_id' (or narrow with 'browser', 'cdp_port', 'browser_context_id', 'account_prefix', or 'title'):\n{}",
             matches.len(),
             listed.join("\n")
         );
     }
 
-    Ok(matches.remove(0))
+    Ok(matches[0])
+}
+
+/// Backward-compatible wrapper used by unit tests. Enforces the same strict fail-closed rule.
+#[cfg(test)]
+pub fn select_matching_tab<'a>(
+    tabs: &'a [CdpTabInfo],
+    url_contains: Option<&str>,
+    title: Option<&str>,
+) -> Result<&'a CdpTabInfo> {
+    let opts = BrowserUploadOptions {
+        action: "upload".into(),
+        paths: Vec::new(),
+        target_id: None,
+        browser: None,
+        browser_context_id: None,
+        account_prefix: None,
+        url_contains: url_contains.map(String::from),
+        title: title.map(String::from),
+        selector: None,
+        trigger_selector: None,
+        trigger_text: None,
+        cdp_port: None,
+        timeout_ms: 5000,
+    };
+    select_matching_tab_strict(tabs, &opts)
 }
 
 fn build_deep_query_helper_js() -> &'static str {
     r#"
-function __reboundDeepQuery(selector) {
+function __reboundDeepQueryAll(selector) {
+  const out = [];
+  function searchRoot(root) {
+    if (!root) return;
+    try {
+      const hits = root.querySelectorAll(selector);
+      for (const h of hits) out.push(h);
+    } catch (e) {}
+    const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (const el of all) {
+      if (el.shadowRoot) searchRoot(el.shadowRoot);
+      if (el.tagName === 'IFRAME') {
+        try {
+          if (el.contentDocument) searchRoot(el.contentDocument);
+        } catch (e) {}
+      }
+    }
+  }
+  searchRoot(document);
+  return out;
+}
+function __reboundDeepQuery(selector, preferFileInput) {
+  if (preferFileInput) {
+    const all = __reboundDeepQueryAll(selector).filter(el => {
+      if (!el || !el.tagName) return false;
+      if (el.tagName.toLowerCase() === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'file') {
+        return !el.hasAttribute('webkitdirectory') && !el.hasAttribute('capture');
+      }
+      return true;
+    });
+    if (all.length) {
+      all.sort((a, b) => {
+        const sa = (a.multiple ? 10 : 0) + (!a.accept || a.accept === '*' || a.accept.includes('*/*') ? 5 : 0);
+        const sb = (b.multiple ? 10 : 0) + (!b.accept || b.accept === '*' || b.accept.includes('*/*') ? 5 : 0);
+        return sb - sa;
+      });
+      return all[0];
+    }
+  }
   function searchRoot(root) {
     if (!root) return null;
     try {
@@ -227,6 +466,25 @@ function __reboundDeepFindByText(needle) {
 "#
 }
 
+fn js_tab_identity_probe() -> &'static str {
+    r#"(function() {
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  let accountLabel = '';
+  const acctNodes = Array.from(document.querySelectorAll(
+    'a[aria-label*="Google" i], button[aria-label*="Google" i], button[aria-label*="Account" i], button[aria-label*="Compte" i], [data-testid="user-menu-button"]'
+  ));
+  for (const el of acctNodes) {
+    const lbl = norm(el.getAttribute('aria-label') || el.innerText);
+    if (/@/.test(lbl)) { accountLabel = lbl.slice(0, 120); break; }
+  }
+  return {
+    accountLabel,
+    visible: document.visibilityState === 'visible',
+    hasFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : false
+  };
+})()"#
+}
+
 async fn resolve_cdp_endpoints(explicit_port: Option<u16>) -> Result<Vec<CdpEndpoint>> {
     if let Some(port) = explicit_port {
         let client = reqwest::Client::builder()
@@ -258,7 +516,11 @@ async fn resolve_cdp_endpoints(explicit_port: Option<u16>) -> Result<Vec<CdpEndp
     Ok(eps)
 }
 
-async fn list_page_tabs(cdp: &mut CdpClient, timeout: Duration) -> Result<Vec<CdpTabInfo>> {
+async fn list_page_tabs(
+    cdp: &mut CdpClient,
+    ep: &CdpEndpoint,
+    timeout: Duration,
+) -> Result<Vec<CdpTabInfo>> {
     let res = cdp.send_cmd(None, "Target.getTargets", json!({}), timeout).await?;
     let mut tabs = Vec::new();
     if let Some(arr) = res.get("targetInfos").and_then(|v| v.as_array()) {
@@ -270,14 +532,68 @@ async fn list_page_tabs(cdp: &mut CdpClient, timeout: Duration) -> Result<Vec<Cd
             if target_id.is_empty() {
                 continue;
             }
+            let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let account_prefix = extract_url_account_prefix(&url);
             tabs.push(CdpTabInfo {
                 target_id,
+                browser_context_id: t
+                    .get("browserContextId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                browser: ep.browser.clone(),
+                cdp_port: ep.port,
                 title: t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                url: t.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                url,
+                account_prefix,
+                account_label: String::new(),
+                visible: None,
+                has_focus: None,
             });
         }
     }
     Ok(tabs)
+}
+
+async fn probe_tab_identity(
+    cdp: &mut CdpClient,
+    tab: &mut CdpTabInfo,
+    timeout: Duration,
+) {
+    let step_to = timeout.min(Duration::from_millis(1200));
+    let Ok(attach) = cdp
+        .send_cmd(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": tab.target_id, "flatten": true }),
+            step_to,
+        )
+        .await
+    else {
+        return;
+    };
+    let Some(sid) = attach
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    if let Ok(val) = cdp.eval_json(sid, js_tab_identity_probe(), step_to).await {
+        if let Some(lbl) = val.get("accountLabel").and_then(|v| v.as_str()) {
+            tab.account_label = lbl.to_string();
+        }
+        tab.visible = val.get("visible").and_then(|v| v.as_bool());
+        tab.has_focus = val.get("hasFocus").and_then(|v| v.as_bool());
+    }
+    let _ = cdp
+        .send_cmd(
+            None,
+            "Target.detachFromTarget",
+            json!({ "sessionId": sid }),
+            Duration::from_millis(800),
+        )
+        .await;
 }
 
 async fn upload_via_file_chooser(
@@ -302,7 +618,7 @@ async fn upload_via_file_chooser(
     let click_expr = if let Some(sel) = trigger_selector {
         let sel_js = serde_json::to_string(sel)?;
         format!(
-            "(() => {{ {helper} const el = __reboundDeepQuery({sel_js}); if (!el) return {{ found: false }}; el.click(); return {{ found: true, tag: el.tagName || '' }}; }})()"
+            "(() => {{ {helper} const el = __reboundDeepQuery({sel_js}, false); if (!el) return {{ found: false }}; el.click(); return {{ found: true, tag: el.tagName || '' }}; }})()"
         )
     } else if let Some(txt) = trigger_text {
         let txt_js = serde_json::to_string(txt)?;
@@ -438,18 +754,15 @@ async fn upload_static_input(
     Ok("static-input".to_string())
 }
 
-pub async fn execute_browser_upload_on_endpoint(
+async fn execute_upload_on_tab(
+    cdp: &mut CdpClient,
     ep: &CdpEndpoint,
+    tab: &CdpTabInfo,
     opts: &BrowserUploadOptions,
     resolved: &[(String, String)],
     remaining: Duration,
 ) -> Result<BrowserUploadResult> {
     let cmd_timeout = remaining.min(Duration::from_secs(4));
-    let mut cdp = CdpClient::connect_for_endpoint(ep).await?;
-
-    let tabs = list_page_tabs(&mut cdp, cmd_timeout).await?;
-    let tab = select_matching_tab(&tabs, opts.url_contains.as_deref(), opts.title.as_deref())?.clone();
-
     let attach = cdp
         .send_cmd(
             None,
@@ -479,7 +792,7 @@ pub async fn execute_browser_upload_on_endpoint(
         // Explicit dynamic trigger mode (e.g. Google Colab, Google Drive, React/Angular dropzones)
         if opts.trigger_selector.is_some() || opts.trigger_text.is_some() {
             return upload_via_file_chooser(
-                &mut cdp,
+                cdp,
                 &session_id,
                 opts.trigger_selector.as_deref(),
                 opts.trigger_text.as_deref(),
@@ -490,12 +803,14 @@ pub async fn execute_browser_upload_on_endpoint(
         }
 
         // Inspect target element (either explicit `selector` or default `input[type="file"]`)
+        let is_default_selector = opts.selector.is_none();
         let target_selector = opts.selector.as_deref().unwrap_or("input[type=\"file\"]");
         let sel_js = serde_json::to_string(target_selector)?;
         let helper = build_deep_query_helper_js();
+        let prefer_file = if is_default_selector { "true" } else { "false" };
 
         let inspect_expr = format!(
-            "(() => {{ {helper} const el = __reboundDeepQuery({sel_js}); if (!el) return {{ found: false }}; const tag = (el.tagName || '').toLowerCase(); const typ = (el.getAttribute && el.getAttribute('type') || '').toLowerCase(); return {{ found: true, isFileInput: tag === 'input' && typ === 'file', tag, typ }}; }})()"
+            "(() => {{ {helper} const el = __reboundDeepQuery({sel_js}, {prefer_file}); if (!el) return {{ found: false }}; const tag = (el.tagName || '').toLowerCase(); const typ = (el.getAttribute && el.getAttribute('type') || '').toLowerCase(); return {{ found: true, isFileInput: tag === 'input' && typ === 'file', tag, typ }}; }})()"
         );
         let inspect = cdp
             .send_cmd(
@@ -529,7 +844,7 @@ pub async fn execute_browser_upload_on_endpoint(
         if !is_file_input {
             // Caller passed a clickable element in `selector`: seamlessly use dynamic file chooser interception.
             return upload_via_file_chooser(
-                &mut cdp,
+                cdp,
                 &session_id,
                 Some(target_selector),
                 None,
@@ -540,7 +855,7 @@ pub async fn execute_browser_upload_on_endpoint(
         }
 
         // Static <input type="file"> -> resolve RemoteObject -> backendNodeId -> DOM.setFileInputFiles
-        let find_obj_expr = format!("(() => {{ {helper} return __reboundDeepQuery({sel_js}); }})()");
+        let find_obj_expr = format!("(() => {{ {helper} return __reboundDeepQuery({sel_js}, {prefer_file}); }})()");
         let obj_res = cdp
             .send_cmd(
                 Some(&session_id),
@@ -555,7 +870,7 @@ pub async fn execute_browser_upload_on_endpoint(
             .filter(|s| !s.is_empty())
             .context("Failed to obtain CDP objectId for <input type=file>")?;
 
-        upload_static_input(&mut cdp, &session_id, object_id, &abs_files).await
+        upload_static_input(cdp, &session_id, object_id, &abs_files).await
     }
     .await;
 
@@ -567,16 +882,84 @@ pub async fn execute_browser_upload_on_endpoint(
             Duration::from_secs(2),
         )
         .await;
-    cdp.close().await;
 
     let mode = upload_res?;
     Ok(BrowserUploadResult {
-        tab_title: tab.title,
-        tab_url: tab.url,
+        tab_title: tab.title.clone(),
+        tab_url: tab.url.clone(),
+        target_id: tab.target_id.clone(),
+        browser_context_id: tab.browser_context_id.clone(),
+        browser: ep.browser.clone(),
         mode,
         uploaded_rel_paths: rel_files,
         cdp_port: ep.port,
     })
+}
+
+#[cfg(test)]
+pub async fn execute_browser_upload_on_endpoint(
+    ep: &CdpEndpoint,
+    opts: &BrowserUploadOptions,
+    resolved: &[(String, String)],
+    remaining: Duration,
+) -> Result<BrowserUploadResult> {
+    let cmd_timeout = remaining.min(Duration::from_secs(4));
+    let mut cdp = CdpClient::connect_for_endpoint(ep).await?;
+
+    let tabs = list_page_tabs(&mut cdp, ep, cmd_timeout).await?;
+    let tab = match select_matching_tab_strict(&tabs, opts) {
+        Ok(t) => t.clone(),
+        Err(e) => {
+            cdp.close().await;
+            return Err(e);
+        }
+    };
+    let res = execute_upload_on_tab(&mut cdp, ep, &tab, opts, resolved, remaining).await;
+    cdp.close().await;
+    res
+}
+
+struct ConnectedUploadBrowser {
+    ep: CdpEndpoint,
+    cdp: CdpClient,
+    tabs: Vec<CdpTabInfo>,
+}
+
+async fn connect_all_upload_endpoints(
+    endpoints: &[CdpEndpoint],
+    step_timeout: Duration,
+) -> Result<Vec<ConnectedUploadBrowser>> {
+    let mut connected = Vec::new();
+    let mut last_err: Option<anyhow::Error> = None;
+    for ep in endpoints {
+        match CdpClient::connect_for_endpoint(ep).await {
+            Ok(mut c) => match list_page_tabs(&mut c, ep, step_timeout).await {
+                Ok(tabs) => connected.push(ConnectedUploadBrowser {
+                    ep: ep.clone(),
+                    cdp: c,
+                    tabs,
+                }),
+                Err(e) => {
+                    c.close().await;
+                    last_err = Some(e);
+                }
+            },
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    if connected.is_empty() {
+        return Err(last_err
+            .unwrap_or_else(|| anyhow!("Failed to connect to any Chromium CDP endpoint.")));
+    }
+    Ok(connected)
+}
+
+async fn close_all_upload_browsers(mut browsers: Vec<ConnectedUploadBrowser>) {
+    for b in browsers.drain(..) {
+        b.cdp.close().await;
+    }
 }
 
 pub async fn execute_browser_upload(
@@ -587,32 +970,176 @@ pub async fn execute_browser_upload(
     remaining: Duration,
 ) -> Result<String> {
     let opts = parse_browser_upload_options(args)?;
-    // Security check BEFORE touching any browser or CDP socket.
-    let resolved = resolve_browser_upload_paths(project_root, rules, &opts.paths, skip_jail)?;
 
+    // Security check BEFORE touching any browser or CDP socket (for uploads).
+    let resolved = if opts.action == "upload" {
+        resolve_browser_upload_paths(project_root, rules, &opts.paths, skip_jail)?
+    } else {
+        Vec::new()
+    };
+
+    let step_timeout = remaining.min(Duration::from_secs(4)).max(Duration::from_secs(1));
     let endpoints = resolve_cdp_endpoints(opts.cdp_port).await?;
-    let mut last_err: Option<anyhow::Error> = None;
+    let mut browsers = connect_all_upload_endpoints(&endpoints, step_timeout).await?;
 
-    for ep in &endpoints {
-        match execute_browser_upload_on_endpoint(ep, &opts, &resolved, remaining).await {
-            Ok(res) => {
-                return Ok(format!(
-                    "Uploaded {} file(s) in background via CDP ({}, port {}) — no OS file dialog opened, user mouse & focus untouched.\nTab: \"{}\" ({})\nFiles: {}",
-                    res.uploaded_rel_paths.len(),
-                    res.mode,
-                    res.cdp_port,
-                    res.tab_title,
-                    res.tab_url,
-                    res.uploaded_rel_paths.join(", ")
-                ));
-            }
-            Err(e) => {
-                last_err = Some(e);
+    let result: Result<String> = async {
+        // Flatten tabs across ALL open Chromium browsers & profiles so cross-browser ambiguity is ALWAYS caught.
+        let mut flat_tabs: Vec<CdpTabInfo> = Vec::new();
+        let mut tab_owner: Vec<(usize, usize)> = Vec::new(); // (browser_idx, tab_idx)
+        for (b_idx, b) in browsers.iter().enumerate() {
+            for (t_idx, t) in b.tabs.iter().enumerate() {
+                flat_tabs.push(t.clone());
+                tab_owner.push((b_idx, t_idx));
             }
         }
-    }
 
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("browser_upload failed on all CDP endpoints")))
+        if opts.action == "list_tabs" {
+            let matched_indices: Vec<usize> = flat_tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    if opts.target_id.is_none()
+                        && opts.url_contains.is_none()
+                        && opts.title.is_none()
+                        && is_internal_browser_url(&t.url)
+                    {
+                        return false;
+                    }
+                    if let Some(ref tid) = opts.target_id {
+                        if t.target_id != *tid {
+                            return false;
+                        }
+                    }
+                    if let Some(port) = opts.cdp_port {
+                        if t.cdp_port > 0 && t.cdp_port != port {
+                            return false;
+                        }
+                    }
+                    if let Some(ref b) = opts.browser {
+                        if !browser_matches_filter(&t.browser, b) {
+                            return false;
+                        }
+                    }
+                    if let Some(ref ctx) = opts.browser_context_id {
+                        if t.browser_context_id != *ctx {
+                            return false;
+                        }
+                    }
+                    if let Some(ref acct) = opts.account_prefix {
+                        if !account_prefix_matches(&t.url, &t.account_prefix, acct) {
+                            return false;
+                        }
+                    }
+                    if let Some(ref uq) = opts.url_contains {
+                        if !t.url.to_ascii_lowercase().contains(&uq.to_ascii_lowercase()) {
+                            return false;
+                        }
+                    }
+                    if let Some(ref tq) = opts.title {
+                        if !t.title.to_ascii_lowercase().contains(&tq.to_ascii_lowercase()) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map(|(i, _)| i)
+                .collect();
+
+            // Enrich up to 12 matched tabs with profile/account email & focus state for clear disambiguation.
+            for &idx in matched_indices.iter().take(12) {
+                let (b_idx, _) = tab_owner[idx];
+                probe_tab_identity(&mut browsers[b_idx].cdp, &mut flat_tabs[idx], step_timeout).await;
+            }
+
+            let tabs_json: Vec<Value> = matched_indices
+                .iter()
+                .map(|&idx| {
+                    let t = &flat_tabs[idx];
+                    json!({
+                        "targetId": t.target_id,
+                        "browser": t.browser,
+                        "cdpPort": t.cdp_port,
+                        "browserContextId": t.browser_context_id,
+                        "accountPrefix": t.account_prefix,
+                        "accountLabel": t.account_label,
+                        "visible": t.visible,
+                        "hasFocus": t.has_focus,
+                        "title": t.title,
+                        "url": t.url,
+                    })
+                })
+                .collect();
+            let scanned: Vec<Value> = browsers
+                .iter()
+                .map(|b| {
+                    json!({
+                        "browser": b.ep.browser,
+                        "cdpPort": b.ep.port,
+                        "pageCount": b.tabs.len(),
+                    })
+                })
+                .collect();
+            return Ok(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "action": "list_tabs",
+                "browsersScanned": scanned,
+                "count": tabs_json.len(),
+                "tabs": tabs_json,
+                "hint": "Pass the exact target_id (plus optional browser/cdp_port/browser_context_id) when calling browser_upload so files are never sent to the wrong browser or profile."
+            }))?);
+        }
+
+        // Upload mode: check matches across ALL browsers/profiles first.
+        let match_indices: Vec<usize> = flat_tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !filter_matching_tabs(std::slice::from_ref(t), &opts).is_empty())
+            .map(|(i, _)| i)
+            .collect();
+
+        if match_indices.len() > 1 {
+            // Enrich ambiguous candidates with account/profile email & focus state before refusing.
+            for &idx in match_indices.iter().take(10) {
+                let (b_idx, _) = tab_owner[idx];
+                probe_tab_identity(&mut browsers[b_idx].cdp, &mut flat_tabs[idx], step_timeout).await;
+            }
+        }
+
+        let picked_tab = select_matching_tab_strict(&flat_tabs, &opts)?.clone();
+        let picked_flat_idx = flat_tabs
+            .iter()
+            .position(|t| t.target_id == picked_tab.target_id && t.cdp_port == picked_tab.cdp_port)
+            .ok_or_else(|| anyhow!("Matched tab disappeared before upload"))?;
+        let (b_idx, _) = tab_owner[picked_flat_idx];
+        let ep_clone = browsers[b_idx].ep.clone();
+
+        let res = execute_upload_on_tab(
+            &mut browsers[b_idx].cdp,
+            &ep_clone,
+            &picked_tab,
+            &opts,
+            &resolved,
+            remaining,
+        )
+        .await?;
+
+        Ok(format!(
+            "Uploaded {} file(s) in background via CDP ({}, browser {}, port {}, target_id={}, browser_context_id={}) — no OS file dialog opened, user mouse & focus untouched.\nTab: \"{}\" ({})\nFiles: {}",
+            res.uploaded_rel_paths.len(),
+            res.mode,
+            res.browser,
+            res.cdp_port,
+            res.target_id,
+            res.browser_context_id,
+            res.tab_title,
+            res.tab_url,
+            res.uploaded_rel_paths.join(", ")
+        ))
+    }
+    .await;
+
+    close_all_upload_browsers(browsers).await;
+    result
 }
 
 #[cfg(test)]
@@ -622,7 +1149,6 @@ mod tests {
     use tokio::net::TcpListener;
 
     fn sha1_ws_accept(key: &str) -> String {
-        // Minimal RFC 6455 test helper (we only need a valid HTTP 101 response; client doesn't check Sec-WebSocket-Accept).
         let _ = key;
         "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".to_string()
     }
@@ -694,19 +1220,47 @@ mod tests {
         s
     }
 
+    fn mk_tab(
+        target_id: &str,
+        browser: &str,
+        cdp_port: u16,
+        browser_context_id: &str,
+        title: &str,
+        url: &str,
+    ) -> CdpTabInfo {
+        CdpTabInfo {
+            target_id: target_id.into(),
+            browser_context_id: browser_context_id.into(),
+            browser: browser.into(),
+            cdp_port,
+            title: title.into(),
+            url: url.into(),
+            account_prefix: extract_url_account_prefix(url),
+            account_label: String::new(),
+            visible: None,
+            has_focus: None,
+        }
+    }
+
     #[test]
     fn select_matching_tab_filters_by_url_and_title_and_rejects_ambiguous() {
         let tabs = vec![
-            CdpTabInfo {
-                target_id: "t1".into(),
-                title: "Colab Notebook".into(),
-                url: "https://colab.research.google.com/drive/abc".into(),
-            },
-            CdpTabInfo {
-                target_id: "t2".into(),
-                title: "Google Drive".into(),
-                url: "https://drive.google.com/drive/my-drive".into(),
-            },
+            mk_tab(
+                "t1",
+                "Chrome",
+                9222,
+                "CTX_1",
+                "Colab Notebook",
+                "https://colab.research.google.com/drive/abc",
+            ),
+            mk_tab(
+                "t2",
+                "Chrome",
+                9222,
+                "CTX_1",
+                "Google Drive",
+                "https://drive.google.com/drive/my-drive",
+            ),
         ];
         assert!(select_matching_tab(&tabs, None, None).is_err());
         let m1 = select_matching_tab(&tabs, Some("colab.research"), None).unwrap();
@@ -714,6 +1268,109 @@ mod tests {
         let m2 = select_matching_tab(&tabs, None, Some("google drive")).unwrap();
         assert_eq!(m2.target_id, "t2");
         assert!(select_matching_tab(&tabs, Some("nonexistent"), None).is_err());
+    }
+
+    #[test]
+    fn select_matching_tab_strict_refuses_duplicate_same_site_across_profiles_and_browsers() {
+        let tabs = vec![
+            mk_tab(
+                "T_AI_CHROME_P1",
+                "Chrome",
+                9224,
+                "CTX_PROF_1",
+                "Google AI Studio",
+                "https://aistudio.google.com/u/0/prompts/new_chat",
+            ),
+            mk_tab(
+                "T_AI_CHROME_P2",
+                "Chrome",
+                9224,
+                "CTX_PROF_2",
+                "Google AI Studio",
+                "https://aistudio.google.com/u/2/prompts/new_chat",
+            ),
+            mk_tab(
+                "T_AI_BRAVE",
+                "Brave",
+                9225,
+                "CTX_BRAVE",
+                "Google AI Studio",
+                "https://aistudio.google.com/prompts/new_chat",
+            ),
+        ];
+
+        // Ambiguous URL match (two+ tabs on aistudio.google.com) MUST refuse instead of picking matches[0]!
+        let err = select_matching_tab(&tabs, Some("aistudio.google.com"), None)
+            .expect_err("duplicate AI Studio tabs across profiles/browsers must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("Refused ambiguous browser_upload"));
+        assert!(msg.contains("T_AI_CHROME_P1"));
+        assert!(msg.contains("T_AI_CHROME_P2"));
+        assert!(msg.contains("T_AI_BRAVE"));
+
+        // Narrowing by browser alone is still ambiguous for Chrome (2 profiles) -> refused!
+        let opts_chrome = parse_browser_upload_options(&json!({
+            "paths": ["a.png"],
+            "url_contains": "aistudio.google.com",
+            "browser": "chrome"
+        }))
+        .unwrap();
+        assert!(select_matching_tab_strict(&tabs, &opts_chrome).is_err());
+
+        // Narrowing by browser + browser_context_id OR account_prefix OR exact target_id succeeds unambiguously!
+        let opts_ctx = parse_browser_upload_options(&json!({
+            "paths": ["a.png"],
+            "url_contains": "aistudio.google.com",
+            "browser": "chrome",
+            "browser_context_id": "CTX_PROF_2"
+        }))
+        .unwrap();
+        assert_eq!(
+            select_matching_tab_strict(&tabs, &opts_ctx).unwrap().target_id,
+            "T_AI_CHROME_P2"
+        );
+
+        let opts_acct = parse_browser_upload_options(&json!({
+            "paths": ["a.png"],
+            "url_contains": "aistudio.google.com",
+            "account_prefix": "/u/2"
+        }))
+        .unwrap();
+        assert_eq!(
+            select_matching_tab_strict(&tabs, &opts_acct).unwrap().target_id,
+            "T_AI_CHROME_P2"
+        );
+
+        let opts_brave = parse_browser_upload_options(&json!({
+            "paths": ["a.png"],
+            "url_contains": "aistudio.google.com",
+            "browser": "brave"
+        }))
+        .unwrap();
+        assert_eq!(
+            select_matching_tab_strict(&tabs, &opts_brave).unwrap().target_id,
+            "T_AI_BRAVE"
+        );
+
+        let opts_tid = parse_browser_upload_options(&json!({
+            "paths": ["a.png"],
+            "target_id": "T_AI_CHROME_P1"
+        }))
+        .unwrap();
+        assert_eq!(
+            select_matching_tab_strict(&tabs, &opts_tid).unwrap().target_id,
+            "T_AI_CHROME_P1"
+        );
+
+        // list_tabs action does not require paths and is read-only.
+        let opts_list = parse_browser_upload_options(&json!({
+            "action": "list_tabs",
+            "url_contains": "aistudio"
+        }))
+        .unwrap();
+        assert_eq!(opts_list.action, "list_tabs");
+        assert!(is_read_only_browser_upload_action(&opts_list.action));
+        assert!(!is_read_only_browser_upload_action("upload"));
     }
 
     #[tokio::test]
@@ -738,6 +1395,7 @@ mod tests {
                         "result": {
                             "targetInfos": [{
                                 "targetId": "tab-colab",
+                                "browserContextId": "CTX_COLAB",
                                 "type": "page",
                                 "title": "My Colab",
                                 "url": "https://colab.research.google.com/drive/123"
@@ -800,7 +1458,12 @@ mod tests {
             window_titles: vec![],
         };
         let opts = BrowserUploadOptions {
+            action: "upload".into(),
             paths: vec!["data/sample.csv".into()],
+            target_id: None,
+            browser: None,
+            browser_context_id: None,
+            account_prefix: None,
             url_contains: Some("colab.research".into()),
             title: None,
             selector: None,
@@ -814,6 +1477,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.tab_title, "My Colab");
+        assert_eq!(res.target_id, "tab-colab");
+        assert_eq!(res.browser_context_id, "CTX_COLAB");
         assert!(res.mode.contains("dynamic-file-chooser"));
         assert_eq!(res.uploaded_rel_paths, vec!["data/sample.csv"]);
 

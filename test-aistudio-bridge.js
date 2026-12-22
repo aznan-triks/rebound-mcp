@@ -2073,7 +2073,7 @@ function freePort() {
     const turnNotice50 = P.buildTurnLimitWrapUpNotice(50, 50);
     const turnQuotaNotice = P.buildSessionQuotaWrapUpNotice(92, 90, 'turns_23_of_25');
     const ctxQuotaNotice = P.buildSessionQuotaWrapUpNotice(92, 90, 'context_92pct');
-    const hasAutoTurnWrap = /turnLimitHit\s*&&[\s\S]{0,180}!turnLimitWrapUpSent[\s\S]{0,240}buildTurnLimitWrapUpNotice\(consecutiveAutoTurns,\s*maxTurns\)[\s\S]{0,200}submitPromptToAiStudio\(wrapNotice,\s*\[\]\)/.test(contentJs51);
+    const hasAutoTurnWrap = /turnLimitHit\s*&&[\s\S]{0,180}!turnLimitWrapUpSent[\s\S]{0,240}buildTurnLimitWrapUpNotice\(consecutiveAutoTurns,\s*maxTurns(?:\s*,[^)]*)?\)[\s\S]{0,200}submitPromptToAiStudio\(wrapNotice,\s*\[\]\)/.test(contentJs51);
     const hasNativeFcNotice = /payloadObj\.rebound_notice\s*=\s*activeWrapNotice/.test(contentJs51);
     const hasStateTurnOffset = /getLiveAiStudioStateMeta\(1\)/.test(contentJs51);
     const resetsWrapOnUserTurn = /consecutiveAutoTurns\s*=\s*0;\s*sessionWrapUpSent\s*=\s*false;\s*turnLimitWrapUpSent\s*=\s*false;/.test(contentJs51);
@@ -5116,6 +5116,88 @@ function freePort() {
           skipTagged86,
           skipStale86,
           staleFooterCheck86,
+        })
+      );
+
+      // 87. v3.50.0 Child-session Auto-Continue external config normalization, cross-world control channel, generic-title attachment leak guard, and multi-agent autonomy guidance
+      const normCfg87 = AC.normalizeExternalAutoConfig({
+        auto_continue: true,
+        max_turns: 18,
+        auto_allow: true,
+        continue_mode: 'until_done',
+        prompt_preset: 'dev',
+        min_delay_sec: 4,
+      });
+      const normInf87 = AC.normalizeExternalAutoConfig({ enabled: false, maxTurns: 0, promptPreset: 'general' });
+      const acSrc87 = fs.readFileSync(path.join(ROOT, 'extensions/aistudio-bridge/autocontinue.js'), 'utf8');
+      const ctSrc87 = fs.readFileSync(path.join(ROOT, 'extensions/aistudio-bridge/content.js'), 'utf8');
+      const singleGenericGt87 = {
+        connectedServers: 1,
+        servers: [
+          {
+            name: 'rebound-mcp',
+            port: 9521,
+            sessionTitles: ['Fix browser targeting'],
+            sessions: [{ id: 'sess-owner', title: 'Fix browser targeting', runningJobs: 0, activeCalls: 0 }],
+            pendingAttachments: [
+              { id: 901, kind: 'project', path: 'docs/spec.png', mimeType: 'image/png', sessionId: 'sess-owner' },
+            ],
+          },
+        ],
+      };
+      const genericTab87 = AC.resolveScopedGroundTruth(singleGenericGt87, {
+        projectScope: 'auto',
+        chatTitle: 'New Chat',
+        connectorHints: '@Rebound Mcp/rebound-mcp',
+        lastTurnText: '',
+      });
+      const matchingTab87 = AC.resolveScopedGroundTruth(singleGenericGt87, {
+        projectScope: 'auto',
+        chatTitle: 'Fix browser targeting',
+        connectorHints: '@Rebound Mcp/rebound-mcp',
+        lastTurnText: '',
+      });
+      const doneAt93Snap = { isGenerating: false, lastTurnText: 'Toutes les \u00e9tapes sont termin\u00e9es. [REBOUND_DONE]', usageQuota: { pct: 93, source: 'gemini_5h', detail: '5h=93%' }, contextPct: 93, connectorHints: '@Rebound Mcp/easy-mcp' };
+      const stEnableWrap93 = AC.classifyTurnState(doneAt93Snap, { consecutiveCount: 0, maxConsecutive: 10, continueMode: 'cues_only', autoWrapUpEnabled: true, autoWrapUpPct: 90, sessionWrapUpSent: false, justEnabled: true });
+      const stEmptyChatAt93 = AC.classifyTurnState({ isGenerating: false, lastTurnText: '', usageQuota: { pct: 93, source: 'gemini_5h' }, contextPct: 93 }, { consecutiveCount: 0, maxConsecutive: 10, autoWrapUpEnabled: true, autoWrapUpPct: 90, justEnabled: true });
+      const wrapPromptFr88 = AC.buildContinuationPrompt(doneAt93Snap, { maxConsecutive: 10, autoWrapUpEnabled: true, autoWrapUpPct: 90 }, 1);
+      const wrapPromptEn88 = AC.buildContinuationPrompt({ isGenerating: false, lastTurnText: 'All tasks are complete.', usageQuota: { pct: 91, source: 'claude_banner' }, contextPct: 91, groundTruth: { connectedServers: 1, serverName: 'rebound-mcp' } }, { maxConsecutive: 10, autoWrapUpEnabled: true, autoWrapUpPct: 90 }, 1);
+      const protoWrap88 = P.buildSessionQuotaWrapUpNotice(93, 90, 'context_93pct', { mcpName: '@Rebound Mcp/easy-mcp' });
+      ok(
+        'v3.50.0 enabling Auto at >=90% immediately sends wrap-up asking for a short, simple next-session prompt mentioning the MCP',
+        stEnableWrap93.state === 'needs_wrap_up' && stEnableWrap93.action === 'send_prompt' && stEnableWrap93.isWrapUp === true && stEnableWrap93.reason.includes('quota_wrap_up_on_enable') && stEmptyChatAt93.state === 'idle' && /prompt court et simple/i.test(wrapPromptFr88) && wrapPromptFr88.includes('@Rebound Mcp/easy-mcp') && wrapPromptFr88.includes('[REBOUND_DONE]') && /short, simple copy-paste prompt/i.test(wrapPromptEn88) && wrapPromptEn88.includes('@Rebound Mcp/rebound-mcp') && /short, simple copy-paste prompt/i.test(protoWrap88) && protoWrap88.includes('@Rebound Mcp/easy-mcp') && acSrc87.includes('state.justEnabled = true') && ctSrc87.includes('maybeSendImmediateQuotaWrapUpOnAutoEnable'),
+        JSON.stringify({ stEnableWrap93, stEmptyChatAt93, wrapPromptFr88, wrapPromptEn88, protoWrap88 })
+      );
+
+      ok(
+        'v3.50.0 cross-world Auto-Continue control (auto_continue/max_turns/preset), AI Studio per-tab overrides, generic-title attachment guard, and autonomy guidance',
+        normCfg87.enabled === true &&
+          normCfg87.maxConsecutive === 18 &&
+          normCfg87.autoAllow === true &&
+          normCfg87.continueMode === 'until_done' &&
+          normCfg87.promptPreset === 'dev' &&
+          normCfg87.minDelaySec === 4 &&
+          normInf87.enabled === false &&
+          normInf87.maxConsecutive === 0 &&
+          normInf87.promptPreset === 'general' &&
+          acSrc87.includes('rebound-autocontinue-configure') &&
+          acSrc87.includes('reboundAcPendingConfig') &&
+          acSrc87.includes('reboundAcState') &&
+          acSrc87.includes('__reboundAutoContinueControl') &&
+          ctSrc87.includes('rebound-autocontinue-configure') &&
+          ctSrc87.includes('tabMaxTurnsOverride') &&
+          ctSrc87.includes('tabAutoModeOverride') &&
+          genericTab87 && genericTab87.pendingAttachments.length === 0 &&
+          matchingTab87 && matchingTab87.pendingAttachments.length === 1 &&
+          rwPrompt85.includes('auto_continue') &&
+          rwPrompt85.includes('max_turns') &&
+          rwPrompt85.includes('list_tabs'),
+        JSON.stringify({
+          normCfg87,
+          normInf87,
+          genericAtts: genericTab87 && genericTab87.pendingAttachments.length,
+          matchingAtts: matchingTab87 && matchingTab87.pendingAttachments.length,
+          hasGuidance: rwPrompt85.includes('auto_continue') && rwPrompt85.includes('max_turns') && rwPrompt85.includes('list_tabs'),
         })
       );
     }
