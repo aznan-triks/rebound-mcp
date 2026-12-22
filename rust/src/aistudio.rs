@@ -3048,6 +3048,20 @@ fn is_cdp_handshake_rejection(msg: &str) -> bool {
     low.contains("websocket handshake rejected")
         || low.contains("closed connection during websocket handshake")
         || low.contains("timeout waiting for cdp websocket handshake")
+        || low.contains("approve remote debugging")
+        || low.contains("timed out waiting for chrome/edge/brave")
+}
+
+fn watcher_failure_backoff_secs(ep_source: &str, err_msg: &str) -> u64 {
+    if ep_source == "DevToolsActivePort" {
+        // Circuit-break prompted endpoints for 24h (until manual Connect clears backoff or browser PID changes)
+        // so Chrome/Brave NEVER get spammed with repeated remote-debugging modals.
+        86_400
+    } else if is_cdp_handshake_rejection(err_msg) {
+        120
+    } else {
+        45
+    }
 }
 
 fn cdp_reconnect_delay_secs(consecutive_failures: u32) -> u64 {
@@ -3620,6 +3634,13 @@ impl AiStudioManager {
                     if !wanted {
                         continue;
                     }
+                    if ep
+                        .pid
+                        .map(crate::platform::is_third_party_automation_chromium_pid)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
                     if mgr.has_active_slot_for(&ep) {
                         continue;
                     }
@@ -3634,6 +3655,7 @@ impl AiStudioManager {
                     if in_backoff {
                         continue;
                     }
+                    let ep_source = ep.source.clone();
                     let res = mgr
                         .attach_endpoint_slot(
                             ep.clone(),
@@ -3645,7 +3667,7 @@ impl AiStudioManager {
                         )
                         .await;
                     if let Err(e) = res {
-                        let wait_secs = if is_cdp_handshake_rejection(&e.to_string()) { 30 } else { 12 };
+                        let wait_secs = watcher_failure_backoff_secs(&ep_source, &e.to_string());
                         mgr.failed_backoff
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -3756,7 +3778,19 @@ impl AiStudioManager {
         let auto_approve = saved.auto_approve_cdp_prompt;
         self.failed_backoff.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
-        let all_endpoints = discover_cdp_endpoints(preferred_port).await;
+        let explicit_port_target = preferred_port.is_some()
+            || pref_str.to_ascii_lowercase().starts_with("port:");
+        let all_endpoints: Vec<CdpEndpoint> = discover_cdp_endpoints(preferred_port)
+            .await
+            .into_iter()
+            .filter(|ep| {
+                explicit_port_target
+                    || !ep
+                        .pid
+                        .map(crate::platform::is_third_party_automation_chromium_pid)
+                        .unwrap_or(false)
+            })
+            .collect();
         let endpoints: Vec<CdpEndpoint> = if pref_str.eq_ignore_ascii_case("auto") {
             if !saved.auto_link_browsers.is_empty() {
                 let filtered: Vec<CdpEndpoint> = all_endpoints
@@ -4141,7 +4175,12 @@ impl AiStudioManager {
             done_for_task.notify_waiters();
         });
 
-        match tokio::time::timeout(Duration::from_secs(30), ready_rx).await {
+        let ready_timeout = if ep.source == "DevToolsActivePort" {
+            Duration::from_secs(18)
+        } else {
+            Duration::from_secs(30)
+        };
+        match tokio::time::timeout(ready_timeout, ready_rx).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err(anyhow!("AI Studio bridge stopped unexpectedly.")),

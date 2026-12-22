@@ -5200,6 +5200,89 @@ function freePort() {
           hasGuidance: rwPrompt85.includes('auto_continue') && rwPrompt85.includes('max_turns') && rwPrompt85.includes('list_tabs'),
         })
       );
+
+      // #89: v3.50.1 prevent Auto-Continue from unexpectedly turning OFF
+      const semverOk89 = AC.compareSemver('3.50.1', '3.50.0') > 0 &&
+        AC.compareSemver('3.50.1', '3.50.1') === 0 &&
+        AC.compareSemver('3.49.5', '3.50.1') < 0;
+      const yieldNonCdpOverCdp89 = AC.shouldYieldAutoContinueMount({
+        hasCdpBridge: false, existingOwner: 'ac_1', existingVer: '3.50.0', existingHasCdp: true, hostConnected: true, currentVersion: '3.50.1',
+      });
+      const yieldOlderSameTransport89 = AC.shouldYieldAutoContinueMount({
+        hasCdpBridge: true, existingOwner: 'ac_1', existingVer: '3.50.1', existingHasCdp: true, hostConnected: true, currentVersion: '3.50.0',
+      });
+      const takeOverNewer89 = !AC.shouldYieldAutoContinueMount({
+        hasCdpBridge: true, existingOwner: 'ac_1', existingVer: '3.50.0', existingHasCdp: true, hostConnected: true, currentVersion: '3.50.1',
+      });
+      const upgradeExtToCdp89 = !AC.shouldYieldAutoContinueMount({
+        hasCdpBridge: true, existingOwner: 'ac_1', existingVer: '3.50.1', existingHasCdp: false, hostConnected: true, currentVersion: '3.50.1',
+      });
+      const mkUrl89 = (host, p) => ['https:', '', host, p.replace(/^\//, '')].join('/');
+      const carrySameChat89 = AC.extractCarryoverAutoState(
+        JSON.stringify({
+          enabled: true, maxConsecutive: 25, autoAllow: true, continueMode: 'until_done',
+          promptPreset: 'dev', minDelaySec: 5, consecutiveCount: 4, sessionWrapUpSent: false,
+          boundConversationUrl: mkUrl89('gemini.google.com', '/u/0/app'),
+        }),
+        mkUrl89('gemini.google.com', '/u/0/app/abc123def')
+      );
+      const carryDiffChat89 = AC.extractCarryoverAutoState(
+        JSON.stringify({ enabled: true, boundConversationUrl: mkUrl89('gemini.google.com', '/u/0/app/chatA') }),
+        mkUrl89('gemini.google.com', '/u/0/app/chatB')
+      );
+      const claudeNewOk89 = AC.isNewChatUrlTransition(mkUrl89('claude.ai', '/new'), mkUrl89('claude.ai', '/chat/1111-2222')) &&
+        AC.isSameConversationUrl(mkUrl89('claude.ai', '/new'), mkUrl89('claude.ai', '/chat/1111-2222'));
+      const chatgptNewOk89 = AC.isNewChatUrlTransition(mkUrl89('chatgpt.com', '/'), mkUrl89('chatgpt.com', '/c/9999-8888')) &&
+        AC.isSameConversationUrl(mkUrl89('chatgpt.com', '/'), mkUrl89('chatgpt.com', '/c/9999-8888'));
+      const waitTurnText89 = 'Build is still running in the background. [REBOUND_WAIT:30s]';
+      const stRepeatWait89 = AC.classifyTurnState(
+        { isGenerating: false, lastTurnText: waitTurnText89 },
+        { consecutiveCount: 2, maxConsecutive: 10, previousTexts: [waitTurnText89] }
+      );
+      const asyncTurnText89 = 'The build is still running in the background, check back later.';
+      const stRepeatAsync89 = AC.classifyTurnState(
+        { isGenerating: false, lastTurnText: asyncTurnText89 },
+        { consecutiveCount: 2, maxConsecutive: 10, previousTexts: [asyncTurnText89] }
+      );
+      const realStagText89 = 'Here is the exact same non-waiting paragraph repeated verbatim without any wait cue or progress.';
+      const stRealStag89 = AC.classifyTurnState(
+        { isGenerating: false, lastTurnText: realStagText89 },
+        { consecutiveCount: 2, maxConsecutive: 10, previousTexts: [realStagText89] }
+      );
+      ok(
+        'v3.50.1 prevents Auto-Continue unexpected OFF (semver/CDP mount yield, state carryover, Claude/ChatGPT new-chat URL transition, wait-turn stagnation exemption, transient submit retry)',
+        semverOk89 &&
+          yieldNonCdpOverCdp89 === true &&
+          yieldOlderSameTransport89 === true &&
+          takeOverNewer89 === true &&
+          upgradeExtToCdp89 === true &&
+          carrySameChat89 && carrySameChat89.enabled === true && carrySameChat89.consecutiveCount === 4 && carrySameChat89.maxConsecutive === 25 && carrySameChat89.promptPreset === 'dev' &&
+          carryDiffChat89 === null &&
+          claudeNewOk89 === true &&
+          chatgptNewOk89 === true &&
+          stRepeatWait89.action === 'send_prompt' && stRepeatWait89.delaySec === 30 && stRepeatWait89.isAsyncWait === true && stRepeatWait89.state !== 'stagnated' &&
+          stRepeatAsync89.action === 'send_prompt' && stRepeatAsync89.delaySec >= 20 && stRepeatAsync89.isAsyncWait === true && stRepeatAsync89.state !== 'stagnated' &&
+          stRealStag89.state === 'stagnated' && stRealStag89.action === 'stop' &&
+          acSrc87.includes('shouldYieldAutoContinueMount(') &&
+          acSrc87.includes('extractCarryoverAutoState(') &&
+          acSrc87.includes('consecutiveSubmitFails') &&
+          ctSrc87.includes('compareBridgeSemver(') &&
+          ctSrc87.includes('carryoverAiStudioState'),
+        JSON.stringify({
+          semverOk89,
+          yieldNonCdpOverCdp89,
+          yieldOlderSameTransport89,
+          takeOverNewer89,
+          upgradeExtToCdp89,
+          carrySameChat89,
+          carryDiffChat89,
+          claudeNewOk89,
+          chatgptNewOk89,
+          stRepeatWait89,
+          stRepeatAsync89,
+          stRealStag89,
+        })
+      );
     }
   }
 

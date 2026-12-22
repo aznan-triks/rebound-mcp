@@ -273,6 +273,20 @@ fn shared_cdp_pool() -> &'static tokio::sync::Mutex<HashMap<(u16, String), Poole
     POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
+fn prompted_cdp_cooldown() -> &'static std::sync::Mutex<HashMap<(u16, String), Instant>> {
+    static COOL: std::sync::OnceLock<std::sync::Mutex<HashMap<(u16, String), Instant>>> =
+        std::sync::OnceLock::new();
+    COOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn should_refuse_direct_prompted_cdp_when_ui_live(
+    ep_source: &str,
+    ui_live: bool,
+    ui_connected_port: bool,
+) -> bool {
+    ep_source == "DevToolsActivePort" && ui_live && !ui_connected_port
+}
+
 fn load_live_ui_proxy_target() -> Option<(u16, String)> {
     let raw = std::fs::read_to_string(crate::config::ui_server_file()).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
@@ -314,38 +328,57 @@ pub(crate) enum CdpSessionClient {
 impl CdpSessionClient {
     pub(crate) async fn connect_for_endpoint(ep: &CdpEndpoint) -> Result<Self> {
         let allow_shared = ep.source != "test";
+        let mut ui_live_and_unconnected = false;
         if allow_shared {
             if let Some((ui_port, token)) = load_live_ui_proxy_target() {
                 let http = reqwest::Client::builder()
                     .no_proxy()
-                    .connect_timeout(Duration::from_millis(400))
+                    .connect_timeout(Duration::from_millis(600))
                     .timeout(Duration::from_secs(18))
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new());
                 let probe_url = loopback_url(ui_port, "/api/aistudio/cdp-command");
-                if let Ok(resp) = http
-                    .post(&probe_url)
-                    .header("X-Token", &token)
-                    .timeout(Duration::from_millis(500))
-                    .json(&json!({ "probeOnly": true, "port": ep.port }))
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(val) = resp.json::<Value>().await {
-                            if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
-                                && val.get("connected").and_then(|v| v.as_bool()) == Some(true)
-                            {
-                                return Ok(Self::UiProxy {
-                                    ui_port,
-                                    token,
-                                    cdp_port: ep.port,
-                                    http,
-                                });
+                for attempt in 0..2 {
+                    if let Ok(resp) = http
+                        .post(&probe_url)
+                        .header("X-Token", &token)
+                        .timeout(Duration::from_millis(1500))
+                        .json(&json!({ "probeOnly": true, "port": ep.port }))
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(val) = resp.json::<Value>().await {
+                                if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                    if val.get("connected").and_then(|v| v.as_bool()) == Some(true) {
+                                        return Ok(Self::UiProxy {
+                                            ui_port,
+                                            token,
+                                            cdp_port: ep.port,
+                                            http,
+                                        });
+                                    }
+                                    ui_live_and_unconnected = true;
+                                    break;
+                                }
                             }
                         }
                     }
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
                 }
+            }
+
+            // Strict single-owner rule: when rebound-mcp UI is alive and does NOT hold this
+            // prompted DevToolsActivePort browser, NEVER open a competing direct WebSocket from
+            // `rebound-mcp serve` (which would spam Chrome/Brave with "Allow remote debugging?" modals).
+            if should_refuse_direct_prompted_cdp_when_ui_live(&ep.source, ui_live_and_unconnected, false) {
+                bail!(
+                    "Browser '{}' on port {} (DevToolsActivePort) is not connected in rebound-mcp UI; skipping direct WebSocket to prevent remote-debugging approval prompts.",
+                    ep.browser,
+                    ep.port
+                );
             }
 
             let key = (ep.port, ep.ws_path.clone());
@@ -370,6 +403,19 @@ impl CdpSessionClient {
         }
 
         let (rx, tx) = if allow_shared && ep.source == "DevToolsActivePort" {
+            let cool_key = (ep.port, ep.ws_path.clone());
+            {
+                let map = prompted_cdp_cooldown().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(until) = map.get(&cool_key) {
+                    if *until > Instant::now() {
+                        bail!(
+                            "Browser '{}' on port {} recently timed out or rejected remote debugging; waiting in cooldown to avoid repeated approval popups.",
+                            ep.browser,
+                            ep.port
+                        );
+                    }
+                }
+            }
             let _guard = cdp_approval_lock().lock().await;
             let auto_approve = load_aistudio_prefs().auto_approve_cdp_prompt;
             let approver = if auto_approve {
@@ -377,12 +423,32 @@ impl CdpSessionClient {
             } else {
                 None
             };
-            let res = connect_loopback_ws(ep.port, &ep.ws_path).await;
+            let res = tokio::time::timeout(
+                Duration::from_secs(18),
+                connect_loopback_ws(ep.port, &ep.ws_path),
+            )
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("Timeout waiting for CDP WebSocket handshake on prompted DevToolsActivePort.")));
             if res.is_ok() && approver.is_some() {
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             drop(approver);
-            res?
+            match res {
+                Ok(pair) => {
+                    prompted_cdp_cooldown()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&cool_key);
+                    pair
+                }
+                Err(e) => {
+                    prompted_cdp_cooldown()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(cool_key, Instant::now() + Duration::from_secs(600));
+                    return Err(e);
+                }
+            }
         } else {
             connect_loopback_ws(ep.port, &ep.ws_path).await?
         };

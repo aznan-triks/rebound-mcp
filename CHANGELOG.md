@@ -3,6 +3,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.50.1] - 2026-12-22 — Prevent Auto-Continue Turning Off & Stop Chrome Remote-Debugging Prompt Spam
+
+### Fixed
+
+**Plain** :
+- **Auto-Continue stays ON mid-session**: an older browser extension or a bridge reload can no longer reset an active tab back to OFF, and live settings carry over automatically.
+- **No false stops during waits or new chats**: repeated wait turns no longer stop for repetition, starting a new chat on Claude or ChatGPT stays active, and brief send hiccups retry before stopping.
+- **No more stuck or repeated Chrome remote-debugging prompts**: background tools stop opening duplicate browser connections, third-party automation browsers are ignored automatically, and auto-approval now wakes minimized Chrome windows reliably.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`: bumped `AUTOCONTINUE_VERSION` to `3.50.1`; added `compareSemver`, `shouldYieldAutoContinueMount` (blocks non-CDP displacement of CDP instances and prevents older/equal versions from remounting over active tabs), and `extractCarryoverAutoState` (restores `enabled`, `maxConsecutive`, `autoAllow`, `continueMode`, `promptPreset`, `minDelaySec`, `consecutiveCount`, `sessionWrapUpSent`, and `boundConversationUrl` on legitimate upgrades/reinjections within the same conversation); extended `isNewChatUrlTransition` to Claude.ai (`/new` -> `/chat/<id>`) and ChatGPT (`/` -> `/c/<id>`); exempted `[REBOUND_WAIT:...]`, `mcpBusyEscalated`, and async-wait turns from `detectStagnation` in `classifyTurnState`; added transient `submitPrompt` retry (`consecutiveSubmitFails`, up to 2 retries before `stopNow`).
+- `extensions/aistudio-bridge/content.js`: bumped `BRIDGE_VERSION` to `3.50.1`; replaced strict version equality in mount guard with semver `>=` check (`compareBridgeSemver`) and preserved `tabAutoModeOverride`/`tabMaxTurnsOverride` across bridge upgrades.
+- `rust/src/aistudio/windows_cdp.rs`: fixed Windows CDP modal auto-approver hang/failure — added `IsIconic`/`ShowWindow(SW_RESTORE)` for minimized browser windows, `AttachThreadInput` + `SwitchToThisWindow` + `BringWindowToTop` to bypass Windows background foreground lock, 560ms wait past Chromium's `InputEventActivationProtector`, and removed per-attempt `$prevFg` focus ping-pong (restoring previous foreground window only after modal dismissal or in `finally`).
+- `rust/src/aistudio/ws.rs`, `rust/src/aistudio.rs`, `rust/src/aistudio/discovery.rs`, `rust/src/platform.rs`: enforced strict single-owner rule (`should_refuse_direct_prompted_cdp_when_ui_live`) so `rebound-mcp serve` never opens competing direct `DevToolsActivePort` WebSockets when `rebound-mcp ui` is live; added 10-min standalone prompted cooldown, 24h per-PID watcher circuit breaker (`watcher_failure_backoff_secs`) on prompted failures/timeouts, `http:<port>` classification when `/json/version` matches `DevToolsActivePort`, and third-party automation Chromium filtering (`is_third_party_automation_chromium_args` / `_pid`).
+- `test-aistudio-bridge.js`, `rust/src/aistudio/tests.rs`, `regressions.json`: added regression tests (#89 JS + `cdp_prompt_spam_guards_and_approver_focus_activation_fix` Rust).
+
 ## [3.50.0] - 2026-12-22 — Strict Multi-Browser/Profile Targeting & Autonomous Child-Session Controls
 
 ### Added
