@@ -88,6 +88,7 @@ pub fn sync_unpacked_extension_dir() -> PathBuf {
 const AISTUDIO_HOST: &str = "aistudio.google.com";
 const GEMINI_WEB_HOST: &str = "gemini.google.com";
 const CLAUDE_WEB_HOST: &str = "claude.ai";
+const DEEPSEEK_WEB_HOST: &str = "chat.deepseek.com";
 const DEFAULT_LAUNCH_CDP_PORT: u16 = 9229;
 static AISTUDIO_PREFS_REV: AtomicU64 = AtomicU64::new(0);
 
@@ -235,6 +236,7 @@ enum CdpTargetKind {
     AiStudio,
     GeminiWeb,
     ClaudeWeb,
+    DeepSeekWeb,
 }
 
 fn classify_cdp_target_url(url: &str) -> Option<CdpTargetKind> {
@@ -245,6 +247,8 @@ fn classify_cdp_target_url(url: &str) -> Option<CdpTargetKind> {
         Some(CdpTargetKind::GeminiWeb)
     } else if low.contains(CLAUDE_WEB_HOST) {
         Some(CdpTargetKind::ClaudeWeb)
+    } else if low.contains(DEEPSEEK_WEB_HOST) {
+        Some(CdpTargetKind::DeepSeekWeb)
     } else {
         None
     }
@@ -345,6 +349,11 @@ fn build_cdp_rpc_shim() -> &'static str {
 fn build_cdp_gemini_script() -> String {
     let shim = build_cdp_rpc_shim();
     format!("{shim}\n{EMBED_AUTOCONTINUE_JS}\n")
+}
+
+fn build_cdp_deepseek_script() -> String {
+    let shim = build_cdp_rpc_shim();
+    format!("{shim}\n{EMBED_PROTOCOL_JS}\n{EMBED_AUTOCONTINUE_JS}\n")
 }
 
 async fn fetch_autocontinue_ground_truth(
@@ -4452,6 +4461,7 @@ async fn run_cdp_bridge_loop(
                                             CdpTargetKind::AiStudio => "Google AI Studio",
                                             CdpTargetKind::GeminiWeb => "Gemini Web",
                                             CdpTargetKind::ClaudeWeb => "Claude.ai",
+                                            CdpTargetKind::DeepSeekWeb => "DeepSeek",
                                         };
                                         let title = t["title"].as_str().unwrap_or(default_title).to_string();
                                         if !tid.is_empty() {
@@ -4474,7 +4484,7 @@ async fn run_cdp_bridge_loop(
 
     if initial_targets.is_empty() && !persistent {
         if !auto_open_tab {
-            bail!("No open {AISTUDIO_HOST} or {GEMINI_WEB_HOST} tab found in {}.", ep.browser);
+            bail!("No open {AISTUDIO_HOST}, {GEMINI_WEB_HOST}, {CLAUDE_WEB_HOST}, or {DEEPSEEK_WEB_HOST} tab found in {}.", ep.browser);
         }
         let create_id = next_id();
         let new_url = aistudio_new_chat_url();
@@ -4542,6 +4552,7 @@ async fn run_cdp_bridge_loop(
 
     let script = build_cdp_injected_script();
     let gemini_script = build_cdp_gemini_script();
+    let deepseek_script = build_cdp_deepseek_script();
     let mut attached_sessions: HashMap<String, String> = HashMap::new(); // sessionId -> targetId
     let mut attached_tab_meta: HashMap<String, AttachedTabInfo> = HashMap::new(); // sessionId -> tab info
     let mut attached_targets: HashSet<String> = HashSet::new();
@@ -4599,6 +4610,7 @@ async fn run_cdp_bridge_loop(
         let target_script = match first_kind {
             CdpTargetKind::AiStudio => &script,
             CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
+            CdpTargetKind::DeepSeekWeb => &deepseek_script,
         };
         let first_eval_id = next_id();
         let setup_cmds = vec![
@@ -5006,6 +5018,7 @@ async fn run_cdp_bridge_loop(
                                     let target_script = match kind {
                                         CdpTargetKind::AiStudio => &script,
                                         CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
+                                        CdpTargetKind::DeepSeekWeb => &deepseek_script,
                                     };
                                     let mut cmds = vec![
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Page.enable", "params": {} }),
@@ -5220,6 +5233,7 @@ async fn run_cdp_bridge_loop(
                                         let target_script = match inj_kind {
                                             CdpTargetKind::AiStudio => &script,
                                             CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
+                                            CdpTargetKind::DeepSeekWeb => &deepseek_script,
                                         };
                                         let bind_cmd = json!({ "id": next_id(), "sessionId": inj_sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } });
                                         let re_id = next_id();
@@ -5258,6 +5272,7 @@ async fn run_cdp_bridge_loop(
                                             let target_script = match kind {
                                                 CdpTargetKind::AiStudio => &script,
                                                 CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
+                                                CdpTargetKind::DeepSeekWeb => &deepseek_script,
                                             };
                                             let bind_cmd = json!({ "id": next_id(), "sessionId": tick_sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } });
                                             let re_id = next_id();
@@ -5309,6 +5324,7 @@ async fn run_cdp_bridge_loop(
                                         CdpTargetKind::AiStudio => "Google AI Studio",
                                         CdpTargetKind::GeminiWeb => "Gemini Web",
                                         CdpTargetKind::ClaudeWeb => "Claude.ai",
+                                        CdpTargetKind::DeepSeekWeb => "DeepSeek",
                                     };
                                     let title = info["title"].as_str().unwrap_or(default_title).to_string();
                                     if !tid.is_empty() && !attached_targets.contains(&tid) {

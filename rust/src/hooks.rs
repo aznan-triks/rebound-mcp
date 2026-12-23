@@ -122,7 +122,7 @@ fn maybe_prune_old_transcripts(dir: &Path) {
     }
 }
 
-fn recent_skill_lines(client_key: &str) -> Vec<String> {
+fn recent_skill_entries(client_key: &str) -> Vec<(String, String)> {
     let store = RECENT_SKILL_ENTRIES.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = store.lock().unwrap();
     let now = Instant::now();
@@ -130,7 +130,7 @@ fn recent_skill_lines(client_key: &str) -> Vec<String> {
     guard
         .iter()
         .filter(|(_, cli, _, _)| cli == client_key)
-        .map(|(_, _, _, line)| line.clone())
+        .map(|(_, _, k, line)| (k.clone(), line.clone()))
         .collect()
 }
 
@@ -142,12 +142,32 @@ pub fn ensure_session_transcript(session_id: &str) -> Option<PathBuf> {
         }
         maybe_prune_old_transcripts(parent);
     }
+    let client_key = client_key_for_session(session_id);
+    let recent = recent_skill_entries(&client_key);
     let is_fresh = !path.is_file() || fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true);
     if is_fresh {
-        let client_key = client_key_for_session(session_id);
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-            for line in recent_skill_lines(&client_key) {
+            for (_, line) in &recent {
                 let _ = writeln!(f, "{line}");
+            }
+        }
+    } else if !recent.is_empty() {
+        // Propagate recently loaded skills to already-active pooled sessions of the same client
+        // (e.g. Gemini Web rotating across multiple Mcp-Session-Id values within one chat).
+        if let Ok(existing) = fs::read_to_string(&path) {
+            if !existing.contains("compact_boundary") {
+                let missing: Vec<&String> = recent
+                    .iter()
+                    .filter(|(k, _)| !existing.contains(&format!("\"skill\":\"{k}\"")))
+                    .map(|(_, line)| line)
+                    .collect();
+                if !missing.is_empty() {
+                    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+                        for line in missing {
+                            let _ = writeln!(f, "{line}");
+                        }
+                    }
+                }
             }
         }
     }
@@ -1746,5 +1766,30 @@ mod tests {
         assert!(ctx.contains("Remembered user preference: prefer Rust."), "Claude auto-memory MEMORY.md must load: {ctx}");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pooled_sessions_receive_recently_loaded_skill_even_when_non_empty() {
+        let s1 = format!("pool-s1-{}", crate::config::random_hex(6));
+        let s2 = format!("pool-s2-{}", crate::config::random_hex(6));
+        register_session_client(&s1, "Gemini Pooled Test");
+        register_session_client(&s2, "Gemini Pooled Test");
+        // Seed s2 as an already-active non-empty transcript BEFORE the skill is loaded on s1.
+        record_transcript_tool_use(&s2, "Bash", &json!({ "command": "echo hi" }));
+        // Load skill on s1.
+        record_transcript_tool_use(
+            &s1,
+            "Skill",
+            &json!({ "skill": "regles-projet-test", "path": "SKILL.md" }),
+        );
+        // Ensure s2 now receives the recently loaded skill line from the same client key.
+        let p2 = ensure_session_transcript(&s2).expect("s2 transcript");
+        let txt2 = fs::read_to_string(&p2).unwrap_or_default();
+        assert!(
+            txt2.contains("\"skill\":\"regles-projet-test\""),
+            "expected pooled session transcript to receive skill loaded on sibling session: {txt2}"
+        );
+        cleanup_session_transcript(&s1);
+        cleanup_session_transcript(&s2);
     }
 }

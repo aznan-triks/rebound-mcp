@@ -119,6 +119,9 @@ fn readable_client_name(raw: &str) -> String {
     if low.contains("chatgpt") || low.contains("openai") {
         return "ChatGPT".to_string();
     }
+    if low.contains("deepseek") {
+        return "DeepSeek".to_string();
+    }
     if low.contains("grok") || low.contains("xai") || low.contains("x.ai") {
         return "Grok".to_string();
     }
@@ -1612,6 +1615,7 @@ mod tests {
         assert_eq!(readable_client_name("Claude Desktop"), "Claude");
         assert_eq!(readable_client_name("ChatGPT"), "ChatGPT");
         assert_eq!(readable_client_name("OpenAI Codex"), "ChatGPT");
+        assert_eq!(readable_client_name("DeepSeek Web"), "DeepSeek");
         assert_eq!(readable_client_name("codex-cli"), "Codex");
         assert_eq!(readable_client_name("Windsurf"), "Windsurf");
         assert_eq!(readable_client_name(""), "Agent");

@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.52.0] - 2026-12-23 — DeepSeek Web Support (`<rebound_call>`, Auto-Continue & Multi-Agents)
+
+### Added
+
+**Plain** :
+- **DeepSeek (`chat.deepseek.com`) integration**: rebound-mcp now connects directly to DeepSeek Web tabs with Auto-Continue, `<rebound_call>` local tool execution (with automatic downgrade to Read Auto whenever DeepSeek web search is enabled), Ask/approval desktop notifications, and DeepSeek support inside `web_agent_sessions` (including DeepThink toggle mapping).
+- **Reliable skill carryover across pooled client sessions**: loading a project skill once inside a multi-session client (such as Gemini Web rotating across concurrent MCP session IDs) now propagates cleanly to sibling active session transcripts so project write guards no longer reject subsequent edits.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`, `manifest.json`, `background.js`, `popup.html`, `content.js`: bumped to `3.52.0`; added `deepseek` site adapter (`chat.deepseek.com`, `/sign_in` guard, `/` -> `/a/chat/s/<id>` URL transition, `.ds-think-content` stripping, React native textarea value setter, `detectDeepSeekWebSearchActive()`), `<rebound_call>` tool-bridge execution loop with web-search safety downgrade and cockpit approval controls (`Full Auto` / `Read Auto` / `Manual` / `Inject Prompt`), and hot reinjection of `protocol.js` + `autocontinue.js`.
+- `rust/src/aistudio.rs`, `rust/src/web_agent_sessions.rs`, `rust/src/tools.rs`, `rust/src/mcp.rs`: added `CdpTargetKind::DeepSeekWeb` with `build_cdp_deepseek_script()` (`shim + protocol.js + autocontinue.js`), `WebSurfaceKind::DeepSeek` (probe/inspect/DeepThink toggle/anti-toggle submit exclusion), `deepseek` enum in `web_agent_sessions`, and readable client label `"DeepSeek"`.
+- `rust/src/hooks.rs`: propagated `RECENT_SKILL_ENTRIES` into existing non-empty sibling transcripts for the same `client_key` (unless `compact_boundary` is present).
+- `rust/src/aistudio/tests.rs`, `rust/src/hooks.rs`, `rust/src/web_agent_sessions.rs`, `rust/src/mcp.rs`, `test-aistudio-bridge.js`, `regressions.json`: added unit and bridge regression tests covering DeepSeek CDP bundling, adapter/tool-bridge wiring, web-search guard, and pooled-session skill carryover.
+
 ## [3.51.0] - 2026-12-23 — Agent Ask-Mode Notifications, Voice Dictation Guard & Reorganized Settings
 
 ### Added
