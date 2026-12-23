@@ -163,13 +163,15 @@
     for (const p of projects) {
       const inst = String(instructionsByProject[p.id] || '').trim();
       if (!inst) continue;
-      const snippet = inst
+      const joined = inst
         .split(/\r?\n/)
         .map(l => l.trim())
         .filter(Boolean)
         .slice(0, 3)
-        .join(' | ')
-        .slice(0, 260);
+        .join(' | ');
+      const snippet = joined.length <= 320
+        ? joined
+        : `${joined.slice(0, 317).replace(/\s+\S*$/, '').trim()}...`;
       if (snippet) {
         lines.push(`Note (${p.name}): ${snippet}`);
       }

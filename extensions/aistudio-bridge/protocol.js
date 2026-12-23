@@ -1243,28 +1243,75 @@
     return out;
   }
 
-  function tryParseJsonLoose(raw) {
-    let s = String(raw || '').trim();
-    // Strip optional markdown code fences or stray AI Studio code-block headers (e.g. "code JSON{..." or "json\n{...")
-    s = s.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-    s = s.replace(/^(?:code\s+)?(?:json|javascript|js)\s*(?=[\[{])/i, '').trim();
-    try {
-      return { ok: true, value: JSON.parse(s) };
-    } catch (e1) {
-      // Attempt 1: safe trailing-comma cleanup outside strings
-      const noTrail = stripTrailingCommasOutsideStrings(s);
-      try {
-        return { ok: true, value: JSON.parse(noTrail) };
-      } catch {
-        // Attempt 2: repair unescaped control chars and invalid backslash escapes inside string literals
-        const repaired = stripTrailingCommasOutsideStrings(repairJsonStringLiterals(s));
-        try {
-          return { ok: true, value: JSON.parse(repaired) };
-        } catch {
-          return { ok: false, error: e1.message || 'Invalid JSON', raw: s };
+  function extractBalancedJsonSlice(src) {
+    const s = String(src || '');
+    const start = s.search(/[\[{]/);
+    if (start === -1) return null;
+    // Allow stripping short non-JSON UI banner prefixes (e.g. DeepSeek "jsonCopyDownload",
+    // "jsonCopier...", "textCopier...", Qwen/AI Studio code headers) before { or [.
+    if (start > 0) {
+      const prefix = s.slice(0, start);
+      if (prefix.length > 140 || /["}\]]/.test(prefix)) return null;
+    }
+    const openCh = s[start];
+    const closeCh = openCh === '{' ? '}' : ']';
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = start; i < s.length; i++) {
+      const ch = s[i];
+      if (inStr) {
+        if (esc) { esc = false; continue; }
+        if (ch === '\\') { esc = true; continue; }
+        if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === openCh) depth++;
+      else if (ch === closeCh) {
+        depth--;
+        if (depth === 0) {
+          const suffix = s.slice(i + 1).trim();
+          // Only strip trailing non-JSON UI chrome (e.g. "Copy", "Copier", closing fence)
+          if (suffix && (suffix.length > 140 || /[\[{]/.test(suffix))) return null;
+          return s.slice(start, i + 1);
         }
       }
     }
+    return start > 0 ? s.slice(start) : null;
+  }
+
+  function tryParseJsonLoose(raw) {
+    let s = String(raw || '').trim();
+    // Strip optional markdown code fences or stray web-chat code-block headers
+    // (e.g. "code JSON{...", "json\n{...", "jsonCopyDownload{...", "textCopier...{...")
+    s = s.replace(/^```(?:[a-z0-9_-]+)?\s*/i, '').replace(/\s*```$/, '').trim();
+    s = s.replace(/^(?:code\s+)?(?:json|javascript|js|text|plaintext|txt)\s*(?=[\[{])/i, '').trim();
+    const tryAll = candidate => {
+      try {
+        return { ok: true, value: JSON.parse(candidate) };
+      } catch (e1) {
+        const noTrail = stripTrailingCommasOutsideStrings(candidate);
+        try {
+          return { ok: true, value: JSON.parse(noTrail) };
+        } catch {
+          const repaired = stripTrailingCommasOutsideStrings(repairJsonStringLiterals(candidate));
+          try {
+            return { ok: true, value: JSON.parse(repaired) };
+          } catch {
+            return { ok: false, error: e1.message || 'Invalid JSON', raw: candidate };
+          }
+        }
+      }
+    };
+    const first = tryAll(s);
+    if (first.ok) return first;
+    const sliced = extractBalancedJsonSlice(s);
+    if (sliced && sliced !== s) {
+      const second = tryAll(sliced);
+      if (second.ok) return second;
+    }
+    return first;
   }
 
   function pushParsedCallObj(calls, obj, rawFallback) {

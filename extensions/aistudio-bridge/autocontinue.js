@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.54.0';
+  const AUTOCONTINUE_VERSION = '3.54.2';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -163,7 +163,7 @@
     autoWrapUpPct: 90,
     autoSendIdleDraft: true, // Auto-send an idle user draft after idleDraftDelaySec of inactivity (ON by default, cancellable)
     idleDraftDelaySec: 10,
-    confirmDestructive: true, // Ask inline confirmation before cancel/stop/reject/reset actions (ON by default, opt-out)
+    confirmDestructive: true, // Ask inline confirmation before destructive reject/reset/ignore-draft actions (STOP & draft pause stay instant)
     customPrompt: '',
   };
 
@@ -4912,7 +4912,16 @@
       }
       try {
         const clone = turnEl.cloneNode(true);
-        clone.querySelectorAll('.ds-think-content, .ds-thinking-content, [data-testid="think-content"], .rebound-dom-ui, button, [role="toolbar"]').forEach(n => n.remove());
+        clone.querySelectorAll(
+          '.ds-think-content, .ds-thinking-content, [data-testid="think-content"], ' +
+          '.md-code-block-banner, .md-code-block-banner-wrap, .md-code-block-header, ' +
+          '[class*="code-block-banner"], [class*="code-block-header"], [class*="code-header"], [class*="code-toolbar"], ' +
+          '.rebound-dom-ui, button, [role="toolbar"]'
+        ).forEach(n => n.remove());
+        clone.querySelectorAll('[role="button"]').forEach(n => {
+          const t = String(n.textContent || '');
+          if (!t.includes('{') && !t.includes('<rebound_call')) n.remove();
+        });
         wrapDomCodeProtocolTags(clone);
         return String(clone.textContent || '').replace(/\s+\n/g, '\n').trim();
       } catch {
@@ -5263,7 +5272,15 @@
       }
       try {
         const clone = turnEl.cloneNode(true);
-        clone.querySelectorAll('.qwen-chat-thinking-status-card-title-text, [class*="thinking-status"], [class*="think-content"], .rebound-dom-ui, button, [role="toolbar"]').forEach(n => n.remove());
+        clone.querySelectorAll(
+          '.qwen-chat-thinking-status-card-title-text, [class*="thinking-status"], [class*="think-content"], ' +
+          '.qwen-markdown-code-header, [class*="code-block-banner"], [class*="code-block-header"], [class*="code-header"], [class*="code-toolbar"], ' +
+          '.rebound-dom-ui, button, [role="toolbar"]'
+        ).forEach(n => n.remove());
+        clone.querySelectorAll('[role="button"]').forEach(n => {
+          const t = String(n.textContent || '');
+          if (!t.includes('{') && !t.includes('<rebound_call')) n.remove();
+        });
         wrapDomCodeProtocolTags(clone);
         return String(clone.textContent || '').replace(/\s+\n/g, '\n').trim();
       } catch {
@@ -9246,19 +9263,11 @@
           unqBtn.title = 'Cancel queued auto-send for your draft';
           unqBtn.addEventListener('click', ev => {
             ev.stopPropagation();
-            requestUiConfirm({
-              title: 'Cancel queued draft auto-send?',
-              note: 'Your draft will stay in the composer and will not auto-send when the turn finishes.',
-              confirmLabel: 'Cancel queue',
-              danger: false,
-              onConfirm: () => {
-                state.queuedDraftSig = '';
-                state.queuedDraftAt = 0;
-                addLog('info', 'Canceled queued draft auto-send', true);
-                render();
-                evaluatePage().catch(() => {});
-              },
-            });
+            state.queuedDraftSig = '';
+            state.queuedDraftAt = 0;
+            addLog('info', 'Canceled queued draft auto-send', true);
+            render();
+            evaluatePage().catch(() => {});
           });
           pill.append(unqBtn);
         } else if (state.status === 'composer_draft' || state.status === 'composer_attachment') {
@@ -9284,20 +9293,12 @@
             cancelCdBtn.addEventListener('click', ev => {
               ev.stopPropagation();
               const sig = (state.lastDraftInfo && state.lastDraftInfo.signature) || '';
-              requestUiConfirm({
-                title: 'Cancel draft auto-send countdown?',
-                note: 'Your draft stays locked in the composer until you send or dismiss it.',
-                confirmLabel: 'Keep draft',
-                danger: false,
-                onConfirm: () => {
-                  state.idleDraftPausedSig = sig;
-                  state.idleDraftSince = 0;
-                  state.idleDraftRemainingSec = 0;
-                  state.statusReason = formatDraftReason(state.lastDraftInfo);
-                  addLog('info', 'Canceled idle auto-send — keeping draft locked', true);
-                  render();
-                },
-              });
+              state.idleDraftPausedSig = sig;
+              state.idleDraftSince = 0;
+              state.idleDraftRemainingSec = 0;
+              state.statusReason = formatDraftReason(state.lastDraftInfo);
+              addLog('info', 'Canceled idle auto-send — keeping draft locked', true);
+              render();
             });
             pill.append(cancelCdBtn);
           }
@@ -9309,13 +9310,7 @@
         stopBtn.title = 'Stop Auto-Continue immediately';
         stopBtn.addEventListener('click', ev => {
           ev.stopPropagation();
-          requestUiConfirm({
-            title: 'Stop Auto-Continue?',
-            note: 'Stops automatic continuation on this tab immediately.',
-            confirmLabel: 'STOP',
-            danger: true,
-            onConfirm: () => stopNow('Stopped immediately by user', false),
-          });
+          stopNow('Stopped immediately by user', false);
         });
         pill.append(stopBtn);
       } else {
@@ -9665,15 +9660,7 @@
       togRow.append(togLbl);
       if (state.enabled) {
         const bStop = Object.assign(document.createElement('button'), { type: 'button', className: 'btn danger sm', textContent: 'STOP' });
-        bStop.addEventListener('click', () => {
-          requestUiConfirm({
-            title: 'Stop Auto-Continue?',
-            note: 'Stops automatic continuation on this tab immediately.',
-            confirmLabel: 'STOP',
-            danger: true,
-            onConfirm: () => stopNow('Stopped immediately by user', false),
-          });
-        });
+        bStop.addEventListener('click', () => stopNow('Stopped immediately by user', false));
         togRow.append(bStop);
       }
       ctrl.append(togRow);
@@ -9802,19 +9789,11 @@
           title: 'Keep this draft in the composer without sending it automatically when the turn ends',
         });
         bCancelQ.addEventListener('click', () => {
-          requestUiConfirm({
-            title: 'Cancel queued draft auto-send?',
-            note: 'Your draft stays in the composer and will not auto-send on turn end.',
-            confirmLabel: 'Cancel queue',
-            danger: false,
-            onConfirm: () => {
-              state.queuedDraftSig = '';
-              state.queuedDraftAt = 0;
-              addLog('info', 'Canceled queued draft auto-send', true);
-              render();
-              evaluatePage().catch(() => {});
-            },
-          });
+          state.queuedDraftSig = '';
+          state.queuedDraftAt = 0;
+          addLog('info', 'Canceled queued draft auto-send', true);
+          render();
+          evaluatePage().catch(() => {});
         });
         qRow.append(qTxt, bCancelQ);
         ctrl.append(qRow);
@@ -9853,19 +9832,11 @@
         }) : null;
         if (bKeepDraft) {
           bKeepDraft.addEventListener('click', () => {
-            requestUiConfirm({
-              title: 'Pause idle auto-send and keep draft?',
-              note: 'Your draft stays locked in the composer until you send or dismiss it.',
-              confirmLabel: 'Keep draft',
-              danger: false,
-              onConfirm: () => {
-                state.idleDraftPausedSig = dInfo.signature || '';
-                state.idleDraftSince = 0;
-                state.idleDraftRemainingSec = 0;
-                addLog('info', 'Paused idle auto-send for current draft', true);
-                render();
-              },
-            });
+            state.idleDraftPausedSig = dInfo.signature || '';
+            state.idleDraftSince = 0;
+            state.idleDraftRemainingSec = 0;
+            addLog('info', 'Paused idle auto-send for current draft', true);
+            render();
           });
         }
         const bDismissDraft = Object.assign(document.createElement('button'), {
@@ -10226,7 +10197,7 @@
       confirmLbl.style.alignItems = 'center';
       confirmLbl.style.gap = '7px';
       confirmLbl.style.cursor = 'pointer';
-      confirmLbl.title = 'Ask confirmation before STOP, Reject, Reset counter, or draft-cancel actions (uncheck to disable)';
+      confirmLbl.title = 'Ask confirmation before Reject, Reset counter, or Ignore & continue actions (STOP and draft pause stay instant)';
       const confirmCb = Object.assign(document.createElement('input'), {
         type: 'checkbox',
         checked: state.confirmDestructive !== false,
@@ -10241,7 +10212,7 @@
       });
       const confirmTxt = document.createElement('span');
       confirmTxt.className = 'muted';
-      confirmTxt.textContent = 'Confirm stop / cancel / reset actions';
+      confirmTxt.textContent = 'Confirm reject / reset / ignore-draft';
       confirmLbl.append(confirmCb, confirmTxt);
       confirmRow.append(confirmLbl);
       advBody.append(confirmRow);
