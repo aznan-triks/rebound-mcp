@@ -118,6 +118,7 @@ fn native_ui_handler_dispatches_and_clears() {
         title: "t".into(),
         body: "b".into(),
         critical: true,
+        force: false,
     }));
 
     assert_eq!(
@@ -131,6 +132,7 @@ fn native_ui_handler_dispatches_and_clears() {
                 title: "t".into(),
                 body: "b".into(),
                 critical: true,
+                force: false,
             },
         ]
     );
@@ -429,4 +431,22 @@ fn agent_idle_alert_prefs_and_evaluator_honor_configurable_threshold() {
 
     // Disabled (0): never fires
     assert!(evaluate_session_idle_alerts("rebound-mcp", 9510, &sessions, &[], 0, "en").is_empty());
+}
+
+#[test]
+fn agent_ask_notification_pref_is_configurable_and_preserved_by_filter() {
+    let empty = Map::new();
+    assert!(parse_notif_on_agent_ask(&empty));
+
+    let mut prefs = Map::new();
+    prefs.insert("notifOnAgentAsk".into(), json!(false));
+    prefs.insert("notifSound".into(), json!(true));
+    let filtered = filter_ui_prefs(prefs);
+    assert!(filtered.contains_key("notifOnAgentAsk"));
+    assert!(!parse_notif_on_agent_ask(&filtered));
+
+    let mut enabled = Map::new();
+    enabled.insert("notifOnAgentAsk".into(), json!(true));
+    let filtered_on = filter_ui_prefs(enabled);
+    assert!(parse_notif_on_agent_ask(&filtered_on));
 }

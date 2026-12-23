@@ -75,6 +75,7 @@ pub enum NativeUiCommand {
         title: String,
         body: String,
         critical: bool,
+        force: bool,
     },
 }
 
@@ -183,6 +184,7 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
     }
     let ui_prefs = load_json_object(&easy_mcp_home().join("interface.json"));
     let notifs_enabled = parse_notif_sound_enabled(&ui_prefs);
+    let ask_notifs_enabled = parse_notif_on_agent_ask(&ui_prefs);
     let idle_alert_min = parse_agent_idle_alert_min(&ui_prefs);
     static BG_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     let client = BG_HTTP_CLIENT.get_or_init(|| {
@@ -233,6 +235,9 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
                             continue;
                         }
                         pending_total += 1;
+                        if !ask_notifs_enabled {
+                            continue;
+                        }
                         let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
                         let kind = req.get("kind").and_then(|v| v.as_str()).unwrap_or("access");
                         let target = req.get("target").and_then(|v| v.as_str()).unwrap_or("");

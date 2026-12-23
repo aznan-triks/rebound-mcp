@@ -3,6 +3,28 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.51.0] - 2026-12-23 — Agent Ask-Mode Notifications, Voice Dictation Guard & Reorganized Settings
+
+### Added
+
+**Plain** :
+- **Desktop notification when an agent enters Ask mode**: rebound-mcp now alerts you whenever an agent waits for your answer or approval (`[REBOUND_ASK]`, blocking questions, MCP approvals, or AI Studio manual/write approval). Fully toggleable in **Settings -> General & Alerts** and in the Studio display menu, with a built-in **Test notification** button.
+- **Voice dictation & audio-mode awareness**: Auto-Continue and the AI Studio bridge now detect when you are speaking using a website's microphone/dictation mode (Gemini Web, Claude.ai, ChatGPT, Google AI Studio, or live speech-to-text streaming) and automatically wait instead of interrupting or overwriting your message.
+
+**Technical** :
+- `rust/src/ui/prefs_snippets.rs`, `rust/src/ui/tray_alerts.rs`, `rust/src/native_ui.rs`, `rust/src/ui.rs`: added configurable `notifOnAgentAsk` UI preference (default `true`, gated by master `notifSound`), `force` flag on `POST /api/notify` and `NativeUiCommand::NotifyAttention`, and localized Ask/approval notifications (`nat.rs.notif_ask_*`).
+- `rust/src/aistudio.rs`, `rust/src/aistudio/prefs.rs`: added `NOTIFY_AGENT_ASK` CDP RPC handler (`handle_notify_agent_ask` with 60s deduplication and decoupled `set_ask_notifier` callback preserving server/UI layer isolation).
+- `extensions/aistudio-bridge/autocontinue.js`, `extensions/aistudio-bridge/content.js`, `extensions/aistudio-bridge/background.js`: bumped to `3.51.0`; added `NOTIFY_AGENT_ASK` relay (`needs_user_input`, `[REBOUND_ASK]`, and AI Studio `pendingManual`), `detectActiveVoiceDictation()` + `isMicLaunchButton()` + live programmatic composer-mutation detection in `inspectComposerDraft()`/`resolveQueuedDraftAction()`/`classifyTurnState()`, and `isUserDictatingInAiStudio()` guard in `content.js`.
+
+### Changed
+
+**Plain** :
+- **Cleaner, reorganized Settings page**: unified sticky scope & search header, grouped sidebar navigation with active category headers, a dedicated **Notifications & alerts** card in **General & Alerts**, **Comfort & confirmations** moved alongside Security controls, card-style toggle switches with danger highlights, and **Advanced** badges for clarity.
+
+**Technical** :
+- `interface/index.html`, `interface/app.js`, `interface/app.css`, `interface/textes.json`: merged scope banner and settings toolbar, added `#reglages-cat-head`, `#carte-notifications` (`#set-notif-sound`, `#set-notif-ask`, `#set-idle-alert-min`, `#btn-test-notif`), `#set-reduced-motion`, Studio `#ed-notif-ask` bi-directional sync, `.ligne-toggle` styling for boolean fields, `.ligne-danger.actif` highlighting, and full FR/EN i18n parity.
+- `rust/src/ui/tests.rs`, `rust/src/aistudio/tests.rs`, `test-aistudio-bridge.js`, `test-ui-browser.js`: added unit, bridge, and real-browser regression tests covering Ask notifications, dictation detection, and reorganized Settings UI.
+
 ## [3.50.3] - 2026-12-22 — Hardened Multi-Browser Session Isolation, Compact External Schemas & Workspace Health Summary
 
 ### Fixed

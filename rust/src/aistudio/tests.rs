@@ -2056,3 +2056,62 @@ fn cdp_prompt_spam_guards_and_approver_focus_activation_fix() {
     assert!(s.contains("finally{{Restore-PrevWindow;}}") || s.contains("finally{Restore-PrevWindow;}"));
     assert!(!s.contains("Start-Sleep -Milliseconds 40; try{[void][ReboundCdpWin32]::SetForegroundWindow($prevFg)}"));
 }
+
+#[test]
+fn notify_agent_ask_honors_toggle_and_deduplicates() {
+    let empty = serde_json::Map::new();
+    assert!(parse_agent_ask_notif_from_ui_prefs(&empty));
+
+    let mut ask_off = serde_json::Map::new();
+    ask_off.insert("notifSound".into(), json!(true));
+    ask_off.insert("notifOnAgentAsk".into(), json!(false));
+    assert!(!parse_agent_ask_notif_from_ui_prefs(&ask_off));
+
+    let mut master_off = serde_json::Map::new();
+    master_off.insert("notifSound".into(), json!(false));
+    master_off.insert("notifOnAgentAsk".into(), json!(true));
+    assert!(!parse_agent_ask_notif_from_ui_prefs(&master_off));
+
+    let mut both_on = serde_json::Map::new();
+    both_on.insert("notifSound".into(), json!(true));
+    both_on.insert("notifOnAgentAsk".into(), json!(true));
+    assert!(parse_agent_ask_notif_from_ui_prefs(&both_on));
+
+    let captured: Arc<Mutex<Vec<AgentAskEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = captured.clone();
+    set_ask_notifier(move |ev| {
+        cap_clone.lock().unwrap().push(ev);
+    });
+
+    let uniq = format!("ask-test-{}", crate::config::random_hex(6));
+    let msg = json!({
+        "type": "NOTIFY_AGENT_ASK",
+        "source": "Gemini Web",
+        "chatTitle": "Refactor settings",
+        "turnKey": uniq,
+        "reason": "ask",
+        "snippet": "Which option do you prefer?"
+    });
+
+    // Disabled -> never fires
+    let resp_disabled = handle_notify_agent_ask(&msg, Some(false));
+    assert_eq!(resp_disabled["sent"], json!(false));
+    assert_eq!(resp_disabled["reason"], json!("disabled"));
+    assert!(captured.lock().unwrap().is_empty());
+
+    // Enabled -> fires once
+    let resp_sent = handle_notify_agent_ask(&msg, Some(true));
+    assert_eq!(resp_sent["sent"], json!(true));
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert_eq!(captured.lock().unwrap()[0].source, "Gemini Web");
+    assert_eq!(captured.lock().unwrap()[0].chat_title, "Refactor settings");
+    assert_eq!(captured.lock().unwrap()[0].snippet, "Which option do you prefer?");
+
+    // Duplicate turnKey within window -> deduplicated
+    let resp_dup = handle_notify_agent_ask(&msg, Some(true));
+    assert_eq!(resp_dup["sent"], json!(false));
+    assert_eq!(resp_dup["reason"], json!("duplicate"));
+    assert_eq!(captured.lock().unwrap().len(), 1);
+
+    clear_ask_notifier();
+}

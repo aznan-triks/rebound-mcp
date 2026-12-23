@@ -5283,6 +5283,126 @@ function freePort() {
           stRealStag89,
         })
       );
+
+      // 90. v3.51.0: Agent Ask-mode notification relay + active voice/dictation composer detection (zero false positives)
+      const askSnip90 = AC.extractAskSnippet('Option A or Option B?\n[REBOUND_ASK]');
+      const mkBtn90 = (attrs, cls = '', textContent = '') => ({
+        tagName: 'BUTTON',
+        isConnected: true,
+        className: cls,
+        textContent,
+        innerText: textContent,
+        disabled: false,
+        getAttribute(k) { return attrs[k] !== undefined ? attrs[k] : null; },
+        getBoundingClientRect() { return { width: 32, height: 32, top: 10, left: 10, bottom: 42, right: 42 }; },
+        closest() { return null; },
+        querySelector() { return null; },
+      });
+      const mkVoiceDoc90 = ({ composerText = '', placeholder = '', btns = [], indicators = [], statuses = [] }) => {
+        const comp = {
+          tagName: 'DIV',
+          textContent: composerText,
+          innerText: composerText,
+          getAttribute(k) {
+            if (k === 'placeholder' || k === 'aria-placeholder') return placeholder || null;
+            return null;
+          },
+          getBoundingClientRect() { return { width: 400, height: 48, top: 10, left: 10, bottom: 58, right: 410 }; },
+          closest() { return null; },
+          contains() { return false; },
+          querySelector() { return null; },
+          querySelectorAll() { return []; },
+        };
+        const zone = {
+          querySelectorAll(sel) {
+            if (sel === 'button, [role="button"]') return btns;
+            if (sel.includes('[role="status"]')) return statuses;
+            if (indicators.length && sel.includes('recording')) return indicators;
+            return [];
+          },
+        };
+        const adapter = {
+          findComposer: () => comp,
+          findComposerZone: () => zone,
+          getComposerSendState: () => 'mic_only',
+          inspectComposerAttachment: () => ({ attached: false, source: 'none', detail: '' }),
+        };
+        return { doc: {}, adapter };
+      };
+
+      const idleMic90 = mkVoiceDoc90({
+        btns: [mkBtn90({ 'aria-label': 'Use microphone' }), mkBtn90({ 'aria-label': 'Dictate button' })],
+      });
+      const idleVoiceRes90 = AC.detectActiveVoiceDictation(idleMic90.doc, idleMic90.adapter);
+      const idleDraft90 = AC.inspectComposerDraft(idleMic90.doc, idleMic90.adapter, { now: 10000 });
+
+      const stopListening90 = mkVoiceDoc90({
+        btns: [mkBtn90({ 'aria-label': 'Stop listening' })],
+      });
+      const stopVoiceRes90 = AC.detectActiveVoiceDictation(stopListening90.doc, stopListening90.adapter);
+      const stopDraft90 = AC.inspectComposerDraft(stopListening90.doc, stopListening90.adapter, { now: 10000 });
+
+      const frDictation90 = mkVoiceDoc90({
+        composerText: 'Ajoute aussi une alerte',
+        btns: [mkBtn90({ 'aria-label': 'Arr\u00eater la dict\u00e9e' })],
+      });
+      const frDraft90 = AC.inspectComposerDraft(frDictation90.doc, frDictation90.adapter, { now: 10000 });
+
+      const pressedMic90 = mkVoiceDoc90({
+        btns: [mkBtn90({ 'aria-label': 'Use microphone', 'aria-pressed': 'true' })],
+      });
+      const pressedDraft90 = AC.inspectComposerDraft(pressedMic90.doc, pressedMic90.adapter, { now: 10000 });
+
+      const listeningPh90 = mkVoiceDoc90({
+        placeholder: '\u00c9coute en cours...',
+      });
+      const phDraft90 = AC.inspectComposerDraft(listeningPh90.doc, listeningPh90.adapter, { now: 10000 });
+
+      const recentClickDraft90 = AC.inspectComposerDraft(idleMic90.doc, idleMic90.adapter, {
+        now: 10000,
+        lastVoiceBtnClickAt: 9200,
+      });
+
+      const qWhileDictating90 = AC.resolveQueuedDraftAction(frDraft90, {
+        autoSendIdleDraft: true,
+        idleDraftSince: 1000,
+        idleDraftDelaySec: 5,
+        now: 20000,
+      });
+      const turnWhileDictating90 = AC.classifyTurnState(
+        { isGenerating: false, isDictating: true, hasUserDraft: true, lastTurnText: 'Step 1 done. Continuing.' },
+        { consecutiveCount: 0, maxConsecutive: 10 }
+      );
+      ok(
+        'v3.51.0 relays Ask-mode notifications and detects active website audio/dictation modes without false positives on idle mic buttons',
+        askSnip90 === 'Option A or Option B?' &&
+          acSrc87.includes('NOTIFY_AGENT_ASK') &&
+          ctSrc87.includes('NOTIFY_AGENT_ASK') &&
+          ctSrc87.includes('isUserDictatingInAiStudio') &&
+          idleVoiceRes90.active === false &&
+          idleDraft90.hasDraft === false &&
+          stopVoiceRes90.active === true &&
+          stopDraft90.hasDraft === true && stopDraft90.isDictating === true && stopDraft90.isTyping === true && stopDraft90.kind === 'dictation' &&
+          frDraft90.hasDraft === true && frDraft90.isDictating === true && frDraft90.hasText === true && frDraft90.text === 'Ajoute aussi une alerte' &&
+          pressedDraft90.hasDraft === true && pressedDraft90.isDictating === true &&
+          phDraft90.hasDraft === true && phDraft90.isDictating === true &&
+          recentClickDraft90.hasDraft === true && recentClickDraft90.isDictating === true &&
+          qWhileDictating90.action === 'wait_draft' && qWhileDictating90.reason === 'user_dictating' &&
+          turnWhileDictating90.action === 'wait' && turnWhileDictating90.reason === 'user_dictating',
+        JSON.stringify({
+          askSnip90,
+          idleVoiceRes90,
+          idleDraft90,
+          stopVoiceRes90,
+          stopDraft90,
+          frDraft90,
+          pressedDraft90,
+          phDraft90,
+          recentClickDraft90,
+          qWhileDictating90,
+          turnWhileDictating90,
+        })
+      );
     }
   }
 
