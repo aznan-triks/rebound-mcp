@@ -798,6 +798,10 @@ async function handleMessage(msg, sender) {
       return { ok: true, project: resolved.project.name, items, errors };
     }
 
+    case 'NOTIFY_AGENT_ASK': {
+      return { ok: true, sent: false, reason: 'extension_only' };
+    }
+
     case 'RELOAD_EXTENSION': {
       setTimeout(() => {
         try { chrome.runtime.reload(); } catch { /* ignore */ }

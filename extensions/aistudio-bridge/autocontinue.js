@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.50.3';
+  const AUTOCONTINUE_VERSION = '3.51.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -691,6 +691,20 @@
     return hasLiveProtocolTag(text, /\[REBOUND_ASK\]/i);
   }
 
+  function extractAskSnippet(text) {
+    const cleaned = String(text || '')
+      .replace(/\[REBOUND_(?:ASK|DONE|CONTINUE|WAIT(?::[^\]]+)?)\]/gi, '')
+      .trim();
+    if (!cleaned) return '';
+    const lines = cleaned.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    if (!lines.length) return '';
+    let out = lines[lines.length - 1];
+    if (out.length < 40 && lines.length >= 2) {
+      out = `${lines[lines.length - 2]} ${out}`;
+    }
+    return out.length > 180 ? out.slice(0, 177) + '...' : out;
+  }
+
   function hasExplicitCompletionCue(text) {
     const raw = String(text || '');
     if (!raw.trim()) return false;
@@ -1237,8 +1251,11 @@
         !hasUnclosedCodeFence(text) &&
         !hasOpenChecklistItems(text) &&
         !parseWaitDirective(text));
-    // Never hijack or overwrite an unsent user attachment (image/screenshot/file) or user text draft
+    // Never hijack or overwrite an unsent user attachment (image/screenshot/file) or user text/voice draft
     // staged in the chat composer, even after typing pauses or while a background MCP job/call runs.
+    if (snap.isDictating) {
+      return { state: 'composer_draft', action: 'wait', reason: 'user_dictating' };
+    }
     if (snap.hasUserAttachment && !explicitAskEarly && !explicitDoneEarly) {
       return { state: 'composer_attachment', action: 'wait', reason: 'user_attachment_in_composer' };
     }
@@ -2511,9 +2528,142 @@
   }
 
   /**
+   * Detects active voice dictation / audio recording in a chat website's composer
+   * (Gemini Web, Claude.ai, ChatGPT, and generic speech-to-text controls).
+   * Designed for zero false positives on idle microphone buttons.
+   */
+  const VOICE_ACTIVE_BTN_LABEL_RE = /\b(?:stop\s+(?:microphone|mic|dictat\w*|listening|recording|voice(?:\s+(?:input|mode|recording))?|audio(?:\s+recording)?)|cancel\s+(?:dictat\w*|recording|voice)|submit\s+dictat\w*|finish\s+(?:dictat\w*|recording)|end\s+(?:dictat\w*|recording|listening)|pause\s+(?:dictat\w*|recording)|mute\s+microphone|arreter\s+(?:le\s+micro(?:phone)?|l['’]?ecoute|la\s+dictee|l['’]?enregistrement|la\s+saisie\s+vocale)|annuler\s+(?:la\s+dictee|l['’]?enregistrement)|valider\s+la\s+dictee|terminer\s+(?:la\s+dictee|l['’]?enregistrement)|ecoute\s+en\s+cours)\b/i;
+  const VOICE_MIC_BTN_RE = /\b(?:mic|micro|microphone|dictat\w*|dictee|voice|speech|voix|vocal|audio[-_\s]?input)\b/i;
+  const VOICE_ACTIVE_CLASS_RE = /(?:^|[\s_-])(?:recording|listening|dictating|transcribing|mic[-_]?active|is[-_]?recording|is[-_]?listening|speech[-_]?active|voice[-_]?active)(?:$|[\s_-])/i;
+  const VOICE_STATUS_TEXT_RE = /^(?:listening|speak\s+now|recording|transcribing|dictating|processing\s+audio|voice\s+input|ecoute\s+en\s+cours|parlez(?:\s+maintenant)?|enregistrement(?:\s+en\s+cours)?|transcription(?:\s+en\s+cours)?|dictee\s+en\s+cours)[.\u2026!\s]*$/i;
+
+  function toAsciiLower(raw) {
+    const s = String(raw || '');
+    return (s.normalize ? s.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : s).toLowerCase().trim();
+  }
+
+  function isMicLaunchButton(el) {
+    if (!el || typeof el.getAttribute !== 'function') return false;
+    const btn = el.tagName === 'BUTTON' || el.getAttribute('role') === 'button'
+      ? el
+      : (el.closest ? el.closest('button, [role="button"]') : null);
+    if (!btn) return false;
+    const meta = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${btn.getAttribute('data-testid') || ''} ${btn.getAttribute('data-test-id') || ''} ${cleanButtonLabel(btn)}`;
+    const norm = toAsciiLower(meta);
+    if (!norm) return false;
+    if (VOICE_ACTIVE_BTN_LABEL_RE.test(norm)) return true;
+    return VOICE_MIC_BTN_RE.test(norm);
+  }
+
+  function detectActiveVoiceDictation(doc, adapter) {
+    const root = doc || (typeof document !== 'undefined' ? document : null);
+    const none = { active: false, source: 'none', detail: '' };
+    if (!root) return none;
+    if (adapter && typeof adapter.detectActiveVoiceDictation === 'function') {
+      const custom = adapter.detectActiveVoiceDictation(root);
+      if (custom && custom.active) return custom;
+    }
+    const comp = adapter && typeof adapter.findComposer === 'function' ? adapter.findComposer(root) : null;
+    const zone = (adapter && typeof adapter.findComposerZone === 'function' ? adapter.findComposerZone(root) : null)
+      || (comp && comp.closest && comp.closest('input-container, .input-area-container, .input-area, fieldset, form, [class*="composer" i]'))
+      || (comp && comp.parentElement && comp.parentElement.parentElement)
+      || (comp && comp.parentElement)
+      || comp;
+
+    const ignoreEl = el => !el || !isVisible(el) || Boolean(
+      el.closest && el.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap, model-response, [data-testid="model-response"], [data-testid="assistant-message"], user-query, [data-testid="user-prompt-bubble"], [data-testid="user-message"], nav, aside')
+    );
+
+    // 1. Composer placeholder / aria-placeholder switched to "Listening..." / "Speak now..." / "Transcribing..."
+    if (comp && typeof comp.getAttribute === 'function') {
+      const ph = toAsciiLower(
+        comp.getAttribute('placeholder') ||
+        comp.getAttribute('data-placeholder') ||
+        comp.getAttribute('aria-placeholder') ||
+        ''
+      );
+      if (ph && VOICE_STATUS_TEXT_RE.test(ph)) {
+        return { active: true, source: 'composer_placeholder', detail: ph };
+      }
+    }
+
+    const scope = (zone && typeof zone.querySelectorAll === 'function') ? zone : root;
+    if (!scope || typeof scope.querySelectorAll !== 'function') return none;
+
+    // 2. Active dictation/recording buttons inside composer zone
+    const btns = [...scope.querySelectorAll('button, [role="button"]')];
+    for (const b of btns) {
+      if (ignoreEl(b)) continue;
+      const aria = b.getAttribute('aria-label') || '';
+      const title = b.getAttribute('title') || '';
+      const testid = b.getAttribute('data-testid') || b.getAttribute('data-test-id') || '';
+      const txt = cleanButtonLabel(b);
+      const norm = toAsciiLower(`${aria} ${title} ${testid} ${txt}`);
+      if (norm && VOICE_ACTIVE_BTN_LABEL_RE.test(norm)) {
+        return { active: true, source: 'voice_stop_button', detail: (aria || title || txt || 'dictating').trim().slice(0, 48) };
+      }
+      if (norm && VOICE_MIC_BTN_RE.test(norm)) {
+        const pressed = b.getAttribute('aria-pressed') === 'true';
+        const dataState = toAsciiLower(b.getAttribute('data-state') || '');
+        const dataRec = b.getAttribute('data-recording') === 'true' || b.getAttribute('data-listening') === 'true';
+        const cls = String(b.className || '');
+        const stateActive = pressed || dataRec || /^(?:recording|listening|dictating|transcribing|active|on)$/.test(dataState) || VOICE_ACTIVE_CLASS_RE.test(cls);
+        if (stateActive) {
+          return { active: true, source: 'voice_mic_active', detail: (aria || title || 'voice active').trim().slice(0, 48) };
+        }
+        const activeIcon = b.querySelector && b.querySelector(
+          'mat-icon[fonticon="stop"], mat-icon[fonticon="stop_circle"], mat-icon[fonticon="graphic_eq"], mat-icon[data-mat-icon-name="stop"], mat-icon[data-mat-icon-name="graphic_eq"]'
+        );
+        if (activeIcon && isVisible(activeIcon)) {
+          return { active: true, source: 'voice_mic_icon', detail: (aria || 'voice recording').trim().slice(0, 48) };
+        }
+      }
+    }
+
+    // 3. Dedicated dictation waveform / recording / transcribing indicators inside composer zone
+    if (zone && typeof zone.querySelectorAll === 'function') {
+      const indicatorSelectors = [
+        '[data-recording="true"]',
+        '[data-listening="true"]',
+        '[data-dictating="true"]',
+        '[data-testid*="dictation" i][data-state="active" i]',
+        '[data-testid*="recording" i]',
+        '[data-testid*="waveform" i]',
+        '[data-testid*="voice-visualizer" i]',
+        '[class*="dictation-wave" i]',
+        '[class*="voice-wave" i]',
+        '[class*="audio-wave" i]',
+        '[class*="recording-indicator" i]',
+        '[class*="speech-recording" i]',
+        '[class*="listening-indicator" i]',
+      ];
+      for (const sel of indicatorSelectors) {
+        let hits = [];
+        try { hits = [...zone.querySelectorAll(sel)]; } catch { hits = []; }
+        for (const el of hits) {
+          if (ignoreEl(el)) continue;
+          return { active: true, source: 'voice_indicator', detail: 'voice recording' };
+        }
+      }
+      const statusNodes = [...zone.querySelectorAll('[role="status"], [aria-live], .speech-status, [class*="dictat" i], [class*="transcrib" i], [class*="listening" i]')];
+      for (const el of statusNodes) {
+        if (ignoreEl(el)) continue;
+        if (comp && (el === comp || (typeof comp.contains === 'function' && comp.contains(el)))) continue;
+        const t = toAsciiLower(el.textContent || '');
+        if (t && t.length <= 48 && VOICE_STATUS_TEXT_RE.test(t)) {
+          return { active: true, source: 'voice_status', detail: String(el.textContent || '').trim().slice(0, 48) };
+        }
+      }
+    }
+
+    return none;
+  }
+
+  /**
    * Unified composer draft / attachment inspector (single source of truth).
    * Combines positive DOM evidence with app ground-truth (Send button state),
-   * auto-continue provenance (autoInjectedPrompts), post-submit grace, and user dismissal.
+   * active voice dictation state, auto-continue provenance (autoInjectedPrompts),
+   * post-submit grace, and user dismissal.
    */
   function inspectComposerDraft(doc, adapter, ctx) {
     const root = doc || (typeof document !== 'undefined' ? document : null);
@@ -2526,6 +2676,9 @@
       hasText: false,
       uploading: false,
       isTyping: false,
+      isDictating: false,
+      dictationSource: 'none',
+      dictationDetail: '',
       text: '',
       attachmentSource: 'none',
       attachmentDetail: '',
@@ -2541,7 +2694,10 @@
     const sendState = typeof adapter.getComposerSendState === 'function'
       ? adapter.getComposerSendState(root)
       : 'unknown';
-    const isTyping = Boolean(c.lastComposerInputAt && (now - Number(c.lastComposerInputAt) < 2500));
+    const voiceInfo = detectActiveVoiceDictation(root, adapter);
+    const recentVoiceClick = Boolean(c.lastVoiceBtnClickAt && (now - Number(c.lastVoiceBtnClickAt) < 1800));
+    const isDictating = Boolean((voiceInfo && voiceInfo.active) || recentVoiceClick);
+    const isTyping = Boolean(isDictating || (c.lastComposerInputAt && (now - Number(c.lastComposerInputAt) < 2500)));
     const recentlyAttached = Boolean(c.lastComposerAttachAt && (now - Number(c.lastComposerAttachAt) < 5000));
 
     // 1. Attachment inspection (positive-evidence only — NEVER short-circuits text inspection!)
@@ -2582,9 +2738,9 @@
         normalizeForCompare(rawText) === normalizeForCompare(c.lastUserSubmittedText)
       ) {
         suppressedReason = 'post_submit_residual';
-      } else if (!hasAttachment && (sendState === 'disabled' || sendState === 'mic_only') && !isTyping) {
-        // Cross-check with app's own Send button state when no attachment is staged:
-        // if Send is disabled or Mic-only and the user is NOT actively typing,
+      } else if (!hasAttachment && !isDictating && (sendState === 'disabled' || sendState === 'mic_only') && !isTyping) {
+        // Cross-check with app's own Send button state when no attachment or voice dictation is active:
+        // if Send is disabled or Mic-only and the user is NOT actively typing/dictating,
         // any remaining text in the contenteditable node is a phantom placeholder / UI chrome artifact.
         suppressedReason = 'send_disabled_phantom';
       } else {
@@ -2593,21 +2749,25 @@
     }
 
     const hasText = Boolean(validText);
-    if (!hasAttachment && !hasText) {
+    if (!hasAttachment && !hasText && !isDictating) {
       return baseEmpty(sendState, suppressedReason);
     }
 
+    const dictSource = (voiceInfo && voiceInfo.active) ? voiceInfo.source : (recentVoiceClick ? 'voice_click' : 'none');
+    const dictDetail = (voiceInfo && voiceInfo.active) ? String(voiceInfo.detail || '') : (recentVoiceClick ? 'starting microphone' : '');
     const kind = hasAttachment && hasText
       ? 'mixed'
-      : (hasAttachment ? 'attachment' : 'text');
+      : (hasAttachment ? 'attachment' : (hasText ? 'text' : 'dictation'));
     const txtNorm = hasText ? normalizeForCompare(validText) : '';
     const sig = kind === 'mixed'
       ? `mix:${attSource}:${fnv1aHex(attDetail)}:${fnv1aHex(txtNorm)}`
       : kind === 'attachment'
         ? `att:${attSource}:${fnv1aHex(attDetail)}`
-        : `txt:${fnv1aHex(txtNorm)}`;
+        : kind === 'dictation'
+          ? `voice:${dictSource}`
+          : `txt:${fnv1aHex(txtNorm)}`;
 
-    if (c.dismissedDraftSig && c.dismissedDraftSig === sig) {
+    if (!isDictating && c.dismissedDraftSig && c.dismissedDraftSig === sig) {
       return baseEmpty(sendState, 'user_dismissed');
     }
 
@@ -2616,7 +2776,9 @@
       ? `📎 ${textPreview || attDetail.slice(0, 48)}`
       : kind === 'attachment'
         ? attDetail.slice(0, 64)
-        : textPreview;
+        : kind === 'dictation'
+          ? (dictDetail || 'voice dictation')
+          : textPreview;
 
     return {
       hasDraft: true,
@@ -2625,11 +2787,14 @@
       hasText,
       uploading,
       isTyping,
+      isDictating,
+      dictationSource: dictSource,
+      dictationDetail: dictDetail,
       text: validText,
       attachmentSource: attSource,
       attachmentDetail: attDetail,
       preview,
-      source: kind === 'mixed' ? 'composer_mixed' : (hasAttachment ? attSource : 'composer_text'),
+      source: kind === 'dictation' ? dictSource : (kind === 'mixed' ? 'composer_mixed' : (hasAttachment ? attSource : 'composer_text')),
       sendState,
       suppressedReason: '',
       signature: sig,
@@ -2655,6 +2820,17 @@
     }
     const sendUnavailable = draftInfo.sendState === 'disabled' || draftInfo.sendState === 'mic_only';
     const uploading = Boolean(draftInfo.uploading);
+    const dictating = Boolean(draftInfo.isDictating || draftInfo.kind === 'dictation');
+    if (dictating) {
+      return {
+        action: o.queuedDraftSig ? 'wait_queued' : 'wait_draft',
+        clearQueue: false,
+        resetIdleClock: true,
+        startIdleClock: false,
+        remainingSec: 0,
+        reason: 'user_dictating',
+      };
+    }
     if (o.queuedDraftSig) {
       if (o.queuedDraftSig !== draftInfo.signature) {
         return {
@@ -4781,6 +4957,8 @@
       lastAllowAt: 0,
       sessionActivitySinceMs: Date.now(),
       lastComposerInputAt: 0,
+      lastVoiceBtnClickAt: 0,
+      lastObservedComposerText: null,
       lastComposerAttachAt: 0,
       lastUserSubmitAt: 0,
       lastUserSubmittedText: '',
@@ -5087,6 +5265,28 @@
     }
 
     const seenTurnKeys = new Set();
+    const notifiedAskTurnKeys = new Set();
+
+    function notifyAgentAskIfNeeded(reason, key, text) {
+      const k = String(key || '').trim();
+      if (!k || notifiedAskTurnKeys.has(k)) return;
+      notifiedAskTurnKeys.add(k);
+      if (notifiedAskTurnKeys.size > 60) {
+        notifiedAskTurnKeys.delete(notifiedAskTurnKeys.values().next().value);
+      }
+      if (typeof window.__reboundCdpSend !== 'function') return;
+      const chatTitle = typeof adapter.detectConversationTitle === 'function'
+        ? String(adapter.detectConversationTitle(document) || '').trim()
+        : '';
+      window.__reboundCdpSend({
+        type: 'NOTIFY_AGENT_ASK',
+        source: adapter.label || 'Web Agent',
+        chatTitle,
+        turnKey: k,
+        reason: reason || 'ask',
+        snippet: extractAskSnippet(text),
+      }).catch(() => {});
+    }
     const consumedAttachmentIds = new Set();
     const attachedTurnKeys = new Set();
     const attachFailCounts = new Map();
@@ -5269,10 +5469,31 @@
     }
 
     function inspectLiveDraft(inPostSubmitGrace) {
+      // Detect programmatic/dictation text mutations in the composer (e.g. Web Speech / OS voice typing)
+      // that do not dispatch trusted keyboard input events.
+      if (!state.inFlight && !inPostSubmitGrace && typeof adapter.findComposer === 'function') {
+        const compNow = adapter.findComposer(document);
+        const curRaw = compNow ? getEditableText(compNow) : '';
+        if (state.lastObservedComposerText !== null && curRaw && curRaw !== state.lastObservedComposerText) {
+          const isStale = isStaleAutoContinueText(curRaw, '', state.lastSubmittedPrompt || '', state.autoInjectedPrompts || []);
+          const isPostSub = Boolean(
+            state.lastUserSubmitAt &&
+            (Date.now() - state.lastUserSubmitAt < 8000) &&
+            state.lastUserSubmittedText &&
+            normalizeForCompare(curRaw) === normalizeForCompare(state.lastUserSubmittedText)
+          );
+          if (!isStale && !isPostSub) {
+            state.lastComposerInputAt = Date.now();
+            state.dismissedDraftSig = '';
+          }
+        }
+        state.lastObservedComposerText = curRaw;
+      }
       return inspectComposerDraft(document, adapter, {
         now: Date.now(),
         inPostSubmitGrace: Boolean(inPostSubmitGrace),
         lastComposerInputAt: state.lastComposerInputAt,
+        lastVoiceBtnClickAt: state.lastVoiceBtnClickAt,
         lastComposerAttachAt: state.lastComposerAttachAt,
         lastUserSubmitAt: state.lastUserSubmitAt,
         lastUserSubmittedText: state.lastUserSubmittedText,
@@ -5284,6 +5505,11 @@
 
     function formatDraftReason(info) {
       if (!info || !info.hasDraft) return '';
+      if (info.isDictating) {
+        return info.hasText
+          ? `Waiting: voice dictation active ("${info.preview || 'speaking'}")`
+          : (info.dictationDetail ? `Waiting: voice dictation active (${info.dictationDetail})` : 'Waiting: voice dictation active...');
+      }
       if (info.uploading) {
         return 'Waiting: attachment still uploading...';
       }
@@ -5330,7 +5556,7 @@
         state.lastDraftInfo = null;
         return false;
       }
-      if (draftNow && draftNow.uploading) {
+      if (draftNow && (draftNow.uploading || draftNow.isDictating)) {
         return false;
       }
       const initialUserCount = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document).length : 0;
@@ -5714,7 +5940,7 @@
             !hasUnclosedCodeFence(lastAttTxt) &&
             !hasOpenChecklistItems(lastAttTxt) &&
             !parseWaitDirective(lastAttTxt));
-        if (!isTerminalTurn || qDecision.action === 'wait_queued' || qDecision.action === 'countdown_idle') {
+        if (draftInfo.isDictating || !isTerminalTurn || qDecision.action === 'wait_queued' || qDecision.action === 'countdown_idle') {
           pendingSettleDueAt = 0;
           if (settleTimer) {
             clearTimeout(settleTimer);
@@ -5729,7 +5955,7 @@
             ? 'composer_queued'
             : (draftInfo.kind === 'attachment' ? 'composer_attachment' : 'composer_draft');
           const nextReason = qDecision.action === 'wait_queued'
-            ? `Queued draft ("${draftInfo.preview || 'draft'}") — waiting for ${draftInfo.uploading ? 'upload' : 'typing pause'}`
+            ? `Queued draft ("${draftInfo.preview || 'draft'}") — waiting for ${draftInfo.isDictating ? 'voice dictation' : (draftInfo.uploading ? 'upload' : 'typing pause')}`
             : qDecision.action === 'countdown_idle'
               ? `Auto-sending draft in ${qDecision.remainingSec}s ("${draftInfo.preview || 'draft'}")`
               : formatDraftReason(draftInfo);
@@ -5738,7 +5964,12 @@
             state.statusReason = nextReason;
             render();
           }
-          if (draftInfo.isTyping) {
+          if (draftInfo.isDictating) {
+            settleTimer = setTimeout(() => {
+              settleTimer = null;
+              evaluatePage().catch(() => {});
+            }, 650);
+          } else if (draftInfo.isTyping) {
             const remTypingMs = Math.max(250, 2600 - (Date.now() - state.lastComposerInputAt));
             settleTimer = setTimeout(() => {
               settleTimer = null;
@@ -6114,7 +6345,8 @@
       const inPostSubmitGraceSettle = Boolean(state.lastUserSubmitAt && (Date.now() - state.lastUserSubmitAt < 2200));
       const draftSettle = inspectLiveDraft(inPostSubmitGraceSettle);
       const hasUserAttachment = Boolean(draftSettle.hasDraft && draftSettle.hasAttachment);
-      const hasUserDraft = Boolean(draftSettle.hasDraft && draftSettle.hasText);
+      const hasUserDraft = Boolean(draftSettle.hasDraft && (draftSettle.hasText || draftSettle.isDictating));
+      const isDictating = Boolean(draftSettle.isDictating);
       if (!draftSettle.hasDraft) {
         state.composerDraftArmed = false;
         state.lastDraftInfo = null;
@@ -6136,6 +6368,7 @@
         hasUserAttachment,
         hasUserDraft,
         isTypingDraft,
+        isDictating,
         hasContinueButton: Boolean(continueBtn),
         hasConfirmButton: Boolean(confirmBtn),
         hasRetryButton: Boolean(retryBtn),
@@ -6291,6 +6524,9 @@
           }
           state.consecutiveRetries = 0;
           addLog('done', state.statusReason, true);
+          if (effectiveDecision.reason === 'needs_user_input') {
+            notifyAgentAskIfNeeded('ask', turnKey, cleanText);
+          }
           render();
           return;
         }
@@ -6858,6 +7094,13 @@
         return;
       }
       if (state.inFlight) return;
+      const zoneClick = typeof adapter.findComposerZone === 'function' ? adapter.findComposerZone(document) : adapter.findComposer(document);
+      if (zoneClick && (target === zoneClick || zoneClick.contains(target)) && isMicLaunchButton(target)) {
+        state.lastVoiceBtnClickAt = Date.now();
+        state.dismissedDraftSig = '';
+        state.idleDraftSince = 0;
+        state.idleDraftRemainingSec = 0;
+      }
       const sendBtn = typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
       const clickedSend = (sendBtn && (target === sendBtn || sendBtn.contains(target)))
         || (target.closest && target.closest('button.send-button') && !adapter.isGenerating(document));
@@ -8345,11 +8588,14 @@
     isAllowButtonLabel,
     isNonToolPermissionContext,
     isToolPermissionContextText,
+    hasExplicitAskTag,
+    extractAskSnippet,
     classifyTurnState,
     HARNESS_COMMAND,
     buildHarnessCommandPrompt,
     buildContinuationPrompt,
     getEditableText,
+    detectActiveVoiceDictation,
     inspectComposerDraft,
     resolveQueuedDraftAction,
     isStaleAutoContinueText,

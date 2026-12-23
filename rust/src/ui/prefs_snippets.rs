@@ -26,6 +26,7 @@ pub(super) const ALLOWED_UI_PREFS: &[&str] = &[
     "density",
     "reducedMotion",
     "notifSound",
+    "notifOnAgentAsk",
     "agentIdleAlertMin",
     "collapsedSections",
     "dismissedUpdate",
@@ -59,6 +60,13 @@ pub(super) fn parse_agent_idle_alert_min(prefs: &Map<String, Value>) -> u64 {
 pub(super) fn parse_notif_sound_enabled(prefs: &Map<String, Value>) -> bool {
     prefs
         .get("notifSound")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+pub(super) fn parse_notif_on_agent_ask(prefs: &Map<String, Value>) -> bool {
+    prefs
+        .get("notifOnAgentAsk")
         .and_then(|v| v.as_bool())
         .unwrap_or(true)
 }

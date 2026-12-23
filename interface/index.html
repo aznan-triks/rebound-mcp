@@ -376,6 +376,10 @@
                 <span data-t="ui.studio.notif_sound">Alerts &amp; sound</span>
                 <input type="checkbox" class="interrupteur" id="ed-notif-sound" checked data-t-title="ui.studio.notif_sound_title" title="Notify (OS notification + gentle chime) when an agent awaits approval or gets blocked">
               </label>
+              <label class="pop-row pop-check">
+                <span data-t="ui.studio.notif_ask">Notify on Ask mode</span>
+                <input type="checkbox" class="interrupteur" id="ed-notif-ask" checked data-t-title="ui.studio.notif_ask_title" title="Send a desktop notification when an agent awaits your reply or approval (Ask mode)">
+              </label>
               <label class="pop-row">
                 <span data-t="ui.studio.idle_alert_label">Idle alert (min)</span>
                 <input type="number" id="ed-idle-alert-min" class="input-compact pop-num-input" min="0" max="120" step="1" value="5" data-t-title="ui.studio.idle_alert_title" title="Notify when an agent has been inactive for this many minutes (0 = disabled)">
@@ -949,7 +953,7 @@
     </div>
   </section>
 
-  <!-- Settings: sticky scope banner + compact toolbar + 2-column category layout -->
+  <!-- Settings: unified sticky header + organized 2-column category layout -->
   <section class="panneau" data-panneau="reglages" id="panneau-reglages" hidden>
     <div class="carte reglages-scope-banner" id="reglages-scope-banner" data-scope="global">
       <div class="reglages-scope-head">
@@ -967,23 +971,21 @@
           <span id="scope-override-pill" class="badge-mode" hidden></span>
           <button type="button" class="mini-btn btn-scope-active-proj" id="btn-scope-active-proj" hidden></button>
           <button type="button" class="mini-btn" id="btn-scope-global" hidden data-t="ui.settings.back_to_global">← Global</button>
+          <button type="button" class="mini-btn danger" id="btn-reset-all-projet" hidden data-t="ui.settings.reset_all_project">Reset all</button>
+        </div>
+      </div>
+      <div class="reglages-toolbar-row">
+        <div class="reglages-toolbar-left">
+          <input type="search" id="filtre-reglages" data-t-placeholder="ui.settings.search_placeholder" placeholder="Search settings..." autocomplete="off">
+          <div class="seg-group" id="reglages-niveau-switch" role="group">
+            <button type="button" class="mini-btn seg-btn" id="btn-reglages-essentiel" aria-pressed="true" data-t="ui.settings.view_essential">Essential</button>
+            <button type="button" class="mini-btn seg-btn" id="btn-reglages-tous" aria-pressed="false" data-t="ui.settings.view_all">All settings</button>
+          </div>
           <label class="perm-auto-lbl" id="wrap-filtre-modifies" hidden>
             <input type="checkbox" id="cb-filtre-modifies">
             <span data-t="ui.settings.only_overridden">Overridden only</span>
           </label>
-          <button type="button" class="mini-btn danger" id="btn-reset-all-projet" hidden data-t="ui.settings.reset_all_project">Reset all</button>
         </div>
-      </div>
-      <p id="scope-hint" class="doux reglages-scope-hint" data-t="ui.settings.scope_hint_global">These defaults apply to every project unless overridden per project.</p>
-    </div>
-
-    <div class="carte barre-reglages">
-      <div class="barre-reglages-top">
-        <div class="seg-group" id="reglages-niveau-switch" role="group">
-          <button type="button" class="mini-btn seg-btn" id="btn-reglages-essentiel" aria-pressed="true" data-t="ui.settings.view_essential">Essential</button>
-          <button type="button" class="mini-btn seg-btn" id="btn-reglages-tous" aria-pressed="false" data-t="ui.settings.view_all">All settings</button>
-        </div>
-        <input type="search" id="filtre-reglages" data-t-placeholder="ui.settings.search_placeholder" placeholder="Search settings..." autocomplete="off">
         <div class="pied-reglages">
           <span id="sauve" class="doux" role="status" data-t="ui.settings.auto_save">Changes are saved automatically.</span>
           <span id="bandeau-non-enregistre" class="pill-unsaved" hidden data-t="ui.settings.unsaved">Saving pending changes...</span>
@@ -992,13 +994,15 @@
           <button type="button" class="mini-btn" id="btn-restaurer-global" data-action="restaurer" data-t="ui.settings.restore">Restore initial settings</button>
         </div>
       </div>
+      <p id="scope-hint" class="doux reglages-scope-hint" data-t="ui.settings.scope_hint_global">These defaults apply to every project unless overridden per project.</p>
     </div>
 
     <div class="reglages-layout" id="reglages-layout">
       <aside class="carte reglages-nav" id="reglages-nav" role="tablist" aria-orientation="vertical" data-t-aria-label="ui.settings.nav_label" aria-label="Settings categories">
+        <div class="reglages-nav-group-lbl" data-t="ui.settings.nav_group_workspace">Workspace &amp; Security</div>
         <button type="button" class="reglages-nav-btn" role="tab" data-reg-cat="general" data-cat-global="1" aria-selected="true">
-          <span class="reglages-nav-ico" aria-hidden="true">🎨</span>
-          <span class="reglages-nav-lbl" data-t="ui.settings.cat_general">General &amp; Interface</span>
+          <span class="reglages-nav-ico" aria-hidden="true">🔔</span>
+          <span class="reglages-nav-lbl" data-t="ui.settings.cat_general">General &amp; Alerts</span>
         </button>
         <button type="button" class="reglages-nav-btn" role="tab" data-reg-cat="security" aria-selected="false">
           <span class="reglages-nav-ico" aria-hidden="true">🛡</span>
@@ -1015,18 +1019,16 @@
           <span class="reglages-nav-lbl" data-t="ui.settings.cat_integrations">AI, MCP &amp; Tools</span>
           <span class="reglages-nav-ov" data-cat-ov="integrations" hidden>0</span>
         </button>
+
+        <div class="reglages-nav-group-lbl" data-cat-global="1" data-t="ui.settings.nav_group_system">System</div>
         <button type="button" class="reglages-nav-btn" role="tab" data-reg-cat="system" data-cat-global="1" aria-selected="false">
           <span class="reglages-nav-ico" aria-hidden="true">💾</span>
-          <span class="reglages-nav-lbl" data-t="ui.settings.cat_system">Automation &amp; Data</span>
+          <span class="reglages-nav-lbl" data-t="ui.settings.cat_system">System &amp; Data</span>
         </button>
         <button type="button" class="reglages-nav-btn" role="tab" data-reg-cat="diagnostics" data-cat-global="1" aria-selected="false">
           <span class="reglages-nav-ico" aria-hidden="true">🩺</span>
           <span class="reglages-nav-lbl" data-t="ui.settings.cat_diagnostics">Updates &amp; Debug</span>
           <span class="reglages-nav-dot" id="reglages-nav-upd-dot" hidden aria-hidden="true"></span>
-        </button>
-        <button type="button" class="reglages-nav-btn" id="btn-nav-guide" data-cat-global="1" data-t-title="ui.bar.guide_title" title="Open or replay the setup guide">
-          <span class="reglages-nav-ico" aria-hidden="true">🧭</span>
-          <span class="reglages-nav-lbl" data-t="ui.bar.guide">Guide</span>
         </button>
         <div class="reglages-nav-sep" role="separator"></div>
         <button type="button" class="reglages-nav-btn" role="tab" data-reg-cat="all" aria-selected="false">
@@ -1038,15 +1040,62 @@
           <span class="reglages-nav-ico" aria-hidden="true">⚠</span>
           <span class="reglages-nav-lbl" data-t="ui.settings.cat_danger">Danger Zone</span>
         </button>
+        <div class="reglages-nav-sep" role="separator" data-cat-global="1"></div>
+        <button type="button" class="reglages-nav-btn reglages-nav-util" id="btn-nav-guide" data-cat-global="1" data-t-title="ui.bar.guide_title" title="Open or replay the setup guide">
+          <span class="reglages-nav-ico" aria-hidden="true">🧭</span>
+          <span class="reglages-nav-lbl" data-t="ui.bar.guide">Guide</span>
+        </button>
       </aside>
 
       <div class="reglages-contenu" id="reglages-contenu">
-        <div class="carte reglages-search-banner" id="reglages-search-banner" hidden>
+        <div class="reglages-cat-head" id="reglages-cat-head" style="order:1">
+          <div class="reglages-cat-head-main">
+            <span class="reglages-cat-head-ico" id="reglages-cat-ico" aria-hidden="true">🔔</span>
+            <div>
+              <h2 class="reglages-cat-head-title" id="reglages-cat-title" data-t="ui.settings.cat_general">General &amp; Alerts</h2>
+              <p class="doux reglages-cat-head-desc" id="reglages-cat-desc" data-t="ui.settings.cat_desc_general">Theme, language, display density, and desktop alerts (including agent Ask mode).</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="carte reglages-search-banner" id="reglages-search-banner" hidden style="order:2">
           <span id="reglages-search-txt"></span>
           <button type="button" class="mini-btn" id="btn-clear-reglages-search" data-t="ui.settings.clear_search">Clear</button>
         </div>
 
-        <div class="carte carte-apparence" id="carte-apparence" data-reg-cat="general" style="order:10">
+        <div class="carte carte-notifications" id="carte-notifications" data-reg-cat="general" style="order:10">
+          <div class="entete-carte-inline">
+            <div>
+              <h2 data-t="ui.settings.notif_title">Notifications &amp; alerts</h2>
+              <p class="doux groupe-aide" data-t="ui.settings.notif_desc">Choose when rebound-mcp should alert you with a desktop notification and gentle chime.</p>
+            </div>
+            <div class="mini-actions">
+              <button type="button" class="mini-btn" id="btn-test-notif" data-t="ui.settings.notif_test_btn">🔔 Test notification</button>
+            </div>
+          </div>
+          <div class="notif-rows">
+            <div class="ligne ligne-toggle" id="row-set-notif-sound">
+              <label for="set-notif-sound" data-t="ui.settings.notif_master_label">Enable notifications &amp; sound</label>
+              <input type="checkbox" class="interrupteur" id="set-notif-sound" checked>
+              <span></span>
+              <p class="aide doux" data-t="ui.settings.notif_master_help">Master switch for all desktop notifications and gentle alert sounds.</p>
+            </div>
+            <div class="ligne ligne-toggle notif-sub-row" id="row-set-notif-ask">
+              <label for="set-notif-ask" data-t="ui.settings.notif_ask_label">Notify when an agent is in Ask mode</label>
+              <input type="checkbox" class="interrupteur" id="set-notif-ask" checked>
+              <span></span>
+              <p class="aide doux" data-t="ui.settings.notif_ask_help">Sends a notification whenever an agent waits for your reply ([REBOUND_ASK], blocking question, MCP approval, or AI Studio manual mode).</p>
+            </div>
+            <div class="ligne notif-sub-row" id="row-set-idle-alert">
+              <label for="set-idle-alert-min" data-t="ui.settings.notif_idle_label">Agent idle alert (minutes)</label>
+              <input type="number" id="set-idle-alert-min" class="input-compact notif-num-input" min="0" max="120" step="1" value="5">
+              <span></span>
+              <p class="aide doux" data-t="ui.settings.notif_idle_help">Notifies when an active session has no tool calls for this duration (0 = disabled).</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="carte carte-apparence" id="carte-apparence" data-reg-cat="general" style="order:11">
           <div class="entete-carte-inline">
             <h2 data-t="ui.settings.appearance_title">Appearance &amp; interface</h2>
             <div class="mini-actions">
@@ -1074,9 +1123,15 @@
               </div>
             </div>
           </div>
+          <div class="ligne ligne-toggle apparence-motion-row">
+            <label for="set-reduced-motion" data-t="ui.studio.reduced_motion">Reduced motion</label>
+            <input type="checkbox" class="interrupteur" id="set-reduced-motion">
+            <span></span>
+            <p class="aide doux" data-t="ui.settings.reduced_motion_desc">Limits interface transitions and softens Studio cursor animations.</p>
+          </div>
         </div>
 
-        <div class="carte carte-confort" id="carte-confort" data-reg-cat="general" style="order:11">
+        <div class="carte carte-confort" id="carte-confort" data-reg-cat="security" style="order:23">
           <div class="entete-carte-inline">
             <h2 data-t="ui.settings.comfort_title">Comfort &amp; fewer confirmation prompts</h2>
             <button type="button" class="mini-btn si-mcp" data-aller="seance" data-t="ui.settings.open_permissions">Live permissions →</button>

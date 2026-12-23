@@ -1298,7 +1298,33 @@ function killProc(p) {
         await wait(60);
         searchOk = searchInp.value === '';
       }
-      return { totalCats: catBtns.length, switched, searchOk };
+      // Verify redesigned Settings: category header, Notifications card, Ask-mode toggle sync & master-switch disable
+      document.querySelector('#reglages-nav .reglages-nav-btn[data-reg-cat="general"]')?.click();
+      await wait(80);
+      const notifCardVisible = document.querySelector('#carte-notifications')?.hidden === false;
+      const catHeadTitle = (document.querySelector('#reglages-cat-title')?.textContent || '').trim();
+      const setAsk = document.querySelector('#set-notif-ask');
+      const edAsk = document.querySelector('#ed-notif-ask');
+      const setMaster = document.querySelector('#set-notif-sound');
+      let notifSyncOk = false;
+      if (setAsk && edAsk && setMaster) {
+        const initAsk = setAsk.checked;
+        setAsk.checked = !initAsk;
+        setAsk.dispatchEvent(new Event('change', { bubbles: true }));
+        await wait(50);
+        const syncedToggle = edAsk.checked === !initAsk;
+        setMaster.checked = false;
+        setMaster.dispatchEvent(new Event('change', { bubbles: true }));
+        await wait(50);
+        const subDisabledOff = setAsk.disabled === true;
+        setMaster.checked = true;
+        setMaster.dispatchEvent(new Event('change', { bubbles: true }));
+        setAsk.checked = initAsk;
+        setAsk.dispatchEvent(new Event('change', { bubbles: true }));
+        await wait(50);
+        notifSyncOk = syncedToggle && subDisabledOff && setAsk.disabled === false;
+      }
+      return { totalCats: catBtns.length, switched, searchOk, notifCardVisible, catHeadTitle, notifSyncOk };
     })()`);
     const modalsRes = await cdp.evalJson(`(async () => {
       document.querySelector('[data-onglet="lancer"]')?.click();
@@ -1316,8 +1342,8 @@ function killProc(p) {
       };
     })()`);
     ok(
-      '6. Settings tab (categories + search), Projects tab, and Command Palette render and toggle cleanly',
-      settingsRes.visible && settingsRes.inputs >= 10 && settingsCatsRes.totalCats >= 4 && settingsCatsRes.switched >= 4 && settingsCatsRes.searchOk && modalsRes.projectsVisible && modalsRes.palOpen && modalsRes.palClosed,
+      '6. Settings tab (reorganized categories, Notifications/Ask toggle + search), Projects tab, and Command Palette render and toggle cleanly',
+      settingsRes.visible && settingsRes.inputs >= 10 && settingsCatsRes.totalCats >= 4 && settingsCatsRes.switched >= 4 && settingsCatsRes.searchOk && settingsCatsRes.notifCardVisible && settingsCatsRes.catHeadTitle.length > 0 && settingsCatsRes.notifSyncOk && modalsRes.projectsVisible && modalsRes.palOpen && modalsRes.palClosed,
       JSON.stringify({ settingsRes, settingsCatsRes, modalsRes })
     );
 

@@ -560,6 +560,45 @@ async fn run_ui_server_inner(
         });
     }
     let _ = crate::aistudio::sync_unpacked_extension_dir();
+    {
+        let st_ask = state.clone();
+        crate::aistudio::set_ask_notifier(move |ev| {
+            let title_key = if ev.reason == "approval" {
+                "nat.rs.notif_ask_approval_title"
+            } else {
+                "nat.rs.notif_ask_title"
+            };
+            let title = st_ask.t(title_key, &[("source", ev.source.clone())]);
+            let body = if !ev.chat_title.is_empty() && !ev.snippet.is_empty() {
+                format!("{} — {}", ev.chat_title, ev.snippet)
+            } else if !ev.snippet.is_empty() {
+                ev.snippet.clone()
+            } else if !ev.chat_title.is_empty() {
+                let fallback_key = if ev.reason == "approval" {
+                    "nat.rs.notif_ask_approval_body"
+                } else {
+                    "nat.rs.notif_ask_body"
+                };
+                format!("{} — {}", ev.chat_title, st_ask.t(fallback_key, &[]))
+            } else {
+                let fallback_key = if ev.reason == "approval" {
+                    "nat.rs.notif_ask_approval_body"
+                } else {
+                    "nat.rs.notif_ask_body"
+                };
+                st_ask.t(fallback_key, &[])
+            };
+            let native = notify_native_ui(NativeUiCommand::NotifyAttention {
+                title: title.clone(),
+                body: body.clone(),
+                critical: true,
+                force: true,
+            });
+            if !native && (!title.is_empty() || !body.is_empty()) {
+                crate::platform::send_os_notification(&title, &body);
+            }
+        });
+    }
     state.aistudio.start_persistent_background();
 
     // Clean up stale lock/admin files, optionally refresh Tailscale on launch, autostart permanent folders,
@@ -1125,10 +1164,15 @@ async fn handle_ui_request(
                 .get("critical")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let force = payload
+                .get("force")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let native = notify_native_ui(NativeUiCommand::NotifyAttention {
                 title: title.clone(),
                 body: text.clone(),
                 critical,
+                force,
             });
             if !native && (!title.is_empty() || !text.is_empty()) {
                 crate::platform::send_os_notification(&title, &text);

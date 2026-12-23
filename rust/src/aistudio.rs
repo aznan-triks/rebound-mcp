@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -90,6 +90,145 @@ const GEMINI_WEB_HOST: &str = "gemini.google.com";
 const CLAUDE_WEB_HOST: &str = "claude.ai";
 const DEFAULT_LAUNCH_CDP_PORT: u16 = 9229;
 static AISTUDIO_PREFS_REV: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentAskEvent {
+    pub source: String,
+    pub chat_title: String,
+    pub reason: String,
+    pub snippet: String,
+}
+
+type AskNotifier = Arc<dyn Fn(AgentAskEvent) + Send + Sync>;
+
+fn ask_notifier_slot() -> &'static Mutex<Option<AskNotifier>> {
+    static SLOT: OnceLock<Mutex<Option<AskNotifier>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Registers a UI callback invoked whenever a connected web agent enters Ask mode
+/// (`[REBOUND_ASK]`, waiting for user input, or manual tool approval).
+pub fn set_ask_notifier<F>(handler: F)
+where
+    F: Fn(AgentAskEvent) + Send + Sync + 'static,
+{
+    *ask_notifier_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(handler));
+}
+
+#[cfg(test)]
+pub fn clear_ask_notifier() {
+    *ask_notifier_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn ask_notif_dedup() -> &'static Mutex<HashMap<String, Instant>> {
+    static DEDUP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    DEDUP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn handle_notify_agent_ask(msg: &Value, enabled_override: Option<bool>) -> Value {
+    let enabled = enabled_override.unwrap_or_else(is_agent_ask_notif_enabled);
+    if !enabled {
+        return json!({ "ok": true, "sent": false, "reason": "disabled" });
+    }
+    let source = msg
+        .get("source")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Web Agent")
+        .chars()
+        .take(64)
+        .collect::<String>();
+    let chat_title = msg
+        .get("chatTitle")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(96)
+        .collect::<String>();
+    let reason = msg
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ask")
+        .chars()
+        .take(32)
+        .collect::<String>();
+    let snippet = msg
+        .get("snippet")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(220)
+        .collect::<String>();
+    let turn_key = msg
+        .get("turnKey")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(160)
+        .collect::<String>();
+
+    let dedup_key = format!(
+        "{}|{}|{}",
+        source,
+        if turn_key.is_empty() { snippet.as_str() } else { turn_key.as_str() },
+        reason
+    );
+    {
+        let mut map = ask_notif_dedup().lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        map.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(60));
+        if map.contains_key(&dedup_key) {
+            return json!({ "ok": true, "sent": false, "reason": "duplicate" });
+        }
+        if map.len() >= 64 {
+            if let Some(oldest_k) = map
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_k);
+            }
+        }
+        map.insert(dedup_key, now);
+    }
+
+    let ev = AgentAskEvent {
+        source: source.clone(),
+        chat_title: chat_title.clone(),
+        reason: reason.clone(),
+        snippet: snippet.clone(),
+    };
+    let cb = ask_notifier_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(handler) = cb {
+        handler(ev);
+    } else {
+        let title = if reason == "approval" {
+            format!("Approval needed ({source})")
+        } else {
+            format!("Agent waiting for your input ({source})")
+        };
+        let body = if !chat_title.is_empty() && !snippet.is_empty() {
+            format!("{chat_title} - {snippet}")
+        } else if !snippet.is_empty() {
+            snippet
+        } else if !chat_title.is_empty() {
+            chat_title
+        } else {
+            "An agent paused in Ask mode and is waiting for your reply.".to_string()
+        };
+        crate::platform::send_os_notification(&title, &body);
+    }
+    json!({ "ok": true, "sent": true })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CdpTargetKind {
@@ -5718,6 +5857,8 @@ async fn run_cdp_bridge_loop(
                                         let msg_kind = msg.get("type").and_then(|t| t.as_str()).unwrap_or("");
                                         let resp = if msg_kind == "GET_AUTOCONTINUE_GROUND_TRUTH" {
                                             handle_ground_truth_unlocked(gt_c).await
+                                        } else if msg_kind == "NOTIFY_AGENT_ASK" {
+                                            handle_notify_agent_ask(&msg, None)
                                         } else if msg_kind == "GET_AUTOCONTINUE_PROFILE_PREFS" {
                                             let req_key = msg.get("profileKey").and_then(|v| v.as_str()).unwrap_or("default");
                                             let resolved_key = resolve_cdp_profile_key(&ep_browser, &ep_profiles, req_key);

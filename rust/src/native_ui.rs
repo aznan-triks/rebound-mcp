@@ -58,6 +58,7 @@ enum UserEvent {
         title: String,
         body: String,
         critical: bool,
+        force: bool,
     },
     QuitApp,
     QuitForUpdate,
@@ -509,10 +510,12 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                     title,
                     body,
                     critical,
+                    force,
                 } => UserEvent::NotifyAttention {
                     title,
                     body,
                     critical,
+                    force,
                 },
             };
             let _ = proxy_cmd.send_event(ev);
@@ -578,6 +581,7 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                                 title: alert.title,
                                 body: alert.body,
                                 critical: alert.critical,
+                                force: false,
                             })
                             .is_err()
                         {
@@ -743,6 +747,7 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                 title,
                 body,
                 critical,
+                force,
             }) => {
                 let is_focused = window.is_visible() && window.is_focused();
                 if !is_focused {
@@ -752,6 +757,8 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
                         UserAttentionType::Informational
                     };
                     window.request_user_attention(Some(att));
+                    send_os_notification(&title, &body);
+                } else if force {
                     send_os_notification(&title, &body);
                 }
             }

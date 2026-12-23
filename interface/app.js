@@ -229,6 +229,7 @@ let animationsReduites = localStorage.getItem('reduced_motion') === '1';
 const MQ_MOUVEMENT_REDUIT = matchMedia('(prefers-reduced-motion: reduce)');
 let ANIME = !animationsReduites && !MQ_MOUVEMENT_REDUIT.matches;
 let notifsActives = localStorage.getItem('notif_sound') !== '0';
+let notifAgentAsk = localStorage.getItem('notif_agent_ask') !== '0';
 const DEFAULT_AGENT_IDLE_ALERT_MIN = 5;
 let agentIdleAlertMin = (() => {
   const raw = localStorage.getItem('agent_idle_alert_min');
@@ -671,6 +672,10 @@ function appliquerTextes() {
   if ($('#parcourir-perm') && !$('#parcourir-perm').disabled) $('#parcourir-perm').textContent = t('ui.launch.browse');
   for (const b of document.querySelectorAll('[data-lang-choice]')) {
     b.setAttribute('aria-pressed', String(b.dataset.langChoice === langue));
+  }
+  if (typeof majEnteteCategorieReglages === 'function') {
+    const qCur = ($('#filtre-reglages')?.value || '').trim();
+    majEnteteCategorieReglages(getEffectiveSettingsCategory(), Boolean(qCur || (reglagesProjet && filtreModifiesSeulement)));
   }
   if (dernierUpdate) majAffichageUpdate(dernierUpdate);
   if ($('#credits-version') && appVersion) $('#credits-version').textContent = t('ui.credits.version_label', { ver: appVersion });
@@ -6723,12 +6728,14 @@ function afficherDemandesAcces(reqs) {
     const nKey = `access:${instancePort || 0}:${r.id}`;
     const agent = libelleSessionAlerte(r.sessionId || '', r, sessList);
     activeAccessKeys.add(nKey);
-    envoyerNotificationAlerte(
-      nKey,
-      t('ui.notif.access_title', { project: projName }),
-      t('ui.notif.access_body', { agent, kind: r.kind, target: r.target }),
-      { kind: 'access', critical: true }
-    );
+    if (notifAgentAsk) {
+      envoyerNotificationAlerte(
+        nKey,
+        t('ui.notif.access_title', { project: projName }),
+        t('ui.notif.access_body', { agent, kind: r.kind, target: r.target }),
+        { kind: 'access', critical: true }
+      );
+    }
   }
   for (const k of [...notifsEnvoyees]) {
     if (k.startsWith(`access:${instancePort || 0}:`) && !activeAccessKeys.has(k)) notifsEnvoyees.delete(k);
@@ -7428,12 +7435,14 @@ function ingererSceneMulti(st, s) {
     const nKey = `access:${st.port}:${r.id}`;
     const agent = libelleSessionAlerte(r.sessionId || '', r, multiSessList);
     activeMultiKeys.add(nKey);
-    envoyerNotificationAlerte(
-      nKey,
-      t('ui.notif.access_title', { project: projNameMulti }),
-      t('ui.notif.access_body', { agent, kind: r.kind, target: r.target }),
-      { kind: 'access', critical: true }
-    );
+    if (notifAgentAsk) {
+      envoyerNotificationAlerte(
+        nKey,
+        t('ui.notif.access_title', { project: projNameMulti }),
+        t('ui.notif.access_body', { agent, kind: r.kind, target: r.target }),
+        { kind: 'access', critical: true }
+      );
+    }
   }
   for (const k of [...notifsEnvoyees]) {
     if (k.startsWith(`access:${st.port}:`) && !activeMultiKeys.has(k)) notifsEnvoyees.delete(k);
@@ -11872,10 +11881,27 @@ const SETTINGS_GROUP_META = {
   'cfg.group.rules': { cat: 'integrations', order: 40 },
   'cfg.group.auto': { cat: 'system', order: 50 },
 };
+const SETTINGS_CAT_META = {
+  general: { ico: '🔔', titleKey: 'ui.settings.cat_general', descKey: 'ui.settings.cat_desc_general' },
+  security: { ico: '🛡', titleKey: 'ui.settings.cat_security', descKey: 'ui.settings.cat_desc_security' },
+  sandbox: { ico: '📦', titleKey: 'ui.settings.cat_sandbox', descKey: 'ui.settings.cat_desc_sandbox' },
+  integrations: { ico: '🔌', titleKey: 'ui.settings.cat_integrations', descKey: 'ui.settings.cat_desc_integrations' },
+  system: { ico: '💾', titleKey: 'ui.settings.cat_system', descKey: 'ui.settings.cat_desc_system' },
+  diagnostics: { ico: '🩺', titleKey: 'ui.settings.cat_diagnostics', descKey: 'ui.settings.cat_desc_diagnostics' },
+  all: { ico: '☰', titleKey: 'ui.settings.cat_all', descKey: 'ui.settings.cat_desc_all' },
+  danger: { ico: '⚠', titleKey: 'ui.settings.cat_danger', descKey: 'ui.settings.cat_desc_danger' },
+};
+const SETTINGS_DANGER_KEYS = new Set([
+  'easy:skipJail',
+  'easy:rules.allowSecretFiles',
+  'easy:rules.allowUnsafeHostGit',
+  'easy:allowOauth',
+]);
 const STATIC_SETTINGS_CARDS = [
+  { id: 'carte-notifications', cat: 'general', globalOnly: true },
   { id: 'carte-apparence', cat: 'general', globalOnly: true },
-  { id: 'carte-confort', cat: 'general', globalOnly: true },
   { id: 'carte-profils-rapides', cat: 'security', globalOnly: false, hideOnOnlyOv: true },
+  { id: 'carte-confort', cat: 'security', globalOnly: false, hideOnOnlyOv: true },
   { id: 'carte-mcp-externes', cat: 'integrations', globalOnly: false, ovType: 'mcp' },
   { id: 'carte-lsp-serveurs', cat: 'integrations', globalOnly: false, ovType: 'lsp' },
   { id: 'carte-taches-hote', cat: 'integrations', globalOnly: false, ovType: 'tasks' },
@@ -11891,17 +11917,32 @@ function getEffectiveSettingsCategory() {
   if (reglagesProjet && SETTINGS_GLOBAL_ONLY_CATS.has(settingsCategory)) return 'security';
   return settingsCategory;
 }
+function majEnteteCategorieReglages(activeCat, crossCat) {
+  const head = $('#reglages-cat-head');
+  if (!head) return;
+  head.hidden = !!crossCat;
+  if (crossCat) return;
+  const meta = SETTINGS_CAT_META[activeCat] || SETTINGS_CAT_META.general;
+  if ($('#reglages-cat-ico')) $('#reglages-cat-ico').textContent = meta.ico;
+  if ($('#reglages-cat-title')) $('#reglages-cat-title').textContent = t(meta.titleKey);
+  if ($('#reglages-cat-desc')) $('#reglages-cat-desc').textContent = t(meta.descKey);
+  head.dataset.cat = activeCat;
+}
 function majNavigationReglages(catOverrides = null, crossCat = false) {
   const nav = $('#reglages-nav');
   if (!nav) return;
   const activeCat = getEffectiveSettingsCategory();
   nav.classList.toggle('is-searching', !!crossCat);
+  for (const el of nav.querySelectorAll('[data-cat-global="1"]')) {
+    el.hidden = !!reglagesProjet;
+  }
   for (const btn of nav.querySelectorAll('.reglages-nav-btn[data-reg-cat]')) {
     const cat = btn.dataset.regCat;
     const hideForProj = !!reglagesProjet && btn.dataset.catGlobal === '1';
     btn.hidden = hideForProj;
     btn.setAttribute('aria-selected', String(!crossCat && cat === activeCat));
   }
+  majEnteteCategorieReglages(activeCat, crossCat);
   if (catOverrides) {
     for (const pill of nav.querySelectorAll('[data-cat-ov]')) {
       const cat = pill.dataset.catOv;
@@ -12278,6 +12319,19 @@ function construireFormulaire(champs) {
       continue;
     }
     const lib = Object.assign(document.createElement('label'), { textContent: c.libelle }); const el = champ(c); lib.htmlFor = el.id;
+    if (c.type === 'oui-non') {
+      l.classList.add('ligne-toggle');
+      if (SETTINGS_DANGER_KEYS.has(c.k)) {
+        l.classList.add('ligne-danger');
+        if (el.checked) l.classList.add('actif');
+      }
+    }
+    if ((c.niveau || 'essentiel') === 'avance') {
+      lib.append(Object.assign(document.createElement('span'), {
+        className: 'badge-avance',
+        textContent: t('ui.settings.badge_advanced')
+      }));
+    }
     ajouterBadgesPortee(lib);
     if (c.k.startsWith('bac:') && !c.k.startsWith('bac:superviseur.')) {
       lib.append(Object.assign(document.createElement('span'), { className: 'badge-redemarrage', textContent: t('ui.settings.restart_badge'), title: t('ui.settings.restart_hint') }));
@@ -12293,7 +12347,12 @@ function construireFormulaire(champs) {
     if (el.type !== 'checkbox' && el.tagName !== 'SELECT') {
       el.addEventListener('input', () => { champsEnCoursEdition.add(c.k); majBandeauNonEnregistre(); });
     }
-    el.addEventListener('change', () => enregistrerChamp(el, l));
+    el.addEventListener('change', () => {
+      if (c.type === 'oui-non' && SETTINGS_DANGER_KEYS.has(c.k)) {
+        l.classList.toggle('actif', el.checked);
+      }
+      enregistrerChamp(el, l);
+    });
     carte.append(l);
   }
   if (countPill) countPill.textContent = String(count);
@@ -12356,8 +12415,32 @@ function appliquerPrefsUI() {
   if ($('#btn-densite-confort')) $('#btn-densite-confort').setAttribute('aria-pressed', String(!densiteCompacte));
   if ($('#btn-densite-compact')) $('#btn-densite-compact').setAttribute('aria-pressed', String(densiteCompacte));
   if ($('#ed-reduced-motion')) $('#ed-reduced-motion').checked = !!animationsReduites;
+  if ($('#set-reduced-motion')) $('#set-reduced-motion').checked = !!animationsReduites;
   if ($('#ed-notif-sound')) $('#ed-notif-sound').checked = !!notifsActives;
-  if ($('#ed-idle-alert-min')) $('#ed-idle-alert-min').value = String(agentIdleAlertMin);
+  if ($('#set-notif-sound')) $('#set-notif-sound').checked = !!notifsActives;
+  if ($('#ed-notif-ask')) {
+    $('#ed-notif-ask').checked = !!notifAgentAsk;
+    $('#ed-notif-ask').disabled = !notifsActives;
+  }
+  if ($('#set-notif-ask')) {
+    $('#set-notif-ask').checked = !!notifAgentAsk;
+    $('#set-notif-ask').disabled = !notifsActives;
+  }
+  if ($('#ed-idle-alert-min')) {
+    $('#ed-idle-alert-min').value = String(agentIdleAlertMin);
+    $('#ed-idle-alert-min').disabled = !notifsActives;
+  }
+  if ($('#set-idle-alert-min')) {
+    $('#set-idle-alert-min').value = String(agentIdleAlertMin);
+    $('#set-idle-alert-min').disabled = !notifsActives;
+  }
+  for (const r of document.querySelectorAll('.notif-sub-row')) {
+    r.classList.toggle('est-desactive', !notifsActives);
+  }
+  if ($('#row-set-notif-ask')) {
+    $('#row-set-notif-ask').classList.toggle('ligne-info', true);
+    $('#row-set-notif-ask').classList.toggle('actif', !!notifsActives && !!notifAgentAsk);
+  }
   if ($('#toggle-curseur')) $('#toggle-curseur').checked = !!voirCurseur;
   if ($('#agent-curseurs')) $('#agent-curseurs').hidden = !voirCurseur;
   if ($('#tri-projets')) $('#tri-projets').value = projTri;
@@ -14971,6 +15054,10 @@ async function chargerConfig() {
       notifsActives = p.notifSound;
       localStorage.setItem('notif_sound', notifsActives ? '1' : '0');
     }
+    if (typeof p.notifOnAgentAsk === 'boolean') {
+      notifAgentAsk = p.notifOnAgentAsk;
+      localStorage.setItem('notif_agent_ask', notifAgentAsk ? '1' : '0');
+    }
     if (typeof p.agentIdleAlertMin === 'number' && Number.isFinite(p.agentIdleAlertMin)) {
       agentIdleAlertMin = Math.max(0, Math.min(120, Math.round(p.agentIdleAlertMin)));
       localStorage.setItem('agent_idle_alert_min', String(agentIdleAlertMin));
@@ -15360,15 +15447,18 @@ async function chargerConfig() {
         toast(t('ui.studio.copy_failed'), true);
       }
     });
-    $('#ed-reduced-motion')?.addEventListener('change', ev => {
+    const onReducedMotionChange = ev => {
       animationsReduites = !!ev.currentTarget.checked;
       localStorage.setItem('reduced_motion', animationsReduites ? '1' : '0');
       appliquerPrefsUI();
-      api('prefs', { reducedMotion: animationsReduites }).catch(() => {});
-    });
-    $('#ed-notif-sound')?.addEventListener('change', ev => {
+      sauverPrefs({ reducedMotion: animationsReduites });
+    };
+    $('#ed-reduced-motion')?.addEventListener('change', onReducedMotionChange);
+    $('#set-reduced-motion')?.addEventListener('change', onReducedMotionChange);
+    const onNotifSoundChange = ev => {
       notifsActives = !!ev.currentTarget.checked;
       localStorage.setItem('notif_sound', notifsActives ? '1' : '0');
+      appliquerPrefsUI();
       sauverPrefs({ notifSound: notifsActives });
       if (notifsActives) {
         jouerCarillon('access');
@@ -15376,12 +15466,49 @@ async function chargerConfig() {
           Notification.requestPermission().catch(() => {});
         }
       }
+    };
+    $('#ed-notif-sound')?.addEventListener('change', onNotifSoundChange);
+    $('#set-notif-sound')?.addEventListener('change', onNotifSoundChange);
+    const onNotifAskChange = ev => {
+      notifAgentAsk = !!ev.currentTarget.checked;
+      localStorage.setItem('notif_agent_ask', notifAgentAsk ? '1' : '0');
+      appliquerPrefsUI();
+      sauverPrefs({ notifOnAgentAsk: notifAgentAsk });
+      if (notifAgentAsk && notifsActives) {
+        jouerCarillon('access');
+      }
+    };
+    $('#ed-notif-ask')?.addEventListener('change', onNotifAskChange);
+    $('#set-notif-ask')?.addEventListener('change', onNotifAskChange);
+    $('#btn-test-notif')?.addEventListener('click', ev => {
+      if (!notifsActives) {
+        toast(t('ui.settings.notif_test_disabled'), true);
+        return;
+      }
+      avecChargement(ev.currentTarget, async () => {
+        jouerCarillon('access');
+        const title = t('ui.settings.notif_test_title');
+        const body = t('ui.settings.notif_test_body');
+        if (!readOnlyAuthMode) {
+          await api('notify', { title, body, critical: false, force: true }).catch(() => {});
+        }
+        if (!NATIVE_MODE && typeof Notification !== 'undefined') {
+          if (Notification.permission === 'granted') {
+            try { new Notification(title, { body, tag: 'rebound-test-notif' }); } catch {}
+          } else if (Notification.permission === 'default') {
+            Notification.requestPermission().then(p => {
+              if (p === 'granted') { try { new Notification(title, { body, tag: 'rebound-test-notif' }); } catch {} }
+            }).catch(() => {});
+          }
+        }
+        toast(t('ui.settings.notif_test_sent'));
+      });
     });
-    $('#ed-idle-alert-min')?.addEventListener('change', ev => {
+    const onIdleAlertMinChange = ev => {
       const raw = parseInt(ev.currentTarget.value, 10);
       agentIdleAlertMin = Number.isFinite(raw) ? Math.max(0, Math.min(120, raw)) : DEFAULT_AGENT_IDLE_ALERT_MIN;
-      ev.currentTarget.value = String(agentIdleAlertMin);
       localStorage.setItem('agent_idle_alert_min', String(agentIdleAlertMin));
+      appliquerPrefsUI();
       sauverPrefs({ agentIdleAlertMin });
       if ($('#bandeau-bloque')) $('#bandeau-bloque').dataset.sig = '';
       if (dernierMcp) evaluerAlertesBlocage(dernierMcp);
@@ -15389,7 +15516,9 @@ async function chargerConfig() {
         const idsNow = [...new Set([...(dernierMcp.enCours || []).map(a => a.sessionId).filter(Boolean)])];
         majStatutLive(idsNow.length > 0 || (dernierMcp.enCours || []).length > 0, idsNow);
       }
-    });
+    };
+    $('#ed-idle-alert-min')?.addEventListener('change', onIdleAlertMinChange);
+    $('#set-idle-alert-min')?.addEventListener('change', onIdleAlertMinChange);
     $('#kpi-ouvrir-dos')?.addEventListener('click', ev => {
       const m = obtenirMcpSeance();
       const dos = m && m.dossier;

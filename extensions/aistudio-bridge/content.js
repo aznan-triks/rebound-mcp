@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.50.3';
+  const BRIDGE_VERSION = '3.51.0';
   function compareBridgeSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
     const pa = parse(a);
@@ -294,6 +294,73 @@
   let lastSyncedChatTitle = '';
   let lastTitleCheckAt = 0;
   let pendingManual = null; // { calls, turnId, turnSig }
+  const notifiedAskTurnSigs = new Set();
+
+  function isUserDictatingInAiStudio() {
+    try {
+      const input = findPromptInput();
+      const zone = (input && input.closest && input.closest('ms-prompt-box, .prompt-box, .prompt-input-wrapper, footer, form'))
+        || (input && input.parentElement && input.parentElement.parentElement)
+        || document;
+      if (!zone || typeof zone.querySelectorAll !== 'function') return false;
+      const activeLabelRe = /\b(?:stop\s+(?:microphone|mic|dictat\w*|listening|recording|voice|audio)|cancel\s+(?:dictat\w*|recording)|arreter\s+(?:le\s+micro(?:phone)?|l['’]?ecoute|la\s+dictee|l['’]?enregistrement)|ecoute\s+en\s+cours)\b/i;
+      const micRe = /\b(?:mic|micro|microphone|dictat\w*|dictee|voice|speech|voix|audio)\b/i;
+      const activeClsRe = /(?:^|[\s_-])(?:recording|listening|dictating|transcribing|mic[-_]?active|is[-_]?recording)(?:$|[\s_-])/i;
+      for (const b of zone.querySelectorAll('button, [role="button"]')) {
+        if (b.closest && b.closest('#rebound-aistudio-host')) continue;
+        const rect = typeof b.getBoundingClientRect === 'function' ? b.getBoundingClientRect() : null;
+        if (rect && rect.width <= 0 && rect.height <= 0) continue;
+        const raw = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''} ${b.textContent || ''}`;
+        const ascii = (raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw).toLowerCase();
+        if (activeLabelRe.test(ascii)) return true;
+        if (micRe.test(ascii) && (b.getAttribute('aria-pressed') === 'true' || b.getAttribute('data-recording') === 'true' || activeClsRe.test(String(b.className || '')))) {
+          return true;
+        }
+      }
+    } catch { /* ignore */ }
+    return false;
+  }
+
+  function hasLiveAskTag(text) {
+    const raw = String(text || '');
+    if (!/\[REBOUND_ASK\]/i.test(raw)) return false;
+    const stripped = raw
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/`[^`\n]+`/g, ' ');
+    const tail = stripped.slice(-260);
+    return /(?:^|\n)\s*(?:[-*]\s*)?\[REBOUND_ASK\]\s*$/i.test(tail);
+  }
+
+  function extractAskSnippet(text) {
+    const cleaned = String(text || '')
+      .replace(/\[REBOUND_(?:ASK|DONE|CONTINUE|WAIT(?::[^\]]+)?)\]/gi, '')
+      .trim();
+    if (!cleaned) return '';
+    const lines = cleaned.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    if (!lines.length) return '';
+    let out = lines[lines.length - 1];
+    if (out.length < 40 && lines.length >= 2) {
+      out = `${lines[lines.length - 2]} ${out}`;
+    }
+    return out.length > 180 ? out.slice(0, 177) + '...' : out;
+  }
+
+  function notifyAgentAsk(turnSig, reason, snippet) {
+    const key = String(turnSig || '').trim();
+    if (!key || notifiedAskTurnSigs.has(key)) return;
+    notifiedAskTurnSigs.add(key);
+    if (notifiedAskTurnSigs.size > 60) {
+      notifiedAskTurnSigs.delete(notifiedAskTurnSigs.values().next().value);
+    }
+    sendBg({
+      type: 'NOTIFY_AGENT_ASK',
+      source: 'Google AI Studio',
+      chatTitle: detectChatTitle(),
+      turnKey: key,
+      reason: reason || 'ask',
+      snippet: String(snippet || '').trim().slice(0, 220),
+    }).catch(() => {});
+  }
   let activityLog = [];
   let lastInjection = { url: '', configKey: '', profileName: '', projects: [], action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };
   let injectingNow = false;
@@ -3170,6 +3237,10 @@
         addLog({ kind: 'info', label: 'MAX_TOKENS hit -> maximized output & resuming', ok: true });
         await submitPromptToAiStudio('Your previous output was truncated at MAX_TOKENS. Output length has been set to maximum — continue cleanly from exactly where you stopped without repeating previous text.', []);
       }
+      if (hasLiveAskTag(rawText)) {
+        const askSig = `ask:${lastIdx}:${P.fnv1aHex(rawText.slice(-240))}`;
+        notifyAgentAsk(askSig, 'ask', extractAskSnippet(rawText));
+      }
       lastProcessedTurnEl = lastTurn;
       lastProcessedRaw = rawText;
       return;
@@ -3247,6 +3318,16 @@
     const turnLimitHit = maxTurns > 0 && consecutiveAutoTurns >= maxTurns;
     const hasWrite = calls.some(c => c.isWrite);
 
+    if (isUserDictatingInAiStudio()) {
+      if (!stabilityTimer) {
+        stabilityTimer = setTimeout(() => {
+          stabilityTimer = null;
+          scanLatestTurn().catch(() => {});
+        }, 700);
+      }
+      return;
+    }
+
     if (
       turnLimitHit &&
       effectiveMode !== 'manual' &&
@@ -3298,6 +3379,12 @@
       lastProcessedTurnEl = lastTurn;
       lastProcessedRaw = rawText;
       drawerOpen = true;
+      const toolSummary = calls.map(c => c.tool).slice(0, 4).join(', ');
+      notifyAgentAsk(
+        `approval:${turnSig}`,
+        'approval',
+        `${pendingManual.reason}${toolSummary ? ' (' + toolSummary + ')' : ''}`
+      );
       renderUI();
       return;
     }

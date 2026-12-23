@@ -565,3 +565,32 @@ pub fn save_aistudio_prefs(
     let _ = crate::config::save_config_patch(patch);
     cur
 }
+
+/// Evaluates whether agent Ask-mode notifications are enabled from persisted UI prefs
+/// (`notifSound` master switch AND `notifOnAgentAsk` dedicated toggle, both defaulting to `true`).
+pub(crate) fn parse_agent_ask_notif_from_ui_prefs(prefs: &serde_json::Map<String, Value>) -> bool {
+    let master = prefs
+        .get("notifSound")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let ask = prefs
+        .get("notifOnAgentAsk")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    master && ask
+}
+
+pub fn is_agent_ask_notif_enabled() -> bool {
+    let path = easy_mcp_home().join("interface.json");
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(_) => return true,
+    };
+    let Some(obj) = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+    else {
+        return true;
+    };
+    parse_agent_ask_notif_from_ui_prefs(&obj)
+}
