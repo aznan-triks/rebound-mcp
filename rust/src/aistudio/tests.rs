@@ -2165,8 +2165,36 @@ fn hide_remote_debugging_banner_defaults_off_and_builds_safe_args_and_script() {
     let script = build_windows_hide_banner_script_for_pid("chrome", Some(4321));
     assert!(script.contains("$targetPid=[int]4321;"));
     assert!(script.contains("^chrome$"));
-    assert!(script.contains("InfoBarContainerView"));
+    assert!(script.contains("$reIbContainer='^(InfoBarContainerView|BraveInfoBarContainerView)$';"));
+    assert!(script.contains("ConfirmInfoBarWithNormalLabel"));
+    assert!(script.contains("BraveConfirmInfoBar"));
+    assert!(script.contains("$cls -notmatch $reIbContainer"));
+    assert!(script.contains("PostClick-Silent"));
+    assert!(script.contains("logiciel de test automatis"));
     assert!(script.contains("$reDanger="));
     assert!(script.contains("$reClose="));
     assert!(script.contains("$ct -eq $docType"));
+    assert!(script.contains("$singlePass=$false;"));
+
+    let fast = build_windows_hide_banner_script_with_timeout("auto", None, 1);
+    assert!(fast.contains("$singlePass=$true;"));
+    assert!(fast.contains("AddSeconds(1)"));
+}
+
+#[test]
+fn watcher_skips_discovery_when_all_wanted_browsers_active_and_throttles_backoff() {
+    for tick in 0..12 {
+        assert!(
+            !should_watcher_run_discovery(true, false, tick),
+            "must skip CDP discovery when all wanted browsers already have active slots"
+        );
+        assert!(
+            !should_watcher_run_discovery(true, true, tick),
+            "must skip CDP discovery even with unrelated backoff when all wanted browsers are active"
+        );
+    }
+    assert!(should_watcher_run_discovery(false, false, 1));
+    assert!(!should_watcher_run_discovery(false, true, 1));
+    assert!(!should_watcher_run_discovery(false, true, 2));
+    assert!(should_watcher_run_discovery(false, true, 3));
 }

@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.54.1] - 2026-12-23 — Reliable Chromium Banner Auto-Hide & Stricter CDP Single-Owner Guards
+
+### Fixed
+
+**Plain** :
+- **Auto-hiding Chromium's automated-control infobar now works reliably**: enabling **Hide Chromium remote-debugging banner** from **Settings** (not just **Integrate**) now dismisses existing infobars immediately, inspects each infobar individually (so sibling bars like `--no-sandbox` never block closing the right one), supports Brave containers and background click fallback, and keeps dismissing recreated banners silently when new tabs or windows open.
+- **Stricter protection against Chrome remote-debugging prompt spam & loopback churn**: `rebound-mcp serve` never falls back to a competing direct `DevToolsActivePort` WebSocket when `rebound-mcp ui` is alive (even if a probe transiently times out), startup `connect_auto` no longer races the background watcher on the approval lock, and the watcher stops pinging already-connected browser ports every 12 seconds.
+
+**Technical** :
+- `rust/src/aistudio/windows_cdp.rs`: updated `build_windows_hide_banner_script_with_timeout` to descend through `InfoBarContainerView`/`BraveInfoBarContainerView` and match individual infobar nodes (`ConfirmInfoBarWithNormalLabel`, `ConfirmInfoBar`, `BraveConfirmInfoBar`, `InfoBarView`, `BraveInfoBarView`), added silent background `PostClick-Silent` fallback and expanded FR/EN banner phrases, and added `BANNER_DISMISS_IN_FLIGHT`/`BANNER_DISMISS_LAST_MS` + `spawn_cdp_banner_dismisser_throttled`.
+- `rust/src/ui.rs`, `rust/src/aistudio.rs`: wired `state.aistudio.dismiss_remote_debugging_banners()` in `handle_ui_save_settings` when `aistudio.hideRemoteDebuggingBanner` is turned on, exposed `hideRemoteDebuggingBanner` inside `bridgeSettings` in `status_json`, triggered throttled dismissal on `Target.targetCreated`, startup, and watcher ticks, added `should_watcher_run_discovery` (skips `discover_cdp_endpoints` while all wanted browsers hold active slots), and split `update_prefs_inner(..., start_watcher: false)` inside `connect_auto`.
+- `rust/src/aistudio/ws.rs`: set `ui_live = true` immediately when `load_live_ui_proxy_target()` succeeds (3 probe retries) so transient UI proxy timeouts still enforce the strict single-owner refusal on `DevToolsActivePort`.
+- `rust/src/aistudio/tests.rs`, `regressions.json`, `publish.json`, `rust/Cargo.toml`, `extensions/aistudio-bridge/manifest.json`: bumped to `3.54.1` and added unit tests (`hide_remote_debugging_banner_defaults_off_and_builds_safe_args_and_script`, `watcher_skips_discovery_when_all_wanted_browsers_active_and_throttles_backoff`).
+
 ## [3.54.0] - 2026-12-23 — Opt-Out Anti-Misclick Confirmations, Vignette Readiness, Banner Dismissal & Reliable Agent Spawn
 
 ### Added
