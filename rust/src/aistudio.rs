@@ -3646,6 +3646,7 @@ impl AiStudioManager {
             "selectedBrowser": selected_browser,
             "persistent": prefs.persistent,
             "autoApproveCdpPrompt": prefs.auto_approve_cdp_prompt,
+            "hideRemoteDebuggingBanner": prefs.hide_remote_debugging_banner,
             "autoLinkBrowsers": prefs.auto_link_browsers,
             "bridgeSettings": {
                 "mode": prefs.mode,
@@ -3844,7 +3845,15 @@ impl AiStudioManager {
     }
 
     pub fn update_bridge_settings(&self, patch: &serde_json::Map<String, Value>) -> AiStudioPrefs {
-        save_aistudio_bridge_patch(patch)
+        let saved = save_aistudio_bridge_patch(patch);
+        if patch.get("hideRemoteDebuggingBanner").and_then(|v| v.as_bool()) == Some(true) {
+            self.dismiss_remote_debugging_banners();
+        }
+        saved
+    }
+
+    pub fn dismiss_remote_debugging_banners(&self) {
+        let _ = spawn_cdp_banner_dismisser("auto", None);
     }
 
     pub fn update_prefs(
@@ -4566,6 +4575,9 @@ async fn run_cdp_bridge_loop(
         }
     };
     let (mut ws_rx, mut ws_tx) = ws_res?;
+    if load_aistudio_prefs().hide_remote_debugging_banner {
+        let _ = spawn_cdp_banner_dismisser(&ep.browser, ep.pid);
+    }
     let mut cdp_id: u64 = 1;
     let mut next_id = || {
         let cur = cdp_id;

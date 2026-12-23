@@ -439,6 +439,9 @@ impl CdpSessionClient {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&cool_key);
+                    if load_aistudio_prefs().hide_remote_debugging_banner {
+                        let _ = spawn_cdp_banner_dismisser(&ep.browser, ep.pid);
+                    }
                     pair
                 }
                 Err(e) => {

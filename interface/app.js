@@ -230,6 +230,7 @@ const MQ_MOUVEMENT_REDUIT = matchMedia('(prefers-reduced-motion: reduce)');
 let ANIME = !animationsReduites && !MQ_MOUVEMENT_REDUIT.matches;
 let notifsActives = localStorage.getItem('notif_sound') !== '0';
 let notifAgentAsk = localStorage.getItem('notif_agent_ask') !== '0';
+let confirmDestructive = localStorage.getItem('confirm_destructive') !== '0';
 const DEFAULT_AGENT_IDLE_ALERT_MIN = 5;
 let agentIdleAlertMin = (() => {
   const raw = localStorage.getItem('agent_idle_alert_min');
@@ -703,12 +704,20 @@ function scrollDansConteneur(el, conteneur, align = 'nearest', smooth = false) {
   if (smooth && typeof conteneur.scrollTo === 'function') conteneur.scrollTo({ top, behavior: 'smooth' });
   else conteneur.scrollTop = top;
 }
-function confirmerAction(message, onOk) {
+function confirmerAction(message, onOk, opts) {
+  const force = Boolean(opts && opts.always);
+  if (!force && !confirmDestructive) {
+    if (typeof onOk === 'function') {
+      Promise.resolve(onOk()).catch(e => toast(e && e.message ? e.message : String(e), true));
+    }
+    return;
+  }
   const box = $('#bandeau-confirm'), txt = $('#confirm-texte');
   if (!box || !txt) return;
   confirmCallback = onOk;
   txt.textContent = message;
   box.hidden = false;
+  try { $('#btn-confirm-cancel')?.focus({ preventScroll: true }); } catch {}
 }
 function fermerConfirm() {
   confirmCallback = null;
@@ -2645,11 +2654,13 @@ $('#copier-terminal').addEventListener('click', () => {
   if (txt) copierTexte(txt);
 });
 $('#vider-terminal').addEventListener('click', () => {
-  $('#terminal').replaceChildren();
-  nbCmds = 0;
-  $('#term-compte').textContent = '';
-  $('#term-dot').className = 'term-dot';
-  $('#stat-cmds').textContent = '0';
+  confirmerAction(t('ui.confirm.clear_terminal'), () => {
+    $('#terminal').replaceChildren();
+    nbCmds = 0;
+    $('#term-compte').textContent = '';
+    $('#term-dot').className = 'term-dot';
+    $('#stat-cmds').textContent = '0';
+  });
 });
 
 // Resizable splitters
@@ -3243,7 +3254,7 @@ $('#rec-status-pill')?.addEventListener('click', ev => {
   ouvrirDockEnregistrements(true, rid);
 });
 $('#recordings-dock-fermer')?.addEventListener('click', () => ouvrirDockEnregistrements(false));
-$('#recordings-prune')?.addEventListener('click', () => actionEnregistrement('prune'));
+$('#recordings-prune')?.addEventListener('click', () => confirmerAction(t('ui.confirm.prune_recordings'), () => actionEnregistrement('prune')));
 $('#recordings-preview-close')?.addEventListener('click', fermerApercuDockEnregistrement);
 $('#recordings-preview-expand')?.addEventListener('click', () => {
   if (dockPreviewId) ouvrirModalFilmParId(dockPreviewId);
@@ -4941,12 +4952,12 @@ function majListeChangements() {
     row.append(left);
     if (info.changeId) {
       const b = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.studio.undo_file') });
-      b.addEventListener('click', async ev => {
+      b.addEventListener('click', ev => {
         ev.stopPropagation();
-        await avecChargement(b, async () => {
+        confirmerAction(t('ui.confirm.undo_file', { path: info.chemin }), () => avecChargement(b, async () => {
           const r = await api('mcp-annuler', { id: info.changeId, port: instancePort }).catch(err => ({ ok: false, message: err.message }));
           toast(r.message, !r.ok); await Promise.all([sonder(), sonderScene()]);
-        });
+        }));
       });
       row.append(b);
     }
@@ -8318,13 +8329,13 @@ function rendreChangementsTuileMulti(refs, st) {
     row.append(left);
     if (info.changeId) {
       const b = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.studio.undo_file') });
-      b.addEventListener('click', async ev => {
+      b.addEventListener('click', ev => {
         ev.stopPropagation();
-        await avecChargement(b, async () => {
+        confirmerAction(t('ui.confirm.undo_file', { path: info.chemin }), () => avecChargement(b, async () => {
           const r = await api('mcp-annuler', { id: info.changeId, port: st.port }).catch(err => ({ ok: false, message: err.message }));
           toast(r.message, !r.ok);
           sonderMultiMaintenant();
-        });
+        }));
       });
       row.append(b);
     }
@@ -8697,15 +8708,15 @@ function creerTuileMulti(st) {
   const bUndo = Object.assign(document.createElement('button'), {
     type: 'button', className: 'mini-btn', hidden: true, textContent: t('ui.studio.undo_file'), title: t('ui.studio.undo_file_title')
   });
-  bUndo.addEventListener('click', async () => {
+  bUndo.addEventListener('click', () => {
     const cur = multiStates.get(st.port);
     const info = cur && cur.selectedFile ? cur.files.get(cur.selectedFile) : null;
     if (!info || !info.changeId) return;
-    await avecChargement(bUndo, async () => {
+    confirmerAction(t('ui.confirm.undo_file', { path: info.chemin || cur.selectedFile }), () => avecChargement(bUndo, async () => {
       const r = await api('mcp-annuler', { id: info.changeId, port: st.port }).catch(err => ({ ok: false, message: err.message }));
       toast(r.message, !r.ok);
       sonderMultiMaintenant();
-    });
+    }));
   });
   const bCopyPath = Object.assign(document.createElement('button'), {
     type: 'button', className: 'mini-btn mini-ico', disabled: true, textContent: '📋', title: t('ui.studio.copy_path_title')
@@ -10256,10 +10267,10 @@ function afficherMcp(m) {
         l.append(sp);
         if (!c.annule) {
           const b = Object.assign(document.createElement('button'), { type: 'button', textContent: t('ui.session.undo') });
-          b.addEventListener('click', () => avecChargement(b, async () => {
+          b.addEventListener('click', () => confirmerAction(t('ui.confirm.undo_change', { id: c.id }), () => avecChargement(b, async () => {
             const r = await api('mcp-annuler', { id: c.id, port: instancePort }).catch(e => ({ ok: false, message: e.message }));
             toast(r.message, !r.ok); await sonder();
-          }));
+          })));
           l.append(b);
         }
         return l;
@@ -10443,11 +10454,11 @@ function majTiroirSeance() {
     ulTaches.replaceChildren(...(tachesList.length ? tachesList.map(job => {
       const l = li(''); const sp = Object.assign(document.createElement('span'), { textContent: job.commande });
       const b = Object.assign(document.createElement('button'), { type: 'button', textContent: t('ui.session.stop_job') });
-      b.addEventListener('click', () => avecChargement(b, async () => {
+      b.addEventListener('click', () => confirmerAction(t('ui.confirm.stop_job', { cmd: job.commande }), () => avecChargement(b, async () => {
         const r = await api('mcp-arreter', { id: job.id, port: jobPort }).catch(e => ({ ok: false, message: e.message }));
         toast(r.message, !r.ok);
         await rafraichirCibleSeance(jobPort);
-      }));
+      })));
       l.append(sp, b); return l;
     }) : [li(t('ui.session.none'), 'doux')]));
   }
@@ -11147,16 +11158,21 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
         className: 'mini-btn danger',
         textContent: p.isSandbox ? t('ui.proj.stop_sandbox') : t('ui.perm.stop')
       });
-      bStop.addEventListener('click', () => avecChargement(bStop, async () => {
-        setCardTransition(p.key, 'stopping');
-        try {
-          const payload = p.isSandbox
-            ? { nom: 'eteindre' }
-            : (p.isPerm ? { nom: 'arreter-permanente', id: p.id } : { nom: 'arreter-instance', port: p.port });
-          const r = await api('action', payload).catch(e => ({ ok: false, message: e.message }));
-          toast(r.message, !r.ok); await sonder();
-        } finally { setCardTransition(p.key, ''); }
-      }));
+      bStop.addEventListener('click', () => {
+        const msg = p.isSandbox
+          ? t('ui.confirm.stop_sandbox')
+          : t('ui.confirm.stop_project', { name: p.slug ? `/${p.slug}` : nomDossier(p.dossier) });
+        confirmerAction(msg, () => avecChargement(bStop, async () => {
+          setCardTransition(p.key, 'stopping');
+          try {
+            const payload = p.isSandbox
+              ? { nom: 'eteindre' }
+              : (p.isPerm ? { nom: 'arreter-permanente', id: p.id } : { nom: 'arreter-instance', port: p.port });
+            const r = await api('action', payload).catch(e => ({ ok: false, message: e.message }));
+            toast(r.message, !r.ok); await sonder();
+          } finally { setCardTransition(p.key, ''); }
+        }));
+      });
       utilActs.append(bStop);
 
       addMenuBtn('⚡', t('ui.studio.session_drawer_heading'), 'btn-perm-session', () => {
@@ -11165,11 +11181,13 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       });
       if (p.isPerm && !p.isSandbox) {
         addMenuBtn('↻', t('ui.perm.restart_title'), '', () => {
-          setCardTransition(p.key, 'restarting');
-          api('action', { nom: 'redemarrer-permanente', id: p.id })
-            .catch(e => ({ ok: false, message: e.message }))
-            .then(async r => { toast(r.message, !r.ok); await sonder(); })
-            .finally(() => setCardTransition(p.key, ''));
+          confirmerAction(t('ui.confirm.restart_project', { name: p.slug ? `/${p.slug}` : nomDossier(p.dossier) }), () => {
+            setCardTransition(p.key, 'restarting');
+            api('action', { nom: 'redemarrer-permanente', id: p.id })
+              .catch(e => ({ ok: false, message: e.message }))
+              .then(async r => { toast(r.message, !r.ok); await sonder(); })
+              .finally(() => setCardTransition(p.key, ''));
+          });
         });
       }
       if (!p.isPerm) {
@@ -11602,7 +11620,7 @@ for (const c of document.querySelectorAll('input[data-mcp]')) c.addEventListener
   });
   if (c.dataset.mcp === 'skipJail' && c.checked) {
     c.checked = false;
-    confirmerAction(t('ui.session.skip_jail_confirm'), async () => { c.checked = true; await execChange(); });
+    confirmerAction(t('ui.session.skip_jail_confirm'), async () => { c.checked = true; await execChange(); }, { always: true });
     return;
   }
   await execChange();
@@ -11620,7 +11638,7 @@ for (const s of document.querySelectorAll('select[data-mcp-select]')) s.addEvent
 });
 for (const b of document.querySelectorAll('#mcp-auto-approve-seg [data-aa-mode]')) b.addEventListener('click', async () => {
   const mode = b.dataset.aaMode || 'off';
-  await avecChargement(b, async () => {
+  const applyMode = () => avecChargement(b, async () => {
     const targetPort = portCibleSeance();
     const r = await api('mcp-reglage', { port: targetPort, autoApproveRequests: mode }).catch(e => ({ ok: false, message: e.message }));
     toast(r.message, !r.ok);
@@ -11628,6 +11646,11 @@ for (const b of document.querySelectorAll('#mcp-auto-approve-seg [data-aa-mode]'
     await rafraichirCibleSeance(targetPort);
     if (!vueMultiActive) sonderScene();
   });
+  if (mode === 'session' && b.getAttribute('aria-pressed') !== 'true') {
+    confirmerAction(t('ui.confirm.auto_approve_session'), applyMode);
+    return;
+  }
+  await applyMode();
 });
 
 // ---- Pinned favorite folder chips ----
@@ -11706,6 +11729,14 @@ document.addEventListener('click', async ev => {
   }
   if (b.dataset.action === 'arreter-toutes-permanentes') {
     confirmerAction(t('ui.perm.stop_all_confirm'), execAction);
+    return;
+  }
+  if (b.dataset.action === 'eteindre') {
+    confirmerAction(t('ui.confirm.stop_sandbox'), execAction);
+    return;
+  }
+  if (b.dataset.action === 'cle') {
+    confirmerAction(t('ui.confirm.rotate_key'), execAction);
     return;
   }
   if ((b.dataset.action === 'allumer' || b.dataset.action === 'simple') && !($('#perm-dos')?.value || '').trim()) {
@@ -11794,16 +11825,20 @@ $('#proj-regles-pop')?.addEventListener('change', ev => {
   if (dernierMcp) majCartePermanentes(dernierMcp.permanentes || [], dernierMcp.instances || [], dernierMcp.port || 0);
 });
 $('#btn-proj-rules-reset')?.addEventListener('click', () => {
-  projRegles = { ...PROJ_REGLES_DEF };
-  sauverProjRegles();
-  appliquerProjLayoutUI();
-  if (dernierMcp) majCartePermanentes(dernierMcp.permanentes || [], dernierMcp.instances || [], dernierMcp.port || 0);
+  confirmerAction(t('ui.confirm.reset_proj_rules'), () => {
+    projRegles = { ...PROJ_REGLES_DEF };
+    sauverProjRegles();
+    appliquerProjLayoutUI();
+    if (dernierMcp) majCartePermanentes(dernierMcp.permanentes || [], dernierMcp.instances || [], dernierMcp.port || 0);
+  });
 });
 $('#btn-proj-order-reset')?.addEventListener('click', () => {
-  projOrdre = [];
-  sauverProjOrdre();
-  appliquerProjLayoutUI();
-  if (dernierMcp) majCartePermanentes(dernierMcp.permanentes || [], dernierMcp.instances || [], dernierMcp.port || 0);
+  confirmerAction(t('ui.confirm.reset_proj_order'), () => {
+    projOrdre = [];
+    sauverProjOrdre();
+    appliquerProjLayoutUI();
+    if (dernierMcp) majCartePermanentes(dernierMcp.permanentes || [], dernierMcp.instances || [], dernierMcp.port || 0);
+  });
 });
 $('#btn-proj-multi')?.addEventListener('click', () => {
   ouvrirOnglet('studio');
@@ -12420,6 +12455,8 @@ function appliquerPrefsUI() {
   if ($('#set-reduced-motion')) $('#set-reduced-motion').checked = !!animationsReduites;
   if ($('#ed-notif-sound')) $('#ed-notif-sound').checked = !!notifsActives;
   if ($('#set-notif-sound')) $('#set-notif-sound').checked = !!notifsActives;
+  if ($('#ed-confirm-destructive')) $('#ed-confirm-destructive').checked = !!confirmDestructive;
+  if ($('#set-confirm-destructive')) $('#set-confirm-destructive').checked = !!confirmDestructive;
   if ($('#ed-notif-ask')) {
     $('#ed-notif-ask').checked = !!notifAgentAsk;
     $('#ed-notif-ask').disabled = !notifsActives;
@@ -14006,7 +14043,7 @@ async function rendrePanneauIntegrer() {
   if (!_integrerModPromise) _integrerModPromise = import('./modules/integrate.js');
   const mod = await _integrerModPromise;
   return mod.rendrePanneauIntegrer({
-    $, api, t, toast, animerCopie, creerIconeProjet, nomDossier,
+    $, api, t, toast, animerCopie, creerIconeProjet, nomDossier, confirmerAction,
     JETON, instancePort, dernierMcp,
   });
 }
@@ -15008,7 +15045,7 @@ function majBarrePorteeReglages(cfg) {
           else toast((r.erreurs || [r.message]).join(' — '), true);
         });
         if (preset === 'unrestricted') {
-          confirmerAction(t('ui.settings.preset_unrestricted_confirm'), runPreset);
+          confirmerAction(t('ui.settings.preset_unrestricted_confirm'), runPreset, { always: true });
           return;
         }
         runPreset();
@@ -15077,6 +15114,10 @@ async function chargerConfig() {
     if (typeof p.notifOnAgentAsk === 'boolean') {
       notifAgentAsk = p.notifOnAgentAsk;
       localStorage.setItem('notif_agent_ask', notifAgentAsk ? '1' : '0');
+    }
+    if (typeof p.confirmDestructive === 'boolean') {
+      confirmDestructive = p.confirmDestructive;
+      localStorage.setItem('confirm_destructive', confirmDestructive ? '1' : '0');
     }
     if (typeof p.agentIdleAlertMin === 'number' && Number.isFinite(p.agentIdleAlertMin)) {
       agentIdleAlertMin = Math.max(0, Math.min(120, Math.round(p.agentIdleAlertMin)));
@@ -15381,26 +15422,28 @@ async function chargerConfig() {
       }
     });
     $('#studio-reset-panes')?.addEventListener('click', () => {
-      localStorage.removeItem('studio_arbre_w');
-      localStorage.removeItem('studio_fil_w');
-      localStorage.removeItem('studio_term_h');
-      const sh = $('#studio-shell');
-      if (sh) {
-        sh.style.removeProperty('--arbre-w');
-        sh.style.removeProperty('--fil-w');
-        sh.style.removeProperty('--term-h');
-      }
-      voirArbre = true; voirTerminal = true; voirFil = true;
-      carteFermeeManuellement = false;
-      syncToggleMinimap();
-      for (const st of multiStates.values()) st.panes = { tree: null, term: null, insp: null };
-      localStorage.setItem('studio_arbre', '1');
-      localStorage.setItem('studio_terminal', '1');
-      localStorage.setItem('studio_fil', '1');
-      majDispositionStudio();
-      sauverPrefs({ treeWidth: null, inspectorWidth: null, terminalHeight: null, showTree: true, showTerminal: true, showInspector: true });
-      if ($('#studio-menu-pop')) $('#studio-menu-pop').hidden = true;
-      $('#studio-menu-btn')?.setAttribute('aria-expanded', 'false');
+      confirmerAction(t('ui.confirm.reset_panes'), () => {
+        localStorage.removeItem('studio_arbre_w');
+        localStorage.removeItem('studio_fil_w');
+        localStorage.removeItem('studio_term_h');
+        const sh = $('#studio-shell');
+        if (sh) {
+          sh.style.removeProperty('--arbre-w');
+          sh.style.removeProperty('--fil-w');
+          sh.style.removeProperty('--term-h');
+        }
+        voirArbre = true; voirTerminal = true; voirFil = true;
+        carteFermeeManuellement = false;
+        syncToggleMinimap();
+        for (const st of multiStates.values()) st.panes = { tree: null, term: null, insp: null };
+        localStorage.setItem('studio_arbre', '1');
+        localStorage.setItem('studio_terminal', '1');
+        localStorage.setItem('studio_fil', '1');
+        majDispositionStudio();
+        sauverPrefs({ treeWidth: null, inspectorWidth: null, terminalHeight: null, showTree: true, showTerminal: true, showInspector: true });
+        if ($('#studio-menu-pop')) $('#studio-menu-pop').hidden = true;
+        $('#studio-menu-btn')?.setAttribute('aria-expanded', 'false');
+      });
     });
     $('#studio-vue-solo')?.addEventListener('click', () => basculerVueMulti(false));
     $('#studio-vue-multi')?.addEventListener('click', () => basculerVueMulti(true));
@@ -15422,7 +15465,7 @@ async function chargerConfig() {
         appliquerGeometrieMulti(true);
       });
     }
-    $('#studio-multi-reset')?.addEventListener('click', reinitialiserLayoutMulti);
+    $('#studio-multi-reset')?.addEventListener('click', () => confirmerAction(t('ui.confirm.reset_multi'), reinitialiserLayoutMulti));
     $('#studio-multi-actifs')?.addEventListener('click', () => {
       vueMultiActifsSeulement = !vueMultiActifsSeulement;
       localStorage.setItem('studio_multi_actifs', vueMultiActifsSeulement ? '1' : '0');
@@ -15500,6 +15543,14 @@ async function chargerConfig() {
     };
     $('#ed-notif-ask')?.addEventListener('change', onNotifAskChange);
     $('#set-notif-ask')?.addEventListener('change', onNotifAskChange);
+    const onConfirmDestructiveChange = ev => {
+      confirmDestructive = !!ev.currentTarget.checked;
+      localStorage.setItem('confirm_destructive', confirmDestructive ? '1' : '0');
+      appliquerPrefsUI();
+      sauverPrefs({ confirmDestructive });
+    };
+    $('#ed-confirm-destructive')?.addEventListener('change', onConfirmDestructiveChange);
+    $('#set-confirm-destructive')?.addEventListener('change', onConfirmDestructiveChange);
     $('#btn-test-notif')?.addEventListener('click', ev => {
       if (!notifsActives) {
         toast(t('ui.settings.notif_test_disabled'), true);
@@ -15647,8 +15698,17 @@ async function chargerConfig() {
     });
     $('#guide-datadir-apply')?.addEventListener('click', ev => appliquerDataDir(($('#guide-datadir-inp')?.value || '').trim(), false, true, ev.currentTarget));
     $('#datadir-browse')?.addEventListener('click', ev => parcourirVers(ev.currentTarget, $('#datadir-inp'), 'dossier'));
-    $('#datadir-apply')?.addEventListener('click', ev => appliquerDataDir(($('#datadir-inp')?.value || '').trim(), false, Boolean($('#datadir-migrate')?.checked), ev.currentTarget));
-    $('#datadir-reset')?.addEventListener('click', ev => appliquerDataDir('', true, Boolean($('#datadir-migrate')?.checked), ev.currentTarget));
+    $('#datadir-apply')?.addEventListener('click', ev => {
+      const btn = ev.currentTarget;
+      const target = ($('#datadir-inp')?.value || '').trim();
+      const mig = Boolean($('#datadir-migrate')?.checked);
+      confirmerAction(t('ui.confirm.datadir_apply', { path: target || '-' }), () => appliquerDataDir(target, false, mig, btn));
+    });
+    $('#datadir-reset')?.addEventListener('click', ev => {
+      const btn = ev.currentTarget;
+      const mig = Boolean($('#datadir-migrate')?.checked);
+      confirmerAction(t('ui.confirm.datadir_reset'), () => appliquerDataDir('', true, mig, btn));
+    });
     $('#datadir-open')?.addEventListener('click', () => api('data-dir', { open: true }).catch(() => {}));
     $('#btn-factory-reset-open')?.addEventListener('click', ouvrirModalFactoryReset);
     $('#fr-fermer')?.addEventListener('click', fermerModalFactoryReset);
@@ -15689,10 +15749,12 @@ async function chargerConfig() {
     $('#debug-level')?.addEventListener('change', () => chargerDebugUI());
     $('#debug-refresh')?.addEventListener('click', () => chargerDebugUI());
     $('#debug-open')?.addEventListener('click', () => api('debug', { action: 'open' }).catch(() => {}));
-    $('#debug-clear')?.addEventListener('click', async () => {
-      const r = await api('debug', { action: 'clear' }).catch(() => null);
-      if (r && r.status) peindreDebug(r.status);
-      toast(t('ui.debug.cleared'));
+    $('#debug-clear')?.addEventListener('click', () => {
+      confirmerAction(t('ui.confirm.clear_debug'), async () => {
+        const r = await api('debug', { action: 'clear' }).catch(() => null);
+        if (r && r.status) peindreDebug(r.status);
+        toast(t('ui.debug.cleared'));
+      });
     });
     $('#debug-copy')?.addEventListener('click', async ev => {
       await chargerDebugUI();
@@ -16144,24 +16206,32 @@ async function chargerConfig() {
       if (!fichierAffiche) return;
       const d = ideDrafts.get(fichierAffiche.chemin);
       if (!d) return;
-      d.text = d.baseText;
-      d.dirty = false;
-      d.conflict = false;
-      if ($('#ide-textarea')) $('#ide-textarea').value = d.baseText;
-      if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
-      rendreSurfaceIde(d.baseText, fichierAffiche.chemin);
-      majOngletsEditeur();
-      majBarreStatutIde();
+      confirmerAction(t('ui.confirm.ide_revert', { path: fichierAffiche.chemin }), () => {
+        d.text = d.baseText;
+        d.dirty = false;
+        d.conflict = false;
+        if ($('#ide-textarea')) $('#ide-textarea').value = d.baseText;
+        if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
+        rendreSurfaceIde(d.baseText, fichierAffiche.chemin);
+        majOngletsEditeur();
+        majBarreStatutIde();
+      });
     });
 
-    $('#ide-conflict-reload')?.addEventListener('click', async () => {
+    $('#ide-conflict-reload')?.addEventListener('click', () => {
       if (!fichierAffiche) return;
-      ideDrafts.delete(fichierAffiche.chemin);
-      if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
-      await syncIdePourFichier(fichierAffiche, false);
-      majOngletsEditeur();
+      const target = fichierAffiche;
+      confirmerAction(t('ui.confirm.ide_reload', { path: target.chemin }), async () => {
+        ideDrafts.delete(target.chemin);
+        if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
+        await syncIdePourFichier(target, false);
+        majOngletsEditeur();
+      });
     });
-    $('#ide-conflict-overwrite')?.addEventListener('click', () => sauverFichierIde(true));
+    $('#ide-conflict-overwrite')?.addEventListener('click', () => {
+      if (!fichierAffiche) return;
+      confirmerAction(t('ui.confirm.ide_overwrite', { path: fichierAffiche.chemin }), () => sauverFichierIde(true));
+    });
     $('#ide-conflict-close')?.addEventListener('click', () => {
       if ($('#ide-conflict-bar')) $('#ide-conflict-bar').hidden = true;
     });
@@ -16269,10 +16339,12 @@ async function chargerConfig() {
       ev.preventDefault();
       lancerCommandeIde($('#ide-term-input')?.value || '');
     });
-    $('#ide-term-stop')?.addEventListener('click', async () => {
+    $('#ide-term-stop')?.addEventListener('click', () => {
       if (!ideActiveJob) return;
-      const id = ideActiveJob.id;
-      await api('mcp-arreter', { id, port: instancePort }).catch(() => {});
+      const job = ideActiveJob;
+      confirmerAction(t('ui.confirm.stop_job', { cmd: job.command || job.id }), async () => {
+        await api('mcp-arreter', { id: job.id, port: instancePort }).catch(() => {});
+      });
     });
     $('#ide-term-input')?.addEventListener('keydown', ev => {
       if (ev.ctrlKey && (ev.key === 'c' || ev.key === 'C') && ideActiveJob) {
@@ -16527,10 +16599,11 @@ async function chargerConfig() {
       const btn = $('#ed-annuler');
       const id = Number(btn.dataset.changeId);
       if (!id) return;
-      avecChargement(btn, async () => {
+      const targetPath = (fichierAffiche && fichierAffiche.chemin) ? fichierAffiche.chemin : `#${id}`;
+      confirmerAction(t('ui.confirm.undo_file', { path: targetPath }), () => avecChargement(btn, async () => {
         const r = await api('mcp-annuler', { id, port: instancePort }).catch(e => ({ ok: false, message: e.message }));
         toast(r.message, !r.ok); await Promise.all([sonder(), sonderScene()]);
-      });
+      }));
     });
     $('#appels-tous')?.addEventListener('click', () => setFiltreAppels('all'));
     $('#appels-erreurs')?.addEventListener('click', () => setFiltreAppels('errors'));
@@ -16934,10 +17007,10 @@ async function chargerConfig() {
             ico: '↻',
             title: t('ui.palette.cmd_restart', { name }),
             sub: `/${p.slug}`,
-            run: async () => {
+            run: () => confirmerAction(t('ui.confirm.restart_project', { name }), async () => {
               const r = await api('action', { nom: 'redemarrer-permanente', id: p.id }).catch(e => ({ ok: false, message: e.message }));
               toast(r.message, !r.ok); await sonder();
-            }
+            })
           });
           items.push({
             group: t('ui.palette.grp_projects'),
@@ -16945,10 +17018,10 @@ async function chargerConfig() {
             ico: '⏹',
             title: t('ui.palette.cmd_stop', { name }),
             sub: `/${p.slug}`,
-            run: async () => {
+            run: () => confirmerAction(t('ui.confirm.stop_project', { name }), async () => {
               const r = await api('action', { nom: 'arreter-permanente', id: p.id }).catch(e => ({ ok: false, message: e.message }));
               toast(r.message, !r.ok); await sonder();
-            }
+            })
           });
         } else {
           items.push({

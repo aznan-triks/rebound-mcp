@@ -85,6 +85,7 @@ function parseMaxTurnsValue(raw,fallback){const v=String(raw==null?'':raw).trim(
 
 export async function rendrePanneauIntegrer(ctx) {
   const { $, api, t, toast, animerCopie, creerIconeProjet, nomDossier, JETON, instancePort, dernierMcp } = ctx;
+  const confirmAction = typeof ctx.confirmerAction === 'function' ? ctx.confirmerAction : (_msg, fn) => fn();
   const cont = $('#integrer-blocs');
   if (!cont) return;
   const renderSeq = ++_integrerRenderSeq;
@@ -463,12 +464,14 @@ export async function rendrePanneauIntegrer(ctx) {
     };
     const pOpt = mkAdvCb('ui.integrate.aistudio_persistent_label', false);
     const aaOpt = mkAdvCb('ui.integrate.aistudio_auto_approve_label', false);
+    const hbOpt = mkAdvCb('ui.integrate.aistudio_hide_banner_label', false);
     const asOpt = mkAdvCb('ui.integrate.aistudio_autosubmit_label', true);
     const autoMaxOpt = mkAdvCb('ui.integrate.aistudio_automax_label', true);
     const pCb = pOpt.cb;
     const aaCb = aaOpt.cb;
+    const hbCb = hbOpt.cb;
     const advRow2 = Object.assign(document.createElement('div'), { className: 'ais-adv-checks' });
-    advRow2.append(pOpt.lbl, aaOpt.lbl, asOpt.lbl, autoMaxOpt.lbl);
+    advRow2.append(pOpt.lbl, aaOpt.lbl, hbOpt.lbl, asOpt.lbl, autoMaxOpt.lbl);
     advDet.body.append(advRow1, advRow2);
 
     const swarmDet = makeDetailsCard(t('ui.integrate.ais_swarm_title'), false);
@@ -495,20 +498,22 @@ export async function rendrePanneauIntegrer(ctx) {
         toast(r && r.ok ? t('ui.integrate.aistudio_swarm_ok', { count: String((r.result && r.result.count) || tasks.length) }) : ((r && r.error) || 'Error'), !(r && r.ok));
       } finally { bSwarmGo.disabled = false; }
     });
-    bSwarmStop.addEventListener('click', async () => {
-      bSwarmStop.disabled = true;
-      try { const r = await api('action', { nom: 'aistudio-swarm-stop' }); if (r && r.status) paintStatus(r.status); toast(t('ui.integrate.aistudio_swarm_stopped')); }
-      finally { bSwarmStop.disabled = false; }
+    bSwarmStop.addEventListener('click', () => {
+      confirmAction(t('ui.confirm.aistudio_swarm_stop'), async () => {
+        bSwarmStop.disabled = true;
+        try { const r = await api('action', { nom: 'aistudio-swarm-stop' }); if (r && r.status) paintStatus(r.status); toast(t('ui.integrate.aistudio_swarm_stopped')); }
+        finally { bSwarmStop.disabled = false; }
+      });
     });
 
     const saveBridgePresets = async () => {
       try {
-        const r = await api('action', { nom: 'aistudio-prefs', bridgeSettings: { mode: currentMode || 'full_auto', maxConsecutiveTurns: Number(currentTurns), turnDelayMs: Number(delaySel.value), resultBudgetChars: Number(budgetSel.value), virtualCursor: !!vcOpt.cb.checked, autoSubmitSeed: !!asOpt.cb.checked, autoPilot: !!apOpt.cb.checked, autoMaxOutput: !!autoMaxOpt.cb.checked, autoRetryErrors: !!autoRetryOpt.cb.checked, autoWrapUpEnabled: !!autoWrapOpt.cb.checked } });
+        const r = await api('action', { nom: 'aistudio-prefs', bridgeSettings: { mode: currentMode || 'full_auto', maxConsecutiveTurns: Number(currentTurns), turnDelayMs: Number(delaySel.value), resultBudgetChars: Number(budgetSel.value), virtualCursor: !!vcOpt.cb.checked, autoSubmitSeed: !!asOpt.cb.checked, autoPilot: !!apOpt.cb.checked, autoMaxOutput: !!autoMaxOpt.cb.checked, autoRetryErrors: !!autoRetryOpt.cb.checked, autoWrapUpEnabled: !!autoWrapOpt.cb.checked, hideRemoteDebuggingBanner: !!hbCb.checked } });
         if (r && r.status) paintStatus(r.status);
         toast(t('ui.integrate.aistudio_presets_saved'));
       } catch { /* ignore */ }
     };
-    for (const el of [delaySel, budgetSel, vcOpt.cb, asOpt.cb, apOpt.cb, autoMaxOpt.cb, autoRetryOpt.cb, autoWrapOpt.cb]) el.addEventListener('change', saveBridgePresets);
+    for (const el of [delaySel, budgetSel, vcOpt.cb, asOpt.cb, apOpt.cb, autoMaxOpt.cb, autoRetryOpt.cb, autoWrapOpt.cb, hbCb]) el.addEventListener('change', saveBridgePresets);
 
     const inspectUrlForBrowser = (fam) => fam === 'brave' ? 'brave://inspect/#remote-debugging' : fam === 'edge' ? 'edge://inspect/#remote-debugging' : fam === 'vivaldi' ? 'vivaldi://inspect/#remote-debugging' : 'chrome://inspect/#remote-debugging';
     const normalizeBrowserFamily = (name) => {
@@ -570,7 +575,12 @@ export async function rendrePanneauIntegrer(ctx) {
         right.append(alLbl);
         if (row.connected) {
           const bDiscOne = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.aistudio_disconnect_one') });
-          bDiscOne.addEventListener('click', async () => { bDiscOne.disabled = true; try { const r = await api('action', { nom: 'aistudio-disconnect', browser: row.connKey || row.fam }); if (r && r.status) paintStatus(r.status); } finally { bDiscOne.disabled = false; } });
+          bDiscOne.addEventListener('click', () => {
+            confirmAction(t('ui.confirm.aistudio_disconnect', { target: row.name }), async () => {
+              bDiscOne.disabled = true;
+              try { const r = await api('action', { nom: 'aistudio-disconnect', browser: row.connKey || row.fam }); if (r && r.status) paintStatus(r.status); } finally { bDiscOne.disabled = false; }
+            });
+          });
           right.append(bDiscOne);
         } else if (row.ready) {
           const bConnOne = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.aistudio_connect_one') });
@@ -628,6 +638,7 @@ export async function rendrePanneauIntegrer(ctx) {
       if ([...bSel.options].some(o => o.value === wanted)) bSel.value = wanted;
       if (typeof st.persistent === 'boolean' && document.activeElement !== pCb) pCb.checked = st.persistent;
       if (typeof st.autoApproveCdpPrompt === 'boolean' && document.activeElement !== aaCb) aaCb.checked = st.autoApproveCdpPrompt;
+      if (typeof st.hideRemoteDebuggingBanner === 'boolean' && document.activeElement !== hbCb) hbCb.checked = st.hideRemoteDebuggingBanner;
       const bs = st.bridgeSettings;
       if (bs && typeof bs === 'object') {
         if (bs.mode) setModeUi(bs.mode);
@@ -640,6 +651,7 @@ export async function rendrePanneauIntegrer(ctx) {
         if (typeof bs.autoMaxOutput === 'boolean' && document.activeElement !== autoMaxOpt.cb) autoMaxOpt.cb.checked = bs.autoMaxOutput;
         if (typeof bs.autoRetryErrors === 'boolean' && document.activeElement !== autoRetryOpt.cb) autoRetryOpt.cb.checked = bs.autoRetryErrors;
         if (typeof bs.autoWrapUpEnabled === 'boolean' && document.activeElement !== autoWrapOpt.cb) autoWrapOpt.cb.checked = bs.autoWrapUpEnabled;
+        if (typeof bs.hideRemoteDebuggingBanner === 'boolean' && document.activeElement !== hbCb) hbCb.checked = bs.hideRemoteDebuggingBanner;
       }
     };
 
@@ -695,7 +707,9 @@ export async function rendrePanneauIntegrer(ctx) {
     };
     bAttach.addEventListener('click', () => runDirectAction('aistudio-connect'));
     bLaunch.addEventListener('click', () => runDirectAction('aistudio-launch'));
-    bDisc.addEventListener('click', () => runDirectAction('aistudio-disconnect'));
+    bDisc.addEventListener('click', () => {
+      confirmAction(t('ui.confirm.aistudio_disconnect', { target: bSel.value || 'all' }), () => runDirectAction('aistudio-disconnect'));
+    });
     refreshDirect();
 
     const extDet = makeDetailsCard(t('ui.integrate.aistudio_ext_title'), false);
@@ -982,16 +996,25 @@ export async function rendrePanneauIntegrer(ctx) {
     const bRevoke = Object.assign(document.createElement('button'), {
       type: 'button', className: 'mini-btn danger', textContent: t('ui.integrate.ro_revoke'), hidden: !snips.hasReadOnlyToken,
     });
-    bGen.addEventListener('click', async () => {
-      const r = await api('action', { nom: 'generer-jeton-lecture' }).catch(e => ({ ok: false, message: e.message }));
-      toast(r.message || 'OK', !r.ok);
-      if (r.ok) { snips.readOnlyToken = r.token; snips.hasReadOnlyToken = true; renderServersPane(); }
+    bGen.addEventListener('click', () => {
+      const execGen = async () => {
+        const r = await api('action', { nom: 'generer-jeton-lecture' }).catch(e => ({ ok: false, message: e.message }));
+        toast(r.message || 'OK', !r.ok);
+        if (r.ok) { snips.readOnlyToken = r.token; snips.hasReadOnlyToken = true; renderServersPane(); }
+      };
+      if (snips.hasReadOnlyToken) {
+        confirmAction(t('ui.confirm.ro_rotate'), execGen);
+        return;
+      }
+      execGen();
     });
     bCopyRo.addEventListener('click', () => copyText(snips.readOnlyToken || '', bCopyRo));
-    bRevoke.addEventListener('click', async () => {
-      const r = await api('action', { nom: 'revoquer-jeton-lecture' }).catch(e => ({ ok: false, message: e.message }));
-      toast(r.message || 'OK', !r.ok);
-      if (r.ok) { snips.readOnlyToken = ''; snips.hasReadOnlyToken = false; renderServersPane(); }
+    bRevoke.addEventListener('click', () => {
+      confirmAction(t('ui.confirm.ro_revoke'), async () => {
+        const r = await api('action', { nom: 'revoquer-jeton-lecture' }).catch(e => ({ ok: false, message: e.message }));
+        toast(r.message || 'OK', !r.ok);
+        if (r.ok) { snips.readOnlyToken = ''; snips.hasReadOnlyToken = false; renderServersPane(); }
+      });
     });
     roActs.append(bGen, bCopyRo, bRevoke);
     roRow.append(roTitle, roActs);

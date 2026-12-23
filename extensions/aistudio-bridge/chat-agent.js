@@ -721,6 +721,7 @@
     const pendingInfo = (ctx && ctx.pendingToolCalls) || null;
     const onApprove = (ctx && typeof ctx.onApprove === 'function') ? ctx.onApprove : null;
     const onReject = (ctx && typeof ctx.onReject === 'function') ? ctx.onReject : null;
+    const confirmDestructive = !(ctx && ctx.confirmDestructive === false);
 
     let userCollapsed = 0;
     let cardsRendered = 0;
@@ -934,6 +935,18 @@
               bRej.textContent = 'Reject';
               bRej.addEventListener('click', ev => {
                 ev.stopPropagation();
+                if (confirmDestructive && bRej.dataset.armed !== '1') {
+                  bRej.dataset.armed = '1';
+                  bRej.textContent = 'Confirm Reject?';
+                  setTimeout(() => {
+                    if (bRej.dataset.armed === '1') {
+                      delete bRej.dataset.armed;
+                      bRej.textContent = 'Reject';
+                    }
+                  }, 4000);
+                  return;
+                }
+                delete bRej.dataset.armed;
                 onReject(pendingInfo);
               });
               act.append(bRej);
@@ -950,6 +963,187 @@
     }
 
     return { userCollapsed, cardsRendered };
+  }
+
+  /**
+   * Detects whether the current chat thread already carries an armed rebound-mcp preamble
+   * or active tool-bridge exchange in the DOM.
+   */
+  function detectThreadArmedState(doc, adapter) {
+    const rootDoc = doc || (typeof document !== 'undefined' ? document : null);
+    if (!rootDoc || !adapter) return { armed: false, projects: [], source: 'none', userTurns: 0, modelTurns: 0 };
+    const users = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(rootDoc) : [];
+    const models = typeof adapter.findModelTurns === 'function' ? adapter.findModelTurns(rootDoc) : [];
+    for (const uEl of users) {
+      if (!uEl) continue;
+      const raw = (uEl.dataset && uEl.dataset.reboundRawText) || String(uEl.textContent || '');
+      const hasBadge = typeof uEl.querySelector === 'function' && Boolean(uEl.querySelector('.rebound-armed-wrap'));
+      if (raw.includes('<!-- REBOUND_MCP_START -->') || raw.includes(ARMED_MARKER_PREFIX) || hasBadge) {
+        const m = raw.match(/<!-- REBOUND_CHAT_ARMED:([^>]*) -->/);
+        let projects = m && m[1]
+          ? m[1].split(',').map(s => s.trim()).filter(Boolean)
+          : [];
+        if (!projects.length && hasBadge) {
+          const badgeEl = uEl.querySelector('.rebound-armed-wrap .rebound-collapse-pill');
+          const bt = badgeEl ? String(badgeEl.textContent || '') : '';
+          const parts = bt.split('\u00b7');
+          if (parts.length > 1) {
+            projects = parts[1].split(',').map(s => s.trim()).filter(s => s && s !== 'connected');
+          }
+        }
+        return {
+          armed: true,
+          projects,
+          source: hasBadge ? 'dom_badge' : 'dom_marker',
+          userTurns: users.length,
+          modelTurns: models.length,
+        };
+      }
+      if (raw.includes('<rebound_results')) {
+        return { armed: true, projects: [], source: 'protocol_seen', userTurns: users.length, modelTurns: models.length };
+      }
+    }
+    for (const mEl of models) {
+      if (!mEl) continue;
+      const raw = (mEl.dataset && mEl.dataset.reboundRawText)
+        || (typeof adapter.extractTurnText === 'function' ? adapter.extractTurnText(mEl) : String(mEl.textContent || ''));
+      if (raw.includes('<rebound_call')) {
+        return { armed: true, projects: [], source: 'protocol_seen', userTurns: users.length, modelTurns: models.length };
+      }
+    }
+    return { armed: false, projects: [], source: 'none', userTurns: users.length, modelTurns: models.length };
+  }
+
+  /**
+   * Computes a clear 3-part readiness summary separating Bridge/Extension,
+   * Connected Projects/Sync, and Current Thread Arming state.
+   */
+  function resolveBridgeReadiness(info) {
+    const o = info || {};
+    const hasCdp = Boolean(o.hasCdp);
+    const hasExtension = Boolean(o.hasExtension);
+    const extInvalidated = Boolean(o.extInvalidated);
+    const syncing = Boolean(o.syncing);
+    const lastSyncAt = Number(o.lastSyncAt || 0);
+    const lastSyncError = String(o.lastSyncError || '').trim();
+    const connectedCount = Number(o.connectedCount || 0);
+    const selectedCount = Number(o.selectedCount || 0);
+    const totalConfigured = Number(o.totalConfigured || 0);
+    const threadArmed = Boolean(o.threadArmed);
+    const armedProjects = Array.isArray(o.armedProjects) ? o.armedProjects.filter(Boolean) : [];
+    const autoArm = Boolean(o.autoArm);
+    const isBlankChat = Boolean(o.isBlankChat);
+
+    // 1. Bridge / Extension health
+    let extension;
+    if (extInvalidated) {
+      extension = {
+        level: 'err',
+        label: 'Reload tab',
+        detail: 'Extension was reloaded — refresh this page (F5) to reconnect',
+      };
+    } else if (hasCdp) {
+      extension = { level: 'ok', label: 'CDP live', detail: 'Direct host bridge active' };
+    } else if (hasExtension) {
+      extension = { level: 'ok', label: 'Ext OK', detail: 'Browser extension loaded' };
+    } else {
+      extension = { level: 'err', label: 'No bridge', detail: 'Install/enable extension or connect via rebound-mcp' };
+    }
+
+    // 2. Server / Projects connection & sync
+    let projects;
+    if (extInvalidated) {
+      projects = { level: 'err', label: 'Paused', detail: 'Waiting for page reload (F5)' };
+    } else if (syncing) {
+      projects = { level: 'syncing', label: 'Syncing...', detail: 'Checking connected rebound-mcp projects' };
+    } else if (lastSyncError && connectedCount === 0) {
+      projects = { level: 'err', label: 'Sync error', detail: lastSyncError };
+    } else if (connectedCount > 0 && selectedCount === 0) {
+      projects = {
+        level: 'warn',
+        label: `0/${connectedCount} sel`,
+        detail: 'Projects connected, none checked for this tab',
+      };
+    } else if (connectedCount > 0) {
+      projects = {
+        level: 'ok',
+        label: selectedCount === connectedCount ? `${connectedCount} ready` : `${selectedCount}/${connectedCount} sel`,
+        detail: lastSyncError ? `Connected (last sync warn: ${lastSyncError})` : 'Connected & ready for <rebound_call>',
+      };
+    } else if (lastSyncAt > 0 && totalConfigured > 0) {
+      projects = {
+        level: 'warn',
+        label: 'Offline',
+        detail: `${totalConfigured} saved project(s), none reachable right now`,
+      };
+    } else if (lastSyncAt > 0) {
+      projects = {
+        level: 'warn',
+        label: 'No project',
+        detail: 'Add or start a project in the rebound-mcp popup/app',
+      };
+    } else {
+      projects = {
+        level: 'idle',
+        label: 'Checking...',
+        detail: 'Initial project sync pending',
+      };
+    }
+
+    // 3. Current thread armed state
+    let thread;
+    if (threadArmed) {
+      thread = {
+        level: 'ok',
+        label: 'Armed',
+        detail: armedProjects.length
+          ? `Thread armed for ${armedProjects.join(', ')}`
+          : 'Thread contains rebound-mcp preamble / tool exchange',
+      };
+    } else if (autoArm && isBlankChat && !extInvalidated && (selectedCount > 0 || (lastSyncAt === 0 && (hasCdp || hasExtension)))) {
+      thread = {
+        level: 'warn',
+        label: 'Auto-arm',
+        detail: 'Will arm automatically on your 1st message',
+      };
+    } else {
+      thread = {
+        level: 'idle',
+        label: 'Unarmed',
+        detail: isBlankChat ? 'Click Arm Now or enable Auto-arm' : 'Existing chat without preamble — click Arm Now if needed',
+      };
+    }
+
+    // Overall badge + short pill chip
+    let overall = 'idle';
+    let pillChip = '';
+    if (extInvalidated) {
+      overall = 'err';
+      pillChip = 'Reload';
+    } else if (syncing) {
+      overall = 'syncing';
+      pillChip = 'Sync';
+    } else if (threadArmed) {
+      overall = 'ok';
+      pillChip = 'Armed';
+    } else if (lastSyncError && connectedCount === 0) {
+      overall = 'err';
+      pillChip = 'Sync err';
+    } else if (lastSyncAt > 0 && connectedCount === 0) {
+      overall = 'warn';
+      pillChip = 'No proj';
+    } else if (connectedCount > 0 && selectedCount === 0) {
+      overall = 'warn';
+      pillChip = '0 sel';
+    } else if (autoArm && isBlankChat && selectedCount > 0) {
+      overall = 'warn';
+      pillChip = 'Auto-arm';
+    } else if (connectedCount > 0) {
+      overall = 'ok';
+      pillChip = '';
+    }
+
+    return { extension, projects, thread, overall, pillChip };
   }
 
   return {
@@ -977,5 +1171,7 @@
     summarizeCallTarget,
     ensureDomStyles,
     enhanceChatDom,
+    detectThreadArmedState,
+    resolveBridgeReadiness,
   };
 });

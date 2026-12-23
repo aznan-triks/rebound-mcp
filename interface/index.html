@@ -380,6 +380,10 @@
                 <span data-t="ui.studio.notif_ask">Notify on Ask mode</span>
                 <input type="checkbox" class="interrupteur" id="ed-notif-ask" checked data-t-title="ui.studio.notif_ask_title" title="Send a desktop notification when an agent awaits your reply or approval (Ask mode)">
               </label>
+              <label class="pop-row pop-check">
+                <span data-t="ui.studio.confirm_destructive">Confirm actions</span>
+                <input type="checkbox" class="interrupteur" id="ed-confirm-destructive" checked data-t-title="ui.studio.confirm_destructive_title" title="Ask confirmation before undo, stop, reset, clear, revoke, or disconnect actions">
+              </label>
               <label class="pop-row">
                 <span data-t="ui.studio.idle_alert_label">Idle alert (min)</span>
                 <input type="number" id="ed-idle-alert-min" class="input-compact pop-num-input" min="0" max="120" step="1" value="5" data-t-title="ui.studio.idle_alert_title" title="Notify when an agent has been inactive for this many minutes (0 = disabled)">
@@ -1128,6 +1132,12 @@
             <input type="checkbox" class="interrupteur" id="set-reduced-motion">
             <span></span>
             <p class="aide doux" data-t="ui.settings.reduced_motion_desc">Limits interface transitions and softens Studio cursor animations.</p>
+          </div>
+          <div class="ligne ligne-toggle" id="row-set-confirm-destructive">
+            <label for="set-confirm-destructive" data-t="ui.settings.confirm_destructive_label">Confirm undo, stop &amp; reset actions</label>
+            <input type="checkbox" class="interrupteur" id="set-confirm-destructive" checked>
+            <span></span>
+            <p class="aide doux" data-t="ui.settings.confirm_destructive_help">Prevents misclicks by asking confirmation before undo, discard, overwrite, clear, stop, restart, revoke, reset, or disconnect actions. Critical security confirmations (leaving the project folder, unrestricted preset, factory reset) always remain active.</p>
           </div>
         </div>
 
