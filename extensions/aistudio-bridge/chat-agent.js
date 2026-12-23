@@ -143,7 +143,7 @@
       '<!-- REBOUND_MCP_START -->',
       `${ARMED_MARKER_PREFIX}${projNames.join(',')}${ARMED_MARKER_SUFFIX}`,
       `[rebound-mcp bridge active] Projects: ${projects.map(p => `${p.name}${p.folder ? ` (${p.folder})` : ''}`).join(' | ') || primaryName}`,
-      'Call local tools by emitting ONE <rebound_call> block with strict JSON inside a ```json fence, then STOP your reply immediately (never invent <rebound_results>):',
+      'IMPORTANT: rebound-mcp is a text bridge (NOT a native/internal function call). To run a local tool, WRITE ONE literal <rebound_call> block with strict JSON inside a ```json fence directly in your visible reply (never inside thoughts/reasoning, never via web search), then STOP immediately (never invent <rebound_results>):',
       '<rebound_call>',
       '```json',
       `{"project":"${primaryName}","tool":"batch_read","arguments":{"calls":[{"tool":"list_directory","arguments":{}},{"tool":"read_file","arguments":{"path":"AGENTS.md"}}]}}`,

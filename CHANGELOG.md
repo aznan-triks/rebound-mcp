@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.54.3] - 2026-12-23 — DeepSeek/Qwen Reasoning Anti-Confusion Bridge & Armed Auto-Continue Reminder
+
+### Fixed
+
+**Plain** :
+- **DeepSeek / Qwen reasoning models stop looping in their thoughts instead of emitting `<rebound_call>`**: the armed preamble now states explicitly that `rebound-mcp` is a literal text bridge (not an internal/native function call or web-search tool) and must be written directly in the visible reply.
+- **Auto-Continue reminders on armed chats**: when an armed DeepSeek/Qwen chat stops without emitting a tool call (e.g. promising to inspect files), Auto-Continue's follow-up now includes a compact reminder to output `<rebound_call>` literally in the visible reply.
+- **Preserves `<rebound_call>` if rendered as a DOM element**: `extractTurnText` now restores literal `<rebound_call>...</rebound_call>` tags if a chat Markdown renderer parses them as unknown HTML elements instead of escaped text.
+
+**Technical** :
+- `extensions/aistudio-bridge/chat-agent.js`: clarified `buildCompactPreamble()` with explicit non-native text-bridge wording (`NOT a native/internal function call`, `never inside thoughts/reasoning, never via web search`).
+- `extensions/aistudio-bridge/autocontinue.js`: bumped `AUTOCONTINUE_VERSION = '3.54.3'`, added `restoreDomReboundCallTags()` in turn extraction, and appended a compact `<rebound_call>` reminder in `buildContinuationPrompt()` when `config.toolBridgeArmed` is true (zero impact on native-MCP or unarmed tabs).
+- `test-aistudio-bridge.js`, `regressions.json`, `publish.json`, `rust/Cargo.toml`, `extensions/aistudio-bridge/manifest.json`: bumped to `3.54.3` and added `#95`.
+
 ## [3.54.2] - 2026-12-23 — Instant Auto-Continue STOP & DeepSeek/Qwen Code-Block JSON Parsing Fix
 
 ### Fixed

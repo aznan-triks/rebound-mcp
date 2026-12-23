@@ -5653,7 +5653,7 @@ function freePort() {
       ok(
         'v3.54.2 enforces opt-out anti-misclick confirmations on destructive actions while keeping Auto-Continue STOP and draft-pause brakes instant',
         AC94.DEFAULT_CONFIG.confirmDestructive === true &&
-          AC94.AUTOCONTINUE_VERSION === '3.54.2' &&
+          AC94.compareSemver(AC94.AUTOCONTINUE_VERSION, '3.54.2') >= 0 &&
           acSrc94.includes('function requestUiConfirm(') &&
           acSrc94.includes('data-rebound-ui-confirm') &&
           acSrc94.includes('data-rebound-confirm-toggle') &&
@@ -5709,6 +5709,40 @@ function freePort() {
           acSrc94.includes('.md-code-block-banner') &&
           acSrc94.includes('.qwen-markdown-code-header'),
         JSON.stringify({ dsJsonCall, dsTextCall, dsStillBad })
+      );
+      // #95: DeepSeek/Qwen anti-confusion preamble, armed auto-continue <rebound_call> reminder & DOM <rebound_call> restoration
+      const CA95 = require(path.join(EXT_DIR, 'chat-agent.js'));
+      const AC95 = require(path.join(EXT_DIR, 'autocontinue.js'));
+      const pre95 = CA95.buildCompactPreamble({
+        projects: [{ id: 'p1', name: 'demo-app', folder: '/tmp/demo-app', enabled: true, connected: true }],
+        toolsByProject: { p1: [{ name: 'batch_read', inputSchema: { properties: { calls: {} }, required: ['calls'] } }] },
+        instructionsByProject: {},
+      });
+      const armedPromptFr = AC95.buildContinuationPrompt(
+        { lastTurnText: 'Je vais inspecter le projet maintenant.' },
+        { promptPreset: 'general', toolBridgeArmed: true },
+        1
+      );
+      const unarmedPromptFr = AC95.buildContinuationPrompt(
+        { lastTurnText: 'Je vais inspecter le projet maintenant.' },
+        { promptPreset: 'general', toolBridgeArmed: false },
+        1
+      );
+      const armedPromptEn = AC95.buildContinuationPrompt(
+        { lastTurnText: 'I will inspect the project now.' },
+        { promptPreset: 'dev', toolBridgeArmed: true },
+        2
+      );
+      ok(
+        'v3.54.3 clarifies literal <rebound_call> text bridge in preamble, reminds armed auto-continue turns, and restores DOM <rebound_call> elements',
+        pre95.includes('NOT a native/internal function call') &&
+          pre95.includes('never inside thoughts/reasoning') &&
+          armedPromptFr.includes('<rebound_call>') &&
+          !unarmedPromptFr.includes('<rebound_call>') &&
+          armedPromptEn.includes('<rebound_call>') &&
+          AC95.isStaleAutoContinueText(armedPromptFr, '', '', []) &&
+          acSrc94.includes('function restoreDomReboundCallTags('),
+        JSON.stringify({ preHasWarn: pre95.includes('NOT a native/internal function call'), armedPromptFr, unarmedPromptFr })
       );
     }
   }
