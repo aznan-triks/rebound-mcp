@@ -757,7 +757,7 @@ fn sanitize_mcp_error_redacts_secret_tokens() {
 }
 
 #[test]
-fn classify_cdp_target_url_recognizes_aistudio_gemini_and_claude_web() {
+fn classify_cdp_target_url_recognizes_aistudio_gemini_claude_and_deepseek() {
     assert_eq!(
         classify_cdp_target_url("https://aistudio.google.com/prompts/new_chat"),
         Some(CdpTargetKind::AiStudio)
@@ -770,7 +770,20 @@ fn classify_cdp_target_url_recognizes_aistudio_gemini_and_claude_web() {
         classify_cdp_target_url("https://claude.ai/chat/abc-123"),
         Some(CdpTargetKind::ClaudeWeb)
     );
+    assert_eq!(
+        classify_cdp_target_url("https://chat.deepseek.com/a/chat/s/ds-123"),
+        Some(CdpTargetKind::DeepSeekWeb)
+    );
     assert_eq!(classify_cdp_target_url("https://example.com"), None);
+}
+
+#[test]
+fn deepseek_cdp_script_bundles_protocol_and_autocontinue() {
+    let script = build_cdp_deepseek_script();
+    assert!(script.contains("__reboundCdpSend"), "missing CDP RPC shim");
+    assert!(script.contains("ReboundProtocol"), "missing protocol.js for <rebound_call>");
+    assert!(script.contains("ReboundAutoContinue"), "missing autocontinue.js");
+    assert!(script.contains("registerAdapter('deepseek'"), "missing deepseek adapter");
 }
 
 #[tokio::test]

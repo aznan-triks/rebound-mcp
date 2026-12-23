@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.51.0';
+  const AUTOCONTINUE_VERSION = '3.52.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -308,7 +308,7 @@
       if (/^\/new$/i.test(p1) && /^\/chat\/[^/]+$/i.test(p2)) {
         return true;
       }
-      if ((!p1 || p1 === '/') && /^\/c\/[^/]+$/i.test(p2)) {
+      if ((!p1 || p1 === '/') && /^\/(?:c|a\/chat\/s)\/[^/]+$/i.test(p2)) {
         return true;
       }
       return false;
@@ -1855,7 +1855,7 @@
           const onlyTitle = String(onlySess.title || onlySess.autoFocus || '').trim();
           const normChatTitle = normalizeMatchToken(chatTitleRaw);
           const normOnlyTitle = normalizeMatchToken(onlyTitle);
-          const isGenericTabTitle = !normChatTitle || /^(?:gemini|google gemini|new chat|nouvelle discussion|claude|ai studio|google ai studio|chatgpt)$/.test(normChatTitle);
+          const isGenericTabTitle = !normChatTitle || /^(?:gemini|google gemini|new chat|nouvelle discussion|claude|ai studio|google ai studio|chatgpt|deepseek)$/.test(normChatTitle);
           const titleConflict = Boolean(
             normOnlyTitle.length >= 4 && (
               (normChatTitle.length >= 4 && titleMatchScore(chatTitleRaw, onlyTitle) === 0) ||
@@ -2383,7 +2383,7 @@
   }
 
   const INVISIBLE_EDITOR_CHARS_RE = /[\u200b-\u200f\u2028\u2029\u2060\ufeff\u034f\ufffc]/g;
-  const KNOWN_COMPOSER_PLACEHOLDER_RE = /^(?:ask\s+gemini(?:\s+[\w.+-]+){0,2}|ask\s+a\s+follow[- ]?up|ask\s+anything|demande(?:r|z)?\s+[a\u00e0]\s+gemini(?:\s+[\w.+-]+){0,2}|pose(?:r|z)?\s+une\s+question(?:\s+[a\u00e0]\s+gemini|\s+de\s+suivi)?|enter\s+a\s+prompt(?:\s+(?:here|for\s+gemini))?|saisissez\s+un\s+prompt(?:\s+ici)?|type\s+(?:a\s+message|something)(?:\s+here)?|message\s+claude|reply\s+to\s+claude|how\s+can\s+i\s+help\s+you\s+today|comment\s+puis-je\s+vous\s+aider(?:\s+aujourd['\u2019]hui)?)[.?!\u2026\s]*$/i;
+  const KNOWN_COMPOSER_PLACEHOLDER_RE = /^(?:ask\s+gemini(?:\s+[\w.+-]+){0,2}|ask\s+a\s+follow[- ]?up|ask\s+anything|demande(?:r|z)?\s+[a\u00e0]\s+gemini(?:\s+[\w.+-]+){0,2}|pose(?:r|z)?\s+une\s+question(?:\s+[a\u00e0]\s+gemini|\s+de\s+suivi)?|enter\s+a\s+prompt(?:\s+(?:here|for\s+gemini))?|saisissez\s+un\s+prompt(?:\s+ici)?|type\s+(?:a\s+message|something)(?:\s+here)?|message\s+claude|message\s+(?:[a\u00e0]\s+)?deepseek|reply\s+to\s+claude|how\s+can\s+i\s+help\s+you\s+today|comment\s+puis-je\s+vous\s+aider(?:\s+aujourd['\u2019]hui)?)[.?!\u2026\s]*$/i;
 
   function cleanEditorText(raw) {
     return String(raw || '').replace(INVISIBLE_EDITOR_CHARS_RE, '').replace(/\r\n/g, '\n').trim();
@@ -4783,6 +4783,353 @@
     },
   });
 
+  function detectDeepSeekWebSearchActive(doc) {
+    const root = doc || (typeof document !== 'undefined' ? document : null);
+    if (!root || typeof root.querySelectorAll !== 'function') return false;
+    const btns = [...root.querySelectorAll('button, [role="button"], [aria-pressed]')];
+    for (const b of btns) {
+      if (!b || (b.closest && b.closest('#rebound-autocontinue-host, .ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"], .ds-assistant-message, .ds-user-message'))) continue;
+      if (!isVisible(b)) continue;
+      const lbl = `${cleanButtonLabel(b)} ${(b.getAttribute && b.getAttribute('aria-label')) || ''} ${(b.getAttribute && b.getAttribute('title')) || ''}`.replace(/\s+/g, ' ').trim();
+      if (!/\b(?:search|web\s*search|recherche|rechercher)\b|\u8054\u7f51\u641c\u7d22/i.test(lbl)) continue;
+      const pressed = String((b.getAttribute && b.getAttribute('aria-pressed')) || '').toLowerCase();
+      const dataState = String((b.getAttribute && b.getAttribute('data-state')) || '').toLowerCase();
+      const ariaChecked = String((b.getAttribute && b.getAttribute('aria-checked')) || '').toLowerCase();
+      if (pressed === 'true' || ariaChecked === 'true' || dataState === 'on' || dataState === 'checked' || dataState === 'active') {
+        return true;
+      }
+      const cls = String(b.className || '');
+      if (/\b(?:selected|active|checked|is-active|ds-toggle-button--selected)\b/i.test(cls)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isDeepSeekControlExcluded(el) {
+    const lbl = `${cleanButtonLabel(el)} ${(el.getAttribute && el.getAttribute('aria-label')) || ''} ${(el.getAttribute && el.getAttribute('title')) || ''}`.replace(/\s+/g, ' ').trim();
+    if (/(?:deepthink|r1|raisonnement|\bsearch\b|web\s*search|recherch|attach|upload|joindre|dictat|micro|voice|speech|voix|stop|arr\u00eater|retry|r\u00e9essayer|\u6df1\u5ea6\u601d\u8003|\u8054\u7f51\u641c\u7d22|\u505c\u6b62)/i.test(lbl)) {
+      return true;
+    }
+    if (el.getAttribute && el.getAttribute('aria-pressed') !== null) return true;
+    return false;
+  }
+
+  registerAdapter('deepseek', {
+    label: 'DeepSeek',
+    supportsProjectSelector: true,
+    supportsToolBridge: true,
+    supportsQuotaMonitor: false,
+    matchesHost(host) {
+      return host === 'chat.deepseek.com' || host.endsWith('.chat.deepseek.com');
+    },
+    isLoginPage() {
+      const p = typeof location !== 'undefined' ? String(location.pathname || '').toLowerCase() : '';
+      return /\/(?:sign_in|login|register|forgot_password)\b/.test(p);
+    },
+    detectWebToolsActive(doc) {
+      return detectDeepSeekWebSearchActive(doc);
+    },
+    findStopButton(doc) {
+      const root = doc || document;
+      const selectors = [
+        'button[aria-label*="Stop" i]',
+        'button[aria-label*="Arr\u00eater" i]',
+        '[role="button"][aria-label*="Stop" i]',
+        '[role="button"][aria-label*="Arr\u00eater" i]',
+        'button[data-testid*="stop" i]',
+        '[role="button"][data-testid*="stop" i]',
+      ];
+      for (const sel of selectors) {
+        for (const btn of root.querySelectorAll(sel)) {
+          if (btn.closest && btn.closest('#rebound-autocontinue-host, .ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"]')) continue;
+          if (btn.disabled || (btn.getAttribute && btn.getAttribute('aria-disabled') === 'true') || !isVisible(btn)) continue;
+          const lbl = `${cleanButtonLabel(btn)} ${(btn.getAttribute && btn.getAttribute('aria-label')) || ''}`.toLowerCase();
+          if (/stop\s*sequence|s[e\u00e9]quence.*arr[e\u00ea]t/.test(lbl)) continue;
+          return btn;
+        }
+      }
+      for (const btn of root.querySelectorAll('button, [role="button"]')) {
+        if (btn.closest && btn.closest('#rebound-autocontinue-host, .ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"]')) continue;
+        if (btn.disabled || (btn.getAttribute && btn.getAttribute('aria-disabled') === 'true') || !isVisible(btn)) continue;
+        const lbl = cleanButtonLabel(btn);
+        if (/^(?:stop|stop generating|arr\u00eater|arr\u00eater la g\u00e9n\u00e9ration|\u505c\u6b62|\u505c\u6b62\u751f\u6210)$/i.test(lbl)) {
+          return btn;
+        }
+      }
+      return null;
+    },
+    isGenerating(doc) {
+      const root = doc || document;
+      if (this.findStopButton(root)) return true;
+      const streaming = root.querySelector('[data-is-streaming="true"], .ds-loading');
+      if (streaming && !(streaming.closest && streaming.closest('#rebound-autocontinue-host')) && isVisible(streaming)) return true;
+      return false;
+    },
+    findModelTurns(doc) {
+      const root = doc || document;
+      const raw = [...root.querySelectorAll(
+        '.ds-markdown, [data-message-author-role="assistant"], .ds-assistant-message'
+      )].filter(el => !(el.closest && el.closest('#rebound-autocontinue-host, .ds-think-content, .ds-thinking-content, [data-testid="think-content"]')));
+      return raw.filter(el => !raw.some(other => other !== el && other.contains && other.contains(el)));
+    },
+    findUserTurns(doc) {
+      const root = doc || document;
+      const direct = [...root.querySelectorAll(
+        '[data-message-author-role="user"], .ds-user-message'
+      )].filter(el => !(el.closest && el.closest('#rebound-autocontinue-host')));
+      if (direct.length) {
+        return direct.filter(el => !direct.some(other => other !== el && other.contains && other.contains(el)));
+      }
+      const fallback = [...root.querySelectorAll('.ds-message')].filter(el => {
+        if (el.closest && el.closest('#rebound-autocontinue-host')) return false;
+        return !(el.querySelector && el.querySelector('.ds-markdown, .ds-think-content, .ds-thinking-content'));
+      });
+      return fallback.filter(el => !fallback.some(other => other !== el && other.contains && other.contains(el)));
+    },
+    hasPendingUnansweredUserTurn(doc) {
+      const root = doc || document;
+      const users = this.findUserTurns(root);
+      if (!users.length) return false;
+      const lastUser = users[users.length - 1];
+      const models = this.findModelTurns(root);
+      if (!models.length) return true;
+      const lastModel = models[models.length - 1];
+      if (typeof lastUser.compareDocumentPosition === 'function') {
+        const pos = lastUser.compareDocumentPosition(lastModel);
+        if (pos & 2) return true;
+      }
+      return false;
+    },
+    extractTurnText(turnEl) {
+      if (!turnEl) return '';
+      try {
+        const clone = turnEl.cloneNode(true);
+        clone.querySelectorAll('.ds-think-content, .ds-thinking-content, [data-testid="think-content"], button, [role="toolbar"]').forEach(n => n.remove());
+        wrapDomCodeProtocolTags(clone);
+        return String(clone.textContent || '').replace(/\s+\n/g, '\n').trim();
+      } catch {
+        return String(turnEl.textContent || '').trim();
+      }
+    },
+    findAllowButton() {
+      return null;
+    },
+    findContinueButton(doc) {
+      const root = doc || document;
+      const btns = [...root.querySelectorAll('button, [role="button"]')].filter(
+        b => !(b.closest && b.closest('#rebound-autocontinue-host')) && isVisible(b) && !b.disabled && (!b.getAttribute || b.getAttribute('aria-disabled') !== 'true')
+      );
+      return btns.find(b => /^(?:continue|continuer|continue generating|continuer la g\u00e9n\u00e9ration|\u7ee7\u7eed\u751f\u6210)$/i.test(cleanButtonLabel(b))) || null;
+    },
+    findConfirmButton() {
+      return null;
+    },
+    findRetryButton(doc) {
+      const root = doc || document;
+      const btns = [...root.querySelectorAll('button, [role="button"]')].filter(
+        b => !(b.closest && b.closest('#rebound-autocontinue-host, .ds-markdown')) && isVisible(b) && !b.disabled && (!b.getAttribute || b.getAttribute('aria-disabled') !== 'true')
+      );
+      return btns.find(b => /^(?:retry|try again|regenerate|r\u00e9essayer|reg\u00e9n\u00e9rer|\u91cd\u8bd5)$/i.test(cleanButtonLabel(b))) || null;
+    },
+    detectErrorText(doc) {
+      const root = doc || document;
+      const els = root.querySelectorAll('[role="alert"], .ds-message-error, [data-testid*="error" i], [class*="error" i]');
+      for (const el of els) {
+        if (el.closest && el.closest('#rebound-autocontinue-host, .ds-markdown, [data-message-author-role="user"]')) continue;
+        if (!isVisible(el)) continue;
+        const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt && txt.length <= 260 && (isTransientErrorText(txt) || /server is busy|serveur.*occup[e\u00e9]|\u670d\u52a1\u5668\u7e41\u5fd9/i.test(txt))) {
+          return txt;
+        }
+      }
+      return '';
+    },
+    detectRateLimit(doc, nowMs) {
+      const root = doc || document;
+      const isInsideTurn = el => Boolean(
+        el && el.closest && el.closest('.ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"]')
+      );
+      for (const sel of ['[role="alert"]', '[role="status"]', '[class*="limit" i]', '[class*="banner" i]', '[class*="warning" i]']) {
+        for (const el of root.querySelectorAll(sel)) {
+          if (!el || (el.closest && el.closest('#rebound-autocontinue-host')) || isInsideTurn(el) || !isVisible(el)) continue;
+          const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!txt || txt.length > 320) continue;
+          const hit = parseRateLimitBanner(txt, nowMs);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    },
+    detectConversationTitle(doc) {
+      const root = doc || document;
+      return String((root && root.title) || '').replace(/\s*[-|\u00b7]\s*DeepSeek\s*$/i, '').trim();
+    },
+    detectConnectorHints() {
+      return '';
+    },
+    findComposer(doc) {
+      const root = doc || document;
+      const excluded = '#rebound-autocontinue-host, .ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"], [role="dialog"], [role="alertdialog"], nav, aside, header';
+      const selectors = [
+        'textarea[placeholder*="DeepSeek" i]',
+        'textarea[aria-label*="DeepSeek" i]',
+        'textarea#chat-input',
+        'textarea',
+        'div[contenteditable="true"][role="textbox"]',
+      ];
+      for (const sel of selectors) {
+        const matches = [...root.querySelectorAll(sel)].filter(e => !(e.closest && e.closest(excluded)) && isVisible(e));
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) {
+          matches.sort((a, b) => {
+            const ba = typeof a.getBoundingClientRect === 'function' ? Number((a.getBoundingClientRect() || {}).bottom || 0) : 0;
+            const bb = typeof b.getBoundingClientRect === 'function' ? Number((b.getBoundingClientRect() || {}).bottom || 0) : 0;
+            return bb - ba;
+          });
+          return matches[0];
+        }
+      }
+      return null;
+    },
+    getComposerSendState(doc) {
+      const root = doc || document;
+      if (this.isGenerating(root)) return 'unknown';
+      if (this.findSendButton(root)) return 'enabled';
+      const disabledSelectors = [
+        'button[aria-label*="Send" i][disabled]',
+        'button[aria-label*="Send" i][aria-disabled="true"]',
+        'button[aria-label*="Envoyer" i][disabled]',
+        'button[aria-label*="Envoyer" i][aria-disabled="true"]',
+        '[role="button"][aria-disabled="true"]',
+        'button[data-testid="send-button"][disabled]',
+        'button[data-testid="send-button"][aria-disabled="true"]',
+      ];
+      for (const sel of disabledSelectors) {
+        const btn = [...root.querySelectorAll(sel)].find(b => !(b.closest && b.closest('#rebound-autocontinue-host')) && isVisible(b) && !isDeepSeekControlExcluded(b));
+        if (btn) return 'disabled';
+      }
+      return 'unknown';
+    },
+    findComposerZone(doc) {
+      const root = doc || document;
+      const comp = this.findComposer(root);
+      if (!comp) return null;
+      const zone = comp.closest && comp.closest('form, [class*="chat-input" i], [class*="composer" i], [class*="input-wrapper" i]');
+      if (zone && !zone.querySelector('.ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"]')) return zone;
+      return (comp.parentElement && comp.parentElement.parentElement) || comp.parentElement || comp;
+    },
+    inspectComposerAttachment(doc) {
+      const root = doc || document;
+      const none = { attached: false, source: 'none', detail: '' };
+      const zone = this.findComposerZone(root);
+      if (!zone || typeof zone.querySelectorAll !== 'function') return none;
+      const ignore = el => !el || !isVisible(el) || Boolean(
+        el.closest && el.closest('#rebound-autocontinue-host, .ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"], nav, header, aside')
+      );
+      for (const sel of ['button[aria-label*="Remove" i]', 'button[aria-label*="Delete" i]', 'button[aria-label*="Supprimer" i]', 'button[aria-label*="Retirer" i]', '[class*="file-item" i] button', '[class*="attachment" i] button']) {
+        for (const n of [...zone.querySelectorAll(sel)]) {
+          if (ignore(n)) continue;
+          const lbl = String((n.getAttribute && n.getAttribute('aria-label')) || cleanButtonLabel(n) || 'Remove attachment').trim();
+          if (/\b(?:send|envoyer|attach|upload|add|ajouter|joindre|search|deepthink)\b/i.test(lbl)) continue;
+          return { attached: true, source: 'remove_button', detail: lbl.slice(0, 64) };
+        }
+      }
+      for (const sel of ['img[src^="blob:"]', 'img[src^="data:image/"]', '[class*="file-item" i]', '[class*="attachment-preview" i]']) {
+        for (const n of [...zone.querySelectorAll(sel)]) {
+          if (ignore(n)) continue;
+          if (n.tagName === 'IMG' && /^data:image\/svg\+xml/i.test(String((n.getAttribute && n.getAttribute('src')) || ''))) continue;
+          return { attached: true, source: 'preview_media', detail: 'staged attachment' };
+        }
+      }
+      return none;
+    },
+    hasComposerAttachment(doc) {
+      return Boolean(this.inspectComposerAttachment(doc).attached);
+    },
+    findSendButton(doc) {
+      const root = doc || document;
+      const isUsable = b => b && !(b.closest && b.closest('#rebound-autocontinue-host, .ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"]')) && isVisible(b) && !b.disabled && (!b.getAttribute || b.getAttribute('aria-disabled') !== 'true') && !isDeepSeekControlExcluded(b);
+      const selectors = [
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="Envoyer" i]',
+        '[role="button"][aria-label*="Send" i]',
+        '[role="button"][aria-label*="Envoyer" i]',
+        'button[data-testid="send-button"]',
+        'button[type="submit"]',
+      ];
+      for (const sel of selectors) {
+        const hit = [...root.querySelectorAll(sel)].find(isUsable);
+        if (hit) return hit;
+      }
+      const zone = this.findComposerZone(root);
+      if (zone && typeof zone.querySelectorAll === 'function') {
+        const cands = [...zone.querySelectorAll('button, [role="button"]')].filter(isUsable);
+        if (cands.length) {
+          cands.sort((a, b) => {
+            const ra = typeof a.getBoundingClientRect === 'function' ? Number((a.getBoundingClientRect() || {}).right || 0) : 0;
+            const rb = typeof b.getBoundingClientRect === 'function' ? Number((b.getBoundingClientRect() || {}).right || 0) : 0;
+            return rb - ra;
+          });
+          return cands[0];
+        }
+      }
+      return null;
+    },
+    async submitPrompt(doc, text, opts) {
+      const root = doc || document;
+      const composer = this.findComposer(root);
+      if (!composer) return { ok: false, reason: 'DeepSeek composer not found' };
+      const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
+      const allowStaleOnly = Boolean(opts && opts.allowStaleOnly);
+      const allowAttachments = Boolean(opts && opts.allowAttachments);
+      const lastSubmittedPrompt = String((opts && opts.lastSubmittedPrompt) || '');
+      const extraStaleList = Array.isArray(opts && opts.autoInjectedPrompts) ? opts.autoInjectedPrompts : [];
+      if (!allowAttachments && typeof this.hasComposerAttachment === 'function' && this.hasComposerAttachment(root)) {
+        return { ok: false, hasUserAttachment: true, reason: 'User attachment present in composer' };
+      }
+      const existing = getEditableText(composer);
+      if (existing && (!allowNonEmpty || (allowStaleOnly && !isStaleAutoContinueText(existing, text, lastSubmittedPrompt, extraStaleList)))) {
+        return { ok: false, hasUserDraft: true, reason: allowStaleOnly ? 'User draft present in composer' : 'Composer already has unsent text' };
+      }
+      if (typeof composer.focus === 'function') composer.focus();
+      if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+        let applied = false;
+        try {
+          const proto = composer.tagName === 'TEXTAREA'
+            ? (typeof HTMLTextAreaElement !== 'undefined' && HTMLTextAreaElement.prototype)
+            : (typeof HTMLInputElement !== 'undefined' && HTMLInputElement.prototype);
+          const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+          if (desc && typeof desc.set === 'function') {
+            desc.set.call(composer, text);
+            applied = true;
+          }
+        } catch { /* fallback below */ }
+        if (!applied) composer.value = text;
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+        composer.dispatchEvent(new Event('change', { bubbles: true }));
+      } else {
+        composer.textContent = text;
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      await bgSleep(120);
+      const actualNow = getEditableText(composer);
+      if (actualNow && normalizeForCompare(actualNow) !== normalizeForCompare(text)) {
+        return { ok: false, reason: 'Composer text mismatch before send (aborted to prevent duplicate)' };
+      }
+      const sendBtn = this.findSendButton(root);
+      if (sendBtn) {
+        sendBtn.click();
+        return { ok: true };
+      }
+      if (typeof KeyboardEvent === 'function') {
+        composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+        return { ok: true };
+      }
+      return { ok: false, reason: 'Send button not found' };
+    },
+  });
+
   function formatPillSummary(st) {
     const s = st || {};
     const max = normalizeTurnCap(s.maxConsecutive, DEFAULT_CONFIG.maxConsecutive);
@@ -4991,6 +5338,10 @@
       },
       claudeUsageWarning: null,
       quotaAlertLoggedKey: '',
+      toolBridgeMode: 'full_auto', // 'full_auto' | 'read_auto' | 'manual' (DeepSeek <rebound_call> bridge)
+      toolBridgeProjects: [],
+      toolBridgeSystemPrompt: '',
+      pendingToolCalls: null,
       profileKey: resolveProfileStorageKey({
         hostname: typeof location !== 'undefined' ? location.hostname : '',
         accountId: adapter && adapter.id === 'gemini' ? getGeminiAccountContext(typeof location !== 'undefined' ? location.pathname : '/').accountId : '',
@@ -5265,7 +5616,86 @@
     }
 
     const seenTurnKeys = new Set();
+    const seenToolTurnKeys = new Set();
     const notifiedAskTurnKeys = new Set();
+
+    async function sendToolBridgeMsg(msg) {
+      if (typeof window.__reboundCdpSend === 'function') {
+        return window.__reboundCdpSend(msg);
+      }
+      if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+        return new Promise(resolve => {
+          try {
+            chrome.runtime.sendMessage(msg, resp => resolve(resp || { ok: false, error: 'Empty extension reply' }));
+          } catch (err) {
+            resolve({ ok: false, error: String(err && err.message ? err.message : err) });
+          }
+        });
+      }
+      return { ok: false, error: 'No rebound-mcp transport available' };
+    }
+
+    async function refreshToolBridgeState() {
+      if (!adapter.supportsToolBridge || typeof window === 'undefined' || !window.ReboundProtocol) return null;
+      try {
+        const resp = await sendToolBridgeMsg({ type: 'GET_STATE', autoConnect: true });
+        if (resp && resp.ok && resp.state) {
+          state.toolBridgeProjects = Array.isArray(resp.state.projects) ? resp.state.projects : [];
+          state.toolBridgeSystemPrompt = String(resp.state.systemPrompt || '');
+          const srvMode = resp.state.settings && resp.state.settings.mode;
+          if (srvMode === 'full_auto' || srvMode === 'read_auto' || srvMode === 'manual') {
+            state.toolBridgeMode = srvMode;
+          }
+          render();
+          return resp.state;
+        }
+      } catch { /* ignore */ }
+      return null;
+    }
+
+    async function runToolBridgeCalls(calls, turnKey, lastTurn, rawText, webToolsActive, userApproved) {
+      const P = window.ReboundProtocol;
+      if (!P) return false;
+      state.pendingToolCalls = null;
+      state.status = 'allowing';
+      state.statusReason = `Running ${calls.length} MCP tool call(s)...`;
+      render();
+      const resp = await sendToolBridgeMsg({
+        type: 'EXECUTE_CALLS',
+        calls,
+        turnId: turnKey,
+        webToolsActive: Boolean(webToolsActive),
+        userApproved: Boolean(userApproved),
+      });
+      const formatted = (resp && resp.formatted)
+        ? String(resp.formatted)
+        : `<rebound_results>\n${JSON.stringify(resp || { ok: false, error: 'Tool bridge failed' })}\n</rebound_results>`;
+      seenToolTurnKeys.add(turnKey);
+      lastProcessedEl = lastTurn;
+      lastProcessedRaw = rawText;
+      recordAutoInjectedPrompt(formatted);
+      const sendRes = await adapter.submitPrompt(document, formatted, {
+        allowNonEmpty: true,
+        allowStaleOnly: true,
+        lastSubmittedPrompt: state.lastSubmittedPrompt,
+        autoInjectedPrompts: state.autoInjectedPrompts,
+      });
+      const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
+      if (sentOk) {
+        state.lastSubmittedPrompt = formatted;
+        state.consecutiveCount += 1;
+        state.lastActionAt = Date.now();
+        state.status = 'sent';
+        state.statusReason = `Returned ${calls.length} tool result(s)`;
+        addLog('continue', `Executed ${calls.length} <rebound_call> tool(s)`, true);
+      } else {
+        state.status = 'stopped';
+        state.statusReason = (sendRes && sendRes.reason) || 'Could not submit <rebound_results>';
+        addLog('stop', state.statusReason, false);
+      }
+      render();
+      return sentOk;
+    }
 
     function notifyAgentAskIfNeeded(reason, key, text) {
       const k = String(key || '').trim();
@@ -6296,6 +6726,12 @@
       actAfterSettleRunning = true;
       try {
       if (!guardConversationScope()) return;
+      if (typeof adapter.isLoginPage === 'function' && adapter.isLoginPage(document)) {
+        state.status = 'waiting';
+        state.statusReason = 'Sign in required';
+        render();
+        return;
+      }
       if (adapter.isGenerating(document)) {
         pendingSettleSig = '';
         state.status = 'generating';
@@ -6329,6 +6765,52 @@
       }
       pendingSettleSig = '';
       pendingSettleDueAt = 0;
+
+      // Tool-bridge execution for sites without native MCP connectors (e.g. DeepSeek <rebound_call>).
+      if (
+        adapter.supportsToolBridge &&
+        typeof window !== 'undefined' &&
+        window.ReboundProtocol &&
+        typeof window.ReboundProtocol.extractToolCalls === 'function' &&
+        cleanText &&
+        !seenToolTurnKeys.has(turnKey)
+      ) {
+        const P = window.ReboundProtocol;
+        const toolCalls = P.extractToolCalls(cleanText);
+        if (toolCalls.length > 0) {
+          const webToolsActive = Boolean(typeof adapter.detectWebToolsActive === 'function' && adapter.detectWebToolsActive(document));
+          const rawMode = state.toolBridgeMode || 'full_auto';
+          const effectiveMode = (webToolsActive && rawMode !== 'manual') ? 'read_auto' : rawMode;
+          const hasWrite = toolCalls.some(c => c.valid && typeof P.isWriteTool === 'function' && P.isWriteTool(c.tool));
+          if (effectiveMode === 'manual' || (effectiveMode === 'read_auto' && hasWrite)) {
+            state.pendingToolCalls = {
+              turnKey,
+              calls: toolCalls,
+              lastTurn,
+              rawText,
+              webToolsActive,
+              effectiveMode,
+            };
+            state.status = 'done';
+            state.statusReason = webToolsActive && rawMode !== 'read_auto'
+              ? 'MCP approval needed (web search active)'
+              : 'MCP approval needed: tool call';
+            state.drawerOpen = true;
+            addLog('ask', state.statusReason, true);
+            notifyAgentAskIfNeeded('approval', turnKey, `${toolCalls.length} tool call(s) awaiting approval`);
+            render();
+            return;
+          }
+          state.inFlight = true;
+          try {
+            await runToolBridgeCalls(toolCalls, turnKey, lastTurn, rawText, webToolsActive, false);
+          } finally {
+            state.inFlight = false;
+            render();
+          }
+          return;
+        }
+      }
 
       const groundTruth = await fetchGroundTruth(cleanText);
       if (!state.enabled || !guardConversationScope()) return;
@@ -7924,6 +8406,85 @@
         ctrl.append(strip);
       }
 
+      if (adapter.supportsToolBridge && typeof window !== 'undefined' && window.ReboundProtocol) {
+        const tbBox = document.createElement('div');
+        tbBox.className = 'card';
+        tbBox.setAttribute('data-rebound-toolbridge-box', '1');
+        tbBox.style.padding = '8px 10px';
+        tbBox.style.gap = '6px';
+        const tbHead = document.createElement('div');
+        tbHead.className = 'row';
+        const tbTitle = document.createElement('strong');
+        tbTitle.style.fontSize = '11.5px';
+        tbTitle.textContent = `${adapter.label || 'Web'} Tool Bridge (<rebound_call>)`;
+        const connCount = (state.toolBridgeProjects || []).filter(p => p.enabled && p.connected).length;
+        const tbMeta = document.createElement('span');
+        tbMeta.className = 'muted';
+        tbMeta.textContent = connCount ? `${connCount} project(s) connected` : 'Not connected';
+        tbHead.append(tbTitle, tbMeta);
+        tbBox.append(tbHead);
+        const tbModeSeg = document.createElement('div');
+        tbModeSeg.className = 'seg-modes';
+        for (const [mVal, mLbl] of [['full_auto', 'Full Auto'], ['read_auto', 'Read Auto'], ['manual', 'Manual']]) {
+          const mb = document.createElement('button');
+          mb.type = 'button';
+          mb.className = 'seg-mode-btn' + (state.toolBridgeMode === mVal ? ' active' : '');
+          mb.textContent = mLbl;
+          mb.addEventListener('click', ev => {
+            ev.stopPropagation();
+            state.toolBridgeMode = mVal;
+            render();
+          });
+          tbModeSeg.append(mb);
+        }
+        const tbActions = document.createElement('div');
+        tbActions.className = 'row';
+        const bInject = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm primary', textContent: 'Inject Prompt' });
+        bInject.addEventListener('click', async () => {
+          const stNow = await refreshToolBridgeState();
+          const sys = (stNow && stNow.systemPrompt) || state.toolBridgeSystemPrompt;
+          if (!sys) {
+            addLog('stop', 'No connected project prompt to inject', false);
+            return;
+          }
+          const res = await adapter.submitPrompt(document, sys, { allowNonEmpty: false });
+          addLog('info', res && res.ok ? 'Injected <rebound_call> instructions' : ((res && res.reason) || 'Inject failed'), Boolean(res && res.ok));
+        });
+        const bSyncTb = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Sync' });
+        bSyncTb.addEventListener('click', () => { refreshToolBridgeState().catch(() => {}); });
+        tbActions.append(tbModeSeg, bInject, bSyncTb);
+        tbBox.append(tbActions);
+        if (state.pendingToolCalls && Array.isArray(state.pendingToolCalls.calls)) {
+          const pInfo = state.pendingToolCalls;
+          const pRow = document.createElement('div');
+          pRow.className = 'row';
+          const pLbl = document.createElement('span');
+          pLbl.className = 'muted';
+          pLbl.textContent = `${pInfo.calls.length} pending call(s)${pInfo.webToolsActive ? ' (web search active)' : ''}`;
+          const bApprove = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm primary', textContent: 'Approve & Run' });
+          bApprove.addEventListener('click', async () => {
+            state.inFlight = true;
+            try {
+              await runToolBridgeCalls(pInfo.calls, pInfo.turnKey, pInfo.lastTurn, pInfo.rawText, pInfo.webToolsActive, true);
+            } finally {
+              state.inFlight = false;
+              render();
+            }
+          });
+          const bReject = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Reject' });
+          bReject.addEventListener('click', () => {
+            seenToolTurnKeys.add(pInfo.turnKey);
+            state.pendingToolCalls = null;
+            addLog('stop', 'Rejected pending tool call(s)', false);
+            render();
+          });
+          pRow.append(pLbl, bApprove, bReject);
+          tbBox.append(pRow);
+        }
+        ctrl.append(tbBox);
+      }
+
+      if (adapter.supportsQuotaMonitor !== false) {
       // Live Usage / Quota Monitor card (explicitly lists supported platforms: Gemini Web + Claude.ai)
       const usageBox = document.createElement('div');
       usageBox.className = 'card';
@@ -7974,6 +8535,7 @@
         usageBox.append(uLine);
       }
       ctrl.append(usageBox);
+      }
 
       const turnsBox = document.createElement('div');
       turnsBox.className = 'turns-box';
@@ -8402,6 +8964,9 @@
     consumePendingExternalConfig(null);
     render();
     fetchGroundTruth().then(gt => { if (gt) render(); });
+    if (adapter.supportsToolBridge) {
+      refreshToolBridgeState().catch(() => {});
+    }
     const onExternalConfigure = ev => {
       if (docRoot && docRoot.dataset && docRoot.dataset.reboundAcOwner && docRoot.dataset.reboundAcOwner !== instanceId) {
         return;
@@ -8596,6 +9161,7 @@
     buildContinuationPrompt,
     getEditableText,
     detectActiveVoiceDictation,
+    detectDeepSeekWebSearchActive,
     inspectComposerDraft,
     resolveQueuedDraftAction,
     isStaleAutoContinueText,

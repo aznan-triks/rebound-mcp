@@ -193,6 +193,7 @@ const GEMINI_HOST: &str = "gemini.google.com";
 const CLAUDE_HOST: &str = "claude.ai";
 const AISTUDIO_HOST: &str = "aistudio.google.com";
 const CHATGPT_HOST: &str = "chatgpt.com";
+const DEEPSEEK_HOST: &str = "chat.deepseek.com";
 
 #[derive(Debug, Clone, Default)]
 pub struct WebSessionContext {
@@ -209,6 +210,7 @@ pub enum WebSurfaceKind {
     ClaudeWeb,
     AiStudio,
     ChatGpt,
+    DeepSeek,
 }
 
 impl WebSurfaceKind {
@@ -218,6 +220,7 @@ impl WebSurfaceKind {
             Self::ClaudeWeb => "claude_web",
             Self::AiStudio => "ai_studio",
             Self::ChatGpt => "chatgpt",
+            Self::DeepSeek => "deepseek",
         }
     }
 
@@ -227,6 +230,7 @@ impl WebSurfaceKind {
             "claude" | "claude_web" | "claude-web" | "claude.ai" => Some(Self::ClaudeWeb),
             "aistudio" | "ai_studio" | "ai-studio" | "aistudio.google.com" => Some(Self::AiStudio),
             "chatgpt" | "chatgpt.com" | "openai" => Some(Self::ChatGpt),
+            "deepseek" | "deepseek_web" | "deepseek-web" | "chat.deepseek.com" => Some(Self::DeepSeek),
             _ => None,
         }
     }
@@ -244,6 +248,8 @@ impl WebSurfaceKind {
             Some(Self::ClaudeWeb)
         } else if low.contains("chatgpt") || low.contains("openai") {
             Some(Self::ChatGpt)
+        } else if low.contains("deepseek") {
+            Some(Self::DeepSeek)
         } else {
             None
         }
@@ -387,6 +393,8 @@ pub fn detect_surface_kind(url: &str) -> Option<WebSurfaceKind> {
         Some(WebSurfaceKind::ClaudeWeb)
     } else if low.contains(CHATGPT_HOST) {
         Some(WebSurfaceKind::ChatGpt)
+    } else if low.contains(DEEPSEEK_HOST) {
+        Some(WebSurfaceKind::DeepSeek)
     } else {
         None
     }
@@ -488,6 +496,7 @@ pub fn build_new_chat_url(
             base
         }
         WebSurfaceKind::ChatGpt => format!("{HTTPS_SCHEME}://{CHATGPT_HOST}/"),
+        WebSurfaceKind::DeepSeek => format!("{HTTPS_SCHEME}://{DEEPSEEK_HOST}/"),
     }
 }
 
@@ -999,6 +1008,9 @@ fn js_caller_probe_script(surface: WebSurfaceKind, project_needles: &[String]) -
   if (surface === 'claude_web' || surface === 'chatgpt') {{
     const sb = document.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i]');
     streaming = Boolean(sb && isStopBtn(sb));
+  }} else if (surface === 'deepseek') {{
+    const sb = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], [role="button"][aria-label*="Stop" i], [data-is-streaming="true"], .ds-loading');
+    streaming = Boolean(sb && isVisible(sb));
   }} else {{
     const sb = Array.from(document.querySelectorAll('button')).find(isStopBtn);
     streaming = Boolean(sb);
@@ -1016,6 +1028,9 @@ fn js_caller_probe_script(surface: WebSurfaceKind, project_needles: &[String]) -
     tailText = sampleTurns(turns);
   }} else if (surface === 'ai_studio') {{
     const turns = Array.from(document.querySelectorAll('ms-chat-turn'));
+    tailText = sampleTurns(turns);
+  }} else if (surface === 'deepseek') {{
+    const turns = Array.from(document.querySelectorAll('[data-message-author-role], .ds-message, .ds-markdown'));
     tailText = sampleTurns(turns);
   }} else {{
     const turns = Array.from(document.querySelectorAll('[data-message-author-role]'));
@@ -1225,6 +1240,24 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
       const t = norm(n.innerText);
       if (t) assistantTexts.push(t);
     }}
+  }} else if (surface === 'deepseek') {{
+    model = 'DeepSeek';
+    const dtBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => isVisible(b) && /deepthink|r1|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
+    if (dtBtn) {{
+      const pressed = (dtBtn.getAttribute('aria-pressed') || dtBtn.getAttribute('data-state') || '').toLowerCase();
+      const cls = String(dtBtn.className || '').toLowerCase();
+      const isOn = pressed === 'true' || pressed === 'on' || /selected|active/.test(cls);
+      effort = isOn ? 'DeepThink on' : 'DeepThink off';
+    }}
+    const stopBtn = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], [role="button"][aria-label*="Stop" i], [data-is-streaming="true"], .ds-loading');
+    streaming = Boolean(stopBtn && isVisible(stopBtn));
+    const nodes = Array.from(document.querySelectorAll('.ds-markdown, [data-message-author-role="assistant"]'));
+    for (const n of nodes) {{
+      const clone = n.cloneNode(true);
+      clone.querySelectorAll('.ds-think-content, .ds-thinking-content, [data-testid="think-content"], button').forEach(x => x.remove());
+      const t = norm(clone.innerText || clone.textContent);
+      if (t) assistantTexts.push(t);
+    }}
   }} else {{
     const modelBtn = firstVisible(['[data-testid="model-switcher-dropdown-button"]', 'button[aria-label*="Model" i]']);
     if (modelBtn) model = norm(modelBtn.innerText || modelBtn.getAttribute('aria-label'));
@@ -1336,6 +1369,8 @@ fn js_configure_tab_script(
         trigger = firstVisible(['[data-testid="model-selector-dropdown"]', 'button[aria-label*="model" i]']);
       }} else if (surface === 'ai_studio') {{
         trigger = firstVisible(['[data-test-id="model-selector"]', '.model-selector-card', 'button[aria-label*="model" i]']);
+      }} else if (surface === 'deepseek') {{
+        trigger = null;
       }} else {{
         trigger = firstVisible(['[data-testid="model-switcher-dropdown-button"]', 'button[aria-label*="Model" i]']);
       }}
@@ -1428,6 +1463,26 @@ fn js_configure_tab_script(
       actions.push(picked ? 'aistudio_thinking_selected:' + wantEffort : 'aistudio_thinking_unchanged');
     }} else {{
       actions.push('aistudio_thinking_control_not_found');
+    }}
+  }} else if (surface === 'deepseek') {{
+    const dtBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => isVisible(b) && /deepthink|r1|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
+    if (dtBtn) {{
+      const pressed = (dtBtn.getAttribute('aria-pressed') || dtBtn.getAttribute('data-state') || '').toLowerCase();
+      const cls = String(dtBtn.className || '').toLowerCase();
+      const isOn = pressed === 'true' || pressed === 'on' || /selected|active/.test(cls);
+      if (wantHigh && !isOn) {{
+        dtBtn.click();
+        await sleep(250);
+        actions.push('deepseek_deepthink_enabled');
+      }} else if (!wantHigh && isOn) {{
+        dtBtn.click();
+        await sleep(250);
+        actions.push('deepseek_deepthink_disabled');
+      }} else {{
+        actions.push('deepseek_deepthink_state:' + (isOn ? 'on' : 'off'));
+      }}
+    }} else {{
+      actions.push('deepseek_deepthink_control_not_found');
     }}
   }}
 
@@ -1534,7 +1589,7 @@ fn js_submit_composer_script(expected_prefix: &str) -> String {
   }}
   const isDictate = (b) => {{
     const label = norm((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
-    return /dictat|microphone|voice|speech|\bmicro\b|voix/.test(label) || b.getAttribute('aria-pressed') !== null;
+    return /dictat|microphone|voice|speech|\bmicro\b|voix|deepthink|\bsearch\b|recherch|attach|upload|joindre|\u6df1\u5ea6\u601d\u8003|\u8054\u7f51\u641c\u7d22/.test(label) || b.getAttribute('aria-pressed') !== null;
   }};
   const sendSelectors = [
     'button[aria-label*="Send" i]',
@@ -2754,9 +2809,13 @@ mod tests {
         let g_url = format!("{HTTPS_SCHEME}://{GEMINI_HOST}/u/3/app/abc123");
         let c_url = format!("{HTTPS_SCHEME}://{CLAUDE_HOST}/chat/1234");
         let a_url = format!("{HTTPS_SCHEME}://{AISTUDIO_HOST}/u/1/prompts/new_chat");
+        let d_url = format!("{HTTPS_SCHEME}://{DEEPSEEK_HOST}/a/chat/s/ds-123");
         assert_eq!(detect_surface_kind(&g_url), Some(WebSurfaceKind::GeminiWeb));
         assert_eq!(detect_surface_kind(&c_url), Some(WebSurfaceKind::ClaudeWeb));
         assert_eq!(detect_surface_kind(&a_url), Some(WebSurfaceKind::AiStudio));
+        assert_eq!(detect_surface_kind(&d_url), Some(WebSurfaceKind::DeepSeek));
+        assert_eq!(WebSurfaceKind::parse("deepseek"), Some(WebSurfaceKind::DeepSeek));
+        assert_eq!(WebSurfaceKind::from_client_name("DeepSeek Web"), Some(WebSurfaceKind::DeepSeek));
         assert_eq!(detect_surface_kind("example.com"), None);
 
         let acct = extract_google_account_prefix(&g_url);
@@ -2772,6 +2831,10 @@ mod tests {
         assert_eq!(
             build_new_chat_url(WebSurfaceKind::AiStudio, "/u/1", Some("gemini-4-pro")),
             format!("{HTTPS_SCHEME}://{AISTUDIO_HOST}/u/1/prompts/new_chat?model=gemini-4-pro")
+        );
+        assert_eq!(
+            build_new_chat_url(WebSurfaceKind::DeepSeek, "/u/1", None),
+            format!("{HTTPS_SCHEME}://{DEEPSEEK_HOST}/")
         );
     }
 
@@ -3349,5 +3412,11 @@ mod tests {
         assert!(probe_js.contains("turns.slice(0, 2).concat(turns.slice(-4))"));
         let inspect_js = js_inspect_tab_script(WebSurfaceKind::AiStudio, 500);
         assert!(inspect_js.contains("stop\\s*sequence"));
+        let ds_probe = js_caller_probe_script(WebSurfaceKind::DeepSeek, &["easy-mcp".into()]);
+        assert!(ds_probe.contains(".ds-markdown"));
+        let ds_inspect = js_inspect_tab_script(WebSurfaceKind::DeepSeek, 500);
+        assert!(ds_inspect.contains(".ds-think-content"));
+        let ds_cfg = js_configure_tab_script(WebSurfaceKind::DeepSeek, None, "high");
+        assert!(ds_cfg.contains("deepseek_deepthink_enabled"));
     }
 }

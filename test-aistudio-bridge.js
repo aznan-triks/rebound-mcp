@@ -5404,6 +5404,69 @@ function freePort() {
         })
       );
     }
+
+    // 91. v3.52.0 DeepSeek adapter + <rebound_call> bridge + web-search safety guard
+    {
+      const dsAdapter = AC.getAdapterForHost('chat.deepseek.com');
+      const manifest91 = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8'));
+      const bg91 = fs.readFileSync(path.join(EXT_DIR, 'background.js'), 'utf8');
+      const dsCs91 = (manifest91.content_scripts || []).find(cs => Array.isArray(cs.matches) && cs.matches.includes('https://chat.deepseek.com/*'));
+      const dsThinkTurn = {
+        cloneNode() {
+          return {
+            querySelectorAll(sel) {
+              if (sel.includes('.ds-think-content')) {
+                return [{ remove() { this._removed = true; } }];
+              }
+              return [];
+            },
+            textContent: 'Final answer without thinking',
+          };
+        },
+        textContent: 'Thinking... Final answer without thinking',
+      };
+      const mkDsSearchDoc = (pressed) => ({
+        querySelectorAll(sel) {
+          if (sel.includes('[aria-pressed]')) {
+            return [{
+              isConnected: true,
+              innerText: 'Search',
+              textContent: 'Search',
+              className: pressed ? 'selected' : '',
+              closest: () => null,
+              cloneNode: () => ({ textContent: 'Search', querySelectorAll: () => [] }),
+              getClientRects: () => [{ width: 80, height: 32 }],
+              getBoundingClientRect: () => ({ width: 80, height: 32 }),
+              getAttribute: (k) => (k === 'aria-pressed' ? (pressed ? 'true' : 'false') : ''),
+            }];
+          }
+          return [];
+        },
+      });
+      const searchOff91 = AC.detectDeepSeekWebSearchActive(mkDsSearchDoc(false));
+      const searchOn91 = AC.detectDeepSeekWebSearchActive(mkDsSearchDoc(true));
+      const dsTransition91 = AC.isNewChatUrlTransition('https://chat.deepseek.com/', 'https://chat.deepseek.com/a/chat/s/uuid-1234');
+      const dsSame91 = AC.isSameConversationUrl('https://chat.deepseek.com/', 'https://chat.deepseek.com/a/chat/s/uuid-1234');
+      const dsNonMatch91 = AC.isSameConversationUrl('https://chat.deepseek.com/a/chat/s/aaa', 'https://chat.deepseek.com/a/chat/s/bbb');
+      ok(
+        'v3.52.0 adds DeepSeek adapter, <rebound_call> tool bridge wiring, URL transition & web-search safety guard',
+        Boolean(dsAdapter) &&
+          dsAdapter.id === 'deepseek' &&
+          dsAdapter.supportsToolBridge === true &&
+          dsAdapter.supportsQuotaMonitor === false &&
+          Boolean(manifest91.host_permissions && manifest91.host_permissions.includes('https://chat.deepseek.com/*')) &&
+          Boolean(dsCs91 && dsCs91.js.includes('protocol.js') && dsCs91.js.includes('autocontinue.js')) &&
+          bg91.includes('https://chat.deepseek.com/*') &&
+          dsTransition91 === true &&
+          dsSame91 === true &&
+          dsNonMatch91 === false &&
+          dsAdapter.extractTurnText(dsThinkTurn) === 'Final answer without thinking' &&
+          dsAdapter.detectConversationTitle({ title: 'Test chat - DeepSeek' }) === 'Test chat' &&
+          searchOff91 === false &&
+          searchOn91 === true,
+        JSON.stringify({ hasAdapter: Boolean(dsAdapter), dsTransition91, dsSame91, dsNonMatch91, searchOff91, searchOn91, dsCs91 })
+      );
+    }
   }
 
   console.log(results.join('\n'));

@@ -925,13 +925,25 @@ async function reinjectSupportedTabs() {
     }
   } catch { /* ignore */ }
   try {
-    const gemTabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] });
+    const gemTabs = await chrome.tabs.query({ url: ['https://gemini.google.com/*', 'https://claude.ai/*'] });
     for (const tab of gemTabs) {
       if (!tab || typeof tab.id !== 'number') continue;
       try {
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           files: ['autocontinue.js'],
+        });
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+  try {
+    const dsTabs = await chrome.tabs.query({ url: ['https://chat.deepseek.com/*'] });
+    for (const tab of dsTabs) {
+      if (!tab || typeof tab.id !== 'number') continue;
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ['protocol.js', 'autocontinue.js'],
         });
       } catch { /* ignore */ }
     }
@@ -958,6 +970,7 @@ const AUTO_MULTI_DOWNLOAD_PATTERNS = [
   'https://aistudio.google.com/*',
   'https://gemini.google.com/*',
   'https://claude.ai/*',
+  'https://chat.deepseek.com/*',
   'https://chatgpt.com/*',
   'https://grok.com/*',
   'https://chat.mistral.ai/*',

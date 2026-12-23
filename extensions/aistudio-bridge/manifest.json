@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "rebound-mcp for AI Studio, Gemini Web & Claude",
-  "version": "3.51.0",
+  "name": "rebound-mcp for AI Studio, Gemini Web, Claude & DeepSeek",
+  "version": "3.52.0",
 
-  "description": "Connect Google AI Studio, Gemini Web, and Claude.ai to local rebound-mcp folders (Full Auto, Auto-Continue, live quota tracking).",
+  "description": "Connect Google AI Studio, Gemini Web, Claude.ai, and DeepSeek to local rebound-mcp folders (Full Auto, Auto-Continue, <rebound_call> bridge, live quota tracking).",
   "permissions": [
     "storage",
     "clipboardWrite",
@@ -18,13 +18,14 @@
     "https://*.trycloudflare.com/*",
     "https://aistudio.google.com/*",
     "https://gemini.google.com/*",
-    "https://claude.ai/*"
+    "https://claude.ai/*",
+    "https://chat.deepseek.com/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "rebound-mcp for AI Studio, Gemini Web & Claude",
+    "default_title": "rebound-mcp for AI Studio, Gemini Web, Claude & DeepSeek",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icon.png",
@@ -78,6 +79,16 @@
         "https://claude.ai/*"
       ],
       "js": [
+        "autocontinue.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://chat.deepseek.com/*"
+      ],
+      "js": [
+        "protocol.js",
         "autocontinue.js"
       ],
       "run_at": "document_idle"
