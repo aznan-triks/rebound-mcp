@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.54.2';
+  const AUTOCONTINUE_VERSION = '3.54.3';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -436,6 +436,19 @@
         code.replaceWith(wrapped);
       } else {
         code.textContent = wrapped;
+      }
+    }
+  }
+
+  function restoreDomReboundCallTags(rootEl) {
+    if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return;
+    for (const el of [...rootEl.querySelectorAll('rebound_call')]) {
+      const inner = String(el.textContent || '');
+      const wrapped = `\n<rebound_call>\n${inner}\n</rebound_call>\n`;
+      if (typeof el.replaceWith === 'function') {
+        el.replaceWith(wrapped);
+      } else {
+        el.textContent = wrapped;
       }
     }
   }
@@ -2027,14 +2040,21 @@
     }
     const stepHintFr = nextStep ? ` Prochaine \u00e9tape du plan : \u00ab ${nextStep} \u00bb.` : '';
     const stepHintEn = nextStep ? ` Next plan step: "${nextStep}".` : '';
+    const isToolBridgeArmed = Boolean(config && config.toolBridgeArmed);
+    const bridgeHintFr = isToolBridgeArmed
+      ? ' Pour ex\u00e9cuter un outil local, \u00e9cris directement le bloc litt\u00e9ral <rebound_call>```json ... ```</rebound_call> dans ta r\u00e9ponse visible (pas en outil interne ni dans les pens\u00e9es), puis arr\u00eate-toi.'
+      : '';
+    const bridgeHintEn = isToolBridgeArmed
+      ? ' To run a local tool, write the literal <rebound_call>```json ... ```</rebound_call> block directly in your visible reply (not as an internal tool call or inside thoughts), then stop immediately.'
+      : '';
     if (preset === 'dev') {
       return isFrench
-        ? `Continue (relance auto #${stepNum}) : termine les \u00e9tapes restantes en cours (tests, v\u00e9rification, commit/livraison si pr\u00e9vu) sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait.${stepHintFr} Si un processus externe est encore en cours, termine par [REBOUND_WAIT:30s] (ou dur\u00e9e adapt\u00e9e). D\u00e8s que la t\u00e2che est compl\u00e8tement termin\u00e9e, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).`
-        : `Continue (auto-continue #${stepNum}): complete the remaining steps in progress (tests, verification, commit/release if applicable) without repeating completed work.${stepHintEn} If an async process is still running, end with [REBOUND_WAIT:30s] (or appropriate duration). Once the task is fully finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).`;
+        ? `Continue (relance auto #${stepNum}) : termine les \u00e9tapes restantes en cours (tests, v\u00e9rification, commit/livraison si pr\u00e9vu) sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait.${stepHintFr}${bridgeHintFr} Si un processus externe est encore en cours, termine par [REBOUND_WAIT:30s] (ou dur\u00e9e adapt\u00e9e). D\u00e8s que la t\u00e2che est compl\u00e8tement termin\u00e9e, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).`
+        : `Continue (auto-continue #${stepNum}): complete the remaining steps in progress (tests, verification, commit/release if applicable) without repeating completed work.${stepHintEn}${bridgeHintEn} If an async process is still running, end with [REBOUND_WAIT:30s] (or appropriate duration). Once the task is fully finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).`;
     }
     return isFrench
-      ? `Continue (relance auto #${stepNum}) : poursuis exactement o\u00f9 tu t\u2019es arr\u00eat\u00e9 et termine les \u00e9tapes restantes sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait.${stepHintFr} Si une g\u00e9n\u00e9ration ou t\u00e2che est encore en cours, termine par [REBOUND_WAIT:30s]. D\u00e8s que tout est termin\u00e9, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).`
-      : `Continue (auto-continue #${stepNum}): pick up right where you left off and complete the remaining steps without repeating completed work.${stepHintEn} If a generation or async task is still running, end with [REBOUND_WAIT:30s]. Once everything is finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).`;
+      ? `Continue (relance auto #${stepNum}) : poursuis exactement o\u00f9 tu t\u2019es arr\u00eat\u00e9 et termine les \u00e9tapes restantes sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait.${stepHintFr}${bridgeHintFr} Si une g\u00e9n\u00e9ration ou t\u00e2che est encore en cours, termine par [REBOUND_WAIT:30s]. D\u00e8s que tout est termin\u00e9, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).`
+      : `Continue (auto-continue #${stepNum}): pick up right where you left off and complete the remaining steps without repeating completed work.${stepHintEn}${bridgeHintEn} If a generation or async task is still running, end with [REBOUND_WAIT:30s]. Once everything is finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).`;
   }
 
   function isSingleStaleAutoContinueChunk(chunk, basePrompt, lastSubmittedPrompt, extraStaleList) {
@@ -3504,7 +3524,8 @@
         const clone = turnEl.cloneNode(true);
         if (typeof clone.querySelectorAll === 'function') {
           clone.querySelectorAll(GEMINI_CHROME_STRIP).forEach(n => n.remove());
-          wrapDomCodeProtocolTags(clone);
+          restoreDomReboundCallTags(clone);
+        wrapDomCodeProtocolTags(clone);
           clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
         }
         const direct = (clone.textContent || '').trim();
@@ -4511,6 +4532,7 @@
       try {
         const clone = turnEl.cloneNode(true);
         clone.querySelectorAll('button, [role="toolbar"], [data-testid="action-bar"]').forEach(n => n.remove());
+        restoreDomReboundCallTags(clone);
         wrapDomCodeProtocolTags(clone);
         return String(clone.textContent || '').replace(/\s+\n/g, '\n').trim();
       } catch {
@@ -4922,6 +4944,7 @@
           const t = String(n.textContent || '');
           if (!t.includes('{') && !t.includes('<rebound_call')) n.remove();
         });
+        restoreDomReboundCallTags(clone);
         wrapDomCodeProtocolTags(clone);
         return String(clone.textContent || '').replace(/\s+\n/g, '\n').trim();
       } catch {
@@ -5281,6 +5304,7 @@
           const t = String(n.textContent || '');
           if (!t.includes('{') && !t.includes('<rebound_call')) n.remove();
         });
+        restoreDomReboundCallTags(clone);
         wrapDomCodeProtocolTags(clone);
         return String(clone.textContent || '').replace(/\s+\n/g, '\n').trim();
       } catch {
