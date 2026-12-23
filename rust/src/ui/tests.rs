@@ -450,3 +450,20 @@ fn agent_ask_notification_pref_is_configurable_and_preserved_by_filter() {
     let filtered_on = filter_ui_prefs(enabled);
     assert!(parse_notif_on_agent_ask(&filtered_on));
 }
+
+#[test]
+fn confirm_destructive_pref_defaults_on_and_is_preserved_by_filter() {
+    let empty = Map::new();
+    assert!(parse_confirm_destructive(&empty));
+
+    let mut off = Map::new();
+    off.insert("confirmDestructive".into(), json!(false));
+    let filtered_off = filter_ui_prefs(off);
+    assert!(filtered_off.contains_key("confirmDestructive"));
+    assert!(!parse_confirm_destructive(&filtered_off));
+
+    let mut on = Map::new();
+    on.insert("confirmDestructive".into(), json!(true));
+    let filtered_on = filter_ui_prefs(on);
+    assert!(parse_confirm_destructive(&filtered_on));
+}

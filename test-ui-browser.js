@@ -716,6 +716,14 @@ function killProc(p) {
       const resetShown = document.querySelector('#studio-multi-reset')?.hidden === false;
       document.querySelector('#studio-multi-reset')?.click();
       await wait(80);
+      const resetConfirmShown = document.querySelector('#bandeau-confirm')?.hidden === false;
+      document.querySelector('#btn-confirm-cancel')?.click();
+      await wait(60);
+      const resetKeptAfterCancel = document.querySelector('#studio-multi-reset')?.hidden === false && document.querySelector('[data-multi-cols="1"]')?.getAttribute('aria-pressed') === 'true';
+      document.querySelector('#studio-multi-reset')?.click();
+      await wait(80);
+      document.querySelector('#btn-confirm-ok')?.click();
+      await wait(80);
       const resetHiddenAfter = document.querySelector('#studio-multi-reset')?.hidden === true;
       const autoColRestored = document.querySelector('[data-multi-cols="auto"]')?.getAttribute('aria-pressed') === 'true';
 
@@ -723,7 +731,7 @@ function killProc(p) {
         activeOnPressed, activeOnTiles, activeOnHasBeta,
         emptyVisible, emptyCols, emptyNoScroll,
         activeOffPressed, activeOffTiles,
-        colsPressed, rowsPressed, col1Pressed, resetShown, resetHiddenAfter, autoColRestored
+        colsPressed, rowsPressed, col1Pressed, resetShown, resetConfirmShown, resetKeptAfterCancel, resetHiddenAfter, autoColRestored
       };
     })()`);
     ok(
@@ -740,6 +748,8 @@ function killProc(p) {
         multiToolbarRes.rowsPressed &&
         multiToolbarRes.col1Pressed &&
         multiToolbarRes.resetShown &&
+        multiToolbarRes.resetConfirmShown &&
+        multiToolbarRes.resetKeptAfterCancel &&
         multiToolbarRes.resetHiddenAfter &&
         multiToolbarRes.autoColRestored,
       JSON.stringify(multiToolbarRes)
@@ -1966,15 +1976,35 @@ function killProc(p) {
       const cols = list?.dataset.projCols;
       const pathCount = document.querySelectorAll('#liste-permanentes .instance-card-path').length;
       const groupCount = document.querySelectorAll('#liste-permanentes .perm-group-header').length;
-      // Reset rules & manual order cleanly
+      // Reset rules & manual order cleanly (anti-misclick confirmations enabled by default)
       document.querySelector('#btn-proj-regles')?.click();
       await wait(60);
       document.querySelector('#btn-proj-rules-reset')?.click();
+      await wait(80);
+      const rulesConfirmShown = document.querySelector('#bandeau-confirm')?.hidden === false;
+      document.querySelector('#btn-confirm-ok')?.click();
       await wait(60);
       document.querySelector('#btn-proj-order-reset')?.click();
+      await wait(80);
+      const orderConfirmShown = document.querySelector('#bandeau-confirm')?.hidden === false;
+      document.querySelector('#btn-confirm-ok')?.click();
       await wait(60);
+      // Opt-out check: disabling confirmDestructive runs reset directly without banner, then re-enable it
+      const cdCb = document.querySelector('#set-confirm-destructive');
+      let bypassWorked = false;
+      if (cdCb) {
+        cdCb.checked = false;
+        cdCb.dispatchEvent(new Event('change', { bubbles: true }));
+        await wait(60);
+        document.querySelector('#btn-proj-rules-reset')?.click();
+        await wait(60);
+        bypassWorked = document.querySelector('#bandeau-confirm')?.hidden === true;
+        cdCb.checked = true;
+        cdCb.dispatchEvent(new Event('change', { bubbles: true }));
+        await wait(60);
+      }
       const resetPathCount = document.querySelectorAll('#liste-permanentes .instance-card-path').length;
-      return { names, tri, vue, cols, pathCount, groupCount, resetPathCount };
+      return { names, tri, vue, cols, pathCount, groupCount, resetPathCount, rulesConfirmShown, orderConfirmShown, bypassWorked };
     })()`);
 
     const reloadPersistedOk =
@@ -1984,6 +2014,9 @@ function killProc(p) {
       projReloadRes.pathCount === 0 &&
       projReloadRes.groupCount === 2 &&
       projReloadRes.resetPathCount >= 3 &&
+      projReloadRes.rulesConfirmShown &&
+      projReloadRes.orderConfirmShown &&
+      projReloadRes.bypassWorked &&
       JSON.stringify(projReloadRes.names) === JSON.stringify(proj2bRes.expectedAfterReload);
 
     ok(

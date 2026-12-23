@@ -1115,15 +1115,36 @@ fn js_open_sibling_tab_script(new_url: &str, background_modifier: bool) -> Strin
     )
 }
 
-fn js_composer_ready_script() -> &'static str {
-    r#"(function() {
-  const isVisible = (el) => {
+pub fn surface_expected_host(surface: WebSurfaceKind) -> &'static str {
+    match surface {
+        WebSurfaceKind::GeminiWeb => GEMINI_HOST,
+        WebSurfaceKind::ClaudeWeb => CLAUDE_HOST,
+        WebSurfaceKind::AiStudio => AISTUDIO_HOST,
+        WebSurfaceKind::ChatGpt => CHATGPT_HOST,
+        WebSurfaceKind::DeepSeek => DEEPSEEK_HOST,
+        WebSurfaceKind::Qwen => QWEN_HOST,
+    }
+}
+
+fn js_composer_ready_script(surface: WebSurfaceKind) -> String {
+    let surf = surface.as_str();
+    let expected_host = surface_expected_host(surface);
+    format!(
+        r#"(function() {{
+  const surface = {surf:?};
+  const expectedHost = {expected_host:?};
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const isVisible = (el) => {{
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
     const cs = getComputedStyle(el);
     return cs.display !== 'none' && cs.visibility !== 'hidden';
-  };
+  }};
+  const excluded = '#rebound-autocontinue-host, nav, aside, [role="dialog"], [role="alertdialog"]';
+  const isExcluded = (el) => Boolean(el && el.closest && el.closest(excluded));
+  const href = String(location.href || '');
+  const urlMatched = href.toLowerCase().includes(expectedHost);
   const selectors = [
     'textarea.message-input-textarea',
     'div.ql-editor[contenteditable="true"]',
@@ -1134,14 +1155,46 @@ fn js_composer_ready_script() -> &'static str {
     'textarea[placeholder]',
     'textarea'
   ];
-  for (const sel of selectors) {
-    const el = document.querySelector(sel);
-    if (el && isVisible(el)) {
-      return { ready: true, selector: sel, readyState: document.readyState };
-    }
-  }
-  return { ready: false, readyState: document.readyState };
-})()"#
+  let composerEl = null;
+  let composerSel = '';
+  for (const sel of selectors) {{
+    const matches = Array.from(document.querySelectorAll(sel)).filter(el => isVisible(el) && !isExcluded(el));
+    if (matches.length) {{
+      matches.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+      composerEl = matches[0];
+      composerSel = sel;
+      break;
+    }}
+  }}
+  let controlsReady = false;
+  if (surface === 'gemini_web') {{
+    controlsReady = Boolean(Array.from(document.querySelectorAll('[data-test-id="bard-mode-menu-button"], button.gm-pill-btn, button[aria-label*="mode picker" i], button[aria-label*="model" i], .input-area-switch button')).find(el => isVisible(el) && !el.closest('#rebound-autocontinue-host')));
+  }} else if (surface === 'claude_web') {{
+    controlsReady = Boolean(Array.from(document.querySelectorAll('[data-testid="model-selector-dropdown"], button[aria-label*="model" i]')).find(el => isVisible(el) && !el.closest('#rebound-autocontinue-host')))
+      || Array.from(document.querySelectorAll('button')).some(b => isVisible(b) && !b.closest('#rebound-autocontinue-host') && /extended|thinking|effort/i.test(norm(b.innerText || b.getAttribute('aria-label'))));
+  }} else if (surface === 'ai_studio') {{
+    controlsReady = Boolean(Array.from(document.querySelectorAll('[data-test-id="model-selector"], .model-selector-card, button[aria-label*="model" i]')).find(el => isVisible(el) && !el.closest('#rebound-autocontinue-host')));
+  }} else if (surface === 'deepseek') {{
+    controlsReady = Array.from(document.querySelectorAll('button, [role="button"]')).some(b => isVisible(b) && !b.closest('#rebound-autocontinue-host') && /deepthink|r1|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
+  }} else if (surface === 'qwen') {{
+    controlsReady = Boolean(Array.from(document.querySelectorAll('[class*="model-selector"] button, button[aria-label*="model" i], [class*="model-selector"]')).find(el => isVisible(el) && !el.closest('#rebound-autocontinue-host')))
+      || Array.from(document.querySelectorAll('button, [role="button"]')).some(b => isVisible(b) && !b.closest('#rebound-autocontinue-host') && /\bthinking\b|think|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
+  }} else {{
+    controlsReady = Boolean(Array.from(document.querySelectorAll('[data-testid="model-switcher-dropdown-button"], button[aria-label*="Model" i]')).find(el => isVisible(el) && !el.closest('#rebound-autocontinue-host')));
+  }}
+  const composerReady = Boolean(composerEl);
+  const readyState = String(document.readyState || '');
+  return {{
+    ready: urlMatched && composerReady && readyState === 'complete',
+    urlMatched,
+    composerReady,
+    controlsReady,
+    selector: composerSel,
+    readyState,
+    url: href
+  }};
+}})()"#
+    )
 }
 
 fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
@@ -1372,6 +1425,7 @@ fn js_configure_tab_script(
   const wantEffort = {effort:?};
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const escapeRe = (s) => String(s || '').replace(/[.*+?^${{}}()|[\]\\]/g, '\\$&');
   const isVisible = (el) => {{
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
@@ -1379,78 +1433,202 @@ fn js_configure_tab_script(
     const cs = getComputedStyle(el);
     return cs.display !== 'none' && cs.visibility !== 'hidden';
   }};
+  const isOwnUi = (el) => Boolean(el && el.closest && el.closest('#rebound-autocontinue-host, #rebound-aistudio-host'));
+  const isNavLink = (el) => Boolean(el && el.closest && el.closest('nav, aside, a[href]'));
   const firstVisible = (selectors, excludeFn) => {{
     for (const sel of selectors) {{
       const els = Array.from(document.querySelectorAll(sel));
       for (const el of els) {{
-        if (!isVisible(el)) continue;
+        if (!isVisible(el) || isOwnUi(el)) continue;
         if (excludeFn && excludeFn(el)) continue;
         return el;
       }}
     }}
     return null;
   }};
+  const scoreOptionText = (label, needle) => {{
+    const l = norm(label).toLowerCase();
+    const q = norm(needle).toLowerCase();
+    if (!l || !q) return 0;
+    if (l === q) return 1000;
+    const wb = new RegExp('\\b' + escapeRe(q) + '\\b', 'i');
+    if (wb.test(l)) return 800 - Math.min(200, Math.abs(l.length - q.length));
+    if (l.startsWith(q)) return 600 - Math.min(200, l.length);
+    if (l.includes(q)) return 400 - Math.min(200, l.length);
+    return 0;
+  }};
+  const pickBestOption = (needle, triggerEl) => {{
+    const menuSelectors = [
+      '[role="menu"] [role="menuitem"]',
+      '[role="menu"] [role="menuitemradio"]',
+      '[role="listbox"] [role="option"]',
+      'mat-option',
+      '[data-radix-popper-content-wrapper] button',
+      '[data-radix-popper-content-wrapper] [role="menuitem"]',
+      '[class*="popover" i] [role="option"]',
+      '[class*="popover" i] button',
+      '[class*="dropdown" i] [role="option"]',
+      '[class*="dropdown" i] li',
+      '[class*="dropdown" i] button',
+      '[class*="menu" i] [role="option"]'
+    ];
+    const collectScored = (sels, skipNav) => {{
+      const seen = new Set();
+      const hits = [];
+      for (const sel of sels) {{
+        for (const el of Array.from(document.querySelectorAll(sel))) {{
+          if (seen.has(el) || el === triggerEl || !isVisible(el) || isOwnUi(el)) continue;
+          if (skipNav && isNavLink(el)) continue;
+          const lbl = norm(el.innerText || el.getAttribute('aria-label') || el.textContent);
+          const sc = scoreOptionText(lbl, needle);
+          if (sc > 0) {{
+            seen.add(el);
+            hits.push({{ el, lbl, sc }});
+          }}
+        }}
+      }}
+      hits.sort((a, b) => b.sc - a.sc || a.lbl.length - b.lbl.length);
+      return hits;
+    }};
+    let hits = collectScored(menuSelectors, false);
+    if (!hits.length) {{
+      hits = collectScored(['[role="menuitem"]', '[role="menuitemradio"]', '[role="option"]'], true);
+    }}
+    return hits.length ? hits[0] : null;
+  }};
+  const waitAndClickOption = async (needle, triggerEl, maxWaitMs) => {{
+    const deadline = Date.now() + (maxWaitMs || 2200);
+    while (Date.now() < deadline) {{
+      const hit = pickBestOption(needle, triggerEl);
+      if (hit) {{
+        hit.el.click();
+        await sleep(450);
+        return hit.lbl;
+      }}
+      await sleep(150);
+    }}
+    return '';
+  }};
+  const dismissMenu = () => {{
+    try {{
+      document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', code: 'Escape', bubbles: true }}));
+    }} catch (e) {{}}
+  }};
+  const getModelTrigger = () => {{
+    const isRefresh = (el) => /resync|refresh|reload/i.test(norm((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.className || '')));
+    if (surface === 'gemini_web') {{
+      return firstVisible(['[data-test-id="bard-mode-menu-button"]', 'button[aria-label*="mode picker" i]', 'button[aria-label*="model" i]', '.input-area-switch button'], isRefresh);
+    }} else if (surface === 'claude_web') {{
+      return firstVisible(['[data-testid="model-selector-dropdown"]', 'button[aria-label*="model" i]']);
+    }} else if (surface === 'ai_studio') {{
+      return firstVisible(['[data-test-id="model-selector"]', '.model-selector-card', 'button[aria-label*="model" i]']);
+    }} else if (surface === 'deepseek') {{
+      return null;
+    }} else if (surface === 'qwen') {{
+      return firstVisible(['[class*="model-selector"] button', 'button[aria-label*="model" i]', '[class*="model-selector"]']);
+    }}
+    return firstVisible(['[data-testid="model-switcher-dropdown-button"]', 'button[aria-label*="Model" i]']);
+  }};
+  const readTriggerLabel = (el) => el ? norm(el.innerText || el.getAttribute('aria-label') || el.textContent) : '';
   const actions = [];
-
-  async function clickMatchingOption(needle) {{
-    const q = needle.toLowerCase();
-    const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], mat-option, button, li'));
-    const hit = items.find(el => isVisible(el) && norm(el.innerText || el.getAttribute('aria-label')).toLowerCase().includes(q));
-    if (!hit) return false;
-    hit.click();
-    await sleep(250);
-    return true;
-  }}
+  let modelSelectorFound = false;
+  let modelOptionFound = false;
+  let modelApplied = !wantModel;
+  let modelVerified = !wantModel;
+  let observedModel = '';
 
   if (wantModel) {{
-    let handledDirect = false;
-    if (surface === 'gemini_web') {{
-      const pills = Array.from(document.querySelectorAll('button.gm-pill-btn')).filter(isVisible);
-      const pill = pills.find(p => norm((p.innerText || '') + ' ' + (p.getAttribute('title') || '')).toLowerCase().includes(wantModel.toLowerCase()));
-      if (pill) {{
-        pill.click();
-        await sleep(250);
-        actions.push('model_pill_clicked:' + norm(pill.innerText));
-        handledDirect = true;
-      }}
-    }}
-    if (!handledDirect) {{
-      const isRefresh = (el) => /resync|refresh|reload/i.test(norm((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.className || '')));
-      let trigger = null;
+    if (surface === 'deepseek') {{
+      modelSelectorFound = true;
+      modelOptionFound = true;
+      modelApplied = true;
+      modelVerified = true;
+      observedModel = 'DeepSeek';
+      actions.push('deepseek_no_model_dropdown');
+    }} else {{
+      let handledDirect = false;
       if (surface === 'gemini_web') {{
-        trigger = firstVisible(['[data-test-id="bard-mode-menu-button"]', 'button[aria-label*="mode picker" i]', 'button[aria-label*="model" i]', '.input-area-switch button'], isRefresh);
-      }} else if (surface === 'claude_web') {{
-        trigger = firstVisible(['[data-testid="model-selector-dropdown"]', 'button[aria-label*="model" i]']);
-      }} else if (surface === 'ai_studio') {{
-        trigger = firstVisible(['[data-test-id="model-selector"]', '.model-selector-card', 'button[aria-label*="model" i]']);
-      }} else if (surface === 'deepseek') {{
-        trigger = null;
-      }} else if (surface === 'qwen') {{
-        trigger = firstVisible(['[class*="model-selector"] button', 'button[aria-label*="model" i]', '[class*="model-selector"]']);
-      }} else {{
-        trigger = firstVisible(['[data-testid="model-switcher-dropdown-button"]', 'button[aria-label*="Model" i]']);
-      }}
-      if (trigger) {{
-        const cur = norm(trigger.innerText || trigger.getAttribute('aria-label'));
-        if (!cur.toLowerCase().includes(wantModel.toLowerCase())) {{
-          trigger.click();
-          await sleep(300);
-          const picked = await clickMatchingOption(wantModel);
-          actions.push(picked ? 'model_selected:' + wantModel : 'model_option_not_found:' + wantModel);
-        }} else {{
-          actions.push('model_already_active:' + cur);
+        const pills = Array.from(document.querySelectorAll('button.gm-pill-btn')).filter(el => isVisible(el) && !isOwnUi(el));
+        const scoredPills = pills
+          .map(p => ({{ el: p, lbl: norm((p.innerText || '') + ' ' + (p.getAttribute('title') || '')), sc: scoreOptionText(norm((p.innerText || '') + ' ' + (p.getAttribute('title') || '')), wantModel) }}))
+          .filter(x => x.sc > 0)
+          .sort((a, b) => b.sc - a.sc);
+        if (scoredPills.length) {{
+          const pill = scoredPills[0].el;
+          modelSelectorFound = true;
+          modelOptionFound = true;
+          const isAlready = pill.getAttribute('aria-pressed') === 'true' || /\bactive\b/.test(String(pill.className || ''));
+          if (!isAlready) {{
+            pill.click();
+            await sleep(400);
+            actions.push('model_pill_clicked:' + norm(pill.innerText));
+          }} else {{
+            actions.push('model_pill_already_active:' + norm(pill.innerText));
+          }}
+          observedModel = norm(pill.innerText);
+          modelApplied = true;
+          modelVerified = pill.getAttribute('aria-pressed') === 'true' || /\bactive\b/.test(String(pill.className || '')) || observedModel.toLowerCase().includes(wantModel.toLowerCase());
+          handledDirect = true;
         }}
-      }} else {{
-        actions.push('model_selector_not_found');
+      }}
+      if (!handledDirect) {{
+        const trigger = getModelTrigger();
+        if (trigger) {{
+          modelSelectorFound = true;
+          const cur = readTriggerLabel(trigger);
+          observedModel = cur;
+          if (scoreOptionText(cur, wantModel) > 0) {{
+            modelOptionFound = true;
+            modelApplied = true;
+            modelVerified = true;
+            actions.push('model_already_active:' + cur);
+          }} else {{
+            trigger.click();
+            const pickedLabel = await waitAndClickOption(wantModel, trigger, 2200);
+            if (pickedLabel) {{
+              modelOptionFound = true;
+              const afterTrigger = getModelTrigger() || trigger;
+              const afterLbl = readTriggerLabel(afterTrigger);
+              observedModel = afterLbl || pickedLabel;
+              const verifiedByTrigger = scoreOptionText(afterLbl, wantModel) > 0;
+              modelVerified = verifiedByTrigger;
+              modelApplied = true;
+              actions.push(verifiedByTrigger ? ('model_selected_verified:' + afterLbl) : ('model_selected:' + pickedLabel));
+            }} else {{
+              dismissMenu();
+              await sleep(150);
+              modelApplied = false;
+              modelVerified = false;
+              actions.push('model_option_not_found:' + wantModel);
+            }}
+          }}
+        }} else {{
+          modelApplied = false;
+          modelVerified = false;
+          actions.push('model_selector_not_found');
+        }}
       }}
     }}
+  }} else {{
+    const trigger = getModelTrigger();
+    if (trigger) observedModel = readTriggerLabel(trigger);
   }}
 
   const wantHigh = /^(high|max|xhigh)$/i.test(wantEffort);
   const wantMaxExact = /^(max|xhigh)$/i.test(wantEffort);
+  let effortControlFound = false;
+  let effortApplied = true;
+  let observedEffort = '';
+  const readToggleOn = (btn) => {{
+    const pressed = (btn.getAttribute('aria-pressed') || btn.getAttribute('data-state') || btn.getAttribute('aria-checked') || '').toLowerCase();
+    const cls = String(btn.className || '').toLowerCase();
+    return pressed === 'true' || pressed === 'on' || pressed === 'checked' || /\b(selected|active|is-active|checked)\b/.test(cls);
+  }};
+
   if (surface === 'gemini_web') {{
     const badge = firstVisible(['.gm-effort-badge']);
     if (badge) {{
+      effortControlFound = true;
       const matchesWant = (txt) => {{
         const low = norm(txt).toLowerCase();
         if (wantMaxExact) return /\b(max|xhigh)\b/.test(low);
@@ -1461,28 +1639,37 @@ fn js_configure_tab_script(
       }};
       let curEff = norm(badge.innerText || badge.getAttribute('aria-label'));
       if (matchesWant(curEff)) {{
+        observedEffort = curEff;
         actions.push('effort_already_active:' + curEff);
       }} else {{
         let matched = false;
         for (let step = 0; step < 6; step++) {{
           badge.click();
-          await sleep(200);
+          await sleep(280);
           curEff = norm(badge.innerText || badge.getAttribute('aria-label'));
           if (matchesWant(curEff)) {{
             matched = true;
             break;
           }}
         }}
+        observedEffort = curEff;
+        effortApplied = matched;
         actions.push(matched ? 'effort_cycled:' + curEff : 'effort_cycle_ended:' + curEff);
       }}
     }} else {{
       const sliderPill = firstVisible(['#gemini-effort-slider-pill', '[data-effort]']);
       if (sliderPill) {{
+        effortControlFound = true;
         const curEff = norm(sliderPill.getAttribute('data-effort') || sliderPill.innerText);
+        observedEffort = curEff;
         if (!curEff.toLowerCase().includes(wantEffort.toLowerCase())) {{
           sliderPill.click();
-          await sleep(250);
-          const picked = await clickMatchingOption(wantEffort) || (wantMaxExact && (await clickMatchingOption('xhigh') || await clickMatchingOption('max'))) || (wantHigh && await clickMatchingOption('high'));
+          const picked = await waitAndClickOption(wantEffort, sliderPill, 1500)
+            || (wantMaxExact && (await waitAndClickOption('xhigh', sliderPill, 600) || await waitAndClickOption('max', sliderPill, 600)))
+            || (wantHigh && await waitAndClickOption('high', sliderPill, 600));
+          if (!picked) dismissMenu();
+          effortApplied = Boolean(picked);
+          observedEffort = norm(sliderPill.getAttribute('data-effort') || sliderPill.innerText) || picked || curEff;
           actions.push(picked ? 'effort_selected:' + wantEffort : 'effort_control_seen:' + curEff);
         }} else {{
           actions.push('effort_already_active:' + curEff);
@@ -1492,77 +1679,106 @@ fn js_configure_tab_script(
       }}
     }}
   }} else if (surface === 'claude_web') {{
-    const extBtn = Array.from(document.querySelectorAll('button')).find(b => isVisible(b) && /extended|thinking|effort/i.test(norm(b.innerText || b.getAttribute('aria-label'))));
+    const extBtn = Array.from(document.querySelectorAll('button')).find(b => isVisible(b) && !isOwnUi(b) && /extended|thinking|effort/i.test(norm(b.innerText || b.getAttribute('aria-label'))));
     if (extBtn) {{
-      const pressed = (extBtn.getAttribute('aria-pressed') || extBtn.getAttribute('data-state') || '').toLowerCase();
-      const isOn = pressed === 'true' || pressed === 'on' || pressed === 'checked';
+      effortControlFound = true;
+      let isOn = readToggleOn(extBtn);
       if (wantHigh && !isOn) {{
         extBtn.click();
-        await sleep(250);
-        actions.push('claude_extended_thinking_enabled');
+        await sleep(350);
+        isOn = readToggleOn(extBtn);
+        effortApplied = isOn;
+        actions.push(isOn ? 'claude_extended_thinking_enabled' : 'claude_extended_thinking_toggle_unconfirmed');
       }} else if (!wantHigh && isOn) {{
         extBtn.click();
-        await sleep(250);
-        actions.push('claude_extended_thinking_disabled');
+        await sleep(350);
+        isOn = readToggleOn(extBtn);
+        effortApplied = !isOn;
+        actions.push(!isOn ? 'claude_extended_thinking_disabled' : 'claude_extended_thinking_disable_unconfirmed');
       }} else {{
-        actions.push('claude_thinking_state:' + (isOn ? 'on' : pressed || 'off'));
+        actions.push('claude_thinking_state:' + (isOn ? 'on' : 'off'));
       }}
+      observedEffort = isOn ? 'Extended thinking on' : 'Extended thinking off';
     }} else {{
       actions.push('claude_effort_control_not_found');
     }}
   }} else if (surface === 'ai_studio') {{
     const thinkSel = firstVisible(['[data-test-id="thinking-level-select"]', '[aria-label*="thinking" i]']);
     if (thinkSel) {{
+      effortControlFound = true;
       thinkSel.click();
-      await sleep(250);
-      const picked = await clickMatchingOption(wantEffort) || (wantMaxExact && (await clickMatchingOption('xhigh') || await clickMatchingOption('max'))) || (wantHigh && await clickMatchingOption('high'));
+      const picked = await waitAndClickOption(wantEffort, thinkSel, 1600)
+        || (wantMaxExact && (await waitAndClickOption('xhigh', thinkSel, 600) || await waitAndClickOption('max', thinkSel, 600)))
+        || (wantHigh && await waitAndClickOption('high', thinkSel, 600));
+      if (!picked) dismissMenu();
+      effortApplied = Boolean(picked);
+      observedEffort = norm(thinkSel.innerText || thinkSel.value || thinkSel.getAttribute('aria-label')) || picked;
       actions.push(picked ? 'aistudio_thinking_selected:' + wantEffort : 'aistudio_thinking_unchanged');
     }} else {{
       actions.push('aistudio_thinking_control_not_found');
     }}
   }} else if (surface === 'deepseek') {{
-    const dtBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => isVisible(b) && /deepthink|r1|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
+    const dtBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => isVisible(b) && !isOwnUi(b) && /deepthink|r1|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
     if (dtBtn) {{
-      const pressed = (dtBtn.getAttribute('aria-pressed') || dtBtn.getAttribute('data-state') || '').toLowerCase();
-      const cls = String(dtBtn.className || '').toLowerCase();
-      const isOn = pressed === 'true' || pressed === 'on' || /selected|active/.test(cls);
+      effortControlFound = true;
+      let isOn = readToggleOn(dtBtn);
       if (wantHigh && !isOn) {{
         dtBtn.click();
-        await sleep(250);
+        await sleep(350);
+        isOn = readToggleOn(dtBtn);
+        effortApplied = isOn;
         actions.push('deepseek_deepthink_enabled');
       }} else if (!wantHigh && isOn) {{
         dtBtn.click();
-        await sleep(250);
+        await sleep(350);
+        isOn = readToggleOn(dtBtn);
+        effortApplied = !isOn;
         actions.push('deepseek_deepthink_disabled');
       }} else {{
         actions.push('deepseek_deepthink_state:' + (isOn ? 'on' : 'off'));
       }}
+      observedEffort = isOn ? 'DeepThink on' : 'DeepThink off';
     }} else {{
       actions.push('deepseek_deepthink_control_not_found');
     }}
   }} else if (surface === 'qwen') {{
-    const qtBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => isVisible(b) && /\bthinking\b|think|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
+    const qtBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => isVisible(b) && !isOwnUi(b) && /\bthinking\b|think|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
     if (qtBtn) {{
-      const pressed = (qtBtn.getAttribute('aria-pressed') || qtBtn.getAttribute('data-state') || '').toLowerCase();
-      const cls = String(qtBtn.className || '').toLowerCase();
-      const isOn = pressed === 'true' || pressed === 'on' || /selected|active/.test(cls);
+      effortControlFound = true;
+      let isOn = readToggleOn(qtBtn);
       if (wantHigh && !isOn) {{
         qtBtn.click();
-        await sleep(250);
+        await sleep(350);
+        isOn = readToggleOn(qtBtn);
+        effortApplied = isOn;
         actions.push('qwen_thinking_enabled');
       }} else if (!wantHigh && isOn) {{
         qtBtn.click();
-        await sleep(250);
+        await sleep(350);
+        isOn = readToggleOn(qtBtn);
+        effortApplied = !isOn;
         actions.push('qwen_thinking_disabled');
       }} else {{
         actions.push('qwen_thinking_state:' + (isOn ? 'on' : 'off'));
       }}
+      observedEffort = isOn ? 'Thinking on' : 'Thinking off';
     }} else {{
       actions.push('qwen_thinking_control_not_found');
     }}
   }}
 
-  return {{ ok: true, actions }};
+  return {{
+    ok: modelApplied && effortApplied,
+    modelSelectorFound,
+    modelOptionFound,
+    modelApplied,
+    modelVerified,
+    observedModel,
+    effortControlFound,
+    effortApplied,
+    observedEffort,
+    actions
+  }};
 }})()"#
     )
 }
@@ -1613,6 +1829,7 @@ fn js_focus_composer_script() -> &'static str {
     const cs = getComputedStyle(el);
     return cs.display !== 'none' && cs.visibility !== 'hidden';
   };
+  const excluded = '#rebound-autocontinue-host, nav, aside, [role="dialog"], [role="alertdialog"]';
   const selectors = [
     'textarea.message-input-textarea',
     'div.ql-editor[contenteditable="true"]',
@@ -1624,10 +1841,11 @@ fn js_focus_composer_script() -> &'static str {
     'textarea'
   ];
   for (const sel of selectors) {
-    const el = document.querySelector(sel);
-    if (el && isVisible(el)) {
-      el.focus();
-      return { ok: true, selector: sel, tag: el.tagName };
+    const matches = Array.from(document.querySelectorAll(sel)).filter(el => isVisible(el) && !(el.closest && el.closest(excluded)));
+    if (matches.length) {
+      matches.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+      matches[0].focus();
+      return { ok: true, selector: sel, tag: matches[0].tagName };
     }
   }
   return { ok: false, error: 'Composer input not found or not visible' };
@@ -1647,7 +1865,9 @@ fn js_submit_composer_script(expected_prefix: &str) -> String {
     const cs = getComputedStyle(el);
     return cs.display !== 'none' && cs.visibility !== 'hidden';
   }};
+  const excluded = '#rebound-autocontinue-host, nav, aside, [role="dialog"], [role="alertdialog"]';
   const composerSelectors = [
+    'textarea.message-input-textarea',
     'div.ql-editor[contenteditable="true"]',
     '[data-lexical-editor="true"][contenteditable="true"]',
     'div.ProseMirror[contenteditable="true"]',
@@ -1656,15 +1876,23 @@ fn js_submit_composer_script(expected_prefix: &str) -> String {
   ];
   let composer = null;
   for (const sel of composerSelectors) {{
-    const el = document.querySelector(sel);
-    if (el && isVisible(el)) {{ composer = el; break; }}
+    const matches = Array.from(document.querySelectorAll(sel)).filter(el => isVisible(el) && !(el.closest && el.closest(excluded)));
+    if (matches.length) {{
+      matches.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+      composer = matches[0];
+      break;
+    }}
   }}
-  const curText = composer ? norm(composer.value !== undefined ? composer.value : composer.innerText) : '';
+  if (!composer) {{
+    return {{ ok: false, status: 'composer_missing', textConfirmed: false, reason: 'Composer not found before submit' }};
+  }}
+  const curText = norm(composer.value !== undefined ? composer.value : composer.innerText);
   const textConfirmed = expected ? curText.includes(norm(expected).slice(0, 24)) : curText.length > 0;
   if (!textConfirmed) {{
-    return {{ ok: false, textConfirmed: false, reason: 'Prompt text not confirmed in composer before submit' }};
+    return {{ ok: false, status: 'text_mismatch', textConfirmed: false, reason: 'Prompt text not confirmed in composer before submit' }};
   }}
-  const isDictate = (b) => {{
+  const isExcludedControl = (b) => {{
+    if (b.closest && b.closest(excluded)) return true;
     const label = norm((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
     return /dictat|microphone|voice|speech|\bmicro\b|voix|deepthink|\bsearch\b|recherch|attach|upload|joindre|\u6df1\u5ea6\u601d\u8003|\u8054\u7f51\u641c\u7d22/.test(label) || b.getAttribute('aria-pressed') !== null;
   }};
@@ -1676,56 +1904,281 @@ fn js_submit_composer_script(expected_prefix: &str) -> String {
     'button.send-button',
     'button[type="submit"]'
   ];
+  let sawDisabledSend = false;
   for (const sel of sendSelectors) {{
     const btns = Array.from(document.querySelectorAll(sel));
-    const btn = btns.find(b => isVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !isDictate(b));
-    if (btn) {{
-      btn.click();
-      return {{ ok: true, method: 'click', textConfirmed: true, selector: sel }};
+    for (const b of btns) {{
+      if (!isVisible(b) || isExcludedControl(b)) continue;
+      if (b.disabled || b.getAttribute('aria-disabled') === 'true') {{
+        sawDisabledSend = true;
+        continue;
+      }}
+      b.click();
+      return {{ ok: true, status: 'clicked', method: 'click', textConfirmed: true, selector: sel }};
     }}
   }}
-  return {{ ok: true, method: 'need_enter', textConfirmed: true }};
+  if (sawDisabledSend) {{
+    return {{ ok: false, status: 'send_disabled', textConfirmed: true, reason: 'Send button is still disabled while page initializes' }};
+  }}
+  return {{ ok: true, status: 'need_enter', method: 'need_enter', textConfirmed: true }};
 }})()"#
     )
 }
 
-async fn wait_for_composer_ready(
+fn js_verify_submitted_script(surface: WebSurfaceKind, expected_prefix: &str) -> String {
+    let surf = surface.as_str();
+    let prefix: String = expected_prefix.chars().take(24).collect();
+    format!(
+        r#"(function() {{
+  const surface = {surf:?};
+  const prefix = {prefix:?};
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const isVisible = (el) => {{
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== 'none' && cs.visibility !== 'hidden';
+  }};
+  const excluded = '#rebound-autocontinue-host, nav, aside, [role="dialog"], [role="alertdialog"]';
+  const composerSelectors = [
+    'textarea.message-input-textarea',
+    'div.ql-editor[contenteditable="true"]',
+    '[data-lexical-editor="true"][contenteditable="true"]',
+    'div.ProseMirror[contenteditable="true"]',
+    '[role="textbox"][contenteditable="true"]',
+    'textarea'
+  ];
+  let curText = '';
+  for (const sel of composerSelectors) {{
+    const matches = Array.from(document.querySelectorAll(sel)).filter(el => isVisible(el) && !(el.closest && el.closest(excluded)));
+    if (matches.length) {{
+      matches.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+      curText = norm(matches[0].value !== undefined ? matches[0].value : matches[0].innerText);
+      break;
+    }}
+  }}
+  const stillInComposer = prefix ? curText.includes(norm(prefix)) : curText.length > 0;
+  let streaming = false;
+  if (surface === 'deepseek') {{
+    streaming = Boolean(document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], [data-is-streaming="true"], .ds-loading'));
+  }} else if (surface === 'qwen') {{
+    streaming = Boolean(document.querySelector('.message-input-right-button-stop, button[aria-label*="Stop" i], [data-is-streaming="true"]'));
+  }} else {{
+    const sb = document.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop generating" i], button[aria-label*="Stop response" i], button[aria-label*="Arr\u00eater" i]');
+    streaming = Boolean(sb && isVisible(sb));
+  }}
+  return {{
+    submitted: !stillInComposer || streaming,
+    stillInComposer,
+    streaming
+  }};
+}})()"#
+    )
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TabReadyReport {
+    ready: bool,
+    url_matched: bool,
+    composer_ready: bool,
+    controls_ready: bool,
+    ready_state: String,
+    elapsed_ms: u64,
+}
+
+async fn wait_for_tab_ready(
     cdp: &mut CdpClient,
     session_id: &str,
+    surface: WebSurfaceKind,
     max_wait: Duration,
     step_timeout: Duration,
-) -> bool {
+    wait_for_controls: bool,
+) -> TabReadyReport {
     let start = Instant::now();
+    let ready_js = js_composer_ready_script(surface);
+    let mut last_url_matched = false;
+    let mut last_composer = false;
+    let mut last_controls = false;
+    let mut last_ready_state = String::new();
+    let mut composer_seen_at: Option<Instant> = None;
+    let controls_grace = Duration::from_secs(6);
+
     while start.elapsed() < max_wait {
         if let Ok(val) = cdp
-            .eval_json(session_id, js_composer_ready_script(), step_timeout.min(Duration::from_secs(2)))
+            .eval_json(session_id, &ready_js, step_timeout.min(Duration::from_secs(2)))
             .await
         {
-            if val.get("ready").and_then(|v| v.as_bool()) == Some(true) {
-                return true;
+            last_url_matched = val.get("urlMatched").and_then(|v| v.as_bool()).unwrap_or(false);
+            last_composer = val.get("composerReady").and_then(|v| v.as_bool()).unwrap_or(false);
+            last_controls = val.get("controlsReady").and_then(|v| v.as_bool()).unwrap_or(false);
+            last_ready_state = val
+                .get("readyState")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            if last_url_matched && last_composer {
+                let seen_at = *composer_seen_at.get_or_insert_with(Instant::now);
+                let controls_satisfied = !wait_for_controls || last_controls;
+                let doc_complete = last_ready_state == "complete";
+                if (doc_complete && controls_satisfied) || seen_at.elapsed() >= controls_grace {
+                    // Brief hydration settle, then confirm composer is still mounted after SPA boot/redirect.
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    if let Ok(confirm) = cdp
+                        .eval_json(session_id, &ready_js, step_timeout.min(Duration::from_secs(2)))
+                        .await
+                    {
+                        last_url_matched = confirm.get("urlMatched").and_then(|v| v.as_bool()).unwrap_or(last_url_matched);
+                        last_composer = confirm.get("composerReady").and_then(|v| v.as_bool()).unwrap_or(last_composer);
+                        last_controls = confirm.get("controlsReady").and_then(|v| v.as_bool()).unwrap_or(last_controls);
+                        last_ready_state = confirm
+                            .get("readyState")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&last_ready_state)
+                            .to_string();
+                        if last_url_matched && last_composer {
+                            return TabReadyReport {
+                                ready: last_ready_state == "complete" || seen_at.elapsed() >= controls_grace,
+                                url_matched: last_url_matched,
+                                composer_ready: last_composer,
+                                controls_ready: last_controls,
+                                ready_state: last_ready_state,
+                                elapsed_ms: start.elapsed().as_millis() as u64,
+                            };
+                        }
+                    }
+                    // Composer disappeared mid-hydration/redirect — continue waiting.
+                    composer_seen_at = None;
+                }
+            } else {
+                composer_seen_at = None;
             }
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
     }
-    false
+
+    TabReadyReport {
+        ready: last_url_matched && last_composer && last_ready_state == "complete",
+        url_matched: last_url_matched,
+        composer_ready: last_composer,
+        controls_ready: last_controls,
+        ready_state: last_ready_state,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    }
+}
+
+async fn configure_tab_with_retries(
+    cdp: &mut CdpClient,
+    session_id: &str,
+    surface: WebSurfaceKind,
+    model_arg: Option<&str>,
+    effort_arg: &str,
+    max_wait: Duration,
+    step_timeout: Duration,
+) -> (Value, u32) {
+    let script = js_configure_tab_script(surface, model_arg, effort_arg);
+    let start = Instant::now();
+    let max_attempts: u32 = 4;
+    let mut attempts: u32 = 0;
+    let mut last_cfg = json!({ "ok": false, "actions": ["configure_not_run"] });
+
+    while attempts < max_attempts && start.elapsed() < max_wait {
+        attempts += 1;
+        if let Ok(cfg) = cdp.eval_json(session_id, &script, step_timeout).await {
+            last_cfg = cfg;
+            let model_ok = model_arg.is_none()
+                || surface == WebSurfaceKind::DeepSeek
+                || last_cfg.get("modelApplied").and_then(|v| v.as_bool()) == Some(true);
+            let effort_found = last_cfg
+                .get("effortControlFound")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let effort_ok = last_cfg
+                .get("effortApplied")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let effort_retry_needed = !effort_ok || (!effort_found && attempts < 2);
+            if model_ok && !effort_retry_needed {
+                break;
+            }
+        }
+        if attempts < max_attempts && start.elapsed() + Duration::from_millis(850) < max_wait {
+            tokio::time::sleep(Duration::from_millis(850)).await;
+        } else {
+            break;
+        }
+    }
+
+    (last_cfg, attempts)
+}
+
+async fn send_enter_key(cdp: &mut CdpClient, session_id: &str) {
+    let _ = cdp
+        .send_cmd(
+            Some(session_id),
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyDown",
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13
+            }),
+            Duration::from_secs(2),
+        )
+        .await;
+    let _ = cdp
+        .send_cmd(
+            Some(session_id),
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyUp",
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13
+            }),
+            Duration::from_secs(2),
+        )
+        .await;
 }
 
 async fn send_prompt_to_tab(
     cdp: &mut CdpClient,
     session_id: &str,
+    surface: WebSurfaceKind,
     prompt: &str,
     timeout: Duration,
 ) -> Result<Value> {
-    let focus = cdp
-        .eval_json(session_id, js_focus_composer_script(), timeout)
-        .await?;
-    if focus.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        let err = focus
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("composer not found");
-        bail!("Cannot inject prompt: {err}");
+    let mut focused = false;
+    let mut focus_err = String::from("composer not found");
+    for attempt in 0..3 {
+        match cdp.eval_json(session_id, js_focus_composer_script(), timeout).await {
+            Ok(val) if val.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                focused = true;
+                break;
+            }
+            Ok(val) => {
+                focus_err = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("composer not found")
+                    .to_string();
+            }
+            Err(e) => {
+                focus_err = e.to_string();
+            }
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
     }
+    if !focused {
+        bail!("Cannot inject prompt: {focus_err}");
+    }
+
     cdp.send_cmd(
         Some(session_id),
         "Input.insertText",
@@ -1733,47 +2186,75 @@ async fn send_prompt_to_tab(
         timeout,
     )
     .await?;
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let sub = cdp
-        .eval_json(session_id, &js_submit_composer_script(prompt), timeout)
-        .await?;
-    if sub.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        let reason = sub
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or("submit failed");
-        bail!("{reason}");
+    // Wait patiently for React/Angular state sync and Send button activation.
+    let submit_start = Instant::now();
+    let max_submit_wait = Duration::from_millis(3500);
+    let submit_js = js_submit_composer_script(prompt);
+    let mut sub = json!({ "ok": false, "reason": "submit timed out" });
+    let mut trigger_attempts: u32 = 0;
+
+    while submit_start.elapsed() < max_submit_wait {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Ok(val) = cdp.eval_json(session_id, &submit_js, timeout).await {
+            sub = val;
+            let status = sub.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if status == "clicked" {
+                trigger_attempts += 1;
+                break;
+            }
+            if status == "need_enter" && submit_start.elapsed() >= Duration::from_millis(1200) {
+                trigger_attempts += 1;
+                send_enter_key(cdp, session_id).await;
+                break;
+            }
+            // If text_mismatch or send_disabled or composer_missing, keep polling briefly for hydration.
+        }
     }
-    if sub.get("method").and_then(|v| v.as_str()) == Some("need_enter") {
-        let _ = cdp
-            .send_cmd(
-                Some(session_id),
-                "Input.dispatchKeyEvent",
-                json!({
-                    "type": "keyDown",
-                    "key": "Enter",
-                    "code": "Enter",
-                    "windowsVirtualKeyCode": 13,
-                    "nativeVirtualKeyCode": 13
-                }),
-                Duration::from_secs(2),
-            )
-            .await;
-        let _ = cdp
-            .send_cmd(
-                Some(session_id),
-                "Input.dispatchKeyEvent",
-                json!({
-                    "type": "keyUp",
-                    "key": "Enter",
-                    "code": "Enter",
-                    "windowsVirtualKeyCode": 13,
-                    "nativeVirtualKeyCode": 13
-                }),
-                Duration::from_secs(2),
-            )
-            .await;
+
+    if trigger_attempts == 0 {
+        let status = sub.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        if status == "need_enter" {
+            trigger_attempts = 1;
+            send_enter_key(cdp, session_id).await;
+        } else {
+            let reason = sub
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("submit failed");
+            bail!("{reason}");
+        }
+    }
+
+    // Verify submission actually took effect (composer cleared or streaming started); retry once if needed.
+    let verify_js = js_verify_submitted_script(surface, prompt);
+    let mut submit_verified = false;
+    for check_idx in 0..2 {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        if let Ok(v) = cdp
+            .eval_json(session_id, &verify_js, timeout.min(Duration::from_secs(2)))
+            .await
+        {
+            if v.get("submitted").and_then(|x| x.as_bool()) == Some(true) {
+                submit_verified = true;
+                break;
+            }
+        }
+        if check_idx == 0 {
+            trigger_attempts += 1;
+            if let Ok(retry_sub) = cdp.eval_json(session_id, &submit_js, timeout).await {
+                if retry_sub.get("status").and_then(|x| x.as_str()) == Some("need_enter") {
+                    send_enter_key(cdp, session_id).await;
+                }
+            } else {
+                send_enter_key(cdp, session_id).await;
+            }
+        }
+    }
+
+    if let Some(obj) = sub.as_object_mut() {
+        obj.insert("submitVerified".into(), json!(submit_verified));
+        obj.insert("attempts".into(), json!(trigger_attempts));
     }
     Ok(sub)
 }
@@ -2478,95 +2959,166 @@ pub async fn execute_web_agent_sessions(
                     .filter(|s| !s.is_empty());
 
                 let mut config_result = Value::Null;
+                let mut config_attempts: u32 = 0;
                 let mut auto_continue_result = Value::Null;
                 let mut send_result = Value::Null;
-                let mut composer_ready = false;
+                let mut ready_report = TabReadyReport {
+                    ready: false,
+                    url_matched: false,
+                    composer_ready: false,
+                    controls_ready: false,
+                    ready_state: String::new(),
+                    elapsed_ms: 0,
+                };
 
                 if let Ok(sid) =
                     attach_tab(&mut browsers[b_idx].cdp, &new_tid, step_timeout, true).await
                 {
-                    let wait_cap = budget.min(Duration::from_secs(6));
-                    composer_ready = wait_for_composer_ready(
+                    let spawn_t0 = Instant::now();
+                    let rem_spawn = || budget.saturating_sub(spawn_t0.elapsed());
+                    let wait_cap = budget
+                        .mul_f32(0.55)
+                        .min(Duration::from_secs(24))
+                        .max(Duration::from_secs(5));
+                    ready_report = wait_for_tab_ready(
                         &mut browsers[b_idx].cdp,
                         &sid,
+                        surface,
                         wait_cap,
                         step_timeout,
+                        model_arg.is_some() || effort_explicit.is_some() || require_max_effort,
                     )
                     .await;
-                    if composer_ready {
-                        tokio::time::sleep(Duration::from_millis(350)).await;
-                    }
-                    if let Ok(cfg) = browsers[b_idx]
-                        .cdp
-                        .eval_json(
+
+                    if ready_report.composer_ready {
+                        let cfg_wait = rem_spawn()
+                            .min(Duration::from_secs(12))
+                            .max(Duration::from_secs(3));
+                        let (cfg, tries) = configure_tab_with_retries(
+                            &mut browsers[b_idx].cdp,
                             &sid,
-                            &js_configure_tab_script(surface, model_arg, &effort_arg),
+                            surface,
+                            model_arg,
+                            &effort_arg,
+                            cfg_wait,
                             step_timeout,
                         )
-                        .await
-                    {
+                        .await;
                         config_result = cfg;
+                        config_attempts = tries;
                     }
+
                     if !auto_cfg.is_empty() {
+                        let ac_script = js_configure_auto_continue_script(&auto_cfg);
                         if let Ok(ac_res) = browsers[b_idx]
                             .cdp
-                            .eval_json(
-                                &sid,
-                                &js_configure_auto_continue_script(&auto_cfg),
-                                step_timeout,
-                            )
+                            .eval_json(&sid, &ac_script, step_timeout)
                             .await
                         {
                             auto_continue_result = ac_res;
-                        }
-                    }
-                    if let Some(p) = seed_prompt {
-                        let mut effort_blocked: Option<String> = None;
-                        if require_max_effort {
-                            if let Ok(st) = browsers[b_idx]
-                                .cdp
-                                .eval_json(&sid, &js_inspect_tab_script(surface, 120), step_timeout)
-                                .await
-                            {
-                                let eff = st.get("effort").and_then(|v| v.as_str()).unwrap_or("");
-                                if !eff.is_empty()
-                                    && !is_junk_ui_token(eff)
-                                    && !is_high_effort_label(eff)
+                            if auto_continue_result.get("live").and_then(|v| v.as_bool()) == Some(false) {
+                                tokio::time::sleep(Duration::from_millis(450)).await;
+                                if let Ok(ac_retry) = browsers[b_idx]
+                                    .cdp
+                                    .eval_json(&sid, &ac_script, step_timeout)
+                                    .await
                                 {
-                                    effort_blocked = Some(eff.to_string());
+                                    auto_continue_result = ac_retry;
                                 }
                             }
                         }
-                        if let Some(low_eff) = effort_blocked {
+                    }
+
+                    if let Some(p) = seed_prompt {
+                        let model_applied = model_arg.is_none()
+                            || surface == WebSurfaceKind::DeepSeek
+                            || config_result.get("modelApplied").and_then(|v| v.as_bool()) == Some(true);
+                        let observed_model = config_result
+                            .get("observedModel")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+
+                        if !ready_report.composer_ready {
                             send_result = json!({
                                 "ok": false,
-                                "effortGuardBlocked": true,
-                                "observedEffort": low_eff,
-                                "note": format!("Effort guard held prompt on '{new_tid}' because observed effort '{low_eff}' is below high/max. Call configure/send or pass effort='medium'/'low' or require_max_effort=false.")
+                                "pending": true,
+                                "pageNotReady": true,
+                                "note": format!(
+                                    "Tab '{new_tid}' opened in same profile but page/composer did not finish loading within {}ms (readyState='{}'). Wait briefly and call web_agent_sessions(action='configure'/'send', target_id='{new_tid}', ...).",
+                                    ready_report.elapsed_ms,
+                                    ready_report.ready_state
+                                )
+                            });
+                        } else if !model_applied {
+                            send_result = json!({
+                                "ok": false,
+                                "pending": true,
+                                "modelGuardBlocked": true,
+                                "requestedModel": model_arg.unwrap_or(""),
+                                "observedModel": observed_model,
+                                "configureAttempts": config_attempts,
+                                "note": format!(
+                                    "Model guard held prompt on '{new_tid}': requested model '{}' was not confirmed after {config_attempts} attempt(s) (observed: '{observed_model}'). Call configure or send with exact target_id='{new_tid}' once loaded, or adjust/omit 'model'.",
+                                    model_arg.unwrap_or("")
+                                )
                             });
                         } else {
-                            let effective_prompt = arm_chat_agent_spawn_prompt(surface, p, &ctx.project_name);
-                            match send_prompt_to_tab(
-                                &mut browsers[b_idx].cdp,
-                                &sid,
-                                &effective_prompt,
-                                step_timeout,
-                            )
-                            .await
-                            {
-                                Ok(sr) => send_result = sr,
-                                Err(e) => {
-                                    send_result = json!({
-                                        "ok": false,
-                                        "pending": true,
-                                        "note": format!("Tab opened in same Chrome profile; call web_agent_sessions(action='send', target_id='{new_tid}', prompt=...) once page finishes loading ({e})")
-                                    });
+                            let mut effort_blocked: Option<String> = None;
+                            if require_max_effort {
+                                if let Ok(st) = browsers[b_idx]
+                                    .cdp
+                                    .eval_json(&sid, &js_inspect_tab_script(surface, 120), step_timeout)
+                                    .await
+                                {
+                                    let eff = st.get("effort").and_then(|v| v.as_str()).unwrap_or("");
+                                    if !eff.is_empty()
+                                        && !is_junk_ui_token(eff)
+                                        && !is_high_effort_label(eff)
+                                    {
+                                        effort_blocked = Some(eff.to_string());
+                                    }
+                                }
+                            }
+                            if let Some(low_eff) = effort_blocked {
+                                send_result = json!({
+                                    "ok": false,
+                                    "effortGuardBlocked": true,
+                                    "observedEffort": low_eff,
+                                    "note": format!("Effort guard held prompt on '{new_tid}' because observed effort '{low_eff}' is below high/max. Call configure/send or pass effort='medium'/'low' or require_max_effort=false.")
+                                });
+                            } else {
+                                let effective_prompt = arm_chat_agent_spawn_prompt(surface, p, &ctx.project_name);
+                                match send_prompt_to_tab(
+                                    &mut browsers[b_idx].cdp,
+                                    &sid,
+                                    surface,
+                                    &effective_prompt,
+                                    step_timeout,
+                                )
+                                .await
+                                {
+                                    Ok(sr) => send_result = sr,
+                                    Err(e) => {
+                                        send_result = json!({
+                                            "ok": false,
+                                            "pending": true,
+                                            "note": format!("Tab opened in same Chrome profile; call web_agent_sessions(action='send', target_id='{new_tid}', prompt=...) once page finishes loading ({e})")
+                                        });
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
+                let model_applied_out = model_arg.is_none()
+                    || surface == WebSurfaceKind::DeepSeek
+                    || config_result.get("modelApplied").and_then(|v| v.as_bool()) == Some(true);
+                let model_verified_out = model_arg.is_none()
+                    || surface == WebSurfaceKind::DeepSeek
+                    || config_result.get("modelVerified").and_then(|v| v.as_bool()) == Some(true);
+                let composer_ready = ready_report.composer_ready;
                 let out = json!({
                     "ok": true,
                     "action": "spawn",
@@ -2588,6 +3140,10 @@ pub async fn execute_web_agent_sessions(
                     "requestedAutoContinue": auto_cfg,
                     "autoContinue": auto_continue_result,
                     "composerReady": composer_ready,
+                    "pageReady": ready_report,
+                    "modelApplied": model_applied_out,
+                    "modelVerified": model_verified_out,
+                    "configureAttempts": config_attempts,
                     "depth": depth + 1,
                     "configure": config_result,
                     "send": send_result,
@@ -2615,18 +3171,43 @@ pub async fn execute_web_agent_sessions(
                 let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
                 let sid = attach_tab(&mut browsers[b_idx].cdp, &tab.target_id, step_timeout, true)
                     .await?;
-                let res = if model_arg.is_some() || effort_explicit.is_some() || auto_cfg.is_empty() {
-                    browsers[b_idx]
-                        .cdp
-                        .eval_json(
-                            &sid,
-                            &js_configure_tab_script(surf, model_arg, &effort_arg),
-                            step_timeout,
-                        )
-                        .await?
+                let ready_rep = if model_arg.is_some() || effort_explicit.is_some() {
+                    wait_for_tab_ready(
+                        &mut browsers[b_idx].cdp,
+                        &sid,
+                        surf,
+                        budget.min(Duration::from_secs(12)),
+                        step_timeout,
+                        true,
+                    )
+                    .await
                 } else {
-                    json!({ "ok": true, "actions": ["model_effort_unchanged"] })
+                    TabReadyReport {
+                        ready: true,
+                        url_matched: true,
+                        composer_ready: true,
+                        controls_ready: true,
+                        ready_state: String::new(),
+                        elapsed_ms: 0,
+                    }
                 };
+                let (res, cfg_attempts) = if model_arg.is_some() || effort_explicit.is_some() || auto_cfg.is_empty() {
+                    configure_tab_with_retries(
+                        &mut browsers[b_idx].cdp,
+                        &sid,
+                        surf,
+                        model_arg,
+                        &effort_arg,
+                        budget.min(Duration::from_secs(10)),
+                        step_timeout,
+                    )
+                    .await
+                } else {
+                    (json!({ "ok": true, "actions": ["model_effort_unchanged"] }), 0)
+                };
+                let model_ok = model_arg.is_none()
+                    || surf == WebSurfaceKind::DeepSeek
+                    || res.get("modelApplied").and_then(|v| v.as_bool()) == Some(true);
                 let auto_res = if !auto_cfg.is_empty() {
                     browsers[b_idx]
                         .cdp
@@ -2656,7 +3237,7 @@ pub async fn execute_web_agent_sessions(
                     if auto_cfg.is_empty() { None } else { Some(&auto_cfg) },
                 );
                 let out = json!({
-                    "ok": effort_ok,
+                    "ok": effort_ok && model_ok,
                     "action": "configure",
                     "targetId": tab.target_id,
                     "browser": tab.browser,
@@ -2668,6 +3249,9 @@ pub async fn execute_web_agent_sessions(
                     "requireMaxEffort": require_max_effort,
                     "requestedAutoContinue": auto_cfg,
                     "autoContinue": auto_res,
+                    "pageReady": ready_rep,
+                    "modelApplied": model_ok,
+                    "configureAttempts": cfg_attempts,
                     "effortGuardPassed": effort_ok,
                     "details": res,
                     "observed": state,
@@ -2702,23 +3286,49 @@ pub async fn execute_web_agent_sessions(
                 let sid = attach_tab(&mut browsers[b_idx].cdp, &tab.target_id, step_timeout, true)
                     .await?;
 
-                let _ = wait_for_composer_ready(
+                let ready_rep = wait_for_tab_ready(
                     &mut browsers[b_idx].cdp,
                     &sid,
-                    budget.min(Duration::from_secs(4)),
+                    surf,
+                    budget.min(Duration::from_secs(10)),
                     step_timeout,
+                    model_arg.is_some() || effort_explicit.is_some() || require_max_effort,
                 )
                 .await;
+                if !ready_rep.composer_ready {
+                    bail!(
+                        "Page/composer not ready on target '{}' after {}ms (readyState='{}'). Wait briefly and retry send.",
+                        tab.target_id,
+                        ready_rep.elapsed_ms,
+                        ready_rep.ready_state
+                    );
+                }
 
                 if model_arg.is_some() || effort_explicit.is_some() || require_max_effort {
-                    let _ = browsers[b_idx]
-                        .cdp
-                        .eval_json(
-                            &sid,
-                            &js_configure_tab_script(surf, model_arg, &effort_arg),
-                            step_timeout,
-                        )
-                        .await;
+                    let (cfg_res, cfg_attempts) = configure_tab_with_retries(
+                        &mut browsers[b_idx].cdp,
+                        &sid,
+                        surf,
+                        model_arg,
+                        &effort_arg,
+                        budget.min(Duration::from_secs(10)),
+                        step_timeout,
+                    )
+                    .await;
+                    if let Some(m) = model_arg {
+                        let model_ok = surf == WebSurfaceKind::DeepSeek
+                            || cfg_res.get("modelApplied").and_then(|v| v.as_bool()) == Some(true);
+                        if !model_ok {
+                            let obs = cfg_res
+                                .get("observedModel")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            bail!(
+                                "Model guard refused send on target '{}': requested model '{m}' was not confirmed after {cfg_attempts} attempt(s) (observed: '{obs}').",
+                                tab.target_id
+                            );
+                        }
+                    }
                     if require_max_effort {
                         let st = browsers[b_idx]
                             .cdp
@@ -2756,8 +3366,14 @@ pub async fn execute_web_agent_sessions(
                     );
                 }
 
-                let sent =
-                    send_prompt_to_tab(&mut browsers[b_idx].cdp, &sid, prompt, step_timeout).await?;
+                let sent = send_prompt_to_tab(
+                    &mut browsers[b_idx].cdp,
+                    &sid,
+                    surf,
+                    prompt,
+                    step_timeout,
+                )
+                .await?;
                 let out = json!({
                     "ok": true,
                     "action": "send",
@@ -3516,5 +4132,152 @@ mod tests {
         assert!(armed_qw.contains("rebound_help") && armed_qw.contains("Check UI"));
         let untouched_gem = arm_chat_agent_spawn_prompt(WebSurfaceKind::GeminiWeb, "Native MCP task", "rebound-mcp");
         assert_eq!(untouched_gem, "Native MCP task");
+    }
+
+    #[tokio::test]
+    async fn spawn_pacing_waits_for_hydration_retries_model_picker_and_verifies_submit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Surface-aware ready, configure, submit, and verify scripts carry expected guards.
+        let gem_ready = js_composer_ready_script(WebSurfaceKind::GeminiWeb);
+        assert!(gem_ready.contains("urlMatched") && gem_ready.contains("controlsReady") && gem_ready.contains("bard-mode-menu-button"));
+        let gem_cfg = js_configure_tab_script(WebSurfaceKind::GeminiWeb, Some("Pro"), "high");
+        assert!(gem_cfg.contains("waitAndClickOption") && gem_cfg.contains("scoreOptionText") && gem_cfg.contains("modelVerified"));
+        assert!(gem_cfg.contains("dismissMenu") && gem_cfg.contains("model_selected_verified:"));
+        let ds_model_cfg = js_configure_tab_script(WebSurfaceKind::DeepSeek, Some("DeepSeek"), "high");
+        assert!(ds_model_cfg.contains("deepseek_no_model_dropdown"));
+        let qw_submit = js_submit_composer_script("Hello Qwen");
+        assert!(qw_submit.contains("textarea.message-input-textarea") && qw_submit.contains("send_disabled") && qw_submit.contains("text_mismatch"));
+        let verify_js = js_verify_submitted_script(WebSurfaceKind::GeminiWeb, "Hello");
+        assert!(verify_js.contains("stillInComposer") && verify_js.contains("submitted"));
+
+        // 2. Mock CDP server: tab loads slowly (about:blank -> loading composer -> complete + controls),
+        // model picker fails on attempt 1 and succeeds on attempt 2, send button disabled once then clicks,
+        // and composer clears to verify submission.
+        async fn read_ws_client_text(stream: &mut tokio::net::TcpStream) -> Option<String> {
+            let mut h = [0u8; 2];
+            stream.read_exact(&mut h).await.ok()?;
+            let masked = (h[1] & 0x80) != 0;
+            let mut len = (h[1] & 0x7f) as usize;
+            if len == 126 {
+                let mut b = [0u8; 2];
+                stream.read_exact(&mut b).await.ok()?;
+                len = u16::from_be_bytes(b) as usize;
+            } else if len == 127 {
+                let mut b = [0u8; 8];
+                stream.read_exact(&mut b).await.ok()?;
+                len = u64::from_be_bytes(b) as usize;
+            }
+            let mut mask = [0u8; 4];
+            if masked {
+                stream.read_exact(&mut mask).await.ok()?;
+            }
+            let mut payload = vec![0u8; len];
+            stream.read_exact(&mut payload).await.ok()?;
+            if masked {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= mask[i & 3];
+                }
+            }
+            String::from_utf8(payload).ok()
+        }
+        async fn write_ws_server_text(stream: &mut tokio::net::TcpStream, text: &str) -> std::io::Result<()> {
+            let bytes = text.as_bytes();
+            let mut frame = Vec::with_capacity(10 + bytes.len());
+            frame.push(0x81);
+            if bytes.len() < 126 {
+                frame.push(bytes.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(bytes);
+            stream.write_all(&frame).await?;
+            stream.flush().await
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else { return; };
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap_or(0);
+            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock-accept\r\n\r\n";
+            if stream.write_all(resp.as_bytes()).await.is_err() { return; }
+
+            let mut ready_probes = 0u32;
+            let mut cfg_calls = 0u32;
+            let mut submit_calls = 0u32;
+            loop {
+                let Some(frame) = read_ws_client_text(&mut stream).await else { break; };
+                let Ok(v) = serde_json::from_str::<Value>(&frame) else { continue; };
+                let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
+                let reply = match method {
+                    "Runtime.evaluate" => {
+                        let expr = v.pointer("/params/expression").and_then(|x| x.as_str()).unwrap_or("");
+                        let val = if expr.contains("urlMatched") {
+                            ready_probes += 1;
+                            match ready_probes {
+                                1 => json!({ "ready": false, "urlMatched": false, "composerReady": false, "controlsReady": false, "readyState": "loading" }),
+                                2 => json!({ "ready": false, "urlMatched": true, "composerReady": true, "controlsReady": false, "readyState": "interactive" }),
+                                _ => json!({ "ready": true, "urlMatched": true, "composerReady": true, "controlsReady": true, "readyState": "complete" }),
+                            }
+                        } else if expr.contains("waitAndClickOption") {
+                            cfg_calls += 1;
+                            if cfg_calls == 1 {
+                                json!({ "ok": false, "modelSelectorFound": false, "modelOptionFound": false, "modelApplied": false, "modelVerified": false, "observedModel": "", "effortControlFound": false, "effortApplied": true, "observedEffort": "", "actions": ["model_selector_not_found"] })
+                            } else {
+                                json!({ "ok": true, "modelSelectorFound": true, "modelOptionFound": true, "modelApplied": true, "modelVerified": true, "observedModel": "Pro", "effortControlFound": true, "effortApplied": true, "observedEffort": "high", "actions": ["model_selected_verified:Pro"] })
+                            }
+                        } else if expr.contains("el.focus();") {
+                            json!({ "ok": true, "selector": "textarea", "tag": "TEXTAREA" })
+                        } else if expr.contains("sawDisabledSend") {
+                            submit_calls += 1;
+                            if submit_calls == 1 {
+                                json!({ "ok": false, "status": "send_disabled", "textConfirmed": true, "reason": "Send button is still disabled while page initializes" })
+                            } else {
+                                json!({ "ok": true, "status": "clicked", "method": "click", "textConfirmed": true, "selector": "button[aria-label*=\"Send\" i]" })
+                            }
+                        } else if expr.contains("stillInComposer") {
+                            json!({ "submitted": true, "stillInComposer": false, "streaming": true })
+                        } else {
+                            json!({ "ok": true })
+                        };
+                        json!({ "id": id, "result": { "result": { "value": val } } })
+                    }
+                    "Input.insertText" | "Input.dispatchKeyEvent" => json!({ "id": id, "result": {} }),
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                if write_ws_server_text(&mut stream, &serde_json::to_string(&reply).unwrap()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let ep = CdpEndpoint {
+            browser: "Chrome".into(),
+            port,
+            ws_path: "/devtools/browser/test".into(),
+            source: "test".into(),
+            pid: None,
+            profiles: Vec::new(),
+            window_titles: Vec::new(),
+        };
+        let mut cdp = CdpClient::connect_for_endpoint(&ep).await.unwrap();
+        let rep = wait_for_tab_ready(&mut cdp, "S1", WebSurfaceKind::GeminiWeb, Duration::from_secs(6), Duration::from_secs(2), true).await;
+        assert!(rep.ready && rep.url_matched && rep.composer_ready && rep.controls_ready);
+
+        let (cfg, attempts) = configure_tab_with_retries(&mut cdp, "S1", WebSurfaceKind::GeminiWeb, Some("Pro"), "high", Duration::from_secs(6), Duration::from_secs(2)).await;
+        assert_eq!(attempts, 2);
+        assert_eq!(cfg["modelApplied"], json!(true));
+        assert_eq!(cfg["modelVerified"], json!(true));
+        assert_eq!(cfg["observedModel"], json!("Pro"));
+
+        let sent = send_prompt_to_tab(&mut cdp, "S1", WebSurfaceKind::GeminiWeb, "Hello world", Duration::from_secs(2)).await.unwrap();
+        assert_eq!(sent["status"], json!("clicked"));
+        assert_eq!(sent["submitVerified"], json!(true));
+        assert_eq!(sent["attempts"], json!(1));
+        cdp.close().await;
     }
 }

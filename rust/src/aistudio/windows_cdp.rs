@@ -338,6 +338,172 @@ pub(crate) fn spawn_cdp_prompt_auto_approver(_browser_hint: &str, _target_pid: O
     None
 }
 
+/// Builds the opt-in Windows UI Automation script that clicks ONLY the Close/Dismiss (`×`)
+/// button on Chromium's remote-debugging / automated-control infobar (never clicks "Turn off
+/// in settings", "Disable", "Settings", or "Cancel", and skips `ControlType.Document` so web
+/// DOM controls are never touched). Runs silently in the background without stealing focus.
+#[allow(dead_code)]
+pub fn build_windows_hide_banner_script(browser_hint: &str) -> String {
+    build_windows_hide_banner_script_for_pid(browser_hint, None)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn build_windows_hide_banner_script_for_pid(browser_hint: &str, target_pid: Option<u32>) -> String {
+    let fam = normalize_browser_family(browser_hint);
+    let proc_filter = match fam.as_str() {
+        "chrome" | "chrome-beta" | "chrome-canary" | "chromium" => "^chrome$",
+        "brave" => "^brave$",
+        "edge" | "edge-beta" => "^msedge$",
+        "vivaldi" => "^vivaldi$",
+        _ => "^(chrome|brave|msedge|vivaldi|chromium)$",
+    };
+    let pid_val = target_pid.unwrap_or(0);
+    format!(
+        concat!(
+            "$ErrorActionPreference='SilentlyContinue';",
+            "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;",
+            "$e=[char]0x00E9;$eg=[char]0x00E8;$a=[char]0x00E0;$oc=[char]0x00F4;$o=[char]0x00F3;$sz=[char]0x00DF;",
+            "$reProc='{proc_filter}';",
+            "$targetPid=[int]{pid_val};",
+            "$reIbCls='^(InfoBarContainerView|ConfirmInfoBarWithNormalLabel|ConfirmInfoBar|InfoBarView)$';",
+            "$reBanner=\"controlled by automated test|remote debugging|started debugging|is debugging this browser|contr${{oc}}l${{e}} par un logiciel de test|d${{e}}bogage ${{a}} distance|d${{e}}bogage distant|automatisierte testsoftware|software de prueba automatizado|depuraci${{o}}n remota|software di test automatizzato|debug remoto\";",
+            "$reDanger=\"turn off|disable|open settings|settings|d${{e}}sactiv|desactiv|param${{eg}}tres|parametre|r${{e}}glages|reglage|einstellungen|configuraci|impostazioni|cancel|annuler|stop|arr${{e}}ter|learn more|en savoir plus|help|aide\";",
+            "$reClose=\"^(Close|Dismiss|Hide|Fermer|Masquer|Ignorer|OK|Got it|Schlie${{sz}}en|Cerrar|Chiudi)$\";",
+            "$root=[System.Windows.Automation.AutomationElement]::RootElement;",
+            "$docType=[System.Windows.Automation.ControlType]::Document;",
+            "$btnType=[System.Windows.Automation.ControlType]::Button;",
+            "$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker;",
+            "$procCache=@{{}};",
+            "$deadline=[DateTime]::UtcNow.AddSeconds(7);",
+            "$dismissed=0;$lastWins=0;$scanPass=0;$lastPn='';$lastBtn='';",
+            "function Get-SubtreeText($node){{",
+            "  $sb=New-Object System.Text.StringBuilder;",
+            "  $st=New-Object System.Collections.Stack;",
+            "  $st.Push(@($node,0));",
+            "  while($st.Count -gt 0){{",
+            "    $it=$st.Pop();$el=$it[0];$d=$it[1];",
+            "    if($d -gt 8){{continue}};",
+            "    $ct=$el.Current.ControlType;",
+            "    if($ct -eq $docType){{continue}};",
+            "    $nm=$el.Current.Name;",
+            "    if($nm){{[void]$sb.Append(' ');[void]$sb.Append($nm)}};",
+            "    $ch=$walker.GetFirstChild($el);",
+            "    while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=$walker.GetNextSibling($ch)}};",
+            "  }}",
+            "  return $sb.ToString();",
+            "}}",
+            "function Find-CloseButton($bar){{",
+            "  $st=New-Object System.Collections.Stack;",
+            "  $st.Push(@($bar,0));",
+            "  while($st.Count -gt 0){{",
+            "    $it=$st.Pop();$el=$it[0];$d=$it[1];",
+            "    if($d -gt 8){{continue}};",
+            "    $ct=$el.Current.ControlType;",
+            "    if($ct -eq $docType){{continue}};",
+            "    if($ct -eq $btnType -and $el.Current.IsEnabled){{",
+            "      $bn=$el.Current.Name;$aid=$el.Current.AutomationId;$bcls=$el.Current.ClassName;",
+            "      if($bn -match $reDanger -or $aid -match $reDanger){{continue}};",
+            "      if(($bn -match $reClose) -or ($aid -match 'close|dismiss') -or ($bcls -eq 'ImageButton' -and $bn -match $reClose)){{",
+            "        return $el;",
+            "      }}",
+            "    }}",
+            "    $ch=$walker.GetFirstChild($el);",
+            "    while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=$walker.GetNextSibling($ch)}};",
+            "  }}",
+            "  return $null;",
+            "}}",
+            "while([DateTime]::UtcNow -lt $deadline){{",
+            "  $scanPass++;",
+            "  $wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition);",
+            "  $lastWins=0;$hitThisPass=0;",
+            "  foreach($w in $wins){{",
+            "    $pid0=[int]$w.Current.ProcessId;",
+            "    if($targetPid -gt 0 -and $scanPass -le 2 -and $pid0 -ne $targetPid){{continue}};",
+            "    if(-not $procCache.ContainsKey($pid0)){{",
+            "      try{{$procCache[$pid0]=(Get-Process -Id $pid0 -ErrorAction Stop).ProcessName}}catch{{$procCache[$pid0]=''}};",
+            "    }}",
+            "    $pn=$procCache[$pid0];",
+            "    if($pn -notmatch $reProc){{continue}};",
+            "    $lastWins++;",
+            "    $st=New-Object System.Collections.Stack;",
+            "    $st.Push(@($w,0));",
+            "    while($st.Count -gt 0){{",
+            "      $it=$st.Pop();$el=$it[0];$d=$it[1];",
+            "      if($d -gt 14){{continue}};",
+            "      $ct=$el.Current.ControlType;",
+            "      if($ct -eq $docType){{continue}};",
+            "      $cls=$el.Current.ClassName;",
+            "      if($cls -match $reIbCls){{",
+            "        $txt=Get-SubtreeText $el;",
+            "        if($txt -match $reBanner){{",
+            "          $cb=Find-CloseButton $el;",
+            "          if($cb -ne $null){{",
+            "            $inv=$null;",
+            "            if($cb.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$inv)){{",
+            "              try{{$inv.Invoke();$dismissed++;$hitThisPass++;$lastPn=$pn;$lastBtn=$cb.Current.Name}}catch{{}};",
+            "            }}",
+            "          }}",
+            "        }}",
+            "        continue;",
+            "      }}",
+            "      $ch=$walker.GetFirstChild($el);",
+            "      while($ch -ne $null){{$st.Push(@($ch,($d+1)));$ch=$walker.GetNextSibling($ch)}};",
+            "    }}",
+            "  }}",
+            "  if($dismissed -gt 0 -and $hitThisPass -eq 0){{Write-Output ('DISMISSED:'+$lastPn+':'+$lastBtn+':bars='+$dismissed);exit 0}};",
+            "  Start-Sleep -Milliseconds 450;",
+            "}}",
+            "if($dismissed -gt 0){{Write-Output ('DISMISSED:'+$lastPn+':'+$lastBtn+':bars='+$dismissed)}}else{{Write-Output ('NO_BANNER:'+$lastWins)}};"
+        ),
+        proc_filter = proc_filter,
+        pid_val = pid_val
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn spawn_cdp_banner_dismisser(browser_hint: &str, target_pid: Option<u32>) -> Option<tokio::task::JoinHandle<()>> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let hint_owned = browser_hint.to_string();
+    let script = build_windows_hide_banner_script_for_pid(browser_hint, target_pid);
+    let mut utf16 = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let encoded = base64_encode(&utf16);
+    Some(tokio::task::spawn_blocking(move || {
+        let out = match StdCommand::new(windows_powershell_exe())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Sta",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => {
+                crate::debug_log::warn("aistudio.banner", format!("[{hint_owned}] spawn failed: {e}"));
+                return;
+            }
+        };
+        let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !txt.is_empty() {
+            crate::debug_log::info("aistudio.banner", format!("[{hint_owned}] {txt}"));
+        }
+    }))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn spawn_cdp_banner_dismisser(_browser_hint: &str, _target_pid: Option<u32>) -> Option<tokio::task::JoinHandle<()>> {
+    None
+}
+
 pub fn clean_browser_window_title(raw: &str) -> String {
     let mut s = raw
         .replace(['\u{200b}', '\u{feff}'], "")
@@ -745,6 +911,25 @@ pub(super) fn find_chromium_binary(preferred_browser: Option<&str>) -> Result<In
     Ok(installed.into_iter().next().unwrap())
 }
 
+pub(super) fn build_dedicated_browser_args(
+    profile_dir: &Path,
+    cdp_port: u16,
+    hide_banner: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        format!("--user-data-dir={}", profile_dir.display()),
+        format!("--remote-debugging-port={cdp_port}"),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+    ];
+    if hide_banner {
+        args.push("--disable-infobars".to_string());
+        args.push("--silent-debugger-extension-api".to_string());
+    }
+    args.push(aistudio_new_chat_url());
+    args
+}
+
 pub async fn launch_dedicated_browser(cdp_port: u16, preferred_browser: Option<&str>) -> Result<CdpEndpoint> {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -778,14 +963,11 @@ pub async fn launch_dedicated_browser(cdp_port: u16, preferred_browser: Option<&
     let profile_dir = easy_mcp_home().join(profile_sub);
     let _ = fs::create_dir_all(&profile_dir);
 
+    let hide_banner = load_aistudio_prefs().hide_remote_debugging_banner;
+    let launch_args = build_dedicated_browser_args(&profile_dir, cdp_port, hide_banner);
+
     StdCommand::new(&chosen.path)
-        .args([
-            format!("--user-data-dir={}", profile_dir.display()),
-            format!("--remote-debugging-port={cdp_port}"),
-            "--no-first-run".to_string(),
-            "--no-default-browser-check".to_string(),
-            aistudio_new_chat_url(),
-        ])
+        .args(&launch_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

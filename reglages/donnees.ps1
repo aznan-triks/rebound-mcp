@@ -101,6 +101,8 @@ $Champs = @(
      Aide = 'cfg.auto_project_context.help' }
   @{ Fichier = 'easy'; Cle = 'aistudio.autoApproveCdpPrompt'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.aistudio_auto_approve.label'; Type = 'oui-non'; Requis = $false; Defaut = $false
      Aide = 'cfg.aistudio_auto_approve.help' }
+  @{ Fichier = 'easy'; Cle = 'aistudio.hideRemoteDebuggingBanner'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.aistudio_hide_banner.label'; Type = 'oui-non'; Requis = $false; Defaut = $false
+     Aide = 'cfg.aistudio_hide_banner.help' }
   @{ Fichier = 'easy'; Cle = 'rules.mcpConfigFiles'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.mcp_config_files.label'; Type = 'liste'; Requis = $false
      Aide = 'cfg.mcp_config_files.help' }
   @{ Fichier = 'easy'; Cle = 'rules.protectUserMouse'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.protect_user_mouse.label'; Type = 'oui-non'; Requis = $true; Defaut = $true

@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.53.0';
+  const AUTOCONTINUE_VERSION = '3.54.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -163,6 +163,7 @@
     autoWrapUpPct: 90,
     autoSendIdleDraft: true, // Auto-send an idle user draft after idleDraftDelaySec of inactivity (ON by default, cancellable)
     idleDraftDelaySec: 10,
+    confirmDestructive: true, // Ask inline confirmation before cancel/stop/reject/reset actions (ON by default, opt-out)
     customPrompt: '',
   };
 
@@ -5633,6 +5634,15 @@
           return DEFAULT_CONFIG.idleDraftDelaySec;
         }
       })(),
+      confirmDestructive: (() => {
+        try {
+          const saved = localStorage.getItem('rebound_ac_confirm_destructive_v1');
+          return saved === null ? DEFAULT_CONFIG.confirmDestructive !== false : saved !== '0';
+        } catch {
+          return DEFAULT_CONFIG.confirmDestructive !== false;
+        }
+      })(),
+      pendingUiConfirm: null,
       sessionWrapUpSent: false,
       justEnabled: false,
       customPrompt: '',
@@ -5708,12 +5718,20 @@
       })(),
       toolBridgeResultBudgetChars: Number(adapter.defaultResultBudgetChars || 28000),
       toolBridgeAutoArm: true,
+      toolBridgeSyncing: false,
+      toolBridgeLastSyncAt: 0,
+      toolBridgeLastSyncError: '',
+      toolBridgeExtInvalidated: false,
+      toolBridgeArmed: false,
+      toolBridgeArmedProjects: [],
+      toolBridgeArmedAtMs: 0,
       toolBridgeTurnCount: 0,
       toolBridgeContext: { pct: 0, estTokens: 0, windowTokens: Number(adapter.contextWindowTokens || 128000), level: 'ok', turnCount: 0 },
       toolBridgeFiles: [],
       toolBridgeFilesFetchedAt: 0,
       toolBridgeSystemPrompt: '',
       pendingToolCalls: null,
+      advSettingsOpen: false,
       pillCollapsed: (() => {
         try { return localStorage.getItem('rebound_ac_pill_collapsed_v1') === '1'; } catch { return false; }
       })(),
@@ -6006,20 +6024,136 @@
     const chatCallStatuses = new Map();
     let chatDomEnhanceTimer = null;
 
+    function hasBridgeTransport() {
+      if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') return true;
+      return Boolean(typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function');
+    }
+
+    function isExtInvalidatedError(errStr) {
+      return /extension context invalidated|could not establish connection|receiving end does not exist/i.test(String(errStr || ''));
+    }
+
+    function formatShortClock(tsMs) {
+      const n = Number(tsMs || 0);
+      if (!n) return '';
+      try {
+        const d = new Date(n);
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mm = String(d.getMinutes()).padStart(2, '0');
+        return `${hh}:${mm}`;
+      } catch {
+        return '';
+      }
+    }
+
     async function sendToolBridgeMsg(msg) {
-      if (typeof window.__reboundCdpSend === 'function') {
+      if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+        state.toolBridgeExtInvalidated = false;
         return window.__reboundCdpSend(msg);
       }
       if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
         return new Promise(resolve => {
           try {
-            chrome.runtime.sendMessage(msg, resp => resolve(resp || { ok: false, error: 'Empty extension reply' }));
+            chrome.runtime.sendMessage(msg, resp => {
+              const lastErr = (chrome.runtime && chrome.runtime.lastError && chrome.runtime.lastError.message) || '';
+              if (lastErr) {
+                if (isExtInvalidatedError(lastErr)) {
+                  state.toolBridgeExtInvalidated = true;
+                }
+                resolve({ ok: false, error: lastErr, extInvalidated: isExtInvalidatedError(lastErr) });
+                return;
+              }
+              if (!resp) {
+                resolve({ ok: false, error: 'Empty extension reply' });
+                return;
+              }
+              state.toolBridgeExtInvalidated = false;
+              resolve(resp);
+            });
           } catch (err) {
-            resolve({ ok: false, error: String(err && err.message ? err.message : err) });
+            const errStr = String(err && err.message ? err.message : err);
+            const invalidated = isExtInvalidatedError(errStr);
+            if (invalidated) {
+              state.toolBridgeExtInvalidated = true;
+            }
+            resolve({ ok: false, error: errStr, extInvalidated: invalidated });
           }
         });
       }
       return { ok: false, error: 'No rebound-mcp transport available' };
+    }
+
+    function reconcileThreadArmedState() {
+      if (!adapter.supportsToolBridge || !CA || typeof CA.detectThreadArmedState !== 'function') {
+        return { armed: Boolean(state.toolBridgeArmed), projects: state.toolBridgeArmedProjects || [], source: 'state', userTurns: 0, modelTurns: 0 };
+      }
+      const dom = CA.detectThreadArmedState(document, adapter);
+      if (dom.armed) {
+        state.toolBridgeArmed = true;
+        if (dom.projects.length) state.toolBridgeArmedProjects = dom.projects;
+        return dom;
+      }
+      // Keep fresh optimistic flag briefly while React mounts the just-submitted 1st turn bubble.
+      const optimisticFresh = Boolean(
+        state.toolBridgeArmed &&
+        state.toolBridgeArmedAtMs &&
+        (Date.now() - state.toolBridgeArmedAtMs < 8000) &&
+        dom.userTurns === 0
+      );
+      if (!optimisticFresh) {
+        state.toolBridgeArmed = false;
+        state.toolBridgeArmedProjects = [];
+      }
+      return optimisticFresh
+        ? { armed: true, projects: state.toolBridgeArmedProjects || [], source: 'optimistic', userTurns: dom.userTurns, modelTurns: dom.modelTurns }
+        : dom;
+    }
+
+    function getBridgeReadiness() {
+      const domArmed = reconcileThreadArmedState();
+      const connProjs = (state.toolBridgeProjects || []).filter(p => p && p.enabled !== false && p.connected);
+      const selProjs = getSelectedToolBridgeProjects();
+      const info = {
+        hasCdp: Boolean(typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function'),
+        hasExtension: Boolean(typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function'),
+        extInvalidated: Boolean(state.toolBridgeExtInvalidated),
+        syncing: Boolean(state.toolBridgeSyncing),
+        lastSyncAt: Number(state.toolBridgeLastSyncAt || 0),
+        lastSyncError: String(state.toolBridgeLastSyncError || ''),
+        connectedCount: connProjs.length,
+        selectedCount: selProjs.length,
+        totalConfigured: Array.isArray(state.toolBridgeProjects) ? state.toolBridgeProjects.length : 0,
+        threadArmed: Boolean(domArmed.armed),
+        armedProjects: domArmed.projects || [],
+        autoArm: Boolean(state.toolBridgeAutoArm),
+        isBlankChat: domArmed.userTurns === 0 && domArmed.modelTurns === 0,
+      };
+      if (CA && typeof CA.resolveBridgeReadiness === 'function') {
+        return CA.resolveBridgeReadiness(info);
+      }
+      return {
+        extension: { level: info.extInvalidated ? 'err' : 'ok', label: info.extInvalidated ? 'Reload tab' : (info.hasCdp ? 'CDP live' : 'Ext OK'), detail: '' },
+        projects: { level: connProjs.length ? 'ok' : 'warn', label: connProjs.length ? `${selProjs.length}/${connProjs.length}` : 'No project', detail: '' },
+        thread: { level: info.threadArmed ? 'ok' : 'idle', label: info.threadArmed ? 'Armed' : 'Unarmed', detail: '' },
+        overall: info.extInvalidated ? 'err' : (info.threadArmed ? 'ok' : 'idle'),
+        pillChip: info.extInvalidated ? 'Reload' : (info.threadArmed ? 'Armed' : ''),
+      };
+    }
+
+    function shouldInterceptFirstMessageArm(submittedTxt) {
+      if (!adapter.supportsToolBridge || !state.toolBridgeAutoArm || !CA) return false;
+      const clean = String(submittedTxt || '').trim();
+      if (!clean || clean.startsWith('/') || clean.includes('<!-- REBOUND_MCP_START -->') || clean.includes('<rebound_results')) {
+        return false;
+      }
+      if (Array.isArray(state.toolBridgeSelectedIds) && state.toolBridgeSelectedIds.length === 0) {
+        return false;
+      }
+      const domArmed = reconcileThreadArmedState();
+      if (domArmed.armed || domArmed.userTurns > 0 || domArmed.modelTurns > 0) return false;
+      if (getSelectedToolBridgeProjects().length > 0) return true;
+      // Intercept even before initial GET_STATE completes so fast 1st messages never slip out unarmed.
+      return !state.toolBridgeLastSyncAt && !state.toolBridgeExtInvalidated && hasBridgeTransport();
     }
 
     function getSelectedToolBridgeProjects() {
@@ -6083,6 +6217,7 @@
             pendingToolCalls: state.pendingToolCalls,
             onApprove: approvePendingToolCalls,
             onReject: rejectPendingToolCalls,
+            confirmDestructive: state.confirmDestructive !== false,
           });
         }
         if (typeof CA.estimateConversationContext === 'function') {
@@ -6090,6 +6225,7 @@
             contextWindowTokens: adapter.contextWindowTokens || 128000,
           });
         }
+        reconcileThreadArmedState();
       } catch { /* ignore */ }
     }
 
@@ -6225,18 +6361,34 @@
       if (!adapter.supportsToolBridge || !state.toolBridgeAutoArm || !CA) return false;
       const clean = String(rawText || '').trim();
       if (!clean || clean.includes('<!-- REBOUND_MCP_START -->') || clean.includes('<rebound_results')) return false;
-      const users = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document) : [];
-      const models = typeof adapter.findModelTurns === 'function' ? adapter.findModelTurns(document) : [];
-      if (users.length > 0 || models.length > 0) return false;
-      if (!state.toolBridgeProjects.length) {
-        await refreshToolBridgeState();
-      }
-      const preamble = buildActiveCompactPreamble();
-      if (!preamble) return false;
-      const wrapped = CA.wrapFirstUserMessage(clean, preamble, { skipSlash: true });
-      if (!wrapped.armed) return false;
+      const domArmed = reconcileThreadArmedState();
+      if (domArmed.armed || domArmed.userTurns > 0 || domArmed.modelTurns > 0) return false;
       state.inFlight = true;
       try {
+        if ((!state.toolBridgeProjects.length || !state.toolBridgeLastSyncAt) && !state.toolBridgeExtInvalidated) {
+          await refreshToolBridgeState(false);
+        }
+        const selected = getSelectedToolBridgeProjects();
+        const preamble = buildActiveCompactPreamble();
+        if (!preamble || !selected.length || state.toolBridgeExtInvalidated) {
+          const fallbackRes = await adapter.submitPrompt(document, clean, {
+            allowNonEmpty: true,
+            allowAttachments: true,
+            lastSubmittedPrompt: state.lastSubmittedPrompt,
+            autoInjectedPrompts: state.autoInjectedPrompts,
+          });
+          if (fallbackRes && (fallbackRes === true || fallbackRes.ok)) {
+            state.lastUserSubmitAt = Date.now();
+            state.lastUserSubmittedText = clean;
+            const reason = state.toolBridgeExtInvalidated
+              ? 'Sent unarmed (extension reloaded — refresh tab)'
+              : 'Sent unarmed (no connected project)';
+            addLog('stop', reason, false);
+          }
+          return true;
+        }
+        const wrapped = CA.wrapFirstUserMessage(clean, preamble, { skipSlash: true });
+        if (!wrapped.armed) return false;
         if (!state.enabled) {
           setEnabled(true);
         }
@@ -6248,15 +6400,20 @@
           autoInjectedPrompts: state.autoInjectedPrompts,
         });
         if (res && (res === true || res.ok)) {
+          state.toolBridgeArmed = true;
+          state.toolBridgeArmedProjects = selected.map(p => p.name).filter(Boolean);
+          state.toolBridgeArmedAtMs = Date.now();
           state.lastSubmittedPrompt = wrapped.text;
           state.lastUserSubmitAt = Date.now();
           state.lastUserSubmittedText = clean;
           state.status = 'awaiting_response';
-          state.statusReason = 'Armed 1st message with compact preamble';
-          addLog('info', 'Auto-armed 1st message (inline compact preamble)', true);
+          state.statusReason = `Armed (${state.toolBridgeArmedProjects.join(', ')})`;
+          addLog('info', `Auto-armed 1st message (${state.toolBridgeArmedProjects.join(', ')})`, true);
           setTimeout(() => { runChatDomEnhancement(); render(); }, 600);
           return true;
         }
+        const failMsg = (res && res.reason) || 'Could not submit armed message';
+        addLog('stop', `Auto-arm failed: ${failMsg}`, false);
       } finally {
         state.inFlight = false;
         render();
@@ -6264,23 +6421,47 @@
       return false;
     }
 
-    async function refreshToolBridgeState() {
+    async function refreshToolBridgeState(manual) {
       if (!adapter.supportsToolBridge || typeof window === 'undefined' || !window.ReboundProtocol) return null;
+      if (state.toolBridgeSyncing) return null;
+      state.toolBridgeSyncing = true;
+      if (manual) state.toolBridgeLastSyncError = '';
+      render();
       try {
         const resp = await sendToolBridgeMsg({ type: 'GET_STATE', autoConnect: true });
+        state.toolBridgeLastSyncAt = Date.now();
         if (resp && resp.ok && resp.state) {
           state.toolBridgeProjects = Array.isArray(resp.state.projects) ? resp.state.projects : [];
           state.toolBridgeToolsByProject = (resp.state.toolsByProject && typeof resp.state.toolsByProject === 'object') ? resp.state.toolsByProject : {};
           state.toolBridgeInstructionsByProject = (resp.state.instructionsByProject && typeof resp.state.instructionsByProject === 'object') ? resp.state.instructionsByProject : {};
           state.toolBridgeSystemPrompt = String(resp.state.systemPrompt || '');
+          state.toolBridgeLastSyncError = '';
+          state.toolBridgeExtInvalidated = false;
           const srvMode = resp.state.settings && resp.state.settings.mode;
           if (srvMode === 'full_auto' || srvMode === 'read_auto' || srvMode === 'manual') {
             state.toolBridgeMode = srvMode;
           }
-          render();
+          reconcileThreadArmedState();
+          if (manual) {
+            const connCount = state.toolBridgeProjects.filter(p => p && p.enabled !== false && p.connected).length;
+            addLog('info', `Synced: ${connCount} project(s) connected`, connCount > 0);
+          }
           return resp.state;
         }
-      } catch { /* ignore */ }
+        const errMsg = (resp && resp.error) || 'Bridge unavailable';
+        state.toolBridgeLastSyncError = errMsg;
+        if (manual) {
+          addLog('stop', state.toolBridgeExtInvalidated ? 'Extension reloaded — press F5' : `Sync failed: ${errMsg}`, false);
+        }
+      } catch (err) {
+        const errMsg = String(err && err.message ? err.message : err);
+        state.toolBridgeLastSyncError = errMsg;
+        if (isExtInvalidatedError(errMsg)) state.toolBridgeExtInvalidated = true;
+        if (manual) addLog('stop', `Sync failed: ${errMsg}`, false);
+      } finally {
+        state.toolBridgeSyncing = false;
+        render();
+      }
       return null;
     }
 
@@ -6550,6 +6731,13 @@
       state.idleDraftRemainingSec = 0;
       state.idleDraftPausedSig = '';
       state.sessionWrapUpSent = false;
+      state.toolBridgeArmed = false;
+      state.toolBridgeArmedProjects = [];
+      state.toolBridgeArmedAtMs = 0;
+      state.pendingToolCalls = null;
+      if (chatFileCache) chatFileCache.clear();
+      seenToolTurnKeys.clear();
+      chatCallStatuses.clear();
       waitedTurnKey = '';
       state.previousTexts = [];
       attachedTurnKeys.clear();
@@ -8239,15 +8427,7 @@
           handleChatSlashCommand(composer, submittedTxt).catch(() => {});
           return;
         }
-        const usersNow = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document) : [];
-        const modelsNow = typeof adapter.findModelTurns === 'function' ? adapter.findModelTurns(document) : [];
-        if (
-          state.toolBridgeAutoArm &&
-          usersNow.length === 0 &&
-          modelsNow.length === 0 &&
-          !submittedTxt.includes('<!-- REBOUND_MCP_START -->') &&
-          getSelectedToolBridgeProjects().length > 0
-        ) {
+        if (shouldInterceptFirstMessageArm(submittedTxt)) {
           ev.preventDefault();
           if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
           ev.stopPropagation();
@@ -8319,7 +8499,12 @@
       state.consecutiveRetries = 0;
       state.allowCount = 0;
       state.asyncWaitStreak = 0;
-      state.sessionWrapUpSent = false;
+      const quotaAtManualSend = getLiveUsageQuotaSnapshot(document);
+      const wrapThrManual = Math.max(50, Math.min(99, Number(state.autoWrapUpPct || 90)));
+      const alreadyHighQuota = Boolean(quotaAtManualSend && Number(quotaAtManualSend.pct || 0) >= wrapThrManual && Number(quotaAtManualSend.pct || 0) < 98);
+      if (!alreadyHighQuota) {
+        state.sessionWrapUpSent = false;
+      }
       state.sessionActivitySinceMs = Date.now();
       waitedTurnKey = '';
       clearDelayState();
@@ -8372,15 +8557,7 @@
             handleChatSlashCommand(comp, submittedTxt).catch(() => {});
             return;
           }
-          const usersNow = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document) : [];
-          const modelsNow = typeof adapter.findModelTurns === 'function' ? adapter.findModelTurns(document) : [];
-          if (
-            state.toolBridgeAutoArm &&
-            usersNow.length === 0 &&
-            modelsNow.length === 0 &&
-            !submittedTxt.includes('<!-- REBOUND_MCP_START -->') &&
-            getSelectedToolBridgeProjects().length > 0
-          ) {
+          if (shouldInterceptFirstMessageArm(submittedTxt)) {
             ev.preventDefault();
             if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
             ev.stopPropagation();
@@ -8429,7 +8606,12 @@
         state.consecutiveRetries = 0;
         state.consecutiveSubmitFails = 0;
         state.allowCount = 0;
-        state.sessionWrapUpSent = false;
+        const quotaAtClickSend = getLiveUsageQuotaSnapshot(document);
+        const wrapThrClick = Math.max(50, Math.min(99, Number(state.autoWrapUpPct || 90)));
+        const alreadyHighClick = Boolean(quotaAtClickSend && Number(quotaAtClickSend.pct || 0) >= wrapThrClick && Number(quotaAtClickSend.pct || 0) < 98);
+        if (!alreadyHighClick) {
+          state.sessionWrapUpSent = false;
+        }
         state.sessionActivitySinceMs = Date.now();
         state.previousTexts = [];
         if (hasDraft && (state.status === 'composer_draft' || state.status === 'composer_attachment')) {
@@ -8512,9 +8694,34 @@
       .pill-grip:hover { color: #cbd5e1; }
       .pill-collapse-btn { background: transparent; color: #64748b; border: 0; border-radius: 999px; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; line-height: 1; cursor: pointer; padding: 0; }
       .pill-collapse-btn:hover { background: rgba(148,163,184,0.16); color: #e2e8f0; }
-      .ctx-chip { font-size: 10px; font-weight: 700; padding: 1.5px 6px; border-radius: 999px; background: rgba(20,83,45,0.7); color: #86efac; font-variant-numeric: tabular-nums; }
+      .ctx-chip { font-size: 10px; font-weight: 700; padding: 1.5px 6px; border-radius: 999px; background: rgba(20,83,45,0.7); color: #86efac; font-variant-numeric: tabular-nums; white-space: nowrap; }
       .ctx-chip.warn { background: rgba(120,53,15,0.8); color: #fde68a; }
-      .ctx-chip.critical { background: rgba(127,29,29,0.85); color: #fca5a5; }
+      .ctx-chip.critical, .ctx-chip.err { background: rgba(127,29,29,0.88); color: #fca5a5; }
+      .ctx-chip.syncing { background: rgba(30,58,138,0.85); color: #93c5fd; }
+      .ctx-chip.armed { background: rgba(20,83,45,0.82); color: #86efac; }
+      .ctx-chip.auto-arm { background: rgba(120,53,15,0.78); color: #fde68a; }
+      .r-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+      .r-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 6px; border-radius: 8px; background: #0d121b; border: 1px solid #243044; font-size: 10.5px; color: #cbd5e1; min-width: 0; }
+      .r-chip.ok { border-color: rgba(34,197,94,0.35); background: rgba(20,83,45,0.22); }
+      .r-chip.warn { border-color: rgba(245,158,11,0.42); background: rgba(120,53,15,0.2); }
+      .r-chip.err { border-color: rgba(239,68,68,0.48); background: rgba(127,29,29,0.26); color: #fecaca; }
+      .r-chip.syncing { border-color: rgba(59,130,246,0.45); background: rgba(30,58,138,0.24); }
+      .r-dot { width: 6px; height: 6px; border-radius: 50%; background: #64748b; flex-shrink: 0; }
+      .r-dot.ok { background: #22c55e; }
+      .r-dot.warn { background: #f59e0b; }
+      .r-dot.err { background: #ef4444; }
+      .r-dot.syncing { background: #3b82f6; animation: pulse 1s infinite; }
+      .r-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+      .r-banner { font-size: 11px; line-height: 1.35; padding: 6px 8px; border-radius: 8px; border: 1px solid rgba(239,68,68,0.48); background: rgba(127,29,29,0.26); color: #fecaca; }
+      .r-banner.warn { border-color: rgba(245,158,11,0.42); background: rgba(120,53,15,0.22); color: #fde68a; }
+      .tb-mode-row .seg-modes { width: 100%; display: grid; grid-template-columns: repeat(3, 1fr); }
+      .tb-actions-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+      .sync-meta { margin-left: auto; font-size: 10.5px; color: #94a3b8; font-variant-numeric: tabular-nums; white-space: nowrap; }
+      .adv-details { border: 1px solid #222c3c; border-radius: 9px; background: #0e131d; padding: 0; }
+      .adv-details summary { cursor: pointer; padding: 7px 9px; font-size: 11px; font-weight: 600; color: #94a3b8; user-select: none; list-style-position: inside; }
+      .adv-details summary:hover { color: #e2e8f0; }
+      .adv-body { padding: 4px 9px 9px; display: flex; flex-direction: column; gap: 7px; border-top: 1px solid #1c2534; }
+      .act-grid-sm { display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; }
       .ctx-meter { width: 100%; height: 5px; border-radius: 999px; background: #0b0f17; border: 1px solid #243044; overflow: hidden; }
       .ctx-meter-fill { height: 100%; background: #22c55e; transition: width .2s; }
       .ctx-meter-fill.warn { background: #f59e0b; }
@@ -8906,6 +9113,24 @@
       }
     }
 
+    function requestUiConfirm(opts) {
+      if (!opts || typeof opts.onConfirm !== 'function') return;
+      if (state.confirmDestructive === false) {
+        opts.onConfirm();
+        return;
+      }
+      state.pendingUiConfirm = {
+        title: String(opts.title || 'Confirm action?'),
+        note: String(opts.note || ''),
+        confirmLabel: String(opts.confirmLabel || 'Confirm'),
+        danger: opts.danger !== false,
+        onConfirm: opts.onConfirm,
+      };
+      state.drawerOpen = true;
+      state.pillCollapsed = false;
+      render();
+    }
+
     function render() {
       publishAutoState();
       const dotCls = !state.enabled
@@ -8916,6 +9141,7 @@
             ? 'warn'
             : 'on';
       const summary = formatPillSummary(state);
+      const readiness = adapter.supportsToolBridge ? getBridgeReadiness() : null;
       const allowProjectSelector = adapter.supportsProjectSelector !== false;
       const activeProjs = allowProjectSelector ? getActiveProjectsMeta() : [];
       const pillProjs = getPillProjectsMeta(allowProjectSelector);
@@ -8926,7 +9152,10 @@
         : (adapter.id === 'gemini' && state.geminiUsage && state.geminiUsage.pct5h != null
           ? ` · ${state.geminiUsage.pct5h}%`
           : '');
-      pill.title = summary.tooltip + projNamesTooltip + (liveUsage ? ` · Quota ${liveUsage.pct}% (${liveUsage.source})` : '');
+      const readinessTip = readiness
+        ? `\nBridge: ${readiness.extension.label} · Projects: ${readiness.projects.label} · Thread: ${readiness.thread.label}`
+        : '';
+      pill.title = summary.tooltip + projNamesTooltip + (liveUsage ? ` · Quota ${liveUsage.pct}% (${liveUsage.source})` : '') + readinessTip;
       pill.classList.toggle('collapsed', Boolean(state.pillCollapsed && !state.drawerOpen));
       pill.replaceChildren();
       const grip = document.createElement('span');
@@ -8941,7 +9170,12 @@
       });
       if (!state.pillCollapsed || state.drawerOpen) pill.append(grip);
       const dot = document.createElement('span');
-      dot.className = 'dot ' + (liveUsage && liveUsage.pct >= (state.autoWrapUpPct || 90) ? 'warn' : dotCls);
+      const finalDotCls = readiness && readiness.overall === 'err'
+        ? 'warn'
+        : (liveUsage && liveUsage.pct >= (state.autoWrapUpPct || 90)
+          ? 'warn'
+          : (!state.enabled && readiness && readiness.thread.label === 'Armed' ? 'on' : dotCls));
+      dot.className = 'dot ' + finalDotCls;
       pill.append(dot);
       const pillIcos = document.createElement('span');
       pillIcos.className = 'pill-icos';
@@ -8957,7 +9191,12 @@
       }
       if (pillIcos.childElementCount) pill.append(pillIcos);
       if (state.pillCollapsed && !state.drawerOpen) {
-        if (adapter.supportsToolBridge && state.toolBridgeContext && state.toolBridgeContext.pct > 0) {
+        if (readiness && readiness.overall === 'err') {
+          const errMini = document.createElement('span');
+          errMini.className = 'ctx-chip err';
+          errMini.textContent = '!';
+          pill.append(errMini);
+        } else if (adapter.supportsToolBridge && state.toolBridgeContext && state.toolBridgeContext.pct > 0) {
           const ctxMini = document.createElement('span');
           ctxMini.className = `ctx-chip ${state.toolBridgeContext.level}`;
           ctxMini.textContent = `${state.toolBridgeContext.pct}%`;
@@ -8967,6 +9206,22 @@
         const lbl = document.createElement('span');
         lbl.textContent = summary.label + usagePillSuffix;
         pill.append(lbl);
+        if (readiness && readiness.pillChip) {
+          const rPill = document.createElement('span');
+          const rCls = readiness.overall === 'err'
+            ? 'err'
+            : readiness.overall === 'syncing'
+              ? 'syncing'
+              : readiness.pillChip === 'Armed'
+                ? 'armed'
+                : readiness.pillChip === 'Auto-arm'
+                  ? 'auto-arm'
+                  : 'warn';
+          rPill.className = `ctx-chip ${rCls}`;
+          rPill.textContent = readiness.pillChip;
+          rPill.title = `${readiness.extension.detail} · ${readiness.projects.detail} · ${readiness.thread.detail}`;
+          pill.append(rPill);
+        }
         if (adapter.supportsToolBridge && state.toolBridgeContext && state.toolBridgeContext.turnCount > 0) {
           const ctxChip = document.createElement('span');
           ctxChip.className = `ctx-chip ${state.toolBridgeContext.level}`;
@@ -8991,11 +9246,19 @@
           unqBtn.title = 'Cancel queued auto-send for your draft';
           unqBtn.addEventListener('click', ev => {
             ev.stopPropagation();
-            state.queuedDraftSig = '';
-            state.queuedDraftAt = 0;
-            addLog('info', 'Canceled queued draft auto-send', true);
-            render();
-            evaluatePage().catch(() => {});
+            requestUiConfirm({
+              title: 'Cancel queued draft auto-send?',
+              note: 'Your draft will stay in the composer and will not auto-send when the turn finishes.',
+              confirmLabel: 'Cancel queue',
+              danger: false,
+              onConfirm: () => {
+                state.queuedDraftSig = '';
+                state.queuedDraftAt = 0;
+                addLog('info', 'Canceled queued draft auto-send', true);
+                render();
+                evaluatePage().catch(() => {});
+              },
+            });
           });
           pill.append(unqBtn);
         } else if (state.status === 'composer_draft' || state.status === 'composer_attachment') {
@@ -9020,12 +9283,21 @@
             cancelCdBtn.title = 'Cancel the idle auto-send countdown and keep this draft locked';
             cancelCdBtn.addEventListener('click', ev => {
               ev.stopPropagation();
-              state.idleDraftPausedSig = state.lastDraftInfo.signature || '';
-              state.idleDraftSince = 0;
-              state.idleDraftRemainingSec = 0;
-              state.statusReason = formatDraftReason(state.lastDraftInfo);
-              addLog('info', 'Canceled idle auto-send — keeping draft locked', true);
-              render();
+              const sig = (state.lastDraftInfo && state.lastDraftInfo.signature) || '';
+              requestUiConfirm({
+                title: 'Cancel draft auto-send countdown?',
+                note: 'Your draft stays locked in the composer until you send or dismiss it.',
+                confirmLabel: 'Keep draft',
+                danger: false,
+                onConfirm: () => {
+                  state.idleDraftPausedSig = sig;
+                  state.idleDraftSince = 0;
+                  state.idleDraftRemainingSec = 0;
+                  state.statusReason = formatDraftReason(state.lastDraftInfo);
+                  addLog('info', 'Canceled idle auto-send — keeping draft locked', true);
+                  render();
+                },
+              });
             });
             pill.append(cancelCdBtn);
           }
@@ -9037,7 +9309,13 @@
         stopBtn.title = 'Stop Auto-Continue immediately';
         stopBtn.addEventListener('click', ev => {
           ev.stopPropagation();
-          stopNow('Stopped immediately by user', false);
+          requestUiConfirm({
+            title: 'Stop Auto-Continue?',
+            note: 'Stops automatic continuation on this tab immediately.',
+            confirmLabel: 'STOP',
+            danger: true,
+            onConfirm: () => stopNow('Stopped immediately by user', false),
+          });
         });
         pill.append(stopBtn);
       } else {
@@ -9079,8 +9357,8 @@
         const liveStatus = drawer.querySelector('[data-rebound-status-line]');
         if (liveStatus) {
           liveStatus.textContent = state.statusReason
-            ? `Status: ${state.status} — ${state.statusReason} (${state.consecutiveCount}/${state.maxConsecutive})`
-            : `Status: ${state.status} (${state.consecutiveCount}/${state.maxConsecutive})`;
+            ? `${state.statusReason} (${state.consecutiveCount}/${formatTurnCap(state.maxConsecutive)})`
+            : `Status: ${state.status} (${state.consecutiveCount}/${formatTurnCap(state.maxConsecutive)})`;
         }
         return;
       }
@@ -9098,7 +9376,7 @@
       const headImg = makeIconImg(headSrc, headCustom ? 'pill-ico custom' : 'pill-ico', headCustom ? 22 : 17, headProj ? headProj.name : 'rebound-mcp');
       if (headImg) title.append(headImg);
       const tSpan = document.createElement('span');
-      tSpan.textContent = 'Rebound Auto-Continue';
+      tSpan.textContent = 'Rebound';
       const tBadge = document.createElement('span');
       tBadge.className = 'badge';
       tBadge.textContent = `${adapter.label} · v${AUTOCONTINUE_VERSION}`;
@@ -9107,6 +9385,268 @@
       bClose.addEventListener('click', () => { state.drawerOpen = false; render(); });
       head.append(title, bClose);
       drawer.append(head);
+
+      if (state.pendingUiConfirm) {
+        const pc = state.pendingUiConfirm;
+        const pcBox = document.createElement('div');
+        pcBox.className = 'confirm-box';
+        pcBox.setAttribute('data-rebound-ui-confirm', '1');
+        const pcTitle = document.createElement('div');
+        pcTitle.className = 'confirm-title';
+        pcTitle.textContent = pc.title;
+        pcBox.append(pcTitle);
+        if (pc.note) {
+          const pcNote = document.createElement('div');
+          pcNote.className = 'muted';
+          pcNote.textContent = pc.note;
+          pcBox.append(pcNote);
+        }
+        const pcRow = document.createElement('div');
+        pcRow.className = 'row';
+        const bPcOk = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: pc.danger ? 'btn danger sm' : 'btn primary sm',
+          textContent: pc.confirmLabel,
+        });
+        bPcOk.addEventListener('click', () => {
+          const fn = pc.onConfirm;
+          state.pendingUiConfirm = null;
+          if (typeof fn === 'function') fn();
+          else render();
+        });
+        const bPcCancel = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn sm',
+          textContent: 'Cancel',
+        });
+        bPcCancel.addEventListener('click', () => {
+          state.pendingUiConfirm = null;
+          render();
+        });
+        pcRow.append(bPcCancel, bPcOk);
+        pcBox.append(pcRow);
+        drawer.append(pcBox);
+      }
+
+      // Chat-to-Agent card placed first on DeepSeek/Qwen so Bridge / Projects / Thread status is immediately visible.
+      if (adapter.supportsToolBridge && typeof window !== 'undefined' && window.ReboundProtocol) {
+        const tbBox = document.createElement('div');
+        tbBox.className = 'card';
+        tbBox.setAttribute('data-rebound-toolbridge-box', '1');
+        tbBox.style.padding = '8px 10px';
+        tbBox.style.gap = '7px';
+
+        const r = readiness || getBridgeReadiness();
+        const rStrip = document.createElement('div');
+        rStrip.className = 'r-strip';
+        rStrip.setAttribute('data-rebound-readiness-strip', '1');
+        const makeReadinessChip = (k, obj) => {
+          const chip = document.createElement('div');
+          chip.className = `r-chip ${obj.level || 'idle'}`;
+          chip.title = `${k}: ${obj.detail || obj.label}`;
+          const d = document.createElement('span');
+          d.className = `r-dot ${obj.level || 'idle'}`;
+          const t = document.createElement('span');
+          t.className = 'r-txt';
+          t.textContent = obj.label;
+          chip.append(d, t);
+          return chip;
+        };
+        rStrip.append(
+          makeReadinessChip('Bridge', r.extension),
+          makeReadinessChip('Projects', r.projects),
+          makeReadinessChip('Thread', r.thread)
+        );
+        tbBox.append(rStrip);
+
+        if (state.toolBridgeExtInvalidated) {
+          const ban = document.createElement('div');
+          ban.className = 'r-banner';
+          ban.textContent = 'Extension reloaded — refresh this tab (F5) to reconnect.';
+          tbBox.append(ban);
+        } else if (state.toolBridgeLastSyncError) {
+          const ban = document.createElement('div');
+          ban.className = 'r-banner warn';
+          ban.textContent = `Sync issue: ${state.toolBridgeLastSyncError}`;
+          tbBox.append(ban);
+        }
+
+        const connProjs = (state.toolBridgeProjects || []).filter(p => p && p.enabled !== false && p.connected);
+        const selProjs = getSelectedToolBridgeProjects();
+        if (connProjs.length) {
+          const pStrip = document.createElement('div');
+          pStrip.className = 'proj-strip';
+          const selSet = new Set(selProjs.map(p => p.id));
+          for (const p of connProjs) {
+            const isSel = selSet.has(p.id);
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = `proj-chip${isSel ? ' active' : ''}`;
+            chip.title = `${p.folder || p.name} (toggle in preamble)`;
+            const chk = document.createElement('span');
+            chk.textContent = isSel ? '\u2611' : '\u2610';
+            const nm = document.createElement('span');
+            nm.className = 'proj-chip-name';
+            nm.textContent = p.name;
+            chip.append(chk, nm);
+            chip.addEventListener('click', ev => {
+              ev.stopPropagation();
+              const next = new Set(selSet);
+              if (next.has(p.id)) next.delete(p.id);
+              else next.add(p.id);
+              state.toolBridgeSelectedIds = next.size === connProjs.length ? null : [...next];
+              saveSelectedToolBridgeIds();
+              render();
+            });
+            pStrip.append(chip);
+          }
+          tbBox.append(pStrip);
+        }
+
+        if (state.pendingToolCalls && Array.isArray(state.pendingToolCalls.calls)) {
+          const pInfo = state.pendingToolCalls;
+          const pRow = document.createElement('div');
+          pRow.className = 'row';
+          const pLbl = document.createElement('span');
+          pLbl.className = 'muted';
+          pLbl.textContent = `${pInfo.calls.length} call(s) waiting${pInfo.webToolsActive ? ' (web search ON)' : ''}`;
+          const bApprove = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm primary', textContent: 'Approve & Run' });
+          bApprove.addEventListener('click', () => approvePendingToolCalls(pInfo));
+          const bReject = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Reject' });
+          bReject.addEventListener('click', () => {
+            requestUiConfirm({
+              title: `Reject ${pInfo.calls.length} pending tool call(s)?`,
+              note: 'The assistant will not receive tool results for this turn.',
+              confirmLabel: 'Reject',
+              danger: true,
+              onConfirm: () => rejectPendingToolCalls(pInfo),
+            });
+          });
+          pRow.append(pLbl, bApprove, bReject);
+          tbBox.append(pRow);
+        }
+
+        const tbModeRow = document.createElement('div');
+        tbModeRow.className = 'tb-mode-row';
+        const tbModeSeg = document.createElement('div');
+        tbModeSeg.className = 'seg-modes';
+        for (const [mVal, mLbl] of [['full_auto', 'Full Auto'], ['read_auto', 'Read Auto'], ['manual', 'Manual']]) {
+          const mb = document.createElement('button');
+          mb.type = 'button';
+          mb.className = 'seg-mode-btn' + (state.toolBridgeMode === mVal ? ' active' : '');
+          mb.textContent = mLbl;
+          mb.addEventListener('click', ev => {
+            ev.stopPropagation();
+            state.toolBridgeMode = mVal;
+            render();
+          });
+          tbModeSeg.append(mb);
+        }
+        tbModeRow.append(tbModeSeg);
+        tbBox.append(tbModeRow);
+
+        const tbActions = document.createElement('div');
+        tbActions.className = 'tb-actions-row';
+        const bInject = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn sm primary',
+          textContent: r.thread.label === 'Armed' ? 'Re-arm' : 'Arm Now',
+        });
+        bInject.title = r.thread.label === 'Armed'
+          ? 'Re-inject compact preamble into this thread'
+          : 'Inject compact preamble into this thread now';
+        bInject.disabled = state.toolBridgeSyncing || state.toolBridgeExtInvalidated;
+        bInject.addEventListener('click', async () => {
+          await refreshToolBridgeState(false);
+          const pre = buildActiveCompactPreamble();
+          if (!pre) {
+            addLog('stop', state.toolBridgeExtInvalidated ? 'Extension reloaded — press F5' : 'No connected project selected', false);
+            return;
+          }
+          const sel = getSelectedToolBridgeProjects();
+          const res = await adapter.submitPrompt(document, pre, { allowNonEmpty: false });
+          if (res && res.ok) {
+            state.toolBridgeArmed = true;
+            state.toolBridgeArmedProjects = sel.map(p => p.name).filter(Boolean);
+            state.toolBridgeArmedAtMs = Date.now();
+            addLog('info', `Armed thread (${state.toolBridgeArmedProjects.join(', ')})`, true);
+            setTimeout(() => { runChatDomEnhancement(); render(); }, 600);
+          } else {
+            addLog('stop', (res && res.reason) || 'Inject failed', false);
+          }
+          render();
+        });
+        const bHandoff = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: '/handoff' });
+        bHandoff.title = 'Open a fresh armed chat with plan + git state';
+        bHandoff.disabled = state.toolBridgeExtInvalidated;
+        bHandoff.addEventListener('click', () => { runChatHandoff().catch(() => {}); });
+        const bSyncTb = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn sm',
+          textContent: state.toolBridgeSyncing ? 'Syncing…' : 'Sync',
+        });
+        bSyncTb.title = 'Refresh MCP projects and @file index';
+        bSyncTb.disabled = state.toolBridgeSyncing;
+        bSyncTb.addEventListener('click', () => {
+          refreshToolBridgeState(true).catch(() => {});
+          fetchToolBridgeProjectFiles(true).catch(() => {});
+        });
+        const syncMeta = document.createElement('span');
+        syncMeta.className = 'sync-meta';
+        syncMeta.textContent = state.toolBridgeSyncing
+          ? '...'
+          : (state.toolBridgeLastSyncAt ? formatShortClock(state.toolBridgeLastSyncAt) : '');
+        tbActions.append(bInject, bHandoff, bSyncTb, syncMeta);
+        tbBox.append(tbActions);
+
+        const ctxInfo = state.toolBridgeContext || { pct: 0, estTokens: 0, windowTokens: 128000, level: 'ok' };
+        const ctxRow = document.createElement('div');
+        ctxRow.className = 'row';
+        const ctxLbl = document.createElement('span');
+        ctxLbl.className = 'muted';
+        const cacheSz = chatFileCache ? chatFileCache.size() : 0;
+        ctxLbl.textContent = `Ctx ~${ctxInfo.pct}% (${Math.round((ctxInfo.estTokens || 0) / 1000)}k/${Math.round((ctxInfo.windowTokens || 128000) / 1000)}k)${cacheSz ? ` · ${cacheSz} cache` : ''}`;
+        const budgetSel = document.createElement('select');
+        budgetSel.title = 'Max size per <rebound_results> reply';
+        const presets = (CA && Array.isArray(CA.CHAT_BUDGET_PRESETS)) ? CA.CHAT_BUDGET_PRESETS : [{ value: 28000, label: '28 KB' }];
+        for (const pr of presets) {
+          const opt = new Option(pr.label, String(pr.value), false, Number(state.toolBridgeResultBudgetChars) === pr.value);
+          budgetSel.append(opt);
+        }
+        budgetSel.addEventListener('change', () => {
+          state.toolBridgeResultBudgetChars = Number(budgetSel.value) || 28000;
+          addLog('info', `Result budget: ${Math.round(state.toolBridgeResultBudgetChars / 1000)} KB`, true);
+          render();
+        });
+        ctxRow.append(ctxLbl, budgetSel);
+        tbBox.append(ctxRow);
+
+        const meter = document.createElement('div');
+        meter.className = 'ctx-meter';
+        const mFill = document.createElement('div');
+        mFill.className = `ctx-meter-fill ${ctxInfo.level || 'ok'}`;
+        mFill.style.width = `${Math.max(2, Math.min(100, Number(ctxInfo.pct || 0)))}%`;
+        meter.append(mFill);
+        tbBox.append(meter);
+
+        const armRow = document.createElement('div');
+        armRow.className = 'row';
+        const armLbl = document.createElement('label');
+        armLbl.style.display = 'inline-flex';
+        armLbl.style.alignItems = 'center';
+        armLbl.style.gap = '6px';
+        armLbl.style.cursor = 'pointer';
+        armLbl.title = 'Prepend compact ~600-token preamble automatically on the 1st message of a blank chat';
+        const armCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: Boolean(state.toolBridgeAutoArm) });
+        armCb.addEventListener('change', () => { state.toolBridgeAutoArm = armCb.checked; render(); });
+        const armTxt = document.createElement('span');
+        armTxt.className = 'muted';
+        armTxt.textContent = 'Auto-arm 1st message';
+        armLbl.append(armCb, armTxt);
+        armRow.append(armLbl);
+        tbBox.append(armRow);
+        drawer.append(tbBox);
+      }
 
       const ctrl = document.createElement('div');
       ctrl.className = 'card';
@@ -9120,12 +9660,20 @@
       const togCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: state.enabled });
       togCb.addEventListener('change', () => setEnabled(togCb.checked));
       const togTxt = document.createElement('strong');
-      togTxt.textContent = state.enabled ? 'Active on this tab' : 'Enable on this tab (OFF by default)';
+      togTxt.textContent = state.enabled ? 'Auto-Continue ON' : 'Auto-Continue OFF';
       togLbl.append(togCb, togTxt);
       togRow.append(togLbl);
       if (state.enabled) {
         const bStop = Object.assign(document.createElement('button'), { type: 'button', className: 'btn danger sm', textContent: 'STOP' });
-        bStop.addEventListener('click', () => stopNow('Stopped immediately by user', false));
+        bStop.addEventListener('click', () => {
+          requestUiConfirm({
+            title: 'Stop Auto-Continue?',
+            note: 'Stops automatic continuation on this tab immediately.',
+            confirmLabel: 'STOP',
+            danger: true,
+            onConfirm: () => stopNow('Stopped immediately by user', false),
+          });
+        });
         togRow.append(bStop);
       }
       ctrl.append(togRow);
@@ -9151,13 +9699,14 @@
       const allowTxt = document.createElement('span');
       allowTxt.className = 'muted';
       const allowOptsNow = getAllowButtonOpts();
-      allowTxt.textContent = allowOptsNow.preferAlwaysAllow
-        ? 'Auto-accept tool prompts (Full Trust → Always allow)'
-        : 'Auto-accept tool prompts (prefers Allow once)';
+      allowTxt.textContent = 'Auto-accept prompts';
+      allowLbl.title = allowOptsNow.preferAlwaysAllow
+        ? 'Full Trust: clicks Always allow on tool approval prompts'
+        : 'Prefers Allow once on tool approval prompts';
       allowLbl.append(allowCb, allowTxt);
       const allowCnt = document.createElement('span');
       allowCnt.className = 'muted';
-      allowCnt.textContent = state.allowCount ? `${state.allowCount} accepted` : '';
+      allowCnt.textContent = state.allowCount ? `${state.allowCount} ok` : '';
       allowRow.append(allowLbl, allowCnt);
       ctrl.append(allowRow);
 
@@ -9177,7 +9726,8 @@
       });
       const attachTxt = document.createElement('span');
       attachTxt.className = 'muted';
-      attachTxt.textContent = 'Auto-attach MCP files & [REBOUND_ATTACH]';
+      attachTxt.textContent = 'Auto-attach files';
+      attachLbl.title = 'Auto-attach queued MCP files & [REBOUND_ATTACH] directives';
       attachLbl.append(attachCb, attachTxt);
       const pendingAttCount = collectPendingAttachments(state.groundTruth, consumedAttachmentIds).ids.length;
       const attachCnt = document.createElement('span');
@@ -9209,7 +9759,7 @@
       });
       const autoDraftTxt = document.createElement('span');
       autoDraftTxt.className = 'muted';
-      autoDraftTxt.textContent = 'Auto-send idle draft (s)';
+      autoDraftTxt.textContent = 'Auto-send draft (s)';
       autoDraftLbl.title = 'When enabled (default), an idle draft (text and/or attachment) in the composer auto-sends alone after the configured pause once typing stops (cancellable via Cancel / Keep draft). Pressing Enter while streaming queues it for immediate send on turn end.';
       autoDraftLbl.append(autoDraftCb, autoDraftTxt);
       const autoDraftDelayInp = Object.assign(document.createElement('input'), {
@@ -9233,8 +9783,8 @@
       statusLine.className = 'muted';
       statusLine.setAttribute('data-rebound-status-line', '1');
       statusLine.textContent = state.statusReason
-        ? `Status: ${state.status} — ${state.statusReason} (${state.consecutiveCount}/${state.maxConsecutive})`
-        : `Status: ${state.status} (${state.consecutiveCount}/${state.maxConsecutive})`;
+        ? `${state.statusReason} (${state.consecutiveCount}/${formatTurnCap(state.maxConsecutive)})`
+        : `Status: ${state.status} (${state.consecutiveCount}/${formatTurnCap(state.maxConsecutive)})`;
       ctrl.append(statusLine);
 
       if (state.enabled && state.queuedDraftSig) {
@@ -9252,11 +9802,19 @@
           title: 'Keep this draft in the composer without sending it automatically when the turn ends',
         });
         bCancelQ.addEventListener('click', () => {
-          state.queuedDraftSig = '';
-          state.queuedDraftAt = 0;
-          addLog('info', 'Canceled queued draft auto-send', true);
-          render();
-          evaluatePage().catch(() => {});
+          requestUiConfirm({
+            title: 'Cancel queued draft auto-send?',
+            note: 'Your draft stays in the composer and will not auto-send on turn end.',
+            confirmLabel: 'Cancel queue',
+            danger: false,
+            onConfirm: () => {
+              state.queuedDraftSig = '';
+              state.queuedDraftAt = 0;
+              addLog('info', 'Canceled queued draft auto-send', true);
+              render();
+              evaluatePage().catch(() => {});
+            },
+          });
         });
         qRow.append(qTxt, bCancelQ);
         ctrl.append(qRow);
@@ -9295,11 +9853,19 @@
         }) : null;
         if (bKeepDraft) {
           bKeepDraft.addEventListener('click', () => {
-            state.idleDraftPausedSig = dInfo.signature || '';
-            state.idleDraftSince = 0;
-            state.idleDraftRemainingSec = 0;
-            addLog('info', 'Paused idle auto-send for current draft', true);
-            render();
+            requestUiConfirm({
+              title: 'Pause idle auto-send and keep draft?',
+              note: 'Your draft stays locked in the composer until you send or dismiss it.',
+              confirmLabel: 'Keep draft',
+              danger: false,
+              onConfirm: () => {
+                state.idleDraftPausedSig = dInfo.signature || '';
+                state.idleDraftSince = 0;
+                state.idleDraftRemainingSec = 0;
+                addLog('info', 'Paused idle auto-send for current draft', true);
+                render();
+              },
+            });
           });
         }
         const bDismissDraft = Object.assign(document.createElement('button'), {
@@ -9309,23 +9875,31 @@
           title: 'Dismiss this detected draft once and resume Auto-Continue immediately',
         });
         bDismissDraft.addEventListener('click', () => {
-          const curInfo = inspectLiveDraft(false);
-          if (curInfo && curInfo.signature) {
-            state.dismissedDraftSig = curInfo.signature;
-          } else if (state.lastDraftInfo && state.lastDraftInfo.signature) {
-            state.dismissedDraftSig = state.lastDraftInfo.signature;
-          }
-          state.composerDraftArmed = false;
-          state.queuedDraftSig = '';
-          state.queuedDraftAt = 0;
-          state.idleDraftSince = 0;
-          state.idleDraftRemainingSec = 0;
-          state.lastDraftInfo = null;
-          state.status = 'watching';
-          state.statusReason = 'Draft ignored — resuming...';
-          addLog('info', 'User dismissed Draft lock — resuming', true);
-          render();
-          evaluatePage().catch(() => {});
+          requestUiConfirm({
+            title: 'Ignore this draft and continue?',
+            note: 'Auto-Continue will resume right away without waiting for this composer draft.',
+            confirmLabel: 'Ignore & continue',
+            danger: false,
+            onConfirm: () => {
+              const curInfo = inspectLiveDraft(false);
+              if (curInfo && curInfo.signature) {
+                state.dismissedDraftSig = curInfo.signature;
+              } else if (state.lastDraftInfo && state.lastDraftInfo.signature) {
+                state.dismissedDraftSig = state.lastDraftInfo.signature;
+              }
+              state.composerDraftArmed = false;
+              state.queuedDraftSig = '';
+              state.queuedDraftAt = 0;
+              state.idleDraftSince = 0;
+              state.idleDraftRemainingSec = 0;
+              state.lastDraftInfo = null;
+              state.status = 'watching';
+              state.statusReason = 'Draft ignored — resuming...';
+              addLog('info', 'User dismissed Draft lock — resuming', true);
+              render();
+              evaluatePage().catch(() => {});
+            },
+          });
         });
         if (bSendDraft && bKeepDraft) drRow.append(drTxt, bSendDraft, bKeepDraft, bDismissDraft);
         else if (bSendDraft) drRow.append(drTxt, bSendDraft, bDismissDraft);
@@ -9355,6 +9929,15 @@
         ctrl.append(cdRow);
       }
 
+      const advDetails = document.createElement('details');
+      advDetails.className = 'adv-details';
+      advDetails.open = Boolean(state.advSettingsOpen);
+      advDetails.addEventListener('toggle', () => { state.advSettingsOpen = advDetails.open; });
+      const advSum = document.createElement('summary');
+      advSum.textContent = 'More settings';
+      const advBody = document.createElement('div');
+      advBody.className = 'adv-body';
+
       const gtLine = document.createElement('div');
       gtLine.className = 'muted';
       const gt = state.groundTruth;
@@ -9381,9 +9964,9 @@
       } else if (typeof window.__reboundCdpSend === 'function') {
         gtLine.textContent = 'MCP ground truth: CDP bridge ready (no running MCP server)';
       } else {
-        gtLine.textContent = 'Bridge: DOM + [REBOUND_DONE]/[REBOUND_ASK] tags';
+        gtLine.textContent = 'DOM tags: [REBOUND_DONE] / [REBOUND_ASK]';
       }
-      ctrl.append(gtLine);
+      advBody.append(gtLine);
 
       if (allowProjectSelector && activeProjs.length) {
         const strip = document.createElement('div');
@@ -9413,161 +9996,14 @@
           const isSelected = state.projectScope === key || (state.projectScope === 'auto' && gt && gt.scopeMatched && gt.matchedProject === p.name);
           strip.append(makeScopeBtn(p.name, key, `Pin this tab to ${p.folder || p.name}`, Boolean(isSelected), p.iconDataUrl || getDefaultIconSrc(), isCustomIconProj(p)));
         }
-        ctrl.append(strip);
+        (adapter.supportsToolBridge ? advBody : ctrl).append(strip);
       }
 
-      if (adapter.supportsToolBridge && typeof window !== 'undefined' && window.ReboundProtocol) {
-        const tbBox = document.createElement('div');
-        tbBox.className = 'card';
-        tbBox.setAttribute('data-rebound-toolbridge-box', '1');
-        tbBox.style.padding = '8px 10px';
-        tbBox.style.gap = '6px';
-        const tbHead = document.createElement('div');
-        tbHead.className = 'row';
-        const tbTitle = document.createElement('strong');
-        tbTitle.style.fontSize = '11.5px';
-        tbTitle.textContent = `${adapter.label || 'Web'} Chat-to-Agent`;
-        const connProjs = (state.toolBridgeProjects || []).filter(p => p && p.enabled !== false && p.connected);
-        const selProjs = getSelectedToolBridgeProjects();
-        const tbMeta = document.createElement('span');
-        tbMeta.className = 'muted';
-        tbMeta.textContent = connProjs.length ? `${selProjs.length}/${connProjs.length} selected` : 'Not connected';
-        tbHead.append(tbTitle, tbMeta);
-        tbBox.append(tbHead);
-
-        // Checked projects filter (scopes the ~600-token inline preamble)
-        if (connProjs.length) {
-          const pStrip = document.createElement('div');
-          pStrip.className = 'proj-strip';
-          const selSet = new Set(selProjs.map(p => p.id));
-          for (const p of connProjs) {
-            const isSel = selSet.has(p.id);
-            const chip = document.createElement('button');
-            chip.type = 'button';
-            chip.className = `proj-chip${isSel ? ' active' : ''}`;
-            chip.title = `${p.folder || p.name} (click to include/exclude in inline preamble)`;
-            const chk = document.createElement('span');
-            chk.textContent = isSel ? '\u2611' : '\u2610';
-            const nm = document.createElement('span');
-            nm.className = 'proj-chip-name';
-            nm.textContent = p.name;
-            chip.append(chk, nm);
-            chip.addEventListener('click', ev => {
-              ev.stopPropagation();
-              const next = new Set(selSet);
-              if (next.has(p.id)) next.delete(p.id);
-              else next.add(p.id);
-              state.toolBridgeSelectedIds = next.size === connProjs.length ? null : [...next];
-              saveSelectedToolBridgeIds();
-              render();
-            });
-            pStrip.append(chip);
-          }
-          tbBox.append(pStrip);
-        }
-
-        // Live 128k context gauge + result budget selector
-        const ctxInfo = state.toolBridgeContext || { pct: 0, estTokens: 0, windowTokens: 128000, level: 'ok' };
-        const ctxRow = document.createElement('div');
-        ctxRow.className = 'row';
-        const ctxLbl = document.createElement('span');
-        ctxLbl.className = 'muted';
-        const cacheSz = chatFileCache ? chatFileCache.size() : 0;
-        ctxLbl.textContent = `Context ~${ctxInfo.pct}% (${Math.round((ctxInfo.estTokens || 0) / 1000)}k/${Math.round((ctxInfo.windowTokens || 128000) / 1000)}k)${cacheSz ? ` · ${cacheSz} cached` : ''}`;
-        const budgetSel = document.createElement('select');
-        budgetSel.title = 'Max chars per <rebound_results> payload (adaptive 128k budget)';
-        const presets = (CA && Array.isArray(CA.CHAT_BUDGET_PRESETS)) ? CA.CHAT_BUDGET_PRESETS : [{ value: 28000, label: '28 KB' }];
-        for (const pr of presets) {
-          const opt = new Option(pr.label, String(pr.value), false, Number(state.toolBridgeResultBudgetChars) === pr.value);
-          budgetSel.append(opt);
-        }
-        budgetSel.addEventListener('change', () => {
-          state.toolBridgeResultBudgetChars = Number(budgetSel.value) || 28000;
-          addLog('info', `Result budget set to ${Math.round(state.toolBridgeResultBudgetChars / 1000)} KB`, true);
-          render();
-        });
-        ctxRow.append(ctxLbl, budgetSel);
-        tbBox.append(ctxRow);
-
-        const meter = document.createElement('div');
-        meter.className = 'ctx-meter';
-        const mFill = document.createElement('div');
-        mFill.className = `ctx-meter-fill ${ctxInfo.level || 'ok'}`;
-        mFill.style.width = `${Math.max(2, Math.min(100, Number(ctxInfo.pct || 0)))}%`;
-        meter.append(mFill);
-        tbBox.append(meter);
-
-        const armRow = document.createElement('div');
-        armRow.className = 'row';
-        const armLbl = document.createElement('label');
-        armLbl.style.display = 'inline-flex';
-        armLbl.style.alignItems = 'center';
-        armLbl.style.gap = '6px';
-        armLbl.style.cursor = 'pointer';
-        const armCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: Boolean(state.toolBridgeAutoArm) });
-        armCb.addEventListener('change', () => { state.toolBridgeAutoArm = armCb.checked; render(); });
-        const armTxt = document.createElement('span');
-        armTxt.className = 'muted';
-        armTxt.textContent = 'Auto-arm 1st message (~600 tok inline)';
-        armLbl.append(armCb, armTxt);
-        armRow.append(armLbl);
-        tbBox.append(armRow);
-
-        const tbModeSeg = document.createElement('div');
-        tbModeSeg.className = 'seg-modes';
-        for (const [mVal, mLbl] of [['full_auto', 'Full Auto'], ['read_auto', 'Read Auto'], ['manual', 'Manual']]) {
-          const mb = document.createElement('button');
-          mb.type = 'button';
-          mb.className = 'seg-mode-btn' + (state.toolBridgeMode === mVal ? ' active' : '');
-          mb.textContent = mLbl;
-          mb.addEventListener('click', ev => {
-            ev.stopPropagation();
-            state.toolBridgeMode = mVal;
-            render();
-          });
-          tbModeSeg.append(mb);
-        }
-        const tbActions = document.createElement('div');
-        tbActions.className = 'row';
-        tbActions.style.flexWrap = 'wrap';
-        const bInject = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm primary', textContent: 'Arm Now' });
-        bInject.title = 'Inject compact inline preamble into current chat';
-        bInject.addEventListener('click', async () => {
-          await refreshToolBridgeState();
-          const pre = buildActiveCompactPreamble();
-          if (!pre) {
-            addLog('stop', 'No selected project preamble to inject', false);
-            return;
-          }
-          const res = await adapter.submitPrompt(document, pre, { allowNonEmpty: false });
-          addLog('info', res && res.ok ? 'Injected compact <rebound_call> preamble' : ((res && res.reason) || 'Inject failed'), Boolean(res && res.ok));
-        });
-        const bHandoff = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: '/handoff' });
-        bHandoff.title = 'Compile plan + git state and open a fresh armed chat';
-        bHandoff.addEventListener('click', () => { runChatHandoff().catch(() => {}); });
-        const bSyncTb = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Sync' });
-        bSyncTb.addEventListener('click', () => { refreshToolBridgeState().catch(() => {}); fetchToolBridgeProjectFiles(true).catch(() => {}); });
-        tbActions.append(tbModeSeg, bInject, bHandoff, bSyncTb);
-        tbBox.append(tbActions);
-        if (state.pendingToolCalls && Array.isArray(state.pendingToolCalls.calls)) {
-          const pInfo = state.pendingToolCalls;
-          const pRow = document.createElement('div');
-          pRow.className = 'row';
-          const pLbl = document.createElement('span');
-          pLbl.className = 'muted';
-          pLbl.textContent = `${pInfo.calls.length} pending call(s)${pInfo.webToolsActive ? ' (web search active)' : ''}`;
-          const bApprove = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm primary', textContent: 'Approve & Run' });
-          bApprove.addEventListener('click', () => approvePendingToolCalls(pInfo));
-          const bReject = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Reject' });
-          bReject.addEventListener('click', () => rejectPendingToolCalls(pInfo));
-          pRow.append(pLbl, bApprove, bReject);
-          tbBox.append(pRow);
-        }
+      if (adapter.supportsToolBridge) {
         const tipLine = document.createElement('div');
         tipLine.className = 'muted';
-        tipLine.textContent = 'Composer: @file fuzzy autocomplete · /plan /diff /git /handoff /tools';
-        tbBox.append(tipLine);
-        ctrl.append(tbBox);
+        tipLine.textContent = 'Composer: @file · /plan /diff /git /handoff /tools';
+        advBody.append(tipLine);
       }
 
       if (adapter.supportsQuotaMonitor !== false) {
@@ -9581,7 +10017,7 @@
       usageHead.className = 'row';
       const usageTitle = document.createElement('strong');
       usageTitle.style.fontSize = '11.5px';
-      usageTitle.textContent = adapter.id === 'claude' ? 'Claude.ai Quota Monitor' : 'Gemini Usage Monitor';
+      usageTitle.textContent = adapter.id === 'claude' ? 'Claude.ai Quota' : 'Gemini Quota';
       const usageScopeBadge = document.createElement('span');
       usageScopeBadge.className = 'muted';
       usageScopeBadge.setAttribute('data-rebound-quota-platforms', '1');
@@ -9616,7 +10052,7 @@
           uLine.style.color = '#f59e0b';
           uLine.style.fontWeight = '600';
         } else {
-          uLine.textContent = 'Watching Claude.ai DOM for 90% usage warning & rate-limit banners.';
+          uLine.textContent = 'Watching Claude.ai DOM for 90% warning & rate limits.';
         }
         usageBox.append(uLine);
       }
@@ -9701,7 +10137,7 @@
         presetsRow.append(pb);
       }
       turnsBox.append(turnsTop, presetsRow);
-      ctrl.append(turnsBox);
+      (adapter.supportsToolBridge ? advBody : ctrl).append(turnsBox);
 
       const delayRow = document.createElement('div');
       delayRow.className = 'row';
@@ -9722,7 +10158,7 @@
         render();
       });
       delayRow.append(delayLbl, delayInp);
-      ctrl.append(delayRow);
+      advBody.append(delayRow);
 
       const asyncRow = document.createElement('div');
       asyncRow.className = 'row';
@@ -9743,7 +10179,7 @@
         render();
       });
       asyncRow.append(asyncLbl, asyncInp);
-      ctrl.append(asyncRow);
+      advBody.append(asyncRow);
 
       const backoffRow = document.createElement('div');
       backoffRow.className = 'row';
@@ -9762,7 +10198,7 @@
       backoffTxt.textContent = 'Progressive backoff on pending tasks';
       backoffLbl.append(backoffCb, backoffTxt);
       backoffRow.append(backoffLbl);
-      ctrl.append(backoffRow);
+      advBody.append(backoffRow);
 
       const wrapRow = document.createElement('div');
       wrapRow.className = 'row';
@@ -9781,7 +10217,34 @@
       wrapTxt.textContent = `Auto wrap-up at ${state.autoWrapUpPct || 90}%+ quota (Gemini Web & Claude.ai)`;
       wrapLbl.append(wrapCb, wrapTxt);
       wrapRow.append(wrapLbl);
-      ctrl.append(wrapRow);
+      advBody.append(wrapRow);
+
+      const confirmRow = document.createElement('div');
+      confirmRow.className = 'row';
+      const confirmLbl = document.createElement('label');
+      confirmLbl.style.display = 'inline-flex';
+      confirmLbl.style.alignItems = 'center';
+      confirmLbl.style.gap = '7px';
+      confirmLbl.style.cursor = 'pointer';
+      confirmLbl.title = 'Ask confirmation before STOP, Reject, Reset counter, or draft-cancel actions (uncheck to disable)';
+      const confirmCb = Object.assign(document.createElement('input'), {
+        type: 'checkbox',
+        checked: state.confirmDestructive !== false,
+      });
+      confirmCb.setAttribute('data-rebound-confirm-toggle', '1');
+      confirmCb.addEventListener('change', () => {
+        state.confirmDestructive = confirmCb.checked;
+        if (!state.confirmDestructive) state.pendingUiConfirm = null;
+        try { localStorage.setItem('rebound_ac_confirm_destructive_v1', state.confirmDestructive ? '1' : '0'); } catch { /* ignore */ }
+        runChatDomEnhancement();
+        render();
+      });
+      const confirmTxt = document.createElement('span');
+      confirmTxt.className = 'muted';
+      confirmTxt.textContent = 'Confirm stop / cancel / reset actions';
+      confirmLbl.append(confirmCb, confirmTxt);
+      confirmRow.append(confirmLbl);
+      advBody.append(confirmRow);
 
       const modeRow = document.createElement('div');
       modeRow.className = 'row';
@@ -9821,7 +10284,7 @@
         modeSeg.append(mb);
       }
       modeRow.append(modeLbl, modeSeg);
-      ctrl.append(modeRow);
+      advBody.append(modeRow);
 
       const presetRow = document.createElement('div');
       presetRow.className = 'row';
@@ -9853,7 +10316,7 @@
         presetSeg.append(pb);
       }
       presetRow.append(presetLbl, presetSeg);
-      ctrl.append(presetRow);
+      advBody.append(presetRow);
 
       const prLbl = document.createElement('span');
       prLbl.className = 'muted';
@@ -9863,10 +10326,11 @@
         value: state.customPrompt,
       });
       prTa.addEventListener('input', () => { state.customPrompt = prTa.value; });
-      ctrl.append(prLbl, prTa);
+      advBody.append(prLbl, prTa);
+      advDetails.append(advSum, advBody);
 
       const btnRow = document.createElement('div');
-      btnRow.className = 'row';
+      btnRow.className = 'act-grid-sm';
       const bManual = Object.assign(document.createElement('button'), { type: 'button', className: 'btn primary sm', textContent: 'Continue once now' });
       bManual.addEventListener('click', async () => {
         const turns = adapter.findModelTurns(document);
@@ -9896,17 +10360,25 @@
       });
       const bReset = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Reset counter' });
       bReset.addEventListener('click', () => {
-        state.consecutiveCount = 0;
-        state.consecutiveRetries = 0;
-        state.consecutiveSubmitFails = 0;
-        state.allowCount = 0;
-        state.asyncWaitStreak = 0;
-        state.sessionWrapUpSent = false;
-        state.sessionActivitySinceMs = Date.now();
-        waitedTurnKey = '';
-        clearDelayState();
-        state.previousTexts = [];
-        render();
+        requestUiConfirm({
+          title: 'Reset all counters?',
+          note: 'Clears consecutive turn count, retry count, auto-allow count, wrap-up lock, and stagnation history.',
+          confirmLabel: 'Reset counter',
+          danger: true,
+          onConfirm: () => {
+            state.consecutiveCount = 0;
+            state.consecutiveRetries = 0;
+            state.consecutiveSubmitFails = 0;
+            state.allowCount = 0;
+            state.asyncWaitStreak = 0;
+            state.sessionWrapUpSent = false;
+            state.sessionActivitySinceMs = Date.now();
+            waitedTurnKey = '';
+            clearDelayState();
+            state.previousTexts = [];
+            render();
+          },
+        });
       });
       const bHarness = Object.assign(document.createElement('button'), {
         type: 'button',
@@ -9941,7 +10413,7 @@
         }
       });
       btnRow.append(bManual, bExtract, bHarness, bReset);
-      ctrl.append(btnRow);
+      ctrl.append(btnRow, advDetails);
 
       if (state.harnessConfirmOpen) {
         const cBox = document.createElement('div');
@@ -10037,7 +10509,10 @@
       if (state.drawerOpen) {
         fetchGroundTruth().then(gt => { if (gt) render(); });
         if (adapter.supportsToolBridge) {
-          refreshToolBridgeState().catch(() => {});
+          const isStale = !state.toolBridgeLastSyncAt || (Date.now() - state.toolBridgeLastSyncAt > 15000);
+          if (isStale || state.toolBridgeExtInvalidated) {
+            refreshToolBridgeState(false).catch(() => {});
+          }
           runChatDomEnhancement();
         }
       }

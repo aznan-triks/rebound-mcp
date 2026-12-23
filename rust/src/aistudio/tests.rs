@@ -2148,3 +2148,25 @@ fn notify_agent_ask_honors_toggle_and_deduplicates() {
 
     clear_ask_notifier();
 }
+
+#[test]
+fn hide_remote_debugging_banner_defaults_off_and_builds_safe_args_and_script() {
+    assert!(!AiStudioPrefs::default().hide_remote_debugging_banner);
+
+    let prof = PathBuf::from("/tmp/rebound-test-profile");
+    let args_off = build_dedicated_browser_args(&prof, 9222, false);
+    assert!(!args_off.iter().any(|a| a == "--disable-infobars"));
+    assert!(!args_off.iter().any(|a| a == "--silent-debugger-extension-api"));
+
+    let args_on = build_dedicated_browser_args(&prof, 9222, true);
+    assert!(args_on.iter().any(|a| a == "--disable-infobars"));
+    assert!(args_on.iter().any(|a| a == "--silent-debugger-extension-api"));
+
+    let script = build_windows_hide_banner_script_for_pid("chrome", Some(4321));
+    assert!(script.contains("$targetPid=[int]4321;"));
+    assert!(script.contains("^chrome$"));
+    assert!(script.contains("InfoBarContainerView"));
+    assert!(script.contains("$reDanger="));
+    assert!(script.contains("$reClose="));
+    assert!(script.contains("$ct -eq $docType"));
+}

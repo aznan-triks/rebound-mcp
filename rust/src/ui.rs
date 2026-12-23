@@ -1765,6 +1765,17 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
             "essentiel",
             json!({}),
         ));
+        champs.push(field(
+            "easy:aistudio.hideRemoteDebuggingBanner",
+            "cfg.group.rules",
+            "cfg.aistudio_hide_banner.label",
+            &state.t("cfg.aistudio_hide_banner.help", &[]),
+            "oui-non",
+            with_default(get_val(&easy, "aistudio.hideRemoteDebuggingBanner"), "False"),
+            None,
+            "essentiel",
+            json!({}),
+        ));
     }
 
     // 5. Automation & Drive Sync (global only)

@@ -3,6 +3,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.54.0] - 2026-12-23 — Opt-Out Anti-Misclick Confirmations, Vignette Readiness, Banner Dismissal & Reliable Agent Spawn
+
+### Added
+
+**Plain** :
+- **Anti-misclick confirmations across the dashboard and browser bridge (on by default, opt-out)**: undo, revert, overwrite, clear terminal/debug log, prune recordings, stop/restart project or sandbox, rotate key, stop background job, reset panes/layout/rules/order, switch/reset data folder, enable full session auto-approval, revoke/rotate read-only token, disconnect browser bridge, stop Swarm, and extension STOP / Reject / Reset counter / draft-cancel controls now ask for confirmation first. Critical security gates (leaving the project folder, unrestricted preset, factory reset) always require confirmation; everyday misclick prompts can be toggled off in **Settings → General & Alerts**, Studio **Display**, or the vignette **More settings** drawer.
+- **Optional remote-debugging banner dismissal**: new opt-in `aistudio.hideRemoteDebuggingBanner` setting (off by default) passes quiet infobar flags to dedicated launched browser windows and, on Windows, silently dismisses only the Close button on Chromium's remote-debugging / automated-control infobar without disabling debugging.
+
+### Fixed
+
+**Plain** :
+- **Agents wait properly when spawning new web tabs**: `web_agent_sessions` now waits for the page URL, composer, and model/effort controls to mount, retries model/effort selection while verifying the dropdown actually changed, holds the prompt safely if a requested model cannot be confirmed, waits for the Send button to enable after inserting text, and verifies submission.
+- **Clear Bridge / Projects / Thread status in the floating vignette**: on DeepSeek and Qwen, the drawer now shows three separate indicators (**Bridge** health including extension-reload detection, **Projects** connection/sync status with error & timestamp, and **Thread** Armed / Auto-arm / Unarmed state) with secondary settings neatly tucked under **More settings**.
+- **No more missed 1st-message arming on blank DeepSeek/Qwen chats**: sending a message before the initial sync finishes now waits for project connection and wraps the message cleanly (or sends unarmed with a clear log if no project is reachable).
+- **Manual sends at 90–97% 5h quota preserve wrap-up**: manually sending a message while already above the wrap-up threshold no longer resets the session wrap-up lock into a continuation loop.
+
+**Technical** :
+- `rust/src/ui/prefs_snippets.rs`, `rust/src/ui/tests.rs`, `interface/index.html`, `interface/app.css`, `interface/app.js`, `interface/modules/integrate.js`, `interface/textes.json`: added `confirmDestructive` UI pref (default `true`), sticky `.bandeau-confirm` banner focusing Cancel first, `{ always: true }` retention on `skipJail` & `unrestricted`, toggles `#set-confirm-destructive` / `#ed-confirm-destructive`, and confirmation guards across Studio Undo, IDE revert/reload/overwrite, terminal/debug clear, recording prune, project/sandbox/job stop & restart, key rotation, data-dir apply/reset, layout/rules/order resets, `autoApproveRequests: "session"`, read-only token rotate/revoke, bridge disconnect, and Swarm stop.
+- `extensions/aistudio-bridge/autocontinue.js`, `extensions/aistudio-bridge/chat-agent.js`, `extensions/aistudio-bridge/content.js`, `extensions/aistudio-bridge/manifest.json`, `publish.json`, `rust/Cargo.toml`: bumped to `3.54.0`; added `DEFAULT_CONFIG.confirmDestructive`, `requestUiConfirm`, drawer `.confirm-box` (`data-rebound-ui-confirm`), opt-out toggle (`data-rebound-confirm-toggle`), 2-click armed `Reject` on native tool-call DOM cards, `detectThreadArmedState`, `resolveBridgeReadiness`, `isExtInvalidatedError`, `shouldInterceptFirstMessageArm`, live `Sync` spinner/timestamp/error state, readiness strip (`data-rebound-readiness-strip`), collapsible `More settings`, pill status chips, and preserved `sessionWrapUpSent` on manual sends when 5h quota is in `[wrapThr, 98)`.
+- `rust/src/aistudio.rs`, `rust/src/aistudio/prefs.rs`, `rust/src/aistudio/windows_cdp.rs`, `rust/src/aistudio/ws.rs`, `rust/src/aistudio/tests.rs`, `rust/src/ui.rs`, `reglages/donnees.ps1`: added opt-in `aistudio.hideRemoteDebuggingBanner` (default `false`), `build_dedicated_browser_args`, `build_windows_hide_banner_script_for_pid`, `spawn_cdp_banner_dismisser` on both bridge loop and `DevToolsActivePort` handshake success, and unit tests.
+- `rust/src/web_agent_sessions.rs`: upgraded spawn readiness (`wait_for_tab_ready`), model/effort verification (`configure_tab_with_retries`, `modelGuardBlocked`), Qwen `textarea.message-input-textarea` submission & `js_verify_submitted_script` post-submit verification with retry, and unit test `spawn_pacing_waits_for_hydration_retries_model_picker_and_verifies_submit`.
+- `test-ui-browser.js`, `test-aistudio-bridge.js`, `regressions.json`: updated multi/projects reset assertions for confirmation banner + cancel/confirm/opt-out verification, and added regressions `#93` and `#94`.
+
 ## [3.53.0] - 2026-12-23 — Shared Chat-to-Agent Engine (DeepSeek + Qwen), Floating Vignette & Updater Polish
 
 ### Added

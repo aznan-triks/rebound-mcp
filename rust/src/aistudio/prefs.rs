@@ -16,6 +16,8 @@ pub struct AiStudioPrefs {
     #[serde(default)]
     pub auto_approve_cdp_prompt: bool,
     #[serde(default)]
+    pub hide_remote_debugging_banner: bool,
+    #[serde(default)]
     pub auto_link_browsers: Vec<String>,
     #[serde(default = "default_bridge_mode")]
     pub mode: String,
@@ -87,6 +89,7 @@ impl Default for AiStudioPrefs {
             browser: "auto".to_string(),
             persistent: false,
             auto_approve_cdp_prompt: false,
+            hide_remote_debugging_banner: false,
             auto_link_browsers: Vec::new(),
             mode: default_bridge_mode(),
             auto_inject: false,
@@ -143,6 +146,10 @@ pub fn load_aistudio_prefs() -> AiStudioPrefs {
         .unwrap_or(false);
     let auto_approve_cdp_prompt = obj
         .get("autoApproveCdpPrompt")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let hide_remote_debugging_banner = obj
+        .get("hideRemoteDebuggingBanner")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let raw_auto_link: Vec<String> = obj
@@ -247,6 +254,7 @@ pub fn load_aistudio_prefs() -> AiStudioPrefs {
         browser,
         persistent,
         auto_approve_cdp_prompt,
+        hide_remote_debugging_banner,
         auto_link_browsers,
         mode,
         auto_inject,
@@ -395,6 +403,16 @@ impl AiStudioPrefs {
                 json!(self.custom_profiles),
             );
         }
+        if let Some(hb) = patch_obj
+            .get("hideRemoteDebuggingBanner")
+            .and_then(|v| v.as_bool())
+        {
+            self.hide_remote_debugging_banner = hb;
+            cfg_patch.insert(
+                "aistudio.hideRemoteDebuggingBanner".to_string(),
+                json!(self.hide_remote_debugging_banner),
+            );
+        }
         cfg_patch
     }
 
@@ -415,6 +433,7 @@ impl AiStudioPrefs {
             "autoSubmitSeed": self.auto_submit_seed,
             "autoPilot": self.auto_pilot,
             "dynamicThinking": self.dynamic_thinking,
+            "hideRemoteDebuggingBanner": self.hide_remote_debugging_banner,
             "defaultProfile": self.default_profile,
             "customProfiles": self.custom_profiles,
             "promptPresetByProfile": self.prompt_preset_by_profile,
@@ -423,7 +442,7 @@ impl AiStudioPrefs {
 
     pub(super) fn bridge_settings_sig(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.mode,
             self.auto_inject,
             self.max_consecutive_turns,
@@ -439,6 +458,7 @@ impl AiStudioPrefs {
             self.auto_submit_seed,
             self.auto_pilot,
             self.dynamic_thinking,
+            self.hide_remote_debugging_banner,
             self.default_profile,
             self.custom_profiles.len()
         )

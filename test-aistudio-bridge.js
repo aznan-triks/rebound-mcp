@@ -5589,6 +5589,97 @@ function freePort() {
         })
       );
     }
+
+    // 93. v3.53.1 Clear 3-part vignette readiness (Bridge / Projects / Thread), ext-reloaded detection, 1st-message race fix, quota 5h wrap-up lock preservation & web_agent_sessions spawn pacing
+    {
+      const CA93 = require(path.join(EXT_DIR, 'chat-agent.js'));
+      const acSrc93 = fs.readFileSync(path.join(EXT_DIR, 'autocontinue.js'), 'utf8');
+      const webSessRs93 = fs.readFileSync(path.join(__dirname, 'rust', 'src', 'web_agent_sessions.rs'), 'utf8');
+
+      const rInvalid = CA93.resolveBridgeReadiness({ hasExtension: true, extInvalidated: true, connectedCount: 0, selectedCount: 0, threadArmed: false, autoArm: true, isBlankChat: true });
+      const rNoProj = CA93.resolveBridgeReadiness({ hasExtension: true, lastSyncAt: Date.now(), connectedCount: 0, selectedCount: 0, totalConfigured: 0, threadArmed: false, autoArm: true, isBlankChat: true });
+      const rSyncErr = CA93.resolveBridgeReadiness({ hasExtension: true, lastSyncAt: Date.now(), lastSyncError: 'Network down', connectedCount: 0, selectedCount: 0, threadArmed: false, autoArm: true, isBlankChat: true });
+      const rSyncing = CA93.resolveBridgeReadiness({ hasExtension: true, syncing: true, connectedCount: 1, selectedCount: 1, threadArmed: false, autoArm: true, isBlankChat: true });
+      const rAutoArm = CA93.resolveBridgeReadiness({ hasExtension: true, lastSyncAt: Date.now(), connectedCount: 2, selectedCount: 1, threadArmed: false, autoArm: true, isBlankChat: true });
+      const rArmed = CA93.resolveBridgeReadiness({ hasExtension: true, lastSyncAt: Date.now(), connectedCount: 2, selectedCount: 1, threadArmed: true, armedProjects: ['rebound-mcp'], autoArm: true, isBlankChat: false });
+
+      const armedDomDoc = {
+        querySelectorAll() { return []; },
+      };
+      const fakeArmedAdapter = {
+        findUserTurns() {
+          return [{
+            dataset: { reboundRawText: '<!-- REBOUND_MCP_START -->\n<!-- REBOUND_CHAT_ARMED:rebound-mcp,easy-mcp -->\nHello' },
+            textContent: 'Hello',
+            querySelector() { return null; },
+          }];
+        },
+        findModelTurns() { return []; },
+        extractTurnText(el) { return el.textContent || ''; },
+      };
+      const detectedArmed = CA93.detectThreadArmedState(armedDomDoc, fakeArmedAdapter);
+
+      ok(
+        'v3.53.1 separates Bridge / Projects / Thread readiness, fixes 1st-message arming race, preserves 90%+ quota wrap-up lock & polishes web_agent_sessions spawn pacing',
+        rInvalid.overall === 'err' && rInvalid.pillChip === 'Reload' && rInvalid.extension.label === 'Reload tab' &&
+          rNoProj.overall === 'warn' && rNoProj.pillChip === 'No proj' &&
+          rSyncErr.overall === 'err' && rSyncErr.pillChip === 'Sync err' &&
+          rSyncing.overall === 'syncing' && rSyncing.pillChip === 'Sync' &&
+          rAutoArm.overall === 'warn' && rAutoArm.pillChip === 'Auto-arm' && rAutoArm.projects.label === '1/2 sel' &&
+          rArmed.overall === 'ok' && rArmed.pillChip === 'Armed' && rArmed.thread.label === 'Armed' &&
+          detectedArmed.armed === true && detectedArmed.projects.length === 2 && detectedArmed.projects[0] === 'rebound-mcp' &&
+          acSrc93.includes('function shouldInterceptFirstMessageArm(') &&
+          acSrc93.includes('data-rebound-readiness-strip') &&
+          acSrc93.includes('alreadyHighQuota') &&
+          acSrc93.includes('alreadyHighClick') &&
+          acSrc93.includes('isExtInvalidatedError') &&
+          acSrc93.includes('More settings') &&
+          (acSrc93.match(/data-rebound-toolbridge-box/g) || []).length === 1 &&
+          webSessRs93.includes('wait_for_tab_ready') &&
+          webSessRs93.includes('configure_tab_with_retries') &&
+          webSessRs93.includes('modelGuardBlocked'),
+        JSON.stringify({ rInvalid, rNoProj, rSyncErr, rSyncing, rAutoArm, rArmed, detectedArmed })
+      );
+    }
+    // 94. v3.54.0 Opt-out anti-misclick confirmations across dashboard UI, Integrate tab, Auto-Continue & Chat-to-Agent DOM cards
+    {
+      const AC94 = require(path.join(EXT_DIR, 'autocontinue.js'));
+      const acSrc94 = fs.readFileSync(path.join(EXT_DIR, 'autocontinue.js'), 'utf8');
+      const caSrc94 = fs.readFileSync(path.join(EXT_DIR, 'chat-agent.js'), 'utf8');
+      const appSrc94 = fs.readFileSync(path.join(__dirname, 'interface', 'app.js'), 'utf8');
+      const intSrc94 = fs.readFileSync(path.join(__dirname, 'interface', 'modules', 'integrate.js'), 'utf8');
+      const htmlSrc94 = fs.readFileSync(path.join(__dirname, 'interface', 'index.html'), 'utf8');
+
+      ok(
+        'v3.54.0 enforces opt-out anti-misclick confirmations across dashboard, Integrate tab, Auto-Continue & Chat-to-Agent cards',
+        AC94.DEFAULT_CONFIG.confirmDestructive === true &&
+          AC94.AUTOCONTINUE_VERSION === '3.54.0' &&
+          acSrc94.includes('function requestUiConfirm(') &&
+          acSrc94.includes('data-rebound-ui-confirm') &&
+          acSrc94.includes('data-rebound-confirm-toggle') &&
+          acSrc94.includes('confirmDestructive: state.confirmDestructive !== false') &&
+          caSrc94.includes("bRej.dataset.armed !== '1'") &&
+          caSrc94.includes('Confirm Reject?') &&
+          htmlSrc94.includes('id="set-confirm-destructive"') &&
+          htmlSrc94.includes('id="ed-confirm-destructive"') &&
+          appSrc94.includes("let confirmDestructive = localStorage.getItem('confirm_destructive') !== '0';") &&
+          appSrc94.includes("t('ui.confirm.undo_file'") &&
+          appSrc94.includes("t('ui.confirm.clear_terminal'") &&
+          appSrc94.includes("t('ui.confirm.ide_revert'") &&
+          appSrc94.includes("t('ui.confirm.ide_overwrite'") &&
+          appSrc94.includes("t('ui.confirm.stop_project'") &&
+          appSrc94.includes("t('ui.confirm.stop_sandbox'") &&
+          appSrc94.includes("t('ui.confirm.rotate_key'") &&
+          appSrc94.includes("t('ui.confirm.stop_job'") &&
+          appSrc94.includes("t('ui.confirm.clear_debug'") &&
+          appSrc94.includes("t('ui.confirm.auto_approve_session'") &&
+          intSrc94.includes("t('ui.confirm.ro_revoke'") &&
+          intSrc94.includes("t('ui.confirm.ro_rotate'") &&
+          intSrc94.includes("t('ui.confirm.aistudio_disconnect'") &&
+          intSrc94.includes("t('ui.confirm.aistudio_swarm_stop'"),
+        'confirmDestructive audit'
+      );
+    }
   }
 
   console.log(results.join('\n'));
