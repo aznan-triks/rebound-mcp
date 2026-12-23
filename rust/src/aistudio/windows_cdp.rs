@@ -341,7 +341,9 @@ pub(crate) fn spawn_cdp_prompt_auto_approver(_browser_hint: &str, _target_pid: O
 /// Builds the opt-in Windows UI Automation script that clicks ONLY the Close/Dismiss (`×`)
 /// button on Chromium's remote-debugging / automated-control infobar (never clicks "Turn off
 /// in settings", "Disable", "Settings", or "Cancel", and skips `ControlType.Document` so web
-/// DOM controls are never touched). Runs silently in the background without stealing focus.
+/// DOM controls are never touched). Descends through `InfoBarContainerView` /
+/// `BraveInfoBarContainerView` to inspect each individual infobar separately so sibling bars
+/// (e.g. `--no-sandbox`) are never mis-clicked. Runs silently in the background without stealing focus.
 #[allow(dead_code)]
 pub fn build_windows_hide_banner_script(browser_hint: &str) -> String {
     build_windows_hide_banner_script_for_pid(browser_hint, None)
@@ -349,6 +351,15 @@ pub fn build_windows_hide_banner_script(browser_hint: &str) -> String {
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn build_windows_hide_banner_script_for_pid(browser_hint: &str, target_pid: Option<u32>) -> String {
+    build_windows_hide_banner_script_with_timeout(browser_hint, target_pid, 7)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn build_windows_hide_banner_script_with_timeout(
+    browser_hint: &str,
+    target_pid: Option<u32>,
+    wait_secs: u64,
+) -> String {
     let fam = normalize_browser_family(browser_hint);
     let proc_filter = match fam.as_str() {
         "chrome" | "chrome-beta" | "chrome-canary" | "chromium" => "^chrome$",
@@ -358,6 +369,8 @@ pub fn build_windows_hide_banner_script_for_pid(browser_hint: &str, target_pid: 
         _ => "^(chrome|brave|msedge|vivaldi|chromium)$",
     };
     let pid_val = target_pid.unwrap_or(0);
+    let secs = wait_secs.clamp(1, 15);
+    let single_pass_flag = if secs <= 1 { "$true" } else { "$false" };
     format!(
         concat!(
             "$ErrorActionPreference='SilentlyContinue';",
@@ -365,8 +378,10 @@ pub fn build_windows_hide_banner_script_for_pid(browser_hint: &str, target_pid: 
             "$e=[char]0x00E9;$eg=[char]0x00E8;$a=[char]0x00E0;$oc=[char]0x00F4;$o=[char]0x00F3;$sz=[char]0x00DF;",
             "$reProc='{proc_filter}';",
             "$targetPid=[int]{pid_val};",
-            "$reIbCls='^(InfoBarContainerView|ConfirmInfoBarWithNormalLabel|ConfirmInfoBar|InfoBarView)$';",
-            "$reBanner=\"controlled by automated test|remote debugging|started debugging|is debugging this browser|contr${{oc}}l${{e}} par un logiciel de test|d${{e}}bogage ${{a}} distance|d${{e}}bogage distant|automatisierte testsoftware|software de prueba automatizado|depuraci${{o}}n remota|software di test automatizzato|debug remoto\";",
+            "$singlePass={single_pass_flag};",
+            "$reIbContainer='^(InfoBarContainerView|BraveInfoBarContainerView)$';",
+            "$reIbCls='^(ConfirmInfoBarWithNormalLabel|ConfirmInfoBar|BraveConfirmInfoBar|InfoBarView|BraveInfoBarView)$';",
+            "$reBanner=\"controlled by automated test|automated test software|automated software|remote debugging|started debugging|is debugging this browser|contr${{oc}}l${{e}} par un logiciel|logiciel de test automatis${{e}}|logiciel automatis${{e}}|a commenc${{e}} ${{a}} d${{e}}boguer|commenc${{e}} ${{a}} d${{e}}boguer|d${{e}}bogage ${{a}} distance|d${{e}}bogage distant|automatisierte testsoftware|software de prueba automatizado|depuraci${{o}}n remota|software di test automatizzato|debug remoto\";",
             "$reDanger=\"turn off|disable|open settings|settings|d${{e}}sactiv|desactiv|param${{eg}}tres|parametre|r${{e}}glages|reglage|einstellungen|configuraci|impostazioni|cancel|annuler|stop|arr${{e}}ter|learn more|en savoir plus|help|aide\";",
             "$reClose=\"^(Close|Dismiss|Hide|Fermer|Masquer|Ignorer|OK|Got it|Schlie${{sz}}en|Cerrar|Chiudi)$\";",
             "$root=[System.Windows.Automation.AutomationElement]::RootElement;",
@@ -374,8 +389,31 @@ pub fn build_windows_hide_banner_script_for_pid(browser_hint: &str, target_pid: 
             "$btnType=[System.Windows.Automation.ControlType]::Button;",
             "$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker;",
             "$procCache=@{{}};",
-            "$deadline=[DateTime]::UtcNow.AddSeconds(7);",
-            "$dismissed=0;$lastWins=0;$scanPass=0;$lastPn='';$lastBtn='';",
+            "$deadline=[DateTime]::UtcNow.AddSeconds({secs});",
+            "$dismissed=0;$lastWins=0;$scanPass=0;$lastPn='';$lastBtn='';$script:win32Ready=$false;",
+            "function Ensure-Win32(){{",
+            "  if($script:win32Ready){{return}};",
+            "  try{{Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class ReboundBannerWin32{{[DllImport(\"user32.dll\")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);[DllImport(\"user32.dll\")]public static extern bool ScreenToClient(IntPtr h,ref POINT p);[StructLayout(LayoutKind.Sequential)]public struct POINT{{public int X;public int Y;}}}}'}}catch{{}};",
+            "  $script:win32Ready=$true;",
+            "}}",
+            "function PostClick-Silent($btn,[IntPtr]$targetHwnd){{",
+            "  if($targetHwnd -eq [IntPtr]::Zero){{return $false}};",
+            "  Ensure-Win32;",
+            "  try{{",
+            "    $r=$btn.Current.BoundingRectangle;",
+            "    if($r.Width -le 0 -or $r.Height -le 0 -or $r.X -lt -10000 -or $r.Y -lt -10000){{return $false}};",
+            "    $pt=New-Object ReboundBannerWin32+POINT;",
+            "    $pt.X=[int]($r.X+($r.Width/2));$pt.Y=[int]($r.Y+($r.Height/2));",
+            "    if([ReboundBannerWin32]::ScreenToClient($targetHwnd,[ref]$pt)){{",
+            "      $lp=[IntPtr](($pt.Y -shl 16) -bor ($pt.X -band 0xFFFF));",
+            "      [void][ReboundBannerWin32]::PostMessage($targetHwnd,0x0201,[IntPtr]1,$lp);",
+            "      Start-Sleep -Milliseconds 25;",
+            "      [void][ReboundBannerWin32]::PostMessage($targetHwnd,0x0202,[IntPtr]0,$lp);",
+            "      return $true;",
+            "    }}",
+            "  }}catch{{}};",
+            "  return $false;",
+            "}}",
             "function Get-SubtreeText($node){{",
             "  $sb=New-Object System.Text.StringBuilder;",
             "  $st=New-Object System.Collections.Stack;",
@@ -425,23 +463,28 @@ pub fn build_windows_hide_banner_script_for_pid(browser_hint: &str, target_pid: 
             "    $pn=$procCache[$pid0];",
             "    if($pn -notmatch $reProc){{continue}};",
             "    $lastWins++;",
+            "    $wHwnd=[IntPtr]$w.Current.NativeWindowHandle;",
             "    $st=New-Object System.Collections.Stack;",
             "    $st.Push(@($w,0));",
             "    while($st.Count -gt 0){{",
             "      $it=$st.Pop();$el=$it[0];$d=$it[1];",
-            "      if($d -gt 14){{continue}};",
+            "      if($d -gt 16){{continue}};",
             "      $ct=$el.Current.ControlType;",
             "      if($ct -eq $docType){{continue}};",
             "      $cls=$el.Current.ClassName;",
-            "      if($cls -match $reIbCls){{",
+            "      if(($cls -match $reIbCls) -or (($cls -match 'InfoBar') -and ($cls -notmatch $reIbContainer) -and ($cls -notmatch 'Container'))){{",
             "        $txt=Get-SubtreeText $el;",
             "        if($txt -match $reBanner){{",
             "          $cb=Find-CloseButton $el;",
             "          if($cb -ne $null){{",
-            "            $inv=$null;",
+            "            $clicked=$false;$inv=$null;",
             "            if($cb.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$inv)){{",
-            "              try{{$inv.Invoke();$dismissed++;$hitThisPass++;$lastPn=$pn;$lastBtn=$cb.Current.Name}}catch{{}};",
+            "              try{{$inv.Invoke();$clicked=$true}}catch{{}};",
             "            }}",
+            "            if((-not $clicked) -or ($scanPass -ge 2)){{",
+            "              if(PostClick-Silent $cb $wHwnd){{$clicked=$true}};",
+            "            }}",
+            "            if($clicked){{$dismissed++;$hitThisPass++;$lastPn=$pn;$lastBtn=$cb.Current.Name}};",
             "          }}",
             "        }}",
             "        continue;",
@@ -451,27 +494,72 @@ pub fn build_windows_hide_banner_script_for_pid(browser_hint: &str, target_pid: 
             "    }}",
             "  }}",
             "  if($dismissed -gt 0 -and $hitThisPass -eq 0){{Write-Output ('DISMISSED:'+$lastPn+':'+$lastBtn+':bars='+$dismissed);exit 0}};",
-            "  Start-Sleep -Milliseconds 450;",
+            "  if($singlePass -and $hitThisPass -eq 0){{break}};",
+            "  Start-Sleep -Milliseconds 400;",
             "}}",
             "if($dismissed -gt 0){{Write-Output ('DISMISSED:'+$lastPn+':'+$lastBtn+':bars='+$dismissed)}}else{{Write-Output ('NO_BANNER:'+$lastWins)}};"
         ),
         proc_filter = proc_filter,
-        pid_val = pid_val
+        pid_val = pid_val,
+        secs = secs,
+        single_pass_flag = single_pass_flag
     )
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn spawn_cdp_banner_dismisser(browser_hint: &str, target_pid: Option<u32>) -> Option<tokio::task::JoinHandle<()>> {
+static BANNER_DISMISS_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+static BANNER_DISMISS_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "windows")]
+struct BannerInFlightGuard;
+
+#[cfg(target_os = "windows")]
+impl Drop for BannerInFlightGuard {
+    fn drop(&mut self) {
+        BANNER_DISMISS_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_cdp_banner_dismisser_inner(
+    browser_hint: &str,
+    target_pid: Option<u32>,
+    wait_secs: u64,
+    min_interval_secs: u64,
+) -> Option<tokio::task::JoinHandle<()>> {
     use std::os::windows::process::CommandExt;
+    use std::sync::atomic::Ordering;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if min_interval_secs > 0 {
+        let last = BANNER_DISMISS_LAST_MS.load(Ordering::Relaxed);
+        if last > 0 && now_ms.saturating_sub(last) < min_interval_secs.saturating_mul(1000) {
+            return None;
+        }
+    }
+    if BANNER_DISMISS_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    BANNER_DISMISS_LAST_MS.store(now_ms, Ordering::Relaxed);
+
     let hint_owned = browser_hint.to_string();
-    let script = build_windows_hide_banner_script_for_pid(browser_hint, target_pid);
+    let script = build_windows_hide_banner_script_with_timeout(browser_hint, target_pid, wait_secs);
     let mut utf16 = Vec::with_capacity(script.len() * 2);
     for u in script.encode_utf16() {
         utf16.extend_from_slice(&u.to_le_bytes());
     }
     let encoded = base64_encode(&utf16);
     Some(tokio::task::spawn_blocking(move || {
+        let _guard = BannerInFlightGuard;
         let out = match StdCommand::new(windows_powershell_exe())
             .args([
                 "-NoProfile",
@@ -493,14 +581,37 @@ pub(crate) fn spawn_cdp_banner_dismisser(browser_hint: &str, target_pid: Option<
             }
         };
         let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !txt.is_empty() {
+        if !txt.is_empty() && !txt.starts_with("NO_BANNER:") {
             crate::debug_log::info("aistudio.banner", format!("[{hint_owned}] {txt}"));
         }
     }))
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn spawn_cdp_banner_dismisser(browser_hint: &str, target_pid: Option<u32>) -> Option<tokio::task::JoinHandle<()>> {
+    spawn_cdp_banner_dismisser_inner(browser_hint, target_pid, 7, 0)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn spawn_cdp_banner_dismisser_throttled(
+    browser_hint: &str,
+    target_pid: Option<u32>,
+    min_interval_secs: u64,
+) -> Option<tokio::task::JoinHandle<()>> {
+    spawn_cdp_banner_dismisser_inner(browser_hint, target_pid, 1, min_interval_secs)
+}
+
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn spawn_cdp_banner_dismisser(_browser_hint: &str, _target_pid: Option<u32>) -> Option<tokio::task::JoinHandle<()>> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn spawn_cdp_banner_dismisser_throttled(
+    _browser_hint: &str,
+    _target_pid: Option<u32>,
+    _min_interval_secs: u64,
+) -> Option<tokio::task::JoinHandle<()>> {
     None
 }
 

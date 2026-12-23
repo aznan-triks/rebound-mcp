@@ -3350,6 +3350,20 @@ fn watcher_failure_backoff_secs(ep_source: &str, err_msg: &str) -> u64 {
     }
 }
 
+fn should_watcher_run_discovery(
+    all_wanted_active: bool,
+    has_backoff: bool,
+    tick_count: u64,
+) -> bool {
+    if all_wanted_active {
+        return false;
+    }
+    if has_backoff {
+        return tick_count % 3 == 0;
+    }
+    true
+}
+
 fn cdp_reconnect_delay_secs(consecutive_failures: u32) -> u64 {
     let shift = consecutive_failures.min(3);
     (4u64.saturating_mul(1u64 << shift)).min(30)
@@ -3664,6 +3678,7 @@ impl AiStudioManager {
                 "autoSubmitSeed": prefs.auto_submit_seed,
                 "autoPilot": prefs.auto_pilot,
                 "dynamicThinking": prefs.dynamic_thinking,
+                "hideRemoteDebuggingBanner": prefs.hide_remote_debugging_banner,
                 "defaultProfile": prefs.default_profile,
                 "customProfiles": prefs.custom_profiles,
             },
@@ -3863,6 +3878,17 @@ impl AiStudioManager {
         auto_approve_cdp_prompt: Option<bool>,
         auto_link_browsers: Option<&[String]>,
     ) -> AiStudioPrefs {
+        self.update_prefs_inner(browser, persistent, auto_approve_cdp_prompt, auto_link_browsers, true)
+    }
+
+    fn update_prefs_inner(
+        &self,
+        browser: Option<&str>,
+        persistent: Option<bool>,
+        auto_approve_cdp_prompt: Option<bool>,
+        auto_link_browsers: Option<&[String]>,
+        start_watcher: bool,
+    ) -> AiStudioPrefs {
         let saved = save_aistudio_prefs(browser, persistent, auto_approve_cdp_prompt, auto_link_browsers);
         {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -3871,7 +3897,9 @@ impl AiStudioManager {
             st.auto_approve_cdp_prompt = saved.auto_approve_cdp_prompt;
         }
         if saved.persistent || !saved.auto_link_browsers.is_empty() {
-            self.ensure_auto_link_watcher();
+            if start_watcher {
+                self.ensure_auto_link_watcher();
+            }
         } else {
             self.stop_auto_link_watcher();
         }
@@ -3912,9 +3940,15 @@ impl AiStudioManager {
                 if !prefs.persistent && prefs.auto_link_browsers.is_empty() {
                     break;
                 }
-                // Throttle background discovery to every 3rd tick (~12s) once every wanted
-                // browser family has an active slot OR any prompted browser is in active backoff,
-                // avoiding unnecessary loopback TCP TimeWait churn every 4s.
+                // When the user opted into auto-hiding Chromium's remote-debugging banner, run a
+                // lightweight throttled single-pass sweep so banners recreated on new windows or
+                // tab attaches disappear silently without polling CPU.
+                if prefs.hide_remote_debugging_banner && mgr.has_connected_port(0) {
+                    let _ = spawn_cdp_banner_dismisser_throttled("auto", None, 20);
+                }
+                // Skip background CDP discovery entirely once every wanted browser family already
+                // holds an active slot (eliminates loopback TCP TimeWait churn on 9224/50498/9222).
+                // When any slot disconnects, its family drops out and discovery resumes on the next tick.
                 let now_pre = Instant::now();
                 let has_backoff = mgr
                     .failed_backoff
@@ -3922,9 +3956,8 @@ impl AiStudioManager {
                     .unwrap_or_else(|e| e.into_inner())
                     .values()
                     .any(|until| *until > now_pre);
-                if (mgr.all_wanted_browsers_have_active_slots(&prefs) || has_backoff)
-                    && (tick_count % 3 != 0)
-                {
+                let all_wanted_active = mgr.all_wanted_browsers_have_active_slots(&prefs);
+                if !should_watcher_run_discovery(all_wanted_active, has_backoff, tick_count) {
                     continue;
                 }
                 let endpoints = discover_cdp_endpoints(None).await;
@@ -4066,6 +4099,9 @@ impl AiStudioManager {
             // Start the background watcher only AFTER the initial connect pass finishes so startup
             // never races two browsers onto `cdp_approval_lock()` and starves the second ready timeout.
             mgr.ensure_auto_link_watcher();
+            if load_aistudio_prefs().hide_remote_debugging_banner {
+                mgr.dismiss_remote_debugging_banners();
+            }
         });
     }
 
@@ -4081,7 +4117,13 @@ impl AiStudioManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("auto");
-        let saved = self.update_prefs(Some(pref_str), Some(persistent), auto_approve_cdp_prompt, None);
+        let saved = self.update_prefs_inner(
+            Some(pref_str),
+            Some(persistent),
+            auto_approve_cdp_prompt,
+            None,
+            false,
+        );
         let auto_approve = saved.auto_approve_cdp_prompt;
         self.failed_backoff.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
@@ -5468,6 +5510,11 @@ async fn run_cdp_bridge_loop(
                         if method == "Target.targetCreated" || method == "Target.targetInfoChanged" {
                             let info = &v["params"]["targetInfo"];
                             if info["type"].as_str() == Some("page") {
+                                if method == "Target.targetCreated"
+                                    && load_aistudio_prefs().hide_remote_debugging_banner
+                                {
+                                    let _ = spawn_cdp_banner_dismisser_throttled(&ep.browser, ep.pid, 8);
+                                }
                                 let url = info["url"].as_str().unwrap_or("").to_string();
                                 let tid = info["targetId"].as_str().unwrap_or("").to_string();
                                 if let Some(kind) = classify_cdp_target_url(&url) {

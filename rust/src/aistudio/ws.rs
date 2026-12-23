@@ -328,9 +328,12 @@ pub(crate) enum CdpSessionClient {
 impl CdpSessionClient {
     pub(crate) async fn connect_for_endpoint(ep: &CdpEndpoint) -> Result<Self> {
         let allow_shared = ep.source != "test";
-        let mut ui_live_and_unconnected = false;
+        let mut ui_live = false;
+        let mut ui_probe_failed = false;
         if allow_shared {
             if let Some((ui_port, token)) = load_live_ui_proxy_target() {
+                ui_live = true;
+                ui_probe_failed = true;
                 let http = reqwest::Client::builder()
                     .no_proxy()
                     .connect_timeout(Duration::from_millis(600))
@@ -338,7 +341,7 @@ impl CdpSessionClient {
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new());
                 let probe_url = loopback_url(ui_port, "/api/aistudio/cdp-command");
-                for attempt in 0..2 {
+                for attempt in 0..3 {
                     if let Ok(resp) = http
                         .post(&probe_url)
                         .header("X-Token", &token)
@@ -358,22 +361,30 @@ impl CdpSessionClient {
                                             http,
                                         });
                                     }
-                                    ui_live_and_unconnected = true;
+                                    ui_probe_failed = false;
                                     break;
                                 }
                             }
                         }
                     }
-                    if attempt == 0 {
-                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
                     }
                 }
             }
 
-            // Strict single-owner rule: when rebound-mcp UI is alive and does NOT hold this
-            // prompted DevToolsActivePort browser, NEVER open a competing direct WebSocket from
-            // `rebound-mcp serve` (which would spam Chrome/Brave with "Allow remote debugging?" modals).
-            if should_refuse_direct_prompted_cdp_when_ui_live(&ep.source, ui_live_and_unconnected, false) {
+            // Strict single-owner rule: whenever rebound-mcp UI is alive and does NOT proxy this
+            // prompted DevToolsActivePort browser (whether unconnected OR transiently unreachable),
+            // NEVER open a competing direct WebSocket from `rebound-mcp serve` (which would spam
+            // Chrome/Brave with "Allow remote debugging?" modals).
+            if should_refuse_direct_prompted_cdp_when_ui_live(&ep.source, ui_live, false) {
+                if ui_probe_failed {
+                    bail!(
+                        "rebound-mcp UI proxy did not respond for '{}' on port {} (DevToolsActivePort); refusing direct WebSocket fallback to prevent remote-debugging approval prompts.",
+                        ep.browser,
+                        ep.port
+                    );
+                }
                 bail!(
                     "Browser '{}' on port {} (DevToolsActivePort) is not connected in rebound-mcp UI; skipping direct WebSocket to prevent remote-debugging approval prompts.",
                     ep.browser,

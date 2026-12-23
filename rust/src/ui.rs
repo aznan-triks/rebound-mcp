@@ -2318,6 +2318,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
     let mut live_sync_needed = false;
     let mut tunnel_sync_needed = false;
     let mut tray_setting_touched = false;
+    let mut hide_banner_enabled = false;
     let mut startup_extra = String::new();
 
     let mut errors: Vec<String> = Vec::new();
@@ -2515,6 +2516,9 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                 if rest == "ui.trayIcon" {
                     tray_setting_touched = true;
                 }
+                if rest == "aistudio.hideRemoteDebuggingBanner" && val_to_write.as_bool() == Some(true) {
+                    hide_banner_enabled = true;
+                }
                 set_nested(&mut easy, rest, val_to_write);
             }
             touched_easy = true;
@@ -2649,6 +2653,9 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             }
             if tray_setting_touched {
                 notify_native_ui(NativeUiCommand::SyncTray);
+            }
+            if hide_banner_enabled {
+                state.aistudio.dismiss_remote_debugging_banners();
             }
         }
     }
