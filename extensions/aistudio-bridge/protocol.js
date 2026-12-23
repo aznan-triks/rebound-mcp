@@ -1672,9 +1672,14 @@
       }
       const status = !r.ok ? 'error' : (subErrors > 0 ? 'partial_error' : 'ok');
       const errAttr = (subErrors > 0 && subTotal > 0) ? ` errors="${subErrors}/${subTotal}"` : '';
+      const share = Math.floor(budget / remaining);
       const dynamicCap = explicitMaxPer > 0
         ? explicitMaxPer
-        : (remaining === 1 ? Math.min(200000, budget) : Math.min(110000, Math.max(48000, Math.floor(budget / remaining))));
+        : (remaining === 1
+          ? Math.min(200000, budget)
+          : (budget >= 96000
+            ? Math.min(110000, Math.max(48000, share))
+            : Math.min(110000, Math.max(800, share))));
       const allowed = Math.max(400, Math.min(dynamicCap, budget));
       const body = rawBody.length > allowed ? truncateBatchSections(rawBody, allowed) : rawBody;
       budget = Math.max(0, budget - (body.length + 100));

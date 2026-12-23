@@ -650,7 +650,9 @@ function appliquerTextes() {
   for (const el of document.querySelectorAll('[data-t-aria-label]')) el.setAttribute('aria-label', t(el.dataset.tAriaLabel));
   libelleFilm();
   if ($('#brand-version') && appVersion) {
-    $('#brand-version').textContent = 'v' + appVersion;
+    const updAvail = Boolean(dernierUpdate && dernierUpdate.updateAvailable && dernierUpdate.latestVersion);
+    $('#brand-version').textContent = updAvail ? `v${appVersion} ↑` : 'v' + appVersion;
+    $('#brand-version').classList.toggle('has-update', updAvail);
     $('#brand-version').hidden = false;
   }
   if (dernierEtat) afficherEtat(dernierEtat, true);
@@ -13057,16 +13059,31 @@ function attendreReconnexionApresUpdate(targetVer) {
   let tries = 0;
   const poll = setInterval(async () => {
     tries++;
-    if (tries > 45) {
+    if (tries > 60) {
       clearInterval(poll);
       updRestartReconnecting = false;
+      const cx = $('#connexion');
+      if (cx) {
+        cx.replaceChildren();
+        const msgSpan = document.createElement('span');
+        msgSpan.textContent = t('ui.upd.restarting', { ver: targetVer || '?' }) + ' ';
+        const reloadBtn = document.createElement('button');
+        reloadBtn.type = 'button';
+        reloadBtn.className = 'mini-btn principal';
+        reloadBtn.textContent = 'Reload';
+        reloadBtn.addEventListener('click', () => location.reload());
+        cx.append(msgSpan, reloadBtn);
+        cx.hidden = false;
+      }
       return;
     }
     try {
       const r = await api('update/status');
-      if (r && r.ok && r.update && r.update.currentVersion && r.update.currentVersion !== appVersion) {
-        clearInterval(poll);
-        location.reload();
+      if (r && r.ok && r.update && r.update.currentVersion) {
+        if (r.update.currentVersion !== appVersion || (targetVer && r.update.currentVersion === targetVer)) {
+          clearInterval(poll);
+          location.reload();
+        }
       }
     } catch {
       // Server restarting — wait for new instance
@@ -15020,7 +15037,10 @@ async function chargerConfig() {
   }
   appVersion = cfg.version || appVersion || '';
   if ($('#brand-version') && appVersion) {
-    $('#brand-version').textContent = 'v' + appVersion;
+    const updRef = cfg.update || dernierUpdate;
+    const updAvail = Boolean(updRef && updRef.updateAvailable && updRef.latestVersion);
+    $('#brand-version').textContent = updAvail ? `v${appVersion} ↑` : 'v' + appVersion;
+    $('#brand-version').classList.toggle('has-update', updAvail);
     $('#brand-version').hidden = false;
   }
   aFfmpeg = cfg.ffmpeg;

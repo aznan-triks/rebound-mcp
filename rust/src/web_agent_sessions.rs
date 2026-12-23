@@ -194,6 +194,7 @@ const CLAUDE_HOST: &str = "claude.ai";
 const AISTUDIO_HOST: &str = "aistudio.google.com";
 const CHATGPT_HOST: &str = "chatgpt.com";
 const DEEPSEEK_HOST: &str = "chat.deepseek.com";
+const QWEN_HOST: &str = "chat.qwen.ai";
 
 #[derive(Debug, Clone, Default)]
 pub struct WebSessionContext {
@@ -211,6 +212,7 @@ pub enum WebSurfaceKind {
     AiStudio,
     ChatGpt,
     DeepSeek,
+    Qwen,
 }
 
 impl WebSurfaceKind {
@@ -221,6 +223,7 @@ impl WebSurfaceKind {
             Self::AiStudio => "ai_studio",
             Self::ChatGpt => "chatgpt",
             Self::DeepSeek => "deepseek",
+            Self::Qwen => "qwen",
         }
     }
 
@@ -231,6 +234,7 @@ impl WebSurfaceKind {
             "aistudio" | "ai_studio" | "ai-studio" | "aistudio.google.com" => Some(Self::AiStudio),
             "chatgpt" | "chatgpt.com" | "openai" => Some(Self::ChatGpt),
             "deepseek" | "deepseek_web" | "deepseek-web" | "chat.deepseek.com" => Some(Self::DeepSeek),
+            "qwen" | "qwen_web" | "qwen-web" | "chat.qwen.ai" => Some(Self::Qwen),
             _ => None,
         }
     }
@@ -250,9 +254,15 @@ impl WebSurfaceKind {
             Some(Self::ChatGpt)
         } else if low.contains("deepseek") {
             Some(Self::DeepSeek)
+        } else if low.contains("qwen") {
+            Some(Self::Qwen)
         } else {
             None
         }
+    }
+
+    pub fn is_chat_agent_bridge(&self) -> bool {
+        matches!(self, Self::DeepSeek | Self::Qwen)
     }
 }
 
@@ -395,6 +405,8 @@ pub fn detect_surface_kind(url: &str) -> Option<WebSurfaceKind> {
         Some(WebSurfaceKind::ChatGpt)
     } else if low.contains(DEEPSEEK_HOST) {
         Some(WebSurfaceKind::DeepSeek)
+    } else if low.contains(QWEN_HOST) {
+        Some(WebSurfaceKind::Qwen)
     } else {
         None
     }
@@ -497,7 +509,23 @@ pub fn build_new_chat_url(
         }
         WebSurfaceKind::ChatGpt => format!("{HTTPS_SCHEME}://{CHATGPT_HOST}/"),
         WebSurfaceKind::DeepSeek => format!("{HTTPS_SCHEME}://{DEEPSEEK_HOST}/"),
+        WebSurfaceKind::Qwen => format!("{HTTPS_SCHEME}://{QWEN_HOST}/"),
     }
+}
+
+/// Automatically arms spawned DeepSeek / Qwen workers with a compact inline `<rebound_call>`
+/// tool protocol preamble scoped to the caller's project so they can use local MCP tools
+/// on turn 1 without manual prompt injection.
+pub fn arm_chat_agent_spawn_prompt(surface: WebSurfaceKind, prompt: &str, project_name: &str) -> String {
+    let clean = prompt.trim();
+    if !surface.is_chat_agent_bridge() || clean.is_empty() || clean.contains("<!-- REBOUND_MCP_START -->") {
+        return clean.to_string();
+    }
+    let proj = project_name.trim();
+    let proj_label = if proj.is_empty() { "project" } else { proj };
+    format!(
+        "<!-- REBOUND_MCP_START -->\n<!-- REBOUND_CHAT_ARMED:{proj_label} -->\n[rebound-mcp bridge active] Project: {proj_label}\nCall local tools by emitting ONE <rebound_call> block wrapping strict JSON inside a ```json fence, then STOP immediately (never invent <rebound_results>):\n<rebound_call>\n```json\n{{\"project\":\"{proj_label}\",\"tool\":\"batch_read\",\"arguments\":{{\"calls\":[{{\"tool\":\"list_directory\",\"arguments\":{{}}}}]}}}}\n```\n</rebound_call>\nCore tools (*=req): batch_read(calls*); read_file(path*,offset,limit); search_files(query*,path,glob); find_files(pattern*,path); list_directory(path); edit_file(path*,old_text,new_text,edits); write_file(path*,content*); apply_patch(patch*); execute_command(command*); git_status(); git_diff(path); plan_manage(action*); batch(calls*). Call tool \"rebound_help\" with {{\"query\":\"<name>\"}} for more tools.\nRules: Always include \"project\":\"{proj_label}\". Read AGENTS.md first if present. When done, reply normally and end with [REBOUND_DONE] (or [REBOUND_ASK] if blocked).\n<!-- REBOUND_MCP_END -->\n\n{clean}"
+    )
 }
 
 /// Hard safety invariant: if both parent and spawned child expose a Chromium `browserContextId`,
@@ -1011,6 +1039,9 @@ fn js_caller_probe_script(surface: WebSurfaceKind, project_needles: &[String]) -
   }} else if (surface === 'deepseek') {{
     const sb = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], [role="button"][aria-label*="Stop" i], [data-is-streaming="true"], .ds-loading');
     streaming = Boolean(sb && isVisible(sb));
+  }} else if (surface === 'qwen') {{
+    const sb = document.querySelector('.message-input-right-button-stop, button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], [data-is-streaming="true"]');
+    streaming = Boolean(sb && isVisible(sb));
   }} else {{
     const sb = Array.from(document.querySelectorAll('button')).find(isStopBtn);
     streaming = Boolean(sb);
@@ -1031,6 +1062,9 @@ fn js_caller_probe_script(surface: WebSurfaceKind, project_needles: &[String]) -
     tailText = sampleTurns(turns);
   }} else if (surface === 'deepseek') {{
     const turns = Array.from(document.querySelectorAll('[data-message-author-role], .ds-message, .ds-markdown'));
+    tailText = sampleTurns(turns);
+  }} else if (surface === 'qwen') {{
+    const turns = Array.from(document.querySelectorAll('.response-message-content.phase-answer, .response-message-content, [class*="user-message"], [data-message-author-role]'));
     tailText = sampleTurns(turns);
   }} else {{
     const turns = Array.from(document.querySelectorAll('[data-message-author-role]'));
@@ -1091,6 +1125,7 @@ fn js_composer_ready_script() -> &'static str {
     return cs.display !== 'none' && cs.visibility !== 'hidden';
   };
   const selectors = [
+    'textarea.message-input-textarea',
     'div.ql-editor[contenteditable="true"]',
     '[data-lexical-editor="true"][contenteditable="true"]',
     'div.ProseMirror[contenteditable="true"]',
@@ -1258,6 +1293,25 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
       const t = norm(clone.innerText || clone.textContent);
       if (t) assistantTexts.push(t);
     }}
+  }} else if (surface === 'qwen') {{
+    const modelBtn = firstVisible(['[class*="model-selector"] button', 'button[aria-label*="model" i]', '[class*="model-name"]']);
+    model = modelBtn ? norm(modelBtn.innerText || modelBtn.getAttribute('aria-label')) : 'Qwen';
+    const thinkBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => isVisible(b) && /\bthinking\b|think|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
+    if (thinkBtn) {{
+      const pressed = (thinkBtn.getAttribute('aria-pressed') || thinkBtn.getAttribute('data-state') || '').toLowerCase();
+      const cls = String(thinkBtn.className || '').toLowerCase();
+      const isOn = pressed === 'true' || pressed === 'on' || /selected|active/.test(cls);
+      effort = isOn ? 'Thinking on' : 'Thinking off';
+    }}
+    const stopBtn = document.querySelector('.message-input-right-button-stop, button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], [data-is-streaming="true"]');
+    streaming = Boolean(stopBtn && isVisible(stopBtn));
+    const nodes = Array.from(document.querySelectorAll('.response-message-content.phase-answer, .response-message-content, [data-message-author-role="assistant"]'));
+    for (const n of nodes) {{
+      const clone = n.cloneNode(true);
+      clone.querySelectorAll('.qwen-chat-thinking-status-card-title-text, [class*="thinking-status"], [class*="think-content"], button').forEach(x => x.remove());
+      const t = norm(clone.innerText || clone.textContent);
+      if (t) assistantTexts.push(t);
+    }}
   }} else {{
     const modelBtn = firstVisible(['[data-testid="model-switcher-dropdown-button"]', 'button[aria-label*="Model" i]']);
     if (modelBtn) model = norm(modelBtn.innerText || modelBtn.getAttribute('aria-label'));
@@ -1371,6 +1425,8 @@ fn js_configure_tab_script(
         trigger = firstVisible(['[data-test-id="model-selector"]', '.model-selector-card', 'button[aria-label*="model" i]']);
       }} else if (surface === 'deepseek') {{
         trigger = null;
+      }} else if (surface === 'qwen') {{
+        trigger = firstVisible(['[class*="model-selector"] button', 'button[aria-label*="model" i]', '[class*="model-selector"]']);
       }} else {{
         trigger = firstVisible(['[data-testid="model-switcher-dropdown-button"]', 'button[aria-label*="Model" i]']);
       }}
@@ -1484,6 +1540,26 @@ fn js_configure_tab_script(
     }} else {{
       actions.push('deepseek_deepthink_control_not_found');
     }}
+  }} else if (surface === 'qwen') {{
+    const qtBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => isVisible(b) && /\bthinking\b|think|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
+    if (qtBtn) {{
+      const pressed = (qtBtn.getAttribute('aria-pressed') || qtBtn.getAttribute('data-state') || '').toLowerCase();
+      const cls = String(qtBtn.className || '').toLowerCase();
+      const isOn = pressed === 'true' || pressed === 'on' || /selected|active/.test(cls);
+      if (wantHigh && !isOn) {{
+        qtBtn.click();
+        await sleep(250);
+        actions.push('qwen_thinking_enabled');
+      }} else if (!wantHigh && isOn) {{
+        qtBtn.click();
+        await sleep(250);
+        actions.push('qwen_thinking_disabled');
+      }} else {{
+        actions.push('qwen_thinking_state:' + (isOn ? 'on' : 'off'));
+      }}
+    }} else {{
+      actions.push('qwen_thinking_control_not_found');
+    }}
   }}
 
   return {{ ok: true, actions }};
@@ -1538,6 +1614,7 @@ fn js_focus_composer_script() -> &'static str {
     return cs.display !== 'none' && cs.visibility !== 'hidden';
   };
   const selectors = [
+    'textarea.message-input-textarea',
     'div.ql-editor[contenteditable="true"]',
     '[data-lexical-editor="true"][contenteditable="true"]',
     'div.ProseMirror[contenteditable="true"]',
@@ -1592,6 +1669,7 @@ fn js_submit_composer_script(expected_prefix: &str) -> String {
     return /dictat|microphone|voice|speech|\bmicro\b|voix|deepthink|\bsearch\b|recherch|attach|upload|joindre|\u6df1\u5ea6\u601d\u8003|\u8054\u7f51\u641c\u7d22/.test(label) || b.getAttribute('aria-pressed') !== null;
   }};
   const sendSelectors = [
+    '.message-input-right-button-send',
     'button[aria-label*="Send" i]',
     'button[aria-label*="Envoyer" i]',
     'button[data-testid="send-button"]',
@@ -2467,10 +2545,11 @@ pub async fn execute_web_agent_sessions(
                                 "note": format!("Effort guard held prompt on '{new_tid}' because observed effort '{low_eff}' is below high/max. Call configure/send or pass effort='medium'/'low' or require_max_effort=false.")
                             });
                         } else {
+                            let effective_prompt = arm_chat_agent_spawn_prompt(surface, p, &ctx.project_name);
                             match send_prompt_to_tab(
                                 &mut browsers[b_idx].cdp,
                                 &sid,
-                                p,
+                                &effective_prompt,
                                 step_timeout,
                             )
                             .await
@@ -3418,5 +3497,24 @@ mod tests {
         assert!(ds_inspect.contains(".ds-think-content"));
         let ds_cfg = js_configure_tab_script(WebSurfaceKind::DeepSeek, None, "high");
         assert!(ds_cfg.contains("deepseek_deepthink_enabled"));
+
+        // 5. Qwen surface adapter + automatic compact <rebound_call> arming for DeepSeek & Qwen spawns.
+        let qw_url = format!("{HTTPS_SCHEME}://{QWEN_HOST}/c/qw-99");
+        assert_eq!(detect_surface_kind(&qw_url), Some(WebSurfaceKind::Qwen));
+        assert_eq!(WebSurfaceKind::parse("qwen"), Some(WebSurfaceKind::Qwen));
+        assert_eq!(WebSurfaceKind::from_client_name("Qwen Web"), Some(WebSurfaceKind::Qwen));
+        assert_eq!(build_new_chat_url(WebSurfaceKind::Qwen, "/u/1", None), format!("{HTTPS_SCHEME}://{QWEN_HOST}/"));
+        let qw_probe = js_caller_probe_script(WebSurfaceKind::Qwen, &["easy-mcp".into()]);
+        assert!(qw_probe.contains(".response-message-content.phase-answer"));
+        let qw_inspect = js_inspect_tab_script(WebSurfaceKind::Qwen, 500);
+        assert!(qw_inspect.contains(".qwen-chat-thinking-status-card-title-text"));
+        let qw_cfg = js_configure_tab_script(WebSurfaceKind::Qwen, Some("Qwen3"), "high");
+        assert!(qw_cfg.contains("qwen_thinking_enabled"));
+        let armed_ds = arm_chat_agent_spawn_prompt(WebSurfaceKind::DeepSeek, "Audit tests", "rebound-mcp");
+        assert!(armed_ds.contains("<!-- REBOUND_MCP_START -->") && armed_ds.contains("\"project\":\"rebound-mcp\"") && armed_ds.ends_with("Audit tests"));
+        let armed_qw = arm_chat_agent_spawn_prompt(WebSurfaceKind::Qwen, "Check UI", "rebound-mcp");
+        assert!(armed_qw.contains("rebound_help") && armed_qw.contains("Check UI"));
+        let untouched_gem = arm_chat_agent_spawn_prompt(WebSurfaceKind::GeminiWeb, "Native MCP task", "rebound-mcp");
+        assert_eq!(untouched_gem, "Native MCP task");
     }
 }
