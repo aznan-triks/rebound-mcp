@@ -3,6 +3,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.54.2] - 2026-12-23 — Instant Auto-Continue STOP & DeepSeek/Qwen Code-Block JSON Parsing Fix
+
+### Fixed
+
+**Plain** :
+- **Auto-Continue STOP and draft-pause brakes act immediately again**: clicking **STOP** (on the floating pill or in the drawer), **× Queue / Cancel queue**, or **Cancel / Keep draft** during the idle auto-send countdown no longer opens a confirmation prompt. Anti-misclick confirmations remain active (and opt-out) only on destructive or state-losing controls (**Reject**, **Reset counter**, **Ignore & continue**, and dashboard undo/stop/reset actions).
+- **DeepSeek & Qwen `<rebound_call>` parsing no longer fails on code-block UI headers (`jsonCopier...` / `textCopier...`)**: DeepSeek's rendered code-block banner buttons (`json` / `text` + `Copy` / `Download` / localized equivalents) are now stripped during turn extraction and tolerated by the JSON parser, fixing `Malformed JSON inside <rebound_call>` errors on fenced tool calls.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`, `extensions/aistudio-bridge/manifest.json`, `publish.json`, `rust/Cargo.toml`: bumped to `3.54.2` (`AUTOCONTINUE_VERSION = '3.54.2'` for live CDP pill hot-upgrade); removed `requestUiConfirm()` from `stopBtn`, `bStop`, `unqBtn`, `bCancelQ`, `cancelCdBtn`, and `bKeepDraft`, updated the opt-out toggle label to `Confirm reject / reset / ignore-draft`, and stripped `.md-code-block-banner` / `.qwen-markdown-code-header` / `[class*="code-block-header"]` / non-payload `[role="button"]` in `deepseek.extractTurnText()` & `qwen.extractTurnText()`.
+- `extensions/aistudio-bridge/protocol.js`, `extensions/aistudio-bridge/chat-agent.js`: added `extractBalancedJsonSlice()` fallback in `tryParseJsonLoose()` to strip code-block header/footer UI chrome before `{`/`[` and after matching `}`/`]` while keeping genuine malformed-JSON errors intact; trimmed project `Note (...)` preamble snippets cleanly on word boundaries.
+- `test-aistudio-bridge.js`, `regressions.json`: updated `#94` to cover both instant `STOP`/draft-pause controls and DeepSeek/Qwen `jsonCopier`/`textCopier` `<rebound_call>` parsing.
+
 ## [3.54.1] - 2026-12-23 — Reliable Chromium Banner Auto-Hide & Stricter CDP Single-Owner Guards
 
 ### Fixed

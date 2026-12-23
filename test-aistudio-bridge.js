@@ -5651,13 +5651,19 @@ function freePort() {
       const htmlSrc94 = fs.readFileSync(path.join(__dirname, 'interface', 'index.html'), 'utf8');
 
       ok(
-        'v3.54.0 enforces opt-out anti-misclick confirmations across dashboard, Integrate tab, Auto-Continue & Chat-to-Agent cards',
+        'v3.54.2 enforces opt-out anti-misclick confirmations on destructive actions while keeping Auto-Continue STOP and draft-pause brakes instant',
         AC94.DEFAULT_CONFIG.confirmDestructive === true &&
-          AC94.AUTOCONTINUE_VERSION === '3.54.0' &&
+          AC94.AUTOCONTINUE_VERSION === '3.54.2' &&
           acSrc94.includes('function requestUiConfirm(') &&
           acSrc94.includes('data-rebound-ui-confirm') &&
           acSrc94.includes('data-rebound-confirm-toggle') &&
           acSrc94.includes('confirmDestructive: state.confirmDestructive !== false') &&
+          !acSrc94.includes("title: 'Stop Auto-Continue?'") &&
+          !acSrc94.includes("title: 'Cancel queued draft auto-send?'") &&
+          !acSrc94.includes("title: 'Cancel draft auto-send countdown?'") &&
+          !acSrc94.includes("title: 'Pause idle auto-send and keep draft?'") &&
+          acSrc94.includes("title: 'Reset all counters?'") &&
+          acSrc94.includes("title: 'Ignore this draft and continue?'") &&
           caSrc94.includes("bRej.dataset.armed !== '1'") &&
           caSrc94.includes('Confirm Reject?') &&
           htmlSrc94.includes('id="set-confirm-destructive"') &&
@@ -5678,6 +5684,31 @@ function freePort() {
           intSrc94.includes("t('ui.confirm.aistudio_disconnect'") &&
           intSrc94.includes("t('ui.confirm.aistudio_swarm_stop'"),
         'confirmDestructive audit'
+      );
+
+      // DeepSeek / Qwen code-block banner UI chrome ("jsonCopier...", "textCopier...") must never break <rebound_call> JSON parsing
+      const P94 = require(path.join(EXT_DIR, 'protocol.js'));
+      const dsJsonCall = P94.extractToolCalls(
+        '<rebound_call>\njsonCopierT\u00e9l\u00e9charger{"project":"projets","tool":"batch_read","arguments":{"calls":[{"tool":"list_directory","arguments":{}}]}}\n</rebound_call>'
+      );
+      const dsTextCall = P94.extractToolCalls(
+        '<rebound_call>\ntextCopierT\u00e9l\u00e9charger{"project":"projets","tool":"list_directory","arguments":{}}Copier\n</rebound_call>'
+      );
+      const dsStillBad = P94.extractToolCalls('<rebound_call>\nnot json at all\n</rebound_call>');
+      ok(
+        'v3.54.2 strips DeepSeek/Qwen code-block UI banners (jsonCopier/textCopier) in extractToolCalls & extractTurnText while keeping real parse errors',
+        dsJsonCall.length === 1 &&
+          dsJsonCall[0].valid === true &&
+          dsJsonCall[0].tool === 'batch_read' &&
+          dsJsonCall[0].project === 'projets' &&
+          dsTextCall.length === 1 &&
+          dsTextCall[0].valid === true &&
+          dsTextCall[0].tool === 'list_directory' &&
+          dsStillBad.length === 1 &&
+          dsStillBad[0].valid === false &&
+          acSrc94.includes('.md-code-block-banner') &&
+          acSrc94.includes('.qwen-markdown-code-header'),
+        JSON.stringify({ dsJsonCall, dsTextCall, dsStillBad })
       );
     }
   }
