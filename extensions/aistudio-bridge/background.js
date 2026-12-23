@@ -708,7 +708,10 @@ async function handleMessage(msg, sender) {
 
         const images = results.flatMap(r => r.images || []);
         results.forEach(r => { delete r.images; });
-        const budgetChars = Number(settings && settings.resultBudgetChars) || 220000;
+        const reqBudget = Number(msg && msg.maxTotalChars);
+        const budgetChars = (Number.isFinite(reqBudget) && reqBudget >= 4000)
+          ? Math.min(800000, Math.round(reqBudget))
+          : (Number(settings && settings.resultBudgetChars) || 220000);
         const formatted = ReboundProtocol.formatToolResults(results, { maxTotalChars: budgetChars });
         if (msg && msg.compactResults) {
           results.forEach(r => { r.text = ''; });
@@ -796,6 +799,41 @@ async function handleMessage(msg, sender) {
       }
       if (!items.length) return { ok: false, error: errors.join('; ') || 'No files could be prepared.' };
       return { ok: true, project: resolved.project.name, items, errors };
+    }
+
+    case 'LIST_PROJECT_FILES': {
+      const { projects } = await loadStore();
+      const resolved = resolveTargetProject(projects, msg.project, true);
+      if (resolved.error) return { ok: false, files: [], error: resolved.error };
+      const limit = Math.max(20, Math.min(600, Number(msg.limit || 400)));
+      const res = await callProjectTool(resolved.project, 'find_files', { pattern: '**/*' }, true);
+      if (!res.ok) return { ok: false, files: [], error: res.error || 'find_files failed' };
+      const files = String(res.text || '')
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => l && !l.startsWith('Found ') && !l.startsWith('(') && !/(?:^|\/)(?:\.git|node_modules|target|\.rebound-worktrees|dist|build)\//i.test(l))
+        .slice(0, limit);
+      return { ok: true, project: resolved.project.name, files };
+    }
+
+    case 'GET_HANDOFF_SNAPSHOT': {
+      const { projects } = await loadStore();
+      const resolved = resolveTargetProject(projects, msg.project, true);
+      if (resolved.error) return { ok: false, error: resolved.error };
+      const proj = resolved.project;
+      const [planRes, statusRes, diffRes] = await Promise.all([
+        callProjectTool(proj, 'plan_manage', { action: 'get' }, true).catch(() => ({ ok: false, text: '' })),
+        callProjectTool(proj, 'git_status', {}, true).catch(() => ({ ok: false, text: '' })),
+        callProjectTool(proj, 'git_diff', {}, true).catch(() => ({ ok: false, text: '' })),
+      ]);
+      return {
+        ok: true,
+        project: proj.name,
+        folder: proj.folder || '',
+        plan: planRes && planRes.ok ? String(planRes.text || '') : '',
+        gitStatus: statusRes && statusRes.ok ? String(statusRes.text || '') : '',
+        gitDiffStat: diffRes && diffRes.ok ? String(diffRes.text || '').split(/\r?\n/).slice(0, 45).join('\n') : '',
+      };
     }
 
     case 'NOTIFY_AGENT_ASK': {
@@ -937,13 +975,13 @@ async function reinjectSupportedTabs() {
     }
   } catch { /* ignore */ }
   try {
-    const dsTabs = await chrome.tabs.query({ url: ['https://chat.deepseek.com/*'] });
-    for (const tab of dsTabs) {
+    const chatAgentTabs = await chrome.tabs.query({ url: ['https://chat.deepseek.com/*', 'https://chat.qwen.ai/*'] });
+    for (const tab of chatAgentTabs) {
       if (!tab || typeof tab.id !== 'number') continue;
       try {
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          files: ['protocol.js', 'autocontinue.js'],
+          files: ['protocol.js', 'chat-agent.js', 'autocontinue.js'],
         });
       } catch { /* ignore */ }
     }
@@ -971,6 +1009,7 @@ const AUTO_MULTI_DOWNLOAD_PATTERNS = [
   'https://gemini.google.com/*',
   'https://claude.ai/*',
   'https://chat.deepseek.com/*',
+  'https://chat.qwen.ai/*',
   'https://chatgpt.com/*',
   'https://grok.com/*',
   'https://chat.mistral.ai/*',

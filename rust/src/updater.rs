@@ -862,6 +862,7 @@ pub async fn check_for_update_with_prefs(
             c.channel.eq_ignore_ascii_case(&clean_prefs.channel)
                 && !c.etag.is_empty()
                 && c.error.is_empty()
+                && (!force || (!c.releases.is_empty() && !c.asset_url.is_empty()))
         })
         .map(|c| c.etag.clone());
     if let Some(ref etag) = cached_etag {

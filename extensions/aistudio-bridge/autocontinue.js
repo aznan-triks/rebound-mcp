@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.52.0';
+  const AUTOCONTINUE_VERSION = '3.53.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -1855,7 +1855,7 @@
           const onlyTitle = String(onlySess.title || onlySess.autoFocus || '').trim();
           const normChatTitle = normalizeMatchToken(chatTitleRaw);
           const normOnlyTitle = normalizeMatchToken(onlyTitle);
-          const isGenericTabTitle = !normChatTitle || /^(?:gemini|google gemini|new chat|nouvelle discussion|claude|ai studio|google ai studio|chatgpt|deepseek)$/.test(normChatTitle);
+          const isGenericTabTitle = !normChatTitle || /^(?:gemini|google gemini|new chat|nouvelle discussion|claude|ai studio|google ai studio|chatgpt|deepseek|qwen|qwen chat)$/.test(normChatTitle);
           const titleConflict = Boolean(
             normOnlyTitle.length >= 4 && (
               (normChatTitle.length >= 4 && titleMatchScore(chatTitleRaw, onlyTitle) === 0) ||
@@ -2383,7 +2383,7 @@
   }
 
   const INVISIBLE_EDITOR_CHARS_RE = /[\u200b-\u200f\u2028\u2029\u2060\ufeff\u034f\ufffc]/g;
-  const KNOWN_COMPOSER_PLACEHOLDER_RE = /^(?:ask\s+gemini(?:\s+[\w.+-]+){0,2}|ask\s+a\s+follow[- ]?up|ask\s+anything|demande(?:r|z)?\s+[a\u00e0]\s+gemini(?:\s+[\w.+-]+){0,2}|pose(?:r|z)?\s+une\s+question(?:\s+[a\u00e0]\s+gemini|\s+de\s+suivi)?|enter\s+a\s+prompt(?:\s+(?:here|for\s+gemini))?|saisissez\s+un\s+prompt(?:\s+ici)?|type\s+(?:a\s+message|something)(?:\s+here)?|message\s+claude|message\s+(?:[a\u00e0]\s+)?deepseek|reply\s+to\s+claude|how\s+can\s+i\s+help\s+you\s+today|comment\s+puis-je\s+vous\s+aider(?:\s+aujourd['\u2019]hui)?)[.?!\u2026\s]*$/i;
+  const KNOWN_COMPOSER_PLACEHOLDER_RE = /^(?:ask\s+gemini(?:\s+[\w.+-]+){0,2}|ask\s+a\s+follow[- ]?up|ask\s+anything|demande(?:r|z)?\s+[a\u00e0]\s+gemini(?:\s+[\w.+-]+){0,2}|pose(?:r|z)?\s+une\s+question(?:\s+[a\u00e0]\s+gemini|\s+de\s+suivi)?|enter\s+a\s+prompt(?:\s+(?:here|for\s+gemini))?|saisissez\s+un\s+prompt(?:\s+ici)?|type\s+(?:a\s+message|something)(?:\s+here)?|message\s+claude|message\s+(?:[a\u00e0]\s+)?deepseek|message\s+(?:[a\u00e0]\s+)?qwen|ask\s+qwen|reply\s+to\s+claude|how\s+can\s+i\s+help\s+you\s+today|comment\s+puis-je\s+vous\s+aider(?:\s+aujourd['\u2019]hui)?)[.?!\u2026\s]*$/i;
 
   function cleanEditorText(raw) {
     return String(raw || '').replace(INVISIBLE_EDITOR_CHARS_RE, '').replace(/\r\n/g, '\n').trim();
@@ -4820,6 +4820,9 @@
     supportsProjectSelector: true,
     supportsToolBridge: true,
     supportsQuotaMonitor: false,
+    defaultResultBudgetChars: 28000,
+    contextWindowTokens: 128000,
+    newChatUrl: 'https://chat.deepseek.com/',
     matchesHost(host) {
       return host === 'chat.deepseek.com' || host.endsWith('.chat.deepseek.com');
     },
@@ -4903,9 +4906,12 @@
     },
     extractTurnText(turnEl) {
       if (!turnEl) return '';
+      if (turnEl.dataset && turnEl.dataset.reboundRawText) {
+        return String(turnEl.dataset.reboundRawText).trim();
+      }
       try {
         const clone = turnEl.cloneNode(true);
-        clone.querySelectorAll('.ds-think-content, .ds-thinking-content, [data-testid="think-content"], button, [role="toolbar"]').forEach(n => n.remove());
+        clone.querySelectorAll('.ds-think-content, .ds-thinking-content, [data-testid="think-content"], .rebound-dom-ui, button, [role="toolbar"]').forEach(n => n.remove());
         wrapDomCodeProtocolTags(clone);
         return String(clone.textContent || '').replace(/\s+\n/g, '\n').trim();
       } catch {
@@ -5080,6 +5086,355 @@
       const root = doc || document;
       const composer = this.findComposer(root);
       if (!composer) return { ok: false, reason: 'DeepSeek composer not found' };
+      const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
+      const allowStaleOnly = Boolean(opts && opts.allowStaleOnly);
+      const allowAttachments = Boolean(opts && opts.allowAttachments);
+      const lastSubmittedPrompt = String((opts && opts.lastSubmittedPrompt) || '');
+      const extraStaleList = Array.isArray(opts && opts.autoInjectedPrompts) ? opts.autoInjectedPrompts : [];
+      if (!allowAttachments && typeof this.hasComposerAttachment === 'function' && this.hasComposerAttachment(root)) {
+        return { ok: false, hasUserAttachment: true, reason: 'User attachment present in composer' };
+      }
+      const existing = getEditableText(composer);
+      if (existing && (!allowNonEmpty || (allowStaleOnly && !isStaleAutoContinueText(existing, text, lastSubmittedPrompt, extraStaleList)))) {
+        return { ok: false, hasUserDraft: true, reason: allowStaleOnly ? 'User draft present in composer' : 'Composer already has unsent text' };
+      }
+      if (typeof composer.focus === 'function') composer.focus();
+      if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+        let applied = false;
+        try {
+          const proto = composer.tagName === 'TEXTAREA'
+            ? (typeof HTMLTextAreaElement !== 'undefined' && HTMLTextAreaElement.prototype)
+            : (typeof HTMLInputElement !== 'undefined' && HTMLInputElement.prototype);
+          const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+          if (desc && typeof desc.set === 'function') {
+            desc.set.call(composer, text);
+            applied = true;
+          }
+        } catch { /* fallback below */ }
+        if (!applied) composer.value = text;
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+        composer.dispatchEvent(new Event('change', { bubbles: true }));
+      } else {
+        composer.textContent = text;
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      await bgSleep(120);
+      const actualNow = getEditableText(composer);
+      if (actualNow && normalizeForCompare(actualNow) !== normalizeForCompare(text)) {
+        return { ok: false, reason: 'Composer text mismatch before send (aborted to prevent duplicate)' };
+      }
+      const sendBtn = this.findSendButton(root);
+      if (sendBtn) {
+        sendBtn.click();
+        return { ok: true };
+      }
+      if (typeof KeyboardEvent === 'function') {
+        composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+        return { ok: true };
+      }
+      return { ok: false, reason: 'Send button not found' };
+    },
+  });
+
+  function detectQwenWebSearchActive(doc) {
+    const root = doc || (typeof document !== 'undefined' ? document : null);
+    if (!root || typeof root.querySelectorAll !== 'function') return false;
+    const btns = [...root.querySelectorAll('button, [role="button"], [aria-pressed]')];
+    for (const b of btns) {
+      if (!b || (b.closest && b.closest('#rebound-autocontinue-host, .response-message-content, [data-message-author-role="assistant"], [data-message-author-role="user"]'))) continue;
+      if (!isVisible(b)) continue;
+      const lbl = `${cleanButtonLabel(b)} ${(b.getAttribute && b.getAttribute('aria-label')) || ''} ${(b.getAttribute && b.getAttribute('title')) || ''}`.replace(/\s+/g, ' ').trim();
+      if (!/\b(?:search|web\s*search|recherche|rechercher)\b|\u8054\u7f51\u641c\u7d22/i.test(lbl)) continue;
+      const pressed = String((b.getAttribute && b.getAttribute('aria-pressed')) || '').toLowerCase();
+      const dataState = String((b.getAttribute && b.getAttribute('data-state')) || '').toLowerCase();
+      const ariaChecked = String((b.getAttribute && b.getAttribute('aria-checked')) || '').toLowerCase();
+      if (pressed === 'true' || ariaChecked === 'true' || dataState === 'on' || dataState === 'checked' || dataState === 'active') {
+        return true;
+      }
+      const cls = String(b.className || '');
+      if (/\b(?:selected|active|checked|is-active|ant-btn-primary)\b/i.test(cls)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isQwenControlExcluded(el) {
+    const lbl = `${cleanButtonLabel(el)} ${(el.getAttribute && el.getAttribute('aria-label')) || ''} ${(el.getAttribute && el.getAttribute('title')) || ''}`.replace(/\s+/g, ' ').trim();
+    if (/(?:\bthinking\b|\bthink\b|raisonnement|\bsearch\b|web\s*search|recherch|attach|upload|joindre|dictat|micro|voice|speech|voix|stop|arr\u00eater|retry|r\u00e9essayer|artifact|image\s*gen|video|\u6df1\u5ea6\u601d\u8003|\u8054\u7f51\u641c\u7d22|\u505c\u6b62)/i.test(lbl)) {
+      return true;
+    }
+    if (el.getAttribute && el.getAttribute('aria-pressed') !== null) return true;
+    return false;
+  }
+
+  registerAdapter('qwen', {
+    label: 'Qwen',
+    supportsProjectSelector: true,
+    supportsToolBridge: true,
+    supportsQuotaMonitor: false,
+    defaultResultBudgetChars: 28000,
+    contextWindowTokens: 128000,
+    newChatUrl: 'https://chat.qwen.ai/',
+    matchesHost(host) {
+      return host === 'chat.qwen.ai' || host.endsWith('.chat.qwen.ai');
+    },
+    isLoginPage() {
+      const p = typeof location !== 'undefined' ? String(location.pathname || '').toLowerCase() : '';
+      return /\/(?:auth|login|sign[_-]?in|register)\b/.test(p);
+    },
+    detectWebToolsActive(doc) {
+      return detectQwenWebSearchActive(doc);
+    },
+    findStopButton(doc) {
+      const root = doc || document;
+      const selectors = [
+        '.message-input-right-button-stop',
+        'button[aria-label*="Stop" i]',
+        'button[aria-label*="Arr\u00eater" i]',
+        '[role="button"][aria-label*="Stop" i]',
+        'button[data-testid*="stop" i]',
+      ];
+      for (const sel of selectors) {
+        for (const btn of root.querySelectorAll(sel)) {
+          if (btn.closest && btn.closest('#rebound-autocontinue-host, .response-message-content, [data-message-author-role="assistant"], [data-message-author-role="user"]')) continue;
+          if (btn.disabled || (btn.getAttribute && btn.getAttribute('aria-disabled') === 'true') || !isVisible(btn)) continue;
+          const lbl = `${cleanButtonLabel(btn)} ${(btn.getAttribute && btn.getAttribute('aria-label')) || ''}`.toLowerCase();
+          if (/stop\s*sequence|s[e\u00e9]quence.*arr[e\u00ea]t/.test(lbl)) continue;
+          return btn;
+        }
+      }
+      for (const btn of root.querySelectorAll('button, [role="button"]')) {
+        if (btn.closest && btn.closest('#rebound-autocontinue-host, .response-message-content, [data-message-author-role="assistant"], [data-message-author-role="user"]')) continue;
+        if (btn.disabled || (btn.getAttribute && btn.getAttribute('aria-disabled') === 'true') || !isVisible(btn)) continue;
+        const lbl = cleanButtonLabel(btn);
+        if (/^(?:stop|stop generating|arr\u00eater|arr\u00eater la g\u00e9n\u00e9ration|\u505c\u6b62|\u505c\u6b62\u751f\u6210)$/i.test(lbl)) {
+          return btn;
+        }
+      }
+      return null;
+    },
+    isGenerating(doc) {
+      const root = doc || document;
+      if (this.findStopButton(root)) return true;
+      const streaming = root.querySelector('[data-is-streaming="true"], .qwen-chat-loading, .typing-indicator');
+      if (streaming && !(streaming.closest && streaming.closest('#rebound-autocontinue-host')) && isVisible(streaming)) return true;
+      return false;
+    },
+    findModelTurns(doc) {
+      const root = doc || document;
+      const phaseAnswers = [...root.querySelectorAll('.response-message-content.phase-answer')].filter(
+        el => !(el.closest && el.closest('#rebound-autocontinue-host, [class*="thinking-status"], [class*="think-content"]'))
+      );
+      if (phaseAnswers.length) {
+        return phaseAnswers.filter(el => !phaseAnswers.some(other => other !== el && other.contains && other.contains(el)));
+      }
+      const raw = [...root.querySelectorAll(
+        '.response-message-content, [data-message-author-role="assistant"], [class*="assistant-message"]'
+      )].filter(el => !(el.closest && el.closest('#rebound-autocontinue-host, .qwen-chat-thinking-status-card-title-text, [class*="thinking-status"], [class*="think-content"]')));
+      return raw.filter(el => !raw.some(other => other !== el && other.contains && other.contains(el)));
+    },
+    findUserTurns(doc) {
+      const root = doc || document;
+      const direct = [...root.querySelectorAll(
+        '[data-message-author-role="user"], .chat-user-message, .user-message-content, [class*="user-message"]'
+      )].filter(el => !(el.closest && el.closest('#rebound-autocontinue-host, .response-message-content')));
+      return direct.filter(el => !direct.some(other => other !== el && other.contains && other.contains(el)));
+    },
+    hasPendingUnansweredUserTurn(doc) {
+      const root = doc || document;
+      const users = this.findUserTurns(root);
+      if (!users.length) return false;
+      const lastUser = users[users.length - 1];
+      const models = this.findModelTurns(root);
+      if (!models.length) return true;
+      const lastModel = models[models.length - 1];
+      if (typeof lastUser.compareDocumentPosition === 'function') {
+        const pos = lastUser.compareDocumentPosition(lastModel);
+        if (pos & 2) return true;
+      }
+      return false;
+    },
+    extractTurnText(turnEl) {
+      if (!turnEl) return '';
+      if (turnEl.dataset && turnEl.dataset.reboundRawText) {
+        return String(turnEl.dataset.reboundRawText).trim();
+      }
+      try {
+        const clone = turnEl.cloneNode(true);
+        clone.querySelectorAll('.qwen-chat-thinking-status-card-title-text, [class*="thinking-status"], [class*="think-content"], .rebound-dom-ui, button, [role="toolbar"]').forEach(n => n.remove());
+        wrapDomCodeProtocolTags(clone);
+        return String(clone.textContent || '').replace(/\s+\n/g, '\n').trim();
+      } catch {
+        return String(turnEl.textContent || '').trim();
+      }
+    },
+    findAllowButton() {
+      return null;
+    },
+    findContinueButton(doc) {
+      const root = doc || document;
+      const btns = [...root.querySelectorAll('button, [role="button"]')].filter(
+        b => !(b.closest && b.closest('#rebound-autocontinue-host')) && isVisible(b) && !b.disabled && (!b.getAttribute || b.getAttribute('aria-disabled') !== 'true')
+      );
+      return btns.find(b => /^(?:continue|continuer|continue generating|continuer la g\u00e9n\u00e9ration|\u7ee7\u7eed\u751f\u6210)$/i.test(cleanButtonLabel(b))) || null;
+    },
+    findConfirmButton() {
+      return null;
+    },
+    findRetryButton(doc) {
+      const root = doc || document;
+      const btns = [...root.querySelectorAll('button, [role="button"]')].filter(
+        b => !(b.closest && b.closest('#rebound-autocontinue-host, .response-message-content')) && isVisible(b) && !b.disabled && (!b.getAttribute || b.getAttribute('aria-disabled') !== 'true')
+      );
+      return btns.find(b => /^(?:retry|try again|regenerate|r\u00e9essayer|reg\u00e9n\u00e9rer|\u91cd\u8bd5)$/i.test(cleanButtonLabel(b))) || null;
+    },
+    detectErrorText(doc) {
+      const root = doc || document;
+      const els = root.querySelectorAll('[role="alert"], [class*="error" i], [data-testid*="error" i]');
+      for (const el of els) {
+        if (el.closest && el.closest('#rebound-autocontinue-host, .response-message-content, [data-message-author-role="user"]')) continue;
+        if (!isVisible(el)) continue;
+        const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt && txt.length <= 260 && (isTransientErrorText(txt) || /server is busy|service unavailable|network error|\u670d\u52a1\u5668\u7e41\u5fd9/i.test(txt))) {
+          return txt;
+        }
+      }
+      return '';
+    },
+    detectRateLimit(doc, nowMs) {
+      const root = doc || document;
+      const isInsideTurn = el => Boolean(
+        el && el.closest && el.closest('.response-message-content, [data-message-author-role="assistant"], [data-message-author-role="user"]')
+      );
+      for (const sel of ['[role="alert"]', '[role="status"]', '[class*="limit" i]', '[class*="banner" i]', '[class*="warning" i]']) {
+        for (const el of root.querySelectorAll(sel)) {
+          if (!el || (el.closest && el.closest('#rebound-autocontinue-host')) || isInsideTurn(el) || !isVisible(el)) continue;
+          const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!txt || txt.length > 320) continue;
+          const hit = parseRateLimitBanner(txt, nowMs);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    },
+    detectConversationTitle(doc) {
+      const root = doc || document;
+      return String((root && root.title) || '').replace(/\s*[-|\u00b7]\s*Qwen(?:\s*Chat)?\s*$/i, '').trim();
+    },
+    detectConnectorHints() {
+      return '';
+    },
+    findComposer(doc) {
+      const root = doc || document;
+      const excluded = '#rebound-autocontinue-host, .response-message-content, [data-message-author-role="assistant"], [data-message-author-role="user"], [role="dialog"], [role="alertdialog"], nav, aside, header';
+      const selectors = [
+        'textarea.message-input-textarea',
+        'textarea[placeholder*="Qwen" i]',
+        'textarea[aria-label*="Qwen" i]',
+        'textarea',
+        'div[contenteditable="true"][role="textbox"]',
+      ];
+      for (const sel of selectors) {
+        const matches = [...root.querySelectorAll(sel)].filter(e => !(e.closest && e.closest(excluded)) && isVisible(e));
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) {
+          matches.sort((a, b) => {
+            const ba = typeof a.getBoundingClientRect === 'function' ? Number((a.getBoundingClientRect() || {}).bottom || 0) : 0;
+            const bb = typeof b.getBoundingClientRect === 'function' ? Number((b.getBoundingClientRect() || {}).bottom || 0) : 0;
+            return bb - ba;
+          });
+          return matches[0];
+        }
+      }
+      return null;
+    },
+    getComposerSendState(doc) {
+      const root = doc || document;
+      if (this.isGenerating(root)) return 'unknown';
+      if (this.findSendButton(root)) return 'enabled';
+      const disabledSelectors = [
+        '.message-input-right-button-send[disabled]',
+        '.message-input-right-button-send[aria-disabled="true"]',
+        'button[aria-label*="Send" i][disabled]',
+        'button[aria-label*="Envoyer" i][disabled]',
+        'button[type="submit"][disabled]',
+      ];
+      for (const sel of disabledSelectors) {
+        const btn = [...root.querySelectorAll(sel)].find(b => !(b.closest && b.closest('#rebound-autocontinue-host')) && isVisible(b) && !isQwenControlExcluded(b));
+        if (btn) return 'disabled';
+      }
+      return 'unknown';
+    },
+    findComposerZone(doc) {
+      const root = doc || document;
+      const comp = this.findComposer(root);
+      if (!comp) return null;
+      const zone = comp.closest && comp.closest('form, [class*="message-input" i], [class*="chat-input" i], [class*="composer" i], [class*="input-wrapper" i]');
+      if (zone && !zone.querySelector('.response-message-content, [data-message-author-role="assistant"], [data-message-author-role="user"]')) return zone;
+      return (comp.parentElement && comp.parentElement.parentElement) || comp.parentElement || comp;
+    },
+    inspectComposerAttachment(doc) {
+      const root = doc || document;
+      const none = { attached: false, source: 'none', detail: '' };
+      const zone = this.findComposerZone(root);
+      if (!zone || typeof zone.querySelectorAll !== 'function') return none;
+      const ignore = el => !el || !isVisible(el) || Boolean(
+        el.closest && el.closest('#rebound-autocontinue-host, .response-message-content, [data-message-author-role="assistant"], [data-message-author-role="user"], nav, header, aside')
+      );
+      for (const sel of ['button[aria-label*="Remove" i]', 'button[aria-label*="Delete" i]', 'button[aria-label*="Supprimer" i]', '[class*="file-item" i] button', '[class*="attachment" i] button']) {
+        for (const n of [...zone.querySelectorAll(sel)]) {
+          if (ignore(n)) continue;
+          const lbl = String((n.getAttribute && n.getAttribute('aria-label')) || cleanButtonLabel(n) || 'Remove attachment').trim();
+          if (/\b(?:send|envoyer|attach|upload|add|ajouter|joindre|search|think)\b/i.test(lbl)) continue;
+          return { attached: true, source: 'remove_button', detail: lbl.slice(0, 64) };
+        }
+      }
+      for (const sel of ['img[src^="blob:"]', 'img[src^="data:image/"]', '[class*="file-item" i]', '[class*="attachment-preview" i]']) {
+        for (const n of [...zone.querySelectorAll(sel)]) {
+          if (ignore(n)) continue;
+          if (n.tagName === 'IMG' && /^data:image\/svg\+xml/i.test(String((n.getAttribute && n.getAttribute('src')) || ''))) continue;
+          return { attached: true, source: 'preview_media', detail: 'staged attachment' };
+        }
+      }
+      return none;
+    },
+    hasComposerAttachment(doc) {
+      return Boolean(this.inspectComposerAttachment(doc).attached);
+    },
+    findSendButton(doc) {
+      const root = doc || document;
+      const isUsable = b => b && !(b.closest && b.closest('#rebound-autocontinue-host, .response-message-content, [data-message-author-role="assistant"], [data-message-author-role="user"]')) && isVisible(b) && !b.disabled && (!b.getAttribute || b.getAttribute('aria-disabled') !== 'true') && !isQwenControlExcluded(b);
+      const selectors = [
+        '.message-input-right-button-send',
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="Envoyer" i]',
+        '[role="button"][aria-label*="Send" i]',
+        'button[data-testid="send-button"]',
+        'button[type="submit"]',
+      ];
+      for (const sel of selectors) {
+        const hit = [...root.querySelectorAll(sel)].find(isUsable);
+        if (hit) return hit;
+      }
+      const zone = this.findComposerZone(root);
+      if (zone && typeof zone.querySelectorAll === 'function') {
+        const cands = [...zone.querySelectorAll('button, [role="button"]')].filter(isUsable);
+        if (cands.length) {
+          cands.sort((a, b) => {
+            const ra = typeof a.getBoundingClientRect === 'function' ? Number((a.getBoundingClientRect() || {}).right || 0) : 0;
+            const rb = typeof b.getBoundingClientRect === 'function' ? Number((b.getBoundingClientRect() || {}).right || 0) : 0;
+            return rb - ra;
+          });
+          return cands[0];
+        }
+      }
+      return null;
+    },
+    async submitPrompt(doc, text, opts) {
+      const root = doc || document;
+      const composer = this.findComposer(root);
+      if (!composer) return { ok: false, reason: 'Qwen composer not found' };
       const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
       const allowStaleOnly = Boolean(opts && opts.allowStaleOnly);
       const allowAttachments = Boolean(opts && opts.allowAttachments);
@@ -5338,10 +5693,38 @@
       },
       claudeUsageWarning: null,
       quotaAlertLoggedKey: '',
-      toolBridgeMode: 'full_auto', // 'full_auto' | 'read_auto' | 'manual' (DeepSeek <rebound_call> bridge)
+      toolBridgeMode: 'full_auto', // 'full_auto' | 'read_auto' | 'manual' (DeepSeek/Qwen <rebound_call> bridge)
       toolBridgeProjects: [],
+      toolBridgeToolsByProject: {},
+      toolBridgeInstructionsByProject: {},
+      toolBridgeSelectedIds: (() => {
+        try {
+          const raw = sessionStorage.getItem(`rebound_chat_sel_v1:${adapter.id}`);
+          const parsed = raw ? JSON.parse(raw) : null;
+          return Array.isArray(parsed) ? parsed : null;
+        } catch {
+          return null;
+        }
+      })(),
+      toolBridgeResultBudgetChars: Number(adapter.defaultResultBudgetChars || 28000),
+      toolBridgeAutoArm: true,
+      toolBridgeTurnCount: 0,
+      toolBridgeContext: { pct: 0, estTokens: 0, windowTokens: Number(adapter.contextWindowTokens || 128000), level: 'ok', turnCount: 0 },
+      toolBridgeFiles: [],
+      toolBridgeFilesFetchedAt: 0,
       toolBridgeSystemPrompt: '',
       pendingToolCalls: null,
+      pillCollapsed: (() => {
+        try { return localStorage.getItem('rebound_ac_pill_collapsed_v1') === '1'; } catch { return false; }
+      })(),
+      pillPos: (() => {
+        try {
+          const raw = localStorage.getItem(`rebound_ac_pill_pos_v1:${adapter.id}`);
+          const p = raw ? JSON.parse(raw) : null;
+          if (p && Number.isFinite(p.right) && Number.isFinite(p.bottom)) return p;
+        } catch { /* ignore */ }
+        return null;
+      })(),
       profileKey: resolveProfileStorageKey({
         hostname: typeof location !== 'undefined' ? location.hostname : '',
         accountId: adapter && adapter.id === 'gemini' ? getGeminiAccountContext(typeof location !== 'undefined' ? location.pathname : '/').accountId : '',
@@ -5618,6 +6001,10 @@
     const seenTurnKeys = new Set();
     const seenToolTurnKeys = new Set();
     const notifiedAskTurnKeys = new Set();
+    const CA = (typeof window !== 'undefined' && window.ReboundChatAgent) ? window.ReboundChatAgent : null;
+    const chatFileCache = CA && typeof CA.createFileReadCache === 'function' ? CA.createFileReadCache() : null;
+    const chatCallStatuses = new Map();
+    let chatDomEnhanceTimer = null;
 
     async function sendToolBridgeMsg(msg) {
       if (typeof window.__reboundCdpSend === 'function') {
@@ -5635,12 +6022,256 @@
       return { ok: false, error: 'No rebound-mcp transport available' };
     }
 
+    function getSelectedToolBridgeProjects() {
+      const connected = (state.toolBridgeProjects || []).filter(p => p && p.enabled !== false && p.connected);
+      if (!Array.isArray(state.toolBridgeSelectedIds)) return connected;
+      const sel = new Set(state.toolBridgeSelectedIds);
+      return connected.filter(p => sel.has(p.id));
+    }
+
+    function saveSelectedToolBridgeIds() {
+      try {
+        const key = `rebound_chat_sel_v1:${adapter.id}`;
+        if (!Array.isArray(state.toolBridgeSelectedIds)) {
+          sessionStorage.removeItem(key);
+        } else {
+          sessionStorage.setItem(key, JSON.stringify(state.toolBridgeSelectedIds));
+        }
+      } catch { /* ignore */ }
+    }
+
+    function buildActiveCompactPreamble() {
+      const selected = getSelectedToolBridgeProjects();
+      if (!selected.length) return '';
+      if (CA && typeof CA.buildCompactPreamble === 'function') {
+        return CA.buildCompactPreamble({
+          projects: selected,
+          toolsByProject: state.toolBridgeToolsByProject,
+          instructionsByProject: state.toolBridgeInstructionsByProject,
+        });
+      }
+      return state.toolBridgeSystemPrompt || '';
+    }
+
+    function approvePendingToolCalls(pInfo) {
+      if (!pInfo || state.inFlight) return;
+      state.inFlight = true;
+      runToolBridgeCalls(pInfo.calls, pInfo.turnKey, pInfo.lastTurn, pInfo.rawText, pInfo.webToolsActive, true)
+        .catch(() => {})
+        .finally(() => {
+          state.inFlight = false;
+          render();
+        });
+    }
+
+    function rejectPendingToolCalls(pInfo) {
+      if (!pInfo) return;
+      seenToolTurnKeys.add(pInfo.turnKey);
+      chatCallStatuses.set(pInfo.turnKey, { status: 'error', results: pInfo.calls.map(c => ({ ok: false, tool: c.tool, ms: 0 })) });
+      state.pendingToolCalls = null;
+      addLog('stop', 'Rejected pending tool call(s)', false);
+      runChatDomEnhancement();
+      render();
+    }
+
+    function runChatDomEnhancement() {
+      if (!adapter.supportsToolBridge || !CA) return;
+      try {
+        if (typeof CA.enhanceChatDom === 'function') {
+          CA.enhanceChatDom(document, adapter, {
+            callStatuses: chatCallStatuses,
+            pendingToolCalls: state.pendingToolCalls,
+            onApprove: approvePendingToolCalls,
+            onReject: rejectPendingToolCalls,
+          });
+        }
+        if (typeof CA.estimateConversationContext === 'function') {
+          state.toolBridgeContext = CA.estimateConversationContext(adapter, document, {
+            contextWindowTokens: adapter.contextWindowTokens || 128000,
+          });
+        }
+      } catch { /* ignore */ }
+    }
+
+    function scheduleChatDomEnhancement() {
+      if (!adapter.supportsToolBridge || !CA) return;
+      if (chatDomEnhanceTimer) return;
+      chatDomEnhanceTimer = setTimeout(() => {
+        chatDomEnhanceTimer = null;
+        runChatDomEnhancement();
+      }, 220);
+    }
+
+    async function fetchToolBridgeProjectFiles(force) {
+      if (!adapter.supportsToolBridge) return [];
+      const now = Date.now();
+      if (!force && state.toolBridgeFiles.length && now - state.toolBridgeFilesFetchedAt < 45000) {
+        return state.toolBridgeFiles;
+      }
+      const selected = getSelectedToolBridgeProjects();
+      const projName = selected[0] ? selected[0].name : '';
+      try {
+        const resp = await sendToolBridgeMsg({ type: 'LIST_PROJECT_FILES', project: projName, limit: 400 });
+        if (resp && resp.ok && Array.isArray(resp.files)) {
+          state.toolBridgeFiles = resp.files;
+          state.toolBridgeFilesFetchedAt = Date.now();
+          return resp.files;
+        }
+      } catch { /* ignore */ }
+      return state.toolBridgeFiles;
+    }
+
+    async function runChatHandoff() {
+      if (!adapter.supportsToolBridge || !CA) return false;
+      const selected = getSelectedToolBridgeProjects();
+      const primary = selected[0] ? selected[0].name : '';
+      addLog('info', 'Compiling /handoff snapshot...', true);
+      const snap = await sendToolBridgeMsg({ type: 'GET_HANDOFF_SNAPSHOT', project: primary }).catch(() => ({ ok: false }));
+      const compactPreamble = buildActiveCompactPreamble();
+      const chatTitle = typeof adapter.detectConversationTitle === 'function' ? adapter.detectConversationTitle(document) : '';
+      const handoffPrompt = CA.buildHandoffPrompt({
+        projects: selected,
+        snapshot: snap && snap.ok ? snap : {},
+        recentLog: state.log,
+        chatTitle,
+        contextPct: state.toolBridgeContext ? state.toolBridgeContext.pct : 0,
+        compactPreamble,
+      });
+      const targetUrl = adapter.newChatUrl || `${location.origin}/`;
+      CA.savePendingHandoff(location.origin, {
+        prompt: handoffPrompt,
+        autoSubmit: true,
+        projectIds: selected.map(p => p.id),
+        toolBridgeMode: state.toolBridgeMode,
+      });
+      const openResp = await sendToolBridgeMsg({
+        type: 'OPEN_HANDOFF_TAB',
+        url: targetUrl,
+        prompt: handoffPrompt,
+        autoSubmit: true,
+        injectInstructions: false,
+      }).catch(() => ({ ok: false }));
+      if (!(openResp && openResp.ok)) {
+        try { window.open(targetUrl, '_blank', 'noopener'); } catch { /* ignore */ }
+      }
+      addLog('info', 'Opened fresh /handoff chat tab', true);
+      return true;
+    }
+
+    function setComposerValueNative(composer, text) {
+      if (!composer) return;
+      if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+        let applied = false;
+        try {
+          const proto = composer.tagName === 'TEXTAREA'
+            ? (typeof HTMLTextAreaElement !== 'undefined' && HTMLTextAreaElement.prototype)
+            : (typeof HTMLInputElement !== 'undefined' && HTMLInputElement.prototype);
+          const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+          if (desc && typeof desc.set === 'function') {
+            desc.set.call(composer, text);
+            applied = true;
+          }
+        } catch { /* fallback */ }
+        if (!applied) composer.value = text;
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+        composer.dispatchEvent(new Event('change', { bubbles: true }));
+      } else {
+        composer.textContent = text;
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }
+
+    async function handleChatSlashCommand(composer, rawText) {
+      if (!adapter.supportsToolBridge || !CA) return false;
+      const trimmed = String(rawText || '').trim();
+      const cmdMatch = trimmed.match(/^\/(handoff|plan|diff|git|tools)\b(.*)$/i);
+      if (!cmdMatch) return false;
+      const cmd = cmdMatch[1].toLowerCase();
+      const extra = (cmdMatch[2] || '').trim();
+      if (cmd === 'handoff') {
+        setComposerValueNative(composer, '');
+        await runChatHandoff();
+        return true;
+      }
+      if (cmd === 'tools') {
+        setComposerValueNative(composer, '');
+        state.drawerOpen = true;
+        render();
+        addLog('info', 'Opened Tool Bridge panel (/tools)', true);
+        return true;
+      }
+      const selected = getSelectedToolBridgeProjects();
+      const primary = selected[0] ? selected[0].name : '';
+      const snap = await sendToolBridgeMsg({ type: 'GET_HANDOFF_SNAPSHOT', project: primary }).catch(() => ({ ok: false }));
+      if (!(snap && snap.ok)) {
+        addLog('stop', `/${cmd} failed: no connected project`, false);
+        return true;
+      }
+      let body = '';
+      if (cmd === 'plan') {
+        body = snap.plan ? `[Project plan: ${snap.project}]\n${snap.plan}` : `[Project plan: ${snap.project}] No active plan.`;
+      } else if (cmd === 'git') {
+        body = snap.gitStatus ? `[git status: ${snap.project}]\n\`\`\`\n${snap.gitStatus}\n\`\`\`` : `[git status: ${snap.project}] Clean working tree.`;
+      } else if (cmd === 'diff') {
+        body = snap.gitDiffStat ? `[git diff --stat: ${snap.project}]\n\`\`\`\n${snap.gitDiffStat}\n\`\`\`` : `[git diff --stat: ${snap.project}] No uncommitted diff.`;
+      }
+      const outText = extra ? `${body}\n\n${extra}` : body;
+      setComposerValueNative(composer, outText);
+      addLog('info', `Expanded /${cmd} into composer`, true);
+      return true;
+    }
+
+    async function maybeAutoArmFirstMessage(composer, rawText) {
+      if (!adapter.supportsToolBridge || !state.toolBridgeAutoArm || !CA) return false;
+      const clean = String(rawText || '').trim();
+      if (!clean || clean.includes('<!-- REBOUND_MCP_START -->') || clean.includes('<rebound_results')) return false;
+      const users = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document) : [];
+      const models = typeof adapter.findModelTurns === 'function' ? adapter.findModelTurns(document) : [];
+      if (users.length > 0 || models.length > 0) return false;
+      if (!state.toolBridgeProjects.length) {
+        await refreshToolBridgeState();
+      }
+      const preamble = buildActiveCompactPreamble();
+      if (!preamble) return false;
+      const wrapped = CA.wrapFirstUserMessage(clean, preamble, { skipSlash: true });
+      if (!wrapped.armed) return false;
+      state.inFlight = true;
+      try {
+        if (!state.enabled) {
+          setEnabled(true);
+        }
+        recordAutoInjectedPrompt(wrapped.text);
+        const res = await adapter.submitPrompt(document, wrapped.text, {
+          allowNonEmpty: true,
+          allowAttachments: true,
+          lastSubmittedPrompt: state.lastSubmittedPrompt,
+          autoInjectedPrompts: state.autoInjectedPrompts,
+        });
+        if (res && (res === true || res.ok)) {
+          state.lastSubmittedPrompt = wrapped.text;
+          state.lastUserSubmitAt = Date.now();
+          state.lastUserSubmittedText = clean;
+          state.status = 'awaiting_response';
+          state.statusReason = 'Armed 1st message with compact preamble';
+          addLog('info', 'Auto-armed 1st message (inline compact preamble)', true);
+          setTimeout(() => { runChatDomEnhancement(); render(); }, 600);
+          return true;
+        }
+      } finally {
+        state.inFlight = false;
+        render();
+      }
+      return false;
+    }
+
     async function refreshToolBridgeState() {
       if (!adapter.supportsToolBridge || typeof window === 'undefined' || !window.ReboundProtocol) return null;
       try {
         const resp = await sendToolBridgeMsg({ type: 'GET_STATE', autoConnect: true });
         if (resp && resp.ok && resp.state) {
           state.toolBridgeProjects = Array.isArray(resp.state.projects) ? resp.state.projects : [];
+          state.toolBridgeToolsByProject = (resp.state.toolsByProject && typeof resp.state.toolsByProject === 'object') ? resp.state.toolsByProject : {};
+          state.toolBridgeInstructionsByProject = (resp.state.instructionsByProject && typeof resp.state.instructionsByProject === 'object') ? resp.state.instructionsByProject : {};
           state.toolBridgeSystemPrompt = String(resp.state.systemPrompt || '');
           const srvMode = resp.state.settings && resp.state.settings.mode;
           if (srvMode === 'full_auto' || srvMode === 'read_auto' || srvMode === 'manual') {
@@ -5659,17 +6290,95 @@
       state.pendingToolCalls = null;
       state.status = 'allowing';
       state.statusReason = `Running ${calls.length} MCP tool call(s)...`;
+      state.toolBridgeTurnCount += 1;
+      const turnNum = state.toolBridgeTurnCount;
+      chatCallStatuses.set(turnKey, { status: 'running', results: [], ms: 0 });
+      runChatDomEnhancement();
       render();
-      const resp = await sendToolBridgeMsg({
-        type: 'EXECUTE_CALLS',
-        calls,
-        turnId: turnKey,
-        webToolsActive: Boolean(webToolsActive),
-        userApproved: Boolean(userApproved),
+
+      const t0 = Date.now();
+      const selectedProjs = getSelectedToolBridgeProjects();
+      const remoteCalls = [];
+      const remoteIndices = [];
+      const mergedResults = new Array(calls.length);
+      let hadParseError = false;
+
+      calls.forEach((c, idx) => {
+        if (!c || !c.valid) hadParseError = true;
+        if (c && c.valid && c.tool === 'rebound_help' && CA && typeof CA.handleReboundHelpCall === 'function') {
+          mergedResults[idx] = CA.handleReboundHelpCall(c, {
+            projects: selectedProjs.length ? selectedProjs : state.toolBridgeProjects,
+            toolsByProject: state.toolBridgeToolsByProject,
+          });
+        } else {
+          if (chatFileCache && c && c.valid) {
+            chatFileCache.invalidateForWrite(c);
+          }
+          remoteCalls.push(c);
+          remoteIndices.push(idx);
+        }
       });
-      const formatted = (resp && resp.formatted)
-        ? String(resp.formatted)
-        : `<rebound_results>\n${JSON.stringify(resp || { ok: false, error: 'Tool bridge failed' })}\n</rebound_results>`;
+
+      let images = [];
+      let formatted = '';
+      const budgetChars = Number(state.toolBridgeResultBudgetChars || adapter.defaultResultBudgetChars || 28000);
+      let needReformat = remoteCalls.length !== calls.length;
+
+      if (remoteCalls.length > 0) {
+        const resp = await sendToolBridgeMsg({
+          type: 'EXECUTE_CALLS',
+          calls: remoteCalls,
+          turnId: turnKey,
+          webToolsActive: Boolean(webToolsActive),
+          userApproved: Boolean(userApproved),
+          maxTotalChars: budgetChars,
+        });
+        const remRes = (resp && Array.isArray(resp.results)) ? resp.results : [];
+        images = (resp && Array.isArray(resp.images)) ? resp.images : [];
+        for (let i = 0; i < remoteIndices.length; i++) {
+          const origIdx = remoteIndices[i];
+          const rObj = remRes[i] || { ok: false, tool: remoteCalls[i].tool || 'error', error: (resp && resp.error) || 'Tool call failed', text: '', ms: 0 };
+          const processed = chatFileCache ? chatFileCache.processResult(remoteCalls[i], rObj, turnNum) : rObj;
+          if (processed && processed.cachedDelta) needReformat = true;
+          mergedResults[origIdx] = processed;
+        }
+        if (!needReformat && resp && resp.formatted) {
+          formatted = String(resp.formatted);
+        }
+      }
+
+      if (!formatted) {
+        formatted = P.formatToolResults(mergedResults, { maxTotalChars: budgetChars });
+      }
+
+      if (CA && typeof CA.buildAntiDriftReminder === 'function') {
+        const reminder = CA.buildAntiDriftReminder({
+          turnNum,
+          hadParseError,
+          contextPct: state.toolBridgeContext ? state.toolBridgeContext.pct : 0,
+          primaryProject: selectedProjs[0] ? selectedProjs[0].name : '',
+        });
+        if (reminder) {
+          formatted = `${formatted}\n${reminder}`;
+        }
+      }
+
+      const elapsedMs = Date.now() - t0;
+      const anyErr = mergedResults.some(r => r && !r.ok);
+      chatCallStatuses.set(turnKey, { status: anyErr ? 'error' : 'ok', results: mergedResults, ms: elapsedMs });
+      runChatDomEnhancement();
+
+      // Auto-attach images returned by MCP tools (especially useful on Qwen multimodal)
+      let attachedImgs = 0;
+      if (images.length > 0 && CA && typeof CA.attachMediaFilesToComposer === 'function') {
+        const attRes = await CA.attachMediaFilesToComposer(document, adapter, images);
+        if (attRes && attRes.ok) {
+          attachedImgs = attRes.count || images.length;
+          await bgSleep(350);
+          addLog('attach', `Auto-attached ${attachedImgs} tool image(s)`, true);
+        }
+      }
+
       seenToolTurnKeys.add(turnKey);
       lastProcessedEl = lastTurn;
       lastProcessedRaw = rawText;
@@ -5677,6 +6386,7 @@
       const sendRes = await adapter.submitPrompt(document, formatted, {
         allowNonEmpty: true,
         allowStaleOnly: true,
+        allowAttachments: attachedImgs > 0,
         lastSubmittedPrompt: state.lastSubmittedPrompt,
         autoInjectedPrompts: state.autoInjectedPrompts,
       });
@@ -5686,8 +6396,9 @@
         state.consecutiveCount += 1;
         state.lastActionAt = Date.now();
         state.status = 'sent';
-        state.statusReason = `Returned ${calls.length} tool result(s)`;
-        addLog('continue', `Executed ${calls.length} <rebound_call> tool(s)`, true);
+        state.statusReason = `Returned ${calls.length} tool result(s) (${elapsedMs}ms)`;
+        addLog('continue', `Executed ${calls.length} <rebound_call> tool(s) (${elapsedMs}ms)`, !anyErr);
+        setTimeout(() => { runChatDomEnhancement(); render(); }, 500);
       } else {
         state.status = 'stopped';
         state.statusReason = (sendRes && sendRes.reason) || 'Could not submit <rebound_results>';
@@ -6798,6 +7509,7 @@
             state.drawerOpen = true;
             addLog('ask', state.statusReason, true);
             notifyAgentAskIfNeeded('approval', turnKey, `${toolCalls.length} tool call(s) awaiting approval`);
+            runChatDomEnhancement();
             render();
             return;
           }
@@ -7470,13 +8182,46 @@
       } else if (state.enabled && adapter.isGenerating(document)) {
         state.composerDraftArmed = true;
       }
+      if (adapter.supportsToolBridge && CA) {
+        updateComposerAutocomplete(composer);
+      }
     };
     const onDocKeydown = ev => {
-      if (!ev.isTrusted || state.inFlight || ev.key !== 'Enter' || ev.shiftKey) return;
+      if (!ev.isTrusted || state.inFlight) return;
       const target = ev.target;
       if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap'))) return;
       const composer = adapter.findComposer(document);
       if (!composer || (target !== composer && !composer.contains(target))) return;
+
+      // Handle @file / /command autocomplete navigation first
+      if (acMenuState.open) {
+        if (ev.key === 'ArrowDown') {
+          ev.preventDefault();
+          acMenuState.idx = (acMenuState.idx + 1) % acMenuState.items.length;
+          renderAutocompleteMenu();
+          return;
+        }
+        if (ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          acMenuState.idx = (acMenuState.idx - 1 + acMenuState.items.length) % acMenuState.items.length;
+          renderAutocompleteMenu();
+          return;
+        }
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          closeAutocompleteMenu();
+          return;
+        }
+        if (ev.key === 'Tab' || (ev.key === 'Enter' && !ev.shiftKey)) {
+          ev.preventDefault();
+          if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+          ev.stopPropagation();
+          applyAutocompleteItem(acMenuState.items[acMenuState.idx]);
+          return;
+        }
+      }
+
+      if (ev.key !== 'Enter' || ev.shiftKey) return;
       const submittedTxt = getEditableText(composer);
       const hasDraft = Boolean(
         submittedTxt ||
@@ -7484,6 +8229,32 @@
       );
       const turnBusy = adapter.isGenerating(document) ||
         (typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document));
+
+      // Slash commands (/handoff, /plan, /diff, /git, /tools) & 1st-message auto-arming on blank chat
+      if (!turnBusy && adapter.supportsToolBridge && CA && submittedTxt) {
+        if (/^\/(handoff|plan|diff|git|tools)\b/i.test(submittedTxt.trim())) {
+          ev.preventDefault();
+          if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+          ev.stopPropagation();
+          handleChatSlashCommand(composer, submittedTxt).catch(() => {});
+          return;
+        }
+        const usersNow = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document) : [];
+        const modelsNow = typeof adapter.findModelTurns === 'function' ? adapter.findModelTurns(document) : [];
+        if (
+          state.toolBridgeAutoArm &&
+          usersNow.length === 0 &&
+          modelsNow.length === 0 &&
+          !submittedTxt.includes('<!-- REBOUND_MCP_START -->') &&
+          getSelectedToolBridgeProjects().length > 0
+        ) {
+          ev.preventDefault();
+          if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+          ev.stopPropagation();
+          maybeAutoArmFirstMessage(composer, submittedTxt).catch(() => {});
+          return;
+        }
+      }
       if (turnBusy) {
         // Pressing Enter while the model is still streaming does NOT submit on Gemini Web;
         // arm the draft AND queue it for automatic single-shot send as soon as the turn finishes.
@@ -7593,6 +8364,30 @@
           submittedTxt ||
           (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document))
         );
+        if (adapter.supportsToolBridge && CA && submittedTxt && !adapter.isGenerating(document)) {
+          if (/^\/(handoff|plan|diff|git|tools)\b/i.test(submittedTxt.trim())) {
+            ev.preventDefault();
+            if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+            ev.stopPropagation();
+            handleChatSlashCommand(comp, submittedTxt).catch(() => {});
+            return;
+          }
+          const usersNow = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document) : [];
+          const modelsNow = typeof adapter.findModelTurns === 'function' ? adapter.findModelTurns(document) : [];
+          if (
+            state.toolBridgeAutoArm &&
+            usersNow.length === 0 &&
+            modelsNow.length === 0 &&
+            !submittedTxt.includes('<!-- REBOUND_MCP_START -->') &&
+            getSelectedToolBridgeProjects().length > 0
+          ) {
+            ev.preventDefault();
+            if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+            ev.stopPropagation();
+            maybeAutoArmFirstMessage(comp, submittedTxt).catch(() => {});
+            return;
+          }
+        }
         if (state.enabled && submittedTxt && !adapter.isGenerating(document)) {
           const curManualSig = `txt:${fnv1aHex(normalizeForCompare(submittedTxt))}`;
           const hasRichChip = Boolean(
@@ -7705,12 +8500,31 @@
       :host([data-rebound-passthrough="1"]), :host([data-rebound-passthrough="1"]) * { pointer-events: none !important; }
       * { box-sizing: border-box; }
       .wrap { position: fixed; right: 18px; bottom: 18px; z-index: 2147482900; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+      .wrap.dragging .pill { cursor: grabbing; box-shadow: 0 12px 32px rgba(37,99,235,0.35), 0 4px 16px rgba(0,0,0,0.55); border-color: #60a5fa; }
       .seg-modes { display: inline-flex; background: #0b0f17; border: 1px solid #2a3548; border-radius: 7px; padding: 2px; gap: 2px; }
       .seg-mode-btn { background: transparent; color: #94a3b8; border: 0; border-radius: 5px; padding: 4px 8px; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background .12s, color .12s; }
       .seg-mode-btn:hover { color: #e2e8f0; background: #172033; }
       .seg-mode-btn.active { background: #2563eb; color: #fff; }
-      .pill { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 999px; background: #141923; border: 1px solid #2b3547; color: #e6edf3; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.42); user-select: none; }
-      .pill:hover { border-color: #4f8cff; }
+      .pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; background: rgba(17, 23, 36, 0.86); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border: 1px solid rgba(96, 165, 250, 0.24); color: #e6edf3; font-size: 11.5px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 26px rgba(0,0,0,0.42), inset 0 1px 0 rgba(255,255,255,0.06); user-select: none; transition: border-color .15s, box-shadow .15s, transform .12s, padding .15s; }
+      .pill:hover { border-color: rgba(96, 165, 250, 0.62); box-shadow: 0 10px 30px rgba(0,0,0,0.52), 0 0 0 1px rgba(96,165,250,0.18); }
+      .pill.collapsed { padding: 5px 7px; gap: 5px; }
+      .pill-grip { display: inline-flex; align-items: center; color: #64748b; font-size: 11px; cursor: grab; padding: 0 2px; line-height: 1; letter-spacing: -1px; }
+      .pill-grip:hover { color: #cbd5e1; }
+      .pill-collapse-btn { background: transparent; color: #64748b; border: 0; border-radius: 999px; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; line-height: 1; cursor: pointer; padding: 0; }
+      .pill-collapse-btn:hover { background: rgba(148,163,184,0.16); color: #e2e8f0; }
+      .ctx-chip { font-size: 10px; font-weight: 700; padding: 1.5px 6px; border-radius: 999px; background: rgba(20,83,45,0.7); color: #86efac; font-variant-numeric: tabular-nums; }
+      .ctx-chip.warn { background: rgba(120,53,15,0.8); color: #fde68a; }
+      .ctx-chip.critical { background: rgba(127,29,29,0.85); color: #fca5a5; }
+      .ctx-meter { width: 100%; height: 5px; border-radius: 999px; background: #0b0f17; border: 1px solid #243044; overflow: hidden; }
+      .ctx-meter-fill { height: 100%; background: #22c55e; transition: width .2s; }
+      .ctx-meter-fill.warn { background: #f59e0b; }
+      .ctx-meter-fill.critical { background: #ef4444; }
+      .ac-menu { position: fixed; z-index: 2147482950; min-width: 240px; max-width: 380px; max-height: 220px; overflow-y: auto; background: rgba(15, 21, 34, 0.96); backdrop-filter: blur(12px); border: 1px solid rgba(96, 165, 250, 0.42); border-radius: 10px; box-shadow: 0 14px 36px rgba(0,0,0,0.55); padding: 4px; display: flex; flex-direction: column; gap: 2px; font-size: 11.5px; }
+      .ac-menu[hidden] { display: none; }
+      .ac-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border-radius: 7px; border: 0; background: transparent; color: #e2e8f0; cursor: pointer; text-align: left; font-family: inherit; font-size: 11.5px; }
+      .ac-item:hover, .ac-item.active { background: #1e3a8a; color: #fff; }
+      .ac-item-main { font-family: ui-monospace, Consolas, monospace; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .ac-item-sub { color: #94a3b8; font-size: 10.5px; white-space: nowrap; }
       .pill-icos { display: inline-flex; align-items: center; }
       .pill-ico { width: 17px; height: 17px; border-radius: 4px; object-fit: contain; flex-shrink: 0; background: rgba(255,255,255,0.06); }
       .pill-ico.custom { width: 22px; height: 22px; border-radius: 6px; padding: 1.5px; background: rgba(255,255,255,0.12); border: 1px solid rgba(96,165,250,0.62); box-shadow: 0 2px 8px rgba(37,99,235,0.34); }
@@ -7793,8 +8607,161 @@
     drawer.addEventListener('pointerdown', ev => ev.stopPropagation());
     const pill = document.createElement('div');
     pill.className = 'pill';
+    const acMenu = document.createElement('div');
+    acMenu.className = 'ac-menu';
+    acMenu.hidden = true;
     wrap.append(drawer, pill);
     shadow.appendChild(wrap);
+    shadow.appendChild(acMenu);
+
+    function applySavedPillPosition() {
+      if (!state.pillPos) {
+        wrap.style.right = '18px';
+        wrap.style.bottom = '18px';
+        return;
+      }
+      const vw = typeof window !== 'undefined' ? Number(window.innerWidth || 1280) : 1280;
+      const vh = typeof window !== 'undefined' ? Number(window.innerHeight || 720) : 720;
+      const r = Math.max(8, Math.min(Math.max(8, vw - 72), Math.round(state.pillPos.right)));
+      const b = Math.max(8, Math.min(Math.max(8, vh - 48), Math.round(state.pillPos.bottom)));
+      wrap.style.right = `${r}px`;
+      wrap.style.bottom = `${b}px`;
+    }
+    applySavedPillPosition();
+
+    let pillDragMoved = false;
+    let pillDragStart = null;
+    pill.addEventListener('pointerdown', ev => {
+      if (ev.button !== 0) return;
+      const t = ev.target;
+      if (t && t.closest && t.closest('button')) return;
+      pillDragMoved = false;
+      const rect = wrap.getBoundingClientRect();
+      const vw = Number(window.innerWidth || 1280);
+      const vh = Number(window.innerHeight || 720);
+      pillDragStart = {
+        x: ev.clientX,
+        y: ev.clientY,
+        right: Math.max(8, Math.round(vw - rect.right)),
+        bottom: Math.max(8, Math.round(vh - rect.bottom)),
+      };
+      const onMove = mv => {
+        if (!pillDragStart) return;
+        const dx = mv.clientX - pillDragStart.x;
+        const dy = mv.clientY - pillDragStart.y;
+        if (!pillDragMoved && Math.hypot(dx, dy) < 6) return;
+        pillDragMoved = true;
+        wrap.classList.add('dragging');
+        state.pillPos = {
+          right: Math.max(8, Math.min(Math.max(8, vw - 72), pillDragStart.right - dx)),
+          bottom: Math.max(8, Math.min(Math.max(8, vh - 48), pillDragStart.bottom - dy)),
+        };
+        applySavedPillPosition();
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        wrap.classList.remove('dragging');
+        if (pillDragMoved && state.pillPos) {
+          try { localStorage.setItem(`rebound_ac_pill_pos_v1:${adapter.id}`, JSON.stringify(state.pillPos)); } catch { /* ignore */ }
+        }
+        pillDragStart = null;
+      };
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('pointerup', onUp, true);
+    });
+
+    const acMenuState = { open: false, kind: '', items: [], idx: 0, start: 0, end: 0, composer: null };
+    function closeAutocompleteMenu() {
+      acMenuState.open = false;
+      acMenuState.items = [];
+      acMenu.hidden = true;
+    }
+    function applyAutocompleteItem(item) {
+      const comp = acMenuState.composer;
+      if (!comp || !item) { closeAutocompleteMenu(); return; }
+      const raw = (comp.tagName === 'TEXTAREA' || comp.tagName === 'INPUT') ? String(comp.value || '') : String(comp.textContent || '');
+      const insert = acMenuState.kind === 'at' ? `@${item.value} ` : `${item.value} `;
+      const next = raw.slice(0, acMenuState.start) + insert + raw.slice(acMenuState.end);
+      setComposerValueNative(comp, next);
+      closeAutocompleteMenu();
+      if (acMenuState.kind === 'slash' && (item.value === '/handoff' || item.value === '/tools')) {
+        handleChatSlashCommand(comp, item.value).catch(() => {});
+      }
+    }
+    function renderAutocompleteMenu() {
+      if (!acMenuState.open || !acMenuState.items.length || !acMenuState.composer) {
+        acMenu.hidden = true;
+        return;
+      }
+      acMenu.replaceChildren();
+      acMenuState.items.forEach((it, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ac-item' + (idx === acMenuState.idx ? ' active' : '');
+        const m = document.createElement('span');
+        m.className = 'ac-item-main';
+        m.textContent = it.label;
+        btn.append(m);
+        if (it.sub) {
+          const s = document.createElement('span');
+          s.className = 'ac-item-sub';
+          s.textContent = it.sub;
+          btn.append(s);
+        }
+        btn.addEventListener('mousedown', ev => {
+          ev.preventDefault();
+          applyAutocompleteItem(it);
+        });
+        acMenu.append(btn);
+      });
+      try {
+        const rect = acMenuState.composer.getBoundingClientRect();
+        const vh = Number(window.innerHeight || 720);
+        acMenu.style.left = `${Math.max(12, Math.round(rect.left))}px`;
+        acMenu.style.bottom = `${Math.max(48, Math.round(vh - rect.top + 8))}px`;
+      } catch { /* ignore */ }
+      acMenu.hidden = false;
+    }
+    function updateComposerAutocomplete(composer) {
+      if (!CA || !composer) { closeAutocompleteMenu(); return; }
+      const raw = (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') ? String(composer.value || '') : String(composer.textContent || '');
+      const caret = (typeof composer.selectionStart === 'number') ? composer.selectionStart : raw.length;
+      const slash = CA.extractSlashQuery(raw, caret);
+      if (slash && slash.matches.length) {
+        acMenuState.open = true;
+        acMenuState.kind = 'slash';
+        acMenuState.items = slash.matches.map(c => ({ label: c.cmd, value: c.cmd, sub: c.desc }));
+        acMenuState.idx = 0;
+        acMenuState.start = slash.start;
+        acMenuState.end = slash.end;
+        acMenuState.composer = composer;
+        renderAutocompleteMenu();
+        return;
+      }
+      const atQ = CA.extractAtQuery(raw, caret);
+      if (atQ) {
+        acMenuState.composer = composer;
+        acMenuState.kind = 'at';
+        acMenuState.start = atQ.start;
+        acMenuState.end = atQ.end;
+        const showMatches = files => {
+          const hits = CA.fuzzyMatchFiles(files, atQ.query, 8);
+          if (!hits.length) { closeAutocompleteMenu(); return; }
+          acMenuState.open = true;
+          acMenuState.items = hits.map(f => ({ label: `@${f}`, value: f, sub: '' }));
+          acMenuState.idx = 0;
+          renderAutocompleteMenu();
+        };
+        if (state.toolBridgeFiles.length) {
+          showMatches(state.toolBridgeFiles);
+        } else {
+          fetchToolBridgeProjectFiles(false).then(showMatches).catch(() => {});
+        }
+        return;
+      }
+      closeAutocompleteMenu();
+    }
 
     function makeIconImg(src, cls, size, title) {
       if (!src) return null;
@@ -7960,14 +8927,26 @@
           ? ` · ${state.geminiUsage.pct5h}%`
           : '');
       pill.title = summary.tooltip + projNamesTooltip + (liveUsage ? ` · Quota ${liveUsage.pct}% (${liveUsage.source})` : '');
+      pill.classList.toggle('collapsed', Boolean(state.pillCollapsed && !state.drawerOpen));
       pill.replaceChildren();
+      const grip = document.createElement('span');
+      grip.className = 'pill-grip';
+      grip.textContent = '\u22ee\u22ee';
+      grip.title = 'Drag to reposition (double-click to reset)';
+      grip.addEventListener('dblclick', ev => {
+        ev.stopPropagation();
+        state.pillPos = null;
+        try { localStorage.removeItem(`rebound_ac_pill_pos_v1:${adapter.id}`); } catch { /* ignore */ }
+        applySavedPillPosition();
+      });
+      if (!state.pillCollapsed || state.drawerOpen) pill.append(grip);
       const dot = document.createElement('span');
       dot.className = 'dot ' + (liveUsage && liveUsage.pct >= (state.autoWrapUpPct || 90) ? 'warn' : dotCls);
       pill.append(dot);
       const pillIcos = document.createElement('span');
       pillIcos.className = 'pill-icos';
       if (pillProjs.length) {
-        for (const p of pillProjs.slice(0, 3)) {
+        for (const p of pillProjs.slice(0, state.pillCollapsed && !state.drawerOpen ? 1 : 3)) {
           const custom = isCustomIconProj(p);
           const img = makeIconImg(p.iconDataUrl || getDefaultIconSrc(), custom ? 'pill-ico custom' : 'pill-ico', custom ? 22 : 17, p.folder || p.name);
           if (img) pillIcos.append(img);
@@ -7977,15 +8956,32 @@
         if (defImg) pillIcos.append(defImg);
       }
       if (pillIcos.childElementCount) pill.append(pillIcos);
-      const lbl = document.createElement('span');
-      lbl.textContent = summary.label + usagePillSuffix;
-      pill.append(lbl);
-      if (summary.shortState) {
-        const tag = document.createElement('span');
-        tag.className = 'state-tag';
-        tag.textContent = '· ' + summary.shortState;
-        pill.append(tag);
+      if (state.pillCollapsed && !state.drawerOpen) {
+        if (adapter.supportsToolBridge && state.toolBridgeContext && state.toolBridgeContext.pct > 0) {
+          const ctxMini = document.createElement('span');
+          ctxMini.className = `ctx-chip ${state.toolBridgeContext.level}`;
+          ctxMini.textContent = `${state.toolBridgeContext.pct}%`;
+          pill.append(ctxMini);
+        }
+      } else {
+        const lbl = document.createElement('span');
+        lbl.textContent = summary.label + usagePillSuffix;
+        pill.append(lbl);
+        if (adapter.supportsToolBridge && state.toolBridgeContext && state.toolBridgeContext.turnCount > 0) {
+          const ctxChip = document.createElement('span');
+          ctxChip.className = `ctx-chip ${state.toolBridgeContext.level}`;
+          ctxChip.textContent = `ctx ${state.toolBridgeContext.pct}%`;
+          ctxChip.title = `Estimated context: ~${Math.round(state.toolBridgeContext.estTokens / 1000)}k / ${Math.round(state.toolBridgeContext.windowTokens / 1000)}k tokens`;
+          pill.append(ctxChip);
+        }
+        if (summary.shortState) {
+          const tag = document.createElement('span');
+          tag.className = 'state-tag';
+          tag.textContent = '· ' + summary.shortState;
+          pill.append(tag);
+        }
       }
+      if (!state.pillCollapsed || state.drawerOpen) {
       if (state.enabled) {
         if (state.queuedDraftSig) {
           const unqBtn = document.createElement('button');
@@ -8055,6 +9051,20 @@
           setEnabled(true);
         });
         pill.append(onBtn);
+      }
+      const minBtn = document.createElement('button');
+      minBtn.type = 'button';
+      minBtn.className = 'pill-collapse-btn';
+      minBtn.textContent = '\u2212';
+      minBtn.title = 'Minimize pill to compact badge';
+      minBtn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        state.pillCollapsed = true;
+        state.drawerOpen = false;
+        try { localStorage.setItem('rebound_ac_pill_collapsed_v1', '1'); } catch { /* ignore */ }
+        render();
+      });
+      pill.append(minBtn);
       }
 
       drawer.hidden = !state.drawerOpen;
@@ -8416,13 +9426,93 @@
         tbHead.className = 'row';
         const tbTitle = document.createElement('strong');
         tbTitle.style.fontSize = '11.5px';
-        tbTitle.textContent = `${adapter.label || 'Web'} Tool Bridge (<rebound_call>)`;
-        const connCount = (state.toolBridgeProjects || []).filter(p => p.enabled && p.connected).length;
+        tbTitle.textContent = `${adapter.label || 'Web'} Chat-to-Agent`;
+        const connProjs = (state.toolBridgeProjects || []).filter(p => p && p.enabled !== false && p.connected);
+        const selProjs = getSelectedToolBridgeProjects();
         const tbMeta = document.createElement('span');
         tbMeta.className = 'muted';
-        tbMeta.textContent = connCount ? `${connCount} project(s) connected` : 'Not connected';
+        tbMeta.textContent = connProjs.length ? `${selProjs.length}/${connProjs.length} selected` : 'Not connected';
         tbHead.append(tbTitle, tbMeta);
         tbBox.append(tbHead);
+
+        // Checked projects filter (scopes the ~600-token inline preamble)
+        if (connProjs.length) {
+          const pStrip = document.createElement('div');
+          pStrip.className = 'proj-strip';
+          const selSet = new Set(selProjs.map(p => p.id));
+          for (const p of connProjs) {
+            const isSel = selSet.has(p.id);
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = `proj-chip${isSel ? ' active' : ''}`;
+            chip.title = `${p.folder || p.name} (click to include/exclude in inline preamble)`;
+            const chk = document.createElement('span');
+            chk.textContent = isSel ? '\u2611' : '\u2610';
+            const nm = document.createElement('span');
+            nm.className = 'proj-chip-name';
+            nm.textContent = p.name;
+            chip.append(chk, nm);
+            chip.addEventListener('click', ev => {
+              ev.stopPropagation();
+              const next = new Set(selSet);
+              if (next.has(p.id)) next.delete(p.id);
+              else next.add(p.id);
+              state.toolBridgeSelectedIds = next.size === connProjs.length ? null : [...next];
+              saveSelectedToolBridgeIds();
+              render();
+            });
+            pStrip.append(chip);
+          }
+          tbBox.append(pStrip);
+        }
+
+        // Live 128k context gauge + result budget selector
+        const ctxInfo = state.toolBridgeContext || { pct: 0, estTokens: 0, windowTokens: 128000, level: 'ok' };
+        const ctxRow = document.createElement('div');
+        ctxRow.className = 'row';
+        const ctxLbl = document.createElement('span');
+        ctxLbl.className = 'muted';
+        const cacheSz = chatFileCache ? chatFileCache.size() : 0;
+        ctxLbl.textContent = `Context ~${ctxInfo.pct}% (${Math.round((ctxInfo.estTokens || 0) / 1000)}k/${Math.round((ctxInfo.windowTokens || 128000) / 1000)}k)${cacheSz ? ` · ${cacheSz} cached` : ''}`;
+        const budgetSel = document.createElement('select');
+        budgetSel.title = 'Max chars per <rebound_results> payload (adaptive 128k budget)';
+        const presets = (CA && Array.isArray(CA.CHAT_BUDGET_PRESETS)) ? CA.CHAT_BUDGET_PRESETS : [{ value: 28000, label: '28 KB' }];
+        for (const pr of presets) {
+          const opt = new Option(pr.label, String(pr.value), false, Number(state.toolBridgeResultBudgetChars) === pr.value);
+          budgetSel.append(opt);
+        }
+        budgetSel.addEventListener('change', () => {
+          state.toolBridgeResultBudgetChars = Number(budgetSel.value) || 28000;
+          addLog('info', `Result budget set to ${Math.round(state.toolBridgeResultBudgetChars / 1000)} KB`, true);
+          render();
+        });
+        ctxRow.append(ctxLbl, budgetSel);
+        tbBox.append(ctxRow);
+
+        const meter = document.createElement('div');
+        meter.className = 'ctx-meter';
+        const mFill = document.createElement('div');
+        mFill.className = `ctx-meter-fill ${ctxInfo.level || 'ok'}`;
+        mFill.style.width = `${Math.max(2, Math.min(100, Number(ctxInfo.pct || 0)))}%`;
+        meter.append(mFill);
+        tbBox.append(meter);
+
+        const armRow = document.createElement('div');
+        armRow.className = 'row';
+        const armLbl = document.createElement('label');
+        armLbl.style.display = 'inline-flex';
+        armLbl.style.alignItems = 'center';
+        armLbl.style.gap = '6px';
+        armLbl.style.cursor = 'pointer';
+        const armCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: Boolean(state.toolBridgeAutoArm) });
+        armCb.addEventListener('change', () => { state.toolBridgeAutoArm = armCb.checked; render(); });
+        const armTxt = document.createElement('span');
+        armTxt.className = 'muted';
+        armTxt.textContent = 'Auto-arm 1st message (~600 tok inline)';
+        armLbl.append(armCb, armTxt);
+        armRow.append(armLbl);
+        tbBox.append(armRow);
+
         const tbModeSeg = document.createElement('div');
         tbModeSeg.className = 'seg-modes';
         for (const [mVal, mLbl] of [['full_auto', 'Full Auto'], ['read_auto', 'Read Auto'], ['manual', 'Manual']]) {
@@ -8439,20 +9529,25 @@
         }
         const tbActions = document.createElement('div');
         tbActions.className = 'row';
-        const bInject = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm primary', textContent: 'Inject Prompt' });
+        tbActions.style.flexWrap = 'wrap';
+        const bInject = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm primary', textContent: 'Arm Now' });
+        bInject.title = 'Inject compact inline preamble into current chat';
         bInject.addEventListener('click', async () => {
-          const stNow = await refreshToolBridgeState();
-          const sys = (stNow && stNow.systemPrompt) || state.toolBridgeSystemPrompt;
-          if (!sys) {
-            addLog('stop', 'No connected project prompt to inject', false);
+          await refreshToolBridgeState();
+          const pre = buildActiveCompactPreamble();
+          if (!pre) {
+            addLog('stop', 'No selected project preamble to inject', false);
             return;
           }
-          const res = await adapter.submitPrompt(document, sys, { allowNonEmpty: false });
-          addLog('info', res && res.ok ? 'Injected <rebound_call> instructions' : ((res && res.reason) || 'Inject failed'), Boolean(res && res.ok));
+          const res = await adapter.submitPrompt(document, pre, { allowNonEmpty: false });
+          addLog('info', res && res.ok ? 'Injected compact <rebound_call> preamble' : ((res && res.reason) || 'Inject failed'), Boolean(res && res.ok));
         });
+        const bHandoff = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: '/handoff' });
+        bHandoff.title = 'Compile plan + git state and open a fresh armed chat';
+        bHandoff.addEventListener('click', () => { runChatHandoff().catch(() => {}); });
         const bSyncTb = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Sync' });
-        bSyncTb.addEventListener('click', () => { refreshToolBridgeState().catch(() => {}); });
-        tbActions.append(tbModeSeg, bInject, bSyncTb);
+        bSyncTb.addEventListener('click', () => { refreshToolBridgeState().catch(() => {}); fetchToolBridgeProjectFiles(true).catch(() => {}); });
+        tbActions.append(tbModeSeg, bInject, bHandoff, bSyncTb);
         tbBox.append(tbActions);
         if (state.pendingToolCalls && Array.isArray(state.pendingToolCalls.calls)) {
           const pInfo = state.pendingToolCalls;
@@ -8462,25 +9557,16 @@
           pLbl.className = 'muted';
           pLbl.textContent = `${pInfo.calls.length} pending call(s)${pInfo.webToolsActive ? ' (web search active)' : ''}`;
           const bApprove = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm primary', textContent: 'Approve & Run' });
-          bApprove.addEventListener('click', async () => {
-            state.inFlight = true;
-            try {
-              await runToolBridgeCalls(pInfo.calls, pInfo.turnKey, pInfo.lastTurn, pInfo.rawText, pInfo.webToolsActive, true);
-            } finally {
-              state.inFlight = false;
-              render();
-            }
-          });
+          bApprove.addEventListener('click', () => approvePendingToolCalls(pInfo));
           const bReject = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Reject' });
-          bReject.addEventListener('click', () => {
-            seenToolTurnKeys.add(pInfo.turnKey);
-            state.pendingToolCalls = null;
-            addLog('stop', 'Rejected pending tool call(s)', false);
-            render();
-          });
+          bReject.addEventListener('click', () => rejectPendingToolCalls(pInfo));
           pRow.append(pLbl, bApprove, bReject);
           tbBox.append(pRow);
         }
+        const tipLine = document.createElement('div');
+        tipLine.className = 'muted';
+        tipLine.textContent = 'Composer: @file fuzzy autocomplete · /plan /diff /git /handoff /tools';
+        tbBox.append(tipLine);
         ctrl.append(tbBox);
       }
 
@@ -8936,10 +10022,24 @@
     }
 
     pill.addEventListener('click', () => {
+      if (pillDragMoved) {
+        pillDragMoved = false;
+        return;
+      }
+      if (state.pillCollapsed) {
+        state.pillCollapsed = false;
+        try { localStorage.setItem('rebound_ac_pill_collapsed_v1', '0'); } catch { /* ignore */ }
+        render();
+        return;
+      }
       state.drawerOpen = !state.drawerOpen;
       render();
       if (state.drawerOpen) {
         fetchGroundTruth().then(gt => { if (gt) render(); });
+        if (adapter.supportsToolBridge) {
+          refreshToolBridgeState().catch(() => {});
+          runChatDomEnhancement();
+        }
       }
     });
 
@@ -8965,7 +10065,35 @@
     render();
     fetchGroundTruth().then(gt => { if (gt) render(); });
     if (adapter.supportsToolBridge) {
-      refreshToolBridgeState().catch(() => {});
+      refreshToolBridgeState().then(() => {
+        runChatDomEnhancement();
+        render();
+        if (CA && typeof CA.consumePendingHandoff === 'function') {
+          const pendingH = CA.consumePendingHandoff(location.origin) || (window.__reboundPendingSeedPayload && window.__reboundPendingSeedPayload.prompt ? window.__reboundPendingSeedPayload : null);
+          if (pendingH && pendingH.prompt) {
+            delete window.__reboundPendingSeedPayload;
+            if (Array.isArray(pendingH.projectIds) && pendingH.projectIds.length) {
+              state.toolBridgeSelectedIds = pendingH.projectIds;
+              saveSelectedToolBridgeIds();
+            }
+            if (pendingH.toolBridgeMode) state.toolBridgeMode = pendingH.toolBridgeMode;
+            const trySubmitHandoff = async () => {
+              for (let attempt = 0; attempt < 15; attempt++) {
+                const comp = adapter.findComposer(document);
+                if (comp) {
+                  if (!state.enabled) setEnabled(true);
+                  await adapter.submitPrompt(document, pendingH.prompt, { allowNonEmpty: false });
+                  addLog('info', 'Auto-armed /handoff context in fresh chat', true);
+                  setTimeout(() => { runChatDomEnhancement(); render(); }, 700);
+                  return;
+                }
+                await bgSleep(400);
+              }
+            };
+            trySubmitHandoff().catch(() => {});
+          }
+        }
+      }).catch(() => {});
     }
     const onExternalConfigure = ev => {
       if (docRoot && docRoot.dataset && docRoot.dataset.reboundAcOwner && docRoot.dataset.reboundAcOwner !== instanceId) {
@@ -9034,6 +10162,9 @@
         return;
       }
       mountHost();
+      if (adapter.supportsToolBridge && CA) {
+        scheduleChatDomEnhancement();
+      }
       gtTickCount++;
       if (gtTickCount % 5 === 0 && typeof window.__reboundCdpSend === 'function') {
         fetchGroundTruth().then(gt => {
@@ -9055,6 +10186,10 @@
       clearTimers();
       disconnectObserver();
       clearInterval(hostGuardTimer);
+      if (chatDomEnhanceTimer) {
+        clearTimeout(chatDomEnhanceTimer);
+        chatDomEnhanceTimer = null;
+      }
       if (geminiUsagePollTimer) {
         clearInterval(geminiUsagePollTimer);
         geminiUsagePollTimer = null;
@@ -9162,6 +10297,7 @@
     getEditableText,
     detectActiveVoiceDictation,
     detectDeepSeekWebSearchActive,
+    detectQwenWebSearchActive,
     inspectComposerDraft,
     resolveQueuedDraftAction,
     isStaleAutoContinueText,

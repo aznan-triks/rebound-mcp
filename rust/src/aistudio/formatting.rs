@@ -331,7 +331,7 @@ pub(super) fn format_tool_results_xml(results: &[Value]) -> String {
 
 pub(super) fn format_tool_results_xml_with_budget(results: &[Value], max_budget: usize) -> String {
     let mut parts = vec!["<rebound_results>".to_string()];
-    let mut budget: usize = max_budget.clamp(32_000, 800_000);
+    let mut budget: usize = max_budget.clamp(4_000, 800_000);
     let total = results.len();
     for (i, r) in results.iter().enumerate() {
         let remaining = total.saturating_sub(i).max(1);
@@ -372,7 +372,12 @@ pub(super) fn format_tool_results_xml_with_budget(results: &[Value], max_budget:
         let dynamic_cap = if remaining == 1 {
             budget.min(200_000)
         } else {
-            (budget / remaining).max(48_000).min(110_000)
+            let share = budget / remaining;
+            if budget >= 96_000 {
+                share.max(48_000).min(110_000)
+            } else {
+                share.max(800).min(110_000)
+            }
         };
         let allowed = budget.min(dynamic_cap).max(400);
         let body = if clean_body.chars().count() > allowed {

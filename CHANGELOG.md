@@ -3,6 +3,30 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.53.0] - 2026-12-23 — Shared Chat-to-Agent Engine (DeepSeek + Qwen), Floating Vignette & Updater Polish
+
+### Added
+
+**Plain** :
+- **Shared Chat-to-Agent engine for DeepSeek & Qwen**: both `chat.deepseek.com` and `chat.qwen.ai` now share a full Chat-to-Agent bridge with automatic 1st-message arming (~600-token inline preamble filtered to your checked projects, collapsed to a 1-line badge in the user bubble), progressive tool discovery (`rebound_help`), native DOM tool cards with live status and direct **Approve & Run / Reject** buttons, and 1-line collapsible `<rebound_results>` pills.
+- **128k context protection & `/handoff` relay**: adaptive 28 KB result budget (configurable 16/28/48/96 KB), per-chat file read cache/delta (skips resending unchanged files until edited), live context gauge in the floating pill, anti-drift micro-reminders, fuzzy `@file` autocomplete, `/plan` `/diff` `/git` `/handoff` `/tools` composer commands, and automatic image attachment when tools return media.
+- **Qwen (`chat.qwen.ai`) multi-agent support**: Qwen is now supported in `web_agent_sessions` (Thinking toggle, model picker, answer extraction) with automatic compact protocol arming whenever a worker is spawned on DeepSeek or Qwen.
+
+**Technical** :
+- `extensions/aistudio-bridge/chat-agent.js`, `autocontinue.js`, `protocol.js`, `background.js`, `manifest.json`, `popup.html`, `publish.json`: added shared `ReboundChatAgent` module (`buildCompactPreamble`, `wrapFirstUserMessage`, `handleReboundHelpCall`, `createFileReadCache`, `estimateConversationContext`, `buildAntiDriftReminder`, `buildHandoffPrompt`, `fuzzyMatchFiles`, `extractAtQuery`, `extractSlashQuery`, `attachMediaFilesToComposer`, `enhanceChatDom`) and full `qwen` adapter (`chat.qwen.ai`, `textarea.message-input-textarea`, `.message-input-right-button-send`, `.response-message-content.phase-answer`, `.qwen-chat-thinking-status-card-title-text` stripping).
+- `rust/src/aistudio.rs`, `rust/src/aistudio/formatting.rs`, `rust/src/web_agent_sessions.rs`, `rust/src/tools.rs`, `rust/src/mcp.rs`: added `CdpTargetKind::QwenWeb`, shared `build_cdp_chat_agent_script()`, adaptive `maxTotalChars` budget floor (4 KB), `LIST_PROJECT_FILES` and `GET_HANDOFF_SNAPSHOT` RPC handlers, `WebSurfaceKind::Qwen`, `arm_chat_agent_spawn_prompt()`, `qwen` enum in `web_agent_sessions`, and readable client label `"Qwen"`.
+
+### Changed
+
+**Plain** :
+- **Redesigned browser floating vignette**: refreshed glassmorphism pill across AI Studio, Gemini Web, Claude.ai, DeepSeek, and Qwen — now draggable anywhere on screen (persisted per site, double-click grip to reset) and collapsible to a compact mini-badge via the `−` button so it never blocks chat controls.
+- **More reliable in-app update UI**: fixed the invisible progress bar inside the topbar update popover, preserved the update-available indicator (`↑`) across language/config reloads, added a clean reload button if post-update reconnection times out, and cleared stale update errors on fresh checks.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`, `extensions/aistudio-bridge/content.js`: bumped to `3.53.0`; added frosted-glass styling, pointer drag persistence (`.pill-grip`), compact collapsed mode (`.pill-collapse-btn`), and live 128k context chip (`.ctx-chip`).
+- `interface/index.html`, `interface/app.css`, `interface/app.js`, `rust/src/updater.rs`, `rust/src/ui/updates.rs`: fixed `#topbar-upd-pop` progress bar markup (`.upd-bar-track` / `.upd-bar-fill`), preserved `#brand-version.has-update` in `appliquerTextes()` and `chargerConfig()`, improved `attendreReconnexionApresUpdate()` recovery UI, bypassed incomplete cached ETags on forced checks, and reset inactive error progress on `POST /api/update/check`.
+- `rust/src/aistudio/tests.rs`, `rust/src/web_agent_sessions.rs`, `rust/src/mcp.rs`, `test-aistudio-bridge.js`, `regressions.json`: added unit and bridge regression tests for Qwen CDP bundling, 28 KB adaptive budget, `arm_chat_agent_spawn_prompt()`, `ReboundChatAgent`, vignette controls, and updater fixes.
+
 ## [3.52.0] - 2026-12-23 — DeepSeek Web Support (`<rebound_call>`, Auto-Continue & Multi-Agents)
 
 ### Added

@@ -14,6 +14,12 @@ pub(super) fn handle_ui_update_status(state: &UiState) -> Response {
 }
 
 pub(super) async fn handle_ui_update_check(state: &UiState) -> Response {
+    {
+        let mut p = state.update_progress.write().unwrap();
+        if !p.active && p.phase == "error" {
+            *p = UpdateProgress::default();
+        }
+    }
     let prefs = load_update_prefs();
     let mut info = check_for_update_with_prefs(&state.http_client, true, &prefs).await;
     let juf = state.just_updated_from.read().unwrap().clone();

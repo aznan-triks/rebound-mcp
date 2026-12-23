@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "rebound-mcp for AI Studio, Gemini Web, Claude & DeepSeek",
-  "version": "3.52.0",
+  "name": "rebound-mcp for AI Studio, Gemini, Claude, DeepSeek & Qwen",
+  "version": "3.53.0",
 
-  "description": "Connect Google AI Studio, Gemini Web, Claude.ai, and DeepSeek to local rebound-mcp folders (Full Auto, Auto-Continue, <rebound_call> bridge, live quota tracking).",
+  "description": "Connect Google AI Studio, Gemini Web, Claude.ai, DeepSeek, and Qwen to local rebound-mcp folders (Chat-to-Agent bridge, Full Auto, Auto-Continue, live quota tracking).",
   "permissions": [
     "storage",
     "clipboardWrite",
@@ -19,13 +19,14 @@
     "https://aistudio.google.com/*",
     "https://gemini.google.com/*",
     "https://claude.ai/*",
-    "https://chat.deepseek.com/*"
+    "https://chat.deepseek.com/*",
+    "https://chat.qwen.ai/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "rebound-mcp for AI Studio, Gemini Web, Claude & DeepSeek",
+    "default_title": "rebound-mcp for AI Studio, Gemini, Claude, DeepSeek & Qwen",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icon.png",
@@ -85,10 +86,12 @@
     },
     {
       "matches": [
-        "https://chat.deepseek.com/*"
+        "https://chat.deepseek.com/*",
+        "https://chat.qwen.ai/*"
       ],
       "js": [
         "protocol.js",
+        "chat-agent.js",
         "autocontinue.js"
       ],
       "run_at": "document_idle"

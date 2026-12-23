@@ -778,12 +778,32 @@ fn classify_cdp_target_url_recognizes_aistudio_gemini_claude_and_deepseek() {
 }
 
 #[test]
-fn deepseek_cdp_script_bundles_protocol_and_autocontinue() {
-    let script = build_cdp_deepseek_script();
+fn chat_agent_cdp_script_bundles_protocol_chat_agent_and_adapters() {
+    assert_eq!(
+        classify_cdp_target_url(&format!("https://{QWEN_WEB_HOST}/c/qw-456")),
+        Some(CdpTargetKind::QwenWeb)
+    );
+    let script = build_cdp_chat_agent_script();
     assert!(script.contains("__reboundCdpSend"), "missing CDP RPC shim");
     assert!(script.contains("ReboundProtocol"), "missing protocol.js for <rebound_call>");
+    assert!(script.contains("ReboundChatAgent"), "missing chat-agent.js shared engine");
     assert!(script.contains("ReboundAutoContinue"), "missing autocontinue.js");
     assert!(script.contains("registerAdapter('deepseek'"), "missing deepseek adapter");
+    assert!(script.contains("registerAdapter('qwen'"), "missing qwen adapter");
+}
+
+#[test]
+fn format_tool_results_xml_respects_compact_128k_chat_budget() {
+    let huge = "line content for 128k context test\n".repeat(2500);
+    let xml = format_tool_results_xml_with_budget(
+        &[
+            json!({ "ok": true, "tool": "read_file", "project": "demo", "ms": 12, "text": huge }),
+            json!({ "ok": true, "tool": "read_file", "project": "demo", "ms": 9, "text": huge }),
+        ],
+        28_000,
+    );
+    assert!(xml.chars().count() < 32_000, "compact 28k budget must cap total payload (got {})", xml.chars().count());
+    assert!(xml.contains("truncated"));
 }
 
 #[tokio::test]

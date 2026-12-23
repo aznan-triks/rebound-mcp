@@ -20,6 +20,7 @@ use crate::platform::command_exists;
 use crate::platform::{is_process_alive, listening_pid};
 
 const EMBED_PROTOCOL_JS: &str = include_str!("../../extensions/aistudio-bridge/protocol.js");
+const EMBED_CHAT_AGENT_JS: &str = include_str!("../../extensions/aistudio-bridge/chat-agent.js");
 const EMBED_POWER_JS: &str = include_str!("../../extensions/aistudio-bridge/power.js");
 const EMBED_CONTENT_JS: &str = include_str!("../../extensions/aistudio-bridge/content.js");
 const EMBED_AUTOCONTINUE_JS: &str = include_str!("../../extensions/aistudio-bridge/autocontinue.js");
@@ -30,6 +31,7 @@ const EMBED_EXTENSION_FILES: &[(&str, &[u8])] = &[
     ("telemetry-main.js", include_bytes!("../../extensions/aistudio-bridge/telemetry-main.js")),
     ("gemini-usage-main.js", include_bytes!("../../extensions/aistudio-bridge/gemini-usage-main.js")),
     ("protocol.js", include_bytes!("../../extensions/aistudio-bridge/protocol.js")),
+    ("chat-agent.js", include_bytes!("../../extensions/aistudio-bridge/chat-agent.js")),
     ("power.js", include_bytes!("../../extensions/aistudio-bridge/power.js")),
     ("content.js", include_bytes!("../../extensions/aistudio-bridge/content.js")),
     ("autocontinue.js", include_bytes!("../../extensions/aistudio-bridge/autocontinue.js")),
@@ -89,6 +91,7 @@ const AISTUDIO_HOST: &str = "aistudio.google.com";
 const GEMINI_WEB_HOST: &str = "gemini.google.com";
 const CLAUDE_WEB_HOST: &str = "claude.ai";
 const DEEPSEEK_WEB_HOST: &str = "chat.deepseek.com";
+const QWEN_WEB_HOST: &str = "chat.qwen.ai";
 const DEFAULT_LAUNCH_CDP_PORT: u16 = 9229;
 static AISTUDIO_PREFS_REV: AtomicU64 = AtomicU64::new(0);
 
@@ -237,6 +240,7 @@ enum CdpTargetKind {
     GeminiWeb,
     ClaudeWeb,
     DeepSeekWeb,
+    QwenWeb,
 }
 
 fn classify_cdp_target_url(url: &str) -> Option<CdpTargetKind> {
@@ -249,6 +253,8 @@ fn classify_cdp_target_url(url: &str) -> Option<CdpTargetKind> {
         Some(CdpTargetKind::ClaudeWeb)
     } else if low.contains(DEEPSEEK_WEB_HOST) {
         Some(CdpTargetKind::DeepSeekWeb)
+    } else if low.contains(QWEN_WEB_HOST) {
+        Some(CdpTargetKind::QwenWeb)
     } else {
         None
     }
@@ -351,9 +357,14 @@ fn build_cdp_gemini_script() -> String {
     format!("{shim}\n{EMBED_AUTOCONTINUE_JS}\n")
 }
 
-fn build_cdp_deepseek_script() -> String {
+fn build_cdp_chat_agent_script() -> String {
     let shim = build_cdp_rpc_shim();
-    format!("{shim}\n{EMBED_PROTOCOL_JS}\n{EMBED_AUTOCONTINUE_JS}\n")
+    format!("{shim}\n{EMBED_PROTOCOL_JS}\n{EMBED_CHAT_AGENT_JS}\n{EMBED_AUTOCONTINUE_JS}\n")
+}
+
+#[allow(dead_code)]
+fn build_cdp_deepseek_script() -> String {
+    build_cdp_chat_agent_script()
 }
 
 async fn fetch_autocontinue_ground_truth(
@@ -1767,6 +1778,124 @@ impl LocalMcpBridge {
                 }
                 json!({ "ok": true })
             }
+            "LIST_PROJECT_FILES" => {
+                self.refresh_projects_if_stale(Duration::from_secs(5)).await;
+                let req_proj = msg.get("project").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let limit = msg
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(20, 600))
+                    .unwrap_or(400);
+                let target_folder = if !req_proj.is_empty() {
+                    self.resolve_project_id_for_tool(&req_proj, true)
+                        .ok()
+                        .and_then(|(pid, _)| self.projects.get(&pid).map(|p| (p.name.clone(), PathBuf::from(&p.folder))))
+                } else {
+                    self.projects
+                        .values()
+                        .find(|p| p.enabled && p.connected && !p.folder.is_empty())
+                        .map(|p| (p.name.clone(), PathBuf::from(&p.folder)))
+                };
+                let Some((proj_name, folder)) = target_folder else {
+                    return json!({ "ok": false, "files": [], "error": "No connected project found." });
+                };
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut files = Vec::new();
+                    let skip_dirs = [".git", "node_modules", "target", ".rebound-worktrees", "dist", "build", ".next", "__pycache__", ".venv", "venv"];
+                    for entry in walkdir::WalkDir::new(&folder)
+                        .max_depth(6)
+                        .into_iter()
+                        .filter_entry(|e| {
+                            if e.depth() == 0 {
+                                return true;
+                            }
+                            let name = e.file_name().to_string_lossy();
+                            !(e.file_type().is_dir() && skip_dirs.iter().any(|s| name.eq_ignore_ascii_case(s)))
+                        })
+                        .flatten()
+                    {
+                        if entry.file_type().is_file() {
+                            if let Ok(rel) = entry.path().strip_prefix(&folder) {
+                                files.push(rel.to_string_lossy().replace('\\', "/"));
+                                if files.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    files.sort();
+                    files
+                })
+                .await
+                .unwrap_or_default();
+                json!({ "ok": true, "project": proj_name, "files": res })
+            }
+            "GET_HANDOFF_SNAPSHOT" => {
+                self.refresh_projects_if_stale(Duration::from_secs(5)).await;
+                let req_proj = msg.get("project").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let target = if !req_proj.is_empty() {
+                    self.resolve_project_id_for_tool(&req_proj, true)
+                        .ok()
+                        .and_then(|(pid, _)| self.projects.get(&pid).cloned())
+                } else {
+                    self.projects
+                        .values()
+                        .find(|p| p.enabled && p.connected && !p.folder.is_empty())
+                        .cloned()
+                };
+                let Some(proj) = target else {
+                    return json!({ "ok": false, "error": "No connected project found for handoff." });
+                };
+                let (sid, _mode) = self.effective_session_id(cdp_sid, &proj.id);
+                let client = self.client.clone();
+                let url = proj.url.clone();
+                let folder = PathBuf::from(&proj.folder);
+                let seq = self.rpc_seq.clone();
+                let plan_fut = async move {
+                    let id = seq.fetch_add(1, Ordering::Relaxed);
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "tools/call",
+                        "params": { "name": "plan_manage", "arguments": { "action": "get" } }
+                    });
+                    match mcp_post_with_client(&client, &url, payload, &sid).await {
+                        Ok((_, v)) => extract_mcp_text(&v["result"]),
+                        Err(_) => String::new(),
+                    }
+                };
+                let git_fut = tokio::task::spawn_blocking(move || {
+                    let run_git = |args: &[&str]| -> String {
+                        let mut cmd = StdCommand::new("git");
+                        cmd.args(args)
+                            .current_dir(&folder)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null());
+                        #[cfg(target_os = "windows")]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            cmd.creation_flags(0x0800_0000);
+                        }
+                        cmd.output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                            .unwrap_or_default()
+                    };
+                    (run_git(&["status", "--short", "--branch"]), run_git(&["diff", "--stat"]))
+                });
+                let (plan_txt, git_res) = tokio::join!(plan_fut, git_fut);
+                let (git_status, git_diff_stat) = git_res.unwrap_or_default();
+                json!({
+                    "ok": true,
+                    "project": proj.name,
+                    "folder": proj.folder,
+                    "plan": plan_txt,
+                    "gitStatus": git_status,
+                    "gitDiffStat": git_diff_stat,
+                })
+            }
             "OPEN_HANDOFF_TAB" => {
                 let prompt = msg["prompt"].as_str().unwrap_or("").to_string();
                 let auto_submit = msg
@@ -1799,7 +1928,11 @@ impl LocalMcpBridge {
                 let url = msg
                     .get("url")
                     .and_then(|v| v.as_str())
-                    .filter(|s| s.contains(AISTUDIO_HOST))
+                    .filter(|s| {
+                        s.contains(AISTUDIO_HOST)
+                            || s.contains(DEEPSEEK_WEB_HOST)
+                            || s.contains(QWEN_WEB_HOST)
+                    })
                     .map(str::to_string)
                     .unwrap_or_else(|| build_aistudio_surface_url("chat", &account_prefix, model_opt));
                 let Some(ref tx) = self.ctrl_tx else {
@@ -2805,7 +2938,12 @@ async fn execute_calls_concurrent(
         results.push(slot.0);
         images.extend(slot.1);
     }
-    let formatted = format_tool_results_xml_with_budget(&results, result_budget);
+    let requested_budget = msg
+        .get("maxTotalChars")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(4_000, 800_000));
+    let effective_budget = requested_budget.unwrap_or(result_budget);
+    let formatted = format_tool_results_xml_with_budget(&results, effective_budget);
     let compact_results = msg
         .get("compactResults")
         .and_then(|v| v.as_bool())
@@ -4462,6 +4600,7 @@ async fn run_cdp_bridge_loop(
                                             CdpTargetKind::GeminiWeb => "Gemini Web",
                                             CdpTargetKind::ClaudeWeb => "Claude.ai",
                                             CdpTargetKind::DeepSeekWeb => "DeepSeek",
+                                            CdpTargetKind::QwenWeb => "Qwen",
                                         };
                                         let title = t["title"].as_str().unwrap_or(default_title).to_string();
                                         if !tid.is_empty() {
@@ -4484,7 +4623,7 @@ async fn run_cdp_bridge_loop(
 
     if initial_targets.is_empty() && !persistent {
         if !auto_open_tab {
-            bail!("No open {AISTUDIO_HOST}, {GEMINI_WEB_HOST}, {CLAUDE_WEB_HOST}, or {DEEPSEEK_WEB_HOST} tab found in {}.", ep.browser);
+            bail!("No open {AISTUDIO_HOST}, {GEMINI_WEB_HOST}, {CLAUDE_WEB_HOST}, {DEEPSEEK_WEB_HOST}, or {QWEN_WEB_HOST} tab found in {}.", ep.browser);
         }
         let create_id = next_id();
         let new_url = aistudio_new_chat_url();
@@ -4552,7 +4691,7 @@ async fn run_cdp_bridge_loop(
 
     let script = build_cdp_injected_script();
     let gemini_script = build_cdp_gemini_script();
-    let deepseek_script = build_cdp_deepseek_script();
+    let chat_agent_script = build_cdp_chat_agent_script();
     let mut attached_sessions: HashMap<String, String> = HashMap::new(); // sessionId -> targetId
     let mut attached_tab_meta: HashMap<String, AttachedTabInfo> = HashMap::new(); // sessionId -> tab info
     let mut attached_targets: HashSet<String> = HashSet::new();
@@ -4610,7 +4749,7 @@ async fn run_cdp_bridge_loop(
         let target_script = match first_kind {
             CdpTargetKind::AiStudio => &script,
             CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
-            CdpTargetKind::DeepSeekWeb => &deepseek_script,
+            CdpTargetKind::DeepSeekWeb | CdpTargetKind::QwenWeb => &chat_agent_script,
         };
         let first_eval_id = next_id();
         let setup_cmds = vec![
@@ -5018,7 +5157,7 @@ async fn run_cdp_bridge_loop(
                                     let target_script = match kind {
                                         CdpTargetKind::AiStudio => &script,
                                         CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
-                                        CdpTargetKind::DeepSeekWeb => &deepseek_script,
+                                        CdpTargetKind::DeepSeekWeb | CdpTargetKind::QwenWeb => &chat_agent_script,
                                     };
                                     let mut cmds = vec![
                                         json!({ "id": next_id(), "sessionId": sid, "method": "Page.enable", "params": {} }),
@@ -5233,7 +5372,7 @@ async fn run_cdp_bridge_loop(
                                         let target_script = match inj_kind {
                                             CdpTargetKind::AiStudio => &script,
                                             CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
-                                            CdpTargetKind::DeepSeekWeb => &deepseek_script,
+                                            CdpTargetKind::DeepSeekWeb | CdpTargetKind::QwenWeb => &chat_agent_script,
                                         };
                                         let bind_cmd = json!({ "id": next_id(), "sessionId": inj_sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } });
                                         let re_id = next_id();
@@ -5272,7 +5411,7 @@ async fn run_cdp_bridge_loop(
                                             let target_script = match kind {
                                                 CdpTargetKind::AiStudio => &script,
                                                 CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
-                                                CdpTargetKind::DeepSeekWeb => &deepseek_script,
+                                                CdpTargetKind::DeepSeekWeb | CdpTargetKind::QwenWeb => &chat_agent_script,
                                             };
                                             let bind_cmd = json!({ "id": next_id(), "sessionId": tick_sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } });
                                             let re_id = next_id();
@@ -5325,6 +5464,7 @@ async fn run_cdp_bridge_loop(
                                         CdpTargetKind::GeminiWeb => "Gemini Web",
                                         CdpTargetKind::ClaudeWeb => "Claude.ai",
                                         CdpTargetKind::DeepSeekWeb => "DeepSeek",
+                                        CdpTargetKind::QwenWeb => "Qwen",
                                     };
                                     let title = info["title"].as_str().unwrap_or(default_title).to_string();
                                     if !tid.is_empty() && !attached_targets.contains(&tid) {

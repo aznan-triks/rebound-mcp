@@ -5467,6 +5467,128 @@ function freePort() {
         JSON.stringify({ hasAdapter: Boolean(dsAdapter), dsTransition91, dsSame91, dsNonMatch91, searchOff91, searchOn91, dsCs91 })
       );
     }
+
+    // 92. v3.53.0 Shared Chat-to-Agent engine (DeepSeek + Qwen), 1st-message compact arming, 128k cache/budget, /handoff, @file, Qwen adapter & vignette/updater fixes
+    {
+      const CA = require(path.join(EXT_DIR, 'chat-agent.js'));
+      const manifest92 = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8'));
+      const bg92 = fs.readFileSync(path.join(EXT_DIR, 'background.js'), 'utf8');
+      const acSrc92 = fs.readFileSync(path.join(EXT_DIR, 'autocontinue.js'), 'utf8');
+      const contentSrc92 = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
+      const idxHtml92 = fs.readFileSync(path.join(__dirname, 'interface', 'index.html'), 'utf8');
+      const appJs92 = fs.readFileSync(path.join(__dirname, 'interface', 'app.js'), 'utf8');
+
+      const mockProjects92 = [
+        { id: 'p1', name: 'rebound-mcp', folder: '/workspace/rebound-mcp', enabled: true, connected: true },
+        { id: 'p2', name: 'hidden-proj', folder: '/workspace/hidden', enabled: false, connected: true },
+      ];
+      const mockTools92 = {
+        p1: [
+          { name: 'batch_read', description: 'Run read-only calls in parallel', inputSchema: { properties: { calls: { type: 'array' } }, required: ['calls'] } },
+          { name: 'read_file', description: 'Read a file', inputSchema: { properties: { path: { type: 'string' }, offset: { type: 'number' }, limit: { type: 'number' } }, required: ['path'] } },
+          { name: 'edit_file', description: 'Edit a file', inputSchema: { properties: { path: { type: 'string' }, old_text: { type: 'string' }, new_text: { type: 'string' } }, required: ['path'] } },
+          { name: 'virtual_mouse', description: 'Control background virtual mouse cursor', inputSchema: { properties: { action: { type: 'string' } }, required: ['action'] } },
+        ],
+        p2: [{ name: 'secret_tool', description: 'Should not leak', inputSchema: {} }],
+      };
+      const pre92 = CA.buildCompactPreamble({ projects: mockProjects92, toolsByProject: mockTools92 });
+      const preTokens92 = CA.estimateTokens(pre92);
+      const wrapped92 = CA.wrapFirstUserMessage('Fix the bug in app.js', pre92);
+      const wrappedSkip92 = CA.wrapFirstUserMessage('/handoff', pre92, { skipSlash: true });
+      const helpRes92 = CA.handleReboundHelpCall(
+        { project: 'rebound-mcp', tool: 'rebound_help', arguments: { query: 'virtual' } },
+        { projects: mockProjects92.filter(p => p.enabled), toolsByProject: mockTools92 }
+      );
+
+      const cache92 = CA.createFileReadCache();
+      const bigFile92 = '001 | const x = 1;\n'.repeat(80);
+      const r1 = cache92.processResult({ tool: 'read_file', project: 'rebound-mcp', arguments: { path: 'src/a.js' } }, { ok: true, tool: 'read_file', project: 'rebound-mcp', text: bigFile92 }, 1);
+      const r2 = cache92.processResult({ tool: 'read_file', project: 'rebound-mcp', arguments: { path: 'src/a.js' } }, { ok: true, tool: 'read_file', project: 'rebound-mcp', text: bigFile92 }, 2);
+      cache92.invalidateForWrite({ tool: 'edit_file', project: 'rebound-mcp', arguments: { path: 'src/a.js' } });
+      const r3 = cache92.processResult({ tool: 'read_file', project: 'rebound-mcp', arguments: { path: 'src/a.js' } }, { ok: true, tool: 'read_file', project: 'rebound-mcp', text: bigFile92 }, 3);
+
+      const fuzzy92 = CA.fuzzyMatchFiles(['rust/src/aistudio.rs', 'interface/app.js', 'extensions/aistudio-bridge/chat-agent.js'], 'chag', 5);
+      const atQ92 = CA.extractAtQuery('Please check @app.j', 19);
+      const slQ92 = CA.extractSlashQuery('/han', 4);
+      const handoff92 = CA.buildHandoffPrompt({
+        projects: [mockProjects92[0]],
+        snapshot: { plan: '[~] Step 2', gitStatus: ' M app.js', gitDiffStat: 'app.js | 4 ++--' },
+        compactPreamble: pre92,
+      });
+      const compactFmt92 = P.formatToolResults(
+        [
+          { ok: true, tool: 'read_file', project: 'demo', ms: 5, text: 'a'.repeat(30000) },
+          { ok: true, tool: 'read_file', project: 'demo', ms: 5, text: 'b'.repeat(30000) },
+        ],
+        { maxTotalChars: 28000 }
+      );
+
+      const qwHost = 'chat.qwen.ai';
+      const qwOrigin = 'https://' + qwHost;
+      const qwPattern = qwOrigin + '/*';
+      const qwAdapter = AC.getAdapterForHost(qwHost);
+      const qwCs92 = (manifest92.content_scripts || []).find(cs => Array.isArray(cs.matches) && cs.matches.includes(qwPattern));
+      const qwThinkTurn = {
+        cloneNode() {
+          return {
+            querySelectorAll(sel) {
+              if (sel.includes('.qwen-chat-thinking-status-card-title-text')) {
+                return [{ remove() { this._removed = true; } }];
+              }
+              return [];
+            },
+            textContent: 'Qwen clean answer',
+          };
+        },
+        textContent: 'Thinking... Qwen clean answer',
+      };
+      const qwTransition92 = AC.isNewChatUrlTransition(qwOrigin + '/', qwOrigin + '/c/qw-999');
+
+      ok(
+        'v3.53.0 delivers shared Chat-to-Agent engine (DeepSeek + Qwen), 1st-message arming, 128k cache/budget, /handoff, @file, Qwen adapter, vignette & updater fixes',
+        preTokens92 > 80 && preTokens92 < 900 &&
+          pre92.includes('rebound-mcp') &&
+          !pre92.includes('hidden-proj') &&
+          !pre92.includes('AI Studio Markdown') &&
+          pre92.includes('rebound_help') &&
+          wrapped92.armed === true &&
+          wrapped92.text.includes('<!-- REBOUND_CHAT_ARMED:rebound-mcp -->') &&
+          wrappedSkip92.armed === false &&
+          helpRes92.ok === true && helpRes92.text.includes('virtual_mouse') &&
+          !r1.cachedDelta &&
+          r2.cachedDelta === true && r2.text.includes('unchanged since turn #1') &&
+          !r3.cachedDelta &&
+          fuzzy92[0] === 'extensions/aistudio-bridge/chat-agent.js' &&
+          atQ92 && atQ92.query === 'app.j' &&
+          slQ92 && slQ92.matches.some(m => m.cmd === '/handoff') &&
+          handoff92.includes('Session Handoff') && handoff92.includes('[~] Step 2') &&
+          compactFmt92.length < 30000 &&
+          Boolean(qwAdapter) && qwAdapter.id === 'qwen' && qwAdapter.supportsToolBridge === true &&
+          qwAdapter.defaultResultBudgetChars === 28000 &&
+          qwAdapter.extractTurnText(qwThinkTurn) === 'Qwen clean answer' &&
+          qwAdapter.detectConversationTitle({ title: 'Refactor - Qwen Chat' }) === 'Refactor' &&
+          qwTransition92 === true &&
+          Boolean(manifest92.host_permissions && manifest92.host_permissions.includes(qwPattern)) &&
+          Boolean(qwCs92 && qwCs92.js.includes('protocol.js') && qwCs92.js.includes('chat-agent.js') && qwCs92.js.includes('autocontinue.js')) &&
+          bg92.includes(qwPattern) &&
+          bg92.includes('LIST_PROJECT_FILES') && bg92.includes('GET_HANDOFF_SNAPSHOT') &&
+          acSrc92.includes('pill-collapse-btn') && acSrc92.includes('pill-grip') &&
+          contentSrc92.includes('pill-collapse-btn') && contentSrc92.includes('pill-grip') &&
+          idxHtml92.includes('class="upd-bar-fill" id="topbar-upd-bar-fill"') &&
+          appJs92.includes("updAvail ? `v${appVersion} ↑` : 'v' + appVersion"),
+        JSON.stringify({
+          preTokens92,
+          wrappedArmed: wrapped92.armed,
+          helpOk: helpRes92.ok,
+          cacheHit: Boolean(r2.cachedDelta),
+          cacheInvalidated: !r3.cachedDelta,
+          fuzzyTop: fuzzy92[0],
+          compactLen: compactFmt92.length,
+          hasQw: Boolean(qwAdapter),
+          qwTransition92,
+        })
+      );
+    }
   }
 
   console.log(results.join('\n'));

@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.52.0';
+  const BRIDGE_VERSION = '3.53.0';
   function compareBridgeSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
     const pa = parse(a);
@@ -3472,12 +3472,18 @@
     :host([data-rebound-passthrough="1"]), :host([data-rebound-passthrough="1"]) * { pointer-events: none !important; }
     * { box-sizing: border-box; }
     .wrap { position: fixed; right: 24px; bottom: 96px; z-index: 2147483000; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+    .wrap.dragging .pill { cursor: grabbing; border-color: #60a5fa; box-shadow: 0 12px 32px rgba(37,99,235,0.35), 0 4px 16px rgba(0,0,0,0.55); }
     .seg-modes { display: inline-flex; flex: 1; background: #0b0f17; border: 1px solid #2a3548; border-radius: 8px; padding: 2px; gap: 2px; }
     .seg-mode-btn { flex: 1; background: transparent; color: #94a3b8; border: 0; border-radius: 6px; padding: 5px 7px; font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background .12s, color .12s; }
     .seg-mode-btn:hover { color: #e2e8f0; background: #172033; }
     .seg-mode-btn.active { background: #2563eb; color: #fff; }
-    .pill { display: inline-flex; align-items: center; gap: 8px; padding: 8px 13px; border-radius: 999px; background: #141923; border: 1px solid #2b3547; color: #e6edf3; font-size: 12.5px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.42); transition: transform .12s, border-color .15s; user-select: none; }
-    .pill:hover { border-color: #4f8cff; transform: translateY(-1px); }
+    .pill { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: 999px; background: rgba(17, 23, 36, 0.86); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border: 1px solid rgba(96, 165, 250, 0.24); color: #e6edf3; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 26px rgba(0,0,0,0.42), inset 0 1px 0 rgba(255,255,255,0.06); transition: transform .12s, border-color .15s, box-shadow .15s, padding .15s; user-select: none; }
+    .pill:hover { border-color: rgba(96, 165, 250, 0.62); box-shadow: 0 10px 30px rgba(0,0,0,0.52), 0 0 0 1px rgba(96,165,250,0.18); transform: translateY(-1px); }
+    .pill.collapsed { padding: 5px 8px; gap: 5px; }
+    .pill-grip { display: inline-flex; align-items: center; color: #64748b; font-size: 11px; cursor: grab; padding: 0 2px; line-height: 1; letter-spacing: -1px; }
+    .pill-grip:hover { color: #cbd5e1; }
+    .pill-collapse-btn { background: transparent; color: #64748b; border: 0; border-radius: 999px; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; line-height: 1; cursor: pointer; padding: 0; }
+    .pill-collapse-btn:hover { background: rgba(148,163,184,0.16); color: #e2e8f0; }
     .pill:empty { display: none; }
     .pill-icos { display: inline-flex; align-items: center; }
     .pill-ico { width: 17px; height: 17px; border-radius: 4px; object-fit: contain; flex-shrink: 0; background: rgba(255,255,255,0.06); }
@@ -3611,11 +3617,80 @@
   wrap.addEventListener('pointerenter', () => { wrapHovered = true; });
   wrap.addEventListener('pointerleave', () => { wrapHovered = false; });
 
+  let pillCollapsed = (() => {
+    try { return localStorage.getItem('rebound_aistudio_pill_collapsed_v1') === '1'; } catch { return false; }
+  })();
+  let customPillPos = (() => {
+    try {
+      const raw = localStorage.getItem('rebound_aistudio_pill_pos_v1');
+      const p = raw ? JSON.parse(raw) : null;
+      if (p && Number.isFinite(p.right) && Number.isFinite(p.bottom)) return p;
+    } catch { /* ignore */ }
+    return null;
+  })();
+  let pillDragMoved = false;
+  let pillDragStart = null;
+  function applyCustomPillPos() {
+    if (!customPillPos) return false;
+    const vw = Number(window.innerWidth || 1280);
+    const vh = Number(window.innerHeight || 720);
+    const r = Math.max(8, Math.min(Math.max(8, vw - 72), Math.round(customPillPos.right)));
+    const b = Math.max(8, Math.min(Math.max(8, vh - 48), Math.round(customPillPos.bottom)));
+    wrap.style.right = `${r}px`;
+    wrap.style.bottom = `${b}px`;
+    lastAnchorRight = r;
+    lastAnchorBottom = b;
+    return true;
+  }
+  pill.addEventListener('pointerdown', ev => {
+    if (ev.button !== 0) return;
+    const t = ev.target;
+    if (t && t.closest && t.closest('button')) return;
+    pillDragMoved = false;
+    const rect = wrap.getBoundingClientRect();
+    const vw = Number(window.innerWidth || 1280);
+    const vh = Number(window.innerHeight || 720);
+    pillDragStart = {
+      x: ev.clientX,
+      y: ev.clientY,
+      right: Math.max(8, Math.round(vw - rect.right)),
+      bottom: Math.max(8, Math.round(vh - rect.bottom)),
+    };
+    const onMove = mv => {
+      if (!pillDragStart) return;
+      const dx = mv.clientX - pillDragStart.x;
+      const dy = mv.clientY - pillDragStart.y;
+      if (!pillDragMoved && Math.hypot(dx, dy) < 6) return;
+      pillDragMoved = true;
+      wrap.classList.add('dragging');
+      customPillPos = {
+        right: Math.max(8, Math.min(Math.max(8, vw - 72), pillDragStart.right - dx)),
+        bottom: Math.max(8, Math.min(Math.max(8, vh - 48), pillDragStart.bottom - dy)),
+      };
+      applyCustomPillPos();
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      wrap.classList.remove('dragging');
+      if (pillDragMoved && customPillPos) {
+        try { localStorage.setItem('rebound_aistudio_pill_pos_v1', JSON.stringify(customPillPos)); } catch { /* ignore */ }
+      }
+      pillDragStart = null;
+    };
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+  });
+
   let lastAnchorPosKey = '';
   let lastAnchorBottom = 96;
   let lastAnchorRight = 24;
   function positionWrapAboveChatBar(force) {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    if (customPillPos) {
+      applyCustomPillPos();
+      return;
+    }
     // Never shift the floating cockpit while the user is interacting with the open drawer or hovering the pill.
     if (!force) {
       if (drawerOpen || wrapHovered) return;
@@ -3762,11 +3837,25 @@
                 ? 'Rebound · Update instructions'
                 : 'Rebound · ' + shortNames;
 
+    pill.classList.toggle('collapsed', Boolean(pillCollapsed && !drawerOpen));
     pill.replaceChildren();
+    if (!pillCollapsed || drawerOpen) {
+      const grip = document.createElement('span');
+      grip.className = 'pill-grip';
+      grip.textContent = '\u22ee\u22ee';
+      grip.title = 'Drag to reposition (double-click to reset)';
+      grip.addEventListener('dblclick', ev => {
+        ev.stopPropagation();
+        customPillPos = null;
+        try { localStorage.removeItem('rebound_aistudio_pill_pos_v1'); } catch { /* ignore */ }
+        positionWrapAboveChatBar(true);
+      });
+      pill.append(grip);
+    }
     const dot = document.createElement('span');
     dot.className = 'dot ' + dotCls;
     pill.append(dot);
-    const pillProjs = displayProjs.length ? displayProjs.slice(0, 3) : [null];
+    const pillProjs = displayProjs.length ? displayProjs.slice(0, pillCollapsed && !drawerOpen ? 1 : 3) : [null];
     const pillIcos = document.createElement('span');
     pillIcos.className = 'pill-icos';
     for (const p of pillProjs) {
@@ -3775,9 +3864,11 @@
       if (img) pillIcos.append(img);
     }
     if (pillIcos.childElementCount) pill.append(pillIcos);
-    const txt = document.createElement('span');
-    txt.textContent = statusText;
-    pill.append(txt);
+    if (!pillCollapsed || drawerOpen) {
+      const txt = document.createElement('span');
+      txt.textContent = statusText;
+      pill.append(txt);
+    }
     if (executing) {
       const stopBtn = document.createElement('button');
       stopBtn.className = 'stop-mini';
@@ -3792,6 +3883,21 @@
         renderUI();
       });
       pill.append(stopBtn);
+    }
+    if (!pillCollapsed || drawerOpen) {
+      const minBtn = document.createElement('button');
+      minBtn.type = 'button';
+      minBtn.className = 'pill-collapse-btn';
+      minBtn.textContent = '\u2212';
+      minBtn.title = 'Minimize pill to compact badge';
+      minBtn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        pillCollapsed = true;
+        drawerOpen = false;
+        try { localStorage.setItem('rebound_aistudio_pill_collapsed_v1', '1'); } catch { /* ignore */ }
+        renderUI();
+      });
+      pill.append(minBtn);
     }
     if (drawerOpen) {
       const retryTitleEl = drawer.querySelector('[data-rebound-retry-title]');
@@ -4871,6 +4977,16 @@
 
   pill.addEventListener('click', ev => {
     ev.stopPropagation();
+    if (pillDragMoved) {
+      pillDragMoved = false;
+      return;
+    }
+    if (pillCollapsed) {
+      pillCollapsed = false;
+      try { localStorage.setItem('rebound_aistudio_pill_collapsed_v1', '0'); } catch { /* ignore */ }
+      renderUI();
+      return;
+    }
     drawerOpen = !drawerOpen;
     renderUI(true);
     if (drawerOpen) {
