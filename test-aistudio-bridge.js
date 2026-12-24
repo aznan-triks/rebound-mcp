@@ -6143,6 +6143,128 @@ function freePort() {
           acSrc94.includes('Transient tool-result submit retry'),
         'Auto-Continue unexpected STOP cutoff guard audit'
       );
+
+      // #102: v3.58.1 DOM-identity turnKey under virtualized lists, flicker-safe lastActedTurnEl, DeepSeek icon-only Stop, verified submitPrompt & URL transitions
+      const CA102 = require(path.join(EXT_DIR, 'chat-agent.js'));
+      const caSrc102 = fs.readFileSync(path.join(EXT_DIR, 'chat-agent.js'), 'utf8');
+      const resolveKey102 = AC95.createTurnKeyResolver();
+      const virtNodeA = { id: 'turn-node-a' };
+      const virtNodeB = { id: 'turn-node-b' };
+      const pollText102 = '<rebound_call>{"project":"demo","tool":"job_status","arguments":{"id":"job-24"}}</rebound_call>';
+      const keyA1 = resolveKey102(virtNodeA, 5, pollText102);
+      const keyA2 = resolveKey102(virtNodeA, 4, pollText102);
+      const keyB1 = resolveKey102(virtNodeB, 5, pollText102);
+      const keyNull = resolveKey102(null, 5, pollText102);
+      const dsStopRectBtn102 = {
+        tagName: 'BUTTON',
+        textContent: '',
+        disabled: false,
+        isConnected: true,
+        offsetParent: {},
+        getBoundingClientRect: () => ({ width: 32, height: 32 }),
+        getAttribute: () => null,
+        closest: () => null,
+        cloneNode: () => ({ textContent: '', querySelectorAll: () => [] }),
+        querySelectorAll: sel => (String(sel) === 'svg' ? [{
+          querySelector: () => null,
+          querySelectorAll: s => (String(s) === 'rect' ? [{ closest: () => null, getAttribute: () => '#ffffff' }] : []),
+        }] : []),
+      };
+      const dsZone102 = {
+        querySelector: () => null,
+        querySelectorAll: sel => (String(sel).includes('button') ? [dsStopRectBtn102] : []),
+      };
+      const dsComp102 = {
+        tagName: 'TEXTAREA',
+        value: '',
+        isConnected: true,
+        offsetParent: {},
+        getBoundingClientRect: () => ({ width: 400, height: 48, bottom: 700 }),
+        getAttribute: () => null,
+        closest: sel => (String(sel).includes('form') ? dsZone102 : null),
+      };
+      const dsStopDoc102 = {
+        querySelectorAll: sel => (String(sel).includes('textarea') ? [dsComp102] : []),
+      };
+      // Verify DeepSeek submitPrompt confirms delivery (clears composer) and returns false if neither click nor Enter submits
+      const makeDsSubmitDoc102 = (clearOnClick) => {
+        const comp = {
+          tagName: 'TEXTAREA',
+          value: '',
+          isConnected: true,
+          offsetParent: {},
+          getBoundingClientRect: () => ({ width: 400, height: 48, bottom: 700 }),
+          getAttribute: () => null,
+          closest: () => null,
+          focus() {},
+          dispatchEvent() {},
+        };
+        const btn = {
+          tagName: 'BUTTON',
+          textContent: '',
+          disabled: false,
+          isConnected: true,
+          offsetParent: {},
+          getBoundingClientRect: () => ({ width: 32, height: 32, right: 500 }),
+          getAttribute: k => (k === 'aria-label' ? 'Send' : null),
+          closest: () => null,
+          cloneNode: () => ({ textContent: '', querySelectorAll: () => [] }),
+          click() { if (clearOnClick) comp.value = ''; },
+        };
+        return {
+          querySelector: () => null,
+          querySelectorAll: sel => {
+            const s = String(sel);
+            if (s.includes('textarea')) return [comp];
+            if (s.includes('Send')) return [btn];
+            return [];
+          },
+        };
+      };
+      const dsSubmitOk102 = await ds98.submitPrompt(makeDsSubmitDoc102(true), 'Continue', { allowNonEmpty: true });
+      const dsSubmitFail102 = await ds98.submitPrompt(makeDsSubmitDoc102(false), 'Continue', { allowNonEmpty: true });
+      // Verify enhanceChatDom skips streaming last turn so dataset.reboundRawText is not frozen mid-stream
+      const streamingTurn102 = {
+        isConnected: true,
+        dataset: {},
+        textContent: '<rebound_call>{"tool":"job_status"}</rebound_call>',
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      };
+      const enhStream102 = CA102.enhanceChatDom(
+        { head: null, getElementById: () => null },
+        {
+          findUserTurns: () => [],
+          findModelTurns: () => [streamingTurn102],
+          isGenerating: () => true,
+          extractTurnText: el => el.textContent,
+        },
+        { getTurnKey: resolveKey102 }
+      );
+      ok(
+        'v3.58.1 fixes virtualized-DOM turnKey collisions, isGenerating flicker self-stagnation, DeepSeek icon-only Stop, verified submitPrompt, and extended URL transitions',
+        AC95.compareSemver(man97.version, '3.58.1') >= 0 &&
+          AC95.compareSemver(AC95.AUTOCONTINUE_VERSION, '3.58.1') >= 0 &&
+          AC95.DEFAULT_CONFIG.maxAutoAllows >= 100 &&
+          keyA1 === keyA2 &&
+          keyA1 !== keyB1 &&
+          keyA1.startsWith('el:') &&
+          keyNull.startsWith('5:') &&
+          ds98.findStopButton(dsStopDoc102) === dsStopRectBtn102 &&
+          dsSubmitOk102.ok === true &&
+          dsSubmitFail102.ok === false &&
+          enhStream102.cardsRendered === 0 &&
+          !streamingTurn102.dataset.reboundRawText &&
+          AC95.isNewChatUrlTransition(hostA101 + '/a/chat', hostA101 + '/a/chat/s/uuid-99') === true &&
+          AC95.isNewChatUrlTransition(hostA101 + '/projects/p1', hostA101 + '/chat/uuid-88') === true &&
+          AC95.isNewChatUrlTransition(hostA101 + '/', hostA101 + '/app/abc123') === true &&
+          acSrc94.includes('function isSameActedTurn(') &&
+          acSrc94.includes('function markTurnActed(') &&
+          acSrc94.includes('Transient attach-submit retry') &&
+          acSrc94.includes('getTurnKey: makeTurnKey') &&
+          caSrc102.includes('if (isStreamingNow && idx === modelTurns.length - 1) return;'),
+        'v3.58.1 Auto-Continue stability & virtualized DOM turnKey audit'
+      );
     }
   }
 

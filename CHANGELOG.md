@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.58.1] - 2026-12-24 — Fix Remaining Auto-Continue Cutoffs (Virtualized DOM Turn Identity, Flicker Guard & Verified Submits)
+
+### Fixed
+
+**Plain** :
+- **Eliminate false `Auto-stopped: identical_response` cutoffs under DOM virtualization**: fixed a live DeepSeek/Gemini bug where virtualized message lists kept `lastIdx` constant across consecutive turns with identical text (such as repeated `job_status` polling calls), causing `turnKey` collisions in `seenToolTurnKeys` and `chatCallStatuses` that skipped tool execution and stopped Auto-Continue. Turn keys now bind to DOM element identity via `WeakMap` (`createTurnKeyResolver`), and `enhanceChatDom` no longer freezes `dataset.reboundRawText` on the actively streaming last turn.
+- **Prevent self-stagnation on `isGenerating()` flickers**: `lastActedTurnEl` is no longer wiped as soon as `isGenerating()` briefly flashes `true` before a new model turn mounts; it now stays locked until a genuinely new DOM turn appears or the same turn's content hash changes (`isSameActedTurn`).
+- **Reliable submissions & long-session stability**: DeepSeek, Qwen, and Claude `submitPrompt()` now verify actual submission (with synthetic Enter + CDP Enter fallback instead of returning `{ ok: true }` blindly), DeepSeek detects icon-only Stop squares inside the composer, `attach_and_send` retries twice on transient submit failures, `allowCount` resets per automated turn (default cap raised to `120`), and `isNewChatUrlTransition` covers `/a/chat` -> `/a/chat/s/...`, `/projects/...` -> `/chat/...`, and `/` -> `/app/...`.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`: added `createTurnKeyResolver()`, `markTurnActed()`, `clearActedTurn()`, `isSameActedTurn()`, DeepSeek composer icon-only Stop square detection, verified `submitPrompt()` on DeepSeek/Qwen/Claude, `Transient attach-submit retry`, per-turn `allowCount` reset (`maxAutoAllows: 120`), and extended `isNewChatUrlTransition()`.
+- `extensions/aistudio-bridge/chat-agent.js`: accepted `ctx.getTurnKey` in `enhanceChatDom()` and skipped DOM card upgrade/raw-text freezing on the actively streaming last turn.
+- `test-aistudio-bridge.js`, `regressions.json`, `publish.json`, `rust/Cargo.toml`, `extensions/aistudio-bridge/manifest.json`, `extensions/aistudio-bridge/content.js`: bumped to `3.58.1` and added regression test `#102`.
+
 ## [3.58.0] - 2026-12-24 — Semi-Automatic Safe Mode (Native Human Click), Jitter, Hourly Cap & Auto-Continue STOP Stability
 
 ### Added
