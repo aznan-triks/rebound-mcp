@@ -282,10 +282,17 @@ export async function rendrePanneauIntegrer(ctx) {
     const bSel = Object.assign(document.createElement('select'), { className: 'input-compact', 'aria-label': t('ui.integrate.aistudio_browser_label') });
     bSel.add(new Option(t('ui.integrate.aistudio_browser_auto'), 'auto'));
     const bRefWins = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: '↻', title: t('ui.integrate.aistudio_refresh_btn') });
-    const bAttach = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.ais_connect_btn') });
+    const bOpenExt = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.ais_open_ext_btn'), title: t('ui.integrate.ais_open_ext_title') });
+    const bAttach = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.ais_connect_btn') });
     const bLaunch = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.aistudio_launch_btn') });
     const bDisc = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn danger', hidden: true, textContent: t('ui.integrate.aistudio_disconnect_btn') });
-    heroActs.append(bSel, bRefWins, bAttach, bLaunch, bDisc);
+    bOpenExt.addEventListener('click', async () => {
+      try {
+        const r = await api('action', { nom: 'aistudio-open-ext-dir' });
+        if (r && r.ok) toast(t('ui.integrate.ais_open_ext_ok'));
+      } catch { /* ignore */ }
+    });
+    heroActs.append(bOpenExt, bSel, bRefWins, bAttach, bLaunch, bDisc);
     heroMain.append(heroInfo, heroActs);
     const dWins = Object.assign(document.createElement('div'), { className: 'ais-attached-strip', hidden: true });
     const dErr = Object.assign(document.createElement('p'), { className: 'aide ais-err', hidden: true });
@@ -673,10 +680,16 @@ export async function rendrePanneauIntegrer(ctx) {
       } else { pwrTel.textContent = ''; pwrCtxTrack.hidden = true; }
       const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
       const uniqDetNames = [...new Set(det.map(b => b.browser || 'Browser'))];
+      const extList = Array.isArray(st.extensionClients) ? st.extensionClients : [];
       if (st.connected) {
+        const isExt = st.transport === 'extension' || (extList.length > 0 && !st.cdpPort);
         heroDot.className = 'ais-dot on'; dState.className = 'aistudio-cdp-pill ready';
-        dState.textContent = t('ui.integrate.aistudio_browser_linked', { tabs: String(Number(st.attachedTabs) || 0) });
-        heroSub.textContent = t('ui.integrate.ais_hero_sub_conn', { browser: st.browser || 'Browser', tabs: String(Number(st.attachedTabs) || 0), calls: String(st.totalCalls || 0) });
+        dState.textContent = isExt
+          ? t('ui.integrate.ais_ext_live_badge', { tabs: String(Number(st.attachedTabs) || 0) })
+          : t('ui.integrate.aistudio_browser_linked', { tabs: String(Number(st.attachedTabs) || 0) });
+        heroSub.textContent = isExt
+          ? t('ui.integrate.ais_hero_sub_ext', { browser: st.browser || 'Browser', tabs: String(Number(st.attachedTabs) || 0) })
+          : t('ui.integrate.ais_hero_sub_conn', { browser: st.browser || 'Browser', tabs: String(Number(st.attachedTabs) || 0), calls: String(st.totalCalls || 0) });
         bAttach.hidden = true; bDisc.hidden = false;
       } else if (st.phase === 'reconnecting') {
         heroDot.className = 'ais-dot ready'; dState.className = 'aistudio-cdp-pill off';

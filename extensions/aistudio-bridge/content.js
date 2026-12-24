@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.55.0';
+  const BRIDGE_VERSION = '3.56.0';
   function compareBridgeSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
     const pa = parse(a);
@@ -5085,21 +5085,54 @@
       observer.observe(observeTarget, { childList: true, subtree: true, characterData: true });
     }
 
+    const runAiStudioHostTick = () => {
+      if (!isOwnerActive()) {
+        unmountSelf();
+        return;
+      }
+      mountHost();
+      if (Date.now() - lastStateRefreshAt >= 15000) {
+        refreshBridgeState(false).catch(() => {});
+      }
+      scanLatestTurn().catch(() => {});
+    };
     let unsubCdpTick = () => {};
-    // Host-driven unthrottled CDP tick keeps background AI Studio tabs alive without bringing them to the front.
+    // Host-driven unthrottled tick (CDP or real-time Extension SSE port) keeps background AI Studio tabs alive.
     if (typeof window.__reboundOnCdpTick === 'function') {
-      unsubCdpTick = window.__reboundOnCdpTick(() => {
-        if (!isOwnerActive()) {
-          unmountSelf();
-          return;
-        }
-        mountHost();
-        if (Date.now() - lastStateRefreshAt >= 15000) {
-          refreshBridgeState(false).catch(() => {});
-        }
-        scanLatestTurn().catch(() => {});
-      });
+      unsubCdpTick = window.__reboundOnCdpTick(runAiStudioHostTick);
     }
+    let extTickPort = null;
+    let extTickReconnectTimer = null;
+    let extTickStopped = false;
+    function connectAiStudioExtTick() {
+      if (extTickStopped || typeof window.__reboundCdpSend === 'function') return;
+      if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.connect !== 'function') return;
+      try {
+        const port = chrome.runtime.connect({ name: 'rebound-tab-tick' });
+        extTickPort = port;
+        port.onMessage.addListener(msg => {
+          if (msg && msg.type === 'REBOUND_EXT_TICK') runAiStudioHostTick();
+        });
+        port.onDisconnect.addListener(() => {
+          if (extTickPort === port) extTickPort = null;
+          if (!extTickStopped && !extTickReconnectTimer) {
+            extTickReconnectTimer = setTimeout(() => {
+              extTickReconnectTimer = null;
+              connectAiStudioExtTick();
+            }, 5000);
+          }
+        });
+      } catch { /* ignore */ }
+    }
+    connectAiStudioExtTick();
+    const unsubExtTick = () => {
+      extTickStopped = true;
+      if (extTickReconnectTimer) { clearTimeout(extTickReconnectTimer); extTickReconnectTimer = null; }
+      if (extTickPort) {
+        try { extTickPort.disconnect(); } catch { /* ignore */ }
+        extTickPort = null;
+      }
+    };
 
     // Light fallback interval for route transitions & host re-mount
     const fallbackInterval = setInterval(() => {
@@ -5137,6 +5170,7 @@
       dead = true;
       aborted = true;
       try { unsubCdpTick(); } catch { /* ignore */ }
+      try { unsubExtTick(); } catch { /* ignore */ }
       if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
       if (stabilityTimer) { clearTimeout(stabilityTimer); stabilityTimer = null; }
       if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }

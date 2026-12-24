@@ -3,6 +3,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.56.0] - 2026-12-24 — Real-Time Extension Bridge (SSE Push, Zero Polling), Extension-First Multi-Agents & Uploads, Background Tick & Lexical Paste
+
+### Added
+
+**Plain** :
+- **Real-time SSE extension push (< 5 ms)**: replaced the 30-second alarm polling bottleneck with a persistent loopback Server-Sent Events stream (`GET /api/ext/events` + `POST /api/ext/reply` + `POST /api/aistudio/ext-command`), delivering commands and background tab ticks instantly with zero approval popups and zero yellow automation banner.
+- **Extension-first `web_agent_sessions` & `browser_upload`**: listing tabs, spawning child chats in the exact browser window/profile, configuring Auto-Continue, sending prompts, reading replies, closing spawned tabs, and uploading files (up to 16 MB via `DataTransfer` / `<input type="file">`) now run directly over the real-time browser extension when connected, falling back to CDP only when the extension is absent (or for explicit CDP ports / dynamic file-chooser triggers).
+- **Unthrottled background Auto-Continue tick & CDP-free Lexical paste**: `autocontinue.js` and `content.js` subscribe to the service worker's `rebound-tab-tick` port so background tabs stay responsive without CDP, and Gemini React/Lexical composers use a Lexical-native `ClipboardEvent('paste')` path in Extension-only mode to avoid duplication.
+- **Extension-first Integrate UX**: Step 1 now highlights the zero-popup real-time browser extension with a one-click **Open extension folder** button (`aistudio-open-ext-dir`), live **Extension live** badge, and CDP controls available as secondary fallback.
+
+**Technical** :
+- `rust/src/aistudio.rs`, `rust/src/aistudio/ws.rs`, `rust/src/ui.rs`, `rust/src/ui/actions.rs`: added `register_extension_stream()` / `touch_extension_stream()` / `unregister_extension_stream()` with `ExtStreamGuard`, `send_extension_command()` / `resolve_extension_reply()`, `has_live_extension_stream()`, `probe_ui_ext_clients()`, `send_ui_ext_command()`, `GET /api/ext/events`, `POST /api/ext/reply`, `POST /api/aistudio/ext-command`, and `aistudio-open-ext-dir`; exposed `base64_encode` as `pub(crate)`.
+- `rust/src/browser_upload.rs`, `rust/src/web_agent_sessions.rs`: added `try_execute_browser_upload_via_extension()` and `try_execute_web_agent_sessions_via_extension()` ahead of CDP with strict `ext:<clientId>:<tabId>` routing and safe fallback rules.
+- `extensions/aistudio-bridge/manifest.json`, `background.js`, `autocontinue.js`, `content.js`: bumped to `3.56.0`; added `tabs` permission and `chatgpt.com` / `colab.research.google.com` / `drive.google.com` host permissions; implemented `connectLocalEventStream()`, `broadcastExtensionTick()`, and CSP-safe typed command handlers (`EXT_LIST_TABS`, `EXT_OPEN_TAB`, `EXT_CLOSE_TAB`, `EXT_FOCUS_TAB`, `EXT_PROBE_TAB`, `EXT_CONFIGURE_TAB`, `EXT_SEND_PROMPT`, `EXT_READ_TAB`, `EXT_UPLOAD_FILES`); added `rebound-tab-tick` port listeners and `insertTextLexicalSafe()`.
+- `interface/modules/integrate.js`, `interface/textes.json`: added one-click extension folder launcher and live extension transport badges with full FR/EN parity.
+- `rust/src/aistudio/tests.rs`, `test-aistudio-bridge.js`, `regressions.json`, `publish.json`, `rust/Cargo.toml`: bumped to `3.56.0` and added Rust + JS tests (`#97`).
+
 ## [3.55.0] - 2026-12-24 — Extension-First Tab & Vignette Bridge (Zero CDP Modal Loops) & Outside-Click Drawer Close
 
 ### Added

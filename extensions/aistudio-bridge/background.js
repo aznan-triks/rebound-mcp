@@ -1076,19 +1076,498 @@ async function syncAutoProjectsFromHeartbeat(liveProjects) {
   }
 }
 
+const tabTickPorts = new Set();
+let extStreamAbort = null;
+let extStreamRunning = false;
+let extStreamReconnectTimer = null;
+let extStreamBackoffMs = 2000;
+
+if (chrome.runtime && chrome.runtime.onConnect) {
+  chrome.runtime.onConnect.addListener(port => {
+    if (!port || port.name !== 'rebound-tab-tick') return;
+    tabTickPorts.add(port);
+    port.onDisconnect.addListener(() => {
+      tabTickPorts.delete(port);
+    });
+  });
+}
+
+function broadcastExtensionTick(ts) {
+  for (const port of Array.from(tabTickPorts)) {
+    try {
+      port.postMessage({ type: 'REBOUND_EXT_TICK', ts: ts || Date.now() });
+    } catch {
+      tabTickPorts.delete(port);
+    }
+  }
+}
+
+function parseExtTabId(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.round(raw);
+  const s = String(raw || '').trim();
+  if (!s) return 0;
+  const m = s.match(/^ext:[^:]+:(\d+)$/);
+  if (m) return parseInt(m[1], 10) || 0;
+  if (/^\d+$/.test(s)) return parseInt(s, 10) || 0;
+  return 0;
+}
+
+async function execTypedTabScript(tabId, func, args, world) {
+  if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') {
+    throw new Error('chrome.scripting unavailable');
+  }
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    func,
+    args: Array.isArray(args) ? args : [],
+    world: world || 'ISOLATED',
+  });
+  return Array.isArray(results) && results.length ? results[0].result : null;
+}
+
+async function handleExtensionBridgeCommand(cmd) {
+  if (!cmd || typeof cmd !== 'object') {
+    return { ok: false, error: 'Invalid extension command' };
+  }
+  const clientId = await getExtensionClientId();
+  const browser = detectExtensionBrowserName();
+  const type = String(cmd.type || '').trim();
+
+  if (type === 'OPEN_TAB' || type === 'EXT_OPEN_TAB') {
+    if (!cmd.url || !chrome.tabs || typeof chrome.tabs.create !== 'function') {
+      return { ok: false, error: 'chrome.tabs.create unavailable or missing url' };
+    }
+    const createOpts = { url: String(cmd.url), active: Boolean(cmd.active) };
+    let parentWinId = Number(cmd.windowId || 0) || 0;
+    if (!parentWinId && cmd.parentTargetId) {
+      const pid = parseExtTabId(cmd.parentTargetId);
+      if (pid > 0) {
+        try {
+          const ptab = await chrome.tabs.get(pid);
+          if (ptab && typeof ptab.windowId === 'number') parentWinId = ptab.windowId;
+        } catch { /* ignore */ }
+      }
+    }
+    if (parentWinId > 0) createOpts.windowId = parentWinId;
+    const created = await chrome.tabs.create(createOpts);
+    const tid = created && typeof created.id === 'number' ? created.id : 0;
+    const wid = created && typeof created.windowId === 'number' ? created.windowId : parentWinId;
+    if (tid > 0 && cmd.waitLoadMs) {
+      const deadline = Date.now() + Math.min(12000, Math.max(500, Number(cmd.waitLoadMs) || 3000));
+      while (Date.now() < deadline) {
+        try {
+          const cur = await chrome.tabs.get(tid);
+          if (cur && cur.status === 'complete') break;
+        } catch { break; }
+        await new Promise(r => setTimeout(r, 150));
+      }
+    }
+    return {
+      ok: true,
+      result: {
+        targetId: `ext:${clientId}:${tid}`,
+        tabId: tid,
+        windowId: wid,
+        browserContextId: wid > 0 ? `win:${wid}` : `ext:${clientId}`,
+        browser,
+        url: String((created && (created.pendingUrl || created.url)) || cmd.url),
+      },
+    };
+  }
+
+  if (type === 'FOCUS_TAB' || type === 'EXT_FOCUS_TAB') {
+    const tabId = parseExtTabId(cmd.tabId || cmd.targetId);
+    if (tabId <= 0 || !chrome.tabs) return { ok: false, error: 'Invalid tabId' };
+    const updated = await chrome.tabs.update(tabId, { active: true });
+    if (updated && typeof updated.windowId === 'number' && chrome.windows && typeof chrome.windows.update === 'function') {
+      try { await chrome.windows.update(updated.windowId, { focused: true }); } catch { /* ignore */ }
+    }
+    return { ok: true, result: { tabId, focused: true } };
+  }
+
+  if (type === 'EXT_CLOSE_TAB') {
+    const tabId = parseExtTabId(cmd.tabId || cmd.targetId);
+    if (tabId <= 0 || !chrome.tabs) return { ok: false, error: 'Invalid tabId' };
+    await chrome.tabs.remove(tabId);
+    return { ok: true, result: { tabId, closed: true } };
+  }
+
+  if (type === 'REINJECT') {
+    await reinjectSupportedTabs();
+    return { ok: true, result: { reinjected: true } };
+  }
+
+  if (type === 'EXT_LIST_TABS') {
+    if (!chrome.tabs || typeof chrome.tabs.query !== 'function') {
+      return { ok: false, error: 'chrome.tabs.query unavailable' };
+    }
+    const queryObj = cmd.supportedOnly ? { url: EXT_SUPPORTED_TAB_PATTERNS } : {};
+    const allTabs = await chrome.tabs.query(queryObj);
+    const tabs = (Array.isArray(allTabs) ? allTabs : [])
+      .filter(t => t && typeof t.id === 'number' && (t.url || t.pendingUrl))
+      .slice(0, 120)
+      .map(t => ({
+        targetId: `ext:${clientId}:${t.id}`,
+        tabId: t.id,
+        windowId: typeof t.windowId === 'number' ? t.windowId : 0,
+        browserContextId: typeof t.windowId === 'number' ? `win:${t.windowId}` : `ext:${clientId}`,
+        browser,
+        title: String(t.title || '').trim(),
+        url: String(t.url || t.pendingUrl || '').trim(),
+        active: Boolean(t.active),
+        incognito: Boolean(t.incognito),
+      }));
+    return { ok: true, result: { clientId, browser, tabs } };
+  }
+
+  if (type === 'EXT_PROBE_TAB') {
+    const tabId = parseExtTabId(cmd.tabId || cmd.targetId);
+    if (tabId <= 0) return { ok: false, error: 'Invalid tabId' };
+    const needles = Array.isArray(cmd.needles) ? cmd.needles.map(s => String(s || '').toLowerCase()).filter(Boolean) : [];
+    const data = await execTypedTabScript(tabId, (projNeedles) => {
+      const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+      let accountLabel = '';
+      const acctNodes = Array.from(document.querySelectorAll(
+        'a[aria-label*="Google" i], button[aria-label*="Google" i], button[aria-label*="Account" i], button[aria-label*="Compte" i], [data-testid="user-menu-button"]'
+      ));
+      for (const el of acctNodes) {
+        const lbl = norm(el.getAttribute('aria-label') || el.innerText);
+        if (/@/.test(lbl)) { accountLabel = lbl.slice(0, 120); break; }
+      }
+      const stopBtn = document.querySelector(
+        'button[aria-label*="Stop" i], button[aria-label*="Arr\u00EAter" i], button[aria-label*="Arreter" i], button[data-testid="stop-button"]'
+      );
+      const streaming = Boolean(stopBtn && stopBtn.offsetParent !== null);
+      let autoState = null;
+      try {
+        const raw = document.documentElement && document.documentElement.dataset && document.documentElement.dataset.reboundAcState;
+        if (raw) autoState = JSON.parse(raw);
+      } catch { /* ignore */ }
+      const bodySample = String((document.title || '') + ' ' + ((document.body && document.body.innerText) || '').slice(-4000)).toLowerCase();
+      const mentionsProject = Array.isArray(projNeedles) && projNeedles.some(n => n && bodySample.includes(n));
+      return {
+        title: String(document.title || ''),
+        url: String(location.href || ''),
+        accountLabel,
+        visible: document.visibilityState === 'visible',
+        hasFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : false,
+        streaming,
+        mentionsProject,
+        autoState,
+      };
+    }, [needles], 'ISOLATED');
+    return { ok: true, result: data || {} };
+  }
+
+  if (type === 'EXT_CONFIGURE_TAB') {
+    const tabId = parseExtTabId(cmd.tabId || cmd.targetId);
+    if (tabId <= 0) return { ok: false, error: 'Invalid tabId' };
+    const cfg = (cmd.config && typeof cmd.config === 'object') ? cmd.config : {};
+    const data = await execTypedTabScript(tabId, (payload) => {
+      try {
+        document.documentElement.dataset.reboundAcPendingConfig = JSON.stringify(payload || {});
+      } catch { /* ignore */ }
+      try {
+        document.dispatchEvent(new CustomEvent('rebound-autocontinue-configure', { detail: payload || {} }));
+      } catch { /* ignore */ }
+      let autoState = null;
+      try {
+        const raw = document.documentElement && document.documentElement.dataset && document.documentElement.dataset.reboundAcState;
+        if (raw) autoState = JSON.parse(raw);
+      } catch { /* ignore */ }
+      return { ok: true, autoState };
+    }, [cfg], 'ISOLATED');
+    return { ok: true, result: data || { ok: true } };
+  }
+
+  if (type === 'EXT_SEND_PROMPT') {
+    const tabId = parseExtTabId(cmd.tabId || cmd.targetId);
+    if (tabId <= 0) return { ok: false, error: 'Invalid tabId' };
+    const promptText = String(cmd.prompt || '');
+    if (!promptText.trim()) return { ok: false, error: 'Empty prompt' };
+    const data = await execTypedTabScript(tabId, async (text) => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const isVis = el => {
+        if (!el || !el.isConnected) return false;
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        return Boolean(r && r.width > 12 && r.height > 12);
+      };
+      const selectors = [
+        'div[contenteditable="true"][data-lexical-editor="true"]',
+        'div.ql-editor[contenteditable="true"]',
+        'div[contenteditable="true"][role="textbox"]',
+        'div[contenteditable="true"]',
+        'textarea#prompt-textarea',
+        'textarea[placeholder]',
+        'textarea',
+      ];
+      let comp = null;
+      for (let attempt = 0; attempt < 25 && !comp; attempt++) {
+        for (const sel of selectors) {
+          const hits = Array.from(document.querySelectorAll(sel)).filter(isVis);
+          if (hits.length) { comp = hits[hits.length - 1]; break; }
+        }
+        if (!comp) await wait(200);
+      }
+      if (!comp) return { ok: false, error: 'Composer not found on tab' };
+      comp.focus();
+      if (comp.tagName === 'TEXTAREA' || comp.tagName === 'INPUT') {
+        const proto = comp.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(comp, text); else comp.value = text;
+        comp.dispatchEvent(new Event('input', { bubbles: true }));
+        comp.dispatchEvent(new Event('change', { bubbles: true }));
+      } else {
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(comp);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        try { document.execCommand('selectAll', false); } catch { /* ignore */ }
+        try { document.execCommand('delete', false); } catch { /* ignore */ }
+        let pasted = false;
+        try {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', text);
+          const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+          comp.dispatchEvent(ev);
+          await wait(60);
+          if ((comp.innerText || comp.textContent || '').trim()) pasted = true;
+        } catch { /* ignore */ }
+        if (!pasted) {
+          try { document.execCommand('insertText', false, text); } catch { /* ignore */ }
+        }
+        if (!(comp.innerText || comp.textContent || '').trim()) {
+          comp.textContent = text;
+          comp.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+        }
+      }
+      await wait(160);
+      const sendSelectors = [
+        'button[data-testid="send-button"]',
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="Envoyer" i]',
+        'button.send-button',
+        'button[type="submit"]',
+      ];
+      let sent = false;
+      for (const sel of sendSelectors) {
+        const btn = Array.from(document.querySelectorAll(sel)).find(b => isVis(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true');
+        if (btn) {
+          btn.click();
+          sent = true;
+          break;
+        }
+      }
+      if (!sent) {
+        const form = comp.closest && comp.closest('form');
+        if (form && typeof form.requestSubmit === 'function') {
+          try { form.requestSubmit(); sent = true; } catch { /* ignore */ }
+        }
+      }
+      if (!sent) {
+        comp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        sent = true;
+      }
+      return { ok: true, submitted: sent };
+    }, [promptText], 'ISOLATED');
+    if (data && data.ok === false) return { ok: false, error: data.error || 'Send prompt failed' };
+    return { ok: true, result: data || { ok: true } };
+  }
+
+  if (type === 'EXT_READ_TAB') {
+    const tabId = parseExtTabId(cmd.tabId || cmd.targetId);
+    if (tabId <= 0) return { ok: false, error: 'Invalid tabId' };
+    const maxChars = Math.max(500, Math.min(64000, Number(cmd.maxChars || 16000) || 16000));
+    const data = await execTypedTabScript(tabId, (limit) => {
+      const stopBtn = document.querySelector(
+        'button[aria-label*="Stop" i], button[aria-label*="Arr\u00EAter" i], button[aria-label*="Arreter" i], button[data-testid="stop-button"]'
+      );
+      const streaming = Boolean(stopBtn && stopBtn.offsetParent !== null);
+      const turnSelectors = [
+        'model-response .markdown, model-response message-content, [data-message-author-role="assistant"]',
+        '.font-claude-response, [data-testid*="assistant" i]',
+        '.ds-markdown',
+        'ms-chat-turn[data-turn-role="Model"], .model-prompt-container',
+      ];
+      let turns = [];
+      for (const sel of turnSelectors) {
+        const hits = Array.from(document.querySelectorAll(sel)).filter(el => (el.innerText || '').trim().length > 0);
+        if (hits.length) { turns = hits; break; }
+      }
+      const lastEl = turns.length ? turns[turns.length - 1] : null;
+      const rawText = lastEl ? String(lastEl.innerText || '').trim() : String((document.body && document.body.innerText) || '').slice(-limit).trim();
+      let autoState = null;
+      try {
+        const raw = document.documentElement && document.documentElement.dataset && document.documentElement.dataset.reboundAcState;
+        if (raw) autoState = JSON.parse(raw);
+      } catch { /* ignore */ }
+      return {
+        title: String(document.title || ''),
+        url: String(location.href || ''),
+        streaming,
+        turnCount: turns.length,
+        lastResponse: rawText.slice(-limit),
+        autoState,
+      };
+    }, [maxChars], 'ISOLATED');
+    return { ok: true, result: data || {} };
+  }
+
+  if (type === 'EXT_UPLOAD_FILES') {
+    const tabId = parseExtTabId(cmd.tabId || cmd.targetId);
+    if (tabId <= 0) return { ok: false, error: 'Invalid tabId' };
+    const files = Array.isArray(cmd.files) ? cmd.files : [];
+    if (!files.length) return { ok: false, error: 'No files provided' };
+    const selector = String(cmd.selector || '').trim();
+    const data = await execTypedTabScript(tabId, (fileItems, explicitSel) => {
+      const b64ToBytes = b64 => {
+        const bin = atob(b64);
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+        return out;
+      };
+      const dt = new DataTransfer();
+      for (const item of fileItems) {
+        const bytes = b64ToBytes(item.dataBase64 || '');
+        const f = new File([bytes], item.filename || 'file.bin', { type: item.mimeType || 'application/octet-stream' });
+        dt.items.add(f);
+      }
+      let input = explicitSel ? document.querySelector(explicitSel) : null;
+      if (!input || input.tagName !== 'INPUT' || input.type !== 'file') {
+        const all = Array.from(document.querySelectorAll('input[type="file"]')).filter(
+          i => !i.hasAttribute('webkitdirectory') && !i.hasAttribute('capture')
+        );
+        input = all[0] || null;
+      }
+      if (input) {
+        input.files = dt.files;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ok: true, mode: 'extension_file_input', count: dt.files.length };
+      }
+      const dropTarget = document.querySelector('[contenteditable="true"], textarea, main, body') || document.body;
+      if (dropTarget) {
+        const dropEv = new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true });
+        dropTarget.dispatchEvent(dropEv);
+        return { ok: true, mode: 'extension_drop', count: dt.files.length };
+      }
+      return { ok: false, error: 'No <input type="file"> or drop target found on tab' };
+    }, [files, selector], 'ISOLATED');
+    if (!data || data.ok === false) return { ok: false, error: (data && data.error) || 'Extension file upload failed' };
+    return { ok: true, result: data };
+  }
+
+  return { ok: false, error: `Unknown extension bridge command: ${type}` };
+}
+
 async function executeExtensionCommands(commands) {
   if (!Array.isArray(commands) || !commands.length) return;
   for (const cmd of commands) {
     if (!cmd || typeof cmd !== 'object') continue;
     try {
-      if (cmd.type === 'OPEN_TAB' && cmd.url && chrome.tabs && typeof chrome.tabs.create === 'function') {
-        await chrome.tabs.create({ url: String(cmd.url), active: Boolean(cmd.active) });
-      } else if (cmd.type === 'FOCUS_TAB' && typeof cmd.tabId === 'number' && chrome.tabs && typeof chrome.tabs.update === 'function') {
-        await chrome.tabs.update(cmd.tabId, { active: true });
-      } else if (cmd.type === 'REINJECT') {
-        await reinjectSupportedTabs();
+      const outcome = await handleExtensionBridgeCommand(cmd);
+      if (cmd.id) {
+        await postLocalBridge('/api/ext/reply', {
+          id: String(cmd.id),
+          ok: Boolean(outcome && outcome.ok),
+          result: outcome && outcome.result !== undefined ? outcome.result : {},
+          error: (outcome && outcome.error) || '',
+        }, false);
       }
-    } catch { /* ignore individual command failure */ }
+    } catch (err) {
+      if (cmd.id) {
+        await postLocalBridge('/api/ext/reply', {
+          id: String(cmd.id),
+          ok: false,
+          error: sanitizeErr(err),
+        }, false).catch(() => {});
+      }
+    }
+  }
+}
+
+function scheduleEventStreamReconnect() {
+  if (extStreamReconnectTimer) return;
+  const delay = extStreamBackoffMs;
+  extStreamBackoffMs = Math.min(12000, Math.round(extStreamBackoffMs * 1.5));
+  extStreamReconnectTimer = setTimeout(() => {
+    extStreamReconnectTimer = null;
+    connectLocalEventStream().catch(() => {});
+  }, delay);
+}
+
+async function connectLocalEventStream() {
+  if (extStreamRunning) return;
+  const cfg = await readLocalBridgeConfig(false);
+  if (!cfg) {
+    scheduleEventStreamReconnect();
+    return;
+  }
+  extStreamRunning = true;
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  extStreamAbort = ctrl;
+  try {
+    const clientId = await getExtensionClientId();
+    const browser = detectExtensionBrowserName();
+    const version = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '';
+    const qs = new URLSearchParams({ clientId, browser, version }).toString();
+    const resp = await fetch(`http://127.0.0.1:${cfg.uiPort}/api/ext/events?${qs}`, {
+      method: 'GET',
+      headers: {
+        'Accept': 'text/event-stream',
+        'X-Ext-Token': cfg.extToken,
+      },
+      signal: ctrl ? ctrl.signal : undefined,
+    });
+    if (resp.status === 401) {
+      cachedLocalBridge = null;
+      throw new Error('Unauthorized extension stream token');
+    }
+    if (!resp.ok || !resp.body || typeof resp.body.getReader !== 'function') {
+      throw new Error(`Extension stream HTTP ${resp.status}`);
+    }
+    extStreamBackoffMs = 2000;
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || '';
+      for (const block of blocks) {
+        if (!block.trim() || block.trim().startsWith(':')) continue;
+        let evName = 'message';
+        const dataLines = [];
+        for (const line of block.split(/\r?\n/)) {
+          if (line.startsWith('event:')) evName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        if (!dataLines.length) continue;
+        let parsed = null;
+        try { parsed = JSON.parse(dataLines.join('\n')); } catch { continue; }
+        if (evName === 'ready') {
+          if (parsed && parsed.bridgeVersion) {
+            checkForExtensionUpdate(String(parsed.bridgeVersion)).catch(() => {});
+          }
+          runExtensionHeartbeat().catch(() => {});
+        } else if (evName === 'tick') {
+          broadcastExtensionTick(parsed && parsed.ts);
+        } else if (evName === 'cmd' && parsed) {
+          executeExtensionCommands([parsed]).catch(() => {});
+        }
+      }
+    }
+  } catch {
+    cachedLocalBridge = null;
+  } finally {
+    extStreamRunning = false;
+    if (extStreamAbort === ctrl) extStreamAbort = null;
+    scheduleEventStreamReconnect();
   }
 }
 
@@ -1270,6 +1749,7 @@ if (chrome.alarms && chrome.alarms.onAlarm) {
       checkForExtensionUpdate('').catch(() => {});
     } else if (alarm && alarm.name === EXT_HEARTBEAT_ALARM) {
       runExtensionHeartbeat().catch(() => {});
+      connectLocalEventStream().catch(() => {});
     }
   });
 }
@@ -1323,6 +1803,7 @@ ensureAutoUpdateAlarm();
 ensureAutoMultiDownloadsAllowed();
 checkForExtensionUpdate('').catch(() => {});
 runExtensionHeartbeat().catch(() => {});
+connectLocalEventStream().catch(() => {});
 
 let tabHeartbeatDebounce = null;
 function scheduleTabHeartbeat() {

@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.55.0';
+  const AUTOCONTINUE_VERSION = '3.56.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -4279,6 +4279,39 @@
           // ignore CDP insert error and verify final DOM value below
         }
       };
+      const insertTextLexicalSafe = async () => {
+        try {
+          if (typeof composer.focus === 'function') composer.focus();
+          const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+          if (sel && typeof document.createRange === 'function') {
+            const range = document.createRange();
+            range.selectNodeContents(composer);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          if (getEditableText(composer)) {
+            try { document.execCommand('selectAll', false); } catch { /* ignore */ }
+            try { document.execCommand('delete', false); } catch { /* ignore */ }
+            await bgSleep(45);
+          }
+          if (!getEditableText(composer) && typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
+            const dt = new DataTransfer();
+            dt.setData('text/plain', text);
+            composer.dispatchEvent(new ClipboardEvent('paste', {
+              clipboardData: dt,
+              bubbles: true,
+              cancelable: true,
+            }));
+            for (let w = 0; w < 6; w++) {
+              await bgSleep(30);
+              const cur = getEditableText(composer);
+              if (cur) textConfirmedInComposer = true;
+              if (normalizeForCompare(cur) === normalizeForCompare(text)) return true;
+            }
+          }
+        } catch { /* fallback below */ }
+        return normalizeForCompare(getEditableText(composer)) === normalizeForCompare(text);
+      };
       // If the composer already holds the exact target prompt, reuse it without clearing/reinserting
       // (avoids Lexical state-reconciliation duplicates when retrying submission).
       if (existingMatchesTarget) {
@@ -4290,6 +4323,15 @@
         await cdpInsertFresh();
         if (getEditableText(composer)) textConfirmedInComposer = true;
         if (!didSubmitTakeEffect() && !getEditableText(composer)) {
+          if (!setEditableValue(composer, text)) {
+            return { ok: false, reason: 'Failed to write prompt into composer' };
+          }
+          if (getEditableText(composer)) textConfirmedInComposer = true;
+        }
+      } else if (isReactLexicalComposer) {
+        // Extension-only mode (no CDP): use Lexical-native paste event first to avoid DOM/EditorState duplication.
+        const pastedOk = await insertTextLexicalSafe();
+        if (!pastedOk && !didSubmitTakeEffect() && !getEditableText(composer)) {
           if (!setEditableValue(composer, text)) {
             return { ok: false, reason: 'Failed to write prompt into composer' };
           }
@@ -10629,44 +10671,79 @@
     };
     document.addEventListener('rebound-autocontinue-takeover', onTakeover);
 
-    // Host-driven unthrottled CDP tick: keeps background tabs firing even when Chromium clamps page timers.
+    // Host-driven unthrottled tick (CDP or real-time Extension SSE port): keeps background tabs
+    // firing even when Chromium clamps page timers.
+    const runHostTick = () => {
+      if (docRoot && docRoot.dataset && docRoot.dataset.reboundAcOwner && docRoot.dataset.reboundAcOwner !== instanceId) {
+        unmountSelf();
+        return;
+      }
+      mountHost();
+      if (geminiAcct && (Date.now() - Number(state.geminiUsage.updatedAtMs || 0) >= 20000)) {
+        pollGeminiUsage(false).catch(() => {});
+      }
+      if (!state.enabled || state.inFlight) return;
+      const now = Date.now();
+      if (pendingAllowDueAt && now >= pendingAllowDueAt) {
+        if (allowTimer) {
+          clearTimeout(allowTimer);
+          allowTimer = null;
+        }
+        pendingAllowDueAt = 0;
+        clickAllowAfterSettle().catch(() => {});
+        return;
+      }
+      if (pendingSettleDueAt && now >= pendingSettleDueAt) {
+        if (settleTimer) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+        pendingSettleDueAt = 0;
+        actAfterSettle().catch(() => {});
+        return;
+      }
+      if (state.delayUntil > 0 && now >= state.delayUntil) {
+        evaluatePage().catch(() => {});
+        return;
+      }
+      evaluatePage().catch(() => {});
+    };
     const unsubCdpTick = typeof window.__reboundOnCdpTick === 'function'
-      ? window.__reboundOnCdpTick(() => {
-          if (docRoot && docRoot.dataset && docRoot.dataset.reboundAcOwner && docRoot.dataset.reboundAcOwner !== instanceId) {
-            unmountSelf();
-            return;
-          }
-          mountHost();
-          if (geminiAcct && (Date.now() - Number(state.geminiUsage.updatedAtMs || 0) >= 20000)) {
-            pollGeminiUsage(false).catch(() => {});
-          }
-          if (!state.enabled || state.inFlight) return;
-          const now = Date.now();
-          if (pendingAllowDueAt && now >= pendingAllowDueAt) {
-            if (allowTimer) {
-              clearTimeout(allowTimer);
-              allowTimer = null;
-            }
-            pendingAllowDueAt = 0;
-            clickAllowAfterSettle().catch(() => {});
-            return;
-          }
-          if (pendingSettleDueAt && now >= pendingSettleDueAt) {
-            if (settleTimer) {
-              clearTimeout(settleTimer);
-              settleTimer = null;
-            }
-            pendingSettleDueAt = 0;
-            actAfterSettle().catch(() => {});
-            return;
-          }
-          if (state.delayUntil > 0 && now >= state.delayUntil) {
-            evaluatePage().catch(() => {});
-            return;
-          }
-          evaluatePage().catch(() => {});
-        })
+      ? window.__reboundOnCdpTick(runHostTick)
       : () => {};
+
+    let extTickPort = null;
+    let extTickReconnectTimer = null;
+    let extTickStopped = false;
+    function connectExtTickPort() {
+      if (extTickStopped || typeof window.__reboundCdpSend === 'function') return;
+      if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.connect !== 'function') return;
+      try {
+        const port = chrome.runtime.connect({ name: 'rebound-tab-tick' });
+        extTickPort = port;
+        port.onMessage.addListener(msg => {
+          if (msg && msg.type === 'REBOUND_EXT_TICK') runHostTick();
+        });
+        port.onDisconnect.addListener(() => {
+          if (extTickPort === port) extTickPort = null;
+          if (!extTickStopped && !extTickReconnectTimer) {
+            extTickReconnectTimer = setTimeout(() => {
+              extTickReconnectTimer = null;
+              connectExtTickPort();
+            }, 5000);
+          }
+        });
+      } catch { /* ignore when extension context is invalidated */ }
+    }
+    connectExtTickPort();
+    const unsubExtTick = () => {
+      extTickStopped = true;
+      if (extTickReconnectTimer) { clearTimeout(extTickReconnectTimer); extTickReconnectTimer = null; }
+      if (extTickPort) {
+        try { extTickPort.disconnect(); } catch { /* ignore */ }
+        extTickPort = null;
+      }
+    };
 
     // Lightweight host re-mount guard & background folder-icon sync (zero DOM polling when disabled)
     let gtTickCount = 0;
@@ -10697,6 +10774,7 @@
 
     function unmountSelf() {
       unsubCdpTick();
+      unsubExtTick();
       clearTimers();
       disconnectObserver();
       clearInterval(hostGuardTimer);

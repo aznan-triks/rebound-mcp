@@ -5,7 +5,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
 use crate::aistudio::normalize_browser_family;
-use crate::aistudio::ws::CdpSessionClient as CdpClient;
+use crate::aistudio::ws::{
+    base64_encode, probe_ui_ext_clients, send_ui_ext_command, CdpSessionClient as CdpClient,
+};
 use crate::aistudio::{discover_cdp_endpoints, probe_http_cdp_port, CdpEndpoint};
 use crate::config::RulesConfig;
 use crate::security::resolve_browser_upload_paths;
@@ -962,6 +964,325 @@ async fn close_all_upload_browsers(mut browsers: Vec<ConnectedUploadBrowser>) {
     }
 }
 
+fn mime_for_upload_path(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+fn ext_client_id_from_target(target_id: &str) -> Option<String> {
+    let rest = target_id.strip_prefix("ext:")?;
+    let (cid, _) = rest.split_once(':')?;
+    if cid.is_empty() { None } else { Some(cid.to_string()) }
+}
+
+async fn try_execute_browser_upload_via_extension(
+    opts: &BrowserUploadOptions,
+    resolved: &[(String, String)],
+    remaining: Duration,
+) -> Option<Result<String>> {
+    // Explicit CDP port or dynamic file-chooser trigger clicks stay on CDP when needed.
+    if opts.cdp_port.is_some() || opts.trigger_selector.is_some() || opts.trigger_text.is_some() {
+        return None;
+    }
+    let explicit_ext_tid = opts
+        .target_id
+        .as_deref()
+        .is_some_and(|t| t.starts_with("ext:"));
+    if opts.target_id.is_some() && !explicit_ext_tid {
+        return None;
+    }
+    let live_clients = probe_ui_ext_clients().await?;
+    let target_cid_filter = opts
+        .target_id
+        .as_deref()
+        .and_then(ext_client_id_from_target);
+    let step_timeout = remaining.min(Duration::from_secs(5)).max(Duration::from_secs(1));
+
+    let mut matched_clients: Vec<(String, String)> = Vec::new();
+    for c in &live_clients {
+        let cid = c.get("clientId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let browser = c.get("browser").and_then(|v| v.as_str()).unwrap_or("Chrome").to_string();
+        if cid.is_empty() {
+            continue;
+        }
+        if let Some(ref want_cid) = target_cid_filter {
+            if cid != *want_cid {
+                continue;
+            }
+        }
+        if let Some(ref bf) = opts.browser {
+            if !browser_matches_filter(&browser, bf) {
+                continue;
+            }
+        }
+        matched_clients.push((cid, browser));
+    }
+    if matched_clients.is_empty() {
+        return if explicit_ext_tid {
+            Some(Err(anyhow!("Target extension client is no longer connected.")))
+        } else {
+            None
+        };
+    }
+
+    let mut flat_tabs: Vec<CdpTabInfo> = Vec::new();
+    let mut tab_client: Vec<String> = Vec::new();
+    let mut scanned: Vec<Value> = Vec::new();
+    for (cid, browser) in &matched_clients {
+        let list_res = match send_ui_ext_command(
+            Some(cid),
+            json!({ "type": "EXT_LIST_TABS", "supportedOnly": false }),
+            step_timeout,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let tabs_arr = list_res
+            .get("tabs")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        scanned.push(json!({
+            "browser": browser,
+            "clientId": cid,
+            "transport": "extension",
+            "pageCount": tabs_arr.len(),
+        }));
+        for t in tabs_arr {
+            let tid = t.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if tid.is_empty() || url.is_empty() {
+                continue;
+            }
+            let account_prefix = extract_url_account_prefix(&url);
+            flat_tabs.push(CdpTabInfo {
+                target_id: tid,
+                browser_context_id: t
+                    .get("browserContextId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                browser: t
+                    .get("browser")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(browser.as_str())
+                    .to_string(),
+                cdp_port: 0,
+                title: t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                url,
+                account_prefix,
+                account_label: String::new(),
+                visible: None,
+                has_focus: t.get("active").and_then(|v| v.as_bool()),
+            });
+            tab_client.push(cid.clone());
+        }
+    }
+    if scanned.is_empty() {
+        return None;
+    }
+
+    if opts.action == "list_tabs" {
+        let matched_indices: Vec<usize> = flat_tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                if opts.target_id.is_none()
+                    && opts.url_contains.is_none()
+                    && opts.title.is_none()
+                    && is_internal_browser_url(&t.url)
+                {
+                    return false;
+                }
+                if let Some(ref tid) = opts.target_id {
+                    if t.target_id != *tid {
+                        return false;
+                    }
+                }
+                if let Some(ref b) = opts.browser {
+                    if !browser_matches_filter(&t.browser, b) {
+                        return false;
+                    }
+                }
+                if let Some(ref ctx) = opts.browser_context_id {
+                    if t.browser_context_id != *ctx {
+                        return false;
+                    }
+                }
+                if let Some(ref acct) = opts.account_prefix {
+                    if !account_prefix_matches(&t.url, &t.account_prefix, acct) {
+                        return false;
+                    }
+                }
+                if let Some(ref uq) = opts.url_contains {
+                    if !t.url.to_ascii_lowercase().contains(&uq.to_ascii_lowercase()) {
+                        return false;
+                    }
+                }
+                if let Some(ref tq) = opts.title {
+                    if !t.title.to_ascii_lowercase().contains(&tq.to_ascii_lowercase()) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        for &idx in matched_indices.iter().take(12) {
+            let cid = &tab_client[idx];
+            let tid = flat_tabs[idx].target_id.clone();
+            if let Ok(info) = send_ui_ext_command(
+                Some(cid),
+                json!({ "type": "EXT_PROBE_TAB", "targetId": tid, "needles": [] }),
+                step_timeout.min(Duration::from_millis(1500)),
+            )
+            .await
+            {
+                if let Some(lbl) = info.get("accountLabel").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    flat_tabs[idx].account_label = lbl.to_string();
+                }
+                if let Some(v) = info.get("visible").and_then(|v| v.as_bool()) {
+                    flat_tabs[idx].visible = Some(v);
+                }
+                if let Some(f) = info.get("hasFocus").and_then(|v| v.as_bool()) {
+                    flat_tabs[idx].has_focus = Some(f);
+                }
+            }
+        }
+
+        let tabs_json: Vec<Value> = matched_indices
+            .iter()
+            .map(|&idx| {
+                let t = &flat_tabs[idx];
+                json!({
+                    "targetId": t.target_id,
+                    "browser": t.browser,
+                    "cdpPort": 0,
+                    "transport": "extension",
+                    "browserContextId": t.browser_context_id,
+                    "accountPrefix": t.account_prefix,
+                    "accountLabel": t.account_label,
+                    "visible": t.visible,
+                    "hasFocus": t.has_focus,
+                    "title": t.title,
+                    "url": t.url,
+                })
+            })
+            .collect();
+        return Some(Ok(serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "action": "list_tabs",
+            "transport": "extension",
+            "browsersScanned": scanned,
+            "count": tabs_json.len(),
+            "tabs": tabs_json,
+            "hint": "Pass the exact target_id when calling browser_upload (real-time browser extension transport — zero CDP, zero approval modal)."
+        })).unwrap_or_default()));
+    }
+
+    // Upload mode: enforce 16 MB per-file cap for JSON payload (fallback to CDP for huge media).
+    const MAX_EXT_UPLOAD_BYTES: u64 = 16 * 1024 * 1024;
+    let mut payload_files: Vec<Value> = Vec::with_capacity(resolved.len());
+    let mut rel_paths: Vec<String> = Vec::with_capacity(resolved.len());
+    for (rel, abs) in resolved {
+        let Ok(meta) = std::fs::metadata(abs) else {
+            return Some(Err(anyhow!("File not found for upload: {rel}")));
+        };
+        if meta.len() > MAX_EXT_UPLOAD_BYTES {
+            return if explicit_ext_tid {
+                Some(Err(anyhow!("File '{rel}' exceeds 16 MB limit for extension upload.")))
+            } else {
+                None
+            };
+        }
+        let Ok(bytes) = std::fs::read(abs) else {
+            return Some(Err(anyhow!("Failed to read file for upload: {rel}")));
+        };
+        let fname = Path::new(rel)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file.bin")
+            .to_string();
+        payload_files.push(json!({
+            "filename": fname,
+            "mimeType": mime_for_upload_path(rel),
+            "dataBase64": base64_encode(&bytes),
+        }));
+        rel_paths.push(rel.clone());
+    }
+
+    let picked_tab = match select_matching_tab_strict(&flat_tabs, opts) {
+        Ok(t) => t.clone(),
+        Err(e) => return Some(Err(e)),
+    };
+    let Some(picked_idx) = flat_tabs.iter().position(|t| t.target_id == picked_tab.target_id) else {
+        return Some(Err(anyhow!("Matched extension tab disappeared before upload")));
+    };
+    let cid = &tab_client[picked_idx];
+    let upload_res = send_ui_ext_command(
+        Some(cid),
+        json!({
+            "type": "EXT_UPLOAD_FILES",
+            "targetId": picked_tab.target_id,
+            "selector": opts.selector.as_deref().unwrap_or(""),
+            "files": payload_files,
+        }),
+        remaining.min(Duration::from_secs(15)).max(Duration::from_secs(2)),
+    )
+    .await;
+    match upload_res {
+        Ok(val) => {
+            let mode = val
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("extension_file_input");
+            Some(Ok(format!(
+                "Uploaded {} file(s) in background via browser extension ({mode}, browser {}, target_id={}, browser_context_id={}) — zero CDP, zero approval modal, user mouse & focus untouched.\nTab: \"{}\" ({})\nFiles: {}",
+                rel_paths.len(),
+                picked_tab.browser,
+                picked_tab.target_id,
+                picked_tab.browser_context_id,
+                picked_tab.title,
+                picked_tab.url,
+                rel_paths.join(", ")
+            )))
+        }
+        Err(e) => {
+            if explicit_ext_tid {
+                Some(Err(e))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 pub async fn execute_browser_upload(
     args: &Value,
     project_root: &Path,
@@ -977,6 +1298,11 @@ pub async fn execute_browser_upload(
     } else {
         Vec::new()
     };
+
+    // Extension-first real-time transport (zero DevToolsActivePort, zero approval prompts).
+    if let Some(ext_outcome) = try_execute_browser_upload_via_extension(&opts, &resolved, remaining).await {
+        return ext_outcome;
+    }
 
     let step_timeout = remaining.min(Duration::from_secs(4)).max(Duration::from_secs(1));
     let mut endpoints = resolve_cdp_endpoints(opts.cdp_port).await?;
