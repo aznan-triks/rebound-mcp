@@ -824,8 +824,14 @@
     // 2. Assistant turns: render native DOM tool cards for <rebound_call> blocks
     if (P && typeof P.extractToolCalls === 'function') {
       const modelTurns = typeof adapter.findModelTurns === 'function' ? adapter.findModelTurns(rootDoc) : [];
+      const isStreamingNow = typeof adapter.isGenerating === 'function' && adapter.isGenerating(rootDoc);
+      const getTurnKey = (ctx && typeof ctx.getTurnKey === 'function')
+        ? ctx.getTurnKey
+        : ((el, i, text) => `${i}:${fnv1aHex(text)}`);
       modelTurns.forEach((mEl, idx) => {
         if (!mEl || !mEl.isConnected) return;
+        // Never freeze dataset.reboundRawText or hide raw source nodes on the actively streaming last turn.
+        if (isStreamingNow && idx === modelTurns.length - 1) return;
         const raw = (mEl.dataset && mEl.dataset.reboundRawText)
           || (typeof adapter.extractTurnText === 'function' ? adapter.extractTurnText(mEl) : String(mEl.textContent || ''));
         if (!raw || !raw.includes('<rebound_call')) return;
@@ -834,7 +840,7 @@
         if (mEl.dataset && !mEl.dataset.reboundRawText) {
           mEl.dataset.reboundRawText = raw;
         }
-        const turnKey = `${idx}:${fnv1aHex(raw)}`;
+        const turnKey = getTurnKey(mEl, idx, raw);
         const isPending = Boolean(pendingInfo && pendingInfo.turnKey === turnKey);
         const stInfo = callStatuses.get(turnKey) || null;
         const statusSig = `${turnKey}|${isPending ? 'pending' : (stInfo ? stInfo.status : 'detected')}|${stInfo && stInfo.ms ? stInfo.ms : 0}|${calls.length}`;

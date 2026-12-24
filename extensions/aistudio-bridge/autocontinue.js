@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.58.0';
+  const AUTOCONTINUE_VERSION = '3.58.1';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -316,7 +316,7 @@
     promptPreset: 'general', // 'general' (neutral default) | 'dev' (tests/verification/commit)
     maxConsecutive: 8,
     maxRetries: 2,
-    maxAutoAllows: 40,
+    maxAutoAllows: 120,
     settleMs: 900,
     allowSettleMs: 380,
     cooldownMs: 1600,
@@ -341,6 +341,23 @@
       h = Math.imul(h, 0x01000193) >>> 0;
     }
     return h.toString(16).padStart(8, '0');
+  }
+
+  function createTurnKeyResolver() {
+    const nodeUids = new WeakMap();
+    let nextUid = 1;
+    return function resolveTurnKey(turnEl, idx, cleanText) {
+      const hash = fnv1aHex(cleanText);
+      if (turnEl && typeof turnEl === 'object') {
+        let uid = nodeUids.get(turnEl);
+        if (!uid) {
+          uid = nextUid++;
+          nodeUids.set(turnEl, uid);
+        }
+        return `el:${uid}:${hash}`;
+      }
+      return `${idx}:${hash}`;
+    };
   }
 
   function normalizeForCompare(text) {
@@ -470,12 +487,21 @@
       if (/^\/(?:u\/\d+\/)?app$/i.test(p1) && /^\/(?:u\/\d+\/)?app\/[^/]+$/i.test(p2)) {
         return true;
       }
+      if ((!p1 || p1 === '/') && /^\/(?:u\/\d+\/)?app(?:\/[^/]+)?$/i.test(p2)) {
+        return true;
+      }
+      if (/^\/u\/\d+$/i.test(p1) && p2.toLowerCase().startsWith(`${p1.toLowerCase()}/app`)) {
+        return true;
+      }
       const gemNew = p1.match(/^(\/(?:u\/\d+\/)?gem\/[^/]+)$/i);
       if (gemNew && p2.toLowerCase().startsWith(`${gemNew[1].toLowerCase()}/`)) {
         const rest = p2.slice(gemNew[1].length + 1);
         return Boolean(rest && !rest.includes('/'));
       }
-      if (/^\/new$/i.test(p1) && /^\/(?:chat|c|s)\/[^/]+$/i.test(p2)) {
+      if (/^\/(?:new|projects?\/[^/]+)$/i.test(p1) && /^\/(?:chat|c|s)\/[^/]+$/i.test(p2)) {
+        return true;
+      }
+      if (/^\/a\/chat(?:\/s\/new)?$/i.test(p1) && /^\/a\/chat\/s\/[^/]+$/i.test(p2)) {
         return true;
       }
       if ((!p1 || p1 === '/') && /^\/(?:c|chat|s|a\/chat\/s)\/[^/]+$/i.test(p2)) {
@@ -5085,6 +5111,7 @@
     },
     async submitPrompt(doc, text, opts) {
       const root = doc || document;
+      if (this.isGenerating(root)) return { ok: false, reason: 'Model is currently generating' };
       const composer = this.findComposer(root);
       if (!composer) return { ok: false, reason: 'Claude composer not found' };
       const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
@@ -5099,6 +5126,15 @@
       if (existing && (!allowNonEmpty || (allowStaleOnly && !isStaleAutoContinueText(existing, text, lastSubmittedPrompt, extraStaleList)))) {
         return { ok: false, hasUserDraft: true, reason: allowStaleOnly ? 'User draft present in composer' : 'Composer already has unsent text' };
       }
+      const initialUserCount = typeof this.findUserTurns === 'function' ? this.findUserTurns(root).length : 0;
+      const initialModelCount = typeof this.findModelTurns === 'function' ? this.findModelTurns(root).length : 0;
+      const didSubmitTakeEffect = () => {
+        if (this.isGenerating(root)) return true;
+        if (!getEditableText(composer)) return true;
+        if (typeof this.findUserTurns === 'function' && this.findUserTurns(root).length > initialUserCount) return true;
+        if (typeof this.findModelTurns === 'function' && this.findModelTurns(root).length > initialModelCount) return true;
+        return false;
+      };
       if (typeof composer.focus === 'function') composer.focus();
       if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
         composer.value = text;
@@ -5115,13 +5151,33 @@
       const sendBtn = this.findSendButton(root);
       if (sendBtn) {
         sendBtn.click();
-        return { ok: true };
+        const clickEnd = Date.now() + 450;
+        while (Date.now() < clickEnd) {
+          await bgSleep(45);
+          if (didSubmitTakeEffect()) return { ok: true };
+        }
       }
       if (typeof KeyboardEvent === 'function') {
-        composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-        return { ok: true };
+        if (typeof composer.focus === 'function') composer.focus();
+        composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        const enterEnd = Date.now() + 350;
+        while (Date.now() < enterEnd) {
+          await bgSleep(45);
+          if (didSubmitTakeEffect()) return { ok: true };
+        }
       }
-      return { ok: false, reason: 'Send button not found' };
+      if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+        if (typeof composer.focus === 'function') composer.focus();
+        await window.__reboundCdpSend({ type: 'CDP_DISPATCH_ENTER', ctrlKey: false }).catch(() => {});
+        const cdpEnd = Date.now() + 500;
+        while (Date.now() < cdpEnd) {
+          await bgSleep(45);
+          if (didSubmitTakeEffect()) return { ok: true };
+        }
+      }
+      return sendBtn
+        ? { ok: false, reason: 'Send click and Enter did not submit prompt' }
+        : { ok: false, reason: 'Send button not found' };
     },
   });
 
@@ -5201,6 +5257,30 @@
         const lbl = cleanButtonLabel(btn);
         if (/^(?:stop|stop generating|arr\u00eater|arr\u00eater la g\u00e9n\u00e9ration|\u505c\u6b62|\u505c\u6b62\u751f\u6210)$/i.test(lbl)) {
           return btn;
+        }
+      }
+      // DeepSeek icon-only Stop square inside composer zone (visible while DeepThink / streaming is active).
+      const zone = typeof this.findComposerZone === 'function' ? this.findComposerZone(root) : null;
+      if (zone && typeof zone.querySelectorAll === 'function') {
+        for (const btn of zone.querySelectorAll('button, [role="button"]')) {
+          if (!btn || (btn.closest && btn.closest('#rebound-autocontinue-host, .ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"]'))) continue;
+          if (btn.disabled || (btn.getAttribute && btn.getAttribute('aria-disabled') === 'true') || !isVisible(btn)) continue;
+          if (btn.getAttribute && btn.getAttribute('aria-pressed') !== null) continue;
+          const lbl = `${cleanButtonLabel(btn)} ${(btn.getAttribute && btn.getAttribute('aria-label')) || ''} ${(btn.getAttribute && btn.getAttribute('title')) || ''}`.trim();
+          if (isNonGenerationStopLabel(lbl)) continue;
+          if (/\b(?:send|envoyer|submit|deepthink|r1|search|recherch|attach|upload|joindre|mic|voice|voix)\b/i.test(lbl)) continue;
+          const svgs = typeof btn.querySelectorAll === 'function' ? btn.querySelectorAll('svg') : [];
+          for (const svg of svgs) {
+            if (typeof svg.querySelector === 'function' && svg.querySelector('path, polygon')) continue;
+            const rects = typeof svg.querySelectorAll === 'function'
+              ? [...svg.querySelectorAll('rect')].filter(r => {
+                  if (r.closest && r.closest('defs, clipPath, mask')) return false;
+                  const fill = String((r.getAttribute && r.getAttribute('fill')) || '').trim().toLowerCase();
+                  return fill !== 'none' && fill !== 'transparent';
+                })
+              : [];
+            if (rects.length === 1) return btn;
+          }
         }
       }
       return null;
@@ -5440,6 +5520,7 @@
     },
     async submitPrompt(doc, text, opts) {
       const root = doc || document;
+      if (this.isGenerating(root)) return { ok: false, reason: 'Model is currently generating' };
       const composer = this.findComposer(root);
       if (!composer) return { ok: false, reason: 'DeepSeek composer not found' };
       const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
@@ -5454,6 +5535,15 @@
       if (existing && (!allowNonEmpty || (allowStaleOnly && !isStaleAutoContinueText(existing, text, lastSubmittedPrompt, extraStaleList)))) {
         return { ok: false, hasUserDraft: true, reason: allowStaleOnly ? 'User draft present in composer' : 'Composer already has unsent text' };
       }
+      const initialUserCount = typeof this.findUserTurns === 'function' ? this.findUserTurns(root).length : 0;
+      const initialModelCount = typeof this.findModelTurns === 'function' ? this.findModelTurns(root).length : 0;
+      const didSubmitTakeEffect = () => {
+        if (this.isGenerating(root)) return true;
+        if (!getEditableText(composer)) return true;
+        if (typeof this.findUserTurns === 'function' && this.findUserTurns(root).length > initialUserCount) return true;
+        if (typeof this.findModelTurns === 'function' && this.findModelTurns(root).length > initialModelCount) return true;
+        return false;
+      };
       if (typeof composer.focus === 'function') composer.focus();
       if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
         let applied = false;
@@ -5482,13 +5572,33 @@
       const sendBtn = this.findSendButton(root);
       if (sendBtn) {
         sendBtn.click();
-        return { ok: true };
+        const clickEnd = Date.now() + 450;
+        while (Date.now() < clickEnd) {
+          await bgSleep(45);
+          if (didSubmitTakeEffect()) return { ok: true };
+        }
       }
       if (typeof KeyboardEvent === 'function') {
-        composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-        return { ok: true };
+        if (typeof composer.focus === 'function') composer.focus();
+        composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        const enterEnd = Date.now() + 350;
+        while (Date.now() < enterEnd) {
+          await bgSleep(45);
+          if (didSubmitTakeEffect()) return { ok: true };
+        }
       }
-      return { ok: false, reason: 'Send button not found' };
+      if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+        if (typeof composer.focus === 'function') composer.focus();
+        await window.__reboundCdpSend({ type: 'CDP_DISPATCH_ENTER', ctrlKey: false }).catch(() => {});
+        const cdpEnd = Date.now() + 500;
+        while (Date.now() < cdpEnd) {
+          await bgSleep(45);
+          if (didSubmitTakeEffect()) return { ok: true };
+        }
+      }
+      return sendBtn
+        ? { ok: false, reason: 'Send click and Enter did not submit prompt' }
+        : { ok: false, reason: 'Send button not found' };
     },
   });
 
@@ -5802,6 +5912,7 @@
     },
     async submitPrompt(doc, text, opts) {
       const root = doc || document;
+      if (this.isGenerating(root)) return { ok: false, reason: 'Model is currently generating' };
       const composer = this.findComposer(root);
       if (!composer) return { ok: false, reason: 'Qwen composer not found' };
       const allowNonEmpty = Boolean(opts && opts.allowNonEmpty);
@@ -5816,6 +5927,15 @@
       if (existing && (!allowNonEmpty || (allowStaleOnly && !isStaleAutoContinueText(existing, text, lastSubmittedPrompt, extraStaleList)))) {
         return { ok: false, hasUserDraft: true, reason: allowStaleOnly ? 'User draft present in composer' : 'Composer already has unsent text' };
       }
+      const initialUserCount = typeof this.findUserTurns === 'function' ? this.findUserTurns(root).length : 0;
+      const initialModelCount = typeof this.findModelTurns === 'function' ? this.findModelTurns(root).length : 0;
+      const didSubmitTakeEffect = () => {
+        if (this.isGenerating(root)) return true;
+        if (!getEditableText(composer)) return true;
+        if (typeof this.findUserTurns === 'function' && this.findUserTurns(root).length > initialUserCount) return true;
+        if (typeof this.findModelTurns === 'function' && this.findModelTurns(root).length > initialModelCount) return true;
+        return false;
+      };
       if (typeof composer.focus === 'function') composer.focus();
       if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
         let applied = false;
@@ -5844,13 +5964,33 @@
       const sendBtn = this.findSendButton(root);
       if (sendBtn) {
         sendBtn.click();
-        return { ok: true };
+        const clickEnd = Date.now() + 450;
+        while (Date.now() < clickEnd) {
+          await bgSleep(45);
+          if (didSubmitTakeEffect()) return { ok: true };
+        }
       }
       if (typeof KeyboardEvent === 'function') {
-        composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-        return { ok: true };
+        if (typeof composer.focus === 'function') composer.focus();
+        composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        const enterEnd = Date.now() + 350;
+        while (Date.now() < enterEnd) {
+          await bgSleep(45);
+          if (didSubmitTakeEffect()) return { ok: true };
+        }
       }
-      return { ok: false, reason: 'Send button not found' };
+      if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+        if (typeof composer.focus === 'function') composer.focus();
+        await window.__reboundCdpSend({ type: 'CDP_DISPATCH_ENTER', ctrlKey: false }).catch(() => {});
+        const cdpEnd = Date.now() + 500;
+        while (Date.now() < cdpEnd) {
+          await bgSleep(45);
+          if (didSubmitTakeEffect()) return { ok: true };
+        }
+      }
+      return sendBtn
+        ? { ok: false, reason: 'Send click and Enter did not submit prompt' }
+        : { ok: false, reason: 'Send button not found' };
     },
   });
 
@@ -6509,6 +6649,7 @@
     const seenToolTurnKeys = new Set();
     const notifiedAskTurnKeys = new Set();
     const clickedContinueButtons = new WeakMap();
+    const makeTurnKey = createTurnKeyResolver();
     const CA = (typeof window !== 'undefined' && window.ReboundChatAgent) ? window.ReboundChatAgent : null;
 
     let highlightedSafeBtn = null;
@@ -6861,6 +7002,7 @@
             onApprove: approvePendingToolCalls,
             onReject: rejectPendingToolCalls,
             confirmDestructive: state.confirmDestructive !== false,
+            getTurnKey: makeTurnKey,
           });
         }
         if (typeof CA.estimateConversationContext === 'function') {
@@ -7231,12 +7373,13 @@
         state.consecutiveSubmitFails = 0;
         state.lastSubmittedPrompt = formatted;
         state.consecutiveCount += 1;
+        state.allowCount = 0;
         state.lastActionAt = Date.now();
         // Executing real MCP tools changes external state; reset text stagnation history so repeated
         // verification/status tool calls never falsely trigger identical_response.
         state.previousTexts = [];
-        lastActedTurnEl = lastTurn;
-        lastActedTurnCount = adapter.findModelTurns(document).length;
+        const cleanActedTool = lastTurn ? adapter.extractTurnText(lastTurn) : '';
+        markTurnActed(lastTurn, adapter.findModelTurns(document).length, cleanActedTool);
         recordHourlyAction();
         state.status = 'awaiting_response';
         state.statusReason = `Returned ${calls.length} tool result(s) (${elapsedMs}ms)`;
@@ -7294,6 +7437,24 @@
     let lastProcessedRaw = '';
     let lastActedTurnEl = null;
     let lastActedTurnCount = 0;
+    let lastActedTurnHash = '';
+    function markTurnActed(turnEl, turnCount, cleanText) {
+      lastActedTurnEl = turnEl || null;
+      lastActedTurnCount = Number(turnCount || 0);
+      lastActedTurnHash = cleanText ? fnv1aHex(cleanText) : '';
+    }
+    function clearActedTurn() {
+      lastActedTurnEl = null;
+      lastActedTurnCount = 0;
+      lastActedTurnHash = '';
+    }
+    function isSameActedTurn(lastTurn, turnCount, cleanText) {
+      if (!lastActedTurnEl || !lastTurn || lastTurn !== lastActedTurnEl) return false;
+      if (Number(turnCount || 0) > lastActedTurnCount) return false;
+      const curHash = cleanText ? fnv1aHex(cleanText) : '';
+      if (lastActedTurnHash && curHash && curHash !== lastActedTurnHash) return false;
+      return true;
+    }
     let pendingSettleSig = '';
     let pendingSettleDueAt = 0;
     let pendingAllowDueAt = 0;
@@ -7348,12 +7509,11 @@
       seenTurnKeys.clear();
       lastProcessedEl = null;
       lastProcessedRaw = '';
-      lastActedTurnEl = null;
-      lastActedTurnCount = 0;
+      clearActedTurn();
       const turns = adapter.findModelTurns(document);
       turns.forEach((el, idx) => {
         const txt = adapter.extractTurnText(el);
-        if (txt) seenTurnKeys.add(`${idx}:${fnv1aHex(txt)}`);
+        if (txt) seenTurnKeys.add(makeTurnKey(el, idx, txt));
       });
     }
 
@@ -7364,8 +7524,7 @@
       state.mcpBusySince = 0;
       state.status = 'stopped';
       state.statusReason = reason || 'Stopped by user';
-      lastActedTurnEl = null;
-      lastActedTurnCount = 0;
+      clearActedTurn();
       clearSafePending();
       clearTimers();
       disconnectObserver();
@@ -7728,6 +7887,7 @@
         state.sessionActivitySinceMs = Date.now();
         waitedTurnKey = '';
         clearDelayState();
+        clearActedTurn();
         state.previousTexts = [];
         state.status = 'awaiting_response';
         const mergeNote = didMergeContinuation ? ' + Auto continuation' : '';
@@ -7788,8 +7948,7 @@
         state.statusReason = 'Watching for turn end';
         lastProcessedEl = null;
         lastProcessedRaw = '';
-        lastActedTurnEl = null;
-        lastActedTurnCount = 0;
+        clearActedTurn();
         const draftInit = inspectLiveDraft(false);
         state.composerDraftArmed = Boolean(draftInit.hasDraft);
         state.lastDraftInfo = draftInit.hasDraft ? draftInit : null;
@@ -7798,7 +7957,7 @@
         if (turnsNow.length) {
           const li = turnsNow.length - 1;
           const lt = adapter.extractTurnText(turnsNow[li]);
-          if (lt) seenTurnKeys.delete(`${li}:${fnv1aHex(lt)}`);
+          if (lt) seenTurnKeys.delete(makeTurnKey(turnsNow[li], li, lt));
         }
         connectObserver();
         addLog('info', `Enabled on ${adapter.label} (max ${state.maxConsecutive})`, true);
@@ -7892,8 +8051,15 @@
       const generating = adapter.isGenerating(document);
       if (generating) {
         if (state.safePending) clearSafePending({ markSeen: state.safePending.buttonKind !== 'allow' });
-        lastActedTurnEl = null;
-        lastActedTurnCount = 0;
+        // Keep lastActedTurnEl intact across brief isGenerating() flickers until a genuinely new model turn mounts
+        // (prevents false Auto-stopped: identical_response when streaming pauses/flickers before the new turn appears).
+        if (lastActedTurnEl) {
+          const genTurns = adapter.findModelTurns(document);
+          const genLast = genTurns.length ? genTurns[genTurns.length - 1] : null;
+          if (!genLast || genLast !== lastActedTurnEl || genTurns.length > lastActedTurnCount) {
+            clearActedTurn();
+          }
+        }
         pendingSettleDueAt = 0;
         state.mcpBusySince = 0;
         state.idleDraftSince = 0;
@@ -8132,26 +8298,28 @@
         collectPendingAttachments(state.groundTruth, consumedAttachmentIds).ids.length > 0
       );
 
-      if (lastActedTurnEl && (!lastTurn || lastTurn !== lastActedTurnEl || turns.length > lastActedTurnCount)) {
-        lastActedTurnEl = null;
-        lastActedTurnCount = 0;
-      }
-      if (
-        lastTurn &&
-        lastTurn === lastActedTurnEl &&
-        turns.length <= lastActedTurnCount &&
-        !continueBtn &&
-        !confirmBtn &&
-        !retryBtn &&
-        !errorText &&
-        !hasArmedDraft &&
-        !hasQueuedAttach
-      ) {
-        const cleanActed = adapter.extractTurnText(lastTurn);
-        if (cleanActed) seenTurnKeys.add(`${lastIdx}:${fnv1aHex(cleanActed)}`);
-        lastProcessedEl = lastTurn;
-        lastProcessedRaw = rawText;
-        return;
+      if (lastActedTurnEl) {
+        const cleanForActed = lastTurn === lastActedTurnEl ? adapter.extractTurnText(lastTurn) : '';
+        if (!isSameActedTurn(lastTurn, turns.length, cleanForActed)) {
+          clearActedTurn();
+        } else if (
+          !continueBtn &&
+          !confirmBtn &&
+          !retryBtn &&
+          !errorText &&
+          !hasArmedDraft &&
+          !hasQueuedAttach
+        ) {
+          if (cleanForActed) seenTurnKeys.add(makeTurnKey(lastTurn, lastIdx, cleanForActed));
+          lastProcessedEl = lastTurn;
+          lastProcessedRaw = rawText;
+          if (state.status === 'generating' || state.status === 'waiting') {
+            state.status = 'awaiting_response';
+            state.statusReason = 'Waiting for model response...';
+            render();
+          }
+          return;
+        }
       }
 
       // O(1) idle skip when nothing changed and no continue/confirm/retry control, busy MCP job, queued attachment, or armed draft is pending
@@ -8174,7 +8342,7 @@
       }
 
       const cleanText = lastTurn ? adapter.extractTurnText(lastTurn) : '';
-      const turnKey = `${lastIdx}:${fnv1aHex(cleanText)}`;
+      const turnKey = makeTurnKey(lastTurn, lastIdx, cleanText);
 
       if (
         state.status !== 'generating' &&
@@ -8207,7 +8375,7 @@
       }
 
       // Dedicated settle timer after streaming finishes so DOM text is 100% stable before classifying.
-      const currentSig = `${lastIdx}:${fnv1aHex(cleanText)}:${Boolean(continueBtn)}:${Boolean(confirmBtn)}:${Boolean(retryBtn)}`;
+      const currentSig = `${turnKey}:${Boolean(continueBtn)}:${Boolean(confirmBtn)}:${Boolean(retryBtn)}`;
       if (!settleTimer || pendingSettleSig !== currentSig) {
         if (settleTimer) clearTimeout(settleTimer);
         pendingSettleSig = currentSig;
@@ -8426,13 +8594,13 @@
       const lastTurn = lastIdx >= 0 ? turns[lastIdx] : null;
       const rawText = lastTurn ? (lastTurn.textContent || '') : '';
       const cleanText = lastTurn ? adapter.extractTurnText(lastTurn) : '';
-      const turnKey = `${lastIdx}:${fnv1aHex(cleanText)}`;
+      const turnKey = makeTurnKey(lastTurn, lastIdx, cleanText);
       const continueBtn = adapter.findContinueButton(document);
       const confirmBtn = typeof adapter.findConfirmButton === 'function' ? adapter.findConfirmButton(document) : null;
       const retryBtn = adapter.findRetryButton(document);
       const errorText = adapter.detectErrorText(document);
       const rateLimit = typeof adapter.detectRateLimit === 'function' ? adapter.detectRateLimit(document) : null;
-      const settledSig = `${lastIdx}:${fnv1aHex(cleanText)}:${Boolean(continueBtn)}:${Boolean(confirmBtn)}:${Boolean(retryBtn)}`;
+      const settledSig = `${turnKey}:${Boolean(continueBtn)}:${Boolean(confirmBtn)}:${Boolean(retryBtn)}`;
       if (pendingSettleSig && settledSig !== pendingSettleSig) {
         // Content or controls changed during settleMs -> still streaming; wait another settle window.
         pendingSettleSig = settledSig;
@@ -8447,14 +8615,11 @@
       pendingSettleSig = '';
       pendingSettleDueAt = 0;
 
-      if (lastActedTurnEl && (!lastTurn || lastTurn !== lastActedTurnEl || turns.length > lastActedTurnCount)) {
-        lastActedTurnEl = null;
-        lastActedTurnCount = 0;
+      if (lastActedTurnEl && !isSameActedTurn(lastTurn, turns.length, cleanText)) {
+        clearActedTurn();
       }
       if (
-        lastTurn &&
-        lastTurn === lastActedTurnEl &&
-        turns.length <= lastActedTurnCount &&
+        isSameActedTurn(lastTurn, turns.length, cleanText) &&
         !continueBtn &&
         !confirmBtn &&
         !retryBtn &&
@@ -8905,6 +9070,7 @@
               state.composerDraftArmed = false;
               state.consecutiveCount += 1;
               state.consecutiveRetries = 0;
+              state.allowCount = 0;
               state.lastActionAt = Date.now();
               if (cleanText) {
                 state.previousTexts.push(cleanText);
@@ -8913,6 +9079,7 @@
               }
               lastProcessedEl = lastTurn;
               lastProcessedRaw = rawText;
+              markTurnActed(lastTurn, turns.length, cleanText);
               state.status = 'sent';
               state.statusReason = `Extracted ${exRes.count} media & continued`;
             }
@@ -9010,13 +9177,15 @@
               autoInjectedPrompts: state.autoInjectedPrompts,
               allowAttachments: true,
             });
-            const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
+            const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok)) || adapter.isGenerating(document);
             if (sentOk) {
               recordHourlyAction();
+              state.consecutiveSubmitFails = 0;
               state.lastSubmittedPrompt = basePrompt;
               state.composerDraftArmed = false;
               state.consecutiveCount += 1;
               state.consecutiveRetries = 0;
+              state.allowCount = 0;
               state.lastActionAt = Date.now();
               if (cleanText) {
                 state.previousTexts.push(cleanText);
@@ -9025,11 +9194,20 @@
               }
               lastProcessedEl = lastTurn;
               lastProcessedRaw = rawText;
+              markTurnActed(lastTurn, turns.length, cleanText);
               state.status = 'sent';
               state.statusReason = `Attached ${attRes.attached} file(s) (${attRes.via})`;
               addLog('attach', `Attached ${attRes.attached} file(s) via ${attRes.via}: ${attachLabels.join(', ')}`, true);
             } else {
-              stopNow((sendRes && sendRes.reason) || 'Attached files, but could not submit prompt', true);
+              state.consecutiveSubmitFails = Number(state.consecutiveSubmitFails || 0) + 1;
+              if (state.consecutiveSubmitFails < 3) {
+                state.status = 'waiting';
+                state.statusReason = `Transient attach-submit retry (${state.consecutiveSubmitFails}/2): ${(sendRes && sendRes.reason) || 'composer busy'}`;
+                addLog('retry', state.statusReason, true);
+                setTimeout(() => { if (state.enabled && !state.inFlight) evaluatePage().catch(() => {}); }, 2500);
+              } else {
+                stopNow((sendRes && sendRes.reason) || 'Attached files, but could not submit prompt', true);
+              }
             }
           } else {
             const errMsg = (attRes && attRes.error) || 'unknown error';
@@ -9114,6 +9292,7 @@
             }
             lastProcessedEl = lastTurn;
             lastProcessedRaw = rawText;
+            markTurnActed(lastTurn, turns.length, cleanText);
             state.status = 'sent';
             state.statusReason = `Retry prompt #${state.consecutiveRetries}/${state.maxRetries}`;
             addLog('retry', `Sent retry prompt (${state.consecutiveRetries}/${state.maxRetries})`, true);
@@ -9148,6 +9327,7 @@
         if (effectiveDecision.action === 'click_continue' && continueBtn) {
           state.consecutiveCount += 1;
           state.consecutiveRetries = 0;
+          state.allowCount = 0;
           state.lastActionAt = Date.now();
           recordHourlyAction();
           if (cleanText) {
@@ -9157,8 +9337,7 @@
           }
           lastProcessedEl = lastTurn;
           lastProcessedRaw = rawText;
-          lastActedTurnEl = lastTurn;
-          lastActedTurnCount = turns.length;
+          markTurnActed(lastTurn, turns.length, cleanText);
           continueBtn.click();
           state.status = 'sent';
           state.statusReason = `Continue button #${state.consecutiveCount}/${state.maxConsecutive}`;
@@ -9169,6 +9348,7 @@
           const btnLabel = cleanButtonLabel(confirmBtn) || 'Yes';
           state.consecutiveCount += 1;
           state.consecutiveRetries = 0;
+          state.allowCount = 0;
           state.lastActionAt = Date.now();
           recordHourlyAction();
           if (cleanText) {
@@ -9178,8 +9358,7 @@
           }
           lastProcessedEl = lastTurn;
           lastProcessedRaw = rawText;
-          lastActedTurnEl = lastTurn;
-          lastActedTurnCount = turns.length;
+          markTurnActed(lastTurn, turns.length, cleanText);
           confirmBtn.click();
           state.status = 'sent';
           state.statusReason = `Clicked "${btnLabel}" #${state.consecutiveCount}/${state.maxConsecutive}`;
@@ -9230,8 +9409,12 @@
               state.consecutiveSubmitFails = 0;
               state.lastSubmittedPrompt = basePrompt;
               state.consecutiveCount = nextNum;
+              state.allowCount = 0;
               state.lastActionAt = Date.now();
               if (cleanText) seenTurnKeys.add(turnKey);
+              lastProcessedEl = lastTurn;
+              lastProcessedRaw = rawText;
+              markTurnActed(lastTurn, turns.length, cleanText);
               state.status = 'generating';
               state.statusReason = 'Model responding...';
               return;
@@ -9252,6 +9435,7 @@
           state.composerDraftArmed = false;
           state.consecutiveCount = nextNum;
           state.consecutiveRetries = 0;
+          state.allowCount = 0;
           state.lastActionAt = Date.now();
           recordHourlyAction();
           if (cleanText) {
@@ -9261,8 +9445,7 @@
           }
           lastProcessedEl = lastTurn;
           lastProcessedRaw = rawText;
-          lastActedTurnEl = lastTurn;
-          lastActedTurnCount = turns.length;
+          markTurnActed(lastTurn, turns.length, cleanText);
           const sentQuotaEval = resolveEffectiveUsageQuota(snapshot, state, nextNum);
           const wasWrapUp = Boolean(effectiveDecision.isWrapUp || sentQuotaEval.triggered);
           if (wasWrapUp) {
@@ -9472,6 +9655,7 @@
       state.sessionActivitySinceMs = Date.now();
       waitedTurnKey = '';
       clearDelayState();
+      clearActedTurn();
       state.previousTexts = [];
       if (hasDraft && (state.status === 'composer_draft' || state.status === 'composer_attachment')) {
         state.status = 'awaiting_response';
@@ -9621,6 +9805,7 @@
           state.sessionWrapUpSent = false;
         }
         state.sessionActivitySinceMs = Date.now();
+        clearActedTurn();
         state.previousTexts = [];
         if (hasDraft && (state.status === 'composer_draft' || state.status === 'composer_attachment')) {
           state.status = 'awaiting_response';
@@ -11534,7 +11719,7 @@
             if (turnsNow.length) {
               const li = turnsNow.length - 1;
               const lt = adapter.extractTurnText(turnsNow[li]);
-              if (lt) seenTurnKeys.delete(`${li}:${fnv1aHex(lt)}`);
+              if (lt) seenTurnKeys.delete(makeTurnKey(turnsNow[li], li, lt));
             }
             evaluatePage().catch(() => {});
           }
@@ -11634,6 +11819,7 @@
             state.sessionActivitySinceMs = Date.now();
             waitedTurnKey = '';
             clearDelayState();
+            clearActedTurn();
             state.previousTexts = [];
             render();
           },
@@ -12081,6 +12267,7 @@
     isNewChatUrlTransition,
     isSameConversationUrl,
     isNonGenerationStopLabel,
+    createTurnKeyResolver,
     isConfirmButtonLabel,
     isAllowButtonLabel,
     isNonToolPermissionContext,
