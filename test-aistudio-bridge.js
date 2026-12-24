@@ -5814,9 +5814,9 @@ function freePort() {
       const dsContZh = ds98.findContinueButton({ querySelectorAll: () => [makeBtn98('继续')] });
       ok(
         'v3.57.0 adds DeepSeek/Qwen Full Auto accept-all override, standalone Auto-click Continue, persisted clean drawer & immediate SSE reconnect',
-        man97.version === '3.57.0' &&
-          AC95.AUTOCONTINUE_VERSION === '3.57.0' &&
-          ctSrc96.includes("const BRIDGE_VERSION = '3.57.0';") &&
+        AC95.compareSemver(man97.version, '3.57.0') >= 0 &&
+          AC95.compareSemver(AC95.AUTOCONTINUE_VERSION, '3.57.0') >= 0 &&
+          /const BRIDGE_VERSION = '3\.(?:5[7-9]|[6-9]\d)\.\d+';/.test(ctSrc96) &&
           AC95.DEFAULT_CONFIG.autoClickContinue === false &&
           AC95.DEFAULT_CONFIG.toolBridgeAllowWebWrites === false &&
           ds98 && ds98.supportsAllowPrompts === false &&
@@ -5940,6 +5940,208 @@ function freePort() {
           AC95.isRetryableErrorText('You stopped this response') === false &&
           noErrDecision99.action !== 'click_retry',
         'v3.57.0 error-scoped findRetryButton audit'
+      );
+
+      // #100: Mode Safe semi-automatique (Natif) across Gemini, Claude, DeepSeek & Qwen (prefill without sending, highlight native button, jitter & hourly cap)
+      const now100 = 1798000000000;
+      const normCfg100 = AC95.normalizeExternalAutoConfig({
+        safe_mode: true,
+        jitter_max_sec: 99,
+        hourly_cap: 750,
+      });
+      const carry100 = AC95.extractCarryoverAutoState(
+        {
+          enabled: true,
+          safeMode: true,
+          jitterMaxSec: 12,
+          hourlyCap: 25,
+          boundConversationUrl: 'https://gemini.google.com/app/abc123',
+        },
+        'https://gemini.google.com/app/abc123'
+      );
+      const pruned100 = AC95.pruneHourlyActionLog([now100 - 3700000, now100 - 10000, now100 - 5000], now100);
+      const capOpen100 = AC95.checkHourlyCap(pruned100, 0, now100);
+      const capUnder100 = AC95.checkHourlyCap(pruned100, 3, now100);
+      const capFull100 = AC95.checkHourlyCap(pruned100, 2, now100);
+      const actSend100 = AC95.resolveSafeModeAction({ action: 'send_prompt' });
+      const actSendRetry100 = AC95.resolveSafeModeAction({ action: 'send_retry' });
+      const actAllow100 = AC95.resolveSafeModeAction({ action: 'click_allow' });
+      const actCont100 = AC95.resolveSafeModeAction({ action: 'click_continue' });
+      const actConf100 = AC95.resolveSafeModeAction({ action: 'click_confirm' });
+      const actRetry100 = AC95.resolveSafeModeAction({ action: 'click_retry' });
+      const actAttach100 = AC95.resolveSafeModeAction({ action: 'attach_and_send' });
+      const actWait100 = AC95.resolveSafeModeAction({ action: 'wait' });
+
+      // Ensure insertDraftIntoComposer populates textarea & contenteditable WITHOUT triggering Send or Enter
+      const taEvents100 = [];
+      const taMock100 = {
+        tagName: 'TEXTAREA',
+        value: '',
+        focus() { taEvents100.push('focus'); },
+        dispatchEvent(ev) { taEvents100.push(ev && ev.type); },
+      };
+      const insTa100 = AC95.insertDraftIntoComposer(taMock100, 'Continue please', { doc: null, win: null });
+      const ceEvents100 = [];
+      const ceMock100 = {
+        tagName: 'DIV',
+        isContentEditable: true,
+        textContent: '',
+        classList: { contains: () => false },
+        closest: () => null,
+        hasAttribute: () => false,
+        getAttribute: k => (k === 'contenteditable' ? 'true' : null),
+        focus() { ceEvents100.push('focus'); },
+        dispatchEvent(ev) { ceEvents100.push(ev && ev.type); },
+      };
+      const insCe100 = AC95.insertDraftIntoComposer(ceMock100, 'Draft reply', { doc: null, win: null });
+      const pillSafeSend100 = AC95.formatPillSummary({
+        enabled: true,
+        safeMode: true,
+        status: 'safe_pending',
+        safePending: { buttonKind: 'send' },
+        consecutiveCount: 2,
+        maxConsecutive: 8,
+      });
+      const pillSafeAllow100 = AC95.formatPillSummary({
+        enabled: true,
+        safeMode: true,
+        status: 'safe_pending',
+        safePending: { buttonKind: 'allow' },
+        consecutiveCount: 1,
+        maxConsecutive: 8,
+      });
+      const pillSafeOff100 = AC95.formatPillSummary({
+        enabled: false,
+        safeMode: true,
+        status: 'off',
+      });
+      const allFourSafeAdapters100 = [gm99, cl99, ds98, qw98].every(
+        ad =>
+          ad &&
+          typeof ad.findComposer === 'function' &&
+          typeof ad.findSendButton === 'function' &&
+          typeof ad.findContinueButton === 'function' &&
+          typeof ad.findRetryButton === 'function'
+      );
+      ok(
+        'Mode Safe semi-automatique (Natif) prefills drafts without sending, highlights native buttons, notifies via NOTIFY_AGENT_ASK, and enforces jitter + hourly cap across all 4 adapters',
+        AC95.DEFAULT_CONFIG.safeMode === false &&
+          AC95.DEFAULT_CONFIG.jitterMaxSec === 0 &&
+          AC95.DEFAULT_CONFIG.hourlyCap === 0 &&
+          normCfg100.safeMode === true &&
+          normCfg100.jitterMaxSec === 60 &&
+          normCfg100.hourlyCap === 500 &&
+          carry100 && carry100.safeMode === true && carry100.jitterMaxSec === 12 && carry100.hourlyCap === 25 &&
+          AC95.computeSafeJitterSec(0, () => 0.9) === 0 &&
+          AC95.computeSafeJitterSec(10, () => 0.5) === 5 &&
+          AC95.computeSafeJitterSec(120, () => 0.999) === 60 &&
+          pruned100.length === 2 &&
+          capOpen100.allowed === true &&
+          capUnder100.allowed === true &&
+          capFull100.allowed === false && capFull100.waitSeconds > 3580 && capFull100.waitSeconds <= 3600 &&
+          actSend100 && actSend100.kind === 'prefill_draft' && actSend100.buttonKind === 'send' &&
+          actSendRetry100 && actSendRetry100.kind === 'prefill_draft' &&
+          actAllow100 && actAllow100.kind === 'highlight_button' && actAllow100.buttonKind === 'allow' &&
+          actCont100 && actCont100.kind === 'highlight_button' && actCont100.buttonKind === 'continue' &&
+          actConf100 && actConf100.kind === 'highlight_button' && actConf100.buttonKind === 'confirm' &&
+          actRetry100 && actRetry100.kind === 'highlight_button' && actRetry100.buttonKind === 'retry' &&
+          actAttach100 && actAttach100.kind === 'pause_only' &&
+          actWait100 === null &&
+          insTa100.ok === true && taMock100.value === 'Continue please' && !taEvents100.includes('keydown') && !taEvents100.includes('submit') &&
+          insCe100.ok === true && ceMock100.textContent === 'Draft reply' && !ceEvents100.includes('keydown') && !ceEvents100.includes('submit') &&
+          pillSafeSend100.label.includes('Rebound · Safe') && pillSafeSend100.shortState === 'Safe · Send' &&
+          pillSafeAllow100.shortState === 'Safe · Allow' &&
+          pillSafeOff100.label === 'Rebound · Safe OFF' &&
+          allFourSafeAdapters100 &&
+          acSrc94.includes('data-rebound-safe-mode') &&
+          acSrc94.includes('data-rebound-safe-banner') &&
+          acSrc94.includes('data-rebound-safe-dismiss') &&
+          acSrc94.includes('data-rebound-safe-target') &&
+          acSrc94.includes('data-rebound-jitter-max') &&
+          acSrc94.includes('data-rebound-hourly-cap') &&
+          acSrc94.includes('rebound_ac_safe_mode_v1:') &&
+          acSrc94.includes('rebound_ac_jitter_max_v1:') &&
+          acSrc94.includes('rebound_ac_hourly_cap_v1:') &&
+          acSrc94.includes('rebound_ac_hourly_log_v1:') &&
+          acSrc94.includes('autoSendIdleDraft: Boolean(state.autoSendIdleDraft && !state.safeMode)') &&
+          acSrc94.includes("const effectiveMode = state.safeMode ? 'manual'") &&
+          acSrc94.includes("notifyAgentAskIfNeeded('safe_allow'") &&
+          acSrc94.includes("notifyAgentAskIfNeeded('safe_send'") &&
+          acSrc94.includes("notifyAgentAskIfNeeded('safe_continue'"),
+        'Mode Safe semi-automatique (Natif) audit'
+      );
+
+      // #101: Prevent Auto-Continue STOP from cutting off unexpectedly (tool-bridge identical_response, same-turn self-stagnation, media/voice Stop button false positives, Gemini turn-scoped detectErrorText, /u/0/ URL normalization)
+      const makeStopBtn101 = (aria, txt, inTurn) => ({
+        tagName: 'BUTTON',
+        textContent: txt || '',
+        disabled: false,
+        isConnected: true,
+        offsetParent: {},
+        getBoundingClientRect: () => ({ width: 32, height: 32 }),
+        getAttribute: k => (k === 'aria-label' ? aria : null),
+        closest: sel => (inTurn && (String(sel).includes('model-response') || String(sel).includes('assistant-message')) ? {} : null),
+        cloneNode: () => ({ textContent: txt || '', querySelectorAll: () => [] }),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      });
+      const fakeVoiceStop101 = makeStopBtn101('Arr\u00eater la lecture', '', false);
+      const fakeDictateStop101 = makeStopBtn101('Stop listening', '', false);
+      const fakeInTurnStop101 = makeStopBtn101('Stop response', '', true);
+      const realGenStop101 = makeStopBtn101('Stop response', '', false);
+      const falseStopDoc101 = {
+        querySelectorAll: sel => (String(sel).includes('Stop') || String(sel).includes('Arr') ? [fakeVoiceStop101, fakeDictateStop101, fakeInTurnStop101] : []),
+      };
+      const realStopDoc101 = {
+        querySelectorAll: sel => (String(sel).includes('Stop') || String(sel).includes('Arr') ? [fakeVoiceStop101, realGenStop101] : []),
+      };
+      const inTurnErrEl101 = {
+        tagName: 'DIV',
+        textContent: 'Something went wrong — try again',
+        isConnected: true,
+        offsetParent: {},
+        getBoundingClientRect: () => ({ width: 180, height: 24 }),
+        closest: sel => (String(sel).includes('model-response') ? {} : null),
+      };
+      const globalErrEl101 = {
+        tagName: 'DIV',
+        textContent: 'Something went wrong. Please try again.',
+        isConnected: true,
+        offsetParent: {},
+        getBoundingClientRect: () => ({ width: 220, height: 28 }),
+        closest: () => null,
+      };
+      const inTurnErrDoc101 = {
+        querySelectorAll: sel => (String(sel).includes('alert') || String(sel).includes('error') ? [inTurnErrEl101] : []),
+      };
+      const globalErrDoc101 = {
+        querySelectorAll: sel => (String(sel).includes('alert') || String(sel).includes('error') ? [inTurnErrEl101, globalErrEl101] : []),
+      };
+      const hostA101 = 'https://' + 'chat.example.test';
+      ok(
+        'Auto-Continue STOP guard blocks tool-bridge identical_response, same-turn self-stagnation, media/voice Stop false positives, in-turn Gemini errors, and /u/0/ URL drift',
+        AC95.compareSemver(man97.version, '3.58.0') >= 0 &&
+          AC95.compareSemver(AC95.AUTOCONTINUE_VERSION, '3.58.0') >= 0 &&
+          AC95.isNonGenerationStopLabel('Arr\u00eater la lecture') === true &&
+          AC95.isNonGenerationStopLabel('Stop listening') === true &&
+          AC95.isNonGenerationStopLabel('Stop recording') === true &&
+          AC95.isNonGenerationStopLabel('Stop response') === false &&
+          AC95.isNonGenerationStopLabel('Arr\u00eater la g\u00e9n\u00e9ration') === false &&
+          gm99.findStopButton(falseStopDoc101) === null &&
+          gm99.findStopButton(realStopDoc101) === realGenStop101 &&
+          cl99.findStopButton(falseStopDoc101) === null &&
+          cl99.findStopButton(realStopDoc101) === realGenStop101 &&
+          gm99.detectErrorText(inTurnErrDoc101) === '' &&
+          gm99.detectErrorText(globalErrDoc101).includes('Something went wrong') &&
+          AC95.isSameConversationUrl(hostA101 + '/u/0/app/abc123', hostA101 + '/app/abc123') === true &&
+          AC95.isSameConversationUrl(hostA101 + '/', hostA101 + '/c/session-1') === true &&
+          AC95.isSameConversationUrl(hostA101 + '/', hostA101 + '/s/session-2') === true &&
+          acSrc94.includes('let lastActedTurnEl = null;') &&
+          acSrc94.includes('lastTurn === lastActedTurnEl') &&
+          acSrc94.includes('seenToolTurnKeys.add(turnKey);') &&
+          acSrc94.includes('seenTurnKeys.add(turnKey);') &&
+          acSrc94.includes('Transient tool-result submit retry'),
+        'Auto-Continue unexpected STOP cutoff guard audit'
       );
     }
   }
