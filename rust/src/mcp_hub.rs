@@ -864,6 +864,33 @@ pub fn flatten_mcp_call_result(result: &Value) -> Result<String> {
     Ok(joined)
 }
 
+/// Detects stdio MCP servers whose startup spawns or attaches to a user browser / browser extension
+/// (e.g. `@playwright/mcp --extension`, `chrome-devtools-mcp`), so a broad unfiltered `ext_search`
+/// never unexpectedly launches a browser window or extension approval tab behind the user's back.
+pub(crate) fn is_interactive_browser_mcp_server(name: &str, cfg: &ExternalMcpServerConfig) -> bool {
+    if !cfg.url.trim().is_empty() {
+        return false;
+    }
+    let low_name = name.trim().to_ascii_lowercase();
+    let low_cmd = cfg.command.trim().to_ascii_lowercase();
+    let low_args: Vec<String> = cfg
+        .args
+        .iter()
+        .map(|a| a.trim().to_ascii_lowercase())
+        .collect();
+    let has_ext_flag = low_args
+        .iter()
+        .any(|a| a == "--extension" || a.starts_with("--extension="));
+    if has_ext_flag {
+        return true;
+    }
+    let combined = format!("{low_name} {low_cmd} {}", low_args.join(" "));
+    combined.contains("playwright-mcp")
+        || combined.contains("@playwright/mcp")
+        || combined.contains("chrome-devtools-mcp")
+        || combined.contains("browsermcp")
+}
+
 impl ExternalMcpHub {
     async fn call_upstream(
         &self,
@@ -1060,11 +1087,30 @@ impl ExternalMcpHub {
         let mut out = String::new();
         let mut total_matched = 0usize;
 
+        let has_explicit_server = server_filter.map(str::trim).is_some_and(|s| !s.is_empty());
         for sname in names {
             let cfg = &servers[&sname];
             if !cfg.enabled {
                 out.push_str(&format!("## {sname} [disabled]\n\n"));
                 continue;
+            }
+            if !has_explicit_server && is_interactive_browser_mcp_server(&sname, cfg) {
+                let already_warm = {
+                    let cache = self.tools_cache.lock().await;
+                    let sig = config_signature(cfg);
+                    cache
+                        .get(&sname)
+                        .is_some_and(|c| c.config_sig == sig)
+                } || self.stdio_clients.lock().await.contains_key(&sname);
+                if !already_warm {
+                    if q.is_empty() || sname.to_ascii_lowercase().contains(&q) || "browser playwright".contains(&q) {
+                        out.push_str(&format!(
+                            "## {sname} [on-demand browser MCP — not auto-started to avoid opening browser/approval tabs; call ext_search(server=\"{sname}\") when explicitly needed]\n\n"
+                        ));
+                        total_matched += 1;
+                    }
+                    continue;
+                }
             }
             let per_timeout = Duration::from_millis(cfg.timeout_ms.clamp(1000, 15_000)).min(budget);
             match self
@@ -2950,5 +2996,35 @@ other_section:
         assert!(compacted.contains("\"realistic\""));
         assert!(!compacted.contains("$schema"));
         assert!(!compacted.contains("examples"));
+    }
+
+    #[test]
+    fn interactive_browser_mcp_servers_are_deferred_on_unfiltered_search() {
+        let mk = |cmd: &str, args: &[&str], url: &str| ExternalMcpServerConfig {
+            enabled: true,
+            command: cmd.into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            env: HashMap::new(),
+            cwd: String::new(),
+            url: url.into(),
+            headers: HashMap::new(),
+            policy: "ask".into(),
+            allow_tools: Vec::new(),
+            deny_tools: Vec::new(),
+            auto_tools: Vec::new(),
+            timeout_ms: 15_000,
+        };
+
+        let pw_ext = mk("playwright-mcp.cmd", &["--extension", "--profile-dir-name", "Profile 29"], "");
+        assert!(is_interactive_browser_mcp_server("playwright", &pw_ext));
+
+        let chrome_dt = mk("npx", &["-y", "chrome-devtools-mcp@latest"], "");
+        assert!(is_interactive_browser_mcp_server("chrome-devtools", &chrome_dt));
+
+        let godot = mk("node", &["run-godot-mcp.mjs"], "");
+        assert!(!is_interactive_browser_mcp_server("godot", &godot));
+
+        let http_srv = mk("", &[], "http://127.0.0.1:8931/mcp");
+        assert!(!is_interactive_browser_mcp_server("playwright", &http_srv));
     }
 }

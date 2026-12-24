@@ -87,6 +87,69 @@ pub fn sync_unpacked_extension_dir() -> PathBuf {
     managed
 }
 
+/// Writes the ephemeral local extension bridge bootstrap file (`bridge-local.json`)
+/// containing the UI loopback port and a dedicated least-privilege `extToken` (never the UI admin token).
+/// The file is NOT listed in `manifest.json`'s `web_accessible_resources`, so only the extension's
+/// background service worker can read it via `chrome.runtime.getURL('bridge-local.json')`.
+pub fn sync_extension_bridge_config(ui_port: u16, ext_token: &str, repo_root: &Path) {
+    if ui_port == 0 || ext_token.trim().is_empty() {
+        return;
+    }
+    let payload = json!({
+        "uiPort": ui_port,
+        "extToken": ext_token.trim(),
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    let Ok(bytes) = serde_json::to_vec_pretty(&payload) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = vec![managed_extension_dir()];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let sibling = exe_dir.join("extensions").join("aistudio-bridge");
+            if sibling.is_dir() && !exe_dir.join(".git").exists() && !dirs.contains(&sibling) {
+                dirs.push(sibling);
+            }
+        }
+    }
+    // Also update the dev checkout extension folder when running outside temporary test homes.
+    let home_in_temp = easy_mcp_home().starts_with(std::env::temp_dir());
+    if !home_in_temp && std::env::var("EASY_MCP_NO_EXT_DEV_SYNC").is_err() {
+        let dev_ext = repo_root.join("extensions").join("aistudio-bridge");
+        if dev_ext.join("manifest.json").is_file() && !dirs.contains(&dev_ext) {
+            dirs.push(dev_ext);
+        }
+    }
+    for dir in dirs {
+        if dir.is_dir() {
+            let _ = crate::config::write_atomic(&dir.join("bridge-local.json"), &bytes, false);
+        }
+    }
+}
+
+/// Removes runtime `bridge-local.json` bootstrap files on clean UI shutdown.
+pub fn clear_extension_bridge_config(repo_root: &Path) {
+    let mut dirs: Vec<PathBuf> = vec![managed_extension_dir()];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let sibling = exe_dir.join("extensions").join("aistudio-bridge");
+            if sibling.is_dir() && !exe_dir.join(".git").exists() && !dirs.contains(&sibling) {
+                dirs.push(sibling);
+            }
+        }
+    }
+    let home_in_temp = easy_mcp_home().starts_with(std::env::temp_dir());
+    if !home_in_temp && std::env::var("EASY_MCP_NO_EXT_DEV_SYNC").is_err() {
+        let dev_ext = repo_root.join("extensions").join("aistudio-bridge");
+        if dev_ext.join("manifest.json").is_file() && !dirs.contains(&dev_ext) {
+            dirs.push(dev_ext);
+        }
+    }
+    for dir in dirs {
+        let _ = fs::remove_file(dir.join("bridge-local.json"));
+    }
+}
+
 const AISTUDIO_HOST: &str = "aistudio.google.com";
 const GEMINI_WEB_HOST: &str = "gemini.google.com";
 const CLAUDE_WEB_HOST: &str = "claude.ai";
@@ -3297,10 +3360,24 @@ struct BrowserConnSlot {
     ctrl_tx: Arc<Mutex<Option<mpsc::UnboundedSender<CdpControlCmd>>>>,
 }
 
+const EXT_CLIENT_TTL: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Clone)]
+struct ExtensionClientState {
+    client_id: String,
+    browser: String,
+    family: String,
+    version: String,
+    tabs: Vec<AttachedTabInfo>,
+    last_seen: Instant,
+    pending_commands: Vec<Value>,
+}
+
 #[derive(Clone)]
 pub struct AiStudioManager {
     status: Arc<Mutex<AiStudioStatus>>,
     connections: Arc<Mutex<HashMap<String, BrowserConnSlot>>>,
+    ext_clients: Arc<Mutex<HashMap<String, ExtensionClientState>>>,
     watcher_stop: Arc<Mutex<Option<Arc<Notify>>>>,
     failed_backoff: Arc<Mutex<HashMap<String, Instant>>>,
     total_calls: Arc<AtomicU64>,
@@ -3322,11 +3399,24 @@ impl Default for AiStudioManager {
                 ..Default::default()
             })),
             connections: Arc::new(Mutex::new(HashMap::new())),
+            ext_clients: Arc::new(Mutex::new(HashMap::new())),
             watcher_stop: Arc::new(Mutex::new(None)),
             failed_backoff: Arc::new(Mutex::new(HashMap::new())),
             total_calls: Arc::new(AtomicU64::new(0)),
         }
     }
+}
+
+/// Prompted `DevToolsActivePort` connections trigger Chromium's "Allow remote debugging?" modal
+/// on EVERY new WebSocket handshake — never auto-reconnect them silently after a drop.
+pub(crate) fn should_auto_reconnect_cdp_slot(ep_source: &str, persistent: bool) -> bool {
+    persistent && ep_source != "DevToolsActivePort"
+}
+
+/// Background watchers and startup auto-connect MUST NEVER open a prompted `DevToolsActivePort`
+/// connection (only promptless `--remote-debugging-port` HTTP endpoints may auto-attach in background).
+pub(crate) fn should_background_attach_cdp_endpoint(ep_source: &str) -> bool {
+    ep_source != "DevToolsActivePort"
 }
 
 fn is_cdp_handshake_rejection(msg: &str) -> bool {
@@ -3370,6 +3460,357 @@ fn cdp_reconnect_delay_secs(consecutive_failures: u32) -> u64 {
 }
 
 impl AiStudioManager {
+    pub fn has_live_extension_for_family(&self, family: &str) -> bool {
+        let fam = normalize_browser_family(family);
+        let now = Instant::now();
+        let map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().any(|c| {
+            now.duration_since(c.last_seen) < EXT_CLIENT_TTL
+                && (fam.is_empty() || fam == "auto" || c.family == fam)
+        })
+    }
+
+    pub fn enqueue_extension_command(&self, preferred_browser: Option<&str>, cmd: Value) -> bool {
+        let pref_fam = preferred_browser
+            .map(normalize_browser_family)
+            .filter(|f| !f.is_empty() && f != "auto");
+        let now = Instant::now();
+        let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, c| now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
+        let target_key = if let Some(ref fam) = pref_fam {
+            map.iter()
+                .filter(|(_, c)| c.family == *fam)
+                .max_by_key(|(_, c)| c.last_seen)
+                .map(|(k, _)| k.clone())
+        } else {
+            None
+        }
+        .or_else(|| {
+            map.iter()
+                .max_by_key(|(_, c)| c.last_seen)
+                .map(|(k, _)| k.clone())
+        });
+        if let Some(k) = target_key {
+            if let Some(c) = map.get_mut(&k) {
+                if c.pending_commands.len() < 32 {
+                    c.pending_commands.push(cmd);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub async fn handle_extension_heartbeat(&self, client: reqwest::Client, payload: Value) -> Value {
+        let client_id = payload
+            .get("clientId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .chars()
+            .take(64)
+            .collect::<String>();
+        let browser = payload
+            .get("browser")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Chrome")
+            .chars()
+            .take(40)
+            .collect::<String>();
+        let family = normalize_browser_family(&browser);
+        let version = payload
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .chars()
+            .take(32)
+            .collect::<String>();
+        let tabs: Vec<AttachedTabInfo> = payload
+            .get("tabs")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .take(64)
+                    .filter_map(|t| {
+                        let url = t.get("url").and_then(|v| v.as_str())?.trim().to_string();
+                        if url.is_empty() {
+                            return None;
+                        }
+                        let title = t
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Tab")
+                            .to_string();
+                        Some(AttachedTabInfo {
+                            title,
+                            url,
+                            browser: browser.clone(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let commands: Vec<Value> = {
+            let now = Instant::now();
+            let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, c| now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
+            let entry = map
+                .entry(client_id.clone())
+                .or_insert_with(|| ExtensionClientState {
+                    client_id: client_id.clone(),
+                    browser: browser.clone(),
+                    family: family.clone(),
+                    version: version.clone(),
+                    tabs: Vec::new(),
+                    last_seen: now,
+                    pending_commands: Vec::new(),
+                });
+            entry.browser = browser;
+            entry.family = family;
+            entry.version = version;
+            entry.tabs = tabs;
+            entry.last_seen = now;
+            std::mem::take(&mut entry.pending_commands)
+        };
+
+        let live_recs = LocalMcpBridge::list_live_admin_records();
+        let mut dash_set: tokio::task::JoinSet<(AdminRecord, Option<String>)> = tokio::task::JoinSet::new();
+        for rec in live_recs {
+            let c = client.clone();
+            dash_set.spawn(async move {
+                let dash_url = loopback_url(rec.port, "/api/dashboard");
+                let local_url = match c
+                    .get(&dash_url)
+                    .header("X-Easy-Mcp-Admin", &rec.admin)
+                    .timeout(Duration::from_millis(1200))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .and_then(|val| val["localMcpUrl"].as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty()),
+                    Err(_) => None,
+                };
+                (rec, local_url)
+            });
+        }
+        let mut projects: Vec<Value> = Vec::new();
+        while let Some(joined) = dash_set.join_next().await {
+            let Ok((rec, Some(local_url))) = joined else {
+                continue;
+            };
+            let name = Path::new(&rec.project)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("project")
+                .to_string();
+            let (icon_url, has_custom_icon) =
+                crate::icon::project_icon_data_url_with_flag(Path::new(&rec.project));
+            projects.push(json!({
+                "id": format!("local_{}", rec.port),
+                "name": name,
+                "folder": rec.project,
+                "port": rec.port,
+                "url": local_url,
+                "iconDataUrl": icon_url,
+                "hasCustomIcon": has_custom_icon,
+            }));
+        }
+        projects.sort_by_key(|p| p["port"].as_u64().unwrap_or(0));
+
+        json!({
+            "ok": true,
+            "bridgeVersion": env!("CARGO_PKG_VERSION"),
+            "projects": projects,
+            "commands": commands,
+        })
+    }
+
+    pub async fn handle_extension_rpc(&self, client: reqwest::Client, msg: Value) -> Value {
+        let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "GET_AUTOCONTINUE_GROUND_TRUTH" => handle_ground_truth_unlocked(client).await,
+            "NOTIFY_AGENT_ASK" => handle_notify_agent_ask(&msg, None),
+            "GET_AUTOCONTINUE_PROFILE_PREFS" => {
+                let req_key = msg.get("profileKey").and_then(|v| v.as_str()).unwrap_or("default");
+                let browser = msg.get("browser").and_then(|v| v.as_str()).unwrap_or("chrome");
+                let resolved_key = resolve_cdp_profile_key(browser, &[], req_key);
+                let preset = get_prompt_preset_for_profile(&resolved_key);
+                json!({ "ok": true, "profileKey": resolved_key, "promptPreset": preset })
+            }
+            "SET_AUTOCONTINUE_PROFILE_PREFS" => {
+                let req_key = msg.get("profileKey").and_then(|v| v.as_str()).unwrap_or("default");
+                let browser = msg.get("browser").and_then(|v| v.as_str()).unwrap_or("chrome");
+                let raw_preset = msg.get("promptPreset").and_then(|v| v.as_str()).unwrap_or("general");
+                let resolved_key = resolve_cdp_profile_key(browser, &[], req_key);
+                let (saved_key, saved_preset) = set_prompt_preset_for_profile(&resolved_key, raw_preset);
+                json!({ "ok": true, "profileKey": saved_key, "promptPreset": saved_preset })
+            }
+            "CLAIM_PENDING_ATTACHMENTS" => {
+                let claimer = msg
+                    .get("claimer")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("extension");
+                handle_claim_pending_attachments_unlocked(client, msg.clone(), claimer).await
+            }
+            "RELEASE_PENDING_ATTACHMENTS" => {
+                let claimer = msg
+                    .get("claimer")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("extension");
+                handle_release_pending_attachments_unlocked(client, msg.clone(), claimer).await
+            }
+            "ACK_PENDING_ATTACHMENTS" => handle_ack_pending_attachments_unlocked(client, msg).await,
+            "SAVE_GENERATED_MEDIA" => {
+                let Some(rec) = resolve_live_admin_record_for_msg(&msg) else {
+                    return json!({ "ok": false, "error": "No matching live rebound-mcp project to save generated media." });
+                };
+                let folder = PathBuf::from(&rec.project);
+                let pname = Path::new(&rec.project)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("project")
+                    .to_string();
+                let output_dir = msg["outputDir"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("gemini-media")
+                    .to_string();
+                let items = msg
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    return json!({ "ok": false, "error": "No media items provided to save." });
+                }
+                let res = tokio::task::spawn_blocking(move || {
+                    save_generated_media_to_project(&folder, &pname, &output_dir, &items)
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow!("Media save task failed: {e}")));
+                match res {
+                    Ok(v) => v,
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                }
+            }
+            "READ_PROJECT_FILES_FOR_ATTACH" => {
+                let include_studio = msg
+                    .get("includeLatestStudioMedia")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let paths: Vec<String> = msg
+                    .get("paths")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .take(6)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let capture_paths: Vec<String> = msg
+                    .get("capturePaths")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .take(6)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if paths.is_empty() && capture_paths.is_empty() && !include_studio {
+                    return json!({ "ok": false, "error": "Provide at least one relative file path or capture to attach." });
+                }
+                let folder_and_name = if !paths.is_empty() {
+                    resolve_live_admin_record_for_msg(&msg).map(|rec| {
+                        let name = Path::new(&rec.project)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("project")
+                            .to_string();
+                        (PathBuf::from(rec.project), name)
+                    })
+                } else {
+                    None
+                };
+                if !paths.is_empty() && folder_and_name.is_none() && capture_paths.is_empty() && !include_studio {
+                    return json!({ "ok": false, "error": "No matching live rebound-mcp project for attachment read." });
+                }
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut items: Vec<Value> = Vec::new();
+                    let mut errors: Vec<String> = Vec::new();
+                    let mut proj_label = String::new();
+                    if let Some((folder, pname)) = folder_and_name {
+                        proj_label = pname.clone();
+                        match read_project_files_for_attachment(&folder, &pname, &paths) {
+                            Ok(v) => {
+                                if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
+                                    items.extend(arr.iter().cloned());
+                                }
+                                if let Some(errs) = v.get("errors").and_then(|x| x.as_array()) {
+                                    errors.extend(errs.iter().filter_map(|x| x.as_str().map(str::to_string)));
+                                }
+                            }
+                            Err(e) => errors.push(e.to_string()),
+                        }
+                    }
+                    if !capture_paths.is_empty() {
+                        let (cap_items, cap_errs) = read_capture_files_for_attachment(&capture_paths);
+                        items.extend(cap_items);
+                        errors.extend(cap_errs);
+                    }
+                    if include_studio {
+                        match collect_latest_studio_media() {
+                            Ok(sm) => {
+                                if let Some(data) = sm["data"].as_str().filter(|s| !s.is_empty()) {
+                                    items.push(json!({
+                                        "path": sm["filename"].as_str().unwrap_or("studio-media"),
+                                        "filename": sm["filename"].as_str().unwrap_or("studio-media"),
+                                        "mimeType": sm["mimeType"].as_str().unwrap_or("image/png"),
+                                        "size": sm["size"].as_u64().unwrap_or(0),
+                                        "data": data,
+                                    }));
+                                }
+                            }
+                            Err(e) => errors.push(e.to_string()),
+                        }
+                    }
+                    items.truncate(6);
+                    if items.is_empty() {
+                        bail!("No files could be prepared for attachment ({})", errors.join("; "));
+                    }
+                    Ok(json!({ "ok": true, "project": proj_label, "items": items, "errors": errors }))
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow!("Attachment read task failed: {e}")));
+                match res {
+                    Ok(v) => v,
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                }
+            }
+            _ => json!({ "ok": false, "error": format!("Unsupported extension RPC type: {kind}") }),
+        }
+    }
+
     pub fn has_connected_port(&self, port: u16) -> bool {
         let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
         map.values().any(|slot| {
@@ -3610,6 +4051,62 @@ impl AiStudioManager {
             }
         }
 
+        let mut ext_clients_json: Vec<Value> = Vec::new();
+        {
+            let now = Instant::now();
+            let mut ext_map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
+            ext_map.retain(|_, c| now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
+            let mut ext_keys: Vec<String> = ext_map.keys().cloned().collect();
+            ext_keys.sort();
+            let mut seen_urls: HashSet<String> = combined_tabs.iter().map(|t| t.url.clone()).collect();
+            for k in ext_keys {
+                if let Some(c) = ext_map.get(&k) {
+                    any_running = true;
+                    any_connected = true;
+                    if !c.browser.is_empty() && !connected_names.contains(&c.browser) {
+                        connected_names.push(c.browser.clone());
+                    }
+                    for t in &c.tabs {
+                        if primary_title.is_empty() && !t.title.is_empty() {
+                            primary_title = t.title.clone();
+                        }
+                        if primary_url.is_empty() && !t.url.is_empty() {
+                            primary_url = t.url.clone();
+                        }
+                        if seen_urls.insert(t.url.clone()) {
+                            combined_tabs.push(t.clone());
+                        }
+                    }
+                    total_verified_tabs += c.tabs.len();
+                    let already_has_family = connected_browsers
+                        .iter()
+                        .any(|b| b.connected && b.family == c.family);
+                    if !already_has_family {
+                        connected_browsers.push(ConnectedBrowserInfo {
+                            key: format!("ext:{}", c.client_id),
+                            browser: format!("{} (Extension)", c.browser),
+                            family: c.family.clone(),
+                            cdp_port: 0,
+                            pid: None,
+                            running: true,
+                            connected: true,
+                            phase: "connected".to_string(),
+                            attached_tabs: c.tabs.len(),
+                            verified_tabs: c.tabs.len(),
+                            error: String::new(),
+                        });
+                    }
+                    ext_clients_json.push(json!({
+                        "clientId": c.client_id,
+                        "browser": c.browser,
+                        "family": c.family,
+                        "version": c.version,
+                        "tabs": c.tabs.len(),
+                    }));
+                }
+            }
+        }
+
         let watcher_active = self.watcher_stop.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let phase = if any_connected {
             "connected".to_string()
@@ -3683,6 +4180,8 @@ impl AiStudioManager {
                 "customProfiles": prefs.custom_profiles,
             },
             "connectedBrowsers": connected_browsers,
+            "extensionClients": ext_clients_json,
+            "transport": if !ext_clients_json.is_empty() && primary_port == 0 { "extension" } else if primary_port > 0 { "cdp" } else { "idle" },
             "attachedTabs": combined_tabs.len(),
             "verifiedTabs": total_verified_tabs,
             "attachedTabList": combined_tabs,
@@ -3747,10 +4246,20 @@ impl AiStudioManager {
     pub async fn open_surface_tab(&self, surface: &str, seed_prompt: Option<String>) -> Result<Value> {
         let selected = self.status.lock().unwrap_or_else(|e| e.into_inner()).selected_browser.clone();
         let acct_prefix = self.active_google_account_prefix(Some(&selected));
+        let url = build_aistudio_surface_url(surface, &acct_prefix, None);
+        if self.enqueue_extension_command(
+            Some(&selected),
+            json!({
+                "type": "OPEN_TAB",
+                "url": url,
+                "seedPrompt": seed_prompt,
+            }),
+        ) {
+            return Ok(json!({ "ok": true, "transport": "extension", "url": url }));
+        }
         let tx = self
             .pick_active_ctrl_tx(Some(&selected))
-            .ok_or_else(|| anyhow!("Connect the Direct CDP bridge first before opening AI Studio tabs."))?;
-        let url = build_aistudio_surface_url(surface, &acct_prefix, None);
+            .ok_or_else(|| anyhow!("Connect the browser extension or Direct CDP bridge first before opening AI Studio tabs."))?;
         let (rtx, rrx) = tokio::sync::oneshot::channel();
         let prefs = load_aistudio_prefs();
         let seed_payload = seed_prompt.map(|prompt| SeedTabPayload {
@@ -3963,6 +4472,9 @@ impl AiStudioManager {
                 let endpoints = discover_cdp_endpoints(None).await;
                 let now = Instant::now();
                 for ep in endpoints {
+                    if !should_background_attach_cdp_endpoint(&ep.source) {
+                        continue;
+                    }
                     let fam = normalize_browser_family(&ep.browser);
                     let wanted = if !prefs.auto_link_browsers.is_empty() {
                         prefs.auto_link_browsers.iter().any(|b| b == &fam)
@@ -3970,6 +4482,9 @@ impl AiStudioManager {
                         prefs.persistent && endpoint_matches_browser(&ep, &prefs.browser)
                     };
                     if !wanted {
+                        continue;
+                    }
+                    if mgr.has_live_extension_for_family(&fam) {
                         continue;
                     }
                     if ep
@@ -4049,6 +4564,12 @@ impl AiStudioManager {
                     .insert(k, Instant::now() + Duration::from_secs(60));
             }
         }
+        drop(map);
+        let mut ext_map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
+        ext_map.retain(|cid, c| {
+            let ext_key = format!("ext:{cid}").to_ascii_lowercase();
+            !(ext_key == wanted || cid.to_ascii_lowercase() == wanted || c.family == wanted_fam)
+        });
     }
 
     pub fn disconnect(&self) {
@@ -4060,6 +4581,7 @@ impl AiStudioManager {
         for slot in slots {
             slot.stop.cancel();
         }
+        self.ext_clients.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.failed_backoff.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
         st.running = false;
@@ -4087,17 +4609,18 @@ impl AiStudioManager {
         }
         let mgr = self.clone();
         tokio::spawn(async move {
+            // Startup auto-connect ONLY attaches promptless `--remote-debugging-port` endpoints
+            // (never prompted `DevToolsActivePort`) so restarting rebound-mcp NEVER spams approval modals.
             let _ = mgr
-                .connect_auto(
+                .connect_auto_inner(
                     None,
                     Some(&prefs.browser),
                     false,
                     prefs.persistent,
                     Some(prefs.auto_approve_cdp_prompt),
+                    false,
                 )
                 .await;
-            // Start the background watcher only AFTER the initial connect pass finishes so startup
-            // never races two browsers onto `cdp_approval_lock()` and starves the second ready timeout.
             mgr.ensure_auto_link_watcher();
             if load_aistudio_prefs().hide_remote_debugging_banner {
                 mgr.dismiss_remote_debugging_banners();
@@ -4112,6 +4635,26 @@ impl AiStudioManager {
         auto_open_tab: bool,
         persistent: bool,
         auto_approve_cdp_prompt: Option<bool>,
+    ) -> Result<Value> {
+        self.connect_auto_inner(
+            preferred_port,
+            preferred_browser,
+            auto_open_tab,
+            persistent,
+            auto_approve_cdp_prompt,
+            true,
+        )
+        .await
+    }
+
+    async fn connect_auto_inner(
+        &self,
+        preferred_port: Option<u16>,
+        preferred_browser: Option<&str>,
+        auto_open_tab: bool,
+        persistent: bool,
+        auto_approve_cdp_prompt: Option<bool>,
+        allow_prompted_devtools: bool,
     ) -> Result<Value> {
         let pref_str = preferred_browser
             .map(str::trim)
@@ -4133,11 +4676,12 @@ impl AiStudioManager {
             .await
             .into_iter()
             .filter(|ep| {
-                explicit_port_target
-                    || !ep
-                        .pid
-                        .map(crate::platform::is_third_party_automation_chromium_pid)
-                        .unwrap_or(false)
+                (allow_prompted_devtools || should_background_attach_cdp_endpoint(&ep.source))
+                    && (explicit_port_target
+                        || !ep
+                            .pid
+                            .map(crate::platform::is_third_party_automation_chromium_pid)
+                            .unwrap_or(false))
             })
             .collect();
         let endpoints: Vec<CdpEndpoint> = if pref_str.eq_ignore_ascii_case("auto") {
@@ -4352,6 +4896,7 @@ impl AiStudioManager {
         let status_arc = slot_status.clone();
         let total_calls = self.total_calls.clone();
         let connections_arc = self.connections.clone();
+        let failed_backoff_arc = self.failed_backoff.clone();
         let key_for_task = key.clone();
         let family_for_task = family.clone();
         let done_for_task = done.clone();
@@ -4429,15 +4974,22 @@ impl AiStudioManager {
                 }
                 first_attempt = false;
 
-                if !persistent {
-                    break;
-                }
-                if is_prompted && consecutive_failures >= 2 {
-                    let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    st.running = false;
-                    st.connected = false;
-                    st.attached_tabs = 0;
-                    st.phase = "idle".to_string();
+                if !should_auto_reconnect_cdp_slot(&current_ep.source, persistent) {
+                    if is_prompted {
+                        if !stop.is_cancelled() {
+                            failed_backoff_arc
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(key_for_task.clone(), Instant::now() + Duration::from_secs(86_400));
+                        }
+                        let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        st.running = false;
+                        st.connected = false;
+                        st.attached_tabs = 0;
+                        if st.phase != "error" {
+                            st.phase = "idle".to_string();
+                        }
+                    }
                     break;
                 }
                 {

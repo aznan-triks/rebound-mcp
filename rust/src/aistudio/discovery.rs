@@ -371,6 +371,15 @@ pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpo
     let mut ranked: Vec<(usize, CdpEndpoint)> = Vec::new();
     while let Some(res) = join_set.join_next().await {
         if let Ok((idx, Some(ep))) = res {
+            let is_explicit = preferred_port == Some(ep.port);
+            if !is_explicit
+                && ep
+                    .pid
+                    .map(crate::platform::is_third_party_automation_chromium_pid)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
             ranked.push((idx, ep));
         }
     }

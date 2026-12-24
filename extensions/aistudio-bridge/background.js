@@ -448,6 +448,10 @@ async function handleMessage(msg, sender) {
     : 'global';
   switch (msg && msg.type) {
     case 'GET_STATE': {
+      // Refresh local UI heartbeat/auto-discovered projects in background (non-blocking if UI is closed)
+      if (msg.autoConnect !== false) {
+        await runExtensionHeartbeat().catch(() => {});
+      }
       const { projects } = await loadStore();
       // Auto-connect enabled projects that are not yet connected (e.g. after SW wake-up)
       const toConnect = projects.filter(p => p.enabled && !getRuntime(p.id).connected && !getRuntime(p.id).connecting);
@@ -743,9 +747,19 @@ async function handleMessage(msg, sender) {
     }
 
     case 'READ_PROJECT_FILES_FOR_ATTACH': {
+      const hasCaptures = Array.isArray(msg.capturePaths) && msg.capturePaths.length > 0;
+      const includeStudio = Boolean(msg.includeLatestStudioMedia);
+      if (hasCaptures || includeStudio) {
+        const rpcRes = await forwardExtensionRpc(msg);
+        if (rpcRes && rpcRes.ok) return rpcRes;
+      }
       const { projects } = await loadStore();
       const resolved = resolveTargetProject(projects, msg.project);
-      if (resolved.error) return { ok: false, error: resolved.error };
+      if (resolved.error) {
+        const rpcRes = await forwardExtensionRpc(msg);
+        if (rpcRes && rpcRes.ok) return rpcRes;
+        return { ok: false, error: resolved.error };
+      }
       const paths = Array.isArray(msg.paths) ? msg.paths.map(s => String(s || '').trim()).filter(Boolean).slice(0, 6) : [];
       if (!paths.length) return { ok: false, error: 'Provide at least one relative file path to attach.' };
       const items = [];
@@ -836,8 +850,32 @@ async function handleMessage(msg, sender) {
       };
     }
 
-    case 'NOTIFY_AGENT_ASK': {
-      return { ok: true, sent: false, reason: 'extension_only' };
+    case 'NOTIFY_AGENT_ASK':
+    case 'GET_AUTOCONTINUE_GROUND_TRUTH':
+    case 'GET_AUTOCONTINUE_PROFILE_PREFS':
+    case 'SET_AUTOCONTINUE_PROFILE_PREFS':
+    case 'CLAIM_PENDING_ATTACHMENTS':
+    case 'RELEASE_PENDING_ATTACHMENTS':
+    case 'ACK_PENDING_ATTACHMENTS':
+    case 'SAVE_GENERATED_MEDIA': {
+      const enriched = Object.assign({}, msg, { browser: detectExtensionBrowserName() });
+      const rpcRes = await forwardExtensionRpc(enriched);
+      if (rpcRes) return rpcRes;
+      if (msg.type === 'NOTIFY_AGENT_ASK') {
+        return { ok: true, sent: false, reason: 'extension_only' };
+      }
+      return { ok: false, error: 'Local rebound-mcp UI bridge is not running.' };
+    }
+
+    case 'SLEEP_MS': {
+      const waitMs = Math.max(0, Math.min(60000, Number(msg.ms || 0) || 0));
+      await new Promise(resolve => setTimeout(resolve, waitMs));
+      return { ok: true };
+    }
+
+    case 'EXTENSION_HEARTBEAT_NOW': {
+      const res = await runExtensionHeartbeat();
+      return { ok: Boolean(res && res.ok), heartbeat: res || null };
     }
 
     case 'RELOAD_EXTENSION': {
@@ -855,7 +893,236 @@ async function handleMessage(msg, sender) {
 // ---- Automatic self-update & hot tab re-injection for unpacked Chrome/Brave installs ----
 
 const AUTO_UPDATE_ALARM = 'rebound_ext_auto_update';
+const EXT_HEARTBEAT_ALARM = 'rebound_ext_heartbeat';
 const EXT_UPDATE_GUARD_KEY = 'rebound_ext_update_guard_v1';
+const EXT_CLIENT_ID_KEY = 'rebound_ext_client_id_v1';
+const EXT_SUPPORTED_TAB_PATTERNS = [
+  'https://aistudio.google.com/*',
+  'https://gemini.google.com/*',
+  'https://claude.ai/*',
+  'https://chat.deepseek.com/*',
+  'https://chat.qwen.ai/*',
+];
+let cachedLocalBridge = null;
+let cachedLocalBridgeAt = 0;
+let extHeartbeatInFlight = null;
+
+function detectExtensionBrowserName() {
+  try {
+    if (typeof navigator !== 'undefined') {
+      if (navigator.brave && typeof navigator.brave.isBrave === 'function') return 'Brave';
+      const ua = String(navigator.userAgent || '');
+      if (/\bEdg\//.test(ua)) return 'Edge';
+      if (/\bVivaldi\//.test(ua)) return 'Vivaldi';
+      if (/\bOPR\//.test(ua)) return 'Opera';
+    }
+  } catch { /* ignore */ }
+  return 'Chrome';
+}
+
+async function getExtensionClientId() {
+  try {
+    const data = await chrome.storage.local.get([EXT_CLIENT_ID_KEY]);
+    if (data && typeof data[EXT_CLIENT_ID_KEY] === 'string' && data[EXT_CLIENT_ID_KEY].trim()) {
+      return data[EXT_CLIENT_ID_KEY].trim();
+    }
+    const id = `ext_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 10)}`;
+    await chrome.storage.local.set({ [EXT_CLIENT_ID_KEY]: id });
+    return id;
+  } catch {
+    return 'ext_default';
+  }
+}
+
+async function readLocalBridgeConfig(forceRefresh) {
+  if (!forceRefresh && cachedLocalBridge && (Date.now() - cachedLocalBridgeAt < 8000)) {
+    return cachedLocalBridge;
+  }
+  try {
+    const url = chrome.runtime.getURL('bridge-local.json');
+    const resp = await fetch(url, { cache: 'no-store' });
+    if (!resp.ok) {
+      cachedLocalBridge = null;
+      cachedLocalBridgeAt = Date.now();
+      return null;
+    }
+    const cfg = await resp.json();
+    const uiPort = Number(cfg && cfg.uiPort);
+    const extToken = String((cfg && cfg.extToken) || '').trim();
+    if (!Number.isFinite(uiPort) || uiPort <= 0 || !extToken) {
+      cachedLocalBridge = null;
+      cachedLocalBridgeAt = Date.now();
+      return null;
+    }
+    cachedLocalBridge = { uiPort, extToken, version: String((cfg && cfg.version) || '') };
+    cachedLocalBridgeAt = Date.now();
+    return cachedLocalBridge;
+  } catch {
+    cachedLocalBridge = null;
+    cachedLocalBridgeAt = Date.now();
+    return null;
+  }
+}
+
+async function postLocalBridge(path, payload, retryFresh) {
+  const cfg = await readLocalBridgeConfig(Boolean(retryFresh));
+  if (!cfg) return null;
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
+  try {
+    const resp = await fetch(`http://127.0.0.1:${cfg.uiPort}${path}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Ext-Token': cfg.extToken,
+      },
+      body: JSON.stringify(payload || {}),
+      signal: ctrl ? ctrl.signal : undefined,
+    });
+    if (resp.status === 401 && !retryFresh) {
+      cachedLocalBridge = null;
+      return postLocalBridge(path, payload, true);
+    }
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    if (!retryFresh) {
+      cachedLocalBridge = null;
+      return postLocalBridge(path, payload, true);
+    }
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function forwardExtensionRpc(msg) {
+  return postLocalBridge('/api/ext/rpc', msg, false);
+}
+
+async function listSupportedExtensionTabs() {
+  if (!chrome.tabs || typeof chrome.tabs.query !== 'function') return [];
+  try {
+    const tabs = await chrome.tabs.query({ url: EXT_SUPPORTED_TAB_PATTERNS });
+    return (Array.isArray(tabs) ? tabs : [])
+      .filter(t => t && t.url)
+      .slice(0, 64)
+      .map(t => ({
+        tabId: t.id,
+        title: String(t.title || '').trim() || 'Tab',
+        url: String(t.url || '').trim(),
+        active: Boolean(t.active),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function syncAutoProjectsFromHeartbeat(liveProjects) {
+  if (!Array.isArray(liveProjects)) return;
+  const { projects } = await loadStore();
+  const liveByPort = new Map();
+  for (const p of liveProjects) {
+    if (p && p.url && p.port) liveByPort.set(Number(p.port), p);
+  }
+  let changed = false;
+  const next = [];
+  for (const existing of projects) {
+    if (!existing) continue;
+    if (existing.source === 'auto') {
+      const live = existing.port ? liveByPort.get(Number(existing.port)) : null;
+      if (!live) {
+        runtime.delete(existing.id);
+        changed = true;
+        continue;
+      }
+      if (existing.url !== live.url || existing.name !== live.name || existing.folder !== live.folder || existing.iconDataUrl !== (live.iconDataUrl || '')) {
+        existing.url = live.url;
+        existing.name = live.name;
+        existing.folder = live.folder || '';
+        existing.iconDataUrl = live.iconDataUrl || '';
+        changed = true;
+      }
+      liveByPort.delete(Number(existing.port));
+      next.push(existing);
+    } else {
+      // Manual project: deduplicate by port/url if also reported live
+      if (existing.port && liveByPort.has(Number(existing.port))) {
+        const live = liveByPort.get(Number(existing.port));
+        if (live && live.url && existing.url !== live.url) {
+          existing.url = live.url;
+          changed = true;
+        }
+        liveByPort.delete(Number(existing.port));
+      }
+      next.push(existing);
+    }
+  }
+  for (const live of liveByPort.values()) {
+    next.push({
+      id: live.id || `local_${live.port}`,
+      name: live.name || `project-${live.port}`,
+      url: live.url,
+      folder: live.folder || '',
+      port: Number(live.port) || 0,
+      iconDataUrl: live.iconDataUrl || '',
+      enabled: true,
+      source: 'auto',
+    });
+    changed = true;
+  }
+  if (changed) {
+    await saveStore({ projects: next });
+  }
+}
+
+async function executeExtensionCommands(commands) {
+  if (!Array.isArray(commands) || !commands.length) return;
+  for (const cmd of commands) {
+    if (!cmd || typeof cmd !== 'object') continue;
+    try {
+      if (cmd.type === 'OPEN_TAB' && cmd.url && chrome.tabs && typeof chrome.tabs.create === 'function') {
+        await chrome.tabs.create({ url: String(cmd.url), active: Boolean(cmd.active) });
+      } else if (cmd.type === 'FOCUS_TAB' && typeof cmd.tabId === 'number' && chrome.tabs && typeof chrome.tabs.update === 'function') {
+        await chrome.tabs.update(cmd.tabId, { active: true });
+      } else if (cmd.type === 'REINJECT') {
+        await reinjectSupportedTabs();
+      }
+    } catch { /* ignore individual command failure */ }
+  }
+}
+
+async function runExtensionHeartbeat() {
+  if (extHeartbeatInFlight) return extHeartbeatInFlight;
+  const task = (async () => {
+    try {
+      const clientId = await getExtensionClientId();
+      const browser = detectExtensionBrowserName();
+      const version = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '';
+      const tabs = await listSupportedExtensionTabs();
+      const resp = await postLocalBridge('/api/ext/heartbeat', {
+        clientId,
+        browser,
+        version,
+        tabs,
+      }, false);
+      if (resp && resp.ok) {
+        if (resp.bridgeVersion) {
+          checkForExtensionUpdate(String(resp.bridgeVersion)).catch(() => {});
+        }
+        await syncAutoProjectsFromHeartbeat(resp.projects);
+        await executeExtensionCommands(resp.commands);
+      }
+      return resp;
+    } catch {
+      return null;
+    } finally {
+      extHeartbeatInFlight = null;
+    }
+  })();
+  extHeartbeatInFlight = task;
+  return task;
+}
 let lastExtUpdateStatus = {
   runningVersion: (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '',
   availableVersion: '',
@@ -992,6 +1259,7 @@ function ensureAutoUpdateAlarm() {
   try {
     if (chrome.alarms && typeof chrome.alarms.create === 'function') {
       chrome.alarms.create(AUTO_UPDATE_ALARM, { delayInMinutes: 1, periodInMinutes: 2 });
+      chrome.alarms.create(EXT_HEARTBEAT_ALARM, { delayInMinutes: 0.5, periodInMinutes: 0.5 });
     }
   } catch { /* ignore */ }
 }
@@ -1000,6 +1268,8 @@ if (chrome.alarms && chrome.alarms.onAlarm) {
   chrome.alarms.onAlarm.addListener(alarm => {
     if (alarm && alarm.name === AUTO_UPDATE_ALARM) {
       checkForExtensionUpdate('').catch(() => {});
+    } else if (alarm && alarm.name === EXT_HEARTBEAT_ALARM) {
+      runExtensionHeartbeat().catch(() => {});
     }
   });
 }
@@ -1034,6 +1304,7 @@ if (chrome.runtime && chrome.runtime.onInstalled) {
   chrome.runtime.onInstalled.addListener(() => {
     ensureAutoUpdateAlarm();
     ensureAutoMultiDownloadsAllowed();
+    runExtensionHeartbeat().catch(() => {});
     reinjectSupportedTabs().catch(() => {});
   });
 }
@@ -1043,6 +1314,7 @@ if (chrome.runtime && chrome.runtime.onStartup) {
     ensureAutoUpdateAlarm();
     ensureAutoMultiDownloadsAllowed();
     checkForExtensionUpdate('').catch(() => {});
+    runExtensionHeartbeat().catch(() => {});
     reinjectSupportedTabs().catch(() => {});
   });
 }
@@ -1050,6 +1322,27 @@ if (chrome.runtime && chrome.runtime.onStartup) {
 ensureAutoUpdateAlarm();
 ensureAutoMultiDownloadsAllowed();
 checkForExtensionUpdate('').catch(() => {});
+runExtensionHeartbeat().catch(() => {});
+
+let tabHeartbeatDebounce = null;
+function scheduleTabHeartbeat() {
+  if (tabHeartbeatDebounce) clearTimeout(tabHeartbeatDebounce);
+  tabHeartbeatDebounce = setTimeout(() => {
+    tabHeartbeatDebounce = null;
+    runExtensionHeartbeat().catch(() => {});
+  }, 1200);
+}
+
+if (chrome.tabs && chrome.tabs.onUpdated) {
+  chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+    const url = String((changeInfo && changeInfo.url) || (tab && tab.url) || '');
+    if (/(?:aistudio\.google\.com|gemini\.google\.com|claude\.ai|chat\.deepseek\.com|chat\.qwen\.ai)/i.test(url)) {
+      if (changeInfo.status === 'complete' || changeInfo.url || changeInfo.title) {
+        scheduleTabHeartbeat();
+      }
+    }
+  });
+}
 
 if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
   self.addEventListener('online', () => {
@@ -1069,6 +1362,7 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
 if (chrome.tabs && chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener(tabId => {
     tabSessionSettings.delete(`tab_${tabId}`);
+    scheduleTabHeartbeat();
   });
 }
 

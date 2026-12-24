@@ -2198,3 +2198,83 @@ fn watcher_skips_discovery_when_all_wanted_browsers_active_and_throttles_backoff
     assert!(!should_watcher_run_discovery(false, true, 2));
     assert!(should_watcher_run_discovery(false, true, 3));
 }
+
+#[tokio::test]
+async fn devtools_active_port_never_auto_reconnects_or_background_attaches_and_extension_bridge_works() {
+    // 1. Prompted DevToolsActivePort must NEVER silently auto-reconnect, background-attach,
+    //    or fall back to a direct serve->browser WebSocket (even during UI restarts).
+    assert!(!should_auto_reconnect_cdp_slot("DevToolsActivePort", true));
+    assert!(!should_auto_reconnect_cdp_slot("DevToolsActivePort", false));
+    assert!(should_auto_reconnect_cdp_slot("http:9229", true));
+    assert!(!should_auto_reconnect_cdp_slot("http:9229", false));
+    assert!(!should_background_attach_cdp_endpoint("DevToolsActivePort"));
+    assert!(should_background_attach_cdp_endpoint("http:9229"));
+    assert!(should_refuse_direct_prompted_cdp("DevToolsActivePort", false, false));
+    assert!(!should_refuse_direct_prompted_cdp("DevToolsActivePort", true, false));
+    assert!(!should_refuse_direct_prompted_cdp("DevToolsActivePort", false, true));
+    assert!(!should_refuse_direct_prompted_cdp("http:9229", false, false));
+    assert!(crate::platform::is_third_party_automation_chromium_args(&[
+        "msedge.exe".into(),
+        "--user-data-dir=C:/Temp/rebound-ui-qa-abc/browser-profile".into(),
+    ]));
+
+    // 2. Extension bridge heartbeat registers tabs without CDP & powers open_surface_tab
+    let mgr = AiStudioManager::default();
+    let http = reqwest::Client::new();
+    let hb = mgr
+        .handle_extension_heartbeat(
+            http.clone(),
+            json!({
+                "clientId": "ext-test-chrome",
+                "browser": "Chrome",
+                "version": "3.55.0",
+                "tabs": [
+                    { "tabId": 101, "title": "Gemini", "url": "https://gemini.google.com/u/1/app/abc", "active": true },
+                    { "tabId": 102, "title": "DeepSeek", "url": "https://chat.deepseek.com/a/chat/s/123", "active": false }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(hb["ok"], json!(true));
+    assert!(mgr.has_live_extension_for_family("chrome"));
+    assert!(!mgr.has_live_extension_for_family("brave"));
+
+    let st = mgr.status_json().await;
+    assert_eq!(st["connected"], json!(true));
+    assert_eq!(st["transport"], json!("extension"));
+    assert_eq!(st["attachedTabs"], json!(2));
+    assert_eq!(st["extensionClients"].as_array().map(|a| a.len()), Some(1));
+
+    let opened = mgr.open_surface_tab("chat", None).await.expect("open_surface_tab via extension");
+    assert_eq!(opened["ok"], json!(true));
+    assert_eq!(opened["transport"], json!("extension"));
+
+    let hb2 = mgr
+        .handle_extension_heartbeat(
+            http.clone(),
+            json!({
+                "clientId": "ext-test-chrome",
+                "browser": "Chrome",
+                "version": "3.55.0",
+                "tabs": []
+            }),
+        )
+        .await;
+    let cmds = hb2["commands"].as_array().expect("commands array");
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0]["type"], json!("OPEN_TAB"));
+
+    // 3. Extension RPC handles non-CDP calls cleanly
+    let prefs_resp = mgr
+        .handle_extension_rpc(
+            http,
+            json!({ "type": "GET_AUTOCONTINUE_PROFILE_PREFS", "profileKey": "default", "browser": "Chrome" }),
+        )
+        .await;
+    assert_eq!(prefs_resp["ok"], json!(true));
+    assert!(prefs_resp["promptPreset"].is_string());
+
+    // 4. Disconnecting an extension-linked browser removes it from live extension clients
+    mgr.disconnect_browser("ext:ext-test-chrome");
+    assert!(!mgr.has_live_extension_for_family("chrome"));
+}

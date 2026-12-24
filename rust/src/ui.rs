@@ -107,6 +107,7 @@ struct UiState {
     port: u16,
     bind_host: String,
     token: String,
+    ext_token: String,
     cli_allowed_hosts: Vec<String>,
     cli_embed_origins: Vec<String>,
     cli_cors_origins: Vec<String>,
@@ -484,10 +485,12 @@ async fn run_ui_server_inner(
     enrich_update_info(&mut initial_update, &just_updated_from_val);
     let stop = Arc::new(tokio::sync::Notify::new());
 
+    let ext_token = random_hex(24);
     let state = UiState {
         port,
         bind_host: actual_bind_host,
         token: token.clone(),
+        ext_token: ext_token.clone(),
         cli_allowed_hosts,
         cli_embed_origins,
         cli_cors_origins,
@@ -560,6 +563,7 @@ async fn run_ui_server_inner(
         });
     }
     let _ = crate::aistudio::sync_unpacked_extension_dir();
+    crate::aistudio::sync_extension_bridge_config(port, &ext_token, &state.repo_root);
     {
         let st_ask = state.clone();
         crate::aistudio::set_ask_notifier(move |ev| {
@@ -811,6 +815,7 @@ async fn run_ui_server_inner(
         open_app_window(&url, size, pos);
     }
 
+    let repo_root_cleanup = state.repo_root.clone();
     let app = Router::new()
         .route(
             "/api/film",
@@ -840,6 +845,7 @@ async fn run_ui_server_inner(
     }
 
     let srv_file_cleanup = srv_file.clone();
+    let repo_root_shutdown = repo_root_cleanup.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {
@@ -847,10 +853,12 @@ async fn run_ui_server_inner(
                 _ = stop.notified() => {}
             }
             let _ = fs::remove_file(&srv_file_cleanup);
+            crate::aistudio::clear_extension_bridge_config(&repo_root_shutdown);
         })
         .await?;
 
     let _ = fs::remove_file(&srv_file);
+    crate::aistudio::clear_extension_bridge_config(&repo_root_cleanup);
     Ok(())
 }
 
@@ -859,6 +867,66 @@ use funnel_health::*;
 
 mod security_http;
 use security_http::*;
+
+fn is_extension_origin(origin: &str) -> bool {
+    let low = origin.trim().to_ascii_lowercase();
+    (low.starts_with("chrome-extension://") || low.starts_with("moz-extension://"))
+        && !low.contains('\r')
+        && !low.contains('\n')
+}
+
+async fn handle_ui_extension_bridge(
+    state: &UiState,
+    path: &str,
+    headers: &HeaderMap,
+    req_origin: Option<&str>,
+    embed_origins: &str,
+    body: &Bytes,
+) -> Response {
+    if let Some(o) = req_origin {
+        if !is_extension_origin(o) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "extension origin required" })),
+            )
+                .into_response();
+        }
+    }
+    let ext_tok = headers
+        .get("x-ext-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if ext_tok.is_empty() || !safe_equal(ext_tok, &state.ext_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "invalid extension token" })),
+        )
+            .into_response();
+    }
+    let payload: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+    let out = if path == "/api/ext/heartbeat" {
+        state
+            .aistudio
+            .handle_extension_heartbeat(state.http_client.clone(), payload)
+            .await
+    } else {
+        state
+            .aistudio
+            .handle_extension_rpc(state.http_client.clone(), payload)
+            .await
+    };
+    let mut resp = Json(out).into_response();
+    ui_security_headers(&mut resp, embed_origins);
+    if let Some(o) = req_origin.filter(|s| is_extension_origin(s)) {
+        if let Ok(v) = o.trim().parse() {
+            resp.headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+        }
+        resp.headers_mut()
+            .insert(header::VARY, "Origin".parse().unwrap());
+    }
+    resp
+}
 
 async fn handle_ui_request(
     State(state): State<UiState>,
@@ -881,6 +949,7 @@ async fn handle_ui_request(
     let req_origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
 
     let path = uri.path();
+    let is_ext_route = path == "/api/ext/heartbeat" || path == "/api/ext/rpc";
     if method == Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
         if path == "/embed.js" {
@@ -888,10 +957,27 @@ async fn handle_ui_request(
                 .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
             resp.headers_mut()
                 .insert(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS".parse().unwrap());
+        } else if is_ext_route {
+            if let Some(o) = req_origin.filter(|s| is_extension_origin(s)) {
+                if let Ok(v) = o.trim().parse() {
+                    resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+                }
+                resp.headers_mut()
+                    .insert(header::ACCESS_CONTROL_ALLOW_METHODS, "POST, OPTIONS".parse().unwrap());
+                resp.headers_mut().insert(
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    "X-Ext-Token, Content-Type".parse().unwrap(),
+                );
+                resp.headers_mut().insert(header::VARY, "Origin".parse().unwrap());
+            }
         } else {
             apply_ui_cors(&mut resp, req_origin, &cors_origins);
         }
         return resp;
+    }
+
+    if is_ext_route {
+        return handle_ui_extension_bridge(&state, path, &headers, req_origin, &embed_origins, &body).await;
     }
 
     if method == Method::GET {
