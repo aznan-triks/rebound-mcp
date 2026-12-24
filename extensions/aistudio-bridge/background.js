@@ -5,6 +5,7 @@ importScripts('protocol.js');
 
 const DEFAULT_SETTINGS = {
   mode: 'full_auto', // 'full_auto' | 'read_auto' | 'manual'
+  allowWebWrites: false, // Explicit user override to allow side-effect tools even when Web Search is active
   autoInject: false,
   maxConsecutiveTurns: 25, // 0 = unlimited
   turnDelayMs: 120,
@@ -449,6 +450,9 @@ async function handleMessage(msg, sender) {
   switch (msg && msg.type) {
     case 'GET_STATE': {
       // Refresh local UI heartbeat/auto-discovered projects in background (non-blocking if UI is closed)
+      if (!extStreamRunning) {
+        connectLocalEventStream().catch(() => {});
+      }
       if (msg.autoConnect !== false) {
         await runExtensionHeartbeat().catch(() => {});
       }
@@ -531,6 +535,7 @@ async function handleMessage(msg, sender) {
       const next = Object.assign({}, base);
       const cleanPatch = {};
       if (patch.mode && ['full_auto', 'read_auto', 'manual'].includes(patch.mode)) { next.mode = patch.mode; cleanPatch.mode = next.mode; }
+      if (typeof patch.allowWebWrites === 'boolean') { next.allowWebWrites = patch.allowWebWrites; cleanPatch.allowWebWrites = next.allowWebWrites; }
       if (typeof patch.autoInject === 'boolean') { next.autoInject = patch.autoInject; cleanPatch.autoInject = next.autoInject; }
       if (typeof patch.maxConsecutiveTurns === 'number' && Number.isFinite(patch.maxConsecutiveTurns)) {
         next.maxConsecutiveTurns = Math.max(0, Math.min(5000, Math.round(patch.maxConsecutiveTurns)));
@@ -626,8 +631,14 @@ async function handleMessage(msg, sender) {
         const { projects, settings: storedSettings } = await loadStore();
         const sessionPatch = tabSessionSettings.get(tabKey);
         const settings = sessionPatch ? Object.assign({}, storedSettings, sessionPatch) : storedSettings;
-        const rawMode = String(settings.mode || 'auto').trim();
-        const effectiveMode = (webToolsActive && rawMode !== 'manual') ? 'read_auto' : rawMode;
+        const rawMode = String(
+          (['full_auto', 'auto', 'read_auto', 'manual'].includes(String(msg.modeOverride || '').trim())
+            ? msg.modeOverride
+            : settings.mode) || 'auto'
+        ).trim();
+        const allowWebWrites = Boolean(msg.allowWebWrites || settings.allowWebWrites);
+        const effectiveWebGuard = webToolsActive && !(allowWebWrites && (rawMode === 'auto' || rawMode === 'full_auto'));
+        const effectiveMode = (effectiveWebGuard && rawMode !== 'manual') ? 'read_auto' : rawMode;
         const allReadOnly = calls.every(c => c.valid && !ReboundProtocol.isWriteTool(c.tool));
 
         const execOne = async (call, idx) => {
@@ -943,7 +954,7 @@ async function readLocalBridgeConfig(forceRefresh) {
     const resp = await fetch(url, { cache: 'no-store' });
     if (!resp.ok) {
       cachedLocalBridge = null;
-      cachedLocalBridgeAt = Date.now();
+      cachedLocalBridgeAt = 0;
       return null;
     }
     const cfg = await resp.json();
@@ -951,7 +962,7 @@ async function readLocalBridgeConfig(forceRefresh) {
     const extToken = String((cfg && cfg.extToken) || '').trim();
     if (!Number.isFinite(uiPort) || uiPort <= 0 || !extToken) {
       cachedLocalBridge = null;
-      cachedLocalBridgeAt = Date.now();
+      cachedLocalBridgeAt = 0;
       return null;
     }
     cachedLocalBridge = { uiPort, extToken, version: String((cfg && cfg.version) || '') };
@@ -959,7 +970,7 @@ async function readLocalBridgeConfig(forceRefresh) {
     return cachedLocalBridge;
   } catch {
     cachedLocalBridge = null;
-    cachedLocalBridgeAt = Date.now();
+    cachedLocalBridgeAt = 0;
     return null;
   }
 }
@@ -1785,6 +1796,7 @@ if (chrome.runtime && chrome.runtime.onInstalled) {
     ensureAutoUpdateAlarm();
     ensureAutoMultiDownloadsAllowed();
     runExtensionHeartbeat().catch(() => {});
+    connectLocalEventStream().catch(() => {});
     reinjectSupportedTabs().catch(() => {});
   });
 }
@@ -1795,6 +1807,7 @@ if (chrome.runtime && chrome.runtime.onStartup) {
     ensureAutoMultiDownloadsAllowed();
     checkForExtensionUpdate('').catch(() => {});
     runExtensionHeartbeat().catch(() => {});
+    connectLocalEventStream().catch(() => {});
     reinjectSupportedTabs().catch(() => {});
   });
 }
@@ -1819,6 +1832,7 @@ if (chrome.tabs && chrome.tabs.onUpdated) {
     const url = String((changeInfo && changeInfo.url) || (tab && tab.url) || '');
     if (/(?:aistudio\.google\.com|gemini\.google\.com|claude\.ai|chat\.deepseek\.com|chat\.qwen\.ai)/i.test(url)) {
       if (changeInfo.status === 'complete' || changeInfo.url || changeInfo.title) {
+        if (!extStreamRunning) connectLocalEventStream().catch(() => {});
         scheduleTabHeartbeat();
       }
     }

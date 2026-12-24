@@ -65,23 +65,60 @@ pub fn sync_unpacked_extension_to(target_dir: &Path) -> Result<usize> {
     Ok(updated)
 }
 
-/// Synchronizes the managed unpacked extension directory (and any non-git sibling
-/// `<exe_dir>/extensions/aistudio-bridge` directory if it already exists) with the embedded assets.
-pub fn sync_unpacked_extension_dir() -> PathBuf {
+/// Resolves all unpacked extension directories that should receive embedded asset sync
+/// and ephemeral `bridge-local.json` updates (managed data dir, non-git sibling dir,
+/// legacy default `~/.easy-mcp/extension/aistudio-bridge` if already present, and optional dev checkout).
+pub(crate) fn collect_extension_sync_dirs(repo_root: Option<&Path>, include_dev: bool) -> Vec<PathBuf> {
     let managed = managed_extension_dir();
-    if let Err(e) = sync_unpacked_extension_to(&managed) {
-        crate::debug_log::warn(
-            "aistudio.ext",
-            format!("failed to sync managed extension dir {}: {e}", managed.display()),
-        );
-    }
+    let mut dirs: Vec<PathBuf> = vec![managed.clone()];
+    let mut push_unique = |cand: PathBuf| {
+        let norm = crate::config::display_path(&cand);
+        if !dirs.iter().any(|d| crate::config::display_path(d).eq_ignore_ascii_case(&norm)) {
+            dirs.push(cand);
+        }
+    };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             let sibling = exe_dir.join("extensions").join("aistudio-bridge");
-            // Never touch a live git development checkout.
-            if sibling.is_dir() && !exe_dir.join(".git").exists() && sibling != managed {
-                let _ = sync_unpacked_extension_to(&sibling);
+            // Never touch a live git development checkout for asset sync.
+            if sibling.is_dir() && !exe_dir.join(".git").exists() {
+                push_unique(sibling);
             }
+        }
+    }
+    let home_in_temp = easy_mcp_home().starts_with(std::env::temp_dir());
+    if !home_in_temp {
+        // When running with a portable/custom data dir (e.g. H:\...\data), also keep the legacy
+        // default `~/.easy-mcp/extension/aistudio-bridge` folder synchronized if it already exists
+        // so browser profiles that loaded the extension from the default path stay connected.
+        let legacy_default = crate::config::default_easy_mcp_home()
+            .join("extension")
+            .join("aistudio-bridge");
+        if legacy_default.join("manifest.json").is_file() {
+            push_unique(legacy_default);
+        }
+        if include_dev && std::env::var("EASY_MCP_NO_EXT_DEV_SYNC").is_err() {
+            if let Some(root) = repo_root {
+                let dev_ext = root.join("extensions").join("aistudio-bridge");
+                if dev_ext.join("manifest.json").is_file() {
+                    push_unique(dev_ext);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// Synchronizes the managed unpacked extension directory (plus any non-git sibling
+/// or legacy default extension directory if it already exists) with the embedded assets.
+pub fn sync_unpacked_extension_dir() -> PathBuf {
+    let managed = managed_extension_dir();
+    for dir in collect_extension_sync_dirs(None, false) {
+        if let Err(e) = sync_unpacked_extension_to(&dir) {
+            crate::debug_log::warn(
+                "aistudio.ext",
+                format!("failed to sync extension dir {}: {e}", dir.display()),
+            );
         }
     }
     managed
@@ -103,24 +140,7 @@ pub fn sync_extension_bridge_config(ui_port: u16, ext_token: &str, repo_root: &P
     let Ok(bytes) = serde_json::to_vec_pretty(&payload) else {
         return;
     };
-    let mut dirs: Vec<PathBuf> = vec![managed_extension_dir()];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let sibling = exe_dir.join("extensions").join("aistudio-bridge");
-            if sibling.is_dir() && !exe_dir.join(".git").exists() && !dirs.contains(&sibling) {
-                dirs.push(sibling);
-            }
-        }
-    }
-    // Also update the dev checkout extension folder when running outside temporary test homes.
-    let home_in_temp = easy_mcp_home().starts_with(std::env::temp_dir());
-    if !home_in_temp && std::env::var("EASY_MCP_NO_EXT_DEV_SYNC").is_err() {
-        let dev_ext = repo_root.join("extensions").join("aistudio-bridge");
-        if dev_ext.join("manifest.json").is_file() && !dirs.contains(&dev_ext) {
-            dirs.push(dev_ext);
-        }
-    }
-    for dir in dirs {
+    for dir in collect_extension_sync_dirs(Some(repo_root), true) {
         if dir.is_dir() {
             let _ = crate::config::write_atomic(&dir.join("bridge-local.json"), &bytes, false);
         }
@@ -129,23 +149,7 @@ pub fn sync_extension_bridge_config(ui_port: u16, ext_token: &str, repo_root: &P
 
 /// Removes runtime `bridge-local.json` bootstrap files on clean UI shutdown.
 pub fn clear_extension_bridge_config(repo_root: &Path) {
-    let mut dirs: Vec<PathBuf> = vec![managed_extension_dir()];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let sibling = exe_dir.join("extensions").join("aistudio-bridge");
-            if sibling.is_dir() && !exe_dir.join(".git").exists() && !dirs.contains(&sibling) {
-                dirs.push(sibling);
-            }
-        }
-    }
-    let home_in_temp = easy_mcp_home().starts_with(std::env::temp_dir());
-    if !home_in_temp && std::env::var("EASY_MCP_NO_EXT_DEV_SYNC").is_err() {
-        let dev_ext = repo_root.join("extensions").join("aistudio-bridge");
-        if dev_ext.join("manifest.json").is_file() && !dirs.contains(&dev_ext) {
-            dirs.push(dev_ext);
-        }
-    }
-    for dir in dirs {
+    for dir in collect_extension_sync_dirs(Some(repo_root), true) {
         let _ = fs::remove_file(dir.join("bridge-local.json"));
     }
 }
@@ -2799,6 +2803,18 @@ async fn execute_calls_concurrent(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    let allow_web_writes = msg
+        .get("allowWebWrites")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mode_override = msg
+        .get("modeOverride")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|m| matches!(*m, "full_auto" | "auto" | "read_auto" | "manual"))
+        .map(str::to_string);
+
     let all_read_only = calls.len() > 1
         && calls.iter().all(|c| {
             let valid = c["valid"].as_bool().unwrap_or(false);
@@ -2810,7 +2826,11 @@ async fn execute_calls_concurrent(
     let mut prepared: Vec<PreparedCall> = Vec::with_capacity(calls.len());
     let (client, seq, total_calls, result_budget) = {
         let mut b = bridge.lock().await;
-        let effective_mode = b.effective_settings_for_tab(&cdp_sid).mode.clone();
+        let effective_mode = mode_override
+            .clone()
+            .unwrap_or_else(|| b.effective_settings_for_tab(&cdp_sid).mode.clone());
+        let effective_web_tools_active = web_tools_active
+            && !(allow_web_writes && matches!(effective_mode.as_str(), "auto" | "full_auto"));
         b.refresh_projects_if_stale(Duration::from_secs(10)).await;
         let needs_fresh = calls.iter().any(|c| {
             let t = c["tool"].as_str().unwrap_or("").trim();
@@ -2840,7 +2860,7 @@ async fn execute_calls_concurrent(
                 continue;
             }
             if let Err(gate_err) =
-                check_backend_mode_gate(&effective_mode, &tool, user_approved, web_tools_active)
+                check_backend_mode_gate(&effective_mode, &tool, user_approved, effective_web_tools_active)
             {
                 slots[idx] = Some((
                     json!({
@@ -4422,6 +4442,8 @@ impl AiStudioManager {
             },
             "connectedBrowsers": connected_browsers,
             "extensionClients": ext_clients_json,
+            "extensionDir": crate::config::display_path(&managed_extension_dir()),
+            "extensionBridgeReady": managed_extension_dir().join("bridge-local.json").is_file(),
             "transport": if !ext_clients_json.is_empty() && primary_port == 0 { "extension" } else if primary_port > 0 { "cdp" } else { "idle" },
             "attachedTabs": combined_tabs.len(),
             "verifiedTabs": total_verified_tabs,

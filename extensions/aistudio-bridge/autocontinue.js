@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.56.0';
+  const AUTOCONTINUE_VERSION = '3.57.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -144,8 +144,10 @@
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
     autoAllow: true, // Auto-accept Allow / Autoriser tool permission prompts while enabled
+    autoClickContinue: false, // Standalone opt-in: auto-click "Continue" / "Continuer" cutoff buttons even when Auto-Continue is OFF
     autoAttach: true, // Auto-attach MCP-queued media & [REBOUND_ATTACH: ...] files into the chat
     autoExtract: true, // Auto-extract generated media on [REBOUND_EXTRACT...] directives
+    toolBridgeAllowWebWrites: false, // Explicit opt-in: allow Full Auto writes even when Web Search is active
     continueMode: 'until_done', // 'until_done' (default: continue until explicit done or user question) | 'cues_only'
     promptPreset: 'general', // 'general' (neutral default) | 'dev' (tests/verification/commit)
     maxConsecutive: 8,
@@ -1199,6 +1201,76 @@
     return /(something went wrong|une erreur s'est produite|network error|erreur reseau|try again|reessayer|temporarily unavailable|rate limit|too many requests|connection lost|connexion perdue|failed to generate)/i.test(ascii);
   }
 
+  function isRetryableErrorText(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return false;
+    if (isManualStopBannerText(raw)) return false;
+    if (parseRateLimitBanner(raw)) return false;
+    if (isTransientErrorText(raw)) return true;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    return /(server is busy|serveur.*occupe|service unavailable|service indisponible|\u670d\u52a1\u5668\u7e41\u5fd9)/i.test(ascii);
+  }
+
+  function findErrorScopedRetryButton(doc, adapter, opts) {
+    const root = doc || (typeof document !== 'undefined' ? document : null);
+    if (!root || typeof root.querySelectorAll !== 'function') return null;
+    const o = opts || {};
+    const labelRe = o.labelRe || /^(?:retry|try again|reessayer|\u91cd\u8bd5)$/i;
+    const errContainerLabelRe = o.errorContainerLabelRe || /^(?:retry|try again|regenerate|reessayer|regenerer|\u91cd\u8bd5)$/i;
+    const errContainerSel = o.errorContainerSelector || '[role="alert"], .error-message, .response-error, .ds-message-error, snack-bar-container, [data-testid*="error" i], [class*="error-banner" i], [class*="error-message" i], [class*="message-error" i]';
+    const excludedTurnSel = o.excludedTurnSelector || '';
+    const isAsciiBtnMatch = (btn, re) => {
+      if (!btn || (btn.closest && btn.closest('#rebound-autocontinue-host'))) return false;
+      if (!isVisible(btn) || btn.disabled || (btn.getAttribute && btn.getAttribute('aria-disabled') === 'true')) return false;
+      const lbl = cleanButtonLabel(btn);
+      const ascii = lbl.normalize ? lbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : lbl;
+      return re.test(ascii);
+    };
+    const modelTurns = adapter && typeof adapter.findModelTurns === 'function' ? adapter.findModelTurns(root) : [];
+    const lastTurn = modelTurns.length ? modelTurns[modelTurns.length - 1] : null;
+    const isInsideEarlierTurn = el => {
+      if (!el || modelTurns.length <= 1) return false;
+      for (let i = 0; i < modelTurns.length - 1; i++) {
+        const t = modelTurns[i];
+        if (t && (t === el || (typeof t.contains === 'function' && t.contains(el)))) return true;
+      }
+      return false;
+    };
+
+    // 1. Prefer a Retry button strictly inside the most recent explicit retryable error banner/container.
+    const errContainers = [...root.querySelectorAll(errContainerSel)];
+    for (let i = errContainers.length - 1; i >= 0; i--) {
+      const box = errContainers[i];
+      if (!box || (box.closest && box.closest('#rebound-autocontinue-host'))) continue;
+      if (excludedTurnSel && box.closest && box.closest(excludedTurnSel)) continue;
+      if (isInsideEarlierTurn(box) || !isVisible(box)) continue;
+      const boxTxt = String(box.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!boxTxt || boxTxt.length > 360 || !isRetryableErrorText(boxTxt)) continue;
+      const btns = typeof box.querySelectorAll === 'function'
+        ? [...box.querySelectorAll('button, [role="button"]')]
+        : [];
+      for (let j = btns.length - 1; j >= 0; j--) {
+        const b = btns[j];
+        if (isInsideEarlierTurn(b)) continue;
+        if (isAsciiBtnMatch(b, errContainerLabelRe)) return b;
+      }
+    }
+
+    // 2. Fallback: ONLY when an active retryable error text is detected elsewhere on the page,
+    // allow a Retry button strictly inside the LAST model turn (never an earlier message).
+    const activeErr = adapter && typeof adapter.detectErrorText === 'function'
+      ? String(adapter.detectErrorText(root) || '').trim()
+      : '';
+    if (!activeErr || !isRetryableErrorText(activeErr) || !lastTurn || typeof lastTurn.querySelectorAll !== 'function') {
+      return null;
+    }
+    const turnBtns = [...lastTurn.querySelectorAll('button, [role="button"]')];
+    for (let j = turnBtns.length - 1; j >= 0; j--) {
+      if (isAsciiBtnMatch(turnBtns[j], labelRe)) return turnBtns[j];
+    }
+    return null;
+  }
+
   /**
    * Pure state classifier for any supported AI web UI turn snapshot.
    * snapshot = {
@@ -1252,7 +1324,7 @@
       return { state: 'awaiting_response', action: 'wait', reason: 'awaiting_model_response' };
     }
 
-    if (isMcpConnectingText(snap.lastTurnText) && !snap.hasRetryButton && !isTransientErrorText(snap.errorText)) {
+    if (isMcpConnectingText(snap.lastTurnText) && !snap.hasRetryButton && !isRetryableErrorText(snap.errorText)) {
       return { state: 'mcp_connecting', action: 'wait', reason: 'mcp_tool_connecting' };
     }
 
@@ -1403,7 +1475,7 @@
       };
     }
 
-    if (snap.hasRetryButton || isTransientErrorText(errText)) {
+    if (isRetryableErrorText(errText)) {
       if (rateLimit && rateLimit.limited) {
         return gateRateLimit({ state: 'transient_error', action: 'send_retry', reason: 'rate_limit' });
       }
@@ -3724,14 +3796,9 @@
       return bestBtn;
     },
     findRetryButton(doc) {
-      const root = doc || document;
-      const btns = [...root.querySelectorAll('button:not([disabled])')].filter(isVisible);
-      return btns.find(b => {
-        if (b.closest('#rebound-autocontinue-host') || b.getAttribute('aria-disabled') === 'true') return false;
-        const txt = cleanButtonLabel(b);
-        const ascii = txt.normalize ? txt.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : txt;
-        return /^(retry|reessayer|try again)$/i.test(ascii);
-      }) || null;
+      return findErrorScopedRetryButton(doc || document, this, {
+        excludedTurnSelector: 'user-query, .user-query-container',
+      });
     },
     detectErrorText(doc) {
       const root = doc || document;
@@ -4637,20 +4704,18 @@
       return null;
     },
     findRetryButton(doc) {
-      const root = doc || document;
-      const btns = [...root.querySelectorAll('button')].filter(
-        b => !b.closest('#rebound-autocontinue-host') && isVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
-      );
-      return btns.find(b => /^(retry|try again|r\u00e9essayer)$/i.test(cleanButtonLabel(b))) || null;
+      return findErrorScopedRetryButton(doc || document, this, {
+        excludedTurnSelector: '[data-testid="assistant-message"], .font-claude-message, .font-claude-response, [data-testid="user-message"], .font-user-message',
+      });
     },
     detectErrorText(doc) {
       const root = doc || document;
       const els = root.querySelectorAll('[role="alert"], [data-testid*="error" i], [class*="error" i]');
       for (const el of els) {
-        if (el.closest('#rebound-autocontinue-host') || el.closest('[data-testid="assistant-message"]')) continue;
+        if (el.closest && el.closest('#rebound-autocontinue-host, [data-testid="assistant-message"], .font-claude-message, .font-claude-response, [data-testid="user-message"], .font-user-message')) continue;
         if (!isVisible(el)) continue;
         const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
-        if (txt && txt.length <= 260 && isTransientErrorText(txt)) return txt;
+        if (txt && txt.length <= 260 && isRetryableErrorText(txt)) return txt;
       }
       return '';
     },
@@ -4908,6 +4973,7 @@
     label: 'DeepSeek',
     supportsProjectSelector: true,
     supportsToolBridge: true,
+    supportsAllowPrompts: false,
     supportsQuotaMonitor: false,
     defaultResultBudgetChars: 28000,
     contextWindowTokens: 128000,
@@ -5025,17 +5091,20 @@
       const btns = [...root.querySelectorAll('button, [role="button"]')].filter(
         b => !(b.closest && b.closest('#rebound-autocontinue-host')) && isVisible(b) && !b.disabled && (!b.getAttribute || b.getAttribute('aria-disabled') !== 'true')
       );
-      return btns.find(b => /^(?:continue|continuer|continue generating|continuer la g\u00e9n\u00e9ration|\u7ee7\u7eed\u751f\u6210)$/i.test(cleanButtonLabel(b))) || null;
+      return btns.find(b => {
+        const lbl = cleanButtonLabel(b);
+        const aria = String((b.getAttribute && (b.getAttribute('aria-label') || b.getAttribute('title'))) || '').trim();
+        const re = /^(?:continue|continuer|continue generating|continuer la g\u00e9n\u00e9ration|continue response|continuer la r\u00e9ponse|keep generating|\u7ee7\u7eed|\u7ee7\u7eed\u751f\u6210|\u7ee7\u7eed\u56de\u7b54)$/i;
+        return re.test(lbl) || (aria && re.test(aria));
+      }) || null;
     },
     findConfirmButton() {
       return null;
     },
     findRetryButton(doc) {
-      const root = doc || document;
-      const btns = [...root.querySelectorAll('button, [role="button"]')].filter(
-        b => !(b.closest && b.closest('#rebound-autocontinue-host, .ds-markdown')) && isVisible(b) && !b.disabled && (!b.getAttribute || b.getAttribute('aria-disabled') !== 'true')
-      );
-      return btns.find(b => /^(?:retry|try again|regenerate|r\u00e9essayer|reg\u00e9n\u00e9rer|\u91cd\u8bd5)$/i.test(cleanButtonLabel(b))) || null;
+      return findErrorScopedRetryButton(doc || document, this, {
+        excludedTurnSelector: '.ds-markdown, [data-message-author-role="user"], .ds-user-message',
+      });
     },
     detectErrorText(doc) {
       const root = doc || document;
@@ -5271,6 +5340,7 @@
     label: 'Qwen',
     supportsProjectSelector: true,
     supportsToolBridge: true,
+    supportsAllowPrompts: false,
     supportsQuotaMonitor: false,
     defaultResultBudgetChars: 28000,
     contextWindowTokens: 128000,
@@ -5385,17 +5455,20 @@
       const btns = [...root.querySelectorAll('button, [role="button"]')].filter(
         b => !(b.closest && b.closest('#rebound-autocontinue-host')) && isVisible(b) && !b.disabled && (!b.getAttribute || b.getAttribute('aria-disabled') !== 'true')
       );
-      return btns.find(b => /^(?:continue|continuer|continue generating|continuer la g\u00e9n\u00e9ration|\u7ee7\u7eed\u751f\u6210)$/i.test(cleanButtonLabel(b))) || null;
+      return btns.find(b => {
+        const lbl = cleanButtonLabel(b);
+        const aria = String((b.getAttribute && (b.getAttribute('aria-label') || b.getAttribute('title'))) || '').trim();
+        const re = /^(?:continue|continuer|continue generating|continuer la g\u00e9n\u00e9ration|continue response|continuer la r\u00e9ponse|keep generating|\u7ee7\u7eed|\u7ee7\u7eed\u751f\u6210|\u7ee7\u7eed\u56de\u7b54)$/i;
+        return re.test(lbl) || (aria && re.test(aria));
+      }) || null;
     },
     findConfirmButton() {
       return null;
     },
     findRetryButton(doc) {
-      const root = doc || document;
-      const btns = [...root.querySelectorAll('button, [role="button"]')].filter(
-        b => !(b.closest && b.closest('#rebound-autocontinue-host, .response-message-content')) && isVisible(b) && !b.disabled && (!b.getAttribute || b.getAttribute('aria-disabled') !== 'true')
-      );
-      return btns.find(b => /^(?:retry|try again|regenerate|r\u00e9essayer|reg\u00e9n\u00e9rer|\u91cd\u8bd5)$/i.test(cleanButtonLabel(b))) || null;
+      return findErrorScopedRetryButton(doc || document, this, {
+        excludedTurnSelector: '.response-message-content, [data-message-author-role="user"], .chat-user-message, .user-message-content',
+      });
     },
     detectErrorText(doc) {
       const root = doc || document;
@@ -5708,18 +5781,55 @@
     const state = {
       enabled: false, // Always starts OFF per tab
       autoAllow: DEFAULT_CONFIG.autoAllow,
+      autoClickContinue: (() => {
+        try {
+          const saved = localStorage.getItem(`rebound_ac_autoclick_continue_v1:${adapter.id}`);
+          return saved === null ? Boolean(DEFAULT_CONFIG.autoClickContinue) : saved === '1';
+        } catch {
+          return Boolean(DEFAULT_CONFIG.autoClickContinue);
+        }
+      })(),
+      continueClickCount: 0,
       autoAttach: DEFAULT_CONFIG.autoAttach,
       autoExtract: DEFAULT_CONFIG.autoExtract,
-      continueMode: DEFAULT_CONFIG.continueMode,
+      continueMode: (() => {
+        try {
+          const saved = localStorage.getItem(`rebound_ac_continue_mode_v1:${adapter.id}`);
+          return (saved === 'until_done' || saved === 'cues_only') ? saved : DEFAULT_CONFIG.continueMode;
+        } catch {
+          return DEFAULT_CONFIG.continueMode;
+        }
+      })(),
       promptPreset: DEFAULT_CONFIG.promptPreset,
-      maxConsecutive: DEFAULT_CONFIG.maxConsecutive,
-      maxRetries: DEFAULT_CONFIG.maxRetries,
+      maxConsecutive: (() => {
+        try {
+          const saved = localStorage.getItem(`rebound_ac_max_turns_v1:${adapter.id}`);
+          return saved !== null ? normalizeTurnCap(saved, DEFAULT_CONFIG.maxConsecutive) : DEFAULT_CONFIG.maxConsecutive;
+        } catch {
+          return DEFAULT_CONFIG.maxConsecutive;
+        }
+      })(),
+      maxRetries: (() => {
+        try {
+          const saved = parseInt(localStorage.getItem(`rebound_ac_max_retries_v1:${adapter.id}`) || '', 10);
+          return Number.isFinite(saved) && saved >= 0 && saved <= 10 ? saved : DEFAULT_CONFIG.maxRetries;
+        } catch {
+          return DEFAULT_CONFIG.maxRetries;
+        }
+      })(),
       maxAutoAllows: DEFAULT_CONFIG.maxAutoAllows,
       settleMs: DEFAULT_CONFIG.settleMs,
       allowSettleMs: DEFAULT_CONFIG.allowSettleMs,
       cooldownMs: DEFAULT_CONFIG.cooldownMs,
       allowCooldownMs: DEFAULT_CONFIG.allowCooldownMs,
-      minDelaySec: DEFAULT_CONFIG.minDelaySec,
+      minDelaySec: (() => {
+        try {
+          const saved = parseInt(localStorage.getItem(`rebound_ac_min_delay_v1:${adapter.id}`) || '', 10);
+          return Number.isFinite(saved) && saved >= 0 && saved <= 300 ? saved : DEFAULT_CONFIG.minDelaySec;
+        } catch {
+          return DEFAULT_CONFIG.minDelaySec;
+        }
+      })(),
       asyncWaitDefaultSec: DEFAULT_CONFIG.asyncWaitDefaultSec,
       maxAsyncWaitSec: DEFAULT_CONFIG.maxAsyncWaitSec,
       backoffEnabled: DEFAULT_CONFIG.backoffEnabled,
@@ -5810,7 +5920,22 @@
       },
       claudeUsageWarning: null,
       quotaAlertLoggedKey: '',
-      toolBridgeMode: 'full_auto', // 'full_auto' | 'read_auto' | 'manual' (DeepSeek/Qwen <rebound_call> bridge)
+      toolBridgeMode: (() => {
+        try {
+          const saved = localStorage.getItem(`rebound_chat_mode_v1:${adapter.id}`);
+          return (saved === 'full_auto' || saved === 'read_auto' || saved === 'manual') ? saved : 'full_auto';
+        } catch {
+          return 'full_auto';
+        }
+      })(), // 'full_auto' | 'read_auto' | 'manual' (DeepSeek/Qwen <rebound_call> bridge)
+      toolBridgeAllowWebWrites: (() => {
+        try {
+          const saved = localStorage.getItem(`rebound_chat_allow_web_writes_v1:${adapter.id}`);
+          return saved === null ? Boolean(DEFAULT_CONFIG.toolBridgeAllowWebWrites) : saved === '1';
+        } catch {
+          return Boolean(DEFAULT_CONFIG.toolBridgeAllowWebWrites);
+        }
+      })(),
       toolBridgeProjects: [],
       toolBridgeToolsByProject: {},
       toolBridgeInstructionsByProject: {},
@@ -5823,8 +5948,22 @@
           return null;
         }
       })(),
-      toolBridgeResultBudgetChars: Number(adapter.defaultResultBudgetChars || 28000),
-      toolBridgeAutoArm: true,
+      toolBridgeResultBudgetChars: (() => {
+        try {
+          const saved = parseInt(localStorage.getItem(`rebound_chat_budget_v1:${adapter.id}`) || '', 10);
+          return Number.isFinite(saved) && saved >= 8000 && saved <= 200000 ? saved : Number(adapter.defaultResultBudgetChars || 28000);
+        } catch {
+          return Number(adapter.defaultResultBudgetChars || 28000);
+        }
+      })(),
+      toolBridgeAutoArm: (() => {
+        try {
+          const saved = localStorage.getItem(`rebound_chat_auto_arm_v1:${adapter.id}`);
+          return saved === null ? true : saved !== '0';
+        } catch {
+          return true;
+        }
+      })(),
       toolBridgeSyncing: false,
       toolBridgeLastSyncAt: 0,
       toolBridgeLastSyncError: '',
@@ -6126,7 +6265,25 @@
     const seenTurnKeys = new Set();
     const seenToolTurnKeys = new Set();
     const notifiedAskTurnKeys = new Set();
+    const clickedContinueButtons = new WeakMap();
     const CA = (typeof window !== 'undefined' && window.ReboundChatAgent) ? window.ReboundChatAgent : null;
+
+    function tryStandaloneAutoClickContinue() {
+      if (!state.autoClickContinue || state.enabled || state.inFlight) return false;
+      if (typeof adapter.findContinueButton !== 'function') return false;
+      if (adapter.isGenerating(document)) return false;
+      const btn = adapter.findContinueButton(document);
+      if (!btn) return false;
+      const lastClicked = Number(clickedContinueButtons.get(btn) || 0);
+      if (lastClicked && Date.now() - lastClicked < 4000) return false;
+      clickedContinueButtons.set(btn, Date.now());
+      state.continueClickCount = Number(state.continueClickCount || 0) + 1;
+      state.lastActionAt = Date.now();
+      try { btn.click(); } catch { return false; }
+      addLog('continue', `Auto-clicked Continue button (#${state.continueClickCount})`, true);
+      render();
+      return true;
+    }
     const chatFileCache = CA && typeof CA.createFileReadCache === 'function' ? CA.createFileReadCache() : null;
     const chatCallStatuses = new Map();
     let chatDomEnhanceTimer = null;
@@ -6545,8 +6702,17 @@
           state.toolBridgeLastSyncError = '';
           state.toolBridgeExtInvalidated = false;
           const srvMode = resp.state.settings && resp.state.settings.mode;
-          if (srvMode === 'full_auto' || srvMode === 'read_auto' || srvMode === 'manual') {
+          let hasLocalMode = false;
+          try { hasLocalMode = Boolean(localStorage.getItem(`rebound_chat_mode_v1:${adapter.id}`)); } catch { /* ignore */ }
+          if (!hasLocalMode && (srvMode === 'full_auto' || srvMode === 'read_auto' || srvMode === 'manual')) {
             state.toolBridgeMode = srvMode;
+          }
+          if (hasLocalMode || state.toolBridgeAllowWebWrites) {
+            sendToolBridgeMsg({
+              type: 'SET_SETTINGS',
+              patch: { mode: state.toolBridgeMode, allowWebWrites: Boolean(state.toolBridgeAllowWebWrites) },
+              persist: false,
+            }).catch(() => {});
           }
           reconcileThreadArmedState();
           if (manual) {
@@ -6618,6 +6784,8 @@
           calls: remoteCalls,
           turnId: turnKey,
           webToolsActive: Boolean(webToolsActive),
+          allowWebWrites: Boolean(state.toolBridgeAllowWebWrites),
+          modeOverride: state.toolBridgeMode || 'full_auto',
           userApproved: Boolean(userApproved),
           maxTotalChars: budgetChars,
         });
@@ -7788,7 +7956,9 @@
         if (toolCalls.length > 0) {
           const webToolsActive = Boolean(typeof adapter.detectWebToolsActive === 'function' && adapter.detectWebToolsActive(document));
           const rawMode = state.toolBridgeMode || 'full_auto';
-          const effectiveMode = (webToolsActive && rawMode !== 'manual') ? 'read_auto' : rawMode;
+          const allowWebWrites = Boolean(state.toolBridgeAllowWebWrites);
+          const effectiveWebGuard = webToolsActive && !(allowWebWrites && rawMode === 'full_auto');
+          const effectiveMode = (effectiveWebGuard && rawMode !== 'manual') ? 'read_auto' : rawMode;
           const hasWrite = toolCalls.some(c => c.valid && typeof P.isWriteTool === 'function' && P.isWriteTool(c.tool));
           if (effectiveMode === 'manual' || (effectiveMode === 'read_auto' && hasWrite)) {
             state.pendingToolCalls = {
@@ -7800,7 +7970,7 @@
               effectiveMode,
             };
             state.status = 'done';
-            state.statusReason = webToolsActive && rawMode !== 'read_auto'
+            state.statusReason = effectiveWebGuard && rawMode !== 'read_auto'
               ? 'MCP approval needed (web search active)'
               : 'MCP approval needed: tool call';
             state.drawerOpen = true;
@@ -8258,7 +8428,7 @@
           }
           return;
         }
-        if (effectiveDecision.action === 'click_retry' && retryBtn) {
+        if (effectiveDecision.action === 'click_retry' && retryBtn && isRetryableErrorText(errorText)) {
           state.consecutiveRetries += 1;
           state.lastActionAt = Date.now();
           retryBtn.click();
@@ -9347,6 +9517,19 @@
           rPill.title = `${readiness.extension.detail} · ${readiness.projects.detail} · ${readiness.thread.detail}`;
           pill.append(rPill);
         }
+        if (adapter.supportsToolBridge && state.toolBridgeMode === 'full_auto' && state.toolBridgeAllowWebWrites) {
+          const faChip = document.createElement('span');
+          faChip.className = 'ctx-chip armed';
+          faChip.textContent = 'AUTO ALL';
+          faChip.title = 'Full Auto active: accepting all tool calls automatically (even with Web Search)';
+          pill.append(faChip);
+        } else if (!state.enabled && state.autoClickContinue) {
+          const ccChip = document.createElement('span');
+          ccChip.className = 'ctx-chip auto-arm';
+          ccChip.textContent = 'Auto-Cont';
+          ccChip.title = 'Auto-clicking "Continue" cutoff buttons automatically';
+          pill.append(ccChip);
+        }
         if (adapter.supportsToolBridge && state.toolBridgeContext && state.toolBridgeContext.turnCount > 0) {
           const ctxChip = document.createElement('span');
           ctxChip.className = `ctx-chip ${state.toolBridgeContext.level}`;
@@ -9615,6 +9798,24 @@
           pLbl.textContent = `${pInfo.calls.length} call(s) waiting${pInfo.webToolsActive ? ' (web search ON)' : ''}`;
           const bApprove = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm primary', textContent: 'Approve & Run' });
           bApprove.addEventListener('click', () => approvePendingToolCalls(pInfo));
+          const bAcceptAll = Object.assign(document.createElement('button'), {
+            type: 'button',
+            className: 'btn sm',
+            textContent: 'Accept all',
+            title: 'Enable Full Auto (even with Web Search) and run all tool calls automatically',
+          });
+          bAcceptAll.setAttribute('data-rebound-accept-all-btn', '1');
+          bAcceptAll.addEventListener('click', () => {
+            state.toolBridgeMode = 'full_auto';
+            state.toolBridgeAllowWebWrites = true;
+            try {
+              localStorage.setItem(`rebound_chat_mode_v1:${adapter.id}`, 'full_auto');
+              localStorage.setItem(`rebound_chat_allow_web_writes_v1:${adapter.id}`, '1');
+            } catch { /* ignore */ }
+            sendToolBridgeMsg({ type: 'SET_SETTINGS', patch: { mode: 'full_auto', allowWebWrites: true }, persist: false }).catch(() => {});
+            addLog('info', 'Full Auto (Accept all) enabled', true);
+            approvePendingToolCalls(pInfo);
+          });
           const bReject = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Reject' });
           bReject.addEventListener('click', () => {
             requestUiConfirm({
@@ -9625,7 +9826,7 @@
               onConfirm: () => rejectPendingToolCalls(pInfo),
             });
           });
-          pRow.append(pLbl, bApprove, bReject);
+          pRow.append(pLbl, bApprove, bAcceptAll, bReject);
           tbBox.append(pRow);
         }
 
@@ -9641,12 +9842,64 @@
           mb.addEventListener('click', ev => {
             ev.stopPropagation();
             state.toolBridgeMode = mVal;
+            try { localStorage.setItem(`rebound_chat_mode_v1:${adapter.id}`, mVal); } catch { /* ignore */ }
+            sendToolBridgeMsg({
+              type: 'SET_SETTINGS',
+              patch: { mode: mVal, allowWebWrites: Boolean(state.toolBridgeAllowWebWrites) },
+              persist: false,
+            }).catch(() => {});
+            if (mVal === 'full_auto' && state.pendingToolCalls) {
+              const pInfoNow = state.pendingToolCalls;
+              if (!pInfoNow.webToolsActive || state.toolBridgeAllowWebWrites) {
+                approvePendingToolCalls(pInfoNow);
+                return;
+              }
+            }
             render();
           });
           tbModeSeg.append(mb);
         }
         tbModeRow.append(tbModeSeg);
         tbBox.append(tbModeRow);
+
+        const webAutoRow = document.createElement('div');
+        webAutoRow.className = 'row';
+        const webAutoLbl = document.createElement('label');
+        webAutoLbl.style.display = 'inline-flex';
+        webAutoLbl.style.alignItems = 'center';
+        webAutoLbl.style.gap = '6px';
+        webAutoLbl.style.cursor = 'pointer';
+        webAutoLbl.title = 'Run all tool calls automatically without confirmation, even when Web Search is ON';
+        const webAutoCb = Object.assign(document.createElement('input'), {
+          type: 'checkbox',
+          checked: Boolean(state.toolBridgeMode === 'full_auto' && state.toolBridgeAllowWebWrites),
+        });
+        webAutoCb.setAttribute('data-rebound-allow-web-writes', '1');
+        webAutoCb.addEventListener('change', () => {
+          state.toolBridgeAllowWebWrites = webAutoCb.checked;
+          if (webAutoCb.checked && state.toolBridgeMode !== 'full_auto') {
+            state.toolBridgeMode = 'full_auto';
+            try { localStorage.setItem(`rebound_chat_mode_v1:${adapter.id}`, 'full_auto'); } catch { /* ignore */ }
+          }
+          try { localStorage.setItem(`rebound_chat_allow_web_writes_v1:${adapter.id}`, state.toolBridgeAllowWebWrites ? '1' : '0'); } catch { /* ignore */ }
+          sendToolBridgeMsg({
+            type: 'SET_SETTINGS',
+            patch: { mode: state.toolBridgeMode, allowWebWrites: Boolean(state.toolBridgeAllowWebWrites) },
+            persist: false,
+          }).catch(() => {});
+          addLog('info', state.toolBridgeAllowWebWrites ? 'Full Auto: accept all tools (incl. Web Search) ON' : 'Web Search write confirmation guard ON', true);
+          if (state.toolBridgeAllowWebWrites && state.toolBridgeMode === 'full_auto' && state.pendingToolCalls) {
+            approvePendingToolCalls(state.pendingToolCalls);
+            return;
+          }
+          render();
+        });
+        const webAutoTxt = document.createElement('span');
+        webAutoTxt.className = 'muted';
+        webAutoTxt.textContent = 'Accept all (incl. Web Search)';
+        webAutoLbl.append(webAutoCb, webAutoTxt);
+        webAutoRow.append(webAutoLbl);
+        tbBox.append(webAutoRow);
 
         const tbActions = document.createElement('div');
         tbActions.className = 'tb-actions-row';
@@ -9718,6 +9971,7 @@
         }
         budgetSel.addEventListener('change', () => {
           state.toolBridgeResultBudgetChars = Number(budgetSel.value) || 28000;
+          try { localStorage.setItem(`rebound_chat_budget_v1:${adapter.id}`, String(state.toolBridgeResultBudgetChars)); } catch { /* ignore */ }
           addLog('info', `Result budget: ${Math.round(state.toolBridgeResultBudgetChars / 1000)} KB`, true);
           render();
         });
@@ -9741,7 +9995,11 @@
         armLbl.style.cursor = 'pointer';
         armLbl.title = 'Prepend compact ~600-token preamble automatically on the 1st message of a blank chat';
         const armCb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: Boolean(state.toolBridgeAutoArm) });
-        armCb.addEventListener('change', () => { state.toolBridgeAutoArm = armCb.checked; render(); });
+        armCb.addEventListener('change', () => {
+          state.toolBridgeAutoArm = armCb.checked;
+          try { localStorage.setItem(`rebound_chat_auto_arm_v1:${adapter.id}`, state.toolBridgeAutoArm ? '1' : '0'); } catch { /* ignore */ }
+          render();
+        });
         const armTxt = document.createElement('span');
         armTxt.className = 'muted';
         armTxt.textContent = 'Auto-arm 1st message';
@@ -9773,6 +10031,37 @@
       }
       ctrl.append(togRow);
 
+      const autoContBtnRow = document.createElement('div');
+      autoContBtnRow.className = 'row';
+      const autoContBtnLbl = document.createElement('label');
+      autoContBtnLbl.style.display = 'inline-flex';
+      autoContBtnLbl.style.alignItems = 'center';
+      autoContBtnLbl.style.gap = '7px';
+      autoContBtnLbl.style.cursor = 'pointer';
+      autoContBtnLbl.title = 'Automatically click "Continue" / "Continuer" when a reply is cut off (works even when Auto-Continue is OFF)';
+      const autoContBtnCb = Object.assign(document.createElement('input'), {
+        type: 'checkbox',
+        checked: Boolean(state.autoClickContinue),
+      });
+      autoContBtnCb.setAttribute('data-rebound-autoclick-continue', '1');
+      autoContBtnCb.addEventListener('change', () => {
+        state.autoClickContinue = autoContBtnCb.checked;
+        try { localStorage.setItem(`rebound_ac_autoclick_continue_v1:${adapter.id}`, state.autoClickContinue ? '1' : '0'); } catch { /* ignore */ }
+        addLog('info', state.autoClickContinue ? 'Auto-click "Continue" button ON' : 'Auto-click "Continue" button OFF', true);
+        if (state.autoClickContinue && !state.enabled) tryStandaloneAutoClickContinue();
+        render();
+      });
+      const autoContBtnTxt = document.createElement('span');
+      autoContBtnTxt.className = 'muted';
+      autoContBtnTxt.textContent = 'Auto-click "Continue" button';
+      autoContBtnLbl.append(autoContBtnCb, autoContBtnTxt);
+      const autoContBtnCnt = document.createElement('span');
+      autoContBtnCnt.className = 'muted';
+      autoContBtnCnt.textContent = state.continueClickCount ? `${state.continueClickCount} ok` : '';
+      autoContBtnRow.append(autoContBtnLbl, autoContBtnCnt);
+      ctrl.append(autoContBtnRow);
+
+      if (adapter.supportsAllowPrompts !== false) {
       const allowRow = document.createElement('div');
       allowRow.className = 'row';
       const allowLbl = document.createElement('label');
@@ -9804,6 +10093,7 @@
       allowCnt.textContent = state.allowCount ? `${state.allowCount} ok` : '';
       allowRow.append(allowLbl, allowCnt);
       ctrl.append(allowRow);
+      }
 
       const attachRow = document.createElement('div');
       attachRow.className = 'row';
@@ -9829,7 +10119,7 @@
       attachCnt.className = 'muted';
       attachCnt.textContent = pendingAttCount ? `${pendingAttCount} queued` : '';
       attachRow.append(attachLbl, attachCnt);
-      ctrl.append(attachRow);
+      if (!adapter.supportsToolBridge) ctrl.append(attachRow);
 
       const autoDraftRow = document.createElement('div');
       autoDraftRow.className = 'row';
@@ -9872,7 +10162,7 @@
         render();
       });
       autoDraftRow.append(autoDraftLbl, autoDraftDelayInp);
-      ctrl.append(autoDraftRow);
+      if (!adapter.supportsToolBridge) ctrl.append(autoDraftRow);
 
       const statusLine = document.createElement('div');
       statusLine.className = 'muted';
@@ -10049,7 +10339,7 @@
       }
       advBody.append(gtLine);
 
-      if (allowProjectSelector && activeProjs.length) {
+      if (allowProjectSelector && !adapter.supportsToolBridge && activeProjs.length) {
         const strip = document.createElement('div');
         strip.className = 'proj-strip';
         const makeScopeBtn = (label, scopeKey, title, active, iconUrl, isCustom) => {
@@ -10081,6 +10371,7 @@
       }
 
       if (adapter.supportsToolBridge) {
+        advBody.append(attachRow, autoDraftRow);
         const tipLine = document.createElement('div');
         tipLine.className = 'muted';
         tipLine.textContent = 'Composer: @file · /plan /diff /git /handoff /tools';
@@ -10172,6 +10463,7 @@
           return;
         }
         state.maxConsecutive = parsed;
+        try { localStorage.setItem(`rebound_ac_max_turns_v1:${adapter.id}`, String(parsed)); } catch { /* ignore */ }
         render();
       };
       maxInp.addEventListener('focus', () => {
@@ -10213,12 +10505,36 @@
         pb.title = pr.value === 0 ? 'Unlimited (∞)' : `Set max turns to ${pr.value}`;
         pb.addEventListener('click', () => {
           state.maxConsecutive = pr.value;
+          try { localStorage.setItem(`rebound_ac_max_turns_v1:${adapter.id}`, String(pr.value)); } catch { /* ignore */ }
           render();
         });
         presetsRow.append(pb);
       }
       turnsBox.append(turnsTop, presetsRow);
-      (adapter.supportsToolBridge ? advBody : ctrl).append(turnsBox);
+      ctrl.append(turnsBox);
+
+      const retryRow = document.createElement('div');
+      retryRow.className = 'row';
+      const retryLbl = document.createElement('span');
+      retryLbl.className = 'muted';
+      retryLbl.textContent = 'Auto-retry errors (max)';
+      const retryInp = Object.assign(document.createElement('input'), {
+        type: 'number',
+        min: '0',
+        max: '10',
+        value: String(state.maxRetries != null ? state.maxRetries : DEFAULT_CONFIG.maxRetries),
+        title: 'Automatic retries on transient server-busy / network errors (0 = disable)',
+      });
+      retryInp.setAttribute('data-rebound-max-retries', '1');
+      retryInp.addEventListener('change', () => {
+        const v = Math.max(0, Math.min(10, parseInt(retryInp.value, 10) || 0));
+        state.maxRetries = v;
+        retryInp.value = String(v);
+        try { localStorage.setItem(`rebound_ac_max_retries_v1:${adapter.id}`, String(v)); } catch { /* ignore */ }
+        render();
+      });
+      retryRow.append(retryLbl, retryInp);
+      advBody.append(retryRow);
 
       const delayRow = document.createElement('div');
       delayRow.className = 'row';
@@ -10236,6 +10552,7 @@
         const v = Math.max(0, Math.min(300, parseInt(delayInp.value, 10) || 0));
         state.minDelaySec = v;
         delayInp.value = String(v);
+        try { localStorage.setItem(`rebound_ac_min_delay_v1:${adapter.id}`, String(v)); } catch { /* ignore */ }
         render();
       });
       delayRow.append(delayLbl, delayInp);
@@ -10281,6 +10598,7 @@
       backoffRow.append(backoffLbl);
       advBody.append(backoffRow);
 
+      if (adapter.supportsQuotaMonitor !== false) {
       const wrapRow = document.createElement('div');
       wrapRow.className = 'row';
       const wrapLbl = document.createElement('label');
@@ -10299,6 +10617,7 @@
       wrapLbl.append(wrapCb, wrapTxt);
       wrapRow.append(wrapLbl);
       advBody.append(wrapRow);
+      }
 
       const confirmRow = document.createElement('div');
       confirmRow.className = 'row';
@@ -10349,6 +10668,7 @@
         mb.addEventListener('click', ev => {
           ev.stopPropagation();
           state.continueMode = val === 'cues_only' ? 'cues_only' : 'until_done';
+          try { localStorage.setItem(`rebound_ac_continue_mode_v1:${adapter.id}`, state.continueMode); } catch { /* ignore */ }
           if (state.enabled && state.continueMode === 'until_done') {
             lastProcessedEl = null;
             lastProcessedRaw = '';
@@ -10493,7 +10813,15 @@
           bExtract.disabled = false;
         }
       });
-      btnRow.append(bManual, bExtract, bHarness, bReset);
+      if (adapter.supportsToolBridge) {
+        btnRow.append(bManual, bReset);
+        const advToolRow = document.createElement('div');
+        advToolRow.className = 'act-grid-sm';
+        advToolRow.append(bExtract, bHarness);
+        advBody.append(advToolRow);
+      } else {
+        btnRow.append(bManual, bExtract, bHarness, bReset);
+      }
       ctrl.append(btnRow, advDetails);
 
       if (state.harnessConfirmOpen) {
@@ -10682,7 +11010,11 @@
       if (geminiAcct && (Date.now() - Number(state.geminiUsage.updatedAtMs || 0) >= 20000)) {
         pollGeminiUsage(false).catch(() => {});
       }
-      if (!state.enabled || state.inFlight) return;
+      if (!state.enabled) {
+        tryStandaloneAutoClickContinue();
+        return;
+      }
+      if (state.inFlight) return;
       const now = Date.now();
       if (pendingAllowDueAt && now >= pendingAllowDueAt) {
         if (allowTimer) {
@@ -10755,6 +11087,9 @@
       mountHost();
       if (adapter.supportsToolBridge && CA) {
         scheduleChatDomEnhancement();
+      }
+      if (!state.enabled && state.autoClickContinue) {
+        tryStandaloneAutoClickContinue();
       }
       gtTickCount++;
       if (gtTickCount % 5 === 0 && hasBridgeTransport()) {
@@ -10874,6 +11209,8 @@
     isMcpConnectingText,
     isManualStopBannerText,
     isTransientErrorText,
+    isRetryableErrorText,
+    findErrorScopedRetryButton,
     getChatConversationKey,
     isNewChatUrlTransition,
     isSameConversationUrl,
