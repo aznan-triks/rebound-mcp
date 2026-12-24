@@ -5744,6 +5744,31 @@ function freePort() {
           acSrc94.includes('function restoreDomReboundCallTags('),
         JSON.stringify({ preHasWarn: pre95.includes('NOT a native/internal function call'), armedPromptFr, unarmedPromptFr })
       );
+
+      // #96: Vignette drawer closes on outside click (composedPath) & Escape + extension-first bridge (no CDP required)
+      const bgSrc96 = fs.readFileSync(path.join(EXT_DIR, 'background.js'), 'utf8');
+      const ctSrc96 = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
+      ok(
+        'v3.55.0 closes vignette drawer on outside click/Escape and routes tab/groundTruth/RPC bridge through extension without CDP',
+        AC95.AUTOCONTINUE_VERSION === '3.55.0' &&
+          ctSrc96.includes("const BRIDGE_VERSION = '3.55.0';") &&
+          acSrc94.includes("document.addEventListener('pointerdown', onDocPointerDown, true)") &&
+          acSrc94.includes("document.removeEventListener('pointerdown', onDocPointerDown, true)") &&
+          acSrc94.includes('path.includes(host)') &&
+          ctSrc96.includes("document.addEventListener('pointerdown', onDocPointerDown, true)") &&
+          ctSrc96.includes("document.removeEventListener('pointerdown', onDocPointerDown, true)") &&
+          ctSrc96.includes("ev.key === 'Escape' && drawerOpen") &&
+          bgSrc96.includes("chrome.runtime.getURL('bridge-local.json')") &&
+          bgSrc96.includes("'/api/ext/heartbeat'") &&
+          bgSrc96.includes("'/api/ext/rpc'") &&
+          bgSrc96.includes('syncAutoProjectsFromHeartbeat') &&
+          bgSrc96.includes('executeExtensionCommands') &&
+          bgSrc96.includes("case 'GET_AUTOCONTINUE_GROUND_TRUTH':") &&
+          bgSrc96.includes("case 'SAVE_GENERATED_MEDIA':") &&
+          acSrc94.includes("sendToolBridgeMsg({ type: 'GET_AUTOCONTINUE_GROUND_TRUTH' })") &&
+          acSrc94.includes('extension bridge ready (no running MCP server)'),
+        'v3.55.0 outside-click & extension-bridge audit'
+      );
     }
   }
 

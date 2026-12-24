@@ -1158,6 +1158,7 @@ pub fn is_third_party_automation_chromium_args(args: &[String]) -> bool {
         "chercheur-chrome",
         "easymcp-",
         "rebound-qa",
+        "rebound-ui-qa",
         "/temp/",
         "/tmp/",
     ];

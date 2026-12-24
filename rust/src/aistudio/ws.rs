@@ -287,6 +287,17 @@ pub(crate) fn should_refuse_direct_prompted_cdp_when_ui_live(
     ep_source == "DevToolsActivePort" && ui_live && !ui_connected_port
 }
 
+/// Hard safety gate: `rebound-mcp serve` must NEVER open a direct prompted `DevToolsActivePort`
+/// WebSocket (even during a UI restart when `ui_live` transiently drops to false), unless the
+/// operator explicitly sets `REBOUND_ALLOW_DIRECT_DEVTOOLS_CDP=1`.
+pub(crate) fn should_refuse_direct_prompted_cdp(
+    ep_source: &str,
+    ui_connected_port: bool,
+    allow_direct_env: bool,
+) -> bool {
+    ep_source == "DevToolsActivePort" && !ui_connected_port && !allow_direct_env
+}
+
 fn load_live_ui_proxy_target() -> Option<(u16, String)> {
     let raw = std::fs::read_to_string(crate::config::ui_server_file()).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
@@ -387,6 +398,16 @@ impl CdpSessionClient {
                 }
                 bail!(
                     "Browser '{}' on port {} (DevToolsActivePort) is not connected in rebound-mcp UI; skipping direct WebSocket to prevent remote-debugging approval prompts.",
+                    ep.browser,
+                    ep.port
+                );
+            }
+            let allow_direct_env = std::env::var("REBOUND_ALLOW_DIRECT_DEVTOOLS_CDP")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            if should_refuse_direct_prompted_cdp(&ep.source, false, allow_direct_env) {
+                bail!(
+                    "Refusing direct DevToolsActivePort WebSocket for '{}' on port {} to prevent remote-debugging approval prompts (connect via rebound-mcp UI or launch the browser with --remote-debugging-port).",
                     ep.browser,
                     ep.port
                 );

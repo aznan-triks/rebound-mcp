@@ -698,7 +698,7 @@ export async function rendrePanneauIntegrer(ctx) {
     const runDirectAction = async (nom) => {
       bAttach.disabled = true; bLaunch.disabled = true; bDisc.disabled = true; dErr.hidden = true;
       try {
-        const r = await api('action', { nom, browser: bSel.value || 'auto', persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked });
+        const r = await api('action', { nom, browser: bSel.value || 'auto', autoOpen: false, persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked });
         if (r && r.status) paintStatus(r.status);
         if (r && r.ok) toast(nom === 'aistudio-disconnect' ? t('ui.integrate.aistudio_disconnected_toast') : t('ui.integrate.aistudio_connected_toast'));
         else { const errMsg = (r && (r.error || r.message)) || 'Connection failed'; dErr.textContent = errMsg; dErr.hidden = false; toast(errMsg, true); }

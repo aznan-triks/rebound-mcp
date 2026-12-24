@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.54.3';
+  const AUTOCONTINUE_VERSION = '3.55.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -2359,14 +2359,38 @@
     return items;
   }
 
+  function sendBgRuntimeMsg(msg) {
+    if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') {
+      return Promise.resolve(window.__reboundCdpSend(msg));
+    }
+    if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+      return new Promise(resolve => {
+        try {
+          chrome.runtime.sendMessage(msg, resp => {
+            const lastErr = (chrome.runtime && chrome.runtime.lastError && chrome.runtime.lastError.message) || '';
+            if (lastErr) {
+              resolve({ ok: false, error: lastErr });
+              return;
+            }
+            resolve(resp || { ok: false, error: 'Empty extension reply' });
+          });
+        } catch (err) {
+          resolve({ ok: false, error: String(err && err.message ? err.message : err) });
+        }
+      });
+    }
+    return Promise.resolve(null);
+  }
+
   function bgSleep(ms) {
     const wait = Math.max(0, Number(ms) || 0);
+    const hasBgTransport = (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function')
+      || (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function');
     if (
       wait > 0 &&
       typeof document !== 'undefined' &&
       document.hidden &&
-      typeof window !== 'undefined' &&
-      typeof window.__reboundCdpSend === 'function'
+      hasBgTransport
     ) {
       return new Promise(resolve => {
         let done = false;
@@ -2377,7 +2401,7 @@
           resolve();
         };
         const fallback = setTimeout(finish, wait + 1500);
-        Promise.resolve(window.__reboundCdpSend({ type: 'SLEEP_MS', ms: wait }))
+        Promise.resolve(sendBgRuntimeMsg({ type: 'SLEEP_MS', ms: wait }))
           .then(finish, finish);
       });
     }
@@ -6037,9 +6061,9 @@
     }
 
     async function fetchGroundTruth(lastTurnText) {
-      if (typeof window.__reboundCdpSend !== 'function') return null;
+      if (!hasBridgeTransport()) return null;
       try {
-        const resp = await window.__reboundCdpSend({ type: 'GET_AUTOCONTINUE_GROUND_TRUTH' });
+        const resp = await sendToolBridgeMsg({ type: 'GET_AUTOCONTINUE_GROUND_TRUTH' });
         if (resp && resp.ok && resp.groundTruth && typeof resp.groundTruth === 'object') {
           state.rawGroundTruth = resp.groundTruth;
           const scoped = resolveScopedGroundTruth(resp.groundTruth, {
@@ -6637,11 +6661,11 @@
       if (notifiedAskTurnKeys.size > 60) {
         notifiedAskTurnKeys.delete(notifiedAskTurnKeys.values().next().value);
       }
-      if (typeof window.__reboundCdpSend !== 'function') return;
+      if (!hasBridgeTransport()) return;
       const chatTitle = typeof adapter.detectConversationTitle === 'function'
         ? String(adapter.detectConversationTitle(document) || '').trim()
         : '';
-      window.__reboundCdpSend({
+      sendToolBridgeMsg({
         type: 'NOTIFY_AGENT_ASK',
         source: adapter.label || 'Web Agent',
         chatTitle,
@@ -7525,15 +7549,16 @@
     }
 
     async function attachViaBridgeOrDom(req) {
-      if (typeof window.__reboundCdpSend !== 'function') {
-        return { ok: false, attached: 0, error: 'Direct CDP bridge required for local file attachment.' };
+      if (!hasBridgeTransport()) {
+        return { ok: false, attached: 0, error: 'Extension or CDP bridge required for local file attachment.' };
       }
       const projName = String(req.project || resolveActiveProjectName() || '').trim();
       const paths = Array.isArray(req.paths) ? req.paths : [];
       const capturePaths = Array.isArray(req.capturePaths) ? req.capturePaths : [];
       const includeLatestStudioMedia = Boolean(req.includeLatestStudioMedia);
 
-      // 1. Try native CDP DOM.setFileInputFiles first (zero base64 overhead, handles large videos/PDFs up to 64 MB)
+      // 1. Try native CDP DOM.setFileInputFiles first when CDP is active (zero base64 overhead, handles large videos/PDFs up to 64 MB)
+      if (typeof window.__reboundCdpSend === 'function') {
       try {
         const composer = adapter.findComposer(document);
         const zone = (typeof adapter.findComposerZone === 'function' && adapter.findComposerZone(document))
@@ -7594,9 +7619,10 @@
       } catch {
         // fall through to DataTransfer paste/drop fallback
       }
+      }
 
-      // 2. Fallback: read files via bridge and inject via paste / drag-and-drop into Gemini's composer
-      const readResp = await window.__reboundCdpSend({
+      // 2. Fallback (and primary path in Extension-only mode): read files via bridge and inject via paste / drag-and-drop
+      const readResp = await sendToolBridgeMsg({
         type: 'READ_PROJECT_FILES_FOR_ATTACH',
         project: projName,
         paths,
@@ -7621,8 +7647,8 @@
     }
 
     async function extractLatestTurnMedia(opts) {
-      if (typeof window.__reboundCdpSend !== 'function') {
-        return { ok: false, error: 'Direct CDP bridge required to save extracted media.' };
+      if (!hasBridgeTransport()) {
+        return { ok: false, error: 'Extension or CDP bridge required to save extracted media.' };
       }
       const o = opts || {};
       const turns = adapter.findModelTurns(document);
@@ -7638,7 +7664,7 @@
       }
       const projName = String(o.project || resolveActiveProjectName() || '').trim();
       const outputDir = String(o.outputDir || 'gemini-media').trim() || 'gemini-media';
-      const resp = await window.__reboundCdpSend({
+      const resp = await sendToolBridgeMsg({
         type: 'SAVE_GENERATED_MEDIA',
         project: projName,
         outputDir,
@@ -8050,9 +8076,9 @@
           const activeProj = resolveActiveProjectName();
 
           // Atomic server-side claim BEFORE uploading so concurrent tabs/browsers can never steal or double-attach the same queue items.
-          if (attIds.length > 0 && typeof window.__reboundCdpSend === 'function') {
+          if (attIds.length > 0 && hasBridgeTransport()) {
             try {
-              const claimResp = await window.__reboundCdpSend({
+              const claimResp = await sendToolBridgeMsg({
                 type: 'CLAIM_PENDING_ATTACHMENTS',
                 port: matchedPort,
                 project: activeProj,
@@ -8101,8 +8127,8 @@
             attachedTurnKeys.add(turnKey);
             attachFailCounts.delete(turnKey);
             for (const id of attIds) consumedAttachmentIds.add(id);
-            if (attIds.length && typeof window.__reboundCdpSend === 'function') {
-              window.__reboundCdpSend({
+            if (attIds.length && hasBridgeTransport()) {
+              sendToolBridgeMsg({
                 type: 'ACK_PENDING_ATTACHMENTS',
                 port: matchedPort,
                 project: activeProj,
@@ -8146,16 +8172,16 @@
             const missingPermanent = isPermanentMissingAttachmentError(errMsg);
             if (attIds.length && missingPermanent) {
               for (const id of attIds) consumedAttachmentIds.add(id);
-              if (typeof window.__reboundCdpSend === 'function') {
-                window.__reboundCdpSend({
+              if (hasBridgeTransport()) {
+                sendToolBridgeMsg({
                   type: 'ACK_PENDING_ATTACHMENTS',
                   port: matchedPort,
                   project: activeProj,
                   ids: attIds,
                 }).catch(() => {});
               }
-            } else if (attIds.length && typeof window.__reboundCdpSend === 'function') {
-              window.__reboundCdpSend({
+            } else if (attIds.length && hasBridgeTransport()) {
+              sendToolBridgeMsg({
                 type: 'RELEASE_PENDING_ATTACHMENTS',
                 port: matchedPort,
                 project: activeProj,
@@ -8416,6 +8442,11 @@
       }
     };
     const onDocKeydown = ev => {
+      if (ev.key === 'Escape' && state.drawerOpen && !acMenuState.open) {
+        state.drawerOpen = false;
+        render();
+        return;
+      }
       if (!ev.isTrusted || state.inFlight) return;
       const target = ev.target;
       if (!target || target === host || (target.closest && target.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap'))) return;
@@ -8697,6 +8728,17 @@
         state.queuedDraftAt = 0;
       }
     };
+    const onDocPointerDown = ev => {
+      if (!state.drawerOpen) return;
+      const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+      const target = ev.target;
+      const inside = path.includes(host)
+        || Boolean(target && (target === host || (target.closest && target.closest('#rebound-autocontinue-host'))));
+      if (inside) return;
+      state.drawerOpen = false;
+      render();
+    };
+    document.addEventListener('pointerdown', onDocPointerDown, true);
     document.addEventListener('input', onDocInput, true);
     document.addEventListener('paste', onDocComposerPasteOrDrop, true);
     document.addEventListener('drop', onDocComposerPasteOrDrop, true);
@@ -9958,6 +10000,8 @@
         gtLine.textContent = `MCP ground truth: ${av} server${av > 1 ? 's' : ''} active, none matched to this chat (DOM mode)`;
       } else if (typeof window.__reboundCdpSend === 'function') {
         gtLine.textContent = 'MCP ground truth: CDP bridge ready (no running MCP server)';
+      } else if (hasBridgeTransport()) {
+        gtLine.textContent = 'MCP ground truth: extension bridge ready (no running MCP server)';
       } else {
         gtLine.textContent = 'DOM tags: [REBOUND_DONE] / [REBOUND_ASK]';
       }
@@ -10636,7 +10680,7 @@
         scheduleChatDomEnhancement();
       }
       gtTickCount++;
-      if (gtTickCount % 5 === 0 && typeof window.__reboundCdpSend === 'function') {
+      if (gtTickCount % 5 === 0 && hasBridgeTransport()) {
         fetchGroundTruth().then(gt => {
           if (gt) {
             render();
@@ -10671,6 +10715,7 @@
       if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChanged.removeListener === 'function') {
         chrome.storage.onChanged.removeListener(onChromeStorageChanged);
       }
+      document.removeEventListener('pointerdown', onDocPointerDown, true);
       document.removeEventListener('input', onDocInput, true);
       document.removeEventListener('paste', onDocComposerPasteOrDrop, true);
       document.removeEventListener('drop', onDocComposerPasteOrDrop, true);

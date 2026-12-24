@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.54.0';
+  const BRIDGE_VERSION = '3.55.0';
   function compareBridgeSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
     const pa = parse(a);
@@ -3398,6 +3398,11 @@
   // and pause auto-execution when the user voluntarily clicks the Stop button.
   const onDocKeydown = ev => {
     if (!isOwnerActive()) return;
+    if (ev.key === 'Escape' && drawerOpen) {
+      drawerOpen = false;
+      renderUI();
+      return;
+    }
     if (ev.isTrusted && !executing && (ev.key === 'Enter')) {
       if (ev.target === host || (ev.target && host.contains(ev.target))) return;
       consecutiveAutoTurns = 0;
@@ -3448,6 +3453,17 @@
       }
     }
   };
+  const onDocPointerDown = ev => {
+    if (!isOwnerActive() || !drawerOpen) return;
+    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+    const target = ev.target;
+    const inside = path.includes(host)
+      || Boolean(target && (target === host || host.contains(target) || (target.closest && target.closest('#rebound-aistudio-host'))));
+    if (inside) return;
+    drawerOpen = false;
+    renderUI();
+  };
+  document.addEventListener('pointerdown', onDocPointerDown, true);
   document.addEventListener('keydown', onDocKeydown, true);
   document.addEventListener('click', onDocClick, true);
 
@@ -5129,6 +5145,7 @@
       window.removeEventListener('focus', onWinFocus);
       window.removeEventListener('resize', onWinResize);
       document.removeEventListener('visibilitychange', onVisChange);
+      document.removeEventListener('pointerdown', onDocPointerDown, true);
       document.removeEventListener('keydown', onDocKeydown, true);
       document.removeEventListener('click', onDocClick, true);
       document.removeEventListener('rebound-aistudio-takeover', onTakeover);

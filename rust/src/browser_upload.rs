@@ -979,7 +979,17 @@ pub async fn execute_browser_upload(
     };
 
     let step_timeout = remaining.min(Duration::from_secs(4)).max(Duration::from_secs(1));
-    let endpoints = resolve_cdp_endpoints(opts.cdp_port).await?;
+    let mut endpoints = resolve_cdp_endpoints(opts.cdp_port).await?;
+    if let Some(ref bf) = opts.browser {
+        let filtered: Vec<CdpEndpoint> = endpoints
+            .iter()
+            .filter(|ep| browser_matches_filter(&ep.browser, bf))
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            endpoints = filtered;
+        }
+    }
     let mut browsers = connect_all_upload_endpoints(&endpoints, step_timeout).await?;
 
     let result: Result<String> = async {

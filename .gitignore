@@ -38,6 +38,9 @@ Microsoft/
 !/kanban.json
 !/regressions.json
 
+# Local extension bridge bootstrap (written at runtime with ephemeral ext_token)
+extensions/aistudio-bridge/bridge-local.json
+
 # Drafts (vault rule: plans and audits kept out of git)
 PLAN-*.md
 AUDIT-*.md

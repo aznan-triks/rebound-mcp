@@ -2673,7 +2673,17 @@ pub async fn execute_web_agent_sessions(
     let auto_cfg = parse_auto_continue_config(args, action == "spawn", has_prompt_arg)?;
     let step_timeout = budget.min(Duration::from_secs(8)).max(Duration::from_secs(2));
 
-    let endpoints = resolve_cdp_endpoints(cdp_port).await?;
+    let mut endpoints = resolve_cdp_endpoints(cdp_port).await?;
+    if let Some(bf) = browser_filter {
+        let filtered: Vec<CdpEndpoint> = endpoints
+            .iter()
+            .filter(|ep| browser_matches_filter(&ep.browser, bf))
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            endpoints = filtered;
+        }
+    }
     let mut browsers = connect_all_endpoints(&endpoints, step_timeout).await?;
 
     let all_open_ids: HashSet<String> = browsers

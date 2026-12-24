@@ -3,6 +3,28 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.55.0] - 2026-12-24 — Extension-First Tab & Vignette Bridge (Zero CDP Modal Loops) & Outside-Click Drawer Close
+
+### Added
+
+**Plain** :
+- **Extension-first browser bridge (zero remote-debugging approval popups)**: the Chrome/Brave/Edge extension now connects directly to the local `rebound-mcp` UI over loopback using an ephemeral least-privilege extension token (`bridge-local.json`), auto-discovering active local MCP projects, reporting open AI tabs, opening tabs on demand, and relaying Auto-Continue ground truth, Ask notifications, media saves, and attachments without needing `DevToolsActivePort` CDP.
+- **Vignette drawer closes on outside click or `Escape`**: clicking anywhere outside the floating vignette pill/drawer (or pressing `Escape`) now closes the menu immediately across Gemini Web, Claude, DeepSeek, Qwen, and Google AI Studio.
+
+### Fixed
+
+**Plain** :
+- **Eliminated repeat "Allow remote debugging?" popups and phantom browser launches**:
+  - `DevToolsActivePort` sessions no longer silently auto-reconnect after a WebSocket drop, neither startup persistence nor the background auto-link watcher ever initiates a `DevToolsActivePort` handshake automatically, and `rebound-mcp serve` refuses direct `DevToolsActivePort` WebSocket fallback even during a UI restart.
+  - Broad `ext_search` calls no longer auto-spawn interactive browser MCP servers (such as `@playwright/mcp --extension` or `chrome-devtools-mcp`) that open a Chrome approval tab when no agent asked for them — they are now only started when targeted explicitly via `ext_search(server="...")` or `ext_call`.
+  - Clicking **Connect** in **Integrate** no longer opens a blank AI Studio tab automatically (`autoOpen: false` by default), disconnecting an extension-linked browser clears it cleanly, and orphaned headless QA browsers are filtered out at discovery time.
+
+**Technical** :
+- `rust/src/aistudio.rs`, `rust/src/aistudio/ws.rs`, `rust/src/aistudio/discovery.rs`, `rust/src/platform.rs`, `rust/src/ui.rs`, `rust/src/ui/actions.rs`: added `should_auto_reconnect_cdp_slot()`, `should_background_attach_cdp_endpoint()`, and `should_refuse_direct_prompted_cdp()` hard guards; centralized third-party/QA Chromium filtering (`rebound-ui-qa`) inside `discover_cdp_endpoints()`; filtered `web_agent_sessions` and `browser_upload` endpoints by `browser` before connecting; defaulted `aistudio-connect` `autoOpen` to `false`; added `sync_extension_bridge_config()` / `clear_extension_bridge_config()` (`bridge-local.json` with dedicated ephemeral `ext_token`, gitignored and excluded from `web_accessible_resources`); added `handle_ui_extension_bridge()` (`POST /api/ext/heartbeat` and `POST /api/ext/rpc` enforcing `X-Ext-Token` + extension origin); wired live extension clients into `status_json()` (`transport: "extension"`), `open_surface_tab()`, and `disconnect_browser()`.
+- `rust/src/mcp_hub.rs`: added `is_interactive_browser_mcp_server()` so unfiltered `search_tools()` never auto-spawns `--extension` / Playwright / Chrome DevTools stdio MCP servers that open browser approval tabs unless explicitly requested.
+- `extensions/aistudio-bridge/background.js`, `autocontinue.js`, `content.js`, `interface/modules/integrate.js`: bumped to `3.55.0`; added MV3 alarm + debounced tab-event extension heartbeat, automatic local project sync, `OPEN_TAB`/`FOCUS_TAB`/`REINJECT` command execution, and local RPC forwarding; unified `autocontinue.js` transport so ground truth, Ask notifications, media extraction, and DOM attachments work without CDP; added capture-phase `pointerdown` (`ev.composedPath()`) and `Escape` outside-click drawer dismissal in both `autocontinue.js` and `content.js`.
+- `rust/src/aistudio/tests.rs`, `rust/src/mcp_hub.rs`, `test-aistudio-bridge.js`, `regressions.json`, `publish.json`, `rust/Cargo.toml`, `extensions/aistudio-bridge/manifest.json`: bumped to `3.55.0` and added Rust + JS regression coverage (`#96`).
+
 ## [3.54.3] - 2026-12-23 — DeepSeek/Qwen Reasoning Anti-Confusion Bridge & Armed Auto-Continue Reminder
 
 ### Fixed

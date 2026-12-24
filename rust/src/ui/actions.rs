@@ -1615,7 +1615,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 .map(|n| n as u16)
                 .filter(|&p| p > 0);
             let browser = b.get("browser").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
-            let auto_open = b.get("autoOpen").and_then(|v| v.as_bool()).unwrap_or(true);
+            let auto_open = b.get("autoOpen").and_then(|v| v.as_bool()).unwrap_or(false);
             let persistent = b.get("persistent").and_then(|v| v.as_bool()).unwrap_or(true);
             let auto_approve = b.get("autoApproveCdpPrompt").and_then(|v| v.as_bool());
             match state
