@@ -2312,3 +2312,31 @@ async fn extension_sse_stream_pushes_commands_and_resolves_replies() {
     mgr.unregister_extension_stream("ext-sse-1", stream_id);
     assert!(!mgr.has_live_extension_stream(Some("brave")));
 }
+
+#[tokio::test]
+async fn extension_sync_dirs_status_fields_and_web_writes_override_gate() {
+    let dirs = collect_extension_sync_dirs(None, false);
+    assert!(
+        dirs.iter().any(|d| *d == managed_extension_dir()),
+        "collect_extension_sync_dirs must always include managed_extension_dir"
+    );
+
+    let mgr = AiStudioManager::default();
+    let st = mgr.status_json().await;
+    assert!(
+        st["extensionDir"].as_str().map(|s| !s.is_empty()).unwrap_or(false),
+        "status_json must expose extensionDir"
+    );
+    assert!(
+        st["extensionBridgeReady"].is_boolean(),
+        "status_json must expose extensionBridgeReady boolean"
+    );
+
+    // D-0006 stays enforced by default when web_tools_active=true, and is only lifted when
+    // allow_web_writes=true AND effective_mode is full_auto/auto.
+    assert!(check_backend_mode_gate("full_auto", "write_file", false, true).is_err());
+    let eff_full_allow = true && !(true && matches!("full_auto", "auto" | "full_auto"));
+    assert!(check_backend_mode_gate("full_auto", "write_file", false, eff_full_allow).is_ok());
+    let eff_read_allow = true && !(true && matches!("read_auto", "auto" | "full_auto"));
+    assert!(check_backend_mode_gate("read_auto", "write_file", false, eff_read_allow).is_err());
+}

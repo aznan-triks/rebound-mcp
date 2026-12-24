@@ -3,6 +3,27 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.57.0] - 2026-12-24 — DeepSeek/Qwen Full Auto (Accept All), Standalone Auto-Click "Continue", Cleaner Vignette Menu & Multi-Profile Extension Sync
+
+### Added
+
+**Plain** :
+- **True Full Auto (Accept all) on DeepSeek & Qwen**: added a persisted **Accept all (incl. Web Search)** toggle and a one-click **Accept all** button on pending tool banners so users who explicitly want hands-free execution can run writes automatically even when DeepSeek's Web Search is active (while keeping the default Web Search write confirmation guard ON by default).
+- **Standalone Auto-click "Continue" button**: added an independent, persisted **Auto-click "Continue" button** toggle that automatically clicks `Continue` / `Continuer` / `Continue generating` / `Keep generating` cutoff buttons on DeepSeek, Qwen, and Claude -- even when full Auto-Continue is OFF.
+- **Cleaner, complete DeepSeek & Qwen vignette menu**: removed irrelevant or duplicate controls (`Auto-accept prompts`, quota wrap-up, duplicate project selector strip), brought **Max consecutive turns** to the main card, added persisted **Auto-retry errors (max)** for "Server is busy" hiccups, and persisted mode, budget, auto-arm, delay, and continue mode across reloads.
+
+### Fixed
+
+**Plain** :
+- **Prevent accidental Retry on message #1 (Claude, Gemini, DeepSeek, Qwen)**: fixed a critical bug where enabling Auto-Continue scanned every visible `Retry` / `Regenerate` button on the page regardless of whether an error existed and clicked the first match (message #1), wiping the active thread view. `findRetryButton()` is now strictly scoped to retryable error containers (walking from the end) or the last model turn when an active retryable error is detected, and `classifyTurnState()` requires explicit retryable error text before emitting `click_retry`.
+- **Extension sync & immediate SSE attach on new Chrome/Brave profiles**: `rebound-mcp` now also keeps any existing legacy `~/.easy-mcp/extension/aistudio-bridge` directory synchronized with updated assets and `bridge-local.json` when running from a portable/custom data directory, exposes `extensionDir` and `extensionBridgeReady` in `/api/aistudio/status`, stops caching failed `bridge-local.json` reads, and connects the SSE push stream immediately on `onInstalled`, `onStartup`, `GET_STATE`, and supported tab updates.
+
+**Technical** :
+- `rust/src/aistudio.rs`: extracted `collect_extension_sync_dirs()` (synchronizing managed dir, non-git sibling dir, existing legacy `~/.easy-mcp/extension/aistudio-bridge`, and dev checkout); exposed `extensionDir` and `extensionBridgeReady` in `status_json()`; supported explicit `allowWebWrites` + `modeOverride` on `EXECUTE_CALLS` without weakening the default Web Search confirmation guard.
+- `extensions/aistudio-bridge/background.js`: added `allowWebWrites` setting + `EXECUTE_CALLS` override handling, avoided caching `null` results in `readLocalBridgeConfig()`, and triggered `connectLocalEventStream()` on `onInstalled`, `onStartup`, `GET_STATE`, and supported `tabs.onUpdated`.
+- `extensions/aistudio-bridge/autocontinue.js`: added persisted DeepSeek/Qwen settings (`rebound_chat_mode_v1:*`, `rebound_chat_allow_web_writes_v1:*`, `rebound_chat_budget_v1:*`, `rebound_chat_auto_arm_v1:*`, `rebound_ac_autoclick_continue_v1:*`, `rebound_ac_max_turns_v1:*`, `rebound_ac_max_retries_v1:*`, `rebound_ac_min_delay_v1:*`, `rebound_ac_continue_mode_v1:*`), `tryStandaloneAutoClickContinue()`, `isRetryableErrorText()`, `findErrorScopedRetryButton()` (fixes message #1 Retry wipe across all 4 adapters), `supportsAllowPrompts: false` on DeepSeek/Qwen, expanded `findContinueButton()` labels/ARIA matching, and decluttered DeepSeek/Qwen drawer layout.
+- `rust/src/aistudio/tests.rs`, `test-aistudio-bridge.js`, `regressions.json`, `publish.json`, `rust/Cargo.toml`, `extensions/aistudio-bridge/manifest.json`, `extensions/aistudio-bridge/content.js`: bumped to `3.57.0` and added Rust + JS tests (`#98`, `#99`).
+
 ## [3.56.0] - 2026-12-24 — Real-Time Extension Bridge (SSE Push, Zero Polling), Extension-First Multi-Agents & Uploads, Background Tick & Lexical Paste
 
 ### Added

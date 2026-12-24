@@ -2973,7 +2973,7 @@ function freePort() {
         gemAdapter2 && gemAdapter2.supportsProjectSelector === false &&
           claudeAdapter && claudeAdapter.supportsProjectSelector === false &&
           acSrc.includes('const allowProjectSelector = adapter.supportsProjectSelector !== false;') &&
-          acSrc.includes('if (allowProjectSelector && activeProjs.length)'),
+          acSrc.includes('if (allowProjectSelector && !adapter.supportsToolBridge && activeProjs.length)'),
         JSON.stringify({ gemSupportsProj: gemAdapter2 && gemAdapter2.supportsProjectSelector, claudeSupportsProj: claudeAdapter && claudeAdapter.supportsProjectSelector })
       );
 
@@ -5750,8 +5750,8 @@ function freePort() {
       const ctSrc96 = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
       ok(
         'v3.55.0 closes vignette drawer on outside click/Escape and routes tab/groundTruth/RPC bridge through extension without CDP',
-        AC95.AUTOCONTINUE_VERSION === '3.56.0' &&
-          ctSrc96.includes("const BRIDGE_VERSION = '3.56.0';") &&
+        AC95.compareSemver(AC95.AUTOCONTINUE_VERSION, '3.56.0') >= 0 &&
+          /const BRIDGE_VERSION = '3\.\d+\.\d+';/.test(ctSrc96) &&
           acSrc94.includes("document.addEventListener('pointerdown', onDocPointerDown, true)") &&
           acSrc94.includes("document.removeEventListener('pointerdown', onDocPointerDown, true)") &&
           acSrc94.includes('path.includes(host)') &&
@@ -5775,7 +5775,7 @@ function freePort() {
       const man97 = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8'));
       ok(
         'v3.56.0 wires real-time SSE extension push, typed tab/upload commands, background tick port, Lexical paste, and Extension-first Integrate UX',
-        man97.version === '3.56.0' &&
+        AC95.compareSemver(man97.version, '3.56.0') >= 0 &&
           Array.isArray(man97.permissions) && man97.permissions.includes('tabs') &&
           bgSrc96.includes('/api/ext/events?') &&
           bgSrc96.includes("'/api/ext/reply'") &&
@@ -5793,6 +5793,153 @@ function freePort() {
           intSrc97.includes("'aistudio-open-ext-dir'") &&
           intSrc97.includes('ais_ext_live_badge'),
         'v3.56.0 real-time extension bridge audit'
+      );
+
+      // #98: v3.57.0 DeepSeek/Qwen Full Auto accept-all override, standalone Auto-click Continue, clean menu & multi-profile extension sync
+      const ds98 = AC95.getAdapterForHost('chat.deepseek.com');
+      const qw98 = AC95.getAdapterForHost('chat.qwen.ai');
+      const makeBtn98 = (txt, aria) => ({
+        tagName: 'BUTTON',
+        textContent: txt,
+        disabled: false,
+        isConnected: true,
+        offsetParent: {},
+        getBoundingClientRect: () => ({ width: 80, height: 32 }),
+        getAttribute: k => (k === 'aria-label' ? (aria || '') : null),
+        closest: () => null,
+        cloneNode: () => ({ textContent: txt, querySelectorAll: () => [] }),
+      });
+      const dsContFr = ds98.findContinueButton({ querySelectorAll: () => [makeBtn98('Continuer la r\u00e9ponse')] });
+      const dsContAria = ds98.findContinueButton({ querySelectorAll: () => [makeBtn98('', 'Continue generating')] });
+      const dsContZh = ds98.findContinueButton({ querySelectorAll: () => [makeBtn98('继续')] });
+      ok(
+        'v3.57.0 adds DeepSeek/Qwen Full Auto accept-all override, standalone Auto-click Continue, persisted clean drawer & immediate SSE reconnect',
+        man97.version === '3.57.0' &&
+          AC95.AUTOCONTINUE_VERSION === '3.57.0' &&
+          ctSrc96.includes("const BRIDGE_VERSION = '3.57.0';") &&
+          AC95.DEFAULT_CONFIG.autoClickContinue === false &&
+          AC95.DEFAULT_CONFIG.toolBridgeAllowWebWrites === false &&
+          ds98 && ds98.supportsAllowPrompts === false &&
+          qw98 && qw98.supportsAllowPrompts === false &&
+          Boolean(dsContFr && dsContAria && dsContZh) &&
+          acSrc94.includes('function tryStandaloneAutoClickContinue()') &&
+          acSrc94.includes('data-rebound-autoclick-continue') &&
+          acSrc94.includes('data-rebound-allow-web-writes') &&
+          acSrc94.includes('data-rebound-accept-all-btn') &&
+          acSrc94.includes('data-rebound-max-retries') &&
+          acSrc94.includes('rebound_chat_allow_web_writes_v1:') &&
+          acSrc94.includes('rebound_ac_autoclick_continue_v1:') &&
+          acSrc94.includes('if (adapter.supportsAllowPrompts !== false)') &&
+          acSrc94.includes('if (allowProjectSelector && !adapter.supportsToolBridge && activeProjs.length)') &&
+          bgSrc96.includes('allowWebWrites: false') &&
+          bgSrc96.includes('const allowWebWrites = Boolean(msg.allowWebWrites || settings.allowWebWrites)') &&
+          bgSrc96.includes('cachedLocalBridgeAt = 0;'),
+        'v3.57.0 DeepSeek/Qwen Full Auto, standalone Auto-click Continue & SSE reconnect audit'
+      );
+
+      // #99: v3.57.0 error-scoped findRetryButton prevents clicking message #1 Retry/Regenerate across Claude/Gemini/DeepSeek/Qwen
+      const cl99 = AC95.getAdapterForHost('claude.ai');
+      const gm99 = AC95.getAdapterForHost('gemini.google.com');
+      const mkBtn99 = (lbl, aria, opts) => {
+        const o = opts || {};
+        const btn = {
+          tagName: 'BUTTON',
+          textContent: lbl,
+          disabled: false,
+          isConnected: true,
+          getBoundingClientRect: () => ({ width: 24, height: 24 }),
+          getAttribute: k => (k === 'aria-label' ? (aria || '') : null),
+          closest: sel => (typeof o.closest === 'function' ? o.closest(sel) : null),
+          cloneNode: () => ({ textContent: lbl, querySelectorAll: () => [] }),
+          contains: n => n === btn,
+        };
+        return btn;
+      };
+      const turn1Btn = mkBtn99('Retry', 'Retry');
+      const turn1Regen = mkBtn99('Regenerate', 'Regenerate');
+      const turn1El = {
+        tagName: 'DIV',
+        textContent: 'First answer',
+        closest: () => null,
+        contains: n => n === turn1Btn || n === turn1Regen,
+        querySelectorAll: sel => (String(sel).includes('button') ? [turn1Btn, turn1Regen] : []),
+      };
+      const turn2Btn = mkBtn99('Retry', 'Retry');
+      const turn2El = {
+        tagName: 'DIV',
+        textContent: 'Latest answer',
+        closest: () => null,
+        contains: n => n === turn2Btn,
+        querySelectorAll: sel => (String(sel).includes('button') ? [turn2Btn] : []),
+      };
+      const errBtn = mkBtn99('Retry', 'Retry');
+      const errBox = {
+        tagName: 'DIV',
+        textContent: 'Something went wrong. Please try again.',
+        isConnected: true,
+        getBoundingClientRect: () => ({ width: 200, height: 40 }),
+        closest: () => null,
+        querySelectorAll: sel => (String(sel).includes('button') ? [errBtn] : []),
+      };
+      const normalMultiTurnDoc = {
+        querySelectorAll: sel => {
+          const s = String(sel);
+          if (s.includes('assistant-message') || s.includes('model-response') || s.includes('ds-markdown') || s.includes('response-message-content')) {
+            return [turn1El, turn2El];
+          }
+          if (s.includes('[role="alert"]')) return [];
+          if (s.includes('button')) return [turn1Btn, turn1Regen, turn2Btn];
+          return [];
+        },
+      };
+      const errBannerDoc = {
+        querySelectorAll: sel => {
+          const s = String(sel);
+          if (s.includes('assistant-message') || s.includes('model-response') || s.includes('ds-markdown') || s.includes('response-message-content')) {
+            return [turn1El, turn2El];
+          }
+          if (s.includes('[role="alert"]')) return [errBox];
+          if (s.includes('button')) return [turn1Btn, turn2Btn, errBtn];
+          return [];
+        },
+      };
+      const globalErrNoContainerDoc = {
+        querySelectorAll: sel => {
+          const s = String(sel);
+          if (s.includes('assistant-message')) return [turn1El, turn2El];
+          if (s.includes('[role="alert"]') || s.includes('error')) {
+            return [{
+              tagName: 'DIV',
+              textContent: 'Server is busy. Please try again.',
+              isConnected: true,
+              getBoundingClientRect: () => ({ width: 200, height: 40 }),
+              closest: () => null,
+              querySelectorAll: () => [],
+            }];
+          }
+          if (s.includes('button')) return [turn1Btn, turn2Btn];
+          return [];
+        },
+      };
+      const noErrDecision99 = AC95.classifyTurnState(
+        { isGenerating: false, hasRetryButton: true, errorText: '', lastTurnText: 'Here is step 1.' },
+        { consecutiveRetries: 0, maxRetries: 2, continueMode: 'cues_only' }
+      );
+      ok(
+        'v3.57.0 scopes findRetryButton to explicit retryable errors/last turn and blocks click_retry without error text across all 4 adapters',
+        cl99.findRetryButton(normalMultiTurnDoc) === null &&
+          gm99.findRetryButton(normalMultiTurnDoc) === null &&
+          ds98.findRetryButton(normalMultiTurnDoc) === null &&
+          qw98.findRetryButton(normalMultiTurnDoc) === null &&
+          cl99.findRetryButton(errBannerDoc) === errBtn &&
+          gm99.findRetryButton(errBannerDoc) === errBtn &&
+          ds98.findRetryButton(errBannerDoc) === errBtn &&
+          qw98.findRetryButton(errBannerDoc) === errBtn &&
+          cl99.findRetryButton(globalErrNoContainerDoc) === turn2Btn &&
+          AC95.isRetryableErrorText('Server is busy, please try again later.') === true &&
+          AC95.isRetryableErrorText('You stopped this response') === false &&
+          noErrDecision99.action !== 'click_retry',
+        'v3.57.0 error-scoped findRetryButton audit'
       );
     }
   }
