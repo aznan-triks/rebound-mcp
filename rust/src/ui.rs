@@ -875,10 +875,24 @@ fn is_extension_origin(origin: &str) -> bool {
         && !low.contains('\n')
 }
 
+struct ExtStreamGuard {
+    mgr: crate::aistudio::AiStudioManager,
+    client_id: String,
+    stream_id: u64,
+}
+
+impl Drop for ExtStreamGuard {
+    fn drop(&mut self) {
+        self.mgr
+            .unregister_extension_stream(&self.client_id, self.stream_id);
+    }
+}
+
 async fn handle_ui_extension_bridge(
     state: &UiState,
     path: &str,
     headers: &HeaderMap,
+    query: &HashMap<String, String>,
     req_origin: Option<&str>,
     embed_origins: &str,
     body: &Bytes,
@@ -903,12 +917,93 @@ async fn handle_ui_extension_bridge(
         )
             .into_response();
     }
+    if path == "/api/ext/events" {
+        let client_id = query
+            .get("clientId")
+            .map(String::as_str)
+            .unwrap_or("default")
+            .trim()
+            .chars()
+            .take(64)
+            .collect::<String>();
+        let client_id = if client_id.is_empty() { "default".to_string() } else { client_id };
+        let browser = query
+            .get("browser")
+            .map(String::as_str)
+            .unwrap_or("Chrome")
+            .trim()
+            .to_string();
+        let version = query
+            .get("version")
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let (stream_id, rx) = state
+            .aistudio
+            .register_extension_stream(&client_id, &browser, &version);
+        let guard = ExtStreamGuard {
+            mgr: state.aistudio.clone(),
+            client_id: client_id.clone(),
+            stream_id,
+        };
+        let stream = futures_util::stream::unfold(
+            (rx, guard, true, tokio::time::interval(Duration::from_secs(3))),
+            |(mut rx, guard, first, mut tick)| async move {
+                if first {
+                    tick.tick().await;
+                    let init_payload = json!({
+                        "ok": true,
+                        "clientId": guard.client_id,
+                        "streamId": guard.stream_id,
+                        "bridgeVersion": APP_VERSION,
+                    });
+                    let ev = Event::default().event("ready").data(init_payload.to_string());
+                    return Some((Ok::<Event, std::convert::Infallible>(ev), (rx, guard, false, tick)));
+                }
+                tokio::select! {
+                    maybe_cmd = rx.recv() => {
+                        match maybe_cmd {
+                            Some(cmd) => {
+                                guard.mgr.touch_extension_stream(&guard.client_id, guard.stream_id);
+                                let ev = Event::default().event("cmd").data(cmd.to_string());
+                                Some((Ok::<Event, std::convert::Infallible>(ev), (rx, guard, false, tick)))
+                            }
+                            None => None,
+                        }
+                    }
+                    _ = tick.tick() => {
+                        guard.mgr.touch_extension_stream(&guard.client_id, guard.stream_id);
+                        let ts = chrono::Utc::now().timestamp_millis();
+                        let ev = Event::default().event("tick").data(json!({ "ts": ts }).to_string());
+                        Some((Ok::<Event, std::convert::Infallible>(ev), (rx, guard, false, tick)))
+                    }
+                }
+            },
+        );
+        let mut resp = Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
+            .into_response();
+        ui_security_headers(&mut resp, embed_origins);
+        if let Some(o) = req_origin.filter(|s| is_extension_origin(s)) {
+            if let Ok(v) = o.trim().parse() {
+                resp.headers_mut()
+                    .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+            }
+            resp.headers_mut()
+                .insert(header::VARY, "Origin".parse().unwrap());
+        }
+        return resp;
+    }
+
     let payload: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
     let out = if path == "/api/ext/heartbeat" {
         state
             .aistudio
             .handle_extension_heartbeat(state.http_client.clone(), payload)
             .await
+    } else if path == "/api/ext/reply" {
+        state.aistudio.resolve_extension_reply(payload)
     } else {
         state
             .aistudio
@@ -949,7 +1044,10 @@ async fn handle_ui_request(
     let req_origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
 
     let path = uri.path();
-    let is_ext_route = path == "/api/ext/heartbeat" || path == "/api/ext/rpc";
+    let is_ext_route = matches!(
+        path,
+        "/api/ext/heartbeat" | "/api/ext/rpc" | "/api/ext/events" | "/api/ext/reply"
+    );
     if method == Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
         if path == "/embed.js" {
@@ -963,7 +1061,7 @@ async fn handle_ui_request(
                     resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
                 }
                 resp.headers_mut()
-                    .insert(header::ACCESS_CONTROL_ALLOW_METHODS, "POST, OPTIONS".parse().unwrap());
+                    .insert(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS".parse().unwrap());
                 resp.headers_mut().insert(
                     header::ACCESS_CONTROL_ALLOW_HEADERS,
                     "X-Ext-Token, Content-Type".parse().unwrap(),
@@ -977,7 +1075,7 @@ async fn handle_ui_request(
     }
 
     if is_ext_route {
-        return handle_ui_extension_bridge(&state, path, &headers, req_origin, &embed_origins, &body).await;
+        return handle_ui_extension_bridge(&state, path, &headers, &query, req_origin, &embed_origins, &body).await;
     }
 
     if method == Method::GET {
@@ -1141,6 +1239,40 @@ async fn handle_ui_request(
         "/api/favoris" => handle_ui_favoris(&state, &method, &body),
         "/api/snippets" => handle_ui_snippets(&state, &query).await,
         "/api/aistudio/status" => Json(state.aistudio.status_json().await).into_response(),
+        "/api/aistudio/ext-command" => {
+            let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            if payload.get("probeOnly").and_then(|v| v.as_bool()) == Some(true) {
+                let clients = state.aistudio.list_extension_clients();
+                let connected = clients
+                    .iter()
+                    .any(|c| c.get("streamConnected").and_then(|v| v.as_bool()) == Some(true));
+                Json(json!({ "ok": true, "connected": connected, "clients": clients })).into_response()
+            } else {
+                let target = payload
+                    .get("target")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let cmd = payload.get("command").cloned().unwrap_or(Value::Null);
+                if !cmd.is_object() {
+                    Json(json!({ "ok": false, "error": "Missing extension command object" })).into_response()
+                } else {
+                    let timeout_ms = payload
+                        .get("timeoutMs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(8000)
+                        .clamp(500, 30_000);
+                    match state
+                        .aistudio
+                        .send_extension_command(target, cmd, Duration::from_millis(timeout_ms))
+                        .await
+                    {
+                        Ok(val) => Json(json!({ "ok": true, "result": val })).into_response(),
+                        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
+                    }
+                }
+            }
+        }
         "/api/aistudio/cdp-command" => {
             let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let port = payload

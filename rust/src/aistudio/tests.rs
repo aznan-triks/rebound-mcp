@@ -2278,3 +2278,37 @@ async fn devtools_active_port_never_auto_reconnects_or_background_attaches_and_e
     mgr.disconnect_browser("ext:ext-test-chrome");
     assert!(!mgr.has_live_extension_for_family("chrome"));
 }
+
+#[tokio::test]
+async fn extension_sse_stream_pushes_commands_and_resolves_replies() {
+    let mgr = AiStudioManager::default();
+    let (stream_id, mut rx) = mgr.register_extension_stream("ext-sse-1", "Brave", "3.56.0");
+    assert!(mgr.has_live_extension_stream(Some("brave")));
+    assert!(mgr.has_live_extension_for_family("brave"));
+
+    let mgr_reply = mgr.clone();
+    let worker = tokio::spawn(async move {
+        let cmd = rx.recv().await.expect("expected pushed command");
+        let id = cmd["id"].as_str().unwrap().to_string();
+        assert_eq!(cmd["type"], json!("EXT_LIST_TABS"));
+        mgr_reply.resolve_extension_reply(json!({
+            "id": id,
+            "ok": true,
+            "result": { "tabs": [{ "targetId": "ext:ext-sse-1:7", "url": "https://gemini.google.com/app" }] }
+        }));
+    });
+
+    let reply = mgr
+        .send_extension_command(
+            Some("brave"),
+            json!({ "type": "EXT_LIST_TABS", "supportedOnly": true }),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("expected fast SSE reply");
+    worker.await.unwrap();
+    assert_eq!(reply["tabs"][0]["targetId"], json!("ext:ext-sse-1:7"));
+
+    mgr.unregister_extension_stream("ext-sse-1", stream_id);
+    assert!(!mgr.has_live_extension_stream(Some("brave")));
+}

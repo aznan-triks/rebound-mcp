@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "rebound-mcp for AI Studio, Gemini, Claude, DeepSeek & Qwen",
-  "version": "3.55.0",
+  "version": "3.56.0",
 
   "description": "Connect Google AI Studio, Gemini Web, Claude.ai, DeepSeek, and Qwen to local rebound-mcp folders (Chat-to-Agent bridge, Full Auto, Auto-Continue, live quota tracking).",
   "permissions": [
@@ -9,6 +9,7 @@
     "clipboardWrite",
     "alarms",
     "scripting",
+    "tabs",
     "contentSettings"
   ],
   "host_permissions": [
@@ -20,7 +21,10 @@
     "https://gemini.google.com/*",
     "https://claude.ai/*",
     "https://chat.deepseek.com/*",
-    "https://chat.qwen.ai/*"
+    "https://chat.qwen.ai/*",
+    "https://chatgpt.com/*",
+    "https://colab.research.google.com/*",
+    "https://drive.google.com/*"
   ],
   "background": {
     "service_worker": "background.js"

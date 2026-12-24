@@ -7,7 +7,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::aistudio::normalize_browser_family;
-use crate::aistudio::ws::CdpSessionClient as CdpClient;
+use crate::aistudio::ws::{
+    probe_ui_ext_clients, send_ui_ext_command, CdpSessionClient as CdpClient,
+};
 use crate::aistudio::{discover_cdp_endpoints, probe_http_cdp_port, CdpEndpoint};
 
 pub const MAX_CONCURRENT_CHILDREN: usize = 3;
@@ -2598,6 +2600,589 @@ async fn probe_web_tabs(
     }
 }
 
+fn ext_client_id_from_target(target_id: &str) -> Option<String> {
+    let rest = target_id.strip_prefix("ext:")?;
+    let (cid, _) = rest.split_once(':')?;
+    if cid.is_empty() { None } else { Some(cid.to_string()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_execute_web_agent_sessions_via_extension(
+    args: &Value,
+    ctx: &WebSessionContext,
+    action: &str,
+    cdp_port: Option<u16>,
+    target_id: Option<&str>,
+    parent_target_id: Option<&str>,
+    browser_filter: Option<&str>,
+    browser_context_id: Option<&str>,
+    url_contains: Option<&str>,
+    title: Option<&str>,
+    surface_arg: Option<WebSurfaceKind>,
+    model_arg: Option<&str>,
+    effort_arg: &str,
+    auto_cfg: &AutoContinueConfig,
+    budget: Duration,
+) -> Option<Result<String>> {
+    if cdp_port.is_some() {
+        return None;
+    }
+    let explicit_ext_tid = target_id.is_some_and(|t| t.starts_with("ext:"))
+        || parent_target_id.is_some_and(|t| t.starts_with("ext:"));
+    let explicit_cdp_tid = target_id.is_some_and(|t| !t.starts_with("ext:"))
+        || parent_target_id.is_some_and(|t| !t.starts_with("ext:"));
+    if explicit_cdp_tid {
+        return None;
+    }
+    let live_clients = probe_ui_ext_clients().await?;
+    let step_timeout = budget.min(Duration::from_secs(6)).max(Duration::from_secs(1));
+    let want_cid = target_id
+        .or(parent_target_id)
+        .and_then(ext_client_id_from_target);
+
+    let mut matched_clients: Vec<(String, String)> = Vec::new();
+    for c in &live_clients {
+        let cid = c.get("clientId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let browser = c.get("browser").and_then(|v| v.as_str()).unwrap_or("Chrome").to_string();
+        if cid.is_empty() {
+            continue;
+        }
+        if let Some(ref wc) = want_cid {
+            if cid != *wc {
+                continue;
+            }
+        }
+        if let Some(bf) = browser_filter {
+            if !browser_matches_filter(&browser, bf) {
+                continue;
+            }
+        }
+        matched_clients.push((cid, browser));
+    }
+    if matched_clients.is_empty() {
+        return if explicit_ext_tid {
+            Some(Err(anyhow!("Target extension client is no longer connected.")))
+        } else {
+            None
+        };
+    }
+
+    let mut flat_tabs: Vec<CdpTab> = Vec::new();
+    let mut tab_client: Vec<String> = Vec::new();
+    let mut scanned: Vec<Value> = Vec::new();
+    for (cid, browser) in &matched_clients {
+        let list_res = match send_ui_ext_command(
+            Some(cid),
+            json!({ "type": "EXT_LIST_TABS", "supportedOnly": true }),
+            step_timeout,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let tabs_arr = list_res
+            .get("tabs")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        scanned.push(json!({
+            "browser": browser,
+            "clientId": cid,
+            "transport": "extension",
+            "pageCount": tabs_arr.len(),
+        }));
+        for t in tabs_arr {
+            let tid = t.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if tid.is_empty() || url.is_empty() {
+                continue;
+            }
+            flat_tabs.push(CdpTab {
+                target_id: tid,
+                browser_context_id: t
+                    .get("browserContextId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                title: t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                url: url.clone(),
+                surface: detect_surface_kind(&url),
+                cdp_port: 0,
+                browser: t
+                    .get("browser")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(browser.as_str())
+                    .to_string(),
+                account_label: String::new(),
+                streaming: None,
+                visible: None,
+                has_focus: t.get("active").and_then(|v| v.as_bool()),
+                mentions_project: false,
+                match_score: 0,
+            });
+            tab_client.push(cid.clone());
+        }
+    }
+    if scanned.is_empty() {
+        return None;
+    }
+
+    let open_ids: HashSet<String> = flat_tabs.iter().map(|t| t.target_id.clone()).collect();
+    // Only prune extension-owned spawned entries when scanning all extension clients.
+    if want_cid.is_none() && browser_filter.is_none() {
+        let mut keep_ids = open_ids.clone();
+        for c in registry().lock().unwrap().list() {
+            if !c.target_id.starts_with("ext:") {
+                keep_ids.insert(c.target_id);
+            }
+        }
+        registry().lock().unwrap().prune_closed(&keep_ids);
+    }
+    let spawned_ids = registry().lock().unwrap().id_set();
+
+    let need_dom_probe = matches!(action, "detect_surface" | "list")
+        || (action == "spawn" && parent_target_id.is_none() && target_id.is_none())
+        || (target_id.is_none() && matches!(action, "configure" | "send" | "status" | "read"));
+
+    let mut needles = Vec::new();
+    if !ctx.project_slug.is_empty() {
+        needles.push(ctx.project_slug.clone());
+    }
+    if !ctx.project_name.is_empty() && ctx.project_name != ctx.project_slug {
+        needles.push(ctx.project_name.clone());
+    }
+    if need_dom_probe {
+        for (i, tab) in flat_tabs.iter_mut().take(16).enumerate() {
+            if let Ok(info) = send_ui_ext_command(
+                Some(&tab_client[i]),
+                json!({ "type": "EXT_PROBE_TAB", "targetId": tab.target_id, "needles": needles }),
+                step_timeout.min(Duration::from_millis(1800)),
+            )
+            .await
+            {
+                if let Some(lbl) = info.get("accountLabel").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    tab.account_label = lbl.to_string();
+                }
+                tab.streaming = info.get("streaming").and_then(|v| v.as_bool());
+                tab.visible = info.get("visible").and_then(|v| v.as_bool());
+                tab.has_focus = info.get("hasFocus").and_then(|v| v.as_bool());
+                tab.mentions_project = info
+                    .get("mentionsProject")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            }
+        }
+    }
+    for tab in flat_tabs.iter_mut() {
+        let is_child = spawned_ids.contains(&tab.target_id);
+        tab.match_score = score_parent_tab_candidate(tab, ctx, is_child);
+    }
+
+    let result: Result<String> = async {
+        match action {
+            "detect_surface" | "list" => {
+                let mut web_tabs: Vec<(i32, Value)> = flat_tabs
+                    .iter()
+                    .filter(|t| t.surface.is_some())
+                    .map(|t| {
+                        let acct = extract_google_account_prefix(&t.url);
+                        let is_child = spawned_ids.contains(&t.target_id);
+                        (
+                            t.match_score,
+                            json!({
+                                "targetId": t.target_id,
+                                "browserContextId": t.browser_context_id,
+                                "browser": t.browser,
+                                "cdpPort": 0,
+                                "transport": "extension",
+                                "surface": t.surface.map(|s| s.as_str()).unwrap_or(""),
+                                "accountPrefix": acct,
+                                "accountLabel": t.account_label,
+                                "streaming": t.streaming,
+                                "mentionsProject": t.mentions_project,
+                                "matchScore": t.match_score,
+                                "title": t.title,
+                                "url": t.url,
+                                "isSpawnedChild": is_child,
+                            }),
+                        )
+                    })
+                    .collect();
+                web_tabs.sort_by(|a, b| b.0.cmp(&a.0));
+                let web_tabs_json: Vec<Value> = web_tabs.into_iter().map(|(_, v)| v).collect();
+
+                let rec_idx = select_tab_index_with_policy(
+                    &flat_tabs,
+                    parent_target_id.or(target_id),
+                    browser_filter,
+                    browser_context_id,
+                    url_contains,
+                    title,
+                    surface_arg,
+                    Some(&spawned_ids),
+                    false,
+                )
+                .ok()
+                .or_else(|| {
+                    select_tab_index_with_policy(
+                        &flat_tabs,
+                        target_id,
+                        browser_filter,
+                        browser_context_id,
+                        url_contains,
+                        title,
+                        surface_arg,
+                        None,
+                        false,
+                    )
+                    .ok()
+                });
+                let (rec_tid, rec_ctx, rec_browser) = rec_idx
+                    .map(|i| {
+                        (
+                            flat_tabs[i].target_id.clone(),
+                            flat_tabs[i].browser_context_id.clone(),
+                            flat_tabs[i].browser.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| (String::new(), String::new(), matched_clients[0].1.clone()));
+
+                let children: Vec<Value> = registry()
+                    .lock()
+                    .unwrap()
+                    .list()
+                    .into_iter()
+                    .map(|c| {
+                        json!({
+                            "targetId": c.target_id,
+                            "browserContextId": c.browser_context_id,
+                            "parentTargetId": c.parent_target_id,
+                            "surface": c.surface.as_str(),
+                            "role": c.role,
+                            "model": c.model,
+                            "effort": c.effort,
+                            "autoContinue": c.auto_continue,
+                            "maxTurns": c.max_turns,
+                            "depth": c.depth,
+                            "cdpPort": c.cdp_port,
+                            "parentSession": c.parent_session,
+                            "url": c.url,
+                        })
+                    })
+                    .collect();
+
+                Ok(serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": action,
+                    "transport": "extension",
+                    "browser": rec_browser,
+                    "cdpPort": 0,
+                    "browsersScanned": scanned,
+                    "recommendedParentTargetId": rec_tid,
+                    "recommendedBrowserContextId": rec_ctx,
+                    "webOrchestrationAvailable": !web_tabs_json.is_empty(),
+                    "limits": {
+                        "maxConcurrentChildren": MAX_CONCURRENT_CHILDREN,
+                        "maxDepth": MAX_SPAWN_DEPTH,
+                        "defaultEffort": DEFAULT_EFFORT,
+                        "defaultChildMaxTurns": DEFAULT_CHILD_MAX_TURNS,
+                    },
+                    "workflowHint": "Real-time browser extension transport active (zero CDP, zero approval modal). Pass parent_target_id=recommendedParentTargetId on spawn, and exact target_id on configure/send/status/read/close.",
+                    "openWebAiTabs": web_tabs_json,
+                    "spawnedChildren": children,
+                }))?)
+            }
+            "spawn" => {
+                let depth = args.get("parent_depth").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+                registry().lock().unwrap().can_spawn(depth)?;
+                let explicit_parent = parent_target_id.or(target_id);
+                let parent_idx = select_tab_index_with_policy(
+                    &flat_tabs,
+                    explicit_parent,
+                    browser_filter,
+                    browser_context_id,
+                    url_contains,
+                    title,
+                    surface_arg,
+                    if explicit_parent.is_some() { None } else { Some(&spawned_ids) },
+                    false,
+                )
+                .ok();
+                let (cid, browser_name, parent_tab_opt) = match parent_idx {
+                    Some(i) => (tab_client[i].clone(), flat_tabs[i].browser.clone(), Some(flat_tabs[i].clone())),
+                    None => (matched_clients[0].0.clone(), matched_clients[0].1.clone(), None),
+                };
+                let surface = surface_arg
+                    .or_else(|| parent_tab_opt.as_ref().and_then(|t| t.surface))
+                    .unwrap_or(WebSurfaceKind::GeminiWeb);
+                let acct_prefix = args
+                    .get("account_prefix")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("/u/"))
+                    .map(String::from)
+                    .or_else(|| parent_tab_opt.as_ref().map(|t| extract_google_account_prefix(&t.url)))
+                    .unwrap_or_default();
+                let new_url = build_new_chat_url(surface, &acct_prefix, model_arg);
+                let opened = send_ui_ext_command(
+                    Some(&cid),
+                    json!({
+                        "type": "EXT_OPEN_TAB",
+                        "url": new_url,
+                        "active": false,
+                        "parentTargetId": parent_tab_opt.as_ref().map(|t| t.target_id.as_str()).unwrap_or(""),
+                        "waitLoadMs": 3500,
+                    }),
+                    budget.min(Duration::from_secs(12)).max(Duration::from_secs(3)),
+                )
+                .await?;
+                let new_tid = opened.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let child_ctx = opened.get("browserContextId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if new_tid.is_empty() {
+                    bail!("Extension did not return targetId for spawned tab.");
+                }
+                let role = args.get("role").and_then(|v| v.as_str()).unwrap_or("worker").trim().to_string();
+                let parent_tid_str = parent_tab_opt.as_ref().map(|t| t.target_id.clone()).unwrap_or_default();
+                let parent_ctx_str = parent_tab_opt.as_ref().map(|t| t.browser_context_id.clone()).unwrap_or_default();
+                registry().lock().unwrap().register(SpawnedChild {
+                    target_id: new_tid.clone(),
+                    browser_context_id: child_ctx.clone(),
+                    surface,
+                    url: new_url.clone(),
+                    model: model_arg.unwrap_or("").to_string(),
+                    effort: effort_arg.to_string(),
+                    auto_continue: auto_cfg.enabled,
+                    max_turns: auto_cfg.max_turns,
+                    cdp_port: 0,
+                    parent_target_id: parent_tid_str.clone(),
+                    parent_session: ctx.session_id.clone(),
+                    depth: depth + 1,
+                    role: role.clone(),
+                    created_at_ms: now_ms(),
+                });
+                let auto_res = if !auto_cfg.is_empty() {
+                    send_ui_ext_command(
+                        Some(&cid),
+                        json!({ "type": "EXT_CONFIGURE_TAB", "targetId": new_tid, "config": auto_cfg.to_js_payload() }),
+                        step_timeout,
+                    )
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+                } else {
+                    Value::Null
+                };
+                let seed_prompt = args
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let send_res = if let Some(p) = seed_prompt {
+                    let effective_prompt = arm_chat_agent_spawn_prompt(surface, p, &ctx.project_name);
+                    send_ui_ext_command(
+                        Some(&cid),
+                        json!({ "type": "EXT_SEND_PROMPT", "targetId": new_tid, "prompt": effective_prompt }),
+                        budget.min(Duration::from_secs(12)).max(Duration::from_secs(3)),
+                    )
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "pending": true, "error": e.to_string() }))
+                } else {
+                    Value::Null
+                };
+                Ok(serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": "spawn",
+                    "transport": "extension",
+                    "targetId": new_tid,
+                    "parentTargetId": parent_tid_str,
+                    "browserContextId": child_ctx,
+                    "sameProfileVerified": !parent_ctx_str.is_empty() && parent_ctx_str == child_ctx,
+                    "spawnMethod": "extension_tabs_create",
+                    "browser": browser_name,
+                    "cdpPort": 0,
+                    "surface": surface.as_str(),
+                    "url": new_url,
+                    "accountPrefix": acct_prefix,
+                    "role": role,
+                    "requestedModel": model_arg.unwrap_or(""),
+                    "requestedEffort": effort_arg,
+                    "requestedAutoContinue": auto_cfg,
+                    "autoContinue": auto_res,
+                    "depth": depth + 1,
+                    "send": send_res,
+                }))?)
+            }
+            "configure" => {
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                let idx = select_tab_index_with_policy(
+                    &flat_tabs,
+                    target_id,
+                    browser_filter,
+                    browser_context_id,
+                    url_contains,
+                    title,
+                    surface_arg,
+                    None,
+                    true,
+                )?;
+                let tab = &flat_tabs[idx];
+                let tracked_child = registry().lock().unwrap().get(&tab.target_id);
+                verify_write_target_allowed(tab, tracked_child.as_ref(), force, "configure")?;
+                let cid = &tab_client[idx];
+                let auto_res = if !auto_cfg.is_empty() {
+                    send_ui_ext_command(
+                        Some(cid),
+                        json!({ "type": "EXT_CONFIGURE_TAB", "targetId": tab.target_id, "config": auto_cfg.to_js_payload() }),
+                        step_timeout,
+                    )
+                    .await?
+                } else {
+                    json!({ "ok": true })
+                };
+                registry().lock().unwrap().update_config(
+                    &tab.target_id,
+                    model_arg,
+                    args.get("effort").and_then(|v| v.as_str()),
+                    if auto_cfg.is_empty() { None } else { Some(auto_cfg) },
+                );
+                Ok(serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": "configure",
+                    "transport": "extension",
+                    "targetId": tab.target_id,
+                    "browser": tab.browser,
+                    "browserContextId": tab.browser_context_id,
+                    "cdpPort": 0,
+                    "surface": tab.surface.map(|s| s.as_str()).unwrap_or(""),
+                    "requestedAutoContinue": auto_cfg,
+                    "autoContinue": auto_res,
+                }))?)
+            }
+            "send" => {
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                let prompt = args
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("Missing 'prompt' for action='send'")?;
+                let idx = select_tab_index_with_policy(
+                    &flat_tabs,
+                    target_id,
+                    browser_filter,
+                    browser_context_id,
+                    url_contains,
+                    title,
+                    surface_arg,
+                    None,
+                    true,
+                )?;
+                let tab = &flat_tabs[idx];
+                let tracked_child = registry().lock().unwrap().get(&tab.target_id);
+                verify_write_target_allowed(tab, tracked_child.as_ref(), force, "send")?;
+                let cid = &tab_client[idx];
+                let auto_res = if !auto_cfg.is_empty() {
+                    send_ui_ext_command(
+                        Some(cid),
+                        json!({ "type": "EXT_CONFIGURE_TAB", "targetId": tab.target_id, "config": auto_cfg.to_js_payload() }),
+                        step_timeout,
+                    )
+                    .await
+                    .unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
+                let sent = send_ui_ext_command(
+                    Some(cid),
+                    json!({ "type": "EXT_SEND_PROMPT", "targetId": tab.target_id, "prompt": prompt }),
+                    budget.min(Duration::from_secs(12)).max(Duration::from_secs(3)),
+                )
+                .await?;
+                Ok(serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": "send",
+                    "transport": "extension",
+                    "targetId": tab.target_id,
+                    "browser": tab.browser,
+                    "browserContextId": tab.browser_context_id,
+                    "cdpPort": 0,
+                    "surface": tab.surface.map(|s| s.as_str()).unwrap_or(""),
+                    "promptChars": prompt.chars().count(),
+                    "autoContinue": auto_res,
+                    "submit": sent,
+                }))?)
+            }
+            "status" | "read" => {
+                let idx = select_tab_index_with_policy(
+                    &flat_tabs,
+                    target_id,
+                    browser_filter,
+                    browser_context_id,
+                    url_contains,
+                    title,
+                    surface_arg,
+                    None,
+                    true,
+                )?;
+                let tab = &flat_tabs[idx];
+                let cid = &tab_client[idx];
+                let max_chars = args
+                    .get("max_chars")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(200, 64_000))
+                    .unwrap_or(if action == "read" { 16_000 } else { 400 });
+                let mut info = send_ui_ext_command(
+                    Some(cid),
+                    json!({ "type": "EXT_READ_TAB", "targetId": tab.target_id, "maxChars": max_chars }),
+                    step_timeout,
+                )
+                .await?;
+                if let Some(obj) = info.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("action".into(), json!(action));
+                    obj.insert("transport".into(), json!("extension"));
+                    obj.insert("targetId".into(), json!(tab.target_id));
+                    obj.insert("browser".into(), json!(tab.browser));
+                    obj.insert("browserContextId".into(), json!(tab.browser_context_id));
+                    obj.insert("cdpPort".into(), json!(0));
+                }
+                Ok(serde_json::to_string_pretty(&info)?)
+            }
+            "close" => {
+                let tid = target_id.context("Missing 'target_id' for action='close'")?;
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                let tracked = registry().lock().unwrap().contains(tid);
+                if !tracked && !force {
+                    bail!(
+                        "Refused to close untracked tab '{tid}' without force=true (only child tabs spawned by web_agent_sessions are closed by default)."
+                    );
+                }
+                let idx = select_best_tab_index(&flat_tabs, Some(tid), None, None, None, None, None)?;
+                let cid = &tab_client[idx];
+                let res = send_ui_ext_command(
+                    Some(cid),
+                    json!({ "type": "EXT_CLOSE_TAB", "targetId": tid }),
+                    step_timeout,
+                )
+                .await?;
+                registry().lock().unwrap().remove(tid);
+                Ok(serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": "close",
+                    "transport": "extension",
+                    "targetId": tid,
+                    "result": res,
+                }))?)
+            }
+            other => bail!(
+                "Invalid web_agent_sessions action '{other}' (expected: detect_surface, list, spawn, configure, send, status, read, close)"
+            ),
+        }
+    }
+    .await;
+    Some(result)
+}
+
 pub async fn execute_web_agent_sessions(
     args: &Value,
     ctx: &WebSessionContext,
@@ -2672,6 +3257,29 @@ pub async fn execute_web_agent_sessions(
         .is_some_and(|s| !s.is_empty());
     let auto_cfg = parse_auto_continue_config(args, action == "spawn", has_prompt_arg)?;
     let step_timeout = budget.min(Duration::from_secs(8)).max(Duration::from_secs(2));
+
+    // Extension-first real-time transport (zero DevToolsActivePort, zero approval modal).
+    if let Some(ext_res) = try_execute_web_agent_sessions_via_extension(
+        args,
+        ctx,
+        &action,
+        cdp_port,
+        target_id,
+        parent_target_id,
+        browser_filter,
+        browser_context_id,
+        url_contains,
+        title,
+        surface_arg,
+        model_arg,
+        &effort_arg,
+        &auto_cfg,
+        budget,
+    )
+    .await
+    {
+        return ext_res;
+    }
 
     let mut endpoints = resolve_cdp_endpoints(cdp_port).await?;
     if let Some(bf) = browser_filter {

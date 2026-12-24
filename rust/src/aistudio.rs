@@ -3371,6 +3371,8 @@ struct ExtensionClientState {
     tabs: Vec<AttachedTabInfo>,
     last_seen: Instant,
     pending_commands: Vec<Value>,
+    stream_id: u64,
+    push_tx: Option<mpsc::UnboundedSender<Value>>,
 }
 
 #[derive(Clone)]
@@ -3378,6 +3380,8 @@ pub struct AiStudioManager {
     status: Arc<Mutex<AiStudioStatus>>,
     connections: Arc<Mutex<HashMap<String, BrowserConnSlot>>>,
     ext_clients: Arc<Mutex<HashMap<String, ExtensionClientState>>>,
+    ext_pending_replies: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<Value>>>>>,
+    ext_seq: Arc<AtomicU64>,
     watcher_stop: Arc<Mutex<Option<Arc<Notify>>>>,
     failed_backoff: Arc<Mutex<HashMap<String, Instant>>>,
     total_calls: Arc<AtomicU64>,
@@ -3400,6 +3404,8 @@ impl Default for AiStudioManager {
             })),
             connections: Arc::new(Mutex::new(HashMap::new())),
             ext_clients: Arc::new(Mutex::new(HashMap::new())),
+            ext_pending_replies: Arc::new(Mutex::new(HashMap::new())),
+            ext_seq: Arc::new(AtomicU64::new(1)),
             watcher_stop: Arc::new(Mutex::new(None)),
             failed_backoff: Arc::new(Mutex::new(HashMap::new())),
             total_calls: Arc::new(AtomicU64::new(0)),
@@ -3460,45 +3466,277 @@ fn cdp_reconnect_delay_secs(consecutive_failures: u32) -> u64 {
 }
 
 impl AiStudioManager {
+    pub fn has_live_extension_stream(&self, target: Option<&str>) -> bool {
+        let map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
+        let raw = target
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+        if let Some(t) = raw {
+            let bare = t.strip_prefix("ext:").unwrap_or(t);
+            let fam = normalize_browser_family(bare);
+            if map.get(bare).is_some_and(|c| c.push_tx.is_some()) {
+                return true;
+            }
+            if !fam.is_empty()
+                && fam != "auto"
+                && map.values().any(|c| c.family == fam && c.push_tx.is_some())
+            {
+                return true;
+            }
+        }
+        map.values().any(|c| c.push_tx.is_some())
+    }
+
     pub fn has_live_extension_for_family(&self, family: &str) -> bool {
         let fam = normalize_browser_family(family);
         let now = Instant::now();
         let map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
         map.values().any(|c| {
-            now.duration_since(c.last_seen) < EXT_CLIENT_TTL
+            (c.push_tx.is_some() || now.duration_since(c.last_seen) < EXT_CLIENT_TTL)
                 && (fam.is_empty() || fam == "auto" || c.family == fam)
         })
     }
 
-    pub fn enqueue_extension_command(&self, preferred_browser: Option<&str>, cmd: Value) -> bool {
-        let pref_fam = preferred_browser
-            .map(normalize_browser_family)
-            .filter(|f| !f.is_empty() && f != "auto");
+    pub fn list_extension_clients(&self) -> Vec<Value> {
         let now = Instant::now();
         let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, c| now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
-        let target_key = if let Some(ref fam) = pref_fam {
-            map.iter()
-                .filter(|(_, c)| c.family == *fam)
-                .max_by_key(|(_, c)| c.last_seen)
-                .map(|(k, _)| k.clone())
-        } else {
-            None
+        map.retain(|_, c| c.push_tx.is_some() || now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
+        let mut keys: Vec<String> = map.keys().cloned().collect();
+        keys.sort();
+        keys.into_iter()
+            .filter_map(|k| {
+                let c = map.get(&k)?;
+                Some(json!({
+                    "clientId": c.client_id,
+                    "browser": c.browser,
+                    "family": c.family,
+                    "version": c.version,
+                    "streamConnected": c.push_tx.is_some(),
+                    "tabs": c.tabs.len(),
+                }))
+            })
+            .collect()
+    }
+
+    pub fn register_extension_stream(
+        &self,
+        client_id: &str,
+        browser: &str,
+        version: &str,
+    ) -> (u64, mpsc::UnboundedReceiver<Value>) {
+        let cid: String = client_id
+            .trim()
+            .chars()
+            .take(64)
+            .collect();
+        let cid = if cid.is_empty() { "default".to_string() } else { cid };
+        let br: String = browser.trim().chars().take(40).collect();
+        let br = if br.is_empty() { "Chrome".to_string() } else { br };
+        let fam = normalize_browser_family(&br);
+        let ver: String = version.trim().chars().take(32).collect();
+        let stream_id = self.ext_seq.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry(cid.clone())
+            .or_insert_with(|| ExtensionClientState {
+                client_id: cid,
+                browser: br.clone(),
+                family: fam.clone(),
+                version: ver.clone(),
+                tabs: Vec::new(),
+                last_seen: now,
+                pending_commands: Vec::new(),
+                stream_id,
+                push_tx: None,
+            });
+        entry.browser = br;
+        entry.family = fam;
+        if !ver.is_empty() {
+            entry.version = ver;
         }
-        .or_else(|| {
-            map.iter()
-                .max_by_key(|(_, c)| c.last_seen)
-                .map(|(k, _)| k.clone())
-        });
-        if let Some(k) = target_key {
-            if let Some(c) = map.get_mut(&k) {
-                if c.pending_commands.len() < 32 {
-                    c.pending_commands.push(cmd);
-                }
-                return true;
+        entry.last_seen = now;
+        entry.stream_id = stream_id;
+        for queued in std::mem::take(&mut entry.pending_commands) {
+            let _ = tx.send(queued);
+        }
+        entry.push_tx = Some(tx);
+        (stream_id, rx)
+    }
+
+    pub fn touch_extension_stream(&self, client_id: &str, stream_id: u64) {
+        let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = map.get_mut(client_id) {
+            if c.stream_id == stream_id {
+                c.last_seen = Instant::now();
             }
         }
+    }
+
+    pub fn unregister_extension_stream(&self, client_id: &str, stream_id: u64) {
+        let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = map.get_mut(client_id) {
+            if c.stream_id == stream_id {
+                c.push_tx = None;
+                c.last_seen = Instant::now();
+            }
+        }
+    }
+
+    fn pick_extension_client_key<'a>(
+        map: &'a HashMap<String, ExtensionClientState>,
+        target: Option<&str>,
+    ) -> Option<String> {
+        let raw = target.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+        if let Some(t) = raw {
+            let bare = t.strip_prefix("ext:").unwrap_or(t);
+            if map.contains_key(bare) {
+                return Some(bare.to_string());
+            }
+            let fam = normalize_browser_family(bare);
+            if !fam.is_empty() && fam != "auto" {
+                if let Some((k, _)) = map
+                    .iter()
+                    .filter(|(_, c)| c.family == fam)
+                    .max_by_key(|(_, c)| (c.push_tx.is_some(), c.last_seen))
+                {
+                    return Some(k.clone());
+                }
+            }
+        }
+        map.iter()
+            .max_by_key(|(_, c)| (c.push_tx.is_some(), c.last_seen))
+            .map(|(k, _)| k.clone())
+    }
+
+    pub fn enqueue_extension_command(&self, preferred_browser: Option<&str>, cmd: Value) -> bool {
+        let now = Instant::now();
+        let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, c| c.push_tx.is_some() || now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
+        let Some(k) = Self::pick_extension_client_key(&map, preferred_browser) else {
+            return false;
+        };
+        if let Some(c) = map.get_mut(&k) {
+            if let Some(ref tx) = c.push_tx {
+                if tx.send(cmd.clone()).is_ok() {
+                    return true;
+                }
+                c.push_tx = None;
+            }
+            if c.pending_commands.len() < 32 {
+                c.pending_commands.push(cmd);
+            }
+            return true;
+        }
         false
+    }
+
+    pub async fn send_extension_command(
+        &self,
+        target: Option<&str>,
+        mut cmd: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let seq = self.ext_seq.fetch_add(1, Ordering::Relaxed);
+        let req_id = format!("ext_cmd_{seq}");
+        if let Some(obj) = cmd.as_object_mut() {
+            obj.insert("id".to_string(), json!(req_id));
+        }
+        let (tx_reply, rx_reply) = tokio::sync::oneshot::channel();
+        {
+            self.ext_pending_replies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(req_id.clone(), tx_reply);
+        }
+        let sent_live = {
+            let now = Instant::now();
+            let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, c| c.push_tx.is_some() || now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
+            let picked = Self::pick_extension_client_key(&map, target);
+            match picked.and_then(|k| map.get_mut(&k)) {
+                Some(c) => {
+                    if let Some(ref ptx) = c.push_tx {
+                        if ptx.send(cmd.clone()).is_ok() {
+                            Ok(true)
+                        } else {
+                            c.push_tx = None;
+                            if c.pending_commands.len() < 32 {
+                                c.pending_commands.push(cmd);
+                            }
+                            Ok(false)
+                        }
+                    } else {
+                        if c.pending_commands.len() < 32 {
+                            c.pending_commands.push(cmd);
+                        }
+                        Ok(false)
+                    }
+                }
+                None => Err(anyhow!("No connected rebound-mcp browser extension client.")),
+            }
+        };
+        if let Err(e) = sent_live {
+            self.ext_pending_replies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req_id);
+            return Err(e);
+        }
+        let eff_timeout = timeout.clamp(Duration::from_millis(500), Duration::from_secs(30));
+        match tokio::time::timeout(eff_timeout, rx_reply).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => {
+                self.ext_pending_replies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&req_id);
+                bail!("Extension command channel closed before reply.")
+            }
+            Err(_) => {
+                self.ext_pending_replies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&req_id);
+                bail!(
+                    "Timed out after {}ms waiting for browser extension reply.",
+                    eff_timeout.as_millis()
+                )
+            }
+        }
+    }
+
+    pub fn resolve_extension_reply(&self, payload: Value) -> Value {
+        let req_id = payload
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if req_id.is_empty() {
+            return json!({ "ok": false, "error": "Missing command reply id" });
+        }
+        let sender = self
+            .ext_pending_replies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(req_id);
+        let Some(tx) = sender else {
+            return json!({ "ok": true, "matched": false });
+        };
+        let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        if ok {
+            let result = payload.get("result").cloned().unwrap_or_else(|| json!({}));
+            let _ = tx.send(Ok(result));
+        } else {
+            let err = payload
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Extension command failed")
+                .to_string();
+            let _ = tx.send(Err(anyhow!(err)));
+        }
+        json!({ "ok": true, "matched": true })
     }
 
     pub async fn handle_extension_heartbeat(&self, client: reqwest::Client, payload: Value) -> Value {
@@ -3560,7 +3798,7 @@ impl AiStudioManager {
         let commands: Vec<Value> = {
             let now = Instant::now();
             let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, c| now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
+            map.retain(|_, c| c.push_tx.is_some() || now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
             let entry = map
                 .entry(client_id.clone())
                 .or_insert_with(|| ExtensionClientState {
@@ -3571,6 +3809,8 @@ impl AiStudioManager {
                     tabs: Vec::new(),
                     last_seen: now,
                     pending_commands: Vec::new(),
+                    stream_id: 0,
+                    push_tx: None,
                 });
             entry.browser = browser;
             entry.family = family;
@@ -4055,7 +4295,7 @@ impl AiStudioManager {
         {
             let now = Instant::now();
             let mut ext_map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
-            ext_map.retain(|_, c| now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
+            ext_map.retain(|_, c| c.push_tx.is_some() || now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
             let mut ext_keys: Vec<String> = ext_map.keys().cloned().collect();
             ext_keys.sort();
             let mut seen_urls: HashSet<String> = combined_tabs.iter().map(|t| t.url.clone()).collect();
@@ -4101,6 +4341,7 @@ impl AiStudioManager {
                         "browser": c.browser,
                         "family": c.family,
                         "version": c.version,
+                        "streamConnected": c.push_tx.is_some(),
                         "tabs": c.tabs.len(),
                     }));
                 }
@@ -4247,15 +4488,37 @@ impl AiStudioManager {
         let selected = self.status.lock().unwrap_or_else(|e| e.into_inner()).selected_browser.clone();
         let acct_prefix = self.active_google_account_prefix(Some(&selected));
         let url = build_aistudio_surface_url(surface, &acct_prefix, None);
-        if self.enqueue_extension_command(
-            Some(&selected),
-            json!({
-                "type": "OPEN_TAB",
-                "url": url,
-                "seedPrompt": seed_prompt,
-            }),
-        ) {
-            return Ok(json!({ "ok": true, "transport": "extension", "url": url }));
+        if self.has_live_extension_for_family(&selected) || self.has_live_extension_for_family("auto") {
+            if self.has_live_extension_stream(Some(&selected)) {
+                let cmd = json!({
+                    "type": "EXT_OPEN_TAB",
+                    "url": url,
+                    "active": true,
+                    "seedPrompt": seed_prompt,
+                });
+                if let Ok(res) = self
+                    .send_extension_command(Some(&selected), cmd, Duration::from_secs(4))
+                    .await
+                {
+                    return Ok(json!({
+                        "ok": true,
+                        "transport": "extension",
+                        "url": url,
+                        "targetId": res.get("targetId").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+            }
+            if self.enqueue_extension_command(
+                Some(&selected),
+                json!({
+                    "type": "OPEN_TAB",
+                    "url": url,
+                    "active": true,
+                    "seedPrompt": seed_prompt,
+                }),
+            ) {
+                return Ok(json!({ "ok": true, "transport": "extension", "url": url }));
+            }
         }
         let tx = self
             .pick_active_ctrl_tx(Some(&selected))

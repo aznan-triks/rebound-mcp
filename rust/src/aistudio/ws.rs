@@ -2,7 +2,7 @@ use super::*;
 
 // ---- Minimal Loopback RFC 6455 WebSocket Client (zero extra crates) ----
 
-pub(super) fn base64_encode(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     let mut i = 0;
@@ -298,7 +298,7 @@ pub(crate) fn should_refuse_direct_prompted_cdp(
     ep_source == "DevToolsActivePort" && !ui_connected_port && !allow_direct_env
 }
 
-fn load_live_ui_proxy_target() -> Option<(u16, String)> {
+pub(crate) fn load_live_ui_proxy_target() -> Option<(u16, String)> {
     let raw = std::fs::read_to_string(crate::config::ui_server_file()).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
@@ -308,6 +308,88 @@ fn load_live_ui_proxy_target() -> Option<(u16, String)> {
         return None;
     }
     Some((port, token))
+}
+
+/// Probes live browser extension clients connected to `rebound-mcp ui` over real-time SSE.
+pub(crate) async fn probe_ui_ext_clients() -> Option<Vec<Value>> {
+    let (ui_port, token) = load_live_ui_proxy_target()?;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(1500))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let url = loopback_url(ui_port, "/api/aistudio/ext-command");
+    let resp = http
+        .post(&url)
+        .header("X-Token", &token)
+        .json(&json!({ "probeOnly": true }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let clients = val
+        .get("clients")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let live: Vec<Value> = clients
+        .into_iter()
+        .filter(|c| c.get("streamConnected").and_then(|v| v.as_bool()) == Some(true))
+        .collect();
+    if live.is_empty() {
+        None
+    } else {
+        Some(live)
+    }
+}
+
+/// Sends a real-time typed command to a connected browser extension client via `rebound-mcp ui`
+/// (`/api/aistudio/ext-command`) and awaits the extension's reply — zero CDP, zero approval modals.
+pub(crate) async fn send_ui_ext_command(
+    target: Option<&str>,
+    cmd: Value,
+    timeout: Duration,
+) -> Result<Value> {
+    let Some((ui_port, token)) = load_live_ui_proxy_target() else {
+        bail!("rebound-mcp UI is not running.");
+    };
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(600))
+        .timeout(timeout + Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let url = loopback_url(ui_port, "/api/aistudio/ext-command");
+    let resp = http
+        .post(&url)
+        .header("X-Token", &token)
+        .json(&json!({
+            "target": target,
+            "command": cmd,
+            "timeoutMs": timeout.as_millis().clamp(500, 30_000) as u64,
+        }))
+        .send()
+        .await
+        .context("UI extension bridge request failed")?;
+    let val: Value = resp
+        .json()
+        .await
+        .context("UI extension bridge returned invalid JSON")?;
+    if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let err = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown extension bridge error");
+        bail!("{err}");
+    }
+    Ok(val.get("result").cloned().unwrap_or_else(|| json!({})))
 }
 
 /// Reusable CDP command client shared by `browser_upload` and `web_agent_sessions`.

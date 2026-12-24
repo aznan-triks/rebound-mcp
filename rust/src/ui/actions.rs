@@ -1697,6 +1697,16 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                 Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
             }
         }
+        "aistudio-open-ext-dir" => {
+            let dev_ext = state.repo_root.join("extensions").join("aistudio-bridge");
+            let ext_dir = if dev_ext.join("manifest.json").is_file() {
+                dev_ext
+            } else {
+                crate::aistudio::sync_unpacked_extension_dir()
+            };
+            open_folder_in_explorer(&ext_dir);
+            Json(json!({ "ok": true, "dir": ext_dir.to_string_lossy() })).into_response()
+        }
         "aistudio-open-surface" => {
             let surface = b.get("surface").and_then(|v| v.as_str()).unwrap_or("chat").trim();
             let prompt = b

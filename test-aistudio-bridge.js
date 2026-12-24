@@ -5750,8 +5750,8 @@ function freePort() {
       const ctSrc96 = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
       ok(
         'v3.55.0 closes vignette drawer on outside click/Escape and routes tab/groundTruth/RPC bridge through extension without CDP',
-        AC95.AUTOCONTINUE_VERSION === '3.55.0' &&
-          ctSrc96.includes("const BRIDGE_VERSION = '3.55.0';") &&
+        AC95.AUTOCONTINUE_VERSION === '3.56.0' &&
+          ctSrc96.includes("const BRIDGE_VERSION = '3.56.0';") &&
           acSrc94.includes("document.addEventListener('pointerdown', onDocPointerDown, true)") &&
           acSrc94.includes("document.removeEventListener('pointerdown', onDocPointerDown, true)") &&
           acSrc94.includes('path.includes(host)') &&
@@ -5768,6 +5768,31 @@ function freePort() {
           acSrc94.includes("sendToolBridgeMsg({ type: 'GET_AUTOCONTINUE_GROUND_TRUTH' })") &&
           acSrc94.includes('extension bridge ready (no running MCP server)'),
         'v3.55.0 outside-click & extension-bridge audit'
+      );
+
+      // #97: v3.56.0 real-time SSE push stream, background tab tick port, Lexical paste without CDP, and Integrate Extension-first UI
+      const intSrc97 = fs.readFileSync(path.join(__dirname, 'interface', 'modules', 'integrate.js'), 'utf8');
+      const man97 = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8'));
+      ok(
+        'v3.56.0 wires real-time SSE extension push, typed tab/upload commands, background tick port, Lexical paste, and Extension-first Integrate UX',
+        man97.version === '3.56.0' &&
+          Array.isArray(man97.permissions) && man97.permissions.includes('tabs') &&
+          bgSrc96.includes('/api/ext/events?') &&
+          bgSrc96.includes("'/api/ext/reply'") &&
+          bgSrc96.includes("port.name !== 'rebound-tab-tick'") &&
+          bgSrc96.includes("type === 'EXT_LIST_TABS'") &&
+          bgSrc96.includes("type === 'EXT_OPEN_TAB'") &&
+          bgSrc96.includes("type === 'EXT_PROBE_TAB'") &&
+          bgSrc96.includes("type === 'EXT_CONFIGURE_TAB'") &&
+          bgSrc96.includes("type === 'EXT_SEND_PROMPT'") &&
+          bgSrc96.includes("type === 'EXT_READ_TAB'") &&
+          bgSrc96.includes("type === 'EXT_UPLOAD_FILES'") &&
+          acSrc94.includes('insertTextLexicalSafe') &&
+          acSrc94.includes("name: 'rebound-tab-tick'") &&
+          ctSrc96.includes("name: 'rebound-tab-tick'") &&
+          intSrc97.includes("'aistudio-open-ext-dir'") &&
+          intSrc97.includes('ais_ext_live_badge'),
+        'v3.56.0 real-time extension bridge audit'
       );
     }
   }
