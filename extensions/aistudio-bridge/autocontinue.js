@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.57.0';
+  const AUTOCONTINUE_VERSION = '3.58.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -72,6 +72,9 @@
       maxConsecutive: parsed.maxConsecutive !== undefined ? normalizeTurnCap(parsed.maxConsecutive, DEFAULT_CONFIG.maxConsecutive) : undefined,
       autoAllow: typeof parsed.autoAllow === 'boolean' ? parsed.autoAllow : undefined,
       continueMode: (parsed.continueMode === 'until_done' || parsed.continueMode === 'cues_only') ? parsed.continueMode : undefined,
+      safeMode: typeof parsed.safeMode === 'boolean' ? parsed.safeMode : undefined,
+      jitterMaxSec: Number.isFinite(Number(parsed.jitterMaxSec)) ? Math.max(0, Math.min(60, Math.round(Number(parsed.jitterMaxSec)))) : undefined,
+      hourlyCap: Number.isFinite(Number(parsed.hourlyCap)) ? Math.max(0, Math.min(500, Math.round(Number(parsed.hourlyCap)))) : undefined,
       promptPreset: typeof parsed.promptPreset === 'string' && parsed.promptPreset.trim() ? normalizePromptPreset(parsed.promptPreset) : undefined,
       minDelaySec: Number.isFinite(Number(parsed.minDelaySec)) ? Math.max(0, Math.min(300, Math.round(Number(parsed.minDelaySec)))) : undefined,
       consecutiveCount: Number.isFinite(Number(parsed.consecutiveCount)) ? Math.max(0, Math.round(Number(parsed.consecutiveCount))) : 0,
@@ -117,6 +120,25 @@
       }
     }
 
+    const rawSafe = raw.safeMode !== undefined ? raw.safeMode : raw.safe_mode;
+    if (typeof rawSafe === 'boolean') out.safeMode = rawSafe;
+
+    const rawJitter = raw.jitterMaxSec !== undefined ? raw.jitterMaxSec : raw.jitter_max_sec;
+    if (rawJitter !== undefined && rawJitter !== null && rawJitter !== '') {
+      const n = Number(rawJitter);
+      if (Number.isFinite(n) && n >= 0) {
+        out.jitterMaxSec = Math.max(0, Math.min(60, Math.round(n)));
+      }
+    }
+
+    const rawHourly = raw.hourlyCap !== undefined ? raw.hourlyCap : raw.hourly_cap;
+    if (rawHourly !== undefined && rawHourly !== null && rawHourly !== '') {
+      const n = Number(rawHourly);
+      if (Number.isFinite(n) && n >= 0) {
+        out.hourlyCap = Math.max(0, Math.min(500, Math.round(n)));
+      }
+    }
+
     if (typeof raw.resetCounters === 'boolean') out.resetCounters = raw.resetCounters;
     return out;
   }
@@ -141,9 +163,151 @@
     return Number(cap) === 0 ? '∞' : String(cap);
   }
 
+  function computeSafeJitterSec(jitterMaxSec, rng) {
+    const max = Math.max(0, Math.min(60, Math.round(Number(jitterMaxSec || 0) || 0)));
+    if (max <= 0) return 0;
+    const r = typeof rng === 'function' ? Number(rng()) : Math.random();
+    const clamped = Number.isFinite(r) ? Math.max(0, Math.min(0.999999, r)) : 0;
+    return Math.floor(clamped * (max + 1));
+  }
+
+  function pruneHourlyActionLog(timestamps, nowMs) {
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const cutoff = now - 3600000;
+    if (!Array.isArray(timestamps)) return [];
+    return timestamps
+      .map(t => Number(t))
+      .filter(t => Number.isFinite(t) && t > cutoff && t <= now + 60000)
+      .sort((a, b) => a - b);
+  }
+
+  function checkHourlyCap(timestamps, hourlyCap, nowMs) {
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const cap = Math.max(0, Math.min(500, Math.round(Number(hourlyCap || 0) || 0)));
+    const pruned = pruneHourlyActionLog(timestamps, now);
+    if (cap <= 0) {
+      return { allowed: true, count: pruned.length, cap: 0, waitSeconds: 0, timestamps: pruned };
+    }
+    if (pruned.length >= cap) {
+      const oldest = pruned[0];
+      const waitSeconds = Math.max(1, Math.ceil((oldest + 3600000 - now) / 1000));
+      return { allowed: false, count: pruned.length, cap, waitSeconds, timestamps: pruned };
+    }
+    return { allowed: true, count: pruned.length, cap, waitSeconds: 0, timestamps: pruned };
+  }
+
+  function resolveSafeModeAction(decision) {
+    if (!decision || !decision.action) return null;
+    const act = String(decision.action);
+    if (act === 'click_allow' || act === 'click_continue' || act === 'click_confirm' || act === 'click_retry') {
+      return {
+        kind: 'highlight_button',
+        buttonKind: act === 'click_allow' ? 'allow' : act === 'click_continue' ? 'continue' : act === 'click_confirm' ? 'confirm' : 'retry',
+        action: act,
+        reason: `safe_pause_${act}`,
+      };
+    }
+    if (act === 'send_prompt' || act === 'send_retry') {
+      return {
+        kind: 'prefill_draft',
+        buttonKind: 'send',
+        action: act,
+        reason: `safe_prefill_${act}`,
+      };
+    }
+    if (act === 'attach_and_send') {
+      return {
+        kind: 'pause_only',
+        buttonKind: 'attach',
+        action: act,
+        reason: 'safe_pause_attach',
+      };
+    }
+    return null;
+  }
+
+  function insertDraftIntoComposer(composer, text, opts) {
+    if (!composer) return { ok: false, inserted: false, via: '', reason: 'Composer not found' };
+    const clean = String(text || '');
+    const doc = (opts && opts.doc) || composer.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const win = (opts && opts.win) || (doc && doc.defaultView) || (typeof window !== 'undefined' ? window : null);
+    try {
+      if (typeof composer.focus === 'function') composer.focus();
+    } catch { /* ignore */ }
+    if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+      let applied = false;
+      try {
+        const proto = composer.tagName === 'TEXTAREA'
+          ? (win && win.HTMLTextAreaElement && win.HTMLTextAreaElement.prototype) || (typeof HTMLTextAreaElement !== 'undefined' && HTMLTextAreaElement.prototype)
+          : (win && win.HTMLInputElement && win.HTMLInputElement.prototype) || (typeof HTMLInputElement !== 'undefined' && HTMLInputElement.prototype);
+        const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+        if (desc && typeof desc.set === 'function') {
+          desc.set.call(composer, clean);
+          applied = true;
+        }
+      } catch { /* fallback */ }
+      if (!applied) composer.value = clean;
+      try { composer.dispatchEvent(new Event('input', { bubbles: true })); } catch { /* ignore */ }
+      try { composer.dispatchEvent(new Event('change', { bubbles: true })); } catch { /* ignore */ }
+      return { ok: true, inserted: true, via: applied ? 'native_value_setter' : 'value_assign' };
+    }
+    const isLexical = Boolean(
+      (composer.hasAttribute && composer.hasAttribute('data-lexical-editor')) ||
+      (
+        (composer.isContentEditable || (composer.getAttribute && composer.getAttribute('contenteditable') === 'true')) &&
+        !(composer.classList && composer.classList.contains('ql-editor')) &&
+        !(composer.closest && composer.closest('rich-textarea')) &&
+        !(composer.classList && composer.classList.contains('ProseMirror'))
+      )
+    );
+    if (isLexical) {
+      try {
+        const DT = (win && win.DataTransfer) || (typeof DataTransfer === 'function' ? DataTransfer : null);
+        const CE = (win && win.ClipboardEvent) || (typeof ClipboardEvent === 'function' ? ClipboardEvent : null);
+        if (DT && CE) {
+          const dt = new DT();
+          dt.setData('text/plain', clean);
+          composer.dispatchEvent(new CE('paste', {
+            clipboardData: dt,
+            bubbles: true,
+            cancelable: true,
+          }));
+          if (normalizeForCompare(getEditableText(composer)) === normalizeForCompare(clean)) {
+            return { ok: true, inserted: true, via: 'lexical_paste' };
+          }
+        }
+      } catch { /* fallback below */ }
+    }
+    if (doc && typeof doc.execCommand === 'function') {
+      try {
+        const sel = win && typeof win.getSelection === 'function' ? win.getSelection() : null;
+        if (sel && typeof doc.createRange === 'function') {
+          const range = doc.createRange();
+          range.selectNodeContents(composer);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        const okExec = doc.execCommand('insertText', false, clean);
+        if (okExec && normalizeForCompare(getEditableText(composer)) === normalizeForCompare(clean)) {
+          return { ok: true, inserted: true, via: 'exec_command_insert' };
+        }
+      } catch { /* fallback below */ }
+    }
+    try {
+      composer.textContent = clean;
+      composer.dispatchEvent(new Event('input', { bubbles: true }));
+      return { ok: true, inserted: true, via: 'text_content' };
+    } catch (err) {
+      return { ok: false, inserted: false, via: '', reason: (err && err.message) || 'Failed to insert draft' };
+    }
+  }
+
   const DEFAULT_CONFIG = {
     enabled: false, // Disabled by default per tab — explicit user opt-in
     autoAllow: true, // Auto-accept Allow / Autoriser tool permission prompts while enabled
+    safeMode: false, // Semi-automatic Native mode: prefill draft without sending, notify via NOTIFY_AGENT_ASK, highlight native Send button, pause on Allow/Continue/Retry
+    jitterMaxSec: 0, // Optional random delay ceiling (0..60s) added before actions
+    hourlyCap: 0, // Optional max actions per rolling 60-minute window (0 = unlimited, 0..500)
     autoClickContinue: false, // Standalone opt-in: auto-click "Continue" / "Continuer" cutoff buttons even when Auto-Continue is OFF
     autoAttach: true, // Auto-attach MCP-queued media & [REBOUND_ATTACH: ...] files into the chat
     autoExtract: true, // Auto-extract generated media on [REBOUND_EXTRACT...] directives
@@ -286,7 +450,10 @@
   function getChatConversationKey(rawUrl) {
     try {
       const u = new URL(String(rawUrl || ''));
-      const path = u.pathname.replace(/\/+$/, '') || '/';
+      let path = u.pathname.replace(/\/+$/, '') || '/';
+      if (/^\/u\/0(\/|$)/i.test(path)) {
+        path = path.replace(/^\/u\/0(?=\/|$)/i, '') || '/';
+      }
       return `${u.origin.toLowerCase()}${path}`;
     } catch {
       return String(rawUrl || '').trim();
@@ -298,8 +465,8 @@
       const u1 = new URL(String(prevUrl || ''));
       const u2 = new URL(String(nextUrl || ''));
       if (u1.origin.toLowerCase() !== u2.origin.toLowerCase()) return false;
-      const p1 = u1.pathname.replace(/\/+$/, '');
-      const p2 = u2.pathname.replace(/\/+$/, '');
+      const p1 = u1.pathname.replace(/\/+$/, '').replace(/^\/u\/0(?=\/|$)/i, '');
+      const p2 = u2.pathname.replace(/\/+$/, '').replace(/^\/u\/0(?=\/|$)/i, '');
       if (/^\/(?:u\/\d+\/)?app$/i.test(p1) && /^\/(?:u\/\d+\/)?app\/[^/]+$/i.test(p2)) {
         return true;
       }
@@ -308,16 +475,23 @@
         const rest = p2.slice(gemNew[1].length + 1);
         return Boolean(rest && !rest.includes('/'));
       }
-      if (/^\/new$/i.test(p1) && /^\/chat\/[^/]+$/i.test(p2)) {
+      if (/^\/new$/i.test(p1) && /^\/(?:chat|c|s)\/[^/]+$/i.test(p2)) {
         return true;
       }
-      if ((!p1 || p1 === '/') && /^\/(?:c|a\/chat\/s)\/[^/]+$/i.test(p2)) {
+      if ((!p1 || p1 === '/') && /^\/(?:c|chat|s|a\/chat\/s)\/[^/]+$/i.test(p2)) {
         return true;
       }
       return false;
     } catch {
       return false;
     }
+  }
+
+  function isNonGenerationStopLabel(rawText) {
+    const raw = String(rawText || '').replace(/\s+/g, ' ').trim();
+    if (!raw) return false;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    return /\b(feedback|commentaire|signaler|stop\s*sequence|sequence.*arret|listen(?:ing)?|dictat(?:e|ion|ing)|dictee|record(?:ing)?|enregistrement|audio|voice|voix|speech|micro(?:phone)?|read(?:\s*aloud)?|reading|lecture|playback|video|screen\s*shar(?:e|ing)|partage\s*d['’]ecran)\b/i.test(ascii);
   }
 
   function isSameConversationUrl(prevUrl, nextUrl) {
@@ -3198,20 +3372,23 @@
     },
     findStopButton(doc) {
       const root = doc || document;
+      const excludedStopScope = '#rebound-autocontinue-host, #gm-neon-dock-wrap, model-response, [data-testid="model-response"], [data-test-id="model-response"], user-query, [data-testid="user-prompt-bubble"], [aria-label^="Gemini (turn"], [aria-label^="You (turn"], section[aria-label="Gemini"], section[aria-label="You"], nav, aside, header, [role="navigation"]';
       const nodes = root.querySelectorAll(GEMINI_STOP_QUERY);
       for (const n of nodes) {
         const btn = n.tagName === 'BUTTON' ? n : n.closest('button');
-        if (!btn || btn.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap') || btn.closest('model-response')) continue;
+        if (!btn || (btn.closest && btn.closest(excludedStopScope))) continue;
         if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || !isVisible(btn)) continue;
+        const lbl = `${(btn.getAttribute && btn.getAttribute('aria-label')) || ''} ${(btn.getAttribute && btn.getAttribute('title')) || ''} ${cleanButtonLabel(btn)}`;
+        if (isNonGenerationStopLabel(lbl)) continue;
         return btn;
       }
       const sendBtns = root.querySelectorAll('button.send-button, button[aria-label*="Send" i], button[aria-label*="Envoyer" i]');
       for (const sendBtn of sendBtns) {
-        if (sendBtn.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap') || !isVisible(sendBtn)) continue;
+        if ((sendBtn.closest && sendBtn.closest(excludedStopScope)) || !isVisible(sendBtn)) continue;
         if (sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true') continue;
         const lbl = `${sendBtn.getAttribute('aria-label') || ''} ${cleanButtonLabel(sendBtn)}`;
         const ascii = lbl.normalize ? lbl.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : lbl;
-        if (/\b(feedback|commentaire|signaler)\b/i.test(ascii)) continue;
+        if (isNonGenerationStopLabel(ascii)) continue;
         if (/\b(stop|arreter|interrompre)\b/i.test(ascii)) return sendBtn;
         const iconTxt = (sendBtn.querySelector('mat-icon, .google-symbols')?.textContent || '').trim();
         if (/^stop(_circle)?$/i.test(iconTxt)) return sendBtn;
@@ -3802,6 +3979,15 @@
     },
     detectErrorText(doc) {
       const root = doc || document;
+      const modelTurns = this.findModelTurns(root);
+      const userTurns = this.findUserTurns(root);
+      const inTurn = el => Boolean(
+        el && (
+          (el.closest && el.closest('#rebound-autocontinue-host, #gm-neon-dock-wrap, model-response, [data-testid="model-response"], [data-test-id="model-response"], user-query, [data-testid="user-prompt-bubble"], message-content, .model-response-text, .response-content')) ||
+          modelTurns.some(t => t && (t === el || (typeof t.contains === 'function' && t.contains(el)))) ||
+          userTurns.some(t => t && (t === el || (typeof t.contains === 'function' && t.contains(el))))
+        )
+      );
       const selectors = [
         '.error-message',
         '[role="alert"]',
@@ -3811,10 +3997,10 @@
       ];
       for (const sel of selectors) {
         for (const el of root.querySelectorAll(sel)) {
-          if (el.closest('#rebound-autocontinue-host')) continue;
+          if (inTurn(el)) continue;
           if (!isVisible(el)) continue;
-          const txt = (el.textContent || '').trim();
-          if (isTransientErrorText(txt)) return txt;
+          const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (txt && txt.length <= 260 && isRetryableErrorText(txt)) return txt;
         }
       }
       return '';
@@ -4620,6 +4806,8 @@
         for (const btn of root.querySelectorAll(sel)) {
           if (btn.closest('#rebound-autocontinue-host') || btn.closest('[data-testid="assistant-message"]')) continue;
           if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || !isVisible(btn)) continue;
+          const lbl = `${(btn.getAttribute && btn.getAttribute('aria-label')) || ''} ${(btn.getAttribute && btn.getAttribute('title')) || ''} ${cleanButtonLabel(btn)}`;
+          if (isNonGenerationStopLabel(lbl)) continue;
           return btn;
         }
       }
@@ -5003,7 +5191,7 @@
           if (btn.closest && btn.closest('#rebound-autocontinue-host, .ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"]')) continue;
           if (btn.disabled || (btn.getAttribute && btn.getAttribute('aria-disabled') === 'true') || !isVisible(btn)) continue;
           const lbl = `${cleanButtonLabel(btn)} ${(btn.getAttribute && btn.getAttribute('aria-label')) || ''}`.toLowerCase();
-          if (/stop\s*sequence|s[e\u00e9]quence.*arr[e\u00ea]t/.test(lbl)) continue;
+          if (isNonGenerationStopLabel(lbl)) continue;
           return btn;
         }
       }
@@ -5369,7 +5557,7 @@
           if (btn.closest && btn.closest('#rebound-autocontinue-host, .response-message-content, [data-message-author-role="assistant"], [data-message-author-role="user"]')) continue;
           if (btn.disabled || (btn.getAttribute && btn.getAttribute('aria-disabled') === 'true') || !isVisible(btn)) continue;
           const lbl = `${cleanButtonLabel(btn)} ${(btn.getAttribute && btn.getAttribute('aria-label')) || ''}`.toLowerCase();
-          if (/stop\s*sequence|s[e\u00e9]quence.*arr[e\u00ea]t/.test(lbl)) continue;
+          if (isNonGenerationStopLabel(lbl)) continue;
           return btn;
         }
       }
@@ -5671,28 +5859,47 @@
     const max = normalizeTurnCap(s.maxConsecutive, DEFAULT_CONFIG.maxConsecutive);
     const maxLbl = formatTurnCap(max);
     const count = Number(s.consecutiveCount || 0);
+    const isSafe = Boolean(s.safeMode);
     if (!s.enabled) {
       if (s.pausedByManualStop || s.status === 'paused_manual_stop') {
         return {
-          label: 'Rebound · Auto PAUSE',
+          label: isSafe ? 'Rebound · Safe PAUSE' : 'Rebound · Auto PAUSE',
           shortState: 'Stop',
           quickAction: 'ON',
           tooltip: s.statusReason
-            ? `Auto-Continue paused — ${s.statusReason}`
-            : 'Auto-Continue paused after manual Stop — send a message to resume automatically or click ON',
+            ? `${isSafe ? 'Safe mode' : 'Auto-Continue'} paused — ${s.statusReason}`
+            : `${isSafe ? 'Safe mode' : 'Auto-Continue'} paused after manual Stop — send a message to resume automatically or click ON`,
         };
       }
       return {
-        label: 'Rebound · Auto OFF',
+        label: isSafe ? 'Rebound · Safe OFF' : 'Rebound · Auto OFF',
         shortState: '',
         quickAction: 'ON',
-        tooltip: s.statusReason ? `Auto-Continue OFF — ${s.statusReason}` : 'Auto-Continue OFF — click ON to enable',
+        tooltip: s.statusReason
+          ? `${isSafe ? 'Safe mode' : 'Auto-Continue'} OFF — ${s.statusReason}`
+          : `${isSafe ? 'Safe mode (Native)' : 'Auto-Continue'} OFF — click ON to enable`,
       };
     }
     const delayRemSec = s.status === 'cooldown' && Number(s.delayUntil || 0) > 0
       ? Math.max(1, Math.ceil((Number(s.delayUntil) - Date.now()) / 1000))
       : 0;
-    const shortState = s.status === 'allowing'
+    const safeKind = s.safePending && s.safePending.buttonKind ? String(s.safePending.buttonKind) : '';
+    const safeTag = safeKind === 'allow'
+      ? 'Safe · Allow'
+      : safeKind === 'continue'
+        ? 'Safe · Cont'
+        : safeKind === 'confirm'
+          ? 'Safe · Confirm'
+          : safeKind === 'retry'
+            ? 'Safe · Retry'
+            : safeKind === 'attach'
+              ? 'Safe · Attach'
+              : safeKind === 'send'
+                ? 'Safe · Send'
+                : 'Safe';
+    const shortState = s.status === 'safe_pending'
+      ? safeTag
+      : s.status === 'allowing'
       ? 'Allow'
       : s.status === 'attaching'
         ? 'Attach'
@@ -5711,7 +5918,9 @@
           : s.status === 'cooldown'
             ? (s.delayIsRateLimit
               ? (s.delayResetLabel ? `Limit ${s.delayResetLabel}` : (delayRemSec > 0 ? `Limit ${formatCountdownCompact(delayRemSec)}` : 'Limit'))
-              : (delayRemSec > 0 ? `Wait ${formatCountdownCompact(delayRemSec)}` : 'Wait'))
+              : s.delayIsHourlyCap
+                ? (delayRemSec > 0 ? `Cap ${formatCountdownCompact(delayRemSec)}` : 'Cap')
+                : (delayRemSec > 0 ? `Wait ${formatCountdownCompact(delayRemSec)}` : 'Wait'))
             : s.status === 'waiting'
               ? 'Check'
               : s.status === 'sent'
@@ -5724,12 +5933,12 @@
                       : 'Idle')
                   : 'Watch';
     return {
-      label: `Rebound · Auto (${count}/${maxLbl})`,
+      label: isSafe ? `Rebound · Safe (${count}/${maxLbl})` : `Rebound · Auto (${count}/${maxLbl})`,
       shortState,
       quickAction: 'STOP',
       tooltip: s.statusReason
-        ? `Auto-Continue ON (${count}/${maxLbl}) — ${s.statusReason}`
-        : `Auto-Continue ON (${count}/${maxLbl})`,
+        ? `${isSafe ? 'Safe mode (Native)' : 'Auto-Continue'} ON (${count}/${maxLbl}) — ${s.statusReason}`
+        : `${isSafe ? 'Safe mode (Native)' : 'Auto-Continue'} ON (${count}/${maxLbl})`,
     };
   }
 
@@ -5781,6 +5990,39 @@
     const state = {
       enabled: false, // Always starts OFF per tab
       autoAllow: DEFAULT_CONFIG.autoAllow,
+      safeMode: (() => {
+        try {
+          const saved = localStorage.getItem(`rebound_ac_safe_mode_v1:${adapter.id}`);
+          return saved === null ? Boolean(DEFAULT_CONFIG.safeMode) : saved === '1';
+        } catch {
+          return Boolean(DEFAULT_CONFIG.safeMode);
+        }
+      })(),
+      jitterMaxSec: (() => {
+        try {
+          const saved = parseInt(localStorage.getItem(`rebound_ac_jitter_max_v1:${adapter.id}`) || '', 10);
+          return Number.isFinite(saved) && saved >= 0 && saved <= 60 ? saved : DEFAULT_CONFIG.jitterMaxSec;
+        } catch {
+          return DEFAULT_CONFIG.jitterMaxSec;
+        }
+      })(),
+      hourlyCap: (() => {
+        try {
+          const saved = parseInt(localStorage.getItem(`rebound_ac_hourly_cap_v1:${adapter.id}`) || '', 10);
+          return Number.isFinite(saved) && saved >= 0 && saved <= 500 ? saved : DEFAULT_CONFIG.hourlyCap;
+        } catch {
+          return DEFAULT_CONFIG.hourlyCap;
+        }
+      })(),
+      hourlyActionTimestamps: (() => {
+        try {
+          const raw = localStorage.getItem(`rebound_ac_hourly_log_v1:${adapter.id}`);
+          return pruneHourlyActionLog(raw ? JSON.parse(raw) : [], Date.now());
+        } catch {
+          return [];
+        }
+      })(),
+      safePending: null,
       autoClickContinue: (() => {
         try {
           const saved = localStorage.getItem(`rebound_ac_autoclick_continue_v1:${adapter.id}`);
@@ -5877,6 +6119,7 @@
       delayTurnKey: '',
       delayIsAsyncWait: false,
       delayIsRateLimit: false,
+      delayIsHourlyCap: false,
       delayResetLabel: '',
       drawerOpen: false,
       harnessConfirmOpen: false,
@@ -6268,17 +6511,153 @@
     const clickedContinueButtons = new WeakMap();
     const CA = (typeof window !== 'undefined' && window.ReboundChatAgent) ? window.ReboundChatAgent : null;
 
+    let highlightedSafeBtn = null;
+    let safeHighlightTimer = null;
+
+    function ensureSafeHighlightStyle() {
+      if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function') return;
+      if (document.getElementById('rebound-safe-highlight-style')) return;
+      try {
+        const st = document.createElement('style');
+        st.id = 'rebound-safe-highlight-style';
+        st.textContent = `
+          @keyframes reboundSafePulse {
+            0%, 100% { box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.92), 0 0 18px rgba(245, 158, 11, 0.55) !important; }
+            50% { box-shadow: 0 0 0 5px rgba(251, 191, 36, 0.55), 0 0 24px rgba(245, 158, 11, 0.85) !important; }
+          }
+          [data-rebound-safe-target="1"] {
+            outline: 2px solid #f59e0b !important;
+            outline-offset: 2px !important;
+            border-radius: 8px !important;
+            animation: reboundSafePulse 1.35s ease-in-out infinite !important;
+            position: relative !important;
+            z-index: 2147482000 !important;
+          }
+        `;
+        document.head.appendChild(st);
+      } catch { /* ignore */ }
+    }
+
+    function clearSafeHighlight() {
+      if (safeHighlightTimer) {
+        clearTimeout(safeHighlightTimer);
+        safeHighlightTimer = null;
+      }
+      if (highlightedSafeBtn) {
+        try {
+          if (typeof highlightedSafeBtn.removeAttribute === 'function') {
+            highlightedSafeBtn.removeAttribute('data-rebound-safe-target');
+          }
+        } catch { /* ignore */ }
+        highlightedSafeBtn = null;
+      }
+      if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+        try {
+          for (const el of document.querySelectorAll('[data-rebound-safe-target="1"]')) {
+            el.removeAttribute('data-rebound-safe-target');
+          }
+        } catch { /* ignore */ }
+      }
+    }
+
+    function highlightSafeButton(btn) {
+      clearSafeHighlight();
+      if (!btn || !btn.isConnected) return false;
+      ensureSafeHighlightStyle();
+      try {
+        if (typeof btn.setAttribute === 'function') {
+          btn.setAttribute('data-rebound-safe-target', '1');
+        }
+        if (typeof btn.scrollIntoView === 'function') {
+          btn.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+        highlightedSafeBtn = btn;
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    function clearSafePending(opts) {
+      const o = opts || {};
+      if (o.markSeen && state.safePending && state.safePending.turnKey) {
+        seenTurnKeys.add(state.safePending.turnKey);
+      }
+      state.safePending = null;
+      clearSafeHighlight();
+    }
+
+    function recordHourlyAction() {
+      const now = Date.now();
+      state.hourlyActionTimestamps = pruneHourlyActionLog(
+        (Array.isArray(state.hourlyActionTimestamps) ? state.hourlyActionTimestamps : []).concat([now]),
+        now
+      );
+      try {
+        localStorage.setItem(`rebound_ac_hourly_log_v1:${adapter.id}`, JSON.stringify(state.hourlyActionTimestamps));
+      } catch { /* ignore */ }
+    }
+
+    function gateAndArmHourlyCap(turnKey) {
+      const check = checkHourlyCap(state.hourlyActionTimestamps, state.hourlyCap, Date.now());
+      state.hourlyActionTimestamps = check.timestamps;
+      if (check.allowed) return true;
+      clearDelayState();
+      state.delayTotalSec = check.waitSeconds;
+      state.delayUntil = Date.now() + check.waitSeconds * 1000;
+      state.delayReason = `hourly cap ${check.count}/${check.cap}/h`;
+      state.delayTurnKey = String(turnKey || '');
+      state.delayIsAsyncWait = false;
+      state.delayIsRateLimit = false;
+      state.delayIsHourlyCap = true;
+      state.status = 'cooldown';
+      state.statusReason = `Hourly cap reached (${check.count}/${check.cap}/h) · waiting ${formatCountdownCompact(check.waitSeconds)}`;
+      addLog('wait', state.statusReason, true);
+      delayTimer = setTimeout(() => {
+        delayTimer = null;
+        if (!state.enabled || state.inFlight) return;
+        evaluatePage().catch(() => {});
+      }, Math.min(check.waitSeconds * 1000 + 80, 2147483000));
+      render();
+      return false;
+    }
+
     function tryStandaloneAutoClickContinue() {
       if (!state.autoClickContinue || state.enabled || state.inFlight) return false;
       if (typeof adapter.findContinueButton !== 'function') return false;
       if (adapter.isGenerating(document)) return false;
       const btn = adapter.findContinueButton(document);
       if (!btn) return false;
+      if (state.safeMode) {
+        const sKey = `safe:standalone_continue:${fnv1aHex(cleanButtonLabel(btn) || 'Continue')}`;
+        if (!highlightedSafeBtn || highlightedSafeBtn !== btn) {
+          highlightSafeButton(btn);
+          state.safePending = {
+            kind: 'highlight_button',
+            buttonKind: 'continue',
+            action: 'click_continue',
+            turnKey: sKey,
+            reason: 'safe_pause_continue',
+            prompt: '',
+            buttonLabel: cleanButtonLabel(btn) || 'Continue',
+            createdAt: Date.now(),
+          };
+          state.status = 'safe_pending';
+          state.statusReason = `Safe mode: click "${state.safePending.buttonLabel}"`;
+          addLog('ask', state.statusReason, true);
+          notifyAgentAskIfNeeded('safe_continue', sKey, `Safe mode paused: click "${state.safePending.buttonLabel}" to continue.`);
+          render();
+        }
+        return false;
+      }
+      const capCheck = checkHourlyCap(state.hourlyActionTimestamps, state.hourlyCap, Date.now());
+      if (!capCheck.allowed) return false;
       const lastClicked = Number(clickedContinueButtons.get(btn) || 0);
       if (lastClicked && Date.now() - lastClicked < 4000) return false;
       clickedContinueButtons.set(btn, Date.now());
       state.continueClickCount = Number(state.continueClickCount || 0) + 1;
       state.lastActionAt = Date.now();
+      recordHourlyAction();
       try { btn.click(); } catch { return false; }
       addLog('continue', `Auto-clicked Continue button (#${state.continueClickCount})`, true);
       render();
@@ -6836,8 +7215,9 @@
       }
 
       seenToolTurnKeys.add(turnKey);
+      seenTurnKeys.add(turnKey);
       lastProcessedEl = lastTurn;
-      lastProcessedRaw = rawText;
+      lastProcessedRaw = lastTurn ? (lastTurn.textContent || '') : rawText;
       recordAutoInjectedPrompt(formatted);
       const sendRes = await adapter.submitPrompt(document, formatted, {
         allowNonEmpty: true,
@@ -6846,19 +7226,40 @@
         lastSubmittedPrompt: state.lastSubmittedPrompt,
         autoInjectedPrompts: state.autoInjectedPrompts,
       });
-      const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
+      const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok)) || adapter.isGenerating(document);
       if (sentOk) {
+        state.consecutiveSubmitFails = 0;
         state.lastSubmittedPrompt = formatted;
         state.consecutiveCount += 1;
         state.lastActionAt = Date.now();
-        state.status = 'sent';
+        // Executing real MCP tools changes external state; reset text stagnation history so repeated
+        // verification/status tool calls never falsely trigger identical_response.
+        state.previousTexts = [];
+        lastActedTurnEl = lastTurn;
+        lastActedTurnCount = adapter.findModelTurns(document).length;
+        recordHourlyAction();
+        state.status = 'awaiting_response';
         state.statusReason = `Returned ${calls.length} tool result(s) (${elapsedMs}ms)`;
         addLog('continue', `Executed ${calls.length} <rebound_call> tool(s) (${elapsedMs}ms)`, !anyErr);
-        setTimeout(() => { runChatDomEnhancement(); render(); }, 500);
+        setTimeout(() => {
+          runChatDomEnhancement();
+          if (lastTurn && lastTurn === lastProcessedEl) {
+            lastProcessedRaw = lastTurn.textContent || '';
+          }
+          render();
+        }, 500);
       } else {
-        state.status = 'stopped';
-        state.statusReason = (sendRes && sendRes.reason) || 'Could not submit <rebound_results>';
-        addLog('stop', state.statusReason, false);
+        state.consecutiveSubmitFails = Number(state.consecutiveSubmitFails || 0) + 1;
+        if (state.consecutiveSubmitFails < 3) {
+          seenToolTurnKeys.delete(turnKey);
+          seenTurnKeys.delete(turnKey);
+          state.status = 'waiting';
+          state.statusReason = `Transient tool-result submit retry (${state.consecutiveSubmitFails}/2): ${(sendRes && sendRes.reason) || 'composer busy'}`;
+          addLog('retry', state.statusReason, true);
+          setTimeout(() => { if (state.enabled && !state.inFlight) evaluatePage().catch(() => {}); }, 2500);
+        } else {
+          stopNow((sendRes && sendRes.reason) || 'Could not submit <rebound_results>', true);
+        }
       }
       render();
       return sentOk;
@@ -6891,6 +7292,8 @@
     const clickedAllowButtons = new WeakMap();
     let lastProcessedEl = null;
     let lastProcessedRaw = '';
+    let lastActedTurnEl = null;
+    let lastActedTurnCount = 0;
     let pendingSettleSig = '';
     let pendingSettleDueAt = 0;
     let pendingAllowDueAt = 0;
@@ -6915,6 +7318,7 @@
       state.delayTurnKey = '';
       state.delayIsAsyncWait = false;
       state.delayIsRateLimit = false;
+      state.delayIsHourlyCap = false;
       state.delayResetLabel = '';
       if (delayTimer) {
         clearTimeout(delayTimer);
@@ -6944,6 +7348,8 @@
       seenTurnKeys.clear();
       lastProcessedEl = null;
       lastProcessedRaw = '';
+      lastActedTurnEl = null;
+      lastActedTurnCount = 0;
       const turns = adapter.findModelTurns(document);
       turns.forEach((el, idx) => {
         const txt = adapter.extractTurnText(el);
@@ -6958,6 +7364,9 @@
       state.mcpBusySince = 0;
       state.status = 'stopped';
       state.statusReason = reason || 'Stopped by user';
+      lastActedTurnEl = null;
+      lastActedTurnCount = 0;
+      clearSafePending();
       clearTimers();
       disconnectObserver();
       addLog('stop', state.statusReason, !isErr);
@@ -6977,6 +7386,7 @@
       state.idleDraftPausedSig = '';
       state.status = 'paused_manual_stop';
       state.statusReason = reason || 'Paused: you stopped the response (send a message to resume)';
+      clearSafePending();
       clearTimers();
       disconnectObserver();
       snapshotCurrentTurns();
@@ -7010,6 +7420,7 @@
       state.toolBridgeArmedProjects = [];
       state.toolBridgeArmedAtMs = 0;
       state.pendingToolCalls = null;
+      clearSafePending();
       if (chatFileCache) chatFileCache.clear();
       seenToolTurnKeys.clear();
       chatCallStatuses.clear();
@@ -7377,6 +7788,8 @@
         state.statusReason = 'Watching for turn end';
         lastProcessedEl = null;
         lastProcessedRaw = '';
+        lastActedTurnEl = null;
+        lastActedTurnCount = 0;
         const draftInit = inspectLiveDraft(false);
         state.composerDraftArmed = Boolean(draftInit.hasDraft);
         state.lastDraftInfo = draftInit.hasDraft ? draftInit : null;
@@ -7394,6 +7807,7 @@
         state.justEnabled = false;
         state.status = 'off';
         state.statusReason = '';
+        clearSafePending();
         disconnectObserver();
         addLog('info', 'Paused by user', true);
       }
@@ -7423,8 +7837,37 @@
         const lastClicked = allowBtn ? Number(clickedAllowButtons.get(allowBtn) || 0) : 0;
         const freshBtn = Boolean(allowBtn && (!lastClicked || Date.now() - lastClicked > 3000));
         if (freshBtn) {
+          if (state.safeMode) {
+            const btnLabel = cleanButtonLabel(allowBtn) || 'Allow';
+            const sKey = `safe:allow:${fnv1aHex(btnLabel)}`;
+            if (!state.safePending || state.safePending.buttonKind !== 'allow' || highlightedSafeBtn !== allowBtn) {
+              highlightSafeButton(allowBtn);
+              state.safePending = {
+                kind: 'highlight_button',
+                buttonKind: 'allow',
+                action: 'click_allow',
+                turnKey: sKey,
+                reason: 'safe_pause_allow',
+                prompt: '',
+                buttonLabel: btnLabel,
+                createdAt: Date.now(),
+              };
+              state.status = 'safe_pending';
+              state.statusReason = `Safe mode: click "${btnLabel}"`;
+              addLog('ask', state.statusReason, true);
+              notifyAgentAskIfNeeded('safe_allow', sKey, `Safe mode paused: click "${btnLabel}" to approve tool access.`);
+              render();
+            }
+            return;
+          }
           if (state.allowCount >= state.maxAutoAllows) {
             stopNow(`Auto-stopped: max_auto_allows_reached (${state.maxAutoAllows})`, true);
+            return;
+          }
+          const allowCap = checkHourlyCap(state.hourlyActionTimestamps, state.hourlyCap, Date.now());
+          state.hourlyActionTimestamps = allowCap.timestamps;
+          if (!allowCap.allowed) {
+            gateAndArmHourlyCap('allow');
             return;
           }
           const sinceAllow = Date.now() - state.lastAllowAt;
@@ -7448,6 +7891,9 @@
 
       const generating = adapter.isGenerating(document);
       if (generating) {
+        if (state.safePending) clearSafePending({ markSeen: state.safePending.buttonKind !== 'allow' });
+        lastActedTurnEl = null;
+        lastActedTurnCount = 0;
         pendingSettleDueAt = 0;
         state.mcpBusySince = 0;
         state.idleDraftSince = 0;
@@ -7477,6 +7923,7 @@
       }
 
       if (typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document)) {
+        if (state.safePending) clearSafePending({ markSeen: state.safePending.buttonKind !== 'allow' });
         pendingSettleDueAt = 0;
         state.idleDraftSince = 0;
         state.idleDraftRemainingSec = 0;
@@ -7504,11 +7951,43 @@
         return;
       }
 
+      if (state.safePending) {
+        const sp = state.safePending;
+        if (sp.kind === 'prefill_draft') {
+          const curComp = adapter.findComposer(document);
+          const curTxt = curComp ? getEditableText(curComp) : '';
+          if (!curTxt) {
+            clearSafePending({ markSeen: true });
+          } else {
+            const freshSend = typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
+            if (freshSend && highlightedSafeBtn !== freshSend) {
+              highlightSafeButton(freshSend);
+              sp.buttonLabel = cleanButtonLabel(freshSend) || 'Send';
+              state.statusReason = `Safe mode: draft ready — click "${sp.buttonLabel}"`;
+            }
+            state.status = 'safe_pending';
+            render();
+            return;
+          }
+        } else if (sp.kind === 'highlight_button') {
+          if (highlightedSafeBtn && highlightedSafeBtn.isConnected && isVisible(highlightedSafeBtn)) {
+            state.status = 'safe_pending';
+            render();
+            return;
+          }
+          clearSafePending();
+        } else if (sp.kind === 'pause_only') {
+          state.status = 'safe_pending';
+          render();
+          return;
+        }
+      }
+
       const inPostSubmitGrace = Boolean(state.lastUserSubmitAt && (Date.now() - state.lastUserSubmitAt < 2200));
       const draftInfo = inspectLiveDraft(inPostSubmitGrace);
       const qDecision = resolveQueuedDraftAction(draftInfo, {
         queuedDraftSig: state.queuedDraftSig,
-        autoSendIdleDraft: state.autoSendIdleDraft,
+        autoSendIdleDraft: Boolean(state.autoSendIdleDraft && !state.safeMode),
         idleDraftSince: state.idleDraftSince,
         idleDraftDelaySec: state.idleDraftDelaySec,
         idleDraftPausedSig: state.idleDraftPausedSig,
@@ -7616,7 +8095,9 @@
             ? (state.delayResetLabel
               ? `Rate limit · resets at ${state.delayResetLabel} (${formatCountdownCompact(rem)} left)`
               : `Rate limit · waiting ${formatCountdownCompact(rem)}`)
-            : `Waiting ${rem}s / ${state.delayTotalSec}s (${state.delayReason})`;
+            : state.delayIsHourlyCap
+              ? `Hourly cap reached (${state.delayReason}) · waiting ${formatCountdownCompact(rem)}`
+              : `Waiting ${rem}s / ${state.delayTotalSec}s (${state.delayReason})`;
           render();
           return;
         }
@@ -7650,6 +8131,28 @@
         state.autoAttach &&
         collectPendingAttachments(state.groundTruth, consumedAttachmentIds).ids.length > 0
       );
+
+      if (lastActedTurnEl && (!lastTurn || lastTurn !== lastActedTurnEl || turns.length > lastActedTurnCount)) {
+        lastActedTurnEl = null;
+        lastActedTurnCount = 0;
+      }
+      if (
+        lastTurn &&
+        lastTurn === lastActedTurnEl &&
+        turns.length <= lastActedTurnCount &&
+        !continueBtn &&
+        !confirmBtn &&
+        !retryBtn &&
+        !errorText &&
+        !hasArmedDraft &&
+        !hasQueuedAttach
+      ) {
+        const cleanActed = adapter.extractTurnText(lastTurn);
+        if (cleanActed) seenTurnKeys.add(`${lastIdx}:${fnv1aHex(cleanActed)}`);
+        lastProcessedEl = lastTurn;
+        lastProcessedRaw = rawText;
+        return;
+      }
 
       // O(1) idle skip when nothing changed and no continue/confirm/retry control, busy MCP job, queued attachment, or armed draft is pending
       if (
@@ -7723,7 +8226,7 @@
     }
 
     async function clickAllowAfterSettle() {
-      if (!state.enabled || !state.autoAllow || state.inFlight) return;
+      if (!state.enabled || !state.autoAllow || state.safeMode || state.inFlight) return;
       if (!guardConversationScope()) return;
       if (typeof adapter.findAllowButton !== 'function') return;
       const allowBtn = adapter.findAllowButton(document, getAllowButtonOpts());
@@ -7734,12 +8237,14 @@
         stopNow(`Auto-stopped: max_auto_allows_reached (${state.maxAutoAllows})`, true);
         return;
       }
+      if (!gateAndArmHourlyCap('allow')) return;
       const btnLabel = cleanButtonLabel(allowBtn) || 'Allow';
       state.inFlight = true;
       try {
         clickedAllowButtons.set(allowBtn, Date.now());
         state.lastAllowAt = Date.now();
         state.allowCount += 1;
+        recordHourlyAction();
         allowBtn.click();
         state.status = 'allowing';
         state.statusReason = `Allowed "${btnLabel}" (#${state.allowCount})`;
@@ -7942,6 +8447,28 @@
       pendingSettleSig = '';
       pendingSettleDueAt = 0;
 
+      if (lastActedTurnEl && (!lastTurn || lastTurn !== lastActedTurnEl || turns.length > lastActedTurnCount)) {
+        lastActedTurnEl = null;
+        lastActedTurnCount = 0;
+      }
+      if (
+        lastTurn &&
+        lastTurn === lastActedTurnEl &&
+        turns.length <= lastActedTurnCount &&
+        !continueBtn &&
+        !confirmBtn &&
+        !retryBtn &&
+        !errorText
+      ) {
+        if (cleanText) seenTurnKeys.add(turnKey);
+        lastProcessedEl = lastTurn;
+        lastProcessedRaw = rawText;
+        state.status = 'awaiting_response';
+        state.statusReason = 'Waiting for model response...';
+        render();
+        return;
+      }
+
       // Tool-bridge execution for sites without native MCP connectors (e.g. DeepSeek <rebound_call>).
       if (
         adapter.supportsToolBridge &&
@@ -7958,7 +8485,7 @@
           const rawMode = state.toolBridgeMode || 'full_auto';
           const allowWebWrites = Boolean(state.toolBridgeAllowWebWrites);
           const effectiveWebGuard = webToolsActive && !(allowWebWrites && rawMode === 'full_auto');
-          const effectiveMode = (effectiveWebGuard && rawMode !== 'manual') ? 'read_auto' : rawMode;
+          const effectiveMode = state.safeMode ? 'manual' : ((effectiveWebGuard && rawMode !== 'manual') ? 'read_auto' : rawMode);
           const hasWrite = toolCalls.some(c => c.valid && typeof P.isWriteTool === 'function' && P.isWriteTool(c.tool));
           if (effectiveMode === 'manual' || (effectiveMode === 'read_auto' && hasWrite)) {
             state.pendingToolCalls = {
@@ -8118,17 +8645,27 @@
         return;
       }
 
-      // Smart pre-continue delay / async-process wait countdown (avoids tight-looping while an external task is still running)
-      const neededDelaySec = Number(effectiveDecision.delaySec || 0);
-      if (
-        neededDelaySec > 0 &&
-        waitedTurnKey !== turnKey &&
-        (effectiveDecision.action === 'send_prompt' || effectiveDecision.action === 'click_continue' || effectiveDecision.action === 'click_confirm')
-      ) {
+      // Smart pre-continue delay / random jitter / async-process wait countdown (avoids tight-looping while an external task is still running)
+      const isActionableTurn = (
+        effectiveDecision.action === 'send_prompt' ||
+        effectiveDecision.action === 'click_continue' ||
+        effectiveDecision.action === 'click_confirm' ||
+        effectiveDecision.action === 'click_retry' ||
+        effectiveDecision.action === 'send_retry' ||
+        effectiveDecision.action === 'attach_and_send'
+      );
+      const jitterAddSec = (isActionableTurn && !effectiveDecision.isWrapUp && Number(state.jitterMaxSec || 0) > 0)
+        ? computeSafeJitterSec(state.jitterMaxSec)
+        : 0;
+      const neededDelaySec = Number(effectiveDecision.delaySec || 0) + jitterAddSec;
+      if (neededDelaySec > 0 && waitedTurnKey !== turnKey && isActionableTurn) {
         clearDelayState();
         state.delayTotalSec = neededDelaySec;
         state.delayUntil = Date.now() + neededDelaySec * 1000;
-        state.delayReason = effectiveDecision.delayReason || `${neededDelaySec}s`;
+        const baseReason = effectiveDecision.delayReason || '';
+        state.delayReason = baseReason && jitterAddSec > 0
+          ? `${baseReason} + ${jitterAddSec}s jitter`
+          : (baseReason || `${jitterAddSec}s jitter`);
         state.delayTurnKey = turnKey;
         state.delayIsAsyncWait = Boolean(effectiveDecision.isAsyncWait);
         state.status = 'cooldown';
@@ -8144,6 +8681,9 @@
       }
       if (!effectiveDecision.isAsyncWait) {
         state.asyncWaitStreak = 0;
+      }
+      if (isActionableTurn && !effectiveDecision.isWrapUp && !gateAndArmHourlyCap(turnKey)) {
+        return;
       }
 
       if (effectiveDecision.action === 'stop') {
@@ -8209,6 +8749,117 @@
           state.statusReason = formatDraftReason(draftFinal);
           render();
           return;
+        }
+      }
+
+      // Mode Safe semi-automatique (Natif): prefill drafts without sending, highlight native button, pause & notify.
+      if (state.safeMode) {
+        const safePlan = resolveSafeModeAction(effectiveDecision);
+        if (safePlan) {
+          if (safePlan.kind === 'highlight_button') {
+            const targetBtn = safePlan.buttonKind === 'continue'
+              ? continueBtn
+              : safePlan.buttonKind === 'confirm'
+                ? confirmBtn
+                : (safePlan.buttonKind === 'retry' && isRetryableErrorText(errorText) ? retryBtn : null);
+            if (!targetBtn) {
+              return;
+            }
+            const btnLabel = cleanButtonLabel(targetBtn) || safePlan.buttonKind;
+            const sKey = `safe:${safePlan.buttonKind}:${turnKey}`;
+            highlightSafeButton(targetBtn);
+            state.safePending = {
+              kind: 'highlight_button',
+              buttonKind: safePlan.buttonKind,
+              action: effectiveDecision.action,
+              turnKey,
+              reason: safePlan.reason,
+              prompt: '',
+              buttonLabel: btnLabel,
+              createdAt: Date.now(),
+            };
+            state.status = 'safe_pending';
+            state.statusReason = `Safe mode: click "${btnLabel}"`;
+            addLog('ask', state.statusReason, true);
+            notifyAgentAskIfNeeded(`safe_${safePlan.buttonKind}`, sKey, `Safe mode paused: click "${btnLabel}" on the page.`);
+            render();
+            return;
+          }
+          if (safePlan.kind === 'pause_only') {
+            const sKey = `safe:attach:${turnKey}`;
+            state.safePending = {
+              kind: 'pause_only',
+              buttonKind: 'attach',
+              action: effectiveDecision.action,
+              turnKey,
+              reason: safePlan.reason,
+              prompt: '',
+              buttonLabel: 'Attach',
+              createdAt: Date.now(),
+            };
+            state.status = 'safe_pending';
+            state.statusReason = 'Safe mode: review pending file attachment';
+            addLog('ask', state.statusReason, true);
+            notifyAgentAskIfNeeded('safe_attach', sKey, 'Safe mode paused: pending file attachment awaits manual review.');
+            render();
+            return;
+          }
+          if (safePlan.kind === 'prefill_draft') {
+            const comp = adapter.findComposer(document);
+            if (!comp) {
+              state.status = 'waiting';
+              state.statusReason = 'Safe mode: composer not found';
+              render();
+              return;
+            }
+            const nextNum = state.consecutiveCount + 1;
+            const basePrompt = buildContinuationPrompt(snapshot, state, nextNum);
+            const insRes = insertDraftIntoComposer(comp, basePrompt, { doc: document, win: window });
+            if (!insRes || !insRes.ok) {
+              state.status = 'waiting';
+              state.statusReason = `Safe mode: could not prefill draft (${(insRes && insRes.reason) || 'unknown'})`;
+              render();
+              return;
+            }
+            recordAutoInjectedPrompt(basePrompt);
+            const sendBtn = typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
+            if (sendBtn) {
+              highlightSafeButton(sendBtn);
+            } else {
+              if (safeHighlightTimer) clearTimeout(safeHighlightTimer);
+              safeHighlightTimer = setTimeout(() => {
+                safeHighlightTimer = null;
+                if (!state.safePending || state.safePending.buttonKind !== 'send') return;
+                const lateBtn = typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
+                if (lateBtn) {
+                  highlightSafeButton(lateBtn);
+                  state.safePending.buttonLabel = cleanButtonLabel(lateBtn) || 'Send';
+                  state.statusReason = `Safe mode: draft ready — click "${state.safePending.buttonLabel}"`;
+                  render();
+                }
+              }, 160);
+            }
+            const sKey = `safe:send:${turnKey}`;
+            const sendLabel = sendBtn ? (cleanButtonLabel(sendBtn) || 'Send') : 'Send';
+            state.safePending = {
+              kind: 'prefill_draft',
+              buttonKind: 'send',
+              action: effectiveDecision.action,
+              turnKey,
+              reason: safePlan.reason,
+              prompt: basePrompt,
+              buttonLabel: sendLabel,
+              createdAt: Date.now(),
+            };
+            state.status = 'safe_pending';
+            state.statusReason = sendBtn
+              ? `Safe mode: draft ready — click "${sendLabel}"`
+              : 'Safe mode: draft ready — review & send';
+            addLog('ask', state.statusReason, true);
+            notifyAgentAskIfNeeded('safe_send', sKey, basePrompt.slice(0, 180));
+            render();
+            return;
+          }
         }
       }
 
@@ -8361,6 +9012,7 @@
             });
             const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
             if (sentOk) {
+              recordHourlyAction();
               state.lastSubmittedPrompt = basePrompt;
               state.composerDraftArmed = false;
               state.consecutiveCount += 1;
@@ -8431,6 +9083,7 @@
         if (effectiveDecision.action === 'click_retry' && retryBtn && isRetryableErrorText(errorText)) {
           state.consecutiveRetries += 1;
           state.lastActionAt = Date.now();
+          recordHourlyAction();
           retryBtn.click();
           state.status = 'sent';
           state.statusReason = `Retry #${state.consecutiveRetries}/${state.maxRetries}`;
@@ -8450,6 +9103,7 @@
           });
           const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
           if (sentOk) {
+            recordHourlyAction();
             state.consecutiveSubmitFails = 0;
             state.lastSubmittedPrompt = basePrompt;
             state.composerDraftArmed = false;
@@ -8495,6 +9149,7 @@
           state.consecutiveCount += 1;
           state.consecutiveRetries = 0;
           state.lastActionAt = Date.now();
+          recordHourlyAction();
           if (cleanText) {
             state.previousTexts.push(cleanText);
             if (state.previousTexts.length > 6) state.previousTexts.shift();
@@ -8502,6 +9157,8 @@
           }
           lastProcessedEl = lastTurn;
           lastProcessedRaw = rawText;
+          lastActedTurnEl = lastTurn;
+          lastActedTurnCount = turns.length;
           continueBtn.click();
           state.status = 'sent';
           state.statusReason = `Continue button #${state.consecutiveCount}/${state.maxConsecutive}`;
@@ -8513,6 +9170,7 @@
           state.consecutiveCount += 1;
           state.consecutiveRetries = 0;
           state.lastActionAt = Date.now();
+          recordHourlyAction();
           if (cleanText) {
             state.previousTexts.push(cleanText);
             if (state.previousTexts.length > 6) state.previousTexts.shift();
@@ -8520,6 +9178,8 @@
           }
           lastProcessedEl = lastTurn;
           lastProcessedRaw = rawText;
+          lastActedTurnEl = lastTurn;
+          lastActedTurnCount = turns.length;
           confirmBtn.click();
           state.status = 'sent';
           state.statusReason = `Clicked "${btnLabel}" #${state.consecutiveCount}/${state.maxConsecutive}`;
@@ -8593,6 +9253,7 @@
           state.consecutiveCount = nextNum;
           state.consecutiveRetries = 0;
           state.lastActionAt = Date.now();
+          recordHourlyAction();
           if (cleanText) {
             state.previousTexts.push(cleanText);
             if (state.previousTexts.length > 6) state.previousTexts.shift();
@@ -8600,6 +9261,8 @@
           }
           lastProcessedEl = lastTurn;
           lastProcessedRaw = rawText;
+          lastActedTurnEl = lastTurn;
+          lastActedTurnCount = turns.length;
           const sentQuotaEval = resolveEffectiveUsageQuota(snapshot, state, nextNum);
           const wasWrapUp = Boolean(effectiveDecision.isWrapUp || sentQuotaEval.triggered);
           if (wasWrapUp) {
@@ -8743,6 +9406,23 @@
         }
         return;
       }
+      if (hasDraft && state.safePending && state.safePending.kind === 'prefill_draft' && normalizeForCompare(submittedTxt) === normalizeForCompare(state.safePending.prompt)) {
+        const sp = state.safePending;
+        clearSafePending({ markSeen: true });
+        recordHourlyAction();
+        state.lastSubmittedPrompt = sp.prompt;
+        state.consecutiveCount += 1;
+        state.consecutiveRetries = 0;
+        state.lastActionAt = Date.now();
+        state.status = 'awaiting_response';
+        state.statusReason = `Safe mode: sent #${state.consecutiveCount}/${formatTurnCap(state.maxConsecutive)}`;
+        addLog('continue', state.statusReason, true);
+        render();
+        return;
+      }
+      if (state.safePending && hasDraft) {
+        clearSafePending({ markSeen: true });
+      }
       if (state.enabled && submittedTxt) {
         const curManualSig = `txt:${fnv1aHex(normalizeForCompare(submittedTxt))}`;
         const hasRichChip = Boolean(
@@ -8826,6 +9506,33 @@
       const sendBtn = typeof adapter.findSendButton === 'function' ? adapter.findSendButton(document) : null;
       const clickedSend = (sendBtn && (target === sendBtn || sendBtn.contains(target)))
         || (target.closest && target.closest('button.send-button') && !adapter.isGenerating(document));
+      if (state.safePending && state.safePending.kind === 'highlight_button' && highlightedSafeBtn && (target === highlightedSafeBtn || (typeof highlightedSafeBtn.contains === 'function' && highlightedSafeBtn.contains(target)))) {
+        const sp = state.safePending;
+        clearSafePending({ markSeen: sp.buttonKind !== 'allow' });
+        recordHourlyAction();
+        state.lastActionAt = Date.now();
+        if (sp.buttonKind === 'allow') {
+          state.allowCount += 1;
+          state.lastAllowAt = Date.now();
+          state.status = 'watching';
+          state.statusReason = `Safe mode: approved "${sp.buttonLabel}" (#${state.allowCount})`;
+          addLog('allow', state.statusReason, true);
+        } else if (sp.buttonKind === 'retry') {
+          state.consecutiveRetries += 1;
+          state.status = 'awaiting_response';
+          state.statusReason = `Safe mode: retried #${state.consecutiveRetries}/${state.maxRetries}`;
+          addLog('retry', state.statusReason, true);
+        } else {
+          state.consecutiveCount += 1;
+          state.consecutiveRetries = 0;
+          state.continueClickCount = Number(state.continueClickCount || 0) + (sp.buttonKind === 'continue' ? 1 : 0);
+          state.status = 'awaiting_response';
+          state.statusReason = `Safe mode: clicked "${sp.buttonLabel}" #${state.consecutiveCount}/${formatTurnCap(state.maxConsecutive)}`;
+          addLog('continue', state.statusReason, true);
+        }
+        render();
+        return;
+      }
       if (clickedSend) {
         const comp = adapter.findComposer(document);
         const submittedTxt = comp ? getEditableText(comp) : '';
@@ -8833,6 +9540,23 @@
           submittedTxt ||
           (typeof adapter.hasComposerAttachment === 'function' && adapter.hasComposerAttachment(document))
         );
+        if (hasDraft && state.safePending && state.safePending.kind === 'prefill_draft' && normalizeForCompare(submittedTxt) === normalizeForCompare(state.safePending.prompt)) {
+          const sp = state.safePending;
+          clearSafePending({ markSeen: true });
+          recordHourlyAction();
+          state.lastSubmittedPrompt = sp.prompt;
+          state.consecutiveCount += 1;
+          state.consecutiveRetries = 0;
+          state.lastActionAt = Date.now();
+          state.status = 'awaiting_response';
+          state.statusReason = `Safe mode: sent #${state.consecutiveCount}/${formatTurnCap(state.maxConsecutive)}`;
+          addLog('continue', state.statusReason, true);
+          render();
+          return;
+        }
+        if (state.safePending && hasDraft) {
+          clearSafePending({ markSeen: true });
+        }
         if (adapter.supportsToolBridge && CA && submittedTxt && !adapter.isGenerating(document)) {
           if (/^\/(handoff|plan|diff|git|tools)\b/i.test(submittedTxt.trim())) {
             ev.preventDefault();
@@ -9330,6 +10054,10 @@
         maxConsecutive: normalizeTurnCap(state.maxConsecutive, DEFAULT_CONFIG.maxConsecutive),
         maxTurns: normalizeTurnCap(state.maxConsecutive, DEFAULT_CONFIG.maxConsecutive),
         autoAllow: Boolean(state.autoAllow),
+        safeMode: Boolean(state.safeMode),
+        jitterMaxSec: Number(state.jitterMaxSec || 0),
+        hourlyCap: Number(state.hourlyCap || 0),
+        hourlyCount: pruneHourlyActionLog(state.hourlyActionTimestamps, Date.now()).length,
         continueMode: String(state.continueMode || DEFAULT_CONFIG.continueMode),
         promptPreset: normalizePromptPreset(state.promptPreset),
         minDelaySec: Number(state.minDelaySec || 0),
@@ -9369,6 +10097,22 @@
       if (cfg.minDelaySec !== undefined) {
         state.minDelaySec = cfg.minDelaySec;
         changed.push(`delay=${cfg.minDelaySec}s`);
+      }
+      if (cfg.safeMode !== undefined) {
+        state.safeMode = cfg.safeMode;
+        if (!state.safeMode) clearSafePending();
+        try { localStorage.setItem(`rebound_ac_safe_mode_v1:${adapter.id}`, state.safeMode ? '1' : '0'); } catch { /* ignore */ }
+        changed.push(`safe=${cfg.safeMode}`);
+      }
+      if (cfg.jitterMaxSec !== undefined) {
+        state.jitterMaxSec = cfg.jitterMaxSec;
+        try { localStorage.setItem(`rebound_ac_jitter_max_v1:${adapter.id}`, String(cfg.jitterMaxSec)); } catch { /* ignore */ }
+        changed.push(`jitter=${cfg.jitterMaxSec}s`);
+      }
+      if (cfg.hourlyCap !== undefined) {
+        state.hourlyCap = cfg.hourlyCap;
+        try { localStorage.setItem(`rebound_ac_hourly_cap_v1:${adapter.id}`, String(cfg.hourlyCap)); } catch { /* ignore */ }
+        changed.push(`hourlyCap=${cfg.hourlyCap}`);
       }
       if (cfg.resetCounters) {
         state.consecutiveCount = 0;
@@ -9432,7 +10176,7 @@
         ? (state.pausedByManualStop || state.status === 'paused_manual_stop' ? 'warn' : '')
         : state.status === 'generating' || state.status === 'awaiting_response' || state.status === 'waiting' || state.status === 'allowing' || state.status === 'mcp_busy' || state.status === 'cooldown'
           ? 'busy'
-          : state.status === 'stopped' || state.status === 'composer_attachment' || state.status === 'composer_draft'
+          : state.status === 'stopped' || state.status === 'safe_pending' || state.status === 'composer_attachment' || state.status === 'composer_draft'
             ? 'warn'
             : 'on';
       const summary = formatPillSummary(state);
@@ -9523,6 +10267,12 @@
           faChip.textContent = 'AUTO ALL';
           faChip.title = 'Full Auto active: accepting all tool calls automatically (even with Web Search)';
           pill.append(faChip);
+        } else if (!state.enabled && state.safeMode) {
+          const sfChip = document.createElement('span');
+          sfChip.className = 'ctx-chip auto-arm';
+          sfChip.textContent = 'SAFE';
+          sfChip.title = 'Safe mode (Native) armed: drafts will be prefilled without auto-sending';
+          pill.append(sfChip);
         } else if (!state.enabled && state.autoClickContinue) {
           const ccChip = document.createElement('span');
           ccChip.className = 'ctx-chip auto-arm';
@@ -10061,6 +10811,68 @@
       autoContBtnRow.append(autoContBtnLbl, autoContBtnCnt);
       ctrl.append(autoContBtnRow);
 
+      const safeModeRow = document.createElement('div');
+      safeModeRow.className = 'row';
+      const safeModeLbl = document.createElement('label');
+      safeModeLbl.style.display = 'inline-flex';
+      safeModeLbl.style.alignItems = 'center';
+      safeModeLbl.style.gap = '7px';
+      safeModeLbl.style.cursor = 'pointer';
+      safeModeLbl.title = 'Semi-automatic Native mode: prefills drafts without sending, highlights the real native button for a human click (isTrusted), pauses on Allow / Continue / Retry, and sends a desktop notification.';
+      const safeModeCb = Object.assign(document.createElement('input'), {
+        type: 'checkbox',
+        checked: Boolean(state.safeMode),
+      });
+      safeModeCb.setAttribute('data-rebound-safe-mode', '1');
+      safeModeCb.addEventListener('change', () => {
+        state.safeMode = safeModeCb.checked;
+        if (!state.safeMode) clearSafePending();
+        try { localStorage.setItem(`rebound_ac_safe_mode_v1:${adapter.id}`, state.safeMode ? '1' : '0'); } catch { /* ignore */ }
+        addLog('info', state.safeMode ? 'Safe mode (Native) ON — human click required' : 'Safe mode (Native) OFF — full auto resumed', true);
+        if (state.enabled) evaluatePage().catch(() => {});
+        render();
+      });
+      const safeModeTxt = document.createElement('span');
+      safeModeTxt.className = 'muted';
+      safeModeTxt.textContent = 'Safe mode (Native human click)';
+      safeModeLbl.append(safeModeCb, safeModeTxt);
+      const safeHourlyNow = pruneHourlyActionLog(state.hourlyActionTimestamps, Date.now()).length;
+      const safeMeta = document.createElement('span');
+      safeMeta.className = 'muted';
+      safeMeta.textContent = state.hourlyCap > 0 ? `${safeHourlyNow}/${state.hourlyCap}/h` : (safeHourlyNow ? `${safeHourlyNow}/h` : '');
+      safeModeRow.append(safeModeLbl, safeMeta);
+      ctrl.append(safeModeRow);
+
+      if (state.safePending) {
+        const spBanner = document.createElement('div');
+        spBanner.className = 'r-banner warn';
+        spBanner.setAttribute('data-rebound-safe-banner', '1');
+        spBanner.style.display = 'flex';
+        spBanner.style.alignItems = 'center';
+        spBanner.style.justifyContent = 'space-between';
+        spBanner.style.gap = '6px';
+        const spMsg = document.createElement('span');
+        spMsg.textContent = state.safePending.kind === 'prefill_draft'
+          ? `Draft ready — click native "${state.safePending.buttonLabel || 'Send'}"`
+          : state.safePending.kind === 'pause_only'
+            ? 'Attachment pending — review manually'
+            : `Paused — click native "${state.safePending.buttonLabel || state.safePending.buttonKind}"`;
+        const spDismiss = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn sm',
+          textContent: 'Dismiss',
+        });
+        spDismiss.setAttribute('data-rebound-safe-dismiss', '1');
+        spDismiss.addEventListener('click', () => {
+          clearSafePending({ markSeen: true });
+          state.status = state.enabled ? 'watching' : 'off';
+          state.statusReason = 'Safe prompt dismissed';
+          render();
+        });
+        spBanner.append(spMsg, spDismiss);
+        ctrl.append(spBanner);
+      }
+
       if (adapter.supportsAllowPrompts !== false) {
       const allowRow = document.createElement('div');
       allowRow.className = 'row';
@@ -10558,6 +11370,52 @@
       delayRow.append(delayLbl, delayInp);
       advBody.append(delayRow);
 
+      const jitterRow = document.createElement('div');
+      jitterRow.className = 'row';
+      const jitterLbl = document.createElement('span');
+      jitterLbl.className = 'muted';
+      jitterLbl.textContent = 'Random jitter max (s)';
+      const jitterInp = Object.assign(document.createElement('input'), {
+        type: 'number',
+        min: '0',
+        max: '60',
+        value: String(state.jitterMaxSec || 0),
+        title: 'Optional random extra delay (0..60s) added before actions for more natural pacing',
+      });
+      jitterInp.setAttribute('data-rebound-jitter-max', '1');
+      jitterInp.addEventListener('change', () => {
+        const v = Math.max(0, Math.min(60, parseInt(jitterInp.value, 10) || 0));
+        state.jitterMaxSec = v;
+        jitterInp.value = String(v);
+        try { localStorage.setItem(`rebound_ac_jitter_max_v1:${adapter.id}`, String(v)); } catch { /* ignore */ }
+        render();
+      });
+      jitterRow.append(jitterLbl, jitterInp);
+      advBody.append(jitterRow);
+
+      const hourlyRow = document.createElement('div');
+      hourlyRow.className = 'row';
+      const hourlyLbl = document.createElement('span');
+      hourlyLbl.className = 'muted';
+      hourlyLbl.textContent = `Hourly action cap (0=∞)`;
+      const hourlyInp = Object.assign(document.createElement('input'), {
+        type: 'number',
+        min: '0',
+        max: '500',
+        value: String(state.hourlyCap || 0),
+        title: 'Max actions per rolling 60-minute window (0 = unlimited)',
+      });
+      hourlyInp.setAttribute('data-rebound-hourly-cap', '1');
+      hourlyInp.addEventListener('change', () => {
+        const v = Math.max(0, Math.min(500, parseInt(hourlyInp.value, 10) || 0));
+        state.hourlyCap = v;
+        hourlyInp.value = String(v);
+        try { localStorage.setItem(`rebound_ac_hourly_cap_v1:${adapter.id}`, String(v)); } catch { /* ignore */ }
+        render();
+      });
+      hourlyRow.append(hourlyLbl, hourlyInp);
+      advBody.append(hourlyRow);
+
       const asyncRow = document.createElement('div');
       asyncRow.className = 'row';
       const asyncLbl = document.createElement('span');
@@ -10937,6 +11795,9 @@
         state.promptPreset = carryover.promptPreset;
       }
       if (carryover.minDelaySec !== undefined) state.minDelaySec = carryover.minDelaySec;
+      if (carryover.safeMode !== undefined) state.safeMode = carryover.safeMode;
+      if (carryover.jitterMaxSec !== undefined) state.jitterMaxSec = carryover.jitterMaxSec;
+      if (carryover.hourlyCap !== undefined) state.hourlyCap = carryover.hourlyCap;
       if (carryover.enabled) {
         setEnabled(true);
         state.consecutiveCount = carryover.consecutiveCount || 0;
@@ -11108,6 +11969,11 @@
     }, 3000);
 
     function unmountSelf() {
+      clearSafePending();
+      const safeSt = typeof document !== 'undefined' && typeof document.getElementById === 'function'
+        ? document.getElementById('rebound-safe-highlight-style')
+        : null;
+      if (safeSt && typeof safeSt.remove === 'function') safeSt.remove();
       unsubCdpTick();
       unsubExtTick();
       clearTimers();
@@ -11214,6 +12080,7 @@
     getChatConversationKey,
     isNewChatUrlTransition,
     isSameConversationUrl,
+    isNonGenerationStopLabel,
     isConfirmButtonLabel,
     isAllowButtonLabel,
     isNonToolPermissionContext,
@@ -11234,6 +12101,11 @@
     mergePromptWithComposerDraft,
     mergeUserMessageWithContinuation,
     normalizeTurnCap,
+    computeSafeJitterSec,
+    pruneHourlyActionLog,
+    checkHourlyCap,
+    resolveSafeModeAction,
+    insertDraftIntoComposer,
     normalizeExternalAutoConfig,
     compareSemver,
     shouldYieldAutoContinueMount,

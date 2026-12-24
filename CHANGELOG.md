@@ -3,6 +3,24 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.58.0] - 2026-12-24 — Semi-Automatic Safe Mode (Native Human Click), Jitter, Hourly Cap & Auto-Continue STOP Stability
+
+### Added
+
+**Plain** :
+- **Safe mode (Native human click)** across Gemini Web, Claude.ai, DeepSeek, and Qwen: pre-fills the continuation draft directly in the site's composer without sending, highlights the real native Send button with a pulsing amber ring for a human click, pauses and highlights native `Allow`, `Continue`, `Confirm`, and `Retry` buttons instead of clicking them automatically, switches DeepSeek/Qwen tool calls to manual review while active, and sends desktop alerts via `NOTIFY_AGENT_ASK`.
+- **Optional random jitter & hourly action cap**: added persisted **Random jitter max (s)** (0-60s extra random delay) and **Hourly action cap** (rolling 60-minute limit, `0` = unlimited) controls in the Auto-Continue drawer with live countdown and usage display.
+
+### Fixed
+
+**Plain** :
+- **Prevent Auto-Continue STOP from cutting off unexpectedly**: fixed a live DeepSeek/Qwen bug where executing a `<rebound_call>` tool left the turn unmarked in `seenTurnKeys` and kept stale `lastProcessedRaw` after DOM tool-card upgrades, causing an immediate false `Auto-stopped: identical_response` cutoff on the next tick. Tool-result submits now retry twice on transient composer busy errors and reset text stagnation history after real tool execution.
+- **Same-turn stagnation, media Stop false positives & URL drift guards**: tracked the last acted turn (`lastActedTurnEl` / `lastActedTurnCount`) across all 4 adapters so DOM mutations on an already-handled turn never trigger self-stagnation; filtered out voice/dictation/audio-playback/screen-share Stop buttons (`isNonGenerationStopLabel`) and React/Base UI turns in `findStopButton()`; scoped Gemini `detectErrorText()` outside conversation turns; and normalized `/u/0/` Gemini URLs and Qwen `/c/` / `/s/` new-chat transitions.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`: added `computeSafeJitterSec()`, `pruneHourlyActionLog()`, `checkHourlyCap()`, `resolveSafeModeAction()`, `insertDraftIntoComposer()`, `isNonGenerationStopLabel()`, Safe mode highlight styles (`data-rebound-safe-target="1"`), `lastActedTurnEl`/`lastActedTurnCount` guards, tool-bridge `seenTurnKeys` + transient submit retries, persisted Safe/jitter/hourly-cap settings, and drawer/pill controls.
+- `test-aistudio-bridge.js`, `regressions.json`, `publish.json`, `rust/Cargo.toml`, `extensions/aistudio-bridge/manifest.json`, `extensions/aistudio-bridge/content.js`: bumped to `3.58.0` and added tests `#100` and `#101`.
+
 ## [3.57.0] - 2026-12-24 — DeepSeek/Qwen Full Auto (Accept All), Standalone Auto-Click "Continue", Cleaner Vignette Menu & Multi-Profile Extension Sync
 
 ### Added
