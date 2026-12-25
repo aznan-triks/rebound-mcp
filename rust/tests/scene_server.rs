@@ -305,4 +305,18 @@ async fn scene_feed_tree_events_and_local_preview_hardening() {
         .await
         .unwrap();
     assert_eq!(del_res["ok"], true);
+
+    // A reader that fell behind the event buffer is told how much it missed.
+    let behind = get_scene("depuis=0").await["seq"].as_u64().unwrap();
+    for _ in 0..125 {
+        let _ = srv
+            .call_tool("list_directory", json!({ "path": "." }), None)
+            .await;
+    }
+    let late = get_scene(&format!("depuis={behind}")).await;
+    let last = late["seq"].as_u64().unwrap();
+    let served = late["evenements"].as_array().unwrap().len() as u64;
+    assert!(last - behind > served, "expected an overflow, served {served}");
+    assert_eq!(late["perdus"].as_u64(), Some(last - behind - served));
+    assert!(get_scene(&format!("depuis={last}")).await.get("perdus").is_none());
 }

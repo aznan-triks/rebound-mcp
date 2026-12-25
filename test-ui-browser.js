@@ -2366,6 +2366,56 @@ function killProc(p) {
       JSON.stringify({ filmerBarCheck, replayRes, replayMidRes, planRes })
     );
 
+    // 6d2. Timeline: a step shows its own content, the write filter skips reads, and undo-from-here restores the files
+    for (const [tool, args] of [
+      ['write_file', { path: 'rewind_me.js', content: 'const v = 1;\n' }],
+      ['read_file', { path: 'rewind_me.js' }],
+      ['write_file', { path: 'rewind_me.js', content: 'const v = 2;\n' }],
+    ]) {
+      await callMcpTool(mcpA.port, mcpA.token, tool, args);
+      await sleep(260);
+    }
+    await waitFor(async () => cdp.evalJson(`(() => {
+      const writes = historiqueScene.filter(p => p.type === 'ecrit' && p.chemin === 'rewind_me.js').length;
+      const known = ((dernierMcp && dernierMcp.changements) || []).filter(c => !c.annule).length;
+      return writes === 2 && known >= 2 ? { writes, known } : null;
+    })()`), 15000, 200);
+    const rewindRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const filter = document.querySelector('#tl-filtre');
+      const setFilter = v => { filter.value = v; filter.dispatchEvent(new Event('change', { bubbles: true })); };
+      const first = historiqueScene.findIndex(p => p.type === 'ecrit' && p.chemin === 'rewind_me.js');
+      allerTimeline(first);
+      await wait(250);
+      const shown = document.querySelector('#ed-code')?.textContent || '';
+      // The change list is polled: the button appears once it has caught up with the timeline.
+      for (let i = 0; i < 80 && document.querySelector('#tl-rewind').hidden; i++) await wait(100);
+      const buttonShown = !document.querySelector('#tl-rewind').hidden;
+      setFilter('ecrit');
+      document.querySelector('#tl-next').click();
+      await wait(100);
+      const next = historiqueScene[timelineIdx];
+      setFilter('erreur');
+      const nextDisabled = document.querySelector('#tl-next').disabled;
+      setFilter('');
+      allerTimeline(first);
+      await wait(100);
+      document.querySelector('#tl-rewind').click();
+      await wait(600);
+      document.querySelector('#btn-confirm-ok').click();
+      await wait(2000);
+      // Leave the timeline live for the following scenarios.
+      document.querySelector('#tl-live').click();
+      return { shown, buttonShown, nextType: next && next.type, skipped: historiqueScene.indexOf(next) - first, nextDisabled };
+    })()`);
+    ok(
+      '6d2. Timeline keeps each step content, filters on writes and undoes from a step',
+      rewindRes.shown.includes('const v = 1') && !rewindRes.shown.includes('const v = 2') &&
+      rewindRes.buttonShown && rewindRes.nextType === 'ecrit' && rewindRes.skipped >= 2 && rewindRes.nextDisabled &&
+      !fs.existsSync(path.join(projA, 'rewind_me.js')),
+      JSON.stringify({ rewindRes, exists: fs.existsSync(path.join(projA, 'rewind_me.js')) })
+    );
+
     // 6e. Exploration Radar fallback + Anti-stagnation search cursor + UI animations
     const radarRes = await cdp.evalJson(`(() => {
       if (typeof majRadarApercu !== 'function' || typeof synchroniserCurseursActifs !== 'function') {

@@ -249,6 +249,75 @@
     return Math.round(Math.max(p.min, Math.min(p.max, p.base + dist * 0.34)) * (vitesse === 2 ? 0.65 : 1));
   }
 
-  const api = { diffLignes, fenetre, surligner, echappe, choisirEntree, reperes, choisirFilm, opType, opText, diffIntraLigne, marquerPlagesHtml, enrichirOpsDiffIntra, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE };
+  // ---- Studio timeline and event model (pure: shared by Solo and Multi) ----
+  // Whether a read event carries file content worth an editor entry.
+  function peutPorterContenu(e) {
+    if (e.contenu !== undefined || Array.isArray(e.lignesHtml)) return true;
+    return e.ok !== false && !e.isDir && (e.outil === 'read_file' || e.outil === 'read_files') && !!e.chemin && e.chemin !== '.';
+  }
+  // The read-only editor entry for a read event, or null when it carries no content.
+  function entreeLecture(e) {
+    if (!peutPorterContenu(e)) return null;
+    const lh = Array.isArray(e.lignesHtml) ? e.lignesHtml : null;
+    return {
+      chemin: e.chemin, outil: e.outil || 'read_file',
+      avant: null, apres: e.contenu ?? null,
+      ops: null, lignesHtml: lh,
+      winDebut: lh ? 1 : 0, winFin: lh ? lh.length : 0,
+      totalLignes: e.totalLignes || null,
+      hasPrev: false, hasMore: !!(lh && e.totalLignes && lh.length < e.totalLignes),
+      existe: true, erreur: '', raison: '', changeId: 0, sessionId: e.sessionId || '',
+      debut: e.debut || 0, fin: e.fin || 0, plus: 0, moins: 0, etat: 'r'
+    };
+  }
+  // Approximate characters held by one timeline entry.
+  function poidsEntree(x) {
+    if (!x) return 0;
+    let n = 0;
+    if (typeof x.avant === 'string') n += x.avant.length;
+    if (typeof x.apres === 'string') n += x.apres.length;
+    if (Array.isArray(x.lignesHtml)) n += x.lignesHtml.length * 80;
+    if (Array.isArray(x.ops)) n += x.ops.length * 90;
+    return n;
+  }
+  // Keep step contents newest first within `budget`; older steps are marked lost, so a replay
+  // says so instead of showing the file as it is now.
+  function allegerFrise(pas, budget) {
+    let total = 0;
+    const reecrits = new Set();
+    for (let i = pas.length - 1; i >= 0; i--) {
+      const p = pas[i];
+      if (!p.entree) continue;
+      const chemin = p.chemin || p.entree.chemin;
+      const cle = (p.port || 0) + '|' + chemin;
+      const poids = poidsEntree(p.entree);
+      total += poids;
+      // Uncaptured content is read from disk on display, so it is only right until the next write.
+      const perime = !poids && reecrits.has(cle);
+      if (p.type === 'ecrit') reecrits.add(cle);
+      if (perime || (total > budget && i < pas.length - 1)) {
+        p.chemin = chemin;
+        p.entree = null;
+        p.perdu = true;
+      }
+    }
+  }
+  // Index of the next (sens 1) or previous (sens -1) step matching the filter ('', 'ecrit', 'erreur'), or -1.
+  function pasSuivant(liste, depuis, sens, filtre) {
+    for (let i = depuis + sens; i >= 0 && i < liste.length; i += sens) {
+      const p = liste[i];
+      if (!filtre || (filtre === 'ecrit' ? p.type === 'ecrit' : p.ok === false)) return i;
+    }
+    return -1;
+  }
+  // Ids of the active changes from `id` on, newest first. Empty when the list starts after `id`, or
+  // stops before `dernier` (the newest change seen live): undoing only part of the range would leave
+  // the project in a state that never existed.
+  function annulablesDepuis(changements, id, dernier = id) {
+    if (!id || !changements.some(c => c.id <= id) || !changements.some(c => c.id >= dernier)) return [];
+    return changements.filter(c => c.id >= id && !c.annule).map(c => c.id).sort((a, b) => b - a);
+  }
+
+  const api = { peutPorterContenu, entreeLecture, allegerFrise, pasSuivant, annulablesDepuis, diffLignes, fenetre, surligner, echappe, choisirEntree, reperes, choisirFilm, opType, opText, diffIntraLigne, marquerPlagesHtml, enrichirOpsDiffIntra, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE };
   if (typeof module !== 'undefined') module.exports = api; else racine.SceneLogique = api;
 })(this);

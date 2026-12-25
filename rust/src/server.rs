@@ -1148,9 +1148,9 @@ async fn handle_admin(
             let pre_render = query.get("pre").map(|s| s == "1").unwrap_or(false);
             let sess = query.get("session").map(|s| s.as_str()).unwrap_or("");
 
-            let (seq, raw_events) = {
+            let (seq, raw_events, lost) = {
                 let sc = state.tool_ctx.scene.lock().unwrap();
-                (sc.seq, sc.since(depuis, sess))
+                (sc.seq, sc.since(depuis, sess), sc.lost_since(depuis))
             };
             let events = if pre_render && !raw_events.is_empty() {
                 tokio::task::spawn_blocking(move || {
@@ -1175,6 +1175,9 @@ async fn handle_admin(
             let mut out = Map::new();
             out.insert("seq".into(), json!(seq));
             out.insert("evenements".into(), json!(events));
+            if lost > 0 {
+                out.insert("perdus".into(), json!(lost));
+            }
             out.insert("sessions".into(), json!(sessions));
             out.insert("apercu".into(), json!(apercu));
             out.insert("apercuErreur".into(), json!(""));

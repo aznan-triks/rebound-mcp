@@ -261,6 +261,14 @@ impl SceneLog {
         self.schedule_save();
     }
 
+    /// Events that left the ring buffer before a reader at `since_seq` could fetch them.
+    pub fn lost_since(&self, since_seq: u64) -> u64 {
+        match self.events.front().and_then(|e| e.get("seq")).and_then(|v| v.as_u64()) {
+            Some(oldest) if since_seq > 0 => oldest.saturating_sub(since_seq + 1),
+            _ => 0,
+        }
+    }
+
     pub fn since(&self, since_seq: u64, session_filter: &str) -> Vec<Value> {
         let mut out: Vec<Value> = self
             .events
@@ -1389,6 +1397,20 @@ pub fn list_project_files(root: &Path, budget: Duration) -> (Vec<PathBuf>, bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_since_counts_events_evicted_before_the_reader_caught_up() {
+        let mut log = SceneLog::default();
+        for _ in 0..(SCENE_MAX + 5) {
+            log.push(Map::new());
+        }
+        // Seqs 1..=5 were evicted; a reader that saw seq 2 missed 3, 4 and 5.
+        assert_eq!(log.lost_since(2), 3);
+        assert_eq!(log.lost_since(5), 0);
+        assert_eq!(log.lost_since(log.seq), 0);
+        // A first read is a fresh view, not a gap.
+        assert_eq!(log.lost_since(0), 0);
+    }
 
     #[test]
     fn diff_and_window_match_js_semantics() {

@@ -68,6 +68,46 @@ ok('preview: shallowest index.html chosen', choisirEntree(['docs/a.html', 'web/i
   ok('cursor duration: unchanged versus the former Solo/Multi formulas', identique);
 }
 
+// ---- Studio timeline and event model ----
+{
+  const M = require('./interface/scene-logique.js');
+  const lecture = { type: 'lu', chemin: 'a.js', outil: 'read_file', lignesHtml: ['x', 'y'], totalLignes: 9, sessionId: 's', debut: 1, fin: 2 };
+  const entree = M.entreeLecture(lecture);
+  ok('event model: a file read gives one read-only entry with its window',
+    !!entree && entree.etat === 'r' && entree.winDebut === 1 && entree.winFin === 2 && entree.hasMore === true && entree.sessionId === 's', JSON.stringify(entree));
+  ok('event model: directory and failed reads carry no file content',
+    M.peutPorterContenu(lecture) === true && M.peutPorterContenu({ chemin: 'src', outil: 'read_file', isDir: true }) === false && M.peutPorterContenu({ chemin: 'a', outil: 'read_file', ok: false }) === false && M.entreeLecture({ chemin: 'a', outil: 'search_files' }) === null);
+
+  const gros = n => ({ type: 'ecrit', chemin: 'f' + n, entree: { apres: 'x'.repeat(40) } });
+  const frise = [gros(1), gros(2), gros(3)];
+  M.allegerFrise(frise, 100);
+  ok('timeline: only the oldest steps beyond the budget lose their content, and are marked lost',
+    frise[0].entree === null && frise[0].perdu === true && !!frise[1].entree && !!frise[2].entree, JSON.stringify(frise));
+  const seul = [gros(1)];
+  M.allegerFrise(seul, 1);
+  ok('timeline: the newest step always keeps its content', !!seul[0].entree);
+
+  // A step captured without content would be refetched from disk: wrong once the path was written again.
+  const ecrit = (chemin, apres) => ({ type: 'ecrit', chemin, entree: { chemin, apres } });
+  const lue = chemin => ({ type: 'lu', chemin, entree: { chemin, apres: null } });
+  const sansContenu = [lue('a'), lue('b'), Object.assign(lue('c'), { port: 1 }), ecrit('a', 'v2'), Object.assign(ecrit('c', 'v2'), { port: 2 })];
+  M.allegerFrise(sansContenu, 1000);
+  ok('timeline: an uncaptured step is lost only when the same project wrote that path later',
+    sansContenu[0].perdu === true && !!sansContenu[1].entree && !!sansContenu[2].entree, JSON.stringify(sansContenu));
+
+  const pas = [{ type: 'lu' }, { type: 'ecrit' }, { type: 'cmd', ok: false }, { type: 'lu' }, { type: 'cmd', ok: true }];
+  ok('timeline filter: next and previous jump between matching steps',
+    M.pasSuivant(pas, 0, 1, 'ecrit') === 1 && M.pasSuivant(pas, 1, 1, 'ecrit') === -1 && M.pasSuivant(pas, 4, -1, 'erreur') === 2 && M.pasSuivant(pas, 0, 1, '') === 1 && M.pasSuivant(pas, -1, 1, 'erreur') === 2);
+
+  const chg = [{ id: 3 }, { id: 5 }, { id: 6, annule: true }, { id: 8 }];
+  ok('rewind: active changes from a step on, newest first',
+    JSON.stringify(M.annulablesDepuis(chg, 5)) === '[8,5]' && JSON.stringify(M.annulablesDepuis(chg, 9)) === '[]');
+  ok('rewind: refused while the change list lags behind the newest change seen live',
+    JSON.stringify(M.annulablesDepuis(chg, 5, 9)) === '[]' && JSON.stringify(M.annulablesDepuis(chg, 5, 8)) === '[8,5]');
+  ok('rewind: refused when the change list no longer reaches the step (partial undo would mislead)',
+    JSON.stringify(M.annulablesDepuis(chg, 2)) === '[]' && JSON.stringify(M.annulablesDepuis(chg, 0)) === '[]');
+}
+
 // ---- frontend JS syntax check (server & preview tests migrated to rust/tests/scene_server.rs) ----
 {
   const { spawnSync } = require('child_process');

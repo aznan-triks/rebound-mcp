@@ -3,6 +3,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.59.0] - 2026-12-25 — Studio: Faithful Replay, No Silent Gaps, Timeline Filter & Undo from Here
+
+### Fixed
+
+**Plain** :
+- **Replay shows each step as it was**: an older step no longer displays the current version of a file; when its content is no longer kept, the timeline says so.
+- **No silent gaps**: when more events happen than the server buffers, the Studio says how many were missed, and Studio Multi no longer drops all but the last 40 of a burst.
+
+### Added
+
+**Plain** :
+- **Timeline filter** for writes or errors, and **Undo from here** to revert every file change made since a step.
+
+**Technical** :
+- `interface/scene-logique.js`: one read-event model for Solo and Multi, byte-budgeted timeline snapshots, step filtering and rewind selection.
+- `rust/src/scene.rs`, `rust/src/server.rs`: `/api/scene` returns `perdus` when events left the buffer before being read.
+
 ## [3.58.4] - 2026-12-25 — DeepSeek & Qwen Thought-Bridge (Forgotten Call Recovery, Live Reasoning Probe, Speculative Prefetch, Drift Circuit-Breaker & Handoff Memory)
 
 ### Added
