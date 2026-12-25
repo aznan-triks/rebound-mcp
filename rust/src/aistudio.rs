@@ -3445,6 +3445,76 @@ pub(crate) fn should_background_attach_cdp_endpoint(ep_source: &str) -> bool {
     ep_source != "DevToolsActivePort"
 }
 
+/// Selects the next promptless CDP endpoint for a reconnecting persistent slot, strictly refusing
+/// prompted `DevToolsActivePort` endpoints so a closed HTTP browser can never silently switch over
+/// to Chrome/Brave's main profile and trigger "Allow remote debugging?" popups.
+pub(crate) fn select_reconnect_cdp_endpoint(
+    found: &[CdpEndpoint],
+    current_ep: &CdpEndpoint,
+    family_for_task: &str,
+    selected_browser: &str,
+    is_owned_by_other: impl Fn(&CdpEndpoint) -> bool,
+) -> Option<CdpEndpoint> {
+    let available: Vec<&CdpEndpoint> = found
+        .iter()
+        .filter(|e| should_background_attach_cdp_endpoint(&e.source) && !is_owned_by_other(e))
+        .collect();
+    available
+        .iter()
+        .find(|e| {
+            (current_ep.pid.filter(|&p| p > 0).is_some() && e.pid == current_ep.pid)
+                || (current_ep.port > 0 && e.port == current_ep.port)
+        })
+        .or_else(|| {
+            available.iter().find(|e| {
+                normalize_browser_family(&e.browser) == family_for_task
+                    || endpoint_matches_browser(e, selected_browser)
+            })
+        })
+        .copied()
+        .cloned()
+}
+
+pub(crate) fn is_cdp_session_dead_error(v: &Value) -> bool {
+    let msg = v
+        .pointer("/error/message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if msg.is_empty() {
+        return false;
+    }
+    msg.contains("session with given id not found")
+        || msg.contains("target closed")
+        || msg.contains("no target with given id")
+        || msg.contains("target with given id not found")
+        || msg.contains("inspected target navigated or closed")
+        || msg.contains("detached while handling command")
+}
+
+pub(crate) fn is_cdp_missing_context_error(v: &Value) -> bool {
+    let msg = v
+        .pointer("/error/message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if msg.is_empty() {
+        return false;
+    }
+    msg.contains("cannot find default execution context")
+        || msg.contains("execution context was destroyed")
+}
+
+fn cdp_default_title_for_kind(kind: CdpTargetKind) -> &'static str {
+    match kind {
+        CdpTargetKind::AiStudio => "Google AI Studio",
+        CdpTargetKind::GeminiWeb => "Gemini Web",
+        CdpTargetKind::ClaudeWeb => "Claude.ai",
+        CdpTargetKind::DeepSeekWeb => "DeepSeek",
+        CdpTargetKind::QwenWeb => "Qwen",
+    }
+}
+
 fn is_cdp_handshake_rejection(msg: &str) -> bool {
     let low = msg.to_ascii_lowercase();
     low.contains("websocket handshake rejected")
@@ -4168,6 +4238,23 @@ impl AiStudioManager {
         None
     }
 
+    fn active_cdp_ports(&self) -> HashSet<u16> {
+        let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ports = HashSet::new();
+        for slot in map.values() {
+            let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
+            if st.running || st.connected || st.phase == "connecting" || st.phase == "reconnecting" {
+                if slot.cdp_port > 0 {
+                    ports.insert(slot.cdp_port);
+                }
+                if st.cdp_port > 0 {
+                    ports.insert(st.cdp_port);
+                }
+            }
+        }
+        ports
+    }
+
     fn has_active_slot_for(&self, ep: &CdpEndpoint) -> bool {
         let ep_key = endpoint_identity_key(ep);
         let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
@@ -4754,7 +4841,8 @@ impl AiStudioManager {
                 if !should_watcher_run_discovery(all_wanted_active, has_backoff, tick_count) {
                     continue;
                 }
-                let endpoints = discover_cdp_endpoints(None).await;
+                let skip_ports = mgr.active_cdp_ports();
+                let endpoints = discover_cdp_endpoints_excluding(None, &skip_ports).await;
                 let now = Instant::now();
                 for ep in endpoints {
                     if !should_background_attach_cdp_endpoint(&ep.source) {
@@ -5330,23 +5418,13 @@ impl AiStudioManager {
                             st.running || st.connected || st.phase == "connecting" || st.phase == "reconnecting"
                         })
                     };
-                    let available: Vec<CdpEndpoint> = found
-                        .into_iter()
-                        .filter(|e| !owned_by_other(e))
-                        .collect();
-                    let next_opt = available
-                        .iter()
-                        .find(|e| {
-                            (current_ep.pid.filter(|&p| p > 0).is_some() && e.pid == current_ep.pid)
-                                || (current_ep.port > 0 && e.port == current_ep.port)
-                        })
-                        .or_else(|| {
-                            available.iter().find(|e| {
-                                normalize_browser_family(&e.browser) == family_for_task
-                                    || endpoint_matches_browser(e, &selected_browser)
-                            })
-                        })
-                        .cloned();
+                    let next_opt = select_reconnect_cdp_endpoint(
+                        &found,
+                        &current_ep,
+                        &family_for_task,
+                        &selected_browser,
+                        owned_by_other,
+                    );
                     if let Some(next_ep) = next_opt {
                         found_next = next_ep;
                         break;
@@ -5760,12 +5838,18 @@ async fn run_cdp_bridge_loop(
     let mut swarm_cleanup_sessions: Vec<(String, String)> = Vec::new(); // (mcp_url, mcp_sid)
 
     // Unthrottled host-driven tick keeps background AI Studio & Gemini Web tabs responsive
-    // even when Chromium clamps page setTimeout/setInterval to 1s-60s in inactive tabs.
+    // even when Chromium clamps page setTimeout/setInterval to 1s-60s in inactive tabs, and
+    // periodically rescans `Target.getTargets` on the ALREADY-OPEN WebSocket (zero new handshakes,
+    // zero approval modals) so tabs from newly opened Chrome profiles or lazy-restored sessions
+    // attach reliably even if `Target.targetCreated` was missed or initial attach raced.
     let mut bg_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_millis(1200),
         Duration::from_millis(1200),
     );
     bg_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut bg_tick_count: u64 = 0;
+    let mut pending_rescan_id: Option<u64> = None;
+    let mut pending_rescan_sent_at: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -5774,8 +5858,30 @@ async fn run_cdp_bridge_loop(
                 break;
             }
             _ = bg_tick.tick() => {
+                bg_tick_count = bg_tick_count.wrapping_add(1);
                 // Prune any timed-out / abandoned shared CDP proxy requests
                 pending_raw_cmds.retain(|_, entry| !entry.reply.is_closed());
+                if pending_rescan_id.is_some()
+                    && pending_rescan_sent_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(12))
+                        .unwrap_or(true)
+                {
+                    pending_rescan_id = None;
+                    pending_rescan_sent_at = None;
+                }
+                if bg_tick_count % 4 == 0 && pending_rescan_id.is_none() {
+                    let rid = next_id();
+                    pending_rescan_id = Some(rid);
+                    pending_rescan_sent_at = Some(Instant::now());
+                    let rescan_cmd = json!({
+                        "id": rid,
+                        "method": "Target.getTargets",
+                        "params": {}
+                    });
+                    if ws_tx.send_text(&rescan_cmd.to_string()).await.is_err() {
+                        break;
+                    }
+                }
                 if !attached_sessions.is_empty() {
                     let sids: Vec<String> = attached_sessions.keys().cloned().collect();
                     let mut closed = false;
@@ -5979,8 +6085,96 @@ async fn run_cdp_bridge_loop(
                     Ok(WsEvent::Text(raw)) => {
                         let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue; };
 
-                        // Handle async replies for Target.createTarget & Target.attachToTarget
+                        // Handle async replies for Target.getTargets rescans, Target.createTarget & Target.attachToTarget
                         if let Some(resp_id) = v.get("id").and_then(|x| x.as_u64()) {
+                            if pending_rescan_id == Some(resp_id) {
+                                pending_rescan_id = None;
+                                pending_rescan_sent_at = None;
+                                if let Some(infos) = v.pointer("/result/targetInfos").and_then(|x| x.as_array()) {
+                                    let mut live_page_tids: HashSet<String> = HashSet::new();
+                                    let mut meta_changed = false;
+                                    for info in infos {
+                                        if info["type"].as_str() != Some("page") {
+                                            continue;
+                                        }
+                                        let tid = info["targetId"].as_str().unwrap_or("").to_string();
+                                        if tid.is_empty() {
+                                            continue;
+                                        }
+                                        live_page_tids.insert(tid.clone());
+                                        let url = info["url"].as_str().unwrap_or("").to_string();
+                                        let Some(kind) = classify_cdp_target_url(&url) else {
+                                            continue;
+                                        };
+                                        let title = info["title"]
+                                            .as_str()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or_else(|| cdp_default_title_for_kind(kind))
+                                            .to_string();
+                                        if !attached_targets.contains(&tid) {
+                                            attached_targets.insert(tid.clone());
+                                            let aid = next_id();
+                                            pending_attaches.insert(aid, (tid.clone(), title, url, kind));
+                                            let _ = ws_tx
+                                                .send_text(&json!({
+                                                    "id": aid,
+                                                    "method": "Target.attachToTarget",
+                                                    "params": { "targetId": tid, "flatten": true }
+                                                }).to_string())
+                                                .await;
+                                        } else if let Some((sid, _)) = attached_sessions.iter().find(|(_, t)| **t == tid) {
+                                            let sid_owned = sid.clone();
+                                            let changed = attached_tab_meta
+                                                .get(&sid_owned)
+                                                .map(|m| m.title != title || m.url != url)
+                                                .unwrap_or(true);
+                                            if changed {
+                                                attached_tab_meta.insert(
+                                                    sid_owned.clone(),
+                                                    AttachedTabInfo {
+                                                        title,
+                                                        url,
+                                                        browser: ep.browser.clone(),
+                                                    },
+                                                );
+                                                meta_changed = true;
+                                            }
+                                            if session_kinds.get(&sid_owned).copied() != Some(kind) {
+                                                session_kinds.insert(sid_owned.clone(), kind);
+                                                session_verified.insert(sid_owned.clone(), false);
+                                                session_last_reinject.insert(sid_owned.clone(), Instant::now());
+                                                let target_script = match kind {
+                                                    CdpTargetKind::AiStudio => &script,
+                                                    CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
+                                                    CdpTargetKind::DeepSeekWeb | CdpTargetKind::QwenWeb => &chat_agent_script,
+                                                };
+                                                let bind_cmd = json!({ "id": next_id(), "sessionId": sid_owned, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } });
+                                                let doc_cmd = json!({ "id": next_id(), "sessionId": sid_owned, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": target_script } });
+                                                let re_id = next_id();
+                                                let eval_cmd = json!({ "id": re_id, "sessionId": sid_owned, "method": "Runtime.evaluate", "params": { "expression": target_script, "silent": false } });
+                                                pending_inject_evals.insert(re_id, (sid_owned, kind));
+                                                let _ = ws_tx.send_text(&bind_cmd.to_string()).await;
+                                                let _ = ws_tx.send_text(&doc_cmd.to_string()).await;
+                                                let _ = ws_tx.send_text(&eval_cmd.to_string()).await;
+                                            }
+                                        }
+                                    }
+                                    // Drop orphaned targetIds that vanished without Target.detachedFromTarget
+                                    let session_tids: HashSet<String> = attached_sessions.values().cloned().collect();
+                                    let pending_tids: HashSet<String> =
+                                        pending_attaches.values().map(|(t, _, _, _)| t.clone()).collect();
+                                    attached_targets.retain(|tid| {
+                                        live_page_tids.contains(tid)
+                                            || session_tids.contains(tid)
+                                            || pending_tids.contains(tid)
+                                    });
+                                    if meta_changed {
+                                        status.lock().unwrap_or_else(|e| e.into_inner()).attached_tab_list =
+                                            attached_tab_meta.values().cloned().collect();
+                                    }
+                                }
+                                continue;
+                            }
                             if let Some(pc) = pending_creates.remove(&resp_id) {
                                 let tid = v["result"]["targetId"].as_str().unwrap_or("").to_string();
                                 if tid.is_empty() {
@@ -6249,28 +6443,53 @@ async fn run_cdp_bridge_loop(
                             } else if let Some((inj_sid, inj_kind)) = pending_inject_evals.remove(&resp_id) {
                                 let has_err = v.get("error").is_some() || v.pointer("/result/exceptionDetails").is_some();
                                 if has_err {
-                                    crate::debug_log::warn(
-                                        "aistudio.verify",
-                                        format!("[{}] initial script injection failed on {inj_sid}: {}", ep.browser, v),
-                                    );
-                                    session_verified.insert(inj_sid.clone(), false);
-                                    let can_retry = session_last_reinject
-                                        .get(&inj_sid)
-                                        .map(|t| t.elapsed() >= Duration::from_secs(3))
-                                        .unwrap_or(true);
-                                    if can_retry && attached_sessions.contains_key(&inj_sid) {
-                                        session_last_reinject.insert(inj_sid.clone(), Instant::now());
-                                        let target_script = match inj_kind {
-                                            CdpTargetKind::AiStudio => &script,
-                                            CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
-                                            CdpTargetKind::DeepSeekWeb | CdpTargetKind::QwenWeb => &chat_agent_script,
-                                        };
-                                        let bind_cmd = json!({ "id": next_id(), "sessionId": inj_sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } });
-                                        let re_id = next_id();
-                                        let eval_cmd = json!({ "id": re_id, "sessionId": inj_sid, "method": "Runtime.evaluate", "params": { "expression": target_script, "silent": false } });
-                                        pending_inject_evals.insert(re_id, (inj_sid, inj_kind));
-                                        let _ = ws_tx.send_text(&bind_cmd.to_string()).await;
-                                        let _ = ws_tx.send_text(&eval_cmd.to_string()).await;
+                                    if is_cdp_session_dead_error(&v) {
+                                        if let Some(tid) = attached_sessions.remove(&inj_sid) {
+                                            attached_tab_meta.remove(&inj_sid);
+                                            attached_targets.remove(&tid);
+                                            swarm_target_ids.remove(&tid);
+                                            session_kinds.remove(&inj_sid);
+                                            session_verified.remove(&inj_sid);
+                                            session_last_reinject.remove(&inj_sid);
+                                            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+                                            st.attached_tabs = attached_sessions.len();
+                                            st.verified_tabs = session_verified.values().filter(|&&ok| ok).count();
+                                            st.attached_tab_list = attached_tab_meta.values().cloned().collect();
+                                            st.swarm_workers.retain(|w| w.target_id != tid);
+                                        }
+                                    } else if is_cdp_missing_context_error(&v) {
+                                        // Newly opened/restored profile tabs often lack a default execution context
+                                        // until navigation finishes; defer cleanly to Runtime.executionContextCreated
+                                        // or the next verify tick instead of spamming 0ms retries.
+                                        crate::debug_log::info(
+                                            "aistudio.verify",
+                                            format!("[{}] waiting for default execution context on {inj_sid}", ep.browser),
+                                        );
+                                        session_verified.insert(inj_sid, false);
+                                    } else {
+                                        crate::debug_log::warn(
+                                            "aistudio.verify",
+                                            format!("[{}] initial script injection failed on {inj_sid}: {}", ep.browser, v),
+                                        );
+                                        session_verified.insert(inj_sid.clone(), false);
+                                        let can_retry = session_last_reinject
+                                            .get(&inj_sid)
+                                            .map(|t| t.elapsed() >= Duration::from_secs(3))
+                                            .unwrap_or(true);
+                                        if can_retry && attached_sessions.contains_key(&inj_sid) {
+                                            session_last_reinject.insert(inj_sid.clone(), Instant::now());
+                                            let target_script = match inj_kind {
+                                                CdpTargetKind::AiStudio => &script,
+                                                CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
+                                                CdpTargetKind::DeepSeekWeb | CdpTargetKind::QwenWeb => &chat_agent_script,
+                                            };
+                                            let bind_cmd = json!({ "id": next_id(), "sessionId": inj_sid, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } });
+                                            let re_id = next_id();
+                                            let eval_cmd = json!({ "id": re_id, "sessionId": inj_sid, "method": "Runtime.evaluate", "params": { "expression": target_script, "silent": false } });
+                                            pending_inject_evals.insert(re_id, (inj_sid, inj_kind));
+                                            let _ = ws_tx.send_text(&bind_cmd.to_string()).await;
+                                            let _ = ws_tx.send_text(&eval_cmd.to_string()).await;
+                                        }
                                     }
                                 } else {
                                     session_verified.insert(inj_sid, true);
@@ -6278,6 +6497,30 @@ async fn run_cdp_bridge_loop(
                                 let v_count = session_verified.values().filter(|&&ok| ok).count();
                                 status.lock().unwrap_or_else(|e| e.into_inner()).verified_tabs = v_count;
                             } else if let Some(tick_sid) = pending_verify_ticks.remove(&resp_id) {
+                                if is_cdp_session_dead_error(&v) {
+                                    if let Some(tid) = attached_sessions.remove(&tick_sid) {
+                                        attached_tab_meta.remove(&tick_sid);
+                                        attached_targets.remove(&tid);
+                                        swarm_target_ids.remove(&tid);
+                                        session_kinds.remove(&tick_sid);
+                                        session_verified.remove(&tick_sid);
+                                        session_last_reinject.remove(&tick_sid);
+                                        let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+                                        st.attached_tabs = attached_sessions.len();
+                                        st.verified_tabs = session_verified.values().filter(|&&ok| ok).count();
+                                        st.attached_tab_list = attached_tab_meta.values().cloned().collect();
+                                        st.swarm_workers.retain(|w| w.target_id != tid);
+                                    }
+                                    continue;
+                                }
+                                if is_cdp_missing_context_error(&v) {
+                                    let prev = session_verified.insert(tick_sid.clone(), false);
+                                    if prev != Some(false) {
+                                        let v_count = session_verified.values().filter(|&&ok| ok).count();
+                                        status.lock().unwrap_or_else(|e| e.into_inner()).verified_tabs = v_count;
+                                    }
+                                    continue;
+                                }
                                 let verified_ok = v.get("error").is_none()
                                     && v.pointer("/result/exceptionDetails").is_none()
                                     && v.pointer("/result/result/value").and_then(|x| x.as_bool()) == Some(true);
@@ -6376,13 +6619,14 @@ async fn run_cdp_bridge_loop(
                                             .await;
                                     } else if !tid.is_empty() && method == "Target.targetInfoChanged" {
                                         if let Some((sid, _)) = attached_sessions.iter().find(|(_, t)| **t == tid) {
+                                            let sid_owned = sid.clone();
                                             let changed = attached_tab_meta
-                                                .get(sid)
+                                                .get(&sid_owned)
                                                 .map(|m| m.title != title || m.url != url)
                                                 .unwrap_or(true);
                                             if changed {
                                                 attached_tab_meta.insert(
-                                                    sid.clone(),
+                                                    sid_owned.clone(),
                                                     AttachedTabInfo {
                                                         title,
                                                         url,
@@ -6392,8 +6636,89 @@ async fn run_cdp_bridge_loop(
                                                 status.lock().unwrap_or_else(|e| e.into_inner()).attached_tab_list =
                                                     attached_tab_meta.values().cloned().collect();
                                             }
+                                            if session_kinds.get(&sid_owned).copied() != Some(kind) {
+                                                session_kinds.insert(sid_owned.clone(), kind);
+                                                session_verified.insert(sid_owned.clone(), false);
+                                                session_last_reinject.insert(sid_owned.clone(), Instant::now());
+                                                let target_script = match kind {
+                                                    CdpTargetKind::AiStudio => &script,
+                                                    CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
+                                                    CdpTargetKind::DeepSeekWeb | CdpTargetKind::QwenWeb => &chat_agent_script,
+                                                };
+                                                let bind_cmd = json!({ "id": next_id(), "sessionId": sid_owned, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } });
+                                                let doc_cmd = json!({ "id": next_id(), "sessionId": sid_owned, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": target_script } });
+                                                let re_id = next_id();
+                                                let eval_cmd = json!({ "id": re_id, "sessionId": sid_owned, "method": "Runtime.evaluate", "params": { "expression": target_script, "silent": false } });
+                                                pending_inject_evals.insert(re_id, (sid_owned, kind));
+                                                let _ = ws_tx.send_text(&bind_cmd.to_string()).await;
+                                                let _ = ws_tx.send_text(&doc_cmd.to_string()).await;
+                                                let _ = ws_tx.send_text(&eval_cmd.to_string()).await;
+                                            }
                                         }
                                     }
+                                }
+                            }
+                            continue;
+                        }
+                        if method == "Runtime.executionContextCreated" {
+                            let ev_sid = v.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
+                            let is_default = v
+                                .pointer("/params/context/auxData/isDefault")
+                                .and_then(|b| b.as_bool())
+                                .unwrap_or(false);
+                            if is_default
+                                && !ev_sid.is_empty()
+                                && attached_sessions.contains_key(ev_sid)
+                                && session_verified.get(ev_sid).copied() != Some(true)
+                            {
+                                let can_retry = session_last_reinject
+                                    .get(ev_sid)
+                                    .map(|t| t.elapsed() >= Duration::from_millis(1500))
+                                    .unwrap_or(true);
+                                if can_retry {
+                                    if let Some(&kind) = session_kinds.get(ev_sid) {
+                                        let sid_owned = ev_sid.to_string();
+                                        session_last_reinject.insert(sid_owned.clone(), Instant::now());
+                                        let target_script = match kind {
+                                            CdpTargetKind::AiStudio => &script,
+                                            CdpTargetKind::GeminiWeb | CdpTargetKind::ClaudeWeb => &gemini_script,
+                                            CdpTargetKind::DeepSeekWeb | CdpTargetKind::QwenWeb => &chat_agent_script,
+                                        };
+                                        let bind_cmd = json!({ "id": next_id(), "sessionId": sid_owned, "method": "Runtime.addBinding", "params": { "name": "__reboundCdpCall" } });
+                                        let doc_cmd = json!({ "id": next_id(), "sessionId": sid_owned, "method": "Page.addScriptToEvaluateOnNewDocument", "params": { "source": target_script } });
+                                        let re_id = next_id();
+                                        let eval_cmd = json!({ "id": re_id, "sessionId": sid_owned, "method": "Runtime.evaluate", "params": { "expression": target_script, "silent": false } });
+                                        pending_inject_evals.insert(re_id, (sid_owned, kind));
+                                        let _ = ws_tx.send_text(&bind_cmd.to_string()).await;
+                                        let _ = ws_tx.send_text(&doc_cmd.to_string()).await;
+                                        let _ = ws_tx.send_text(&eval_cmd.to_string()).await;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if method == "Target.targetDestroyed" {
+                            if let Some(tid) = v["params"]["targetId"].as_str().filter(|s| !s.is_empty()) {
+                                attached_targets.remove(tid);
+                                swarm_target_ids.remove(tid);
+                                let dead_sids: Vec<String> = attached_sessions
+                                    .iter()
+                                    .filter(|(_, t)| t.as_str() == tid)
+                                    .map(|(s, _)| s.clone())
+                                    .collect();
+                                if !dead_sids.is_empty() {
+                                    for sid in dead_sids {
+                                        attached_sessions.remove(&sid);
+                                        attached_tab_meta.remove(&sid);
+                                        session_kinds.remove(&sid);
+                                        session_verified.remove(&sid);
+                                        session_last_reinject.remove(&sid);
+                                    }
+                                    let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.attached_tabs = attached_sessions.len();
+                                    st.verified_tabs = session_verified.values().filter(|&&ok| ok).count();
+                                    st.attached_tab_list = attached_tab_meta.values().cloned().collect();
+                                    st.swarm_workers.retain(|w| w.target_id != tid);
                                 }
                             }
                             continue;
