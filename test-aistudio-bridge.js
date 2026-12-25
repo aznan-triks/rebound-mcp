@@ -6494,6 +6494,156 @@ function freePort() {
           acSrc94.includes('evaluateStuckLiveWatchdog('),
         JSON.stringify({ wdGenStart, wdGenStillWithStop, wdGenUnstuck, wdPendingUnstuck, wdActedUnstuck })
       );
+
+      // #105: v3.58.4 DeepSeek & Qwen Thought-Bridge (forgotten call recovery, live reasoning probe, speculative read-only prefetch, live drift circuit-breaker, /handoff reasoning memory)
+      const P105 = require(path.join(__dirname, 'extensions', 'aistudio-bridge', 'protocol.js'));
+      const CA105 = require(path.join(__dirname, 'extensions', 'aistudio-bridge', 'chat-agent.js'));
+      const readCallThought = [
+        'First idea:',
+        '<rebound_call>```json\n{"project":"app","tool":"read_file","arguments":{"path":"old.js"}}\n```</rebound_call>',
+        'Actually let us inspect the real file:',
+        '<rebound_call>```json\n{"project":"app","tool":"batch_read","arguments":{"calls":[{"tool":"read_file","arguments":{"path":"rust/src/aistudio.rs"}}]}}\n```</rebound_call>',
+      ].join('\n');
+      const recRead = CA105.recoverCallsFromThought('I will check the file now.', readCallThought, P105);
+      const recWrite = CA105.recoverCallsFromThought(
+        'Applying the patch now.',
+        'Draft:\n<rebound_call>```json\n{"project":"app","tool":"edit_file","arguments":{"path":"a.js","old_text":"x","new_text":"y"}}\n```</rebound_call>',
+        P105
+      );
+      const recReplyWins = CA105.recoverCallsFromThought(
+        '<rebound_call>```json\n{"project":"app","tool":"git_status","arguments":{}}\n```</rebound_call>',
+        readCallThought,
+        P105
+      );
+      const recDoneSkipped = CA105.recoverCallsFromThought('All done.\n[REBOUND_DONE]', readCallThought, P105);
+
+      const liveThoughtInfo = CA105.summarizeLiveThoughtActivity('Thinking... let us run read_file on rust/src/mcp_hub.rs to inspect session recovery.');
+      const wdThoughtStart = AC95.evaluateStuckLiveWatchdog(
+        { mode: 'generating', isGenerating: true, hasStopButton: false, turnCount: 1, userCount: 1, lastTurnLen: 0, lastTurnHash: '', thoughtLen: 40, thoughtHash: 't1' },
+        { mode: '', lastDomSig: '', sinceMs: 0 },
+        { nowMs: 1000, noStopStaleMs: 25000 }
+      );
+      const wdThoughtProgress = AC95.evaluateStuckLiveWatchdog(
+        { mode: 'generating', isGenerating: true, hasStopButton: false, turnCount: 1, userCount: 1, lastTurnLen: 0, lastTurnHash: '', thoughtLen: 95, thoughtHash: 't2' },
+        wdThoughtStart.tracker,
+        { nowMs: 24000, noStopStaleMs: 25000 }
+      );
+      const wdThoughtStillFresh = AC95.evaluateStuckLiveWatchdog(
+        { mode: 'generating', isGenerating: true, hasStopButton: false, turnCount: 1, userCount: 1, lastTurnLen: 0, lastTurnHash: '', thoughtLen: 95, thoughtHash: 't2' },
+        wdThoughtProgress.tracker,
+        { nowMs: 35000, noStopStaleMs: 25000 }
+      );
+
+      const specCandidates = CA105.extractSpeculativeReadCalls(
+        '<rebound_call>```json\n{"project":"app","tool":"read_file","arguments":{"path":"src/main.rs"}}\n```</rebound_call>\n' +
+        '<rebound_call>```json\n{"project":"app","tool":"write_file","arguments":{"path":"x.txt","content":"no"}}\n```</rebound_call>\n' +
+        '<rebound_call>```json\n{"project":"app","tool":"code_intel","arguments":{"action":"restart"}}\n```</rebound_call>',
+        P105
+      );
+      const prefCache = CA105.createSpeculativePrefetchCache({ ttlMs: 60000 });
+      prefCache.markPending(specCandidates[0], 1000);
+      const hadPending = prefCache.hasOrPending(specCandidates[0], 1200);
+      prefCache.store(specCandidates[0], { ok: true, tool: 'read_file', text: 'fn main() {}', ms: 4 }, [], 1500);
+      const prefHit = prefCache.consume(specCandidates[0], 2000);
+      const prefMissAfterConsume = prefCache.consume(specCandidates[0], 2100);
+      prefCache.store(specCandidates[0], { ok: true, tool: 'read_file', text: 'fn main() {}', ms: 4 }, [], 2200);
+      const prefInv = prefCache.invalidateForWrite({ project: 'app', tool: 'edit_file', arguments: { path: 'src/main.rs' } });
+
+      const driftHalluc = CA105.detectThoughtDrift(
+        'Let me call it <rebound_call>{"project":"app","tool":"git_status","arguments":{}}</rebound_call>\n<rebound_results>ok</rebound_results> now I can continue.',
+        { threadArmed: true, connectedProjects: 1, primaryProject: 'app' }
+      );
+      const driftAmnesia = CA105.detectThoughtDrift(
+        'The user asked me to edit Cargo.toml. However, I do not have access to local files on the user disk, so I should ask them to paste it.',
+        { threadArmed: true, connectedProjects: 1, primaryProject: 'app' }
+      );
+      const driftNormal = CA105.detectThoughtDrift(
+        'Let me check rust/src/aistudio.rs via rebound-mcp to verify the exact struct fields before replying.',
+        { threadArmed: true, connectedProjects: 1, primaryProject: 'app' }
+      );
+      const driftUnarmed = CA105.detectThoughtDrift(
+        'I do not have access to local files on the user disk, so I should ask them to paste it.',
+        { threadArmed: false, connectedProjects: 1, primaryProject: 'app' }
+      );
+
+      const memNote = CA105.extractThoughtMemoryForHandoff(
+        'First I thought the bug was in CSS, but ruled out CSS because the SSE stream actually drops. Instead we should check rust/src/aistudio.rs for tx.is_closed().'
+      );
+      const handoffWithMem = CA105.buildHandoffPrompt({
+        projects: [{ name: 'app' }],
+        thoughtMemory: memNote,
+      });
+
+      const mkThoughtNode = txt => ({
+        textContent: txt,
+        closest: () => null,
+        cloneNode: () => ({
+          textContent: txt,
+          querySelectorAll: () => [],
+        }),
+      });
+      const dsThoughtNode = mkThoughtNode('Let me call <rebound_call>{"project":"app","tool":"git_status","arguments":{}}</rebound_call>');
+      const dsMsgBox = {
+        querySelectorAll: sel => (String(sel).includes('ds-think-content') ? [dsThoughtNode] : []),
+      };
+      const dsTurnEl = {
+        querySelectorAll: () => [],
+        closest: sel => (String(sel).includes('ds-message') ? dsMsgBox : null),
+        previousElementSibling: null,
+      };
+      const dsThoughtDoc = {
+        querySelectorAll: sel => (String(sel).includes('ds-think-content') ? [dsThoughtNode] : []),
+      };
+      const qwThoughtNode = mkThoughtNode('Qwen thought inspecting rust/src/mcp_hub.rs');
+      const qwTurnEl = {
+        querySelectorAll: sel => (String(sel).includes('think-content') ? [qwThoughtNode] : []),
+        closest: () => null,
+        previousElementSibling: null,
+      };
+      const dsExtractedThought = ds98.extractThoughtText(dsTurnEl, dsThoughtDoc);
+      const qwExtractedThought = qw98.extractThoughtText(qwTurnEl, null);
+
+      ok(
+        'v3.58.4 DeepSeek/Qwen Thought-Bridge recovers forgotten calls safely (read-only auto, write approval), tracks live thought activity, prefetches read-only calls, detects drift & keeps /handoff memory',
+        AC95.compareSemver(man97.version, '3.58.4') >= 0 &&
+          AC95.compareSemver(AC95.AUTOCONTINUE_VERSION, '3.58.4') >= 0 &&
+          recRead.recovered === true &&
+          recRead.allReadOnly === true &&
+          recRead.requiresApproval === false &&
+          recRead.calls.length === 1 &&
+          recRead.calls[0].tool === 'batch_read' &&
+          recWrite.recovered === true &&
+          recWrite.allReadOnly === false &&
+          recWrite.requiresApproval === true &&
+          recReplyWins.recovered === false &&
+          recDoneSkipped.recovered === false &&
+          liveThoughtInfo.active === true &&
+          liveThoughtInfo.mentionedTool === 'read_file' &&
+          liveThoughtInfo.mentionedPath === 'rust/src/mcp_hub.rs' &&
+          liveThoughtInfo.summary.includes('mcp_hub.rs') &&
+          wdThoughtProgress.action === 'keep' &&
+          wdThoughtStillFresh.action === 'keep' &&
+          specCandidates.length === 1 &&
+          specCandidates[0].tool === 'read_file' &&
+          hadPending === true &&
+          Boolean(prefHit && prefHit.result && prefHit.result.prefetched === true) &&
+          prefMissAfterConsume === null &&
+          prefInv === 1 &&
+          driftHalluc.drifted === true &&
+          driftHalluc.kind === 'hallucinated_results' &&
+          driftAmnesia.drifted === true &&
+          driftAmnesia.kind === 'tool_amnesia' &&
+          driftNormal.drifted === false &&
+          driftUnarmed.drifted === false &&
+          memNote.includes('ruled out CSS') &&
+          handoffWithMem.includes('Recent reasoning notes') &&
+          dsExtractedThought.includes('<rebound_call>') &&
+          qwExtractedThought.includes('mcp_hub.rs') &&
+          acSrc94.includes('recoverCallsFromThought(') &&
+          acSrc94.includes('maybeSpeculativePrefetchFromThought(') &&
+          acSrc94.includes('maybeInterruptThoughtDrift('),
+        JSON.stringify({ recRead, recWrite, liveThoughtInfo, specCandidates, driftHalluc, driftAmnesia, memNote })
+      );
     }
   }
 

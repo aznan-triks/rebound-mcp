@@ -59,6 +59,407 @@
     'move_path',
   ]);
 
+  const STRICT_READ_ONLY_TOOLS = new Set([
+    'read_file',
+    'read_files',
+    'batch_read',
+    'list_directory',
+    'find_files',
+    'search_files',
+    'get_file_info',
+    'git_status',
+    'git_diff',
+    'list_changes',
+    'get_recent_calls',
+    'list_skills',
+    'list_tasks',
+    'get_current_project',
+    'rebound_help',
+    'code_intel',
+  ]);
+
+  function isStrictReadOnlyCall(call, protocol) {
+    if (!call || !call.valid) return false;
+    const tool = String(call.tool || '').trim();
+    if (!tool) return false;
+    if (protocol && typeof protocol.isWriteTool === 'function' && protocol.isWriteTool(tool)) {
+      return false;
+    }
+    if (!STRICT_READ_ONLY_TOOLS.has(tool)) return false;
+    const args = (call.arguments && typeof call.arguments === 'object') ? call.arguments : {};
+    if (tool === 'code_intel') {
+      const act = String(args.action || '').trim().toLowerCase();
+      if (act === 'restart') return false;
+    }
+    if (tool === 'batch_read') {
+      if (!Array.isArray(args.calls) || !args.calls.length) return false;
+      for (const sub of args.calls) {
+        const subTool = String((sub && sub.tool) || '').trim();
+        if (!subTool || subTool === 'batch_read') return false;
+        if (protocol && typeof protocol.isWriteTool === 'function' && protocol.isWriteTool(subTool)) {
+          return false;
+        }
+        if (!STRICT_READ_ONLY_TOOLS.has(subTool)) return false;
+        if (subTool === 'code_intel') {
+          const subAct = String((sub && sub.arguments && sub.arguments.action) || '').trim().toLowerCase();
+          if (subAct === 'restart') return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  function speculativeCallKey(call) {
+    if (!call || !call.tool) return '';
+    const proj = String(call.project || '').trim().toLowerCase();
+    const tool = String(call.tool || '').trim();
+    let argsStr = '{}';
+    try { argsStr = JSON.stringify(call.arguments || {}); } catch { argsStr = '{}'; }
+    return `${proj}|${tool}|${argsStr}`;
+  }
+
+  function extractLastReboundCallBlock(rawText) {
+    const text = String(rawText || '');
+    if (!text || !text.includes('<rebound_call')) return '';
+    const sanitized = text
+      .replace(/<rebound_results\b[^>]*>[\s\S]*?<\/rebound_results>/gi, '')
+      .replace(/<!-- REBOUND_MCP_START -->[\s\S]*?<!-- REBOUND_MCP_END -->/g, '');
+    const re = /<rebound_call\b[^>]*>([\s\S]*?)<\/rebound_call>/gi;
+    let m;
+    let last = '';
+    while ((m = re.exec(sanitized)) !== null) {
+      const inner = String(m[1] || '').trim();
+      if (!inner) continue;
+      if (inner.includes('"<tool_name>"') || inner.includes('"<project_name>"')) continue;
+      last = m[0];
+    }
+    return last;
+  }
+
+  /**
+   * Thought-Bridge #1: Recover a forgotten <rebound_call> drafted inside the model's visible
+   * reasoning trace (e.g. DeepSeek DeepThink / Qwen Think) when the final reply contains none.
+   * Guardrails:
+   * - Final reply always wins (never recovers if reply already has tool calls or terminal DONE/ASK).
+   * - Only recovers the LAST drafted <rebound_call> block (avoids earlier brainstormed drafts).
+   * - Pure read-only calls can auto-run; ANY write/side-effect call ALWAYS requires explicit approval.
+   */
+  function recoverCallsFromThought(replyText, thoughtText, protocol) {
+    if (!protocol || typeof protocol.extractToolCalls !== 'function') {
+      return { recovered: false, calls: [], allReadOnly: false, requiresApproval: false, source: '', reason: 'no_protocol' };
+    }
+    const reply = String(replyText || '').trim();
+    const thought = String(thoughtText || '').trim();
+    if (!thought || !thought.includes('<rebound_call')) {
+      return { recovered: false, calls: [], allReadOnly: false, requiresApproval: false, source: '', reason: 'no_thought_calls' };
+    }
+    if (reply) {
+      const replyCalls = protocol.extractToolCalls(reply);
+      if (replyCalls.length > 0) {
+        return { recovered: false, calls: [], allReadOnly: false, requiresApproval: false, source: '', reason: 'reply_has_calls' };
+      }
+      if (/(?:^|\n)\s*\[REBOUND_(?:DONE|ASK)\]\s*$/i.test(reply)) {
+        return { recovered: false, calls: [], allReadOnly: false, requiresApproval: false, source: '', reason: 'terminal_reply' };
+      }
+    }
+    const lastBlock = extractLastReboundCallBlock(thought);
+    if (!lastBlock) {
+      return { recovered: false, calls: [], allReadOnly: false, requiresApproval: false, source: '', reason: 'no_thought_calls' };
+    }
+    const parsed = protocol.extractToolCalls(lastBlock).filter(c => c && c.valid);
+    if (!parsed.length) {
+      return { recovered: false, calls: [], allReadOnly: false, requiresApproval: false, source: '', reason: 'no_valid_thought_calls' };
+    }
+    const calls = parsed.map(c => Object.assign({}, c, { fromThought: true }));
+    const allReadOnly = calls.every(c => isStrictReadOnlyCall(c, protocol));
+    return {
+      recovered: true,
+      calls,
+      allReadOnly,
+      requiresApproval: !allReadOnly,
+      source: 'thought_recovery',
+      reason: allReadOnly ? 'recovered_readonly_thought_call' : 'thought_write_requires_approval',
+    };
+  }
+
+  /**
+   * Thought-Bridge #2: Live reasoning probe — summarizes what the model is currently inspecting
+   * in its visible thought trace so the Live watchdog stays accurate and the vignette shows real progress.
+   */
+  function summarizeLiveThoughtActivity(thoughtText) {
+    const raw = String(thoughtText || '').trim();
+    if (!raw) {
+      return { active: false, len: 0, hash: '', summary: '', mentionedTool: '', mentionedPath: '' };
+    }
+    const tail = raw.slice(-700);
+    const hash = fnv1aHex(tail);
+
+    const toolRe = /\b(batch_read|read_files|read_file|search_files|find_files|list_directory|get_file_info|edit_file|write_files|write_file|apply_patch|execute_command|git_diff|git_status|git_commit|code_intel|plan_manage|run_task|rebound_help)\b/g;
+    let mentionedTool = '';
+    let tm;
+    while ((tm = toolRe.exec(tail)) !== null) {
+      mentionedTool = tm[1];
+    }
+
+    const sanitizedTail = tail.replace(/https?:\/\/[^\s"'<>]+/gi, ' ');
+    const pathRe = /(?:^|[\s`"'(,=:])((?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,8}|(?:Cargo\.toml|package\.json|NEXT_SESSION\.md|CHANGELOG\.md|AGENTS\.md|regressions\.json|publish\.json|[a-zA-Z0-9_-]{2,}\.(?:rs|js|mjs|ts|tsx|py|ps1|json|md|css|html|toml|ya?ml)))(?=$|[\s`"'),;:!?])/g;
+    let mentionedPath = '';
+    let pm;
+    while ((pm = pathRe.exec(sanitizedTail)) !== null) {
+      mentionedPath = pm[1];
+    }
+
+    const shortPath = mentionedPath.length > 34
+      ? `…${mentionedPath.slice(-33)}`
+      : mentionedPath;
+    let summary = '';
+    if (mentionedTool && shortPath) {
+      summary = `${mentionedTool} ${shortPath}`;
+    } else if (shortPath) {
+      summary = `inspecting ${shortPath}`;
+    } else if (mentionedTool) {
+      summary = `preparing ${mentionedTool}`;
+    } else {
+      const cleaned = tail
+        .replace(/<rebound_call\b[^>]*>[\s\S]*?(?:<\/rebound_call>|$)/gi, ' ')
+        .replace(/```[\s\S]*?(?:```|$)/g, ' ');
+      const lines = cleaned.split(/\r?\n/).map(s => s.replace(/^[\s>*#-]+/, '').trim()).filter(Boolean);
+      const lastLine = lines.length ? lines[lines.length - 1] : '';
+      summary = lastLine.length > 52 ? `${lastLine.slice(0, 51)}…` : lastLine;
+    }
+    if (summary.length > 56) summary = `${summary.slice(0, 55)}…`;
+
+    return {
+      active: true,
+      len: raw.length,
+      hash,
+      summary,
+      mentionedTool,
+      mentionedPath,
+    };
+  }
+
+  /**
+   * Thought-Bridge #3: Extract complete, strictly read-only <rebound_call> blocks from a streaming
+   * thought trace for speculative background prefetch (zero side effects).
+   */
+  function extractSpeculativeReadCalls(thoughtText, protocol, opts) {
+    if (!protocol || typeof protocol.extractToolCalls !== 'function') return [];
+    const thought = String(thoughtText || '');
+    if (!thought || !thought.includes('<rebound_call') || !thought.includes('</rebound_call>')) return [];
+    const maxCalls = Math.max(1, Math.min(6, Number((opts && opts.maxCalls) || 3) || 3));
+    const all = protocol.extractToolCalls(thought);
+    const out = [];
+    const seen = new Set();
+    for (let i = all.length - 1; i >= 0 && out.length < maxCalls; i--) {
+      const c = all[i];
+      if (!c || !c.valid || c.tool === 'rebound_help') continue;
+      if (!isStrictReadOnlyCall(c, protocol)) continue;
+      const key = speculativeCallKey(c);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.unshift(c);
+    }
+    return out;
+  }
+
+  function createSpeculativePrefetchCache(opts) {
+    const o = opts || {};
+    const ttlMs = Math.max(10000, Number(o.ttlMs || 90000) || 90000);
+    const maxEntries = Math.max(4, Number(o.maxEntries || 16) || 16);
+    const entries = new Map();
+    const pending = new Map();
+
+    function prune(nowMs) {
+      const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+      for (const [k, v] of entries.entries()) {
+        if (now - v.createdAt > ttlMs) entries.delete(k);
+      }
+      for (const [k, ts] of pending.entries()) {
+        if (now - ts > ttlMs) pending.delete(k);
+      }
+    }
+
+    function hasOrPending(call, nowMs) {
+      const key = typeof call === 'string' ? call : speculativeCallKey(call);
+      if (!key) return false;
+      prune(nowMs);
+      return entries.has(key) || pending.has(key);
+    }
+
+    function markPending(call, nowMs) {
+      const key = typeof call === 'string' ? call : speculativeCallKey(call);
+      if (!key) return '';
+      const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+      pending.set(key, now);
+      return key;
+    }
+
+    function clearPending(call) {
+      const key = typeof call === 'string' ? call : speculativeCallKey(call);
+      if (key) pending.delete(key);
+    }
+
+    function store(call, result, images, nowMs) {
+      const key = speculativeCallKey(call);
+      if (!key) return false;
+      pending.delete(key);
+      if (!result || !result.ok) return false;
+      const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+      prune(now);
+      if (entries.size >= maxEntries) {
+        const firstKey = entries.keys().next().value;
+        if (firstKey) entries.delete(firstKey);
+      }
+      entries.set(key, {
+        result: Object.assign({}, result, { prefetched: true }),
+        images: Array.isArray(images) ? images : [],
+        createdAt: now,
+        project: String((call && call.project) || '').trim().toLowerCase(),
+      });
+      return true;
+    }
+
+    function consume(call, nowMs) {
+      const key = speculativeCallKey(call);
+      if (!key) return null;
+      prune(nowMs);
+      const hit = entries.get(key);
+      if (!hit) return null;
+      entries.delete(key);
+      return { result: hit.result, images: hit.images };
+    }
+
+    function invalidateForWrite(call) {
+      if (!call || !call.tool) return 0;
+      const tool = String(call.tool);
+      if (!WRITE_INVALIDATE_ALL_TOOLS.has(tool) && !WRITE_INVALIDATE_PATH_TOOLS.has(tool)) return 0;
+      const projLow = String(call.project || '').trim().toLowerCase();
+      let removed = 0;
+      for (const [k, v] of entries.entries()) {
+        if (!projLow || !v.project || v.project === projLow) {
+          entries.delete(k);
+          removed += 1;
+        }
+      }
+      return removed;
+    }
+
+    function clear() {
+      entries.clear();
+      pending.clear();
+    }
+
+    function size() {
+      return entries.size;
+    }
+
+    return { hasOrPending, markPending, clearPending, store, consume, invalidateForWrite, clear, size };
+  }
+
+  /**
+   * Thought-Bridge #4: High-confidence live drift detector for armed tool-bridge chats.
+   * Catches hallucinated <rebound_results>, runaway <rebound_call> loops, or explicit
+   * "I cannot access local files" amnesia inside the visible reasoning block.
+   */
+  function detectThoughtDrift(thoughtText, opts) {
+    const o = opts || {};
+    if (!o.threadArmed || !(Number(o.connectedProjects || 0) > 0)) {
+      return { drifted: false, kind: '', reason: '', correctionPrompt: '' };
+    }
+    const raw = String(thoughtText || '').trim();
+    if (raw.length < 60) {
+      return { drifted: false, kind: '', reason: '', correctionPrompt: '' };
+    }
+    const sanitized = raw.replace(/<!-- REBOUND_MCP_START -->[\s\S]*?<!-- REBOUND_MCP_END -->/g, '');
+    const primaryProject = String(o.primaryProject || '').trim();
+    const projHint = primaryProject ? ` with "project":"${primaryProject}"` : '';
+
+    const firstCallIdx = sanitized.search(/<rebound_call\b/i);
+    if (firstCallIdx !== -1) {
+      const afterFirst = sanitized.slice(firstCallIdx);
+      if (/<rebound_results\b/i.test(afterFirst)) {
+        return {
+          drifted: true,
+          kind: 'hallucinated_results',
+          reason: 'hallucinated <rebound_results> inside thought',
+          correctionPrompt: `Stop inventing <rebound_results>. Emit ONE <rebound_call> JSON block${projHint} directly in your visible reply and stop immediately so rebound-mcp can run the real tool and return the real output.`,
+        };
+      }
+      const openCount = (afterFirst.match(/<rebound_call\b/gi) || []).length;
+      if (/(?:<\/rebound_call>\s*){3,}/i.test(afterFirst) || openCount >= 8) {
+        return {
+          drifted: true,
+          kind: 'runaway_calls',
+          reason: `excessive <rebound_call> loop in thought (${openCount})`,
+          correctionPrompt: `Emit ONE clean <rebound_call> JSON block${projHint} (use batch_read for multiple reads) directly in your visible reply and stop immediately.`,
+        };
+      }
+    }
+
+    if (sanitized.length >= 120 && !sanitized.includes('<rebound_call')) {
+      const tail = sanitized.slice(-600);
+      if (!/\brebound[-_ ]?mcp\b/i.test(tail)) {
+        const amnesiaRe = /(?:i\s+(?:don['\u2019]t|do\s+not|cannot|can['\u2019]t)\s+(?:have\s+access\s+to|read|access|inspect|see|open|modify|edit)\s+(?:the\s+|your\s+)?(?:local\s+)?(?:files?|filesystem|file\s+system|repo|repository|codebase|disk|folder|directory)|i\s+have\s+no\s+(?:access\s+to\s+(?:local\s+)?files?|file\s*system\s+access|local\s+tool\s+access)|je\s+n['\u2019]ai\s+pas\s+acc[e\u00e8]s\s+aux?\s+fichiers?\s+locau[x]|je\s+ne\s+peux\s+pas\s+(?:lire|acc[e\u00e9]der\s+aux?|modifier|ouvrir)\s+(?:les\s+|tes\s+|vos\s+)?fichiers?\s+locau[x]|pas\s+d['\u2019]outils?\s+locau[x]\s+disponibles?)/i;
+        if (amnesiaRe.test(tail)) {
+          return {
+            drifted: true,
+            kind: 'tool_amnesia',
+            reason: 'claimed no local file access despite armed rebound-mcp bridge',
+            correctionPrompt: `Reminder: rebound-mcp IS active on this chat. You CAN read/edit local project files by writing ONE literal <rebound_call> JSON block${projHint} directly in your visible reply, then stopping immediately.`,
+          };
+        }
+      }
+    }
+
+    return { drifted: false, kind: '', reason: '', correctionPrompt: '' };
+  }
+
+  /**
+   * Thought-Bridge #5: Distill dead-ends, ruled-out approaches, and key findings from the
+   * latest reasoning block into a compact memory note for /handoff (never raw verbose dumps).
+   */
+  function extractThoughtMemoryForHandoff(thoughtText, opts) {
+    const raw = String(thoughtText || '').trim();
+    if (!raw) return '';
+    const maxChars = Math.max(160, Math.min(1200, Number((opts && opts.maxChars) || 600) || 600));
+    const maxBullets = Math.max(2, Math.min(8, Number((opts && opts.maxBullets) || 5) || 5));
+
+    const cleaned = raw
+      .replace(/<rebound_call\b[^>]*>[\s\S]*?<\/rebound_call>/gi, ' ')
+      .replace(/<rebound_results\b[^>]*>[\s\S]*?<\/rebound_results>/gi, ' ')
+      .replace(/```[\s\S]*?```/g, ' ');
+
+    const rawPieces = cleaned
+      .split(/(?:\r?\n)+|(?<=[.!?])\s+/)
+      .map(s => s.replace(/^[\s>*#-]+/, '').replace(/\s+/g, ' ').trim())
+      .filter(s => s.length >= 24 && s.length <= 240);
+
+    const signalRe = /\b(?:ruled\s+out|instead|doesn['\u2019]t\s+work|won['\u2019]t\s+work|not\s+the\s+cause|dead\s+end|avoid|failed|root\s+cause|turns\s+out|because|actually|wait\b|however|must\s+not|never|should\s+use|[e\u00e9]cart[e\u00e9]|ne\s+marche\s+pas|ne\s+fonctionne\s+pas|cause\s+racine|plut[o\u00f4]t|en\s+fait|attention|ne\s+pas|faux\s+positif)\b|(?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,8}/i;
+    const picked = [];
+    const seen = new Set();
+    for (let i = rawPieces.length - 1; i >= 0 && picked.length < maxBullets; i--) {
+      const piece = rawPieces[i];
+      if (!signalRe.test(piece)) continue;
+      const norm = piece.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      picked.unshift(`- ${piece}`);
+    }
+    if (!picked.length) return '';
+
+    let out = '';
+    for (const line of picked) {
+      const candidate = out ? `${out}\n${line}` : line;
+      if (candidate.length > maxChars) {
+        if (!out) out = `${line.slice(0, maxChars - 1)}…`;
+        break;
+      }
+      out = candidate;
+    }
+    return out;
+  }
+
   const SLASH_COMMANDS = [
     { cmd: '/plan', desc: 'Insert current session plan (plan_manage)' },
     { cmd: '/diff', desc: 'Insert compact git diff summary' },
@@ -456,6 +857,9 @@
     if (snap.gitDiffStat && String(snap.gitDiffStat).trim()) {
       parts.push('### Git diff --stat\n```\n' + String(snap.gitDiffStat).trim().slice(0, 1500) + '\n```');
     }
+    if (o.thoughtMemory && String(o.thoughtMemory).trim()) {
+      parts.push('### Recent reasoning notes (dead-ends & context)\n' + String(o.thoughtMemory).trim().slice(0, 800));
+    }
     if (recentLog.length) {
       parts.push('### Recent bridge activity\n' + recentLog.map(l => `- [${l.ts || ''}] ${l.label || ''}`).join('\n'));
     }
@@ -834,16 +1238,23 @@
         if (isStreamingNow && idx === modelTurns.length - 1) return;
         const raw = (mEl.dataset && mEl.dataset.reboundRawText)
           || (typeof adapter.extractTurnText === 'function' ? adapter.extractTurnText(mEl) : String(mEl.textContent || ''));
-        if (!raw || !raw.includes('<rebound_call')) return;
-        const calls = P.extractToolCalls(raw);
-        if (!calls.length) return;
-        if (mEl.dataset && !mEl.dataset.reboundRawText) {
-          mEl.dataset.reboundRawText = raw;
-        }
         const turnKey = getTurnKey(mEl, idx, raw);
         const isPending = Boolean(pendingInfo && pendingInfo.turnKey === turnKey);
         const stInfo = callStatuses.get(turnKey) || null;
-        const statusSig = `${turnKey}|${isPending ? 'pending' : (stInfo ? stInfo.status : 'detected')}|${stInfo && stInfo.ms ? stInfo.ms : 0}|${calls.length}`;
+        let calls = (raw && raw.includes('<rebound_call')) ? P.extractToolCalls(raw) : [];
+        let callsFromThought = false;
+        if (!calls.length && isPending && Array.isArray(pendingInfo.calls) && pendingInfo.calls.length) {
+          calls = pendingInfo.calls;
+          callsFromThought = Boolean(pendingInfo.fromThought);
+        } else if (!calls.length && stInfo && Array.isArray(stInfo.calls) && stInfo.calls.length) {
+          calls = stInfo.calls;
+          callsFromThought = Boolean(stInfo.fromThought);
+        }
+        if (!calls.length) return;
+        if (mEl.dataset && !mEl.dataset.reboundRawText && raw && raw.includes('<rebound_call')) {
+          mEl.dataset.reboundRawText = raw;
+        }
+        const statusSig = `${turnKey}|${isPending ? 'pending' : (stInfo ? stInfo.status : 'detected')}|${stInfo && stInfo.ms ? stInfo.ms : 0}|${calls.length}|${callsFromThought ? 't' : 'r'}`;
 
         let deck = mEl.querySelector('.rebound-tool-deck');
         if (deck && deck.dataset.sig === statusSig) {
@@ -898,14 +1309,17 @@
 
           const badge = rootDoc.createElement('span');
           badge.className = `rebound-tc-badge ${cardStatus}`;
+          const fromThoughtTag = (callsFromThought || c.fromThought) ? ' · thought' : '';
           badge.textContent = cardStatus === 'pending'
-            ? (pendingInfo && pendingInfo.webToolsActive ? 'Approve (Web Search ON)' : 'Approval needed')
+            ? (pendingInfo && pendingInfo.fromThought
+              ? 'Approve (from thought)'
+              : (pendingInfo && pendingInfo.webToolsActive ? 'Approve (Web Search ON)' : 'Approval needed'))
             : cardStatus === 'running'
-              ? 'Running...'
+              ? `Running...${fromThoughtTag}`
               : cardStatus === 'ok'
-                ? `\u2713 ${perRes && typeof perRes.ms === 'number' ? `${perRes.ms}ms` : 'done'}${perRes && perRes.cachedDelta ? ' (cache)' : ''}`
+                ? `\u2713 ${perRes && typeof perRes.ms === 'number' ? `${perRes.ms}ms` : 'done'}${perRes && perRes.prefetched ? ' (prefetched)' : (perRes && perRes.cachedDelta ? ' (cache)' : '')}${fromThoughtTag}`
                 : cardStatus === 'error'
-                  ? '\u2717 error'
+                  ? `\u2717 error${fromThoughtTag}`
                   : 'queued';
           head.append(left, badge);
           card.append(head);
@@ -1159,9 +1573,19 @@
     DEFAULT_CONTEXT_WINDOW_TOKENS,
     CHAT_BUDGET_PRESETS,
     CORE_TOOL_NAMES,
+    STRICT_READ_ONLY_TOOLS,
     SLASH_COMMANDS,
     ARMED_MARKER_PREFIX,
     ARMED_MARKER_SUFFIX,
+    isStrictReadOnlyCall,
+    speculativeCallKey,
+    extractLastReboundCallBlock,
+    recoverCallsFromThought,
+    summarizeLiveThoughtActivity,
+    extractSpeculativeReadCalls,
+    createSpeculativePrefetchCache,
+    detectThoughtDrift,
+    extractThoughtMemoryForHandoff,
     estimateTokens,
     buildCompactPreamble,
     wrapFirstUserMessage,

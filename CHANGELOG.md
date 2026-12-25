@@ -3,6 +3,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.58.4] - 2026-12-25 — DeepSeek & Qwen Thought-Bridge (Forgotten Call Recovery, Live Reasoning Probe, Speculative Prefetch, Drift Circuit-Breaker & Handoff Memory)
+
+### Added
+
+**Plain** :
+- **Safe recovery of forgotten `<rebound_call>` blocks inside thoughts**: when DeepSeek (DeepThink) or Qwen drafts a valid `<rebound_call>` in its visible reasoning trace but forgets to copy it into its final reply, rebound-mcp now recovers the last drafted call automatically if it is strictly read-only (`read_file`, `batch_read`, `search_files`, `git_diff`, etc.) and asks for one-click approval (`Approve (from thought)`) for any write or side-effect tool. Final replies always take priority, and terminal `[REBOUND_DONE]`/`[REBOUND_ASK]` turns are never overridden.
+- **Live reasoning probe & vignette progress**: the Live watchdog now tracks growth inside DeepSeek/Qwen thinking blocks so long reasoning phases never trigger false stuck-in-Live recoveries, while the floating vignette displays what the model is currently inspecting (e.g. `Thinking: read_file rust/src/mcp_hub.rs`).
+- **Speculative read-only prefetch**: while the model is still thinking and emits a complete, strictly read-only `<rebound_call>` inside its reasoning block, rebound-mcp pre-executes the read in the background (with automatic invalidation on writes) so the tool result can be returned almost instantaneously once the reply finishes.
+- **Live anti-drift circuit-breaker**: on armed chats with connected projects, if the model hallucinates `<rebound_results>`, enters a runaway `<rebound_call>` loop, or claims it cannot access local files inside its reasoning trace, Auto-Continue stops the derailed generation early and sends a concise corrective reminder.
+- **Short reasoning memory on `/handoff`**: `/handoff` now distills ruled-out dead ends and key reasoning notes from the latest thought block into a compact bullet list so the fresh chat tab avoids repeating already-rejected paths.
+
+**Technical** :
+- `extensions/aistudio-bridge/chat-agent.js`: added `STRICT_READ_ONLY_TOOLS`, `isStrictReadOnlyCall()`, `recoverCallsFromThought()`, `summarizeLiveThoughtActivity()`, `extractSpeculativeReadCalls()`, `createSpeculativePrefetchCache()`, `detectThoughtDrift()`, `extractThoughtMemoryForHandoff()`, thought-memory section in `buildHandoffPrompt()`, and `· thought` / `(prefetched)` badges in `enhanceChatDom()`.
+- `extensions/aistudio-bridge/autocontinue.js`: added `extractThoughtText()` and `extractActiveThoughtText()` to DeepSeek and Qwen adapters; extended `buildLiveDomProbe()` and `evaluateStuckLiveWatchdog()` with `thoughtLen`/`thoughtHash`/`thoughtSummary`; wired `maybeSpeculativePrefetchFromThought()`, `maybeInterruptThoughtDrift()`, prefetch consumption & write-invalidation in `runToolBridgeCalls()`, thought-call recovery with mandatory approval on writes in `actAfterSettle()`, and `thoughtMemory` in `runChatHandoff()`.
+- `test-aistudio-bridge.js`, `publish.json`, `rust/Cargo.toml`, `rust/Cargo.lock`, `extensions/aistudio-bridge/{manifest.json,content.js,autocontinue.js}`: bumped to `3.58.4` and added test `#105`.
+
 ## [3.58.3] - 2026-12-25 — Integrations Polish & Bug Fixes (MCP Clients, Browser Bridge, Widgets, Servers & External MCP Hub)
 
 ### Fixed
