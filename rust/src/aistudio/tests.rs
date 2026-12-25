@@ -1983,6 +1983,12 @@ async fn cdp_bridge_single_owner_raw_proxy_and_injection_verifier_self_heal() {
         .unwrap();
     assert_eq!(st["connected"], true);
     assert!(mgr.has_connected_port(port));
+    let connected_list = mgr.list_connected_cdp_browsers();
+    assert_eq!(connected_list.len(), 1);
+    assert_eq!(connected_list[0]["port"], port);
+    assert_eq!(mgr.resolve_connected_port(Some(port), None), Some(port));
+    assert_eq!(mgr.resolve_connected_port(None, Some("chrome")), Some(port));
+    assert_eq!(mgr.resolve_connected_port(None, Some("brave")), None);
 
     // Wait for self-healing reinjection to complete and verify verifiedTabs == 1
     let did_reinject = tokio::time::timeout(Duration::from_secs(3), reinject_rx)
@@ -2042,6 +2048,19 @@ fn cdp_prompt_spam_guards_and_approver_focus_activation_fix() {
     assert!(crate::platform::is_third_party_automation_chromium_args(&[
         "chrome.exe".into(),
         "--headless=new".into(),
+    ]));
+    assert!(crate::platform::is_third_party_automation_chromium_args(&[
+        "chrome.exe".into(),
+        "--user-data-dir=C:\\Profiles\\Demo\\.chrome-agent\\profile-29".into(),
+        "--remote-debugging-port=9224".into(),
+    ]));
+    assert!(crate::platform::is_third_party_automation_chromium_args(&[
+        "chrome.exe".into(),
+        "--disable-blink-features=AutomationControlled".into(),
+    ]));
+    assert!(crate::platform::is_third_party_automation_chromium_args(&[
+        "chrome.exe".into(),
+        "--remote-debugging-pipe".into(),
     ]));
     // User's own Chrome/Brave & rebound-mcp's dedicated aistudio-browser are NEVER excluded
     assert!(!crate::platform::is_third_party_automation_chromium_args(&[

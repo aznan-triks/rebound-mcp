@@ -1306,15 +1306,28 @@ pub async fn execute_browser_upload(
 
     let step_timeout = remaining.min(Duration::from_secs(4)).max(Duration::from_secs(1));
     let mut endpoints = resolve_cdp_endpoints(opts.cdp_port).await?;
-    if let Some(ref bf) = opts.browser {
+    if let Some(bf) = opts
+        .browser
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
         let filtered: Vec<CdpEndpoint> = endpoints
             .iter()
             .filter(|ep| browser_matches_filter(&ep.browser, bf))
             .cloned()
             .collect();
-        if !filtered.is_empty() {
-            endpoints = filtered;
+        if filtered.is_empty() {
+            let avail: Vec<String> = endpoints
+                .iter()
+                .map(|ep| format!("{} (port {})", ep.browser, ep.port))
+                .collect();
+            bail!(
+                "No running CDP browser matched browser='{bf}' (available: {}). Refusing to fall back to another browser.",
+                if avail.is_empty() { "none".to_string() } else { avail.join(", ") }
+            );
         }
+        endpoints = filtered;
     }
     let mut browsers = connect_all_upload_endpoints(&endpoints, step_timeout).await?;
 

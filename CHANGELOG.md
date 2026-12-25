@@ -3,6 +3,45 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.60.0] - 2026-12-25 -- Account Shield (Anti-Ban Hard-Stop, Risk-Calibrated Pacing, Shared Account Guard & Vignette Health)
+
+### Added
+
+**Plain** :
+- **Critical Account Risk Hard-Stop (Suspension / Policy Violation / CAPTCHA / Unusual Activity)**: Auto-Continue now detects account suspension and policy violation banners (FR/EN/ZH, including DeepSeek's dated suspension notice), Cloudflare Turnstile / CAPTCHA challenges, and unusual-activity warnings across DeepSeek, Qwen, Claude.ai, and Gemini Web. On detection, automation stops immediately with zero retries, raises a priority desktop notification, and locks the affected surface until the parsed unlock time (with a manual **Unlock** button in the vignette).
+- **Risk-Calibrated Pacing & Non-Uniform Jitter per Platform**: replaced flat 4-second defaults with platform-specific Account Shield presets (**Cautious** / **Balanced** / **Free**). DeepSeek defaults to Balanced (`9s` minimum gap + payload reading-time delay up to `+5s`, bell-shaped `3-8s` jitter, `12 msg/10m` and `45 msg/60m` sliding budgets, `20-75s` polling backoff, and max `1` concurrent tab), with tailored profiles for Qwen, Claude.ai, and Gemini Web.
+- **Conservative Escalation After Anti-Flood Warnings**: after a frequency-throttle notice, the adaptive gap decays slowly (only after `8` healthy turns instead of `2`), and a `2nd` anti-flood warning within `30 minutes` automatically switches the tab to **Safe mode (human click)** and alerts the user instead of retrying repeatedly. Thought-drift auto-interruption is disabled whenever account health is not `Green` and counts toward the shared budget.
+- **Cross-Tab & Multi-Agent Shared Account Guard**: a persistent per-(surface, browser profile) guard (`account-guard.json`, with `chrome.storage.local` fallback when extension-only) coordinates action timestamps, sliding budgets, throttle history, and critical locks across all open tabs and `web_agent_sessions` workers (blocking `spawn`/`send` when locked, `RED`, or over the surface's concurrency limit).
+- **Account Health Indicator in the Floating Vignette**: shows live account temperature (`GREEN` / `YELLOW` / `ORANGE` / `RED` / `LOCKED`), `10m`/`60m` counters, one-click `Cautious` / `Balanced` / `Free` preset switching, a quick **Go Safe** button on elevated load, and **Unlock** when locked.
+
+**Technical** :
+- `rust/src/aistudio/account_guard.rs`, `rust/src/aistudio.rs`, `rust/src/web_agent_sessions.rs`: added persistent `AccountGuardStore`, `handle_account_guard_rpc()` (`ACCOUNT_GUARD_CHECK`/`STATUS`/`RECORD`/`REPORT_RISK`/`UNLOCK` over both extension and CDP bridges), `check_account_guard_for_spawn_or_send()` and `record_global_account_action()` in `web_agent_sessions` (`spawn`/`send`), DOM `accountRisk` detection in `js_inspect_tab_script()`, and priority OS notification titles for critical risk events.
+- `extensions/aistudio-bridge/autocontinue.js`, `extensions/aistudio-bridge/background.js`, `extensions/aistudio-bridge/chat-agent.js`: added `parseAccountLockUntilMs()`, `parseAccountRiskBanner()`, `detectAccountRiskInDoc()`, `ACCOUNT_SHIELD_PROFILES`, `getAccountShieldPolicy()`, `computeBellJitterSec()`, `evaluateAccountShieldBudget()`, upgraded `computeToolBridgePacingSec()`, guarded `maybeInterruptThoughtDrift()`, added vignette Account Shield UI & `chrome.storage.local` fallback in `background.js`, and strengthened `chat-agent.js` preamble/reminders to enforce aggressive `batch_read`/`batch` grouping.
+- `test-aistudio-bridge.js`, `regressions.json`, `publish.json`, `rust/Cargo.toml`, `extensions/aistudio-bridge/{manifest.json,content.js,autocontinue.js}`: bumped to `3.60.0` and added Rust + bridge regression tests (`#107`).
+
+## [3.59.1] - 2026-12-25 — Single-Owner CDP Guard, Zero-Popup `rebound-mcp cdp` Multiplexer, Agent-Browser Isolation & 98%–100% Quota Wrap-Up on Enable
+
+### Fixed
+
+**Plain** :
+- **Stopped remote-debugging modal spam triggered by agent browser scripts**: scripts run through `execute_command` / `start_job` (for example Python/Node helpers opening direct WebSockets to Chrome/Brave/Edge `DevToolsActivePort` to drive Google AI Studio or web tabs) are now caught and blocked before opening a competing handshake — including 1-level local sibling imports and `sys.path` inline imports — guiding agents to use `web_agent_sessions`, `browser_upload`, or the new zero-popup `rebound-mcp cdp` CLI multiplexer (opt-out via `REBOUND_ALLOW_DIRECT_DEVTOOLS_CDP=1`).
+- **Isolated third-party agent browsers from rebound-mcp CDP discovery**: expanded `is_third_party_automation_chromium_args()` to filter agent-launched Chromium profiles and flags (`.chrome-agent`, `chrome-agent`, `antigravity`, `ms-playwright`, `playwright-mcp`, `agent-browser`, `browser-use`, `cua-driver`, `chrome-devtools-mcp`, `mcp-chrome`, `--remote-debugging-pipe`, `--disable-blink-features=AutomationControlled`) so rebound-mcp never hijacks or interferes with browsers spawned by other agents.
+- **Strict browser isolation in `web_agent_sessions` & `browser_upload`**: passing an explicit `browser` filter that matches no running CDP browser now fails closed instead of silently falling back to another open browser, and follow-up actions on tracked `web_agent_sessions` children reuse their recorded `cdp_port` directly without scanning unrelated browsers.
+- **Deferred `--autoConnect` hybrid browser MCP servers**: `is_interactive_browser_mcp_server()` now also defers `--autoConnect` browser MCP configs on unfiltered `ext_search` calls.
+- **Enabling Auto at 98%–100% quota now sends the wrap-up message instead of silently turning OFF**: clicking **ON** when a Gemini Web / Claude.ai session has already reached `98%`–`100%` 5h quota previously hit the `quota_exhausted` guard immediately and flipped Auto back to OFF without sending the session wrap-up prompt. Explicit enable (`justEnabled`) now sends the one-shot wrap-up prompt (locking `sessionWrapUpSent = true` so Auto stops cleanly after the wrap-up reply), while unattended loops at `>= 98%` still hard-stop to prevent model degradation.
+
+### Added
+
+**Plain** :
+- **Zero-popup `rebound-mcp cdp` CLI multiplexer**: new `rebound-mcp cdp` subcommand (`--list-browsers`, `--list-targets`, `--target-id <id> --eval <js>`, `--method <CDP.method> [--params <json>]`, `--browser <name>`) that multiplexes raw CDP calls through `rebound-mcp ui`'s single already-approved bridge (`/api/aistudio/cdp-command`) without ever opening a new `DevToolsActivePort` WebSocket or triggering Chrome's "Allow remote debugging?" dialog.
+
+**Technical** :
+- `rust/src/security.rs`, `rust/src/tools.rs`: added `assert_command_respects_cdp_single_owner()` (inline + script + 1-level sibling/sys.path import inspection with `is_dev_or_test_command` and `REBOUND_ALLOW_DIRECT_DEVTOOLS_CDP=1` exemptions), wired into `execute_command` and `start_job`.
+- `rust/src/aistudio.rs`, `rust/src/ui.rs`, `rust/src/main.rs`: added `AiStudioManager::list_connected_cdp_browsers()`, `resolve_connected_port()`, `run_cdp_cli()`, `Commands::Cdp`, and `listBrowsers` / `browser` routing on `/api/aistudio/cdp-command`.
+- `rust/src/platform.rs`, `rust/src/mcp_hub.rs`, `rust/src/mcp.rs`, `rust/src/web_agent_sessions.rs`, `rust/src/browser_upload.rs`: expanded `is_third_party_automation_chromium_args()`, deferred `--autoconnect` in `is_interactive_browser_mcp_server()`, documented the Single-Owner CDP rule in `browser_agent_invocation_guidance()`, enforced fail-closed `browser` filtering in `web_agent_sessions` and `browser_upload`, and scoped tracked-child `web_agent_sessions` calls to `tracked_cdp_port`.
+- `extensions/aistudio-bridge/autocontinue.js`, `test-aistudio-bridge.js`: removed the premature `quotaEval.exhausted` hard-stop inside the `justEnabled && quotaEval.triggered && !sessionWrapUpSent` branch of `classifyTurnState()`, preserved `sessionWrapUpSent` on manual sends at `>= 98%`, and added regression test `#106`.
+- `rust/src/security.rs`, `rust/src/aistudio/tests.rs`, `rust/src/mcp_hub.rs`, `rust/tests/cli_and_commands.rs`, `regressions.json`, `publish.json`, `rust/Cargo.toml`, `rust/Cargo.lock`, `extensions/aistudio-bridge/{manifest.json,content.js,autocontinue.js}`: bumped to `3.59.1` and added unit + CLI regression tests.
+
 ## [3.59.0] - 2026-12-25 — Studio: Faithful Replay, No Silent Gaps, Timeline Filter & Undo from Here
 
 ### Fixed

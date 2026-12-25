@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use image::imageops::FilterType;
@@ -567,15 +567,15 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
         let proxy_tip = proxy.clone();
         rt.spawn(async move {
             let mut last_tip = String::new();
-            let mut seen_alerts: HashSet<String> = HashSet::new();
+            // Key -> last time seen: one missed poll must not re-notify the same alert.
+            let mut seen_alerts: HashMap<String, Instant> = HashMap::new();
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let lang = detect_ui_lang();
                 let (pending_count, alerts) = poll_background_alerts(&lang).await;
-                let active_keys: HashSet<String> = alerts.iter().map(|a| a.key.clone()).collect();
-                seen_alerts.retain(|k| active_keys.contains(k));
+                seen_alerts.retain(|_, seen| seen.elapsed() < Duration::from_secs(60));
                 for alert in alerts {
-                    if seen_alerts.insert(alert.key) {
+                    if seen_alerts.insert(alert.key, Instant::now()).is_none() {
                         if proxy_tip
                             .send_event(UserEvent::NotifyAttention {
                                 title: alert.title,

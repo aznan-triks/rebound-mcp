@@ -1280,9 +1280,23 @@ async fn handle_ui_request(
                 .and_then(|v| v.as_u64())
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|&p| p > 0);
-            if payload.get("probeOnly").and_then(|v| v.as_bool()) == Some(true) {
-                let connected = state.aistudio.has_connected_port(port.unwrap_or(0));
-                Json(json!({ "ok": true, "connected": connected, "port": port.unwrap_or(0) })).into_response()
+            let browser = payload
+                .get("browser")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+            if payload.get("listBrowsers").and_then(|v| v.as_bool()) == Some(true) {
+                let browsers = state.aistudio.list_connected_cdp_browsers();
+                Json(json!({ "ok": true, "browsers": browsers })).into_response()
+            } else if payload.get("probeOnly").and_then(|v| v.as_bool()) == Some(true) {
+                let resolved = state.aistudio.resolve_connected_port(port, browser);
+                let connected = resolved.is_some();
+                Json(json!({
+                    "ok": true,
+                    "connected": connected,
+                    "port": resolved.or(port).unwrap_or(0)
+                }))
+                .into_response()
             } else {
                 let method = payload
                     .get("method")
@@ -1293,6 +1307,23 @@ async fn handle_ui_request(
                 if method.is_empty() {
                     Json(json!({ "ok": false, "error": "Missing CDP method" })).into_response()
                 } else {
+                    let effective_port = if port.is_some() || browser.is_some() {
+                        match state.aistudio.resolve_connected_port(port, browser) {
+                            Some(p) => Some(p),
+                            None => {
+                                let label = browser
+                                    .map(|b| format!("browser '{b}'"))
+                                    .unwrap_or_else(|| format!("port {}", port.unwrap_or(0)));
+                                return Json(json!({
+                                    "ok": false,
+                                    "error": format!("No active CDP bridge connection for requested {label}.")
+                                }))
+                                .into_response();
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let session_id = payload
                         .get("sessionId")
                         .and_then(|v| v.as_str())
@@ -1321,7 +1352,7 @@ async fn handle_ui_request(
                     let total_timeout = Duration::from_millis(timeout_ms.saturating_add(ev_timeout_ms));
                     match state
                         .aistudio
-                        .send_raw_cdp_command(port, session_id, method, params, wait_for_event.clone(), total_timeout)
+                        .send_raw_cdp_command(effective_port, session_id, method, params, wait_for_event.clone(), total_timeout)
                         .await
                     {
                         Ok(val) => {

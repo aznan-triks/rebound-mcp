@@ -36,10 +36,10 @@ use crate::scene::{
     read_scene_text, SceneLog,
 };
 use crate::security::{
-    assert_command_allowed, assert_host_git_safe, assert_host_git_safe_managed_worktree,
-    assert_not_git_internal, assert_read_allowed, assert_write_allowed, is_path_blocked_by_rules,
-    is_private_ip, is_secret_rel_path, read_rule_warning, rel_of, repo_hooks, resolve_in_project,
-    resolve_read,
+    assert_command_allowed, assert_command_respects_cdp_single_owner, assert_host_git_safe,
+    assert_host_git_safe_managed_worktree, assert_not_git_internal, assert_read_allowed,
+    assert_write_allowed, is_path_blocked_by_rules, is_private_ip, is_secret_rel_path,
+    read_rule_warning, rel_of, repo_hooks, resolve_in_project, resolve_read,
 };
 use crate::worktree::WorktreeManager;
 
@@ -2919,6 +2919,7 @@ async fn execute_single_tool(
         "execute_command" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).context("missing command")?;
             assert_command_allowed(&rules, cmd)?;
+            assert_command_respects_cdp_single_owner(cmd, &root)?;
             let hook_note = run_pre_tool_hook(
                 &rules,
                 "Bash",
@@ -2961,6 +2962,7 @@ async fn execute_single_tool(
         "start_job" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).context("missing command")?;
             assert_command_allowed(&rules, cmd)?;
+            assert_command_respects_cdp_single_owner(cmd, &root)?;
             let hook_note = run_pre_tool_hook(
                 &rules,
                 "Bash",
