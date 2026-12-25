@@ -276,6 +276,13 @@ pub async fn probe_http_cdp_port(client: &reqwest::Client, port: u16, label: &st
 }
 
 pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpoint> {
+    discover_cdp_endpoints_excluding(preferred_port, &HashSet::new()).await
+}
+
+pub async fn discover_cdp_endpoints_excluding(
+    preferred_port: Option<u16>,
+    skip_ports: &HashSet<u16>,
+) -> Vec<CdpEndpoint> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_millis(350))
@@ -286,7 +293,7 @@ pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpo
     let mut join_set: tokio::task::JoinSet<(usize, Option<CdpEndpoint>)> = tokio::task::JoinSet::new();
     let mut priority: usize = 0;
 
-    let mut probed_ports: HashSet<u16> = HashSet::new();
+    let mut probed_ports: HashSet<u16> = skip_ports.clone();
     if let Some(p) = preferred_port.filter(|&p| p > 0) {
         probed_ports.insert(p);
         let idx = priority;
@@ -298,7 +305,9 @@ pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpo
     for (browser, file_path) in candidate_devtools_active_port_files() {
         if let Ok(raw) = fs::read_to_string(&file_path) {
             if let Some((port, ws_path)) = parse_devtools_active_port(&raw) {
-                probed_ports.insert(port);
+                if !probed_ports.insert(port) {
+                    continue;
+                }
                 let idx = priority;
                 priority += 1;
                 let c = client.clone();
@@ -349,7 +358,9 @@ pub async fn discover_cdp_endpoints(preferred_port: Option<u16>) -> Vec<CdpEndpo
     }
 
     for port in [9222u16, DEFAULT_LAUNCH_CDP_PORT, 9223] {
-        probed_ports.insert(port);
+        if !probed_ports.insert(port) {
+            continue;
+        }
         let idx = priority;
         priority += 1;
         let c = client.clone();

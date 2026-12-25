@@ -3,6 +3,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.58.2] - 2026-12-25 — Anti-Flood Throttle Recovery, Reliable Multi-Profile CDP Auto-Attach & Browser-Control Re-Prompt Fixes
+
+### Fixed
+
+**Plain** :
+- **Automatic cooldown & recovery on anti-flood notices ("Messages trop frequentes. Veuillez reessayer plus tard.")**: added FR/EN/ZH frequency-throttle detection (`parseFrequencyThrottle`) across DeepSeek, Qwen, Claude.ai, and Gemini Web (including toasts, alerts, and inline notices beneath the user bubble). Instead of spamming retries or cutting off, Auto-Continue now cools down progressively (`25s -> 45s -> 90s -> 150s -> 240s`, honoring explicit wait hints), widens its adaptive minimum inter-send gap (`8s -> 12s -> 18s -> 25s`, decaying gently after healthy turns), and resumes cleanly even if an ephemeral toast fades out -- automatically re-sending the last `<rebound_results>` payload when a tool-bridge reply was rejected.
+- **Preventive anti-flood pacing & polling backoff on DeepSeek/Qwen**: `runToolBridgeCalls` now enforces a minimum 4-second gap between consecutive `<rebound_results>` submissions (honoring user `minDelaySec`, jitter, hourly cap, and adaptive post-throttle gap) and automatically backs off (`10s -> 15s -> 25s -> 35s -> 45s`) when polling a still-running background job (`job_status`, `list_jobs`, `check_access_request`).
+- **Stop repeated browser-control prompts**: hybrid external MCP configs combining a local `url` (e.g. `http://localhost:8931/mcp`) with `--extension` (Playwright MCP Bridge) are now deferred during broad unfiltered `ext_search` calls instead of triggering Chrome's extension approval tab; persistent CDP reconnection loops also filter out prompted `DevToolsActivePort` endpoints so a closed HTTP browser never switches silently onto your main Chrome/Brave profile; and the background watcher skips probing already-connected ports to eliminate loopback `TimeWait` socket churn.
+- **Reliable automatic tab attachment when opening new Chrome profiles**: the active CDP bridge now runs a lightweight periodic `Target.getTargets` rescan (~4.8s) over the already-open WebSocket (zero new handshakes, zero popups) to catch tabs from newly opened profiles or lazy-restored sessions, injects immediately on `Runtime.executionContextCreated` instead of burning 0ms retries on `"Cannot find default execution context"`, cleans up destroyed targets and dead CDP sessions automatically, and switches injected scripts cleanly if a tab navigates between supported AI sites.
+
+**Technical** :
+- `extensions/aistudio-bridge/autocontinue.js`: added `parseFrequencyThrottle()`, `computeToolBridgePacingSec()`, `POLLING_TOOL_NAMES`, progressive throttle cooldown & ephemeral-toast recovery (`waitedThrottleKey`, `freqThrottleStreak`, `adaptiveMinGapSec`, `lastToolResultPayload`), throttle-aware `findErrorScopedRetryButton()` & `hasPendingUnansweredUserTurn()` guards across all 4 adapters, and tool-bridge pacing/hourly-cap gating in `runToolBridgeCalls()`.
+- `rust/src/aistudio.rs`, `rust/src/aistudio/discovery.rs`, `rust/src/mcp_hub.rs`: added `select_reconnect_cdp_endpoint()`, `is_cdp_session_dead_error()`, `is_cdp_missing_context_error()`, `discover_cdp_endpoints_excluding()`, `AiStudioManager::active_cdp_ports()`, periodic `Target.getTargets` rescan, `Runtime.executionContextCreated` and `Target.targetDestroyed` handling, dead-session eviction, cross-site script switching on `Target.targetInfoChanged`, and `--extension`-first detection in `is_interactive_browser_mcp_server()` even when `cfg.url` is set.
+- `rust/src/aistudio/tests.rs`, `rust/src/mcp_hub.rs`, `test-aistudio-bridge.js`, `regressions.json`, `publish.json`, `rust/Cargo.toml`, `extensions/aistudio-bridge/manifest.json`, `extensions/aistudio-bridge/content.js`: bumped to `3.58.2` and added regression tests (`#103`, `reconnect_selection_refuses_devtools_active_port_and_classifies_cdp_errors`, `cdp_bridge_rescans_new_profile_tabs_and_recovers_missing_execution_context`, hybrid Playwright `--extension` + `url` deferral).
+
 ## [3.58.1] - 2026-12-24 — Fix Remaining Auto-Continue Cutoffs (Virtualized DOM Turn Identity, Flicker Guard & Verified Submits)
 
 ### Fixed

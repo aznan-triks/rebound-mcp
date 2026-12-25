@@ -2340,3 +2340,243 @@ async fn extension_sync_dirs_status_fields_and_web_writes_override_gate() {
     let eff_read_allow = true && !(true && matches!("read_auto", "auto" | "full_auto"));
     assert!(check_backend_mode_gate("read_auto", "write_file", false, eff_read_allow).is_err());
 }
+
+#[test]
+fn reconnect_selection_refuses_devtools_active_port_and_classifies_cdp_errors() {
+    let cur = CdpEndpoint {
+        browser: "Chrome".to_string(),
+        port: 9222,
+        ws_path: "/devtools/browser/cur".to_string(),
+        source: "http:9222".to_string(),
+        pid: Some(100),
+        profiles: Vec::new(),
+        window_titles: Vec::new(),
+    };
+    let prompted_only = vec![CdpEndpoint {
+        browser: "Chrome".to_string(),
+        port: 9224,
+        ws_path: "/devtools/browser/prompted".to_string(),
+        source: "DevToolsActivePort".to_string(),
+        pid: Some(200),
+        profiles: Vec::new(),
+        window_titles: Vec::new(),
+    }];
+    assert!(
+        select_reconnect_cdp_endpoint(&prompted_only, &cur, "chrome", "chrome", |_| false).is_none(),
+        "reconnecting slot must NEVER switch over to a prompted DevToolsActivePort endpoint"
+    );
+
+    let mixed = vec![
+        prompted_only[0].clone(),
+        CdpEndpoint {
+            browser: "Chrome".to_string(),
+            port: 9225,
+            ws_path: "/devtools/browser/http-next".to_string(),
+            source: "http:9225".to_string(),
+            pid: Some(300),
+            profiles: Vec::new(),
+            window_titles: Vec::new(),
+        },
+    ];
+    let picked = select_reconnect_cdp_endpoint(&mixed, &cur, "chrome", "chrome", |_| false)
+        .expect("should pick promptless http endpoint");
+    assert_eq!(picked.port, 9225);
+
+    assert!(is_cdp_session_dead_error(&json!({
+        "error": { "code": -32001, "message": "Session with given id not found." }
+    })));
+    assert!(is_cdp_session_dead_error(&json!({
+        "error": { "code": -32000, "message": "Target closed" }
+    })));
+    assert!(!is_cdp_session_dead_error(&json!({
+        "error": { "code": -32000, "message": "Cannot find default execution context" }
+    })));
+    assert!(is_cdp_missing_context_error(&json!({
+        "error": { "code": -32000, "message": "Cannot find default execution context" }
+    })));
+}
+
+#[tokio::test]
+async fn cdp_bridge_rescans_new_profile_tabs_and_recovers_missing_execution_context() {
+    let listener = TcpListener::bind(format!("{LOOPBACK_HOST}:0")).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (ctx_recovered_tx, ctx_recovered_rx) = tokio::sync::oneshot::channel::<bool>();
+    let (prof2_attached_tx, prof2_attached_rx) = tokio::sync::oneshot::channel::<bool>();
+
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await.unwrap();
+        let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\n\r\n";
+        sock.write_all(resp.as_bytes()).await.unwrap();
+
+        // 1. Initial Target.getTargets returns only tab 1 (from Profile 1)
+        let m1: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+        assert_eq!(m1["method"], "Target.getTargets");
+        let url1 = format!("https://{GEMINI_WEB_HOST}/app/prof1");
+        let url2 = format!("https://{GEMINI_WEB_HOST}/app/prof2-late");
+        write_ws_server_text(
+            &mut sock,
+            &json!({
+                "id": m1["id"],
+                "result": {
+                    "targetInfos": [{
+                        "targetId": "T-PROF1",
+                        "type": "page",
+                        "title": "Profile 1 Gemini",
+                        "url": url1
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .await;
+
+        let m2: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+        assert_eq!(m2["method"], "Target.attachToTarget");
+        write_ws_server_text(
+            &mut sock,
+            &json!({ "id": m2["id"], "result": { "sessionId": "S-PROF1" } }).to_string(),
+        )
+        .await;
+
+        let mut initial_eval_id = 0u64;
+        for _ in 0..7 {
+            let m: Value = serde_json::from_str(&read_ws_client_text(&mut sock).await).unwrap();
+            if m["method"] == "Runtime.evaluate" {
+                initial_eval_id = m["id"].as_u64().unwrap_or(0);
+            }
+        }
+        assert!(initial_eval_id > 0);
+
+        // Simulate lazy/restored profile tab missing default execution context on first inject
+        write_ws_server_text(
+            &mut sock,
+            &json!({
+                "id": initial_eval_id,
+                "error": { "code": -32000, "message": "Cannot find default execution context" }
+            })
+            .to_string(),
+        )
+        .await;
+
+        // Shortly after, emit Runtime.executionContextCreated (isDefault: true) -> bridge must inject immediately
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        write_ws_server_text(
+            &mut sock,
+            &json!({
+                "sessionId": "S-PROF1",
+                "method": "Runtime.executionContextCreated",
+                "params": {
+                    "context": {
+                        "id": 2,
+                        "auxData": { "isDefault": true }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .await;
+
+        let mut ctx_tx = Some(ctx_recovered_tx);
+        let mut prof2_tx = Some(prof2_attached_tx);
+        loop {
+            let raw = read_ws_client_text(&mut sock).await;
+            if raw.is_empty() {
+                break;
+            }
+            let Ok(m) = serde_json::from_str::<Value>(&raw) else { continue; };
+            let id = m["id"].as_u64().unwrap_or(0);
+            let method = m["method"].as_str().unwrap_or("");
+            let sid = m["sessionId"].as_str().unwrap_or("");
+            if method == "Runtime.evaluate" {
+                let expr = m["params"]["expression"].as_str().unwrap_or("");
+                let return_by_value = m["params"]["returnByValue"].as_bool().unwrap_or(false);
+                if return_by_value && expr.contains("__reboundCdpTick") {
+                    write_ws_server_text(
+                        &mut sock,
+                        &json!({ "id": id, "result": { "result": { "type": "boolean", "value": true } } }).to_string(),
+                    )
+                    .await;
+                } else if expr.contains("ReboundAutoContinue") {
+                    write_ws_server_text(
+                        &mut sock,
+                        &json!({ "id": id, "result": { "result": { "type": "undefined" } } }).to_string(),
+                    )
+                    .await;
+                    if sid == "S-PROF1" {
+                        if let Some(tx) = ctx_tx.take() {
+                            let _ = tx.send(true);
+                        }
+                    } else if sid == "S-PROF2" {
+                        if let Some(tx) = prof2_tx.take() {
+                            let _ = tx.send(true);
+                        }
+                    }
+                }
+            } else if method == "Target.getTargets" {
+                // Periodic rescan discovers a 2nd profile tab that never emitted Target.targetCreated
+                write_ws_server_text(
+                    &mut sock,
+                    &json!({
+                        "id": id,
+                        "result": {
+                            "targetInfos": [
+                                {
+                                    "targetId": "T-PROF1",
+                                    "type": "page",
+                                    "title": "Profile 1 Gemini",
+                                    "url": url1
+                                },
+                                {
+                                    "targetId": "T-PROF2",
+                                    "type": "page",
+                                    "title": "Profile 2 Gemini",
+                                    "url": url2
+                                }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                )
+                .await;
+            } else if method == "Target.attachToTarget" {
+                let tid = m["params"]["targetId"].as_str().unwrap_or("");
+                let new_sid = if tid == "T-PROF2" { "S-PROF2" } else { "S-OTHER" };
+                write_ws_server_text(
+                    &mut sock,
+                    &json!({ "id": id, "result": { "sessionId": new_sid } }).to_string(),
+                )
+                .await;
+            }
+        }
+    });
+
+    let mgr = AiStudioManager::default();
+    let ep = CdpEndpoint {
+        browser: "MockChrome".to_string(),
+        port,
+        ws_path: "/devtools/browser/mock-rescan".to_string(),
+        source: format!("http:{port}"),
+        pid: None,
+        profiles: Vec::new(),
+        window_titles: Vec::new(),
+    };
+    mgr.start_with_endpoint(ep, false, true, false, "chrome".to_string(), Some(port))
+        .await
+        .expect("bridge should connect");
+
+    let recovered = tokio::time::timeout(Duration::from_secs(3), ctx_recovered_rx)
+        .await
+        .expect("timeout waiting for executionContextCreated injection")
+        .unwrap_or(false);
+    assert!(recovered, "tab must inject immediately upon Runtime.executionContextCreated");
+
+    let prof2_ok = tokio::time::timeout(Duration::from_secs(8), prof2_attached_rx)
+        .await
+        .expect("timeout waiting for periodic Target.getTargets rescan to attach Profile 2 tab")
+        .unwrap_or(false);
+    assert!(prof2_ok, "newly opened profile tab must auto-attach via periodic Target.getTargets rescan");
+
+    mgr.disconnect();
+}

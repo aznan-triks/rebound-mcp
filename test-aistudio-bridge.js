@@ -6265,6 +6265,161 @@ function freePort() {
           caSrc102.includes('if (isStreamingNow && idx === modelTurns.length - 1) return;'),
         'v3.58.1 Auto-Continue stability & virtualized DOM turnKey audit'
       );
+
+      // #103: v3.58.2 anti-flood frequency throttle ("Messages trop frequentes") progressive cooldown,
+      // ephemeral toast recovery, saved tool-result resend & preventive tool-bridge pacing / polling backoff
+      const ftFr103 = AC95.parseFrequencyThrottle('Messages trop fr\u00e9quentes. Veuillez r\u00e9essayer plus tard.', { streak: 0, nowMs: 1000 });
+      const ftFrStreak2 = AC95.parseFrequencyThrottle('Messages trop fr\u00e9quentes. Veuillez r\u00e9essayer plus tard.', { streak: 2, nowMs: 1000 });
+      const ftEnHint103 = AC95.parseFrequencyThrottle('You are sending messages too quickly. Please try again in 60 seconds.', { streak: 0, nowMs: 1000 });
+      const ftZh103 = AC95.parseFrequencyThrottle('发送消息过于频繁，请稍后再试', { streak: 1, nowMs: 1000 });
+      const ftIgnoreNormal103 = AC95.parseFrequencyThrottle('Here is how to configure rate limiting in nginx for your API.');
+      const ftNotTransient103 = !AC95.isTransientErrorText('Messages trop fr\u00e9quentes. Veuillez r\u00e9essayer plus tard.');
+      const dFreqWait103 = AC95.classifyTurnState(
+        {
+          isGenerating: false,
+          hasAllowButton: false,
+          hasContinueButton: false,
+          hasConfirmButton: false,
+          hasRetryButton: false,
+          pendingUserTurn: true,
+          errorText: '',
+          lastTurnText: 'Messages trop fr\u00e9quentes. Veuillez r\u00e9essayer plus tard.',
+          rateLimit: ftFr103,
+        },
+        { freqThrottleStreak: 2, freqThrottleCooldownElapsed: false, nowMs: 1000 }
+      );
+      const dFreqRecoverGhost103 = AC95.classifyTurnState(
+        {
+          isGenerating: false,
+          hasAllowButton: false,
+          hasContinueButton: false,
+          hasConfirmButton: false,
+          hasRetryButton: false,
+          pendingUserTurn: true,
+          errorText: '',
+          lastTurnText: 'Previous assistant turn text',
+          rateLimit: null,
+        },
+        { freqThrottleStreak: 1, freqThrottleCooldownElapsed: true, nowMs: 30000 }
+      );
+      const dFreqRecoverBtn103 = AC95.classifyTurnState(
+        {
+          isGenerating: false,
+          hasAllowButton: false,
+          hasContinueButton: false,
+          hasConfirmButton: false,
+          hasRetryButton: true,
+          pendingUserTurn: false,
+          errorText: '',
+          lastTurnText: 'Messages trop fr\u00e9quentes. Veuillez r\u00e9essayer plus tard.',
+          rateLimit: ftFr103,
+        },
+        { freqThrottleStreak: 1, freqThrottleCooldownElapsed: true, nowMs: 30000 }
+      );
+      const dFreqLimit103 = AC95.classifyTurnState(
+        {
+          isGenerating: false,
+          hasAllowButton: false,
+          hasContinueButton: false,
+          hasConfirmButton: false,
+          hasRetryButton: false,
+          pendingUserTurn: false,
+          errorText: '',
+          lastTurnText: 'Messages trop fr\u00e9quentes. Veuillez r\u00e9essayer plus tard.',
+          rateLimit: ftFr103,
+        },
+        { freqThrottleStreak: 5, freqThrottleCooldownElapsed: false, nowMs: 30000 }
+      );
+      const paceNormal103 = AC95.computeToolBridgePacingSec(
+        [{ valid: true, tool: 'read_file' }],
+        { mergedResults: [{ ok: true, text: 'file content' }], lastActionAt: 10000, nowMs: 11000 }
+      );
+      const pacePoll0 = AC95.computeToolBridgePacingSec(
+        [{ valid: true, tool: 'job_status' }],
+        { mergedResults: [{ ok: true, text: 'job-1 [running]' }], lastActionAt: 10000, nowMs: 11000, toolPollStreak: 0 }
+      );
+      const pacePoll2 = AC95.computeToolBridgePacingSec(
+        [{ valid: true, tool: 'job_status' }],
+        { mergedResults: [{ ok: true, text: 'job-1 [running]' }], lastActionAt: 10000, nowMs: 11000, toolPollStreak: 2 }
+      );
+      const paceAdaptive103 = AC95.computeToolBridgePacingSec(
+        [{ valid: true, tool: 'read_file' }],
+        { mergedResults: [{ ok: true, text: 'ok' }], lastActionAt: 10000, nowMs: 12000, adaptiveMinGapSec: 12 }
+      );
+      const dsThrottleSib103 = {
+        tagName: 'DIV',
+        textContent: 'Messages trop fr\u00e9quentes. Veuillez r\u00e9essayer plus tard.',
+        isConnected: true,
+        offsetParent: {},
+        getBoundingClientRect: () => ({ width: 320, height: 24 }),
+        closest: () => null,
+      };
+      const dsThrottleUser103 = {
+        tagName: 'DIV',
+        textContent: '<rebound_results>...</rebound_results>',
+        isConnected: true,
+        offsetParent: {},
+        nextElementSibling: dsThrottleSib103,
+        parentElement: null,
+        getBoundingClientRect: () => ({ width: 320, height: 24 }),
+        closest: () => null,
+      };
+      const dsThrottleDoc103 = {
+        querySelector: () => null,
+        querySelectorAll: sel => {
+          const s = String(sel);
+          if (s.includes('user')) return [dsThrottleUser103];
+          return [];
+        },
+      };
+      const dsDetectedThrottle103 = ds98.detectRateLimit(dsThrottleDoc103, 5000);
+      ok(
+        'v3.58.2 handles frequency-throttle notices (FR/EN/ZH) with progressive cooldown, ephemeral toast recovery, saved tool-result resend, and preventive anti-flood/polling pacing',
+        AC95.compareSemver(man97.version, '3.58.2') >= 0 &&
+          AC95.compareSemver(AC95.AUTOCONTINUE_VERSION, '3.58.2') >= 0 &&
+          Boolean(ftFr103 && ftFr103.isFrequencyThrottle && ftFr103.waitSeconds === 25) &&
+          Boolean(ftFrStreak2 && ftFrStreak2.waitSeconds === 90) &&
+          Boolean(ftEnHint103 && ftEnHint103.waitSeconds === 65) &&
+          Boolean(ftZh103 && ftZh103.waitSeconds === 45) &&
+          ftIgnoreNormal103 === null &&
+          ftNotTransient103 === true &&
+          dFreqWait103.action === 'wait_rate_limit' &&
+          dFreqWait103.isFrequencyThrottle === true &&
+          dFreqWait103.delaySec === 90 &&
+          dFreqRecoverGhost103.action === 'send_retry' &&
+          dFreqRecoverGhost103.isThrottleRecovery === true &&
+          dFreqRecoverBtn103.action === 'click_retry' &&
+          dFreqRecoverBtn103.isThrottleRecovery === true &&
+          dFreqLimit103.action === 'stop' &&
+          dFreqLimit103.reason === 'frequency_throttle_limit (5)' &&
+          paceNormal103.waitSeconds === 3 &&
+          paceNormal103.isActivePolling === false &&
+          pacePoll0.isActivePolling === true &&
+          pacePoll0.waitSeconds === 9 &&
+          pacePoll0.nextPollStreak === 1 &&
+          pacePoll2.waitSeconds === 24 &&
+          paceAdaptive103.waitSeconds === 10 &&
+          Boolean(dsDetectedThrottle103 && dsDetectedThrottle103.isFrequencyThrottle) &&
+          acSrc94.includes('lastToolResultPayload') &&
+          acSrc94.includes('waitedThrottleKey') &&
+          acSrc94.includes('adaptiveMinGapSec') &&
+          acSrc94.includes('computeToolBridgePacingSec('),
+        JSON.stringify({
+          ftFr103,
+          ftFrStreak2,
+          ftEnHint103,
+          ftZh103,
+          dFreqWait103,
+          dFreqRecoverGhost103,
+          dFreqRecoverBtn103,
+          dFreqLimit103,
+          paceNormal103,
+          pacePoll0,
+          pacePoll2,
+          paceAdaptive103,
+          dsDetectedThrottle103,
+        })
+      );
     }
   }
 

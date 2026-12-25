@@ -864,15 +864,12 @@ pub fn flatten_mcp_call_result(result: &Value) -> Result<String> {
     Ok(joined)
 }
 
-/// Detects stdio MCP servers whose startup spawns or attaches to a user browser / browser extension
-/// (e.g. `@playwright/mcp --extension`, `chrome-devtools-mcp`), so a broad unfiltered `ext_search`
-/// never unexpectedly launches a browser window or extension approval tab behind the user's back.
+/// Detects MCP servers whose startup or probe triggers an interactive user browser / extension
+/// approval dialog (e.g. `@playwright/mcp --extension`, `chrome-devtools-mcp`), so a broad
+/// unfiltered `ext_search` never unexpectedly launches a browser window or extension approval tab
+/// behind the user's back. Even when `url` is also configured (hybrid local HTTP daemon started
+/// with `--extension`), probing it can trigger Chrome's Playwright extension consent tab.
 pub(crate) fn is_interactive_browser_mcp_server(name: &str, cfg: &ExternalMcpServerConfig) -> bool {
-    if !cfg.url.trim().is_empty() {
-        return false;
-    }
-    let low_name = name.trim().to_ascii_lowercase();
-    let low_cmd = cfg.command.trim().to_ascii_lowercase();
     let low_args: Vec<String> = cfg
         .args
         .iter()
@@ -884,6 +881,11 @@ pub(crate) fn is_interactive_browser_mcp_server(name: &str, cfg: &ExternalMcpSer
     if has_ext_flag {
         return true;
     }
+    if !cfg.url.trim().is_empty() {
+        return false;
+    }
+    let low_name = name.trim().to_ascii_lowercase();
+    let low_cmd = cfg.command.trim().to_ascii_lowercase();
     let combined = format!("{low_name} {low_cmd} {}", low_args.join(" "));
     combined.contains("playwright-mcp")
         || combined.contains("@playwright/mcp")
@@ -3026,5 +3028,12 @@ other_section:
 
         let http_srv = mk("", &[], "http://127.0.0.1:8931/mcp");
         assert!(!is_interactive_browser_mcp_server("playwright", &http_srv));
+
+        let hybrid_ext_http = mk(
+            "playwright-mcp.cmd",
+            &["--extension", "--profile-dir-name", "Profile 29"],
+            "http://localhost:8931/mcp",
+        );
+        assert!(is_interactive_browser_mcp_server("playwright", &hybrid_ext_http));
     }
 }

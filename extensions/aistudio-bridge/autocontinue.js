@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.58.1';
+  const AUTOCONTINUE_VERSION = '3.58.2';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -1045,6 +1045,117 @@
     };
   }
 
+  const POLLING_TOOL_NAMES = new Set([
+    'job_status',
+    'list_jobs',
+    'check_access_request',
+  ]);
+
+  /**
+   * Detects short anti-flood / send-frequency rate-limit notices across FR/EN/ZH
+   * (e.g. DeepSeek "Messages trop frequentes. Veuillez reessayer plus tard.",
+   * "You are sending messages too quickly", "Too many requests", "发送消息过于频繁").
+   * Returns a progressive cooldown plan instead of immediate retry spam or hard stop.
+   */
+  function parseFrequencyThrottle(text, opts) {
+    const raw = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!raw || raw.length > 260) return null;
+    if (isManualStopBannerText(raw)) return null;
+    if (parseRateLimitBanner(raw)) return null;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    const isFreqThrottle = (
+      /\b(?:messages?\s+trop\s+frequent(?:e?s)?|requetes?\s+trop\s+frequent(?:e?s)?|envoyez?\s+des\s+messages?\s+trop\s+(?:vite|rapidement|frequemment)|trop\s+de\s+(?:messages|requetes|demandes)|ralentissez|veuillez\s+patienter\s+avant\s+d['’]envoyer)\b/i.test(ascii) ||
+      /\b(?:(?:sending\s+)?messages?\s+too\s+(?:fast|quick(?:ly)?|frequent(?:ly)?)|sending\s+too\s+(?:fast|quick(?:ly)?|many)|too\s+many\s+(?:messages|requests)|rate[\s-]*limit(?:ed)?(?:\s+exceeded)?|slow\s+down(?:,\s*you(?:'re|\s+are)\s+sending)?)\b/i.test(ascii) ||
+      /(?:\u53d1\u9001\u6d88\u606f\u8fc7\u4e8e\u9891\u7e41|\u6d88\u606f\u8fc7\u4e8e\u9891\u7e41|\u8bf7\u6c42\u8fc7\u4e8e\u9891\u7e41|\u64cd\u4f5c\u8fc7\u4e8e\u9891\u7e41|\u53d1\u9001\u592a\u5feb|\u8bf7\u6c42\u592a\u9891\u7e41)/.test(raw)
+    );
+    if (!isFreqThrottle) return null;
+
+    const o = opts || {};
+    const streak = Math.max(0, Number(o.streak || 0) || 0);
+    const ladder = [25, 45, 90, 150, 240];
+    let waitSeconds = ladder[Math.min(streak, ladder.length - 1)];
+
+    // Honor an explicit short wait hint if the notice specifies one (e.g. "try again in 60 seconds").
+    const expMatch = ascii.match(/\b(?:in|dans|after|apres|for|pendant)\s+(\d{1,3})\s*(s|sec|secs|secondes?|seconds?|m|min|mins|minutes?)\b/i);
+    if (expMatch) {
+      const n = parseInt(expMatch[1], 10);
+      if (Number.isFinite(n) && n > 0) {
+        const unit = String(expMatch[2] || 's').toLowerCase();
+        const sec = unit.startsWith('m') ? n * 60 : n;
+        waitSeconds = Math.max(15, Math.min(300, sec + 5));
+      }
+    }
+
+    return {
+      limited: true,
+      throttled: true,
+      isFrequencyThrottle: true,
+      rawText: raw.slice(0, 160),
+      resetAtMs: (Number.isFinite(o.nowMs) ? Number(o.nowMs) : Date.now()) + waitSeconds * 1000,
+      waitSeconds,
+      resetLabel: '',
+      streak,
+      reason: `frequency_throttle (${waitSeconds}s, #${streak + 1})`,
+    };
+  }
+
+  /**
+   * Computes preventive anti-flood pacing (in seconds) before submitting <rebound_results>
+   * on Chat-to-Agent surfaces (DeepSeek / Qwen). Enforces a minimum inter-send gap,
+   * honors user minDelaySec / jitter / adaptive post-throttle gap, and applies progressive
+   * backoff when the model is polling a still-running background job (e.g. job_status).
+   */
+  function computeToolBridgePacingSec(calls, opts) {
+    const o = opts || {};
+    const list = Array.isArray(calls) ? calls.filter(Boolean) : [];
+    const results = Array.isArray(o.mergedResults) ? o.mergedResults : [];
+    const nowMs = Number.isFinite(Number(o.nowMs)) ? Number(o.nowMs) : Date.now();
+    const lastActionAt = Number(o.lastActionAt || 0) || 0;
+    const baseMinGapSec = Math.max(0, Math.min(60, Number(o.baseMinGapSec != null ? o.baseMinGapSec : 4) || 0));
+    const userMinDelaySec = Math.max(0, Math.min(300, Number(o.minDelaySec || 0) || 0));
+    const adaptiveMinGapSec = Math.max(0, Math.min(60, Number(o.adaptiveMinGapSec || 0) || 0));
+    const jitterSec = Number(o.jitterMaxSec || 0) > 0 ? computeSafeJitterSec(o.jitterMaxSec, o.rng) : 0;
+
+    const allPolling = list.length > 0 && list.every(c => c && c.valid && POLLING_TOOL_NAMES.has(String(c.tool || '').toLowerCase()));
+    const resultStillRunning = results.some(r => {
+      if (!r) return false;
+      const t = String(r.text || '');
+      return /\b(?:running|in_progress|pending|queued)\b/i.test(t) && !/\b(?:exited|completed|finished|failed|stopped)\b/i.test(t);
+    });
+    const sameCallRepeated = Boolean(o.currentToolCallSig && o.lastToolCallSig && o.currentToolCallSig === o.lastToolCallSig);
+    const isActivePolling = Boolean(allPolling && (resultStillRunning || sameCallRepeated));
+
+    const pollStreak = Math.max(0, Number(o.toolPollStreak || 0) || 0);
+    const pollLadder = [10, 15, 25, 35, 45];
+    const pollTargetSec = isActivePolling ? pollLadder[Math.min(pollStreak, pollLadder.length - 1)] : 0;
+
+    const targetGapSec = Math.max(baseMinGapSec, userMinDelaySec, adaptiveMinGapSec, pollTargetSec);
+    const elapsedSec = lastActionAt > 0 ? Math.max(0, (nowMs - lastActionAt) / 1000) : targetGapSec;
+    // For active polling or explicit minDelaySec, wait relative to lastActionAt (so fast 1ms polls actually space out).
+    const remGapSec = lastActionAt > 0
+      ? Math.max(0, Math.ceil(targetGapSec - elapsedSec))
+      : Math.max(userMinDelaySec, pollTargetSec);
+    const waitSeconds = Math.min(300, remGapSec + (remGapSec > 0 || jitterSec > 0 ? jitterSec : 0));
+
+    let reason = '';
+    if (isActivePolling && pollTargetSec >= Math.max(baseMinGapSec, userMinDelaySec, adaptiveMinGapSec)) {
+      reason = `tool_poll_backoff (${waitSeconds}s, #${pollStreak + 1})`;
+    } else if (adaptiveMinGapSec > baseMinGapSec && adaptiveMinGapSec >= userMinDelaySec) {
+      reason = `adaptive_antiflood (${waitSeconds}s)`;
+    } else if (userMinDelaySec > 0 && userMinDelaySec >= baseMinGapSec) {
+      reason = `min_delay (${waitSeconds}s)`;
+    } else if (waitSeconds > 0) {
+      reason = `antiflood_gap (${waitSeconds}s)`;
+    }
+
+    return {
+      waitSeconds,
+      isActivePolling,
+      nextPollStreak: isActivePolling ? Math.min(pollStreak + 1, 6) : 0,
+      reason,
+    };
+  }
+
   // ---- Native Usage / Quota Tracking (Gemini Web 5h/7d live + Claude.ai 90% banner) ----
 
   const SUPPORTED_QUOTA_PLATFORMS = Object.freeze([
@@ -1397,6 +1508,7 @@
     if (!raw) return false;
     if (isManualStopBannerText(raw)) return false;
     if (parseRateLimitBanner(raw)) return false;
+    if (parseFrequencyThrottle(raw)) return false;
     const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
     return /(something went wrong|une erreur s'est produite|network error|erreur reseau|try again|reessayer|temporarily unavailable|rate limit|too many requests|connection lost|connexion perdue|failed to generate)/i.test(ascii);
   }
@@ -1406,6 +1518,7 @@
     if (!raw) return false;
     if (isManualStopBannerText(raw)) return false;
     if (parseRateLimitBanner(raw)) return false;
+    if (parseFrequencyThrottle(raw)) return false;
     if (isTransientErrorText(raw)) return true;
     const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
     return /(server is busy|serveur.*occupe|service unavailable|service indisponible|\u670d\u52a1\u5668\u7e41\u5fd9)/i.test(ascii);
@@ -1445,7 +1558,7 @@
       if (excludedTurnSel && box.closest && box.closest(excludedTurnSel)) continue;
       if (isInsideEarlierTurn(box) || !isVisible(box)) continue;
       const boxTxt = String(box.textContent || '').replace(/\s+/g, ' ').trim();
-      if (!boxTxt || boxTxt.length > 360 || !isRetryableErrorText(boxTxt)) continue;
+      if (!boxTxt || boxTxt.length > 360 || (!isRetryableErrorText(boxTxt) && !parseFrequencyThrottle(boxTxt))) continue;
       const btns = typeof box.querySelectorAll === 'function'
         ? [...box.querySelectorAll('button, [role="button"]')]
         : [];
@@ -1456,12 +1569,19 @@
       }
     }
 
-    // 2. Fallback: ONLY when an active retryable error text is detected elsewhere on the page,
+    // 2. Fallback: ONLY when an active retryable error or frequency-throttle notice is detected elsewhere on the page,
     // allow a Retry button strictly inside the LAST model turn (never an earlier message).
     const activeErr = adapter && typeof adapter.detectErrorText === 'function'
       ? String(adapter.detectErrorText(root) || '').trim()
       : '';
-    if (!activeErr || !isRetryableErrorText(activeErr) || !lastTurn || typeof lastTurn.querySelectorAll !== 'function') {
+    const activeRl = adapter && typeof adapter.detectRateLimit === 'function'
+      ? adapter.detectRateLimit(root)
+      : null;
+    const hasFreqRl = Boolean(activeRl && activeRl.isFrequencyThrottle);
+    if ((!activeErr || !isRetryableErrorText(activeErr)) && !hasFreqRl) {
+      return null;
+    }
+    if (!lastTurn || typeof lastTurn.querySelectorAll !== 'function') {
       return null;
     }
     const turnBtns = [...lastTurn.querySelectorAll('button, [role="button"]')];
@@ -1519,8 +1639,13 @@
       return { state: 'user_stopped', action: 'stop', reason: 'user_stopped_generation' };
     }
 
-    // Never fire a retry or auto-continue while the latest user turn has not yet received a model response.
-    if (snap.pendingUserTurn) {
+    // Never fire a retry or auto-continue while the latest user turn has not yet received a model response,
+    // UNLESS a rate-limit, frequency-throttle notice, or post-throttle recovery is active.
+    const earlyFreqThrottle = (snap.rateLimit && snap.rateLimit.isFrequencyThrottle)
+      ? snap.rateLimit
+      : (parseFrequencyThrottle(snap.errorText, { streak: hist.freqThrottleStreak, nowMs: hist.nowMs })
+        || parseFrequencyThrottle(snap.lastTurnText, { streak: hist.freqThrottleStreak, nowMs: hist.nowMs }));
+    if (snap.pendingUserTurn && !(snap.rateLimit && snap.rateLimit.limited) && !earlyFreqThrottle && !hist.freqThrottleCooldownElapsed) {
       return { state: 'awaiting_response', action: 'wait', reason: 'awaiting_model_response' };
     }
 
@@ -1675,6 +1800,36 @@
       };
     }
 
+    // Frequency / anti-flood throttle ("Messages trop frequentes. Veuillez reessayer plus tard.", etc.)
+    // takes priority over transient retry and stagnation so we cool down progressively instead of spamming or hard-stopping.
+    const rawFreqThrottle = earlyFreqThrottle || (rateLimit && rateLimit.isFrequencyThrottle ? rateLimit : null);
+    if ((rawFreqThrottle && rawFreqThrottle.throttled) || hist.freqThrottleCooldownElapsed) {
+      const freqStreak = Math.max(0, Number(hist.freqThrottleStreak || 0) || 0);
+      if (hist.freqThrottleCooldownElapsed) {
+        return gateQuotaWrapUp({
+          state: 'transient_error',
+          action: snap.hasRetryButton ? 'click_retry' : 'send_retry',
+          isThrottleRecovery: true,
+          reason: `frequency_throttle_recovery (#${Math.max(1, freqStreak)})`,
+        });
+      }
+      if (freqStreak >= 5) {
+        return { state: 'rate_limit', action: 'stop', reason: 'frequency_throttle_limit (5)' };
+      }
+      const scaledFreq = (rawFreqThrottle && rawFreqThrottle.rawText && Number(rawFreqThrottle.streak || 0) !== freqStreak)
+        ? (parseFrequencyThrottle(rawFreqThrottle.rawText, { streak: freqStreak, nowMs: hist.nowMs }) || rawFreqThrottle)
+        : rawFreqThrottle;
+      return {
+        state: 'rate_limit',
+        action: 'wait_rate_limit',
+        isFrequencyThrottle: true,
+        delaySec: Number((scaledFreq && scaledFreq.waitSeconds) || 25),
+        resetAtMs: Number((scaledFreq && scaledFreq.resetAtMs) || 0),
+        resetLabel: '',
+        reason: (scaledFreq && scaledFreq.reason) || `frequency_throttle (${Number((scaledFreq && scaledFreq.waitSeconds) || 25)}s, #${freqStreak + 1})`,
+      };
+    }
+
     if (isRetryableErrorText(errText)) {
       if (rateLimit && rateLimit.limited) {
         return gateRateLimit({ state: 'transient_error', action: 'send_retry', reason: 'rate_limit' });
@@ -1721,7 +1876,10 @@
       if (!gated || gated.action === 'stop' || gated.isWrapUp) {
         return gated;
       }
-      const minDelaySec = Math.max(0, Math.min(300, Number(hist.minDelaySec || 0) || 0));
+      const minDelaySec = Math.max(
+        0,
+        Math.min(300, Math.max(Number(hist.minDelaySec || 0) || 0, Number(hist.adaptiveMinGapSec || 0) || 0))
+      );
       const asyncCue = detectAsyncProcessWaitCue(text, {
         defaultSec: hist.asyncWaitDefaultSec,
         maxSec: hist.maxAsyncWaitSec,
@@ -3567,6 +3725,7 @@
     },
     hasPendingUnansweredUserTurn(doc) {
       const root = doc || document;
+      if (this.detectRateLimit(root) || this.detectErrorText(root) || this.findRetryButton(root)) return false;
       const userTurns = this.findUserTurns(root);
       if (!userTurns.length) return false;
       const modelTurns = this.findModelTurns(root);
@@ -4046,7 +4205,7 @@
         if (!el || inTurn(el) || !isVisible(el)) return null;
         const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
         if (!txt || txt.length > 320) return null;
-        return parseRateLimitBanner(txt);
+        return parseRateLimitBanner(txt) || parseFrequencyThrottle(txt);
       };
       // 1. Check compact elements near the composer (e.g. Gemini "Limit reached · Resets at 21:03")
       const composer = this.findComposer(root);
@@ -4059,11 +4218,12 @@
           if (hit) return hit;
         }
       }
-      // 2. Fallback: global banners / alerts outside conversation turns
+      // 2. Fallback: global banners / alerts / toasts outside conversation turns
       const bannerSelectors = [
         '[role="alert"]',
         '[role="status"]',
         'snack-bar-container',
+        '[class*="toast" i]',
         '[class*="limit"]',
         '[class*="quota"]',
         '[class*="banner"]',
@@ -4072,6 +4232,14 @@
       for (const sel of bannerSelectors) {
         for (const el of root.querySelectorAll(sel)) {
           const hit = tryEl(el);
+          if (hit) return hit;
+        }
+      }
+      const lastM = modelTurns.length ? modelTurns[modelTurns.length - 1] : null;
+      if (lastM) {
+        const lt = this.extractTurnText(lastM);
+        if (lt && lt.length <= 260) {
+          const hit = parseFrequencyThrottle(lt);
           if (hit) return hit;
         }
       }
@@ -4862,6 +5030,7 @@
     },
     hasPendingUnansweredUserTurn(doc) {
       const root = doc || document;
+      if (this.detectRateLimit(root) || this.detectErrorText(root) || this.findRetryButton(root)) return false;
       const users = this.findUserTurns(root);
       if (!users.length) return false;
       const lastUser = users[users.length - 1];
@@ -4942,7 +5111,7 @@
         if (!el || el.closest('#rebound-autocontinue-host') || isInsideTurn(el) || !isVisible(el)) return null;
         const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
         if (!txt || txt.length > 320) return null;
-        return parseRateLimitBanner(txt, nowMs);
+        return parseRateLimitBanner(txt, nowMs) || parseFrequencyThrottle(txt, { nowMs });
       };
       const selectors = [
         '[role="alert"]',
@@ -4950,16 +5119,27 @@
         '[data-testid*="limit" i]',
         '[data-testid*="usage" i]',
         '[data-testid*="banner" i]',
+        '[class*="toast" i]',
         '[class*="limit" i]',
         '[class*="quota" i]',
         '[class*="banner" i]',
         '[class*="warning" i]',
+        '[class*="error" i]',
         'form div, form p, form span',
         'fieldset div, fieldset p, fieldset span',
       ];
       for (const sel of selectors) {
         for (const el of root.querySelectorAll(sel)) {
           const hit = tryEl(el);
+          if (hit) return hit;
+        }
+      }
+      const models = this.findModelTurns(root);
+      const lastM = models.length ? models[models.length - 1] : null;
+      if (lastM) {
+        const lt = this.extractTurnText(lastM);
+        if (lt && lt.length <= 260) {
+          const hit = parseFrequencyThrottle(lt, { nowMs });
           if (hit) return hit;
         }
       }
@@ -5315,6 +5495,7 @@
     },
     hasPendingUnansweredUserTurn(doc) {
       const root = doc || document;
+      if (this.detectRateLimit(root) || this.detectErrorText(root) || this.findRetryButton(root)) return false;
       const users = this.findUserTurns(root);
       if (!users.length) return false;
       const lastUser = users[users.length - 1];
@@ -5392,13 +5573,52 @@
       const isInsideTurn = el => Boolean(
         el && el.closest && el.closest('.ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"]')
       );
-      for (const sel of ['[role="alert"]', '[role="status"]', '[class*="limit" i]', '[class*="banner" i]', '[class*="warning" i]']) {
+      for (const sel of [
+        '[role="alert"]',
+        '[role="status"]',
+        '.ds-message-error',
+        '[class*="toast" i]',
+        '[class*="notice" i]',
+        '[class*="notification" i]',
+        '[class*="limit" i]',
+        '[class*="banner" i]',
+        '[class*="warning" i]',
+        '[class*="error" i]',
+      ]) {
         for (const el of root.querySelectorAll(sel)) {
           if (!el || (el.closest && el.closest('#rebound-autocontinue-host')) || isInsideTurn(el) || !isVisible(el)) continue;
           const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
           if (!txt || txt.length > 320) continue;
-          const hit = parseRateLimitBanner(txt, nowMs);
+          const hit = parseRateLimitBanner(txt, nowMs) || parseFrequencyThrottle(txt, { nowMs });
           if (hit) return hit;
+        }
+      }
+      // DeepSeek also renders "Messages trop frequentes. Veuillez reessayer plus tard." inline
+      // right beneath the user bubble (either as the latest model turn or a sibling .ds-message).
+      const models = this.findModelTurns(root);
+      const lastM = models.length ? models[models.length - 1] : null;
+      if (lastM) {
+        const lt = this.extractTurnText(lastM);
+        if (lt && lt.length <= 260) {
+          const hit = parseFrequencyThrottle(lt, { nowMs });
+          if (hit) return hit;
+        }
+      }
+      const users = this.findUserTurns(root);
+      const lastU = users.length ? users[users.length - 1] : null;
+      if (lastU) {
+        const sibs = [
+          lastU.nextElementSibling,
+          lastU.parentElement && lastU.parentElement.nextElementSibling,
+        ].filter(Boolean);
+        for (const sib of sibs) {
+          if (sib.closest && sib.closest('#rebound-autocontinue-host')) continue;
+          if (!isVisible(sib)) continue;
+          const st = String(sib.textContent || '').replace(/\s+/g, ' ').trim();
+          if (st && st.length <= 260) {
+            const hit = parseFrequencyThrottle(st, { nowMs }) || parseRateLimitBanner(st, nowMs);
+            if (hit) return hit;
+          }
         }
       }
       return null;
@@ -5710,6 +5930,7 @@
     },
     hasPendingUnansweredUserTurn(doc) {
       const root = doc || document;
+      if (this.detectRateLimit(root) || this.detectErrorText(root) || this.findRetryButton(root)) return false;
       const users = this.findUserTurns(root);
       if (!users.length) return false;
       const lastUser = users[users.length - 1];
@@ -5786,12 +6007,31 @@
       const isInsideTurn = el => Boolean(
         el && el.closest && el.closest('.response-message-content, [data-message-author-role="assistant"], [data-message-author-role="user"]')
       );
-      for (const sel of ['[role="alert"]', '[role="status"]', '[class*="limit" i]', '[class*="banner" i]', '[class*="warning" i]']) {
+      for (const sel of [
+        '[role="alert"]',
+        '[role="status"]',
+        '[class*="toast" i]',
+        '[class*="notice" i]',
+        '[class*="notification" i]',
+        '[class*="limit" i]',
+        '[class*="banner" i]',
+        '[class*="warning" i]',
+        '[class*="error" i]',
+      ]) {
         for (const el of root.querySelectorAll(sel)) {
           if (!el || (el.closest && el.closest('#rebound-autocontinue-host')) || isInsideTurn(el) || !isVisible(el)) continue;
           const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
           if (!txt || txt.length > 320) continue;
-          const hit = parseRateLimitBanner(txt, nowMs);
+          const hit = parseRateLimitBanner(txt, nowMs) || parseFrequencyThrottle(txt, { nowMs });
+          if (hit) return hit;
+        }
+      }
+      const models = this.findModelTurns(root);
+      const lastM = models.length ? models[models.length - 1] : null;
+      if (lastM) {
+        const lt = this.extractTurnText(lastM);
+        if (lt && lt.length <= 260) {
+          const hit = parseFrequencyThrottle(lt, { nowMs });
           if (hit) return hit;
         }
       }
@@ -6250,6 +6490,12 @@
       consecutiveSubmitFails: 0,
       allowCount: 0,
       asyncWaitStreak: 0,
+      freqThrottleStreak: 0,
+      adaptiveMinGapSec: 0,
+      healthyTurnsSinceThrottle: 0,
+      toolPollStreak: 0,
+      lastToolCallSig: '',
+      lastToolResultPayload: '',
       status: 'off', // off | watching | generating | allowing | cooldown | waiting | sent | stopped | paused_manual_stop | done
       statusReason: '',
       pausedByManualStop: false,
@@ -6259,6 +6505,7 @@
       delayTurnKey: '',
       delayIsAsyncWait: false,
       delayIsRateLimit: false,
+      delayIsFrequencyThrottle: false,
       delayIsHourlyCap: false,
       delayResetLabel: '',
       drawerOpen: false,
@@ -7356,10 +7603,59 @@
         }
       }
 
+      // Anti-flood pacing + hourly cap before submitting <rebound_results> (prevents "Messages trop frequentes" on DeepSeek/Qwen)
+      const currentToolCallSig = calls.map(c => `${c && c.project || ''}:${c && c.tool || ''}:${JSON.stringify(c && c.arguments || {})}`).join('|');
+      const pacing = computeToolBridgePacingSec(calls, {
+        mergedResults,
+        lastActionAt: state.lastActionAt,
+        nowMs: Date.now(),
+        minDelaySec: state.minDelaySec,
+        adaptiveMinGapSec: state.adaptiveMinGapSec,
+        jitterMaxSec: state.jitterMaxSec,
+        toolPollStreak: state.toolPollStreak,
+        lastToolCallSig: state.lastToolCallSig,
+        currentToolCallSig,
+      });
+      state.toolPollStreak = pacing.nextPollStreak;
+      state.lastToolCallSig = currentToolCallSig;
+      if (pacing.waitSeconds > 0 && state.enabled) {
+        const paceEnd = Date.now() + pacing.waitSeconds * 1000;
+        state.delayTotalSec = pacing.waitSeconds;
+        state.delayUntil = paceEnd;
+        state.delayReason = pacing.reason || `antiflood_gap (${pacing.waitSeconds}s)`;
+        state.delayTurnKey = turnKey;
+        state.delayIsAsyncWait = Boolean(pacing.isActivePolling);
+        state.delayIsRateLimit = false;
+        state.delayIsFrequencyThrottle = false;
+        state.delayIsHourlyCap = false;
+        state.status = 'cooldown';
+        state.statusReason = `Waiting ${pacing.waitSeconds}s / ${pacing.waitSeconds}s (${state.delayReason})`;
+        addLog('wait', `Anti-flood pacing: waiting ${pacing.waitSeconds}s before sending tool result (${state.delayReason})`, true);
+        render();
+        while (Date.now() < paceEnd) {
+          if (!state.enabled) {
+            clearDelayState();
+            return false;
+          }
+          const remSec = Math.max(1, Math.ceil((paceEnd - Date.now()) / 1000));
+          state.status = 'cooldown';
+          state.statusReason = `Waiting ${remSec}s / ${pacing.waitSeconds}s (${state.delayReason})`;
+          render();
+          await bgSleep(Math.min(600, Math.max(80, paceEnd - Date.now())));
+        }
+        clearDelayState();
+        if (!state.enabled) return false;
+      }
+
+      if (!gateAndArmHourlyCap(turnKey)) {
+        return false;
+      }
+
       seenToolTurnKeys.add(turnKey);
       seenTurnKeys.add(turnKey);
       lastProcessedEl = lastTurn;
       lastProcessedRaw = lastTurn ? (lastTurn.textContent || '') : rawText;
+      state.lastToolResultPayload = formatted;
       recordAutoInjectedPrompt(formatted);
       const sendRes = await adapter.submitPrompt(document, formatted, {
         allowNonEmpty: true,
@@ -7375,6 +7671,15 @@
         state.consecutiveCount += 1;
         state.allowCount = 0;
         state.lastActionAt = Date.now();
+        if (state.freqThrottleStreak > 0 || state.adaptiveMinGapSec > 0) {
+          state.freqThrottleStreak = 0;
+          waitedThrottleKey = '';
+          state.healthyTurnsSinceThrottle = Number(state.healthyTurnsSinceThrottle || 0) + 1;
+          if (state.healthyTurnsSinceThrottle >= 2 && state.adaptiveMinGapSec > 0) {
+            state.adaptiveMinGapSec = Math.max(0, state.adaptiveMinGapSec - 4);
+            state.healthyTurnsSinceThrottle = 0;
+          }
+        }
         // Executing real MCP tools changes external state; reset text stagnation history so repeated
         // verification/status tool calls never falsely trigger identical_response.
         state.previousTexts = [];
@@ -7459,6 +7764,7 @@
     let pendingSettleDueAt = 0;
     let pendingAllowDueAt = 0;
     let waitedTurnKey = '';
+    let waitedThrottleKey = '';
     let settleTimer = null;
     let allowTimer = null;
     let delayTimer = null;
@@ -7479,6 +7785,7 @@
       state.delayTurnKey = '';
       state.delayIsAsyncWait = false;
       state.delayIsRateLimit = false;
+      state.delayIsFrequencyThrottle = false;
       state.delayIsHourlyCap = false;
       state.delayResetLabel = '';
       if (delayTimer) {
@@ -7567,6 +7874,12 @@
       state.consecutiveRetries = 0;
       state.allowCount = 0;
       state.asyncWaitStreak = 0;
+      state.freqThrottleStreak = 0;
+      state.adaptiveMinGapSec = 0;
+      state.healthyTurnsSinceThrottle = 0;
+      state.toolPollStreak = 0;
+      state.lastToolCallSig = '';
+      state.lastToolResultPayload = '';
       state.mcpBusySince = 0;
       state.composerDraftArmed = false;
       state.queuedDraftSig = '';
@@ -7584,6 +7897,7 @@
       seenToolTurnKeys.clear();
       chatCallStatuses.clear();
       waitedTurnKey = '';
+      waitedThrottleKey = '';
       state.previousTexts = [];
       attachedTurnKeys.clear();
       extractedTurnKeys.clear();
@@ -7929,6 +8243,8 @@
         state.consecutiveSubmitFails = 0;
         state.allowCount = 0;
         state.asyncWaitStreak = 0;
+        state.freqThrottleStreak = 0;
+        state.toolPollStreak = 0;
         state.mcpBusySince = 0;
         state.sessionWrapUpSent = false;
         state.justEnabled = true;
@@ -7943,6 +8259,7 @@
         state.lastUrl = location.href;
         state.boundConversationUrl = location.href;
         waitedTurnKey = '';
+        waitedThrottleKey = '';
         state.previousTexts = [];
         state.status = 'watching';
         state.statusReason = 'Watching for turn end';
@@ -8088,7 +8405,9 @@
         return;
       }
 
-      if (typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document)) {
+      const hasActiveRateLimitNow = Boolean(typeof adapter.detectRateLimit === 'function' && adapter.detectRateLimit(document));
+      const hasActiveErrNow = Boolean(typeof adapter.detectErrorText === 'function' && adapter.detectErrorText(document));
+      if (!hasActiveRateLimitNow && !hasActiveErrNow && !waitedThrottleKey && typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document)) {
         if (state.safePending) clearSafePending({ markSeen: state.safePending.buttonKind !== 'allow' });
         pendingSettleDueAt = 0;
         state.idleDraftSince = 0;
@@ -8245,7 +8564,7 @@
       // If we are counting down a smart delay / async wait / rate-limit reset on this turn, update countdown or fire when due
       if (state.delayUntil > 0) {
         const nowTs = Date.now();
-        if (state.delayIsRateLimit && typeof adapter.detectRateLimit === 'function') {
+        if (state.delayIsRateLimit && !state.delayIsFrequencyThrottle && typeof adapter.detectRateLimit === 'function') {
           const rlStillActive = adapter.detectRateLimit(document);
           if (!rlStillActive) {
             clearDelayState();
@@ -8260,7 +8579,9 @@
           state.statusReason = state.delayIsRateLimit
             ? (state.delayResetLabel
               ? `Rate limit · resets at ${state.delayResetLabel} (${formatCountdownCompact(rem)} left)`
-              : `Rate limit · waiting ${formatCountdownCompact(rem)}`)
+              : state.delayIsFrequencyThrottle
+                ? `Anti-flood cooldown · waiting ${formatCountdownCompact(rem)} (${state.delayReason})`
+                : `Rate limit · waiting ${formatCountdownCompact(rem)}`)
             : state.delayIsHourlyCap
               ? `Hourly cap reached (${state.delayReason}) · waiting ${formatCountdownCompact(rem)}`
               : `Waiting ${rem}s / ${state.delayTotalSec}s (${state.delayReason})`;
@@ -8270,8 +8591,11 @@
         const finishedKey = state.delayTurnKey;
         const wasAsync = state.delayIsAsyncWait;
         const wasRateLimit = state.delayIsRateLimit;
+        const wasFreqThrottle = state.delayIsFrequencyThrottle;
         clearDelayState();
-        if (!wasRateLimit) {
+        if (wasFreqThrottle) {
+          waitedThrottleKey = finishedKey || '__throttled__';
+        } else if (!wasRateLimit) {
           waitedTurnKey = finishedKey || '__waited__';
         }
         if (wasAsync) {
@@ -8291,6 +8615,7 @@
       const confirmBtn = typeof adapter.findConfirmButton === 'function' ? adapter.findConfirmButton(document) : null;
       const retryBtn = adapter.findRetryButton(document);
       const errorText = adapter.detectErrorText(document);
+      const activeRateLimit = typeof adapter.detectRateLimit === 'function' ? adapter.detectRateLimit(document) : null;
 
       const hasArmedDraft = Boolean(state.composerDraftArmed && draftInfo.hasDraft);
       const hasQueuedAttach = Boolean(
@@ -8307,6 +8632,8 @@
           !confirmBtn &&
           !retryBtn &&
           !errorText &&
+          !activeRateLimit &&
+          !waitedThrottleKey &&
           !hasArmedDraft &&
           !hasQueuedAttach
         ) {
@@ -8322,7 +8649,7 @@
         }
       }
 
-      // O(1) idle skip when nothing changed and no continue/confirm/retry control, busy MCP job, queued attachment, or armed draft is pending
+      // O(1) idle skip when nothing changed and no continue/confirm/retry control, rate limit, busy MCP job, queued attachment, or armed draft is pending
       if (
         state.status !== 'generating' &&
         state.status !== 'mcp_busy' &&
@@ -8333,6 +8660,8 @@
         !confirmBtn &&
         !retryBtn &&
         !errorText &&
+        !activeRateLimit &&
+        !waitedThrottleKey &&
         !hasArmedDraft &&
         !hasQueuedAttach &&
         lastTurn === lastProcessedEl &&
@@ -8354,6 +8683,8 @@
         !confirmBtn &&
         !retryBtn &&
         !errorText &&
+        !activeRateLimit &&
+        !waitedThrottleKey &&
         !hasArmedDraft &&
         !hasQueuedAttach &&
         seenTurnKeys.has(turnKey)
@@ -8618,12 +8949,15 @@
       if (lastActedTurnEl && !isSameActedTurn(lastTurn, turns.length, cleanText)) {
         clearActedTurn();
       }
+      const hasThrottleRecoveryNow = Boolean(waitedThrottleKey && (waitedThrottleKey === turnKey || waitedThrottleKey === '__throttled__'));
       if (
         isSameActedTurn(lastTurn, turns.length, cleanText) &&
         !continueBtn &&
         !confirmBtn &&
         !retryBtn &&
-        !errorText
+        !errorText &&
+        !rateLimit &&
+        !hasThrottleRecoveryNow
       ) {
         if (cleanText) seenTurnKeys.add(turnKey);
         lastProcessedEl = lastTurn;
@@ -8748,6 +9082,9 @@
         alreadyExtractedTurn: extractedTurnKeys.has(turnKey),
         consumedAttachmentIds,
         minDelaySec: state.minDelaySec,
+        adaptiveMinGapSec: state.adaptiveMinGapSec,
+        freqThrottleStreak: state.freqThrottleStreak,
+        freqThrottleCooldownElapsed: hasThrottleRecoveryNow,
         asyncWaitDefaultSec: state.asyncWaitDefaultSec,
         maxAsyncWaitSec: state.maxAsyncWaitSec,
         asyncWaitStreak: state.asyncWaitStreak,
@@ -8787,19 +9124,30 @@
       }
 
       if (effectiveDecision.action === 'wait_rate_limit') {
+        const isFreq = Boolean(effectiveDecision.isFrequencyThrottle);
         const rlDelaySec = Math.max(15, Number(effectiveDecision.delaySec || 0));
         clearDelayState();
+        if (isFreq) {
+          state.freqThrottleStreak = Number(state.freqThrottleStreak || 0) + 1;
+          state.healthyTurnsSinceThrottle = 0;
+          const gapLadder = [8, 12, 18, 25];
+          const nextGap = gapLadder[Math.min(state.freqThrottleStreak - 1, gapLadder.length - 1)];
+          state.adaptiveMinGapSec = Math.max(Number(state.adaptiveMinGapSec || 0), nextGap);
+        }
         state.delayTotalSec = rlDelaySec;
         state.delayUntil = Date.now() + rlDelaySec * 1000;
         state.delayReason = effectiveDecision.reason || 'rate_limit';
         state.delayTurnKey = turnKey;
         state.delayIsAsyncWait = false;
         state.delayIsRateLimit = true;
+        state.delayIsFrequencyThrottle = isFreq;
         state.delayResetLabel = String(effectiveDecision.resetLabel || '');
         state.status = 'cooldown';
         state.statusReason = state.delayResetLabel
           ? `Rate limit · resets at ${state.delayResetLabel} (${formatCountdownCompact(rlDelaySec)} left)`
-          : `Rate limit · waiting ${formatCountdownCompact(rlDelaySec)}`;
+          : isFreq
+            ? `Anti-flood cooldown · waiting ${formatCountdownCompact(rlDelaySec)} (next min gap ${state.adaptiveMinGapSec}s)`
+            : `Rate limit · waiting ${formatCountdownCompact(rlDelaySec)}`;
         addLog('wait', state.statusReason, true);
         delayTimer = setTimeout(() => {
           delayTimer = null;
@@ -8808,6 +9156,15 @@
         }, Math.min(rlDelaySec * 1000 + 80, 2147483000));
         render();
         return;
+      }
+      if (!effectiveDecision.isThrottleRecovery && (state.freqThrottleStreak > 0 || state.adaptiveMinGapSec > 0) && effectiveDecision.action !== 'wait') {
+        state.freqThrottleStreak = 0;
+        waitedThrottleKey = '';
+        state.healthyTurnsSinceThrottle = Number(state.healthyTurnsSinceThrottle || 0) + 1;
+        if (state.healthyTurnsSinceThrottle >= 2 && state.adaptiveMinGapSec > 0) {
+          state.adaptiveMinGapSec = Math.max(0, state.adaptiveMinGapSec - 4);
+          state.healthyTurnsSinceThrottle = 0;
+        }
       }
 
       // Smart pre-continue delay / random jitter / async-process wait countdown (avoids tight-looping while an external task is still running)
@@ -9258,34 +9615,36 @@
           }
           return;
         }
-        if (effectiveDecision.action === 'click_retry' && retryBtn && isRetryableErrorText(errorText)) {
-          state.consecutiveRetries += 1;
+        if (effectiveDecision.action === 'click_retry' && retryBtn && (isRetryableErrorText(errorText) || effectiveDecision.isThrottleRecovery)) {
+          if (!effectiveDecision.isThrottleRecovery) {
+            state.consecutiveRetries += 1;
+          } else {
+            waitedThrottleKey = '';
+          }
           state.lastActionAt = Date.now();
           recordHourlyAction();
           retryBtn.click();
           state.status = 'sent';
-          state.statusReason = `Retry #${state.consecutiveRetries}/${state.maxRetries}`;
-          addLog('retry', `Clicked Retry (${state.consecutiveRetries}/${state.maxRetries})`, true);
+          state.statusReason = effectiveDecision.isThrottleRecovery
+            ? `Resumed after anti-flood cooldown (clicked Retry)`
+            : `Retry #${state.consecutiveRetries}/${state.maxRetries}`;
+          addLog('retry', state.statusReason, true);
           return;
         }
         if (effectiveDecision.action === 'send_retry') {
-          state.consecutiveRetries += 1;
+          const isThrottleRec = Boolean(effectiveDecision.isThrottleRecovery);
+          if (isThrottleRec) waitedThrottleKey = ''; else state.consecutiveRetries += 1;
           state.lastActionAt = Date.now();
-          const basePrompt = buildContinuationPrompt(snapshot, state, state.consecutiveCount + 1);
+          const reuseTool = Boolean(isThrottleRec && adapter.supportsToolBridge && state.lastToolResultPayload && (state.lastSubmittedPrompt === state.lastToolResultPayload || parseFrequencyThrottle(cleanText || errorText)));
+          const basePrompt = reuseTool ? state.lastToolResultPayload : buildContinuationPrompt(snapshot, state, state.consecutiveCount + 1);
           recordAutoInjectedPrompt(basePrompt);
-          const sendRes = await adapter.submitPrompt(document, basePrompt, {
-            allowNonEmpty: true,
-            allowStaleOnly: true,
-            lastSubmittedPrompt: state.lastSubmittedPrompt,
-            autoInjectedPrompts: state.autoInjectedPrompts,
-          });
-          const sentOk = Boolean(sendRes && (sendRes === true || sendRes.ok));
-          if (sentOk) {
+          const sendRes = await adapter.submitPrompt(document, basePrompt, { allowNonEmpty: true, allowStaleOnly: true, lastSubmittedPrompt: state.lastSubmittedPrompt, autoInjectedPrompts: state.autoInjectedPrompts });
+          if (sendRes && (sendRes === true || sendRes.ok)) {
             recordHourlyAction();
             state.consecutiveSubmitFails = 0;
             state.lastSubmittedPrompt = basePrompt;
             state.composerDraftArmed = false;
-            if (cleanText) {
+            if (cleanText && !isThrottleRec) {
               state.previousTexts.push(cleanText);
               if (state.previousTexts.length > 6) state.previousTexts.shift();
               seenTurnKeys.add(turnKey);
@@ -9294,8 +9653,10 @@
             lastProcessedRaw = rawText;
             markTurnActed(lastTurn, turns.length, cleanText);
             state.status = 'sent';
-            state.statusReason = `Retry prompt #${state.consecutiveRetries}/${state.maxRetries}`;
-            addLog('retry', `Sent retry prompt (${state.consecutiveRetries}/${state.maxRetries})`, true);
+            state.statusReason = isThrottleRec
+              ? (reuseTool ? 'Resent tool results after anti-flood cooldown' : 'Resumed after anti-flood cooldown')
+              : `Retry prompt #${state.consecutiveRetries}/${state.maxRetries}`;
+            addLog('retry', state.statusReason, true);
           } else {
             if (sendRes && sendRes.hasUserDraft) {
               state.consecutiveRetries = Math.max(0, state.consecutiveRetries - 1);
@@ -12243,6 +12604,8 @@
     extractMediaFromTurnDom,
     detectAsyncProcessWaitCue,
     parseRateLimitBanner,
+    parseFrequencyThrottle,
+    computeToolBridgePacingSec,
     SUPPORTED_QUOTA_PLATFORMS,
     PROMPT_PRESET_STORAGE_KEY,
     normalizePromptPreset,
