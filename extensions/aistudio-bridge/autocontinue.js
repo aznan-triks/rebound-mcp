@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.58.3';
+  const AUTOCONTINUE_VERSION = '3.58.4';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -1170,7 +1170,10 @@
     const pendingUserStaleMs = Math.max(8000, Number(o.pendingUserStaleMs || 35000) || 35000);
     const actedTurnStaleMs = Math.max(5000, Number(o.actedTurnStaleMs || 20000) || 20000);
 
-    const domSig = `${Number(s.turnCount || 0)}:${Number(s.userCount || 0)}:${Number(s.lastTurnLen || 0)}:${String(s.lastTurnHash || '')}:${s.hasStopButton ? 1 : 0}`;
+    const thoughtExtra = (Number(s.thoughtLen || 0) > 0 || s.thoughtHash)
+      ? `:${Number(s.thoughtLen || 0)}:${String(s.thoughtHash || '')}`
+      : '';
+    const domSig = `${Number(s.turnCount || 0)}:${Number(s.userCount || 0)}:${Number(s.lastTurnLen || 0)}:${String(s.lastTurnHash || '')}:${s.hasStopButton ? 1 : 0}${thoughtExtra}`;
     const changed = domSig !== String(t.lastDomSig || '');
     const sameMode = String(s.mode || '') === String(t.mode || '');
     const sinceMs = (changed || !sameMode || !Number(t.sinceMs)) ? nowMs : Number(t.sinceMs);
@@ -5549,6 +5552,100 @@
       });
       return fallback.filter(el => !fallback.some(other => other !== el && other.contains && other.contains(el)));
     },
+    extractThoughtText(turnEl, doc) {
+      const thoughtSel = '.ds-think-content, .ds-thinking-content, [data-testid="think-content"]';
+      const cleanThoughtNode = node => {
+        if (!node) return '';
+        try {
+          const clone = typeof node.cloneNode === 'function' ? node.cloneNode(true) : null;
+          if (!clone) return String(node.textContent || '').trim();
+          if (typeof clone.querySelectorAll === 'function') {
+            clone.querySelectorAll(
+              '.md-code-block-banner, .md-code-block-banner-wrap, .md-code-block-header, ' +
+              '[class*="code-block-banner"], [class*="code-block-header"], [class*="code-header"], [class*="code-toolbar"], ' +
+              '.rebound-dom-ui, button, [role="toolbar"]'
+            ).forEach(n => n.remove());
+          }
+          restoreDomReboundCallTags(clone);
+          return String(clone.textContent || '').replace(/[ \t]+\n/g, '\n').trim();
+        } catch {
+          return String(node.textContent || '').trim();
+        }
+      };
+      const collectFrom = container => {
+        if (!container || typeof container.querySelectorAll !== 'function') return '';
+        const nodes = [...container.querySelectorAll(thoughtSel)].filter(
+          n => !(n.closest && n.closest('#rebound-autocontinue-host'))
+        );
+        if (!nodes.length) return '';
+        return nodes.map(cleanThoughtNode).filter(Boolean).join('\n\n').trim();
+      };
+      if (turnEl) {
+        const direct = collectFrom(turnEl);
+        if (direct) return direct;
+        const msgBox = turnEl.closest
+          ? turnEl.closest('.ds-message, [data-message-author-role="assistant"], .ds-assistant-message')
+          : null;
+        if (msgBox) {
+          const inBox = collectFrom(msgBox);
+          if (inBox) return inBox;
+        }
+        let sib = turnEl.previousElementSibling;
+        let hops = 0;
+        while (sib && hops < 4) {
+          hops += 1;
+          if (sib.matches && sib.matches(thoughtSel)) {
+            const txt = cleanThoughtNode(sib);
+            if (txt) return txt;
+          }
+          const inSib = collectFrom(sib);
+          if (inSib) return inSib;
+          sib = sib.previousElementSibling;
+        }
+      }
+      const root = doc || (typeof document !== 'undefined' ? document : null);
+      if (!root) return '';
+      if (turnEl) {
+        const turns = this.findModelTurns(root);
+        if (turns.length && turns[turns.length - 1] !== turnEl) return '';
+      }
+      return this.extractActiveThoughtText(root);
+    },
+    extractActiveThoughtText(doc) {
+      const root = doc || (typeof document !== 'undefined' ? document : null);
+      if (!root || typeof root.querySelectorAll !== 'function') return '';
+      const thoughtSel = '.ds-think-content, .ds-thinking-content, [data-testid="think-content"]';
+      const nodes = [...root.querySelectorAll(thoughtSel)].filter(
+        n => !(n.closest && n.closest('#rebound-autocontinue-host'))
+      );
+      if (!nodes.length) return '';
+      const users = this.findUserTurns(root);
+      const lastUser = users.length ? users[users.length - 1] : null;
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const node = nodes[i];
+        if (lastUser && typeof lastUser.compareDocumentPosition === 'function') {
+          const pos = lastUser.compareDocumentPosition(node);
+          if ((pos & 2) && !(pos & 4)) continue;
+        }
+        try {
+          const clone = typeof node.cloneNode === 'function' ? node.cloneNode(true) : null;
+          if (clone && typeof clone.querySelectorAll === 'function') {
+            clone.querySelectorAll(
+              '.md-code-block-banner, .md-code-block-banner-wrap, .md-code-block-header, ' +
+              '[class*="code-block-banner"], [class*="code-block-header"], [class*="code-header"], [class*="code-toolbar"], ' +
+              '.rebound-dom-ui, button, [role="toolbar"]'
+            ).forEach(n => n.remove());
+            restoreDomReboundCallTags(clone);
+          }
+          const txt = String((clone || node).textContent || '').replace(/[ \t]+\n/g, '\n').trim();
+          if (txt) return txt;
+        } catch {
+          const txt = String(node.textContent || '').trim();
+          if (txt) return txt;
+        }
+      }
+      return '';
+    },
     hasPendingUnansweredUserTurn(doc) {
       const root = doc || document;
       if (this.detectRateLimit(root) || this.detectErrorText(root) || this.findRetryButton(root)) return false;
@@ -5986,6 +6083,100 @@
         '[data-message-author-role="user"], .chat-user-message, .user-message-content, [class*="user-message"]'
       )].filter(el => !(el.closest && el.closest('#rebound-autocontinue-host, .response-message-content')));
       return direct.filter(el => !direct.some(other => other !== el && other.contains && other.contains(el)));
+    },
+    extractThoughtText(turnEl, doc) {
+      const thoughtSel = '[class*="think-content"], [class*="thinking-content"], [data-testid="think-content"]';
+      const cleanThoughtNode = node => {
+        if (!node) return '';
+        try {
+          const clone = typeof node.cloneNode === 'function' ? node.cloneNode(true) : null;
+          if (!clone) return String(node.textContent || '').trim();
+          if (typeof clone.querySelectorAll === 'function') {
+            clone.querySelectorAll(
+              '.qwen-chat-thinking-status-card-title-text, .qwen-markdown-code-header, ' +
+              '[class*="code-block-banner"], [class*="code-block-header"], [class*="code-header"], [class*="code-toolbar"], ' +
+              '.rebound-dom-ui, button, [role="toolbar"]'
+            ).forEach(n => n.remove());
+          }
+          restoreDomReboundCallTags(clone);
+          return String(clone.textContent || '').replace(/[ \t]+\n/g, '\n').trim();
+        } catch {
+          return String(node.textContent || '').trim();
+        }
+      };
+      const collectFrom = container => {
+        if (!container || typeof container.querySelectorAll !== 'function') return '';
+        const nodes = [...container.querySelectorAll(thoughtSel)].filter(
+          n => !(n.closest && n.closest('#rebound-autocontinue-host'))
+        );
+        if (!nodes.length) return '';
+        return nodes.map(cleanThoughtNode).filter(Boolean).join('\n\n').trim();
+      };
+      if (turnEl) {
+        const direct = collectFrom(turnEl);
+        if (direct) return direct;
+        const msgBox = turnEl.closest
+          ? turnEl.closest('[data-message-author-role="assistant"], [class*="assistant-message"], .response-message-content')
+          : null;
+        if (msgBox) {
+          const inBox = collectFrom(msgBox);
+          if (inBox) return inBox;
+        }
+        let sib = turnEl.previousElementSibling;
+        let hops = 0;
+        while (sib && hops < 4) {
+          hops += 1;
+          if (sib.matches && sib.matches(thoughtSel)) {
+            const txt = cleanThoughtNode(sib);
+            if (txt) return txt;
+          }
+          const inSib = collectFrom(sib);
+          if (inSib) return inSib;
+          sib = sib.previousElementSibling;
+        }
+      }
+      const root = doc || (typeof document !== 'undefined' ? document : null);
+      if (!root) return '';
+      if (turnEl) {
+        const turns = this.findModelTurns(root);
+        if (turns.length && turns[turns.length - 1] !== turnEl) return '';
+      }
+      return this.extractActiveThoughtText(root);
+    },
+    extractActiveThoughtText(doc) {
+      const root = doc || (typeof document !== 'undefined' ? document : null);
+      if (!root || typeof root.querySelectorAll !== 'function') return '';
+      const thoughtSel = '[class*="think-content"], [class*="thinking-content"], [data-testid="think-content"]';
+      const nodes = [...root.querySelectorAll(thoughtSel)].filter(
+        n => !(n.closest && n.closest('#rebound-autocontinue-host'))
+      );
+      if (!nodes.length) return '';
+      const users = this.findUserTurns(root);
+      const lastUser = users.length ? users[users.length - 1] : null;
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const node = nodes[i];
+        if (lastUser && typeof lastUser.compareDocumentPosition === 'function') {
+          const pos = lastUser.compareDocumentPosition(node);
+          if ((pos & 2) && !(pos & 4)) continue;
+        }
+        try {
+          const clone = typeof node.cloneNode === 'function' ? node.cloneNode(true) : null;
+          if (clone && typeof clone.querySelectorAll === 'function') {
+            clone.querySelectorAll(
+              '.qwen-chat-thinking-status-card-title-text, .qwen-markdown-code-header, ' +
+              '[class*="code-block-banner"], [class*="code-block-header"], [class*="code-header"], [class*="code-toolbar"], ' +
+              '.rebound-dom-ui, button, [role="toolbar"]'
+            ).forEach(n => n.remove());
+            restoreDomReboundCallTags(clone);
+          }
+          const txt = String((clone || node).textContent || '').replace(/[ \t]+\n/g, '\n').trim();
+          if (txt) return txt;
+        } catch {
+          const txt = String(node.textContent || '').trim();
+          if (txt) return txt;
+        }
+      }
+      return '';
     },
     hasPendingUnansweredUserTurn(doc) {
       const root = doc || document;
@@ -7111,8 +7302,12 @@
       return true;
     }
     const chatFileCache = CA && typeof CA.createFileReadCache === 'function' ? CA.createFileReadCache() : null;
+    const chatPrefetchCache = CA && typeof CA.createSpeculativePrefetchCache === 'function' ? CA.createSpeculativePrefetchCache() : null;
     const chatCallStatuses = new Map();
     let chatDomEnhanceTimer = null;
+    let lastSpeculativePrefetchAt = 0;
+    let lastThoughtDriftKey = '';
+    let lastThoughtDriftAt = 0;
 
     function hasBridgeTransport() {
       if (typeof window !== 'undefined' && typeof window.__reboundCdpSend === 'function') return true;
@@ -7280,7 +7475,7 @@
     function approvePendingToolCalls(pInfo) {
       if (!pInfo || state.inFlight) return;
       state.inFlight = true;
-      runToolBridgeCalls(pInfo.calls, pInfo.turnKey, pInfo.lastTurn, pInfo.rawText, pInfo.webToolsActive, true)
+      runToolBridgeCalls(pInfo.calls, pInfo.turnKey, pInfo.lastTurn, pInfo.rawText, pInfo.webToolsActive, true, Boolean(pInfo.fromThought))
         .catch(() => {})
         .finally(() => {
           state.inFlight = false;
@@ -7291,7 +7486,12 @@
     function rejectPendingToolCalls(pInfo) {
       if (!pInfo) return;
       seenToolTurnKeys.add(pInfo.turnKey);
-      chatCallStatuses.set(pInfo.turnKey, { status: 'error', results: pInfo.calls.map(c => ({ ok: false, tool: c.tool, ms: 0 })) });
+      chatCallStatuses.set(pInfo.turnKey, {
+        status: 'error',
+        calls: pInfo.calls,
+        fromThought: Boolean(pInfo.fromThought),
+        results: pInfo.calls.map(c => ({ ok: false, tool: c.tool, ms: 0 })),
+      });
       state.pendingToolCalls = null;
       addLog('stop', 'Rejected pending tool call(s)', false);
       runChatDomEnhancement();
@@ -7356,6 +7556,16 @@
       const snap = await sendToolBridgeMsg({ type: 'GET_HANDOFF_SNAPSHOT', project: primary }).catch(() => ({ ok: false }));
       const compactPreamble = buildActiveCompactPreamble();
       const chatTitle = typeof adapter.detectConversationTitle === 'function' ? adapter.detectConversationTitle(document) : '';
+      let thoughtMemory = '';
+      if (typeof CA.extractThoughtMemoryForHandoff === 'function') {
+        const turnsH = adapter.findModelTurns(document);
+        const lastTurnH = turnsH.length ? turnsH[turnsH.length - 1] : null;
+        const latestThought = (lastTurnH && typeof adapter.extractThoughtText === 'function' ? adapter.extractThoughtText(lastTurnH, document) : '')
+          || (typeof adapter.extractActiveThoughtText === 'function' ? adapter.extractActiveThoughtText(document) : '');
+        if (latestThought) {
+          thoughtMemory = CA.extractThoughtMemoryForHandoff(latestThought);
+        }
+      }
       const handoffPrompt = CA.buildHandoffPrompt({
         projects: selected,
         snapshot: snap && snap.ok ? snap : {},
@@ -7363,6 +7573,7 @@
         chatTitle,
         contextPct: state.toolBridgeContext ? state.toolBridgeContext.pct : 0,
         compactPreamble,
+        thoughtMemory,
       });
       const targetUrl = adapter.newChatUrl || `${location.origin}/`;
       CA.savePendingHandoff(location.origin, {
@@ -7565,15 +7776,110 @@
       return null;
     }
 
-    async function runToolBridgeCalls(calls, turnKey, lastTurn, rawText, webToolsActive, userApproved) {
+    function maybeSpeculativePrefetchFromThought(activeThoughtText) {
+      if (!adapter.supportsToolBridge || !CA || !chatPrefetchCache || !state.toolBridgeArmed) return;
+      if (state.safeMode || state.toolBridgeMode === 'manual') return;
+      const P = typeof window !== 'undefined' ? window.ReboundProtocol : null;
+      if (!P || typeof CA.extractSpeculativeReadCalls !== 'function') return;
+      if (!activeThoughtText || !activeThoughtText.includes('<rebound_call') || !activeThoughtText.includes('</rebound_call>')) return;
+      const now = Date.now();
+      if (now - lastSpeculativePrefetchAt < 1200) return;
+      const selectedProjs = getSelectedToolBridgeProjects();
+      if (!selectedProjs.some(p => p && p.connected !== false)) return;
+      const candidates = CA.extractSpeculativeReadCalls(activeThoughtText, P, { maxCalls: 2 })
+        .filter(c => !chatPrefetchCache.hasOrPending(c, now));
+      if (!candidates.length) return;
+      lastSpeculativePrefetchAt = now;
+      const budgetChars = Number(state.toolBridgeResultBudgetChars || adapter.defaultResultBudgetChars || 28000);
+      for (const c of candidates) {
+        chatPrefetchCache.markPending(c, now);
+        sendToolBridgeMsg({
+          type: 'EXECUTE_CALLS',
+          calls: [c],
+          turnId: `prefetch:${now}:${c.hash || ''}`,
+          webToolsActive: false,
+          allowWebWrites: false,
+          modeOverride: 'read_auto',
+          userApproved: false,
+          maxTotalChars: budgetChars,
+        }).then(resp => {
+          const r0 = resp && Array.isArray(resp.results) ? resp.results[0] : null;
+          if (r0 && r0.ok) {
+            chatPrefetchCache.store(c, r0, (resp && resp.images) || []);
+          } else {
+            chatPrefetchCache.clearPending(c);
+          }
+        }).catch(() => {
+          chatPrefetchCache.clearPending(c);
+        });
+      }
+    }
+
+    async function maybeInterruptThoughtDrift(activeThoughtText, liveProbe) {
+      if (!state.enabled || state.inFlight || state.safeMode) return false;
+      if (!adapter.supportsToolBridge || !CA || typeof CA.detectThoughtDrift !== 'function' || !state.toolBridgeArmed) return false;
+      if (!activeThoughtText || activeThoughtText.length < 60) return false;
+      const selectedProjs = getSelectedToolBridgeProjects();
+      const connectedProjs = selectedProjs.filter(p => p && p.connected !== false);
+      if (!connectedProjs.length) return false;
+      const drift = CA.detectThoughtDrift(activeThoughtText, {
+        threadArmed: true,
+        connectedProjects: connectedProjs.length,
+        primaryProject: connectedProjs[0] ? connectedProjs[0].name : '',
+      });
+      if (!drift || !drift.drifted || !drift.correctionPrompt) return false;
+      const driftKey = `${(liveProbe && liveProbe.userSig) || 'u'}:${drift.kind}`;
+      if (driftKey === lastThoughtDriftKey || (Date.now() - lastThoughtDriftAt < 20000)) return false;
+      const stopBtn = typeof adapter.findStopButton === 'function' ? adapter.findStopButton(document) : null;
+      if (!stopBtn) return false;
+      if (inspectLiveDraft(false).hasDraft) return false;
+
+      lastThoughtDriftKey = driftKey;
+      lastThoughtDriftAt = Date.now();
+      state.inFlight = true;
+      try {
+        try { stopBtn.click(); } catch { /* ignore */ }
+        addLog('retry', `Thought drift (${drift.kind}) — stopped & redirecting`, true);
+        state.status = 'waiting';
+        state.statusReason = `Redirecting from ${drift.kind}...`;
+        render();
+        const deadline = Date.now() + 2200;
+        while (Date.now() < deadline && adapter.isGenerating(document)) {
+          await bgSleep(220);
+        }
+        if (!state.enabled || inspectLiveDraft(false).hasDraft) return true;
+        recordAutoInjectedPrompt(drift.correctionPrompt);
+        const sendRes = await adapter.submitPrompt(document, drift.correctionPrompt, {
+          allowNonEmpty: true,
+          allowStaleOnly: true,
+          lastSubmittedPrompt: state.lastSubmittedPrompt,
+          autoInjectedPrompts: state.autoInjectedPrompts,
+        });
+        if (sendRes && (sendRes === true || sendRes.ok)) {
+          state.lastSubmittedPrompt = drift.correctionPrompt;
+          state.lastActionAt = Date.now();
+          state.status = 'awaiting_response';
+          state.statusReason = 'Redirected from thought drift...';
+        }
+        return true;
+      } finally {
+        state.inFlight = false;
+        render();
+      }
+    }
+
+    async function runToolBridgeCalls(calls, turnKey, lastTurn, rawText, webToolsActive, userApproved, fromThought) {
       const P = window.ReboundProtocol;
       if (!P) return false;
+      const isFromThought = Boolean(fromThought || calls.some(c => c && c.fromThought));
       state.pendingToolCalls = null;
       state.status = 'allowing';
-      state.statusReason = `Running ${calls.length} MCP tool call(s)...`;
+      state.statusReason = isFromThought
+        ? `Running ${calls.length} recovered thought call(s)...`
+        : `Running ${calls.length} MCP tool call(s)...`;
       state.toolBridgeTurnCount += 1;
       const turnNum = state.toolBridgeTurnCount;
-      chatCallStatuses.set(turnKey, { status: 'running', results: [], ms: 0 });
+      chatCallStatuses.set(turnKey, { status: 'running', calls, fromThought: isFromThought, results: [], ms: 0 });
       runChatDomEnhancement();
       render();
 
@@ -7582,7 +7888,9 @@
       const remoteCalls = [];
       const remoteIndices = [];
       const mergedResults = new Array(calls.length);
+      let images = [];
       let hadParseError = false;
+      let prefetchHits = 0;
 
       calls.forEach((c, idx) => {
         if (!c || !c.valid) hadParseError = true;
@@ -7595,12 +7903,24 @@
           if (chatFileCache && c && c.valid) {
             chatFileCache.invalidateForWrite(c);
           }
+          if (chatPrefetchCache && c && c.valid) {
+            chatPrefetchCache.invalidateForWrite(c);
+            const hit = chatPrefetchCache.consume(c);
+            if (hit && hit.result) {
+              prefetchHits += 1;
+              const processedHit = chatFileCache ? chatFileCache.processResult(c, hit.result, turnNum) : hit.result;
+              mergedResults[idx] = processedHit;
+              if (Array.isArray(hit.images) && hit.images.length) {
+                images = images.concat(hit.images);
+              }
+              return;
+            }
+          }
           remoteCalls.push(c);
           remoteIndices.push(idx);
         }
       });
 
-      let images = [];
       let formatted = '';
       const budgetChars = Number(state.toolBridgeResultBudgetChars || adapter.defaultResultBudgetChars || 28000);
       let needReformat = remoteCalls.length !== calls.length;
@@ -7617,7 +7937,9 @@
           maxTotalChars: budgetChars,
         });
         const remRes = (resp && Array.isArray(resp.results)) ? resp.results : [];
-        images = (resp && Array.isArray(resp.images)) ? resp.images : [];
+        if (resp && Array.isArray(resp.images) && resp.images.length) {
+          images = images.concat(resp.images);
+        }
         for (let i = 0; i < remoteIndices.length; i++) {
           const origIdx = remoteIndices[i];
           const rObj = remRes[i] || { ok: false, tool: remoteCalls[i].tool || 'error', error: (resp && resp.error) || 'Tool call failed', text: '', ms: 0 };
@@ -7648,7 +7970,7 @@
 
       const elapsedMs = Date.now() - t0;
       const anyErr = mergedResults.some(r => r && !r.ok);
-      chatCallStatuses.set(turnKey, { status: anyErr ? 'error' : 'ok', results: mergedResults, ms: elapsedMs });
+      chatCallStatuses.set(turnKey, { status: anyErr ? 'error' : 'ok', calls, fromThought: isFromThought, results: mergedResults, ms: elapsedMs });
       runChatDomEnhancement();
 
       // Auto-attach images returned by MCP tools (especially useful on Qwen multimodal)
@@ -7745,9 +8067,11 @@
         const cleanActedTool = lastTurn ? adapter.extractTurnText(lastTurn) : '';
         markTurnActed(lastTurn, adapter.findModelTurns(document).length, cleanActedTool);
         recordHourlyAction();
+        const perfNote = prefetchHits > 0 ? `, ${prefetchHits} prefetched` : '';
+        const srcNote = isFromThought ? ' [thought]' : '';
         state.status = 'awaiting_response';
-        state.statusReason = `Returned ${calls.length} tool result(s) (${elapsedMs}ms)`;
-        addLog('continue', `Executed ${calls.length} <rebound_call> tool(s) (${elapsedMs}ms)`, !anyErr);
+        state.statusReason = `Returned ${calls.length} tool result(s) (${elapsedMs}ms${perfNote})`;
+        addLog('continue', `Executed ${calls.length} <rebound_call> tool(s)${srcNote} (${elapsedMs}ms${perfNote})`, !anyErr);
         setTimeout(() => {
           runChatDomEnhancement();
           if (lastTurn && lastTurn === lastProcessedEl) {
@@ -7815,6 +8139,12 @@
       const lastRaw = lastModel ? String(lastModel.textContent || '') : '';
       const lastUser = usersNow.length ? usersNow[usersNow.length - 1] : null;
       const lastUserRaw = lastUser ? String(lastUser.textContent || '').trim() : '';
+      const activeThoughtText = typeof adapter.extractActiveThoughtText === 'function'
+        ? adapter.extractActiveThoughtText(document)
+        : '';
+      const thoughtInfo = (activeThoughtText && CA && typeof CA.summarizeLiveThoughtActivity === 'function')
+        ? CA.summarizeLiveThoughtActivity(activeThoughtText)
+        : { active: false, len: activeThoughtText.length, hash: activeThoughtText ? fnv1aHex(activeThoughtText.slice(-400)) : '', summary: '' };
       return {
         turnCount: turnsNow.length,
         userCount: usersNow.length,
@@ -7822,6 +8152,10 @@
         lastTurnHash: lastRaw ? fnv1aHex(lastRaw.slice(-400)) : '',
         userSig: `${usersNow.length}:${lastUserRaw ? fnv1aHex(lastUserRaw.slice(-240)) : ''}`,
         hasStopButton: Boolean(typeof adapter.findStopButton === 'function' && adapter.findStopButton(document)),
+        activeThoughtText,
+        thoughtLen: Number(thoughtInfo.len || 0),
+        thoughtHash: String(thoughtInfo.hash || ''),
+        thoughtSummary: String(thoughtInfo.summary || ''),
       };
     }
     function markTurnActed(turnEl, turnCount, cleanText) {
@@ -7981,6 +8315,9 @@
       state.pendingToolCalls = null;
       clearSafePending();
       if (chatFileCache) chatFileCache.clear();
+      if (chatPrefetchCache) chatPrefetchCache.clear();
+      lastThoughtDriftKey = '';
+      lastThoughtDriftAt = 0;
       seenToolTurnKeys.clear();
       chatCallStatuses.clear();
       waitedTurnKey = '';
@@ -8455,11 +8792,12 @@
       const rawGenerating = adapter.isGenerating(document);
       let generating = rawGenerating;
       const liveProbe = buildLiveDomProbe();
-      if (staleGeneratingSig && (liveProbe.hasStopButton || `${liveProbe.turnCount}:${liveProbe.lastTurnLen}:${liveProbe.lastTurnHash}` !== staleGeneratingSig)) {
+      const liveGenSig = `${liveProbe.turnCount}:${liveProbe.lastTurnLen}:${liveProbe.lastTurnHash}:${liveProbe.thoughtLen}:${liveProbe.thoughtHash}`;
+      if (staleGeneratingSig && (liveProbe.hasStopButton || liveGenSig !== staleGeneratingSig)) {
         staleGeneratingSig = '';
       }
       if (generating) {
-        const curGenSig = `${liveProbe.turnCount}:${liveProbe.lastTurnLen}:${liveProbe.lastTurnHash}`;
+        const curGenSig = liveGenSig;
         if (!liveProbe.hasStopButton && staleGeneratingSig && staleGeneratingSig === curGenSig) {
           generating = false;
         } else {
@@ -8472,6 +8810,8 @@
               userCount: liveProbe.userCount,
               lastTurnLen: liveProbe.lastTurnLen,
               lastTurnHash: liveProbe.lastTurnHash,
+              thoughtLen: liveProbe.thoughtLen,
+              thoughtHash: liveProbe.thoughtHash,
             },
             liveWatchdog
           );
@@ -8512,9 +8852,15 @@
             render();
           }
         }
+        if (liveProbe.activeThoughtText) {
+          maybeSpeculativePrefetchFromThought(liveProbe.activeThoughtText);
+          const interrupted = await maybeInterruptThoughtDrift(liveProbe.activeThoughtText, liveProbe);
+          if (interrupted) return;
+        }
+        const thoughtLabel = liveProbe.thoughtSummary ? `Thinking: ${liveProbe.thoughtSummary}` : 'Model responding...';
         const genReason = state.queuedDraftSig
-          ? 'Model responding... (draft queued to send next)'
-          : 'Model responding...';
+          ? `${thoughtLabel} (draft queued to send next)`
+          : thoughtLabel;
         if (state.status !== 'generating' || state.statusReason !== genReason) {
           state.status = 'generating';
           state.statusReason = genReason;
@@ -8546,6 +8892,8 @@
             userCount: liveProbe.userCount,
             lastTurnLen: liveProbe.lastTurnLen,
             lastTurnHash: liveProbe.lastTurnHash,
+            thoughtLen: liveProbe.thoughtLen,
+            thoughtHash: liveProbe.thoughtHash,
           },
           liveWatchdog
         );
@@ -8580,9 +8928,15 @@
             render();
           }
         }
-        const awaitReason = state.queuedDraftSig
-          ? 'Waiting for model response... (draft queued to send next)'
+        if (liveProbe.activeThoughtText) {
+          maybeSpeculativePrefetchFromThought(liveProbe.activeThoughtText);
+        }
+        const awaitBase = liveProbe.thoughtSummary
+          ? `Thinking: ${liveProbe.thoughtSummary}`
           : 'Waiting for model response...';
+        const awaitReason = state.queuedDraftSig
+          ? `${awaitBase} (draft queued to send next)`
+          : awaitBase;
         if (state.status !== 'awaiting_response' || state.statusReason !== awaitReason) {
           state.status = 'awaiting_response';
           state.statusReason = awaitReason;
@@ -9096,11 +9450,11 @@
       }
       if (adapter.isGenerating(document)) {
         const probeAct = buildLiveDomProbe();
-        const genSigAct = `${probeAct.turnCount}:${probeAct.lastTurnLen}:${probeAct.lastTurnHash}`;
+        const genSigAct = `${probeAct.turnCount}:${probeAct.lastTurnLen}:${probeAct.lastTurnHash}:${probeAct.thoughtLen}:${probeAct.thoughtHash}`;
         if (probeAct.hasStopButton || !staleGeneratingSig || staleGeneratingSig !== genSigAct) {
           pendingSettleSig = '';
           state.status = 'generating';
-          state.statusReason = 'Model responding...';
+          state.statusReason = probeAct.thoughtSummary ? `Thinking: ${probeAct.thoughtSummary}` : 'Model responding...';
           render();
           return;
         }
@@ -9154,17 +9508,42 @@
         return;
       }
 
-      // Tool-bridge execution for sites without native MCP connectors (e.g. DeepSeek <rebound_call>).
+      // Tool-bridge execution for sites without native MCP connectors (e.g. DeepSeek / Qwen <rebound_call>).
       if (
         adapter.supportsToolBridge &&
         typeof window !== 'undefined' &&
         window.ReboundProtocol &&
         typeof window.ReboundProtocol.extractToolCalls === 'function' &&
-        cleanText &&
         !seenToolTurnKeys.has(turnKey)
       ) {
         const P = window.ReboundProtocol;
-        const toolCalls = P.extractToolCalls(cleanText);
+        let toolCalls = cleanText ? P.extractToolCalls(cleanText) : [];
+        let recoveredFromThought = false;
+        let thoughtRequiresApproval = false;
+        if (
+          toolCalls.length === 0 &&
+          CA &&
+          typeof CA.recoverCallsFromThought === 'function' &&
+          typeof adapter.extractThoughtText === 'function' &&
+          lastTurn
+        ) {
+          const thoughtText = adapter.extractThoughtText(lastTurn, document);
+          if (thoughtText) {
+            const rec = CA.recoverCallsFromThought(cleanText, thoughtText, P);
+            if (rec && rec.recovered && Array.isArray(rec.calls) && rec.calls.length > 0) {
+              toolCalls = rec.calls;
+              recoveredFromThought = true;
+              thoughtRequiresApproval = Boolean(rec.requiresApproval);
+              addLog(
+                'info',
+                thoughtRequiresApproval
+                  ? `Recovered ${toolCalls.length} write call(s) from thought — approval required`
+                  : `Recovered ${toolCalls.length} read-only call(s) from thought`,
+                true
+              );
+            }
+          }
+        }
         if (toolCalls.length > 0) {
           const webToolsActive = Boolean(typeof adapter.detectWebToolsActive === 'function' && adapter.detectWebToolsActive(document));
           const rawMode = state.toolBridgeMode || 'full_auto';
@@ -9172,7 +9551,7 @@
           const effectiveWebGuard = webToolsActive && !(allowWebWrites && rawMode === 'full_auto');
           const effectiveMode = state.safeMode ? 'manual' : ((effectiveWebGuard && rawMode !== 'manual') ? 'read_auto' : rawMode);
           const hasWrite = toolCalls.some(c => c.valid && typeof P.isWriteTool === 'function' && P.isWriteTool(c.tool));
-          if (effectiveMode === 'manual' || (effectiveMode === 'read_auto' && hasWrite)) {
+          if (thoughtRequiresApproval || effectiveMode === 'manual' || (effectiveMode === 'read_auto' && hasWrite)) {
             state.pendingToolCalls = {
               turnKey,
               calls: toolCalls,
@@ -9180,21 +9559,24 @@
               rawText,
               webToolsActive,
               effectiveMode,
+              fromThought: recoveredFromThought,
             };
             state.status = 'done';
-            state.statusReason = effectiveWebGuard && rawMode !== 'read_auto'
-              ? 'MCP approval needed (web search active)'
-              : 'MCP approval needed: tool call';
+            state.statusReason = recoveredFromThought
+              ? 'MCP approval needed (recovered from thought)'
+              : (effectiveWebGuard && rawMode !== 'read_auto'
+                ? 'MCP approval needed (web search active)'
+                : 'MCP approval needed: tool call');
             state.drawerOpen = true;
             addLog('ask', state.statusReason, true);
-            notifyAgentAskIfNeeded('approval', turnKey, `${toolCalls.length} tool call(s) awaiting approval`);
+            notifyAgentAskIfNeeded('approval', turnKey, `${toolCalls.length} tool call(s) awaiting approval${recoveredFromThought ? ' (from thought)' : ''}`);
             runChatDomEnhancement();
             render();
             return;
           }
           state.inFlight = true;
           try {
-            await runToolBridgeCalls(toolCalls, turnKey, lastTurn, rawText, webToolsActive, false);
+            await runToolBridgeCalls(toolCalls, turnKey, lastTurn, rawText, webToolsActive, false, recoveredFromThought);
           } finally {
             state.inFlight = false;
             render();
@@ -11277,7 +11659,7 @@
           pRow.className = 'row';
           const pLbl = document.createElement('span');
           pLbl.className = 'muted';
-          pLbl.textContent = `${pInfo.calls.length} call(s) waiting${pInfo.webToolsActive ? ' (web search ON)' : ''}`;
+          pLbl.textContent = `${pInfo.calls.length} call(s) waiting${pInfo.fromThought ? ' (from thought)' : (pInfo.webToolsActive ? ' (web search ON)' : '')}`;
           const bApprove = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm primary', textContent: 'Approve & Run' });
           bApprove.addEventListener('click', () => approvePendingToolCalls(pInfo));
           const bAcceptAll = Object.assign(document.createElement('button'), {
@@ -11332,7 +11714,7 @@
             }).catch(() => {});
             if (mVal === 'full_auto' && state.pendingToolCalls) {
               const pInfoNow = state.pendingToolCalls;
-              if (!pInfoNow.webToolsActive || state.toolBridgeAllowWebWrites) {
+              if (!pInfoNow.fromThought && (!pInfoNow.webToolsActive || state.toolBridgeAllowWebWrites)) {
                 approvePendingToolCalls(pInfoNow);
                 return;
               }
@@ -11370,7 +11752,7 @@
             persist: false,
           }).catch(() => {});
           addLog('info', state.toolBridgeAllowWebWrites ? 'Full Auto: accept all tools (incl. Web Search) ON' : 'Web Search write confirmation guard ON', true);
-          if (state.toolBridgeAllowWebWrites && state.toolBridgeMode === 'full_auto' && state.pendingToolCalls) {
+          if (state.toolBridgeAllowWebWrites && state.toolBridgeMode === 'full_auto' && state.pendingToolCalls && !state.pendingToolCalls.fromThought) {
             approvePendingToolCalls(state.pendingToolCalls);
             return;
           }
