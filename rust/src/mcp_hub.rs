@@ -875,9 +875,12 @@ pub(crate) fn is_interactive_browser_mcp_server(name: &str, cfg: &ExternalMcpSer
         .iter()
         .map(|a| a.trim().to_ascii_lowercase())
         .collect();
-    let has_ext_flag = low_args
-        .iter()
-        .any(|a| a == "--extension" || a.starts_with("--extension="));
+    let has_ext_flag = low_args.iter().any(|a| {
+        a == "--extension"
+            || a.starts_with("--extension=")
+            || a == "--autoconnect"
+            || a.starts_with("--autoconnect=")
+    });
     if has_ext_flag {
         return true;
     }
@@ -3067,6 +3070,13 @@ other_section:
             "http://localhost:8931/mcp",
         );
         assert!(is_interactive_browser_mcp_server("playwright", &hybrid_ext_http));
+
+        let hybrid_autoconnect_http = mk(
+            "npx",
+            &["-y", "chrome-devtools-mcp@latest", "--autoConnect"],
+            "http://localhost:8932/mcp",
+        );
+        assert!(is_interactive_browser_mcp_server("chrome-devtools", &hybrid_autoconnect_http));
     }
 
     #[tokio::test]

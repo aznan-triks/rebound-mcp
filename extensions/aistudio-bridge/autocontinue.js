@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.59.0';
+  const AUTOCONTINUE_VERSION = '3.60.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -73,6 +73,7 @@
       autoAllow: typeof parsed.autoAllow === 'boolean' ? parsed.autoAllow : undefined,
       continueMode: (parsed.continueMode === 'until_done' || parsed.continueMode === 'cues_only') ? parsed.continueMode : undefined,
       safeMode: typeof parsed.safeMode === 'boolean' ? parsed.safeMode : undefined,
+      shieldProfile: typeof parsed.shieldProfile === 'string' && parsed.shieldProfile.trim() ? normalizeShieldProfile(parsed.shieldProfile) : undefined,
       jitterMaxSec: Number.isFinite(Number(parsed.jitterMaxSec)) ? Math.max(0, Math.min(60, Math.round(Number(parsed.jitterMaxSec)))) : undefined,
       hourlyCap: Number.isFinite(Number(parsed.hourlyCap)) ? Math.max(0, Math.min(500, Math.round(Number(parsed.hourlyCap)))) : undefined,
       promptPreset: typeof parsed.promptPreset === 'string' && parsed.promptPreset.trim() ? normalizePromptPreset(parsed.promptPreset) : undefined,
@@ -122,6 +123,11 @@
 
     const rawSafe = raw.safeMode !== undefined ? raw.safeMode : raw.safe_mode;
     if (typeof rawSafe === 'boolean') out.safeMode = rawSafe;
+
+    const rawShield = raw.shieldProfile !== undefined ? raw.shieldProfile : raw.shield_profile;
+    if (typeof rawShield === 'string' && rawShield.trim()) {
+      out.shieldProfile = normalizeShieldProfile(rawShield);
+    }
 
     const rawJitter = raw.jitterMaxSec !== undefined ? raw.jitterMaxSec : raw.jitter_max_sec;
     if (rawJitter !== undefined && rawJitter !== null && rawJitter !== '') {
@@ -1100,21 +1106,414 @@
   }
 
   /**
+   * Layer 1 (Account Shield): Critical hard-stop detector for account suspension / policy violation
+   * banners, CAPTCHA / Cloudflare Turnstile human verification, and unusual-activity warnings
+   * across FR/EN/ZH. Never retries; parses explicit unlock timestamps when present.
+   */
+  const SHIELD_MONTH_MAP = Object.freeze({
+    jan: 0, january: 0, janvier: 0, janv: 0,
+    feb: 1, february: 1, fevrier: 1, fevr: 1, fev: 1,
+    mar: 2, march: 2, mars: 2,
+    apr: 3, april: 3, avril: 3, avr: 3,
+    may: 4, mai: 4,
+    jun: 5, june: 5, juin: 5,
+    jul: 6, july: 6, juillet: 6, juil: 6,
+    aug: 7, august: 7, aout: 7,
+    sep: 8, sept: 8, september: 8, septembre: 8,
+    oct: 9, october: 9, octobre: 9,
+    nov: 10, november: 10, novembre: 10,
+    dec: 11, december: 11, decembre: 11,
+  });
+
+  function parseAccountLockUntilMs(asciiText, nowMs) {
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const s = String(asciiText || '');
+
+    // ISO date-time: 2026-12-26 19:32 or 2026/12/26 19:32
+    const iso = s.match(/\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s,]+(\d{1,2})[:h](\d{2}))?\b/i);
+    if (iso) {
+      const yr = parseInt(iso[1], 10);
+      const mo = parseInt(iso[2], 10) - 1;
+      const dy = parseInt(iso[3], 10);
+      const hh = iso[4] != null ? parseInt(iso[4], 10) : 23;
+      const mm = iso[5] != null ? parseInt(iso[5], 10) : 59;
+      if (mo >= 0 && mo <= 11 && dy >= 1 && dy <= 31 && hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        const dt = new Date(yr, mo, dy, hh, mm, 30, 0);
+        if (dt.getTime() > now) {
+          return {
+            lockedUntilMs: dt.getTime(),
+            untilLabel: `${yr}-${String(mo + 1).padStart(2, '0')}-${String(dy).padStart(2, '0')} ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`,
+          };
+        }
+      }
+    }
+
+    // Month DD, YYYY HH:MM (e.g. "decembre 26, 2026 19:32" or "December 26, 2026 19:32")
+    const mdy = s.match(/\b([a-z]{3,10})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(20\d{2})(?:[\s,]+(?:at|a)?\s*(\d{1,2})[:h](\d{2})\s*(am|pm)?)?\b/i);
+    if (mdy) {
+      const mo = SHIELD_MONTH_MAP[String(mdy[1] || '').toLowerCase()];
+      const dy = parseInt(mdy[2], 10);
+      const yr = parseInt(mdy[3], 10);
+      let hh = mdy[4] != null ? parseInt(mdy[4], 10) : 23;
+      const mm = mdy[5] != null ? parseInt(mdy[5], 10) : 59;
+      const mer = String(mdy[6] || '').toLowerCase();
+      if (mer === 'pm' && hh >= 1 && hh <= 11) hh += 12;
+      if (mer === 'am' && hh === 12) hh = 0;
+      if (mo != null && dy >= 1 && dy <= 31 && hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        const dt = new Date(yr, mo, dy, hh, mm, 30, 0);
+        if (dt.getTime() > now) {
+          return {
+            lockedUntilMs: dt.getTime(),
+            untilLabel: `${yr}-${String(mo + 1).padStart(2, '0')}-${String(dy).padStart(2, '0')} ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`,
+          };
+        }
+      }
+    }
+
+    // DD Month YYYY HH:MM (e.g. "26 decembre 2026 19:32")
+    const dmy = s.match(/\b(\d{1,2})\s+([a-z]{3,10})\.?\s+(20\d{2})(?:[\s,]+(?:at|a)?\s*(\d{1,2})[:h](\d{2})\s*(am|pm)?)?\b/i);
+    if (dmy) {
+      const dy = parseInt(dmy[1], 10);
+      const mo = SHIELD_MONTH_MAP[String(dmy[2] || '').toLowerCase()];
+      const yr = parseInt(dmy[3], 10);
+      let hh = dmy[4] != null ? parseInt(dmy[4], 10) : 23;
+      const mm = dmy[5] != null ? parseInt(dmy[5], 10) : 59;
+      const mer = String(dmy[6] || '').toLowerCase();
+      if (mer === 'pm' && hh >= 1 && hh <= 11) hh += 12;
+      if (mer === 'am' && hh === 12) hh = 0;
+      if (mo != null && dy >= 1 && dy <= 31 && hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        const dt = new Date(yr, mo, dy, hh, mm, 30, 0);
+        if (dt.getTime() > now) {
+          return {
+            lockedUntilMs: dt.getTime(),
+            untilLabel: `${yr}-${String(mo + 1).padStart(2, '0')}-${String(dy).padStart(2, '0')} ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`,
+          };
+        }
+      }
+    }
+
+    return { lockedUntilMs: 0, untilLabel: '' };
+  }
+
+  function parseAccountRiskBanner(text, nowMs) {
+    const raw = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!raw || raw.length < 10 || raw.length > 380) return null;
+    if (isManualStopBannerText(raw)) return null;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+
+    const isSuspended = (
+      /\b(?:votre\s+compte\s+(?:a\s+ete|est)\s+(?:suspendu|restreint|bloque|desactive)|compte\s+(?:temporairement\s+)?(?:suspendu|restreint|bloque|desactive)|infraction\s+aux?\s+politiques?\s+d['\u2019]utilisation|violation\s+(?:de\s+nos|des)\s+(?:politiques?|conditions?)\s+d['\u2019]utilisation)\b/i.test(ascii) ||
+      /\b(?:your\s+account\s+(?:has\s+been|is)\s+(?:temporarily\s+)?(?:suspended|banned|disabled|restricted|locked|terminated)|account\s+(?:temporarily\s+)?(?:suspended|banned|restricted|locked|terminated)|due\s+to\s+(?:a\s+)?(?:policy|terms)\s+violation|violat(?:ed|ion\s+of)\s+(?:our\s+)?(?:usage\s+)?polic(?:y|ies)|terms\s+of\s+(?:use|service)\s+violation)\b/i.test(ascii) ||
+      /(?:\u8d26\u53f7\u5df2\u88ab(?:\u6682\u505c|\u5c01\u7981|\u9650\u5236|\u51bb\u7ed3)|\u8fdd\u53cd(?:\u4f7f\u7528)?\u653f\u7b56|\u8d26\u6237\u5df2\u88ab\u6682\u505c)/.test(raw)
+    );
+    if (isSuspended) {
+      const parsedUntil = parseAccountLockUntilMs(ascii, now);
+      const lockedUntilMs = parsedUntil.lockedUntilMs > now ? parsedUntil.lockedUntilMs : (now + 24 * 3600 * 1000);
+      return {
+        critical: true,
+        kind: 'account_suspended',
+        reason: parsedUntil.untilLabel
+          ? `account_suspended (until ${parsedUntil.untilLabel})`
+          : 'account_suspended (policy notice)',
+        lockedUntilMs,
+        untilLabel: parsedUntil.untilLabel,
+        rawText: raw.slice(0, 200),
+      };
+    }
+
+    const isCaptcha = (
+      /\b(?:verify\s+(?:that\s+)?you\s+are\s+(?:a\s+)?human|human\s+verification|complete\s+(?:the\s+)?(?:captcha|security\s+check|verification)|cloudflare\s+turnstile|are\s+you\s+a\s+robot|verifiez\s+que\s+vous\s+etes\s+(?:un\s+)?humain|verification\s+humaine|controle\s+de\s+securite|resoudre\s+le\s+captcha)\b/i.test(ascii) ||
+      /(?:\u4eba\u673a\u9a8c\u8bc1|\u8bf7\u5b8c\u6210\u5b89\u5168\u9a8c\u8bc1|\u8bf7\u8fdb\u884c\u9a8c\u8bc1)/.test(raw)
+    );
+    if (isCaptcha) {
+      return {
+        critical: true,
+        kind: 'captcha_challenge',
+        reason: 'captcha_challenge (human verification required)',
+        lockedUntilMs: now + 15 * 60 * 1000,
+        untilLabel: '',
+        rawText: raw.slice(0, 200),
+      };
+    }
+
+    const isUnusual = (
+      /\b(?:unusual\s+activity(?:\s+detected)?|suspicious\s+activity(?:\s+detected)?|automated\s+behavior\s+detected|activite\s+(?:inhabituelle|suspecte)(?:\s+detectee)?|comportement\s+automatise\s+detecte)\b/i.test(ascii) ||
+      /(?:\u68c0\u6d4b\u5230\u5f02\u5e38\u6d3b\u52a8|\u5f02\u5e38\u8bbf\u95ee|\u7591\u4f3c\u81ea\u52a8\u5316\u64cd\u4f5c)/.test(raw)
+    );
+    if (isUnusual) {
+      return {
+        critical: true,
+        kind: 'unusual_activity',
+        reason: 'unusual_activity (account safety pause)',
+        lockedUntilMs: now + 30 * 60 * 1000,
+        untilLabel: '',
+        rawText: raw.slice(0, 200),
+      };
+    }
+
+    return null;
+  }
+
+  function detectAccountRiskInDoc(doc, excludedTurnSelector, nowMs) {
+    const root = doc || (typeof document !== 'undefined' ? document : null);
+    if (!root || typeof root.querySelectorAll !== 'function') return null;
+    const isExcluded = el => Boolean(
+      !el ||
+      (el.closest && el.closest('#rebound-autocontinue-host')) ||
+      (excludedTurnSelector && el.closest && el.closest(excludedTurnSelector))
+    );
+    for (const frame of root.querySelectorAll('iframe[src*="turnstile" i], iframe[src*="captcha" i], iframe[title*="challenge" i]')) {
+      if (isExcluded(frame) || !isVisible(frame)) continue;
+      return {
+        critical: true,
+        kind: 'captcha_challenge',
+        reason: 'captcha_challenge (iframe)',
+        lockedUntilMs: (Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now()) + 15 * 60 * 1000,
+        untilLabel: '',
+        rawText: String((frame.getAttribute && (frame.getAttribute('title') || frame.getAttribute('src'))) || 'CAPTCHA iframe').slice(0, 160),
+      };
+    }
+    const selectors = [
+      '[role="alert"]',
+      '[role="status"]',
+      '[role="dialog"]',
+      '[role="alertdialog"]',
+      '[class*="suspend" i]',
+      '[class*="restrict" i]',
+      '[class*="captcha" i]',
+      '[class*="banner" i]',
+      '[class*="warning" i]',
+      '[class*="notice" i]',
+      '[class*="error" i]',
+      'main p',
+      'main div',
+    ];
+    const seen = new Set();
+    for (const sel of selectors) {
+      for (const el of root.querySelectorAll(sel)) {
+        if (!el || seen.has(el)) continue;
+        seen.add(el);
+        if (isExcluded(el) || !isVisible(el)) continue;
+        if (sel === 'main div' && el.children && el.children.length > 4) continue;
+        const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt || txt.length < 10 || txt.length > 380) continue;
+        const hit = parseAccountRiskBanner(txt, nowMs);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+
+  // Layer 2 (Account Shield): Per-platform risk-calibrated pacing & sliding budget policies
+  const ACCOUNT_SHIELD_PROFILES = Object.freeze({
+    deepseek: Object.freeze({
+      maxConcurrentTabs: 1,
+      cap10m: 12,
+      cap60m: 45,
+      minGapSec: 9,
+      jitterMinSec: 3,
+      jitterMaxSec: 8,
+      pollMinSec: 20,
+      payloadSecPer4Kb: 1,
+      payloadCapSec: 5,
+    }),
+    qwen: Object.freeze({
+      maxConcurrentTabs: 2,
+      cap10m: 15,
+      cap60m: 55,
+      minGapSec: 7,
+      jitterMinSec: 2,
+      jitterMaxSec: 6,
+      pollMinSec: 15,
+      payloadSecPer4Kb: 1,
+      payloadCapSec: 4,
+    }),
+    claude: Object.freeze({
+      maxConcurrentTabs: 2,
+      cap10m: 20,
+      cap60m: 70,
+      minGapSec: 4,
+      jitterMinSec: 1,
+      jitterMaxSec: 4,
+      pollMinSec: 12,
+      payloadSecPer4Kb: 0.5,
+      payloadCapSec: 3,
+    }),
+    gemini: Object.freeze({
+      maxConcurrentTabs: 3,
+      cap10m: 25,
+      cap60m: 90,
+      minGapSec: 3,
+      jitterMinSec: 1,
+      jitterMaxSec: 3,
+      pollMinSec: 10,
+      payloadSecPer4Kb: 0.5,
+      payloadCapSec: 2,
+    }),
+  });
+
+  function normalizeShieldProfile(raw) {
+    const v = String(raw || '').trim().toLowerCase();
+    if (v === 'cautious' || v === 'strict' || v === 'prudent') return 'cautious';
+    if (v === 'free' || v === 'open' || v === 'libre' || v === 'off') return 'free';
+    return 'balanced';
+  }
+
+  function getAccountShieldPolicy(adapterId, shieldProfile) {
+    const id = String(adapterId || '').trim().toLowerCase();
+    const base = ACCOUNT_SHIELD_PROFILES[id] || ACCOUNT_SHIELD_PROFILES.claude;
+    const preset = normalizeShieldProfile(shieldProfile);
+    if (preset === 'free') {
+      return {
+        preset,
+        maxConcurrentTabs: Math.max(3, base.maxConcurrentTabs),
+        cap10m: 0,
+        cap60m: 0,
+        minGapSec: 0,
+        jitterMinSec: 0,
+        jitterMaxSec: 0,
+        pollMinSec: 0,
+        payloadSecPer4Kb: 0,
+        payloadCapSec: 0,
+      };
+    }
+    if (preset === 'cautious') {
+      return {
+        preset,
+        maxConcurrentTabs: 1,
+        cap10m: Math.max(4, Math.floor(base.cap10m * 0.7)),
+        cap60m: Math.max(15, Math.floor(base.cap60m * 0.7)),
+        minGapSec: Math.max(base.minGapSec + 2, Math.floor(base.minGapSec * 1.4)),
+        jitterMinSec: base.jitterMinSec + 1,
+        jitterMaxSec: base.jitterMaxSec + 4,
+        pollMinSec: base.pollMinSec + 5,
+        payloadSecPer4Kb: base.payloadSecPer4Kb,
+        payloadCapSec: base.payloadCapSec + 2,
+      };
+    }
+    return Object.assign({ preset }, base);
+  }
+
+  /**
+   * Non-uniform triangular / bell-shaped random jitter between minSec and maxSec
+   * to avoid flat/metronomic bot timing distributions.
+   */
+  function computeBellJitterSec(minSec, maxSec, rng) {
+    const lo = Math.max(0, Math.min(60, Math.round(Number(minSec || 0) || 0)));
+    const hi = Math.max(lo, Math.min(60, Math.round(Number(maxSec || 0) || 0)));
+    if (hi <= 0) return 0;
+    if (hi === lo) return lo;
+    const nextR = () => {
+      const r = typeof rng === 'function' ? Number(rng()) : Math.random();
+      return Number.isFinite(r) ? Math.max(0, Math.min(0.999999, r)) : 0.5;
+    };
+    const bell = (nextR() + nextR()) / 2;
+    return Math.round(lo + bell * (hi - lo));
+  }
+
+  function pruneWindowLog(timestamps, windowMs, nowMs) {
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const cutoff = now - Math.max(1000, Number(windowMs || 3600000));
+    if (!Array.isArray(timestamps)) return [];
+    return timestamps
+      .map(t => Number(t))
+      .filter(t => Number.isFinite(t) && t > cutoff && t <= now + 60000)
+      .sort((a, b) => a - b);
+  }
+
+  function evaluateAccountShieldBudget(actionTimestamps, throttleTimestamps, adapterId, shieldProfile, nowMs, opts) {
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const o = opts || {};
+    const policy = getAccountShieldPolicy(adapterId, shieldProfile);
+    const actions60 = pruneWindowLog(actionTimestamps, 3600000, now);
+    const actions10 = actions60.filter(t => t > now - 600000);
+    const throttles30 = pruneWindowLog(throttleTimestamps, 1800000, now);
+    const lockedUntilMs = Number(o.lockedUntilMs || 0) || 0;
+    const locked = lockedUntilMs > now;
+    const lockRemainingSec = locked ? Math.max(1, Math.ceil((lockedUntilMs - now) / 1000)) : 0;
+
+    let allowed = true;
+    let waitSeconds = 0;
+    let reason = '';
+    if (locked) {
+      allowed = false;
+      waitSeconds = lockRemainingSec;
+      reason = String(o.lockReason || 'account_locked');
+    } else if (policy.cap10m > 0 && actions10.length >= policy.cap10m) {
+      allowed = false;
+      waitSeconds = Math.max(5, Math.ceil((actions10[0] + 600000 - now) / 1000));
+      reason = `shield_cap_10m (${actions10.length}/${policy.cap10m})`;
+    } else if (policy.cap60m > 0 && actions60.length >= policy.cap60m) {
+      allowed = false;
+      waitSeconds = Math.max(5, Math.ceil((actions60[0] + 3600000 - now) / 1000));
+      reason = `shield_cap_60m (${actions60.length}/${policy.cap60m})`;
+    }
+
+    const temperature = locked
+      ? 'locked'
+      : (throttles30.length >= 2 || (policy.cap10m > 0 && actions10.length >= policy.cap10m) || (policy.cap60m > 0 && actions60.length >= policy.cap60m))
+        ? 'red'
+        : (throttles30.length === 1 || (policy.cap10m > 0 && actions10.length * 4 >= policy.cap10m * 3) || (policy.cap60m > 0 && actions60.length * 5 >= policy.cap60m * 4))
+          ? 'orange'
+          : ((policy.cap10m > 0 && actions10.length * 2 >= policy.cap10m) || (policy.cap60m > 0 && actions60.length * 2 >= policy.cap60m))
+            ? 'yellow'
+            : 'green';
+
+    return {
+      allowed,
+      waitSeconds,
+      reason,
+      temperature,
+      locked,
+      lockedUntilMs: locked ? lockedUntilMs : 0,
+      lockRemainingSec,
+      count10m: actions10.length,
+      cap10m: policy.cap10m,
+      count60m: actions60.length,
+      cap60m: policy.cap60m,
+      throttle30m: throttles30.length,
+      escalateSafeMode: throttles30.length >= 2 && policy.preset !== 'free',
+      actions60,
+      throttles30,
+      policy,
+    };
+  }
+
+  /**
    * Computes preventive anti-flood pacing (in seconds) before submitting <rebound_results>
-   * on Chat-to-Agent surfaces (DeepSeek / Qwen). Enforces a minimum inter-send gap,
-   * honors user minDelaySec / jitter / adaptive post-throttle gap, and applies progressive
-   * backoff when the model is polling a still-running background job (e.g. job_status).
+   * on Chat-to-Agent surfaces (DeepSeek / Qwen). Enforces platform-calibrated min gap,
+   * payload reading-time delay, non-uniform bell jitter, adaptive post-throttle gap,
+   * and progressive polling backoff. Preserves backward compatibility when adapterId is omitted.
    */
   function computeToolBridgePacingSec(calls, opts) {
     const o = opts || {};
     const list = Array.isArray(calls) ? calls.filter(Boolean) : [];
     const results = Array.isArray(o.mergedResults) ? o.mergedResults : [];
     const nowMs = Number.isFinite(Number(o.nowMs)) ? Number(o.nowMs) : Date.now();
-    const lastActionAt = Number(o.lastActionAt || 0) || 0;
-    const baseMinGapSec = Math.max(0, Math.min(60, Number(o.baseMinGapSec != null ? o.baseMinGapSec : 4) || 0));
+    const lastActionAt = Math.max(Number(o.lastActionAt || 0) || 0, Number(o.sharedLastActionAt || 0) || 0);
+    const hasPlatformProfile = Boolean(o.adapterId);
+    const policy = hasPlatformProfile ? getAccountShieldPolicy(o.adapterId, o.shieldProfile) : null;
+    const defaultGap = policy ? (policy.preset === 'free' ? 4 : policy.minGapSec) : 4;
+    const baseMinGapSec = Math.max(0, Math.min(60, Number(o.baseMinGapSec != null ? o.baseMinGapSec : defaultGap) || 0));
     const userMinDelaySec = Math.max(0, Math.min(300, Number(o.minDelaySec || 0) || 0));
     const adaptiveMinGapSec = Math.max(0, Math.min(60, Number(o.adaptiveMinGapSec || 0) || 0));
-    const jitterSec = Number(o.jitterMaxSec || 0) > 0 ? computeSafeJitterSec(o.jitterMaxSec, o.rng) : 0;
+
+    let payloadDelaySec = 0;
+    if (policy && policy.payloadSecPer4Kb > 0) {
+      const payloadChars = Number(o.payloadChars || 0) || results.reduce((acc, r) => acc + String((r && r.text) || '').length, 0);
+      payloadDelaySec = Math.min(
+        policy.payloadCapSec,
+        Math.floor((payloadChars / 4096) * policy.payloadSecPer4Kb)
+      );
+    }
+
+    let jitterSec = 0;
+    if (Number(o.jitterMaxSec || 0) > 0) {
+      jitterSec = computeSafeJitterSec(o.jitterMaxSec, o.rng);
+    } else if (policy && policy.jitterMaxSec > 0) {
+      jitterSec = computeBellJitterSec(policy.jitterMinSec, policy.jitterMaxSec, o.rng);
+    }
 
     const allPolling = list.length > 0 && list.every(c => c && c.valid && POLLING_TOOL_NAMES.has(String(c.tool || '').toLowerCase()));
     const resultStillRunning = results.some(r => {
@@ -1126,32 +1525,39 @@
     const isActivePolling = Boolean(allPolling && (resultStillRunning || sameCallRepeated));
 
     const pollStreak = Math.max(0, Number(o.toolPollStreak || 0) || 0);
-    const pollLadder = [10, 15, 25, 35, 45];
+    const pollLadder = (policy && policy.pollMinSec >= 20)
+      ? [20, 30, 45, 60, 75]
+      : (policy && policy.pollMinSec >= 15)
+        ? [15, 25, 35, 50, 65]
+        : [10, 15, 25, 35, 45];
     const pollTargetSec = isActivePolling ? pollLadder[Math.min(pollStreak, pollLadder.length - 1)] : 0;
 
-    const targetGapSec = Math.max(baseMinGapSec, userMinDelaySec, adaptiveMinGapSec, pollTargetSec);
+    const targetGapSec = Math.max(baseMinGapSec + payloadDelaySec, userMinDelaySec, adaptiveMinGapSec, pollTargetSec);
     const elapsedSec = lastActionAt > 0 ? Math.max(0, (nowMs - lastActionAt) / 1000) : targetGapSec;
-    // For active polling or explicit minDelaySec, wait relative to lastActionAt (so fast 1ms polls actually space out).
     const remGapSec = lastActionAt > 0
       ? Math.max(0, Math.ceil(targetGapSec - elapsedSec))
-      : Math.max(userMinDelaySec, pollTargetSec);
+      : Math.max(userMinDelaySec, pollTargetSec, payloadDelaySec);
     const waitSeconds = Math.min(300, remGapSec + (remGapSec > 0 || jitterSec > 0 ? jitterSec : 0));
 
     let reason = '';
-    if (isActivePolling && pollTargetSec >= Math.max(baseMinGapSec, userMinDelaySec, adaptiveMinGapSec)) {
+    if (isActivePolling && pollTargetSec >= Math.max(baseMinGapSec + payloadDelaySec, userMinDelaySec, adaptiveMinGapSec)) {
       reason = `tool_poll_backoff (${waitSeconds}s, #${pollStreak + 1})`;
-    } else if (adaptiveMinGapSec > baseMinGapSec && adaptiveMinGapSec >= userMinDelaySec) {
+    } else if (adaptiveMinGapSec > baseMinGapSec + payloadDelaySec && adaptiveMinGapSec >= userMinDelaySec) {
       reason = `adaptive_antiflood (${waitSeconds}s)`;
-    } else if (userMinDelaySec > 0 && userMinDelaySec >= baseMinGapSec) {
+    } else if (userMinDelaySec > 0 && userMinDelaySec >= baseMinGapSec + payloadDelaySec) {
       reason = `min_delay (${waitSeconds}s)`;
     } else if (waitSeconds > 0) {
-      reason = `antiflood_gap (${waitSeconds}s)`;
+      reason = policy && policy.preset !== 'free'
+        ? `shield_pacing (${waitSeconds}s, ${policy.preset})`
+        : `antiflood_gap (${waitSeconds}s)`;
     }
 
     return {
       waitSeconds,
       isActivePolling,
       nextPollStreak: isActivePolling ? Math.min(pollStreak + 1, 6) : 0,
+      payloadDelaySec,
+      jitterSec,
       reason,
     };
   }
@@ -1694,6 +2100,24 @@
       return { state: 'user_stopped', action: 'stop', reason: 'user_stopped_generation' };
     }
 
+    // Critical Account Shield hard-stop: suspension / policy violation / CAPTCHA / unusual activity.
+    // Must NEVER retry or continue automatically.
+    const criticalRisk = (snap.accountRisk && snap.accountRisk.critical)
+      ? snap.accountRisk
+      : (parseAccountRiskBanner(snap.errorText, hist.nowMs) || parseAccountRiskBanner(snap.lastTurnText, hist.nowMs));
+    if (criticalRisk && criticalRisk.critical) {
+      return {
+        state: 'account_risk',
+        action: 'stop',
+        critical: true,
+        riskKind: String(criticalRisk.kind || 'account_suspended'),
+        lockedUntilMs: Number(criticalRisk.lockedUntilMs || 0),
+        untilLabel: String(criticalRisk.untilLabel || ''),
+        rawText: String(criticalRisk.rawText || ''),
+        reason: String(criticalRisk.reason || criticalRisk.kind || 'account_risk'),
+      };
+    }
+
     // Never fire a retry or auto-continue while the latest user turn has not yet received a model response,
     // UNLESS a rate-limit, frequency-throttle notice, or post-throttle recovery is active.
     const earlyFreqThrottle = (snap.rateLimit && snap.rateLimit.isFrequencyThrottle)
@@ -1914,9 +2338,9 @@
       if (rateLimit && rateLimit.limited) {
         return gateRateLimit({ state: 'needs_wrap_up', action: 'send_prompt', reason: 'quota_wrap_up_on_enable (' + quotaEval.source + '=' + quotaEval.pct + '% >= ' + quotaEval.threshold + '%)', isWrapUp: true, quotaEval });
       }
-      if (quotaEval.exhausted) {
-        return { state: 'quota_exhausted', action: 'stop', reason: 'quota_exhausted (' + quotaEval.source + '=' + quotaEval.pct + '% >= 98%)' };
-      }
+      // When the user explicitly enables Auto on a tab already at >=threshold (even 98%-100%),
+      // honor their intent by sending the 1-shot wrap-up prompt instead of silently turning OFF;
+      // sessionWrapUpSent then locks Auto OFF after the model finishes its wrap-up reply.
       return { state: 'needs_wrap_up', action: 'send_prompt', reason: 'quota_wrap_up_on_enable (' + quotaEval.source + '=' + quotaEval.pct + '% >= ' + quotaEval.threshold + '%)', isWrapUp: true, quotaEval };
     }
 
@@ -4245,6 +4669,9 @@
       }
       return '';
     },
+    detectAccountRisk(doc, nowMs) {
+      return detectAccountRiskInDoc(doc || document, 'model-response, user-query, message-content, .model-response-text, .response-content', nowMs);
+    },
     detectRateLimit(doc) {
       const root = doc || document;
       const modelTurns = this.findModelTurns(root);
@@ -5157,6 +5584,9 @@
       }
       return '';
     },
+    detectAccountRisk(doc, nowMs) {
+      return detectAccountRiskInDoc(doc || document, '[data-testid="assistant-message"], .font-claude-message, .font-claude-response, [data-testid="user-message"], .font-user-message', nowMs);
+    },
     detectRateLimit(doc, nowMs) {
       const root = doc || document;
       const isInsideTurn = el => Boolean(
@@ -5721,6 +6151,9 @@
       }
       return '';
     },
+    detectAccountRisk(doc, nowMs) {
+      return detectAccountRiskInDoc(doc || document, '.ds-markdown, [data-message-author-role="assistant"], [data-message-author-role="user"]', nowMs);
+    },
     detectRateLimit(doc, nowMs) {
       const root = doc || document;
       const isInsideTurn = el => Boolean(
@@ -6252,6 +6685,9 @@
       }
       return '';
     },
+    detectAccountRisk(doc, nowMs) {
+      return detectAccountRiskInDoc(doc || document, '.response-message-content, [data-message-author-role="assistant"], [data-message-author-role="user"]', nowMs);
+    },
     detectRateLimit(doc, nowMs) {
       const root = doc || document;
       const isInsideTurn = el => Boolean(
@@ -6627,6 +7063,61 @@
         } catch {
           return Boolean(DEFAULT_CONFIG.safeMode);
         }
+      })(),
+      shieldProfile: (() => {
+        try {
+          const saved = localStorage.getItem(`rebound_ac_shield_profile_v1:${adapter.id}`);
+          return saved ? normalizeShieldProfile(saved) : 'balanced';
+        } catch {
+          return 'balanced';
+        }
+      })(),
+      throttleTimestamps: (() => {
+        try {
+          const raw = localStorage.getItem(`rebound_ac_throttle_log_v1:${adapter.id}`);
+          return pruneWindowLog(raw ? JSON.parse(raw) : [], 1800000, Date.now());
+        } catch {
+          return [];
+        }
+      })(),
+      accountGuard: (() => {
+        try {
+          const raw = localStorage.getItem(`rebound_ac_guard_lock_v1:${adapter.id}`);
+          const parsed = raw ? JSON.parse(raw) : null;
+          const now = Date.now();
+          if (parsed && Number(parsed.lockedUntilMs || 0) > now) {
+            return {
+              temperature: 'locked',
+              locked: true,
+              lockKind: String(parsed.lockKind || 'account_suspended'),
+              lockReason: String(parsed.lockReason || 'Account locked'),
+              lockedUntilMs: Number(parsed.lockedUntilMs || 0),
+              lastRiskSnippet: String(parsed.lastRiskSnippet || ''),
+              count10m: 0,
+              cap10m: 0,
+              count60m: 0,
+              cap60m: 0,
+              throttle30m: 0,
+              lastActionMs: 0,
+              syncedAt: 0,
+            };
+          }
+        } catch { /* ignore */ }
+        return {
+          temperature: 'green',
+          locked: false,
+          lockKind: '',
+          lockReason: '',
+          lockedUntilMs: 0,
+          lastRiskSnippet: '',
+          count10m: 0,
+          cap10m: 0,
+          count60m: 0,
+          cap60m: 0,
+          throttle30m: 0,
+          lastActionMs: 0,
+          syncedAt: 0,
+        };
       })(),
       jitterMaxSec: (() => {
         try {
@@ -7225,6 +7716,224 @@
       clearSafeHighlight();
     }
 
+    function getShieldProfileKey() {
+      const host = typeof location !== 'undefined' ? String(location.hostname || adapter.id) : adapter.id;
+      return resolveProfileStorageKey({ hostname: host });
+    }
+
+    function persistLocalGuardLock() {
+      try {
+        if (state.accountGuard && state.accountGuard.locked && Number(state.accountGuard.lockedUntilMs || 0) > Date.now()) {
+          localStorage.setItem(`rebound_ac_guard_lock_v1:${adapter.id}`, JSON.stringify({
+            lockKind: state.accountGuard.lockKind || 'account_suspended',
+            lockReason: state.accountGuard.lockReason || 'Account locked',
+            lockedUntilMs: Number(state.accountGuard.lockedUntilMs || 0),
+            lastRiskSnippet: state.accountGuard.lastRiskSnippet || '',
+          }));
+        } else {
+          localStorage.removeItem(`rebound_ac_guard_lock_v1:${adapter.id}`);
+        }
+      } catch { /* ignore */ }
+    }
+
+    function computeLocalAccountGuard(nowMs) {
+      const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+      const cur = state.accountGuard || {};
+      const lockUntil = Number(cur.lockedUntilMs || 0) > now ? Number(cur.lockedUntilMs) : 0;
+      const ev = evaluateAccountShieldBudget(
+        state.hourlyActionTimestamps,
+        state.throttleTimestamps,
+        adapter.id,
+        state.shieldProfile,
+        now,
+        { lockedUntilMs: lockUntil, lockReason: cur.lockReason }
+      );
+      state.hourlyActionTimestamps = ev.actions60;
+      state.throttleTimestamps = ev.throttles30;
+      const mergedCount10 = Math.max(ev.count10m, Number(cur.syncedAt && now - cur.syncedAt < 90000 ? cur.count10m : 0) || 0);
+      const mergedCount60 = Math.max(ev.count60m, Number(cur.syncedAt && now - cur.syncedAt < 90000 ? cur.count60m : 0) || 0);
+      const mergedThrottles = Math.max(ev.throttle30m, Number(cur.syncedAt && now - cur.syncedAt < 90000 ? cur.throttle30m : 0) || 0);
+      const mergedTemp = ev.locked
+        ? 'locked'
+        : (mergedThrottles >= 2 || (ev.cap10m > 0 && mergedCount10 >= ev.cap10m) || (ev.cap60m > 0 && mergedCount60 >= ev.cap60m))
+          ? 'red'
+          : (mergedThrottles === 1 || (ev.cap10m > 0 && mergedCount10 * 4 >= ev.cap10m * 3) || (ev.cap60m > 0 && mergedCount60 * 5 >= ev.cap60m * 4))
+            ? 'orange'
+            : ((ev.cap10m > 0 && mergedCount10 * 2 >= ev.cap10m) || (ev.cap60m > 0 && mergedCount60 * 2 >= ev.cap60m))
+              ? 'yellow'
+              : 'green';
+      state.accountGuard = Object.assign({}, cur, {
+        temperature: mergedTemp,
+        locked: ev.locked,
+        lockKind: ev.locked ? (cur.lockKind || 'account_suspended') : '',
+        lockReason: ev.locked ? (cur.lockReason || 'Account locked') : '',
+        lockedUntilMs: ev.lockedUntilMs,
+        count10m: mergedCount10,
+        cap10m: ev.cap10m,
+        count60m: mergedCount60,
+        cap60m: ev.cap60m,
+        throttle30m: mergedThrottles,
+        escalateSafeMode: mergedThrottles >= 2 && ev.policy.preset !== 'free',
+        lastActionMs: Math.max(Number(cur.lastActionMs || 0), ev.actions60.length ? ev.actions60[ev.actions60.length - 1] : 0),
+      });
+      return Object.assign({}, ev, {
+        temperature: mergedTemp,
+        count10m: mergedCount10,
+        count60m: mergedCount60,
+        throttle30m: mergedThrottles,
+        escalateSafeMode: state.accountGuard.escalateSafeMode,
+      });
+    }
+
+    function applyRemoteAccountGuard(resp) {
+      if (!resp || !resp.ok) return null;
+      const now = Date.now();
+      const locked = Boolean(resp.locked && Number(resp.lockedUntilMs || 0) > now);
+      state.accountGuard = {
+        temperature: String(resp.temperature || (locked ? 'locked' : 'green')),
+        locked,
+        lockKind: locked ? String(resp.lockKind || 'account_suspended') : '',
+        lockReason: locked ? String(resp.lockReason || 'Account locked') : '',
+        lockedUntilMs: locked ? Number(resp.lockedUntilMs || 0) : 0,
+        lastRiskSnippet: String(resp.lastRiskSnippet || (state.accountGuard && state.accountGuard.lastRiskSnippet) || ''),
+        count10m: Number(resp.count10m || 0),
+        cap10m: Number(resp.cap10m || 0),
+        count60m: Number(resp.count60m || 0),
+        cap60m: Number(resp.cap60m || 0),
+        throttle30m: Number(resp.throttle30m || 0),
+        lastActionMs: Number(resp.lastActionMs || 0),
+        escalateSafeMode: Boolean(resp.escalateSafeMode),
+        syncedAt: now,
+      };
+      persistLocalGuardLock();
+      return resp;
+    }
+
+    async function syncAccountGuardFromBridge(force) {
+      const now = Date.now();
+      if (!force && state.accountGuard && state.accountGuard.syncedAt && now - state.accountGuard.syncedAt < 6000) {
+        return computeLocalAccountGuard(now);
+      }
+      if (!hasBridgeTransport()) {
+        return computeLocalAccountGuard(now);
+      }
+      try {
+        const resp = await sendToolBridgeMsg({
+          type: 'ACCOUNT_GUARD_CHECK',
+          surface: adapter.id,
+          profileKey: getShieldProfileKey(),
+          shieldProfile: state.shieldProfile,
+        });
+        if (resp && resp.ok) {
+          applyRemoteAccountGuard(resp);
+          return resp;
+        }
+      } catch { /* ignore */ }
+      return computeLocalAccountGuard(now);
+    }
+
+    function reportAccountGuardRisk(kind, reason, lockedUntilMs, snippet) {
+      const now = Date.now();
+      const rk = String(kind || 'frequency_throttle');
+      if (rk === 'frequency_throttle') {
+        state.throttleTimestamps = pruneWindowLog((state.throttleTimestamps || []).concat([now]), 1800000, now);
+        try { localStorage.setItem(`rebound_ac_throttle_log_v1:${adapter.id}`, JSON.stringify(state.throttleTimestamps)); } catch { /* ignore */ }
+      } else {
+        const until = Number(lockedUntilMs || 0) > now ? Number(lockedUntilMs) : (now + 24 * 3600 * 1000);
+        state.accountGuard = Object.assign({}, state.accountGuard || {}, {
+          temperature: 'locked',
+          locked: true,
+          lockKind: rk,
+          lockReason: String(reason || rk),
+          lockedUntilMs: Math.max(Number((state.accountGuard && state.accountGuard.lockedUntilMs) || 0), until),
+          lastRiskSnippet: String(snippet || '').slice(0, 200),
+          syncedAt: now,
+        });
+        persistLocalGuardLock();
+      }
+      const localEval = computeLocalAccountGuard(now);
+      if (hasBridgeTransport()) {
+        sendToolBridgeMsg({
+          type: 'ACCOUNT_GUARD_REPORT_RISK',
+          surface: adapter.id,
+          profileKey: getShieldProfileKey(),
+          shieldProfile: state.shieldProfile,
+          kind: rk,
+          reason: String(reason || ''),
+          lockedUntilMs: Number(lockedUntilMs || 0),
+          snippet: String(snippet || '').slice(0, 200),
+        }).then(resp => {
+          if (resp && resp.ok) {
+            applyRemoteAccountGuard(resp);
+            render();
+          }
+        }).catch(() => {});
+      }
+      return localEval;
+    }
+
+    function unlockAccountGuardManual() {
+      state.throttleTimestamps = [];
+      state.freqThrottleStreak = 0;
+      state.adaptiveMinGapSec = 0;
+      state.healthyTurnsSinceThrottle = 0;
+      state.accountGuard = Object.assign({}, state.accountGuard || {}, {
+        temperature: 'green',
+        locked: false,
+        lockKind: '',
+        lockReason: '',
+        lockedUntilMs: 0,
+        throttle30m: 0,
+        escalateSafeMode: false,
+        syncedAt: Date.now(),
+      });
+      try {
+        localStorage.removeItem(`rebound_ac_throttle_log_v1:${adapter.id}`);
+      } catch { /* ignore */ }
+      persistLocalGuardLock();
+      if (hasBridgeTransport()) {
+        sendToolBridgeMsg({
+          type: 'ACCOUNT_GUARD_UNLOCK',
+          surface: adapter.id,
+          profileKey: getShieldProfileKey(),
+          shieldProfile: state.shieldProfile,
+        }).then(resp => {
+          if (resp && resp.ok) {
+            applyRemoteAccountGuard(resp);
+            render();
+          }
+        }).catch(() => {});
+      }
+      addLog('info', 'Account Shield manually unlocked by user', true);
+      render();
+    }
+
+    function handleCriticalAccountRisk(risk, keyHint) {
+      if (!risk || !risk.critical) return false;
+      const rk = String(risk.kind || 'account_suspended');
+      const reason = String(risk.reason || rk);
+      const untilMs = Number(risk.lockedUntilMs || 0);
+      const snippet = String(risk.rawText || risk.reason || '');
+      reportAccountGuardRisk(rk, reason, untilMs, snippet);
+      const stopMsg = rk === 'account_suspended'
+        ? `CRITICAL Account Shield stop: ${reason}`
+        : rk === 'captcha_challenge'
+          ? 'Account Shield paused: human verification / CAPTCHA detected'
+          : `Account Shield paused: ${reason}`;
+      if (state.enabled) {
+        stopNow(stopMsg, true);
+      } else {
+        state.status = 'stopped';
+        state.statusReason = stopMsg;
+        addLog('error', stopMsg, false);
+        render();
+      }
+      state.drawerOpen = true;
+      notifyAgentAskIfNeeded(rk, `risk:${rk}:${keyHint || fnv1aHex(snippet)}`, snippet || stopMsg);
+      render();
+      return true;
+    }
+
     function recordHourlyAction() {
       const now = Date.now();
       state.hourlyActionTimestamps = pruneHourlyActionLog(
@@ -7234,28 +7943,56 @@
       try {
         localStorage.setItem(`rebound_ac_hourly_log_v1:${adapter.id}`, JSON.stringify(state.hourlyActionTimestamps));
       } catch { /* ignore */ }
+      computeLocalAccountGuard(now);
+      if (hasBridgeTransport()) {
+        sendToolBridgeMsg({
+          type: 'ACCOUNT_GUARD_RECORD',
+          surface: adapter.id,
+          profileKey: getShieldProfileKey(),
+          shieldProfile: state.shieldProfile,
+        }).then(resp => {
+          if (resp && resp.ok) {
+            applyRemoteAccountGuard(resp);
+            render();
+          }
+        }).catch(() => {});
+      }
     }
 
     function gateAndArmHourlyCap(turnKey) {
-      const check = checkHourlyCap(state.hourlyActionTimestamps, state.hourlyCap, Date.now());
+      const now = Date.now();
+      const shield = computeLocalAccountGuard(now);
+      if (shield.locked) {
+        stopNow(`Account Shield locked: ${state.accountGuard.lockReason || 'account safety lock'}`, true);
+        return false;
+      }
+      const check = checkHourlyCap(state.hourlyActionTimestamps, state.hourlyCap, now);
       state.hourlyActionTimestamps = check.timestamps;
-      if (check.allowed) return true;
+      const blockedByUserCap = !check.allowed;
+      const blockedByShield = !shield.allowed && shield.waitSeconds > 0;
+      if (!blockedByUserCap && !blockedByShield) return true;
+      const waitSec = Math.max(blockedByUserCap ? check.waitSeconds : 0, blockedByShield ? shield.waitSeconds : 0);
+      const capReason = blockedByUserCap
+        ? `hourly cap ${check.count}/${check.cap}/h`
+        : shield.reason;
       clearDelayState();
-      state.delayTotalSec = check.waitSeconds;
-      state.delayUntil = Date.now() + check.waitSeconds * 1000;
-      state.delayReason = `hourly cap ${check.count}/${check.cap}/h`;
+      state.delayTotalSec = waitSec;
+      state.delayUntil = now + waitSec * 1000;
+      state.delayReason = capReason;
       state.delayTurnKey = String(turnKey || '');
       state.delayIsAsyncWait = false;
       state.delayIsRateLimit = false;
       state.delayIsHourlyCap = true;
       state.status = 'cooldown';
-      state.statusReason = `Hourly cap reached (${check.count}/${check.cap}/h) · waiting ${formatCountdownCompact(check.waitSeconds)}`;
+      state.statusReason = blockedByUserCap
+        ? `Hourly cap reached (${check.count}/${check.cap}/h) · waiting ${formatCountdownCompact(waitSec)}`
+        : `Account Shield pacing (${capReason}) · waiting ${formatCountdownCompact(waitSec)}`;
       addLog('wait', state.statusReason, true);
       delayTimer = setTimeout(() => {
         delayTimer = null;
         if (!state.enabled || state.inFlight) return;
         evaluatePage().catch(() => {});
-      }, Math.min(check.waitSeconds * 1000 + 80, 2147483000));
+      }, Math.min(waitSec * 1000 + 80, 2147483000));
       render();
       return false;
     }
@@ -7817,6 +8554,9 @@
 
     async function maybeInterruptThoughtDrift(activeThoughtText, liveProbe) {
       if (!state.enabled || state.inFlight || state.safeMode) return false;
+      // Account Shield: never interrupt streaming & force extra sends when account health is yellow/orange/red/locked.
+      const shieldNow = computeLocalAccountGuard(Date.now());
+      if (shieldNow.locked || (state.shieldProfile !== 'free' && shieldNow.temperature !== 'green')) return false;
       if (!adapter.supportsToolBridge || !CA || typeof CA.detectThoughtDrift !== 'function' || !state.toolBridgeArmed) return false;
       if (!activeThoughtText || activeThoughtText.length < 60) return false;
       const selectedProjs = getSelectedToolBridgeProjects();
@@ -7858,6 +8598,7 @@
         if (sendRes && (sendRes === true || sendRes.ok)) {
           state.lastSubmittedPrompt = drift.correctionPrompt;
           state.lastActionAt = Date.now();
+          recordHourlyAction();
           state.status = 'awaiting_response';
           state.statusReason = 'Redirected from thought drift...';
         }
@@ -7984,11 +8725,22 @@
         }
       }
 
-      // Anti-flood pacing + hourly cap before submitting <rebound_results> (prevents "Messages trop frequentes" on DeepSeek/Qwen)
+      // Sync shared account budget before submitting <rebound_results>
+      await syncAccountGuardFromBridge(false);
+      if (state.accountGuard && state.accountGuard.locked) {
+        stopNow(`Account Shield locked: ${state.accountGuard.lockReason || 'account safety lock'}`, true);
+        return false;
+      }
+
+      // Anti-flood pacing + Account Shield + hourly cap before submitting <rebound_results>
       const currentToolCallSig = calls.map(c => `${c && c.project || ''}:${c && c.tool || ''}:${JSON.stringify(c && c.arguments || {})}`).join('|');
       const pacing = computeToolBridgePacingSec(calls, {
         mergedResults,
+        adapterId: adapter.id,
+        shieldProfile: state.shieldProfile,
+        payloadChars: formatted.length,
         lastActionAt: state.lastActionAt,
+        sharedLastActionAt: state.accountGuard ? state.accountGuard.lastActionMs : 0,
         nowMs: Date.now(),
         minDelaySec: state.minDelaySec,
         adaptiveMinGapSec: state.adaptiveMinGapSec,
@@ -8056,7 +8808,7 @@
           state.freqThrottleStreak = 0;
           waitedThrottleKey = '';
           state.healthyTurnsSinceThrottle = Number(state.healthyTurnsSinceThrottle || 0) + 1;
-          if (state.healthyTurnsSinceThrottle >= 2 && state.adaptiveMinGapSec > 0) {
+          if (state.healthyTurnsSinceThrottle >= 8 && state.adaptiveMinGapSec > 0) {
             state.adaptiveMinGapSec = Math.max(0, state.adaptiveMinGapSec - 4);
             state.healthyTurnsSinceThrottle = 0;
           }
@@ -8098,23 +8850,30 @@
 
     function notifyAgentAskIfNeeded(reason, key, text) {
       const k = String(key || '').trim();
-      if (!k || notifiedAskTurnKeys.has(k)) return;
+      if (!k || notifiedAskTurnKeys.has(k) || !hasBridgeTransport()) return;
       notifiedAskTurnKeys.add(k);
       if (notifiedAskTurnKeys.size > 60) {
         notifiedAskTurnKeys.delete(notifiedAskTurnKeys.values().next().value);
       }
-      if (!hasBridgeTransport()) return;
       const chatTitle = typeof adapter.detectConversationTitle === 'function'
         ? String(adapter.detectConversationTitle(document) || '').trim()
         : '';
-      sendToolBridgeMsg({
+      const msg = {
         type: 'NOTIFY_AGENT_ASK',
         source: adapter.label || 'Web Agent',
         chatTitle,
         turnKey: k,
         reason: reason || 'ask',
         snippet: extractAskSnippet(text),
-      }).catch(() => {});
+      };
+      // 3 retries (5s, 10s, 15s), then forget the key so a later pass can try again.
+      const send = left => sendToolBridgeMsg(msg)
+        .then(r => { if (!r || r.ok === false || r.reason === 'extension_only') throw new Error('not sent'); })
+        .catch(() => {
+          if (left > 0) setTimeout(() => send(left - 1), 5000 * (4 - left));
+          else notifiedAskTurnKeys.delete(k);
+        });
+      send(3);
     }
     const consumedAttachmentIds = new Set();
     const attachedTurnKeys = new Set();
@@ -8730,6 +9489,19 @@
       if (!state.enabled || state.inFlight) return;
 
       if (!guardConversationScope()) return;
+
+      // 0. Account Shield Layer 1: critical hard-stop on suspension / policy violation / CAPTCHA / unusual activity.
+      if (typeof adapter.detectAccountRisk === 'function') {
+        const earlyRisk = adapter.detectAccountRisk(document);
+        if (earlyRisk && earlyRisk.critical) {
+          handleCriticalAccountRisk(earlyRisk, 'eval');
+          return;
+        }
+      }
+      if (state.accountGuard && state.accountGuard.locked && Number(state.accountGuard.lockedUntilMs || 0) > Date.now()) {
+        stopNow(`Account Shield locked: ${state.accountGuard.lockReason || 'account safety lock'}`, true);
+        return;
+      }
 
       // 1. Check Allow / Autoriser permission buttons FIRST — they often appear MID-TURN while isGenerating is true.
       if (state.autoAllow && typeof adapter.findAllowButton === 'function') {
@@ -9470,6 +10242,11 @@
       const confirmBtn = typeof adapter.findConfirmButton === 'function' ? adapter.findConfirmButton(document) : null;
       const retryBtn = adapter.findRetryButton(document);
       const errorText = adapter.detectErrorText(document);
+      const accountRisk = typeof adapter.detectAccountRisk === 'function' ? adapter.detectAccountRisk(document) : null;
+      if (accountRisk && accountRisk.critical) {
+        handleCriticalAccountRisk(accountRisk, turnKey);
+        return;
+      }
       const rateLimit = typeof adapter.detectRateLimit === 'function' ? adapter.detectRateLimit(document) : null;
       const settledSig = `${turnKey}:${Boolean(continueBtn)}:${Boolean(confirmBtn)}:${Boolean(retryBtn)}`;
       if (pendingSettleSig && settledSig !== pendingSettleSig) {
@@ -9628,6 +10405,7 @@
         hasConfirmButton: Boolean(confirmBtn),
         hasRetryButton: Boolean(retryBtn),
         errorText,
+        accountRisk,
         rateLimit,
         modelDowngrade,
         usageQuota,
@@ -9698,9 +10476,22 @@
         if (isFreq) {
           state.freqThrottleStreak = Number(state.freqThrottleStreak || 0) + 1;
           state.healthyTurnsSinceThrottle = 0;
-          const gapLadder = [8, 12, 18, 25];
+          const gapLadder = [14, 20, 30, 45];
           const nextGap = gapLadder[Math.min(state.freqThrottleStreak - 1, gapLadder.length - 1)];
           state.adaptiveMinGapSec = Math.max(Number(state.adaptiveMinGapSec || 0), nextGap);
+          const riskEval = reportAccountGuardRisk('frequency_throttle', effectiveDecision.reason || 'frequency_throttle', 0, (rateLimit && rateLimit.rawText) || errorText || '');
+          // Escalate conservatively to Safe mode (human click) on the 2nd anti-flood warning within 30 minutes.
+          if (riskEval && riskEval.escalateSafeMode && !state.safeMode) {
+            state.safeMode = true;
+            try { localStorage.setItem(`rebound_ac_safe_mode_v1:${adapter.id}`, '1'); } catch { /* ignore */ }
+            const escMsg = 'Account Shield: 2nd anti-flood warning in 30m — switched to Safe mode (human click) to protect account';
+            addLog('ask', escMsg, false);
+            notifyAgentAskIfNeeded('safe_escalation', `safe_esc:${turnKey}:${state.freqThrottleStreak}`, escMsg);
+            stopNow(escMsg, true);
+            state.drawerOpen = true;
+            render();
+            return;
+          }
         }
         state.delayTotalSec = rlDelaySec;
         state.delayUntil = Date.now() + rlDelaySec * 1000;
@@ -9729,13 +10520,13 @@
         state.freqThrottleStreak = 0;
         waitedThrottleKey = '';
         state.healthyTurnsSinceThrottle = Number(state.healthyTurnsSinceThrottle || 0) + 1;
-        if (state.healthyTurnsSinceThrottle >= 2 && state.adaptiveMinGapSec > 0) {
+        if (state.healthyTurnsSinceThrottle >= 8 && state.adaptiveMinGapSec > 0) {
           state.adaptiveMinGapSec = Math.max(0, state.adaptiveMinGapSec - 4);
           state.healthyTurnsSinceThrottle = 0;
         }
       }
 
-      // Smart pre-continue delay / random jitter / async-process wait countdown (avoids tight-looping while an external task is still running)
+      // Smart pre-continue delay / random jitter / Account Shield natural pacing / async-process wait countdown
       const isActionableTurn = (
         effectiveDecision.action === 'send_prompt' ||
         effectiveDecision.action === 'click_continue' ||
@@ -9744,10 +10535,23 @@
         effectiveDecision.action === 'send_retry' ||
         effectiveDecision.action === 'attach_and_send'
       );
-      const jitterAddSec = (isActionableTurn && !effectiveDecision.isWrapUp && Number(state.jitterMaxSec || 0) > 0)
-        ? computeSafeJitterSec(state.jitterMaxSec)
+      const shieldPolicyNow = getAccountShieldPolicy(adapter.id, state.shieldProfile);
+      let shieldMinGapRem = 0;
+      if (isActionableTurn && !effectiveDecision.isWrapUp && shieldPolicyNow.minGapSec > 0) {
+        const refLast = Math.max(Number(state.lastActionAt || 0), Number((state.accountGuard && state.accountGuard.lastActionMs) || 0));
+        if (refLast > 0) {
+          const elSec = (Date.now() - refLast) / 1000;
+          if (elSec < shieldPolicyNow.minGapSec) {
+            shieldMinGapRem = Math.ceil(shieldPolicyNow.minGapSec - elSec);
+          }
+        }
+      }
+      const jitterAddSec = (isActionableTurn && !effectiveDecision.isWrapUp)
+        ? (Number(state.jitterMaxSec || 0) > 0
+          ? computeSafeJitterSec(state.jitterMaxSec)
+          : (shieldPolicyNow.jitterMaxSec > 0 ? computeBellJitterSec(shieldPolicyNow.jitterMinSec, shieldPolicyNow.jitterMaxSec) : 0))
         : 0;
-      const neededDelaySec = Number(effectiveDecision.delaySec || 0) + jitterAddSec;
+      const neededDelaySec = Math.max(Number(effectiveDecision.delaySec || 0), shieldMinGapRem) + jitterAddSec;
       if (neededDelaySec > 0 && waitedTurnKey !== turnKey && isActionableTurn) {
         clearDelayState();
         state.delayTotalSec = neededDelaySec;
@@ -9781,6 +10585,16 @@
         lastProcessedEl = lastTurn;
         lastProcessedRaw = rawText;
         if (cleanText) seenTurnKeys.add(turnKey);
+        if (effectiveDecision.state === 'account_risk') {
+          handleCriticalAccountRisk({
+            critical: true,
+            kind: effectiveDecision.riskKind || 'account_suspended',
+            reason: effectiveDecision.reason,
+            lockedUntilMs: effectiveDecision.lockedUntilMs,
+            rawText: effectiveDecision.rawText,
+          }, turnKey);
+          return;
+        }
         if (effectiveDecision.state === 'user_stopped') {
           pauseAfterManualStop('Paused: response stopped by user (send a message to resume)');
           return;
@@ -10577,7 +11391,7 @@
       state.asyncWaitStreak = 0;
       const quotaAtManualSend = getLiveUsageQuotaSnapshot(document);
       const wrapThrManual = Math.max(50, Math.min(99, Number(state.autoWrapUpPct || 90)));
-      const alreadyHighQuota = Boolean(quotaAtManualSend && Number(quotaAtManualSend.pct || 0) >= wrapThrManual && Number(quotaAtManualSend.pct || 0) < 98);
+      const alreadyHighQuota = Boolean(quotaAtManualSend && Number(quotaAtManualSend.pct || 0) >= wrapThrManual);
       if (!alreadyHighQuota) {
         state.sessionWrapUpSent = false;
       }
@@ -10729,7 +11543,7 @@
         state.allowCount = 0;
         const quotaAtClickSend = getLiveUsageQuotaSnapshot(document);
         const wrapThrClick = Math.max(50, Math.min(99, Number(state.autoWrapUpPct || 90)));
-        const alreadyHighClick = Boolean(quotaAtClickSend && Number(quotaAtClickSend.pct || 0) >= wrapThrClick && Number(quotaAtClickSend.pct || 0) < 98);
+        const alreadyHighClick = Boolean(quotaAtClickSend && Number(quotaAtClickSend.pct || 0) >= wrapThrClick);
         if (!alreadyHighClick) {
           state.sessionWrapUpSent = false;
         }
@@ -11169,6 +11983,9 @@
         maxTurns: normalizeTurnCap(state.maxConsecutive, DEFAULT_CONFIG.maxConsecutive),
         autoAllow: Boolean(state.autoAllow),
         safeMode: Boolean(state.safeMode),
+        shieldProfile: normalizeShieldProfile(state.shieldProfile),
+        accountTemperature: String((state.accountGuard && state.accountGuard.temperature) || 'green'),
+        accountLocked: Boolean(state.accountGuard && state.accountGuard.locked),
         jitterMaxSec: Number(state.jitterMaxSec || 0),
         hourlyCap: Number(state.hourlyCap || 0),
         hourlyCount: pruneHourlyActionLog(state.hourlyActionTimestamps, Date.now()).length,
@@ -11217,6 +12034,12 @@
         if (!state.safeMode) clearSafePending();
         try { localStorage.setItem(`rebound_ac_safe_mode_v1:${adapter.id}`, state.safeMode ? '1' : '0'); } catch { /* ignore */ }
         changed.push(`safe=${cfg.safeMode}`);
+      }
+      if (cfg.shieldProfile !== undefined) {
+        state.shieldProfile = normalizeShieldProfile(cfg.shieldProfile);
+        try { localStorage.setItem(`rebound_ac_shield_profile_v1:${adapter.id}`, state.shieldProfile); } catch { /* ignore */ }
+        computeLocalAccountGuard(Date.now());
+        changed.push(`shield=${state.shieldProfile}`);
       }
       if (cfg.jitterMaxSec !== undefined) {
         state.jitterMaxSec = cfg.jitterMaxSec;
@@ -11400,6 +12223,20 @@
           ctxChip.textContent = `ctx ${state.toolBridgeContext.pct}%`;
           ctxChip.title = `Estimated context: ~${Math.round(state.toolBridgeContext.estTokens / 1000)}k / ${Math.round(state.toolBridgeContext.windowTokens / 1000)}k tokens`;
           pill.append(ctxChip);
+        }
+        const shieldSnapPill = computeLocalAccountGuard(Date.now());
+        if (shieldSnapPill.locked) {
+          const shChip = document.createElement('span');
+          shChip.className = 'ctx-chip err';
+          shChip.textContent = 'LOCKED';
+          shChip.title = state.accountGuard.lockReason || 'Account Shield locked';
+          pill.append(shChip);
+        } else if (shieldSnapPill.temperature === 'red' || shieldSnapPill.temperature === 'orange') {
+          const shChip = document.createElement('span');
+          shChip.className = shieldSnapPill.temperature === 'red' ? 'ctx-chip err' : 'ctx-chip warn';
+          shChip.textContent = shieldSnapPill.temperature === 'red' ? 'SHIELD!' : 'WARM';
+          shChip.title = `Account Shield: ${shieldSnapPill.temperature.toUpperCase()} (${shieldSnapPill.count10m}/${shieldSnapPill.cap10m || '\u221e'} 10m, ${shieldSnapPill.count60m}/${shieldSnapPill.cap60m || '\u221e'} 1h)`;
+          pill.append(shChip);
         }
         if (summary.shortState) {
           const tag = document.createElement('span');
@@ -11956,6 +12793,116 @@
       safeMeta.textContent = state.hourlyCap > 0 ? `${safeHourlyNow}/${state.hourlyCap}/h` : (safeHourlyNow ? `${safeHourlyNow}/h` : '');
       safeModeRow.append(safeModeLbl, safeMeta);
       ctrl.append(safeModeRow);
+
+      // Account Shield temperature indicator, preset selector & lock/escalation actions
+      const shieldInfo = computeLocalAccountGuard(Date.now());
+      const shieldBox = document.createElement('div');
+      shieldBox.setAttribute('data-rebound-shield-box', '1');
+      shieldBox.style.display = 'flex';
+      shieldBox.style.flexDirection = 'column';
+      shieldBox.style.gap = '5px';
+      shieldBox.style.padding = '6px 8px';
+      shieldBox.style.borderRadius = '8px';
+      shieldBox.style.background = 'rgba(15, 23, 42, 0.55)';
+      shieldBox.style.border = shieldInfo.locked || shieldInfo.temperature === 'red'
+        ? '1px solid rgba(239, 68, 68, 0.55)'
+        : shieldInfo.temperature === 'orange'
+          ? '1px solid rgba(245, 158, 11, 0.45)'
+          : '1px solid rgba(148, 163, 184, 0.18)';
+
+      const shieldTop = document.createElement('div');
+      shieldTop.className = 'row';
+      const shLeft = document.createElement('span');
+      shLeft.style.display = 'inline-flex';
+      shLeft.style.alignItems = 'center';
+      shLeft.style.gap = '6px';
+      const shDot = document.createElement('span');
+      shDot.style.width = '8px';
+      shDot.style.height = '8px';
+      shDot.style.borderRadius = '999px';
+      shDot.style.display = 'inline-block';
+      shDot.style.background = shieldInfo.locked || shieldInfo.temperature === 'red'
+        ? '#ef4444'
+        : shieldInfo.temperature === 'orange'
+          ? '#f97316'
+          : shieldInfo.temperature === 'yellow'
+            ? '#eab308'
+            : '#22c55e';
+      const shLbl = document.createElement('span');
+      shLbl.className = 'muted';
+      shLbl.setAttribute('data-rebound-shield-status', '1');
+      const cap60Lbl = shieldInfo.cap60m > 0 ? `${shieldInfo.count60m}/${shieldInfo.cap60m}/h` : `${shieldInfo.count60m}/h`;
+      const cap10Lbl = shieldInfo.cap10m > 0 ? ` · ${shieldInfo.count10m}/${shieldInfo.cap10m}/10m` : '';
+      shLbl.textContent = shieldInfo.locked
+        ? `Shield: LOCKED (${formatCountdownCompact(shieldInfo.lockRemainingSec)})`
+        : `Shield: ${shieldInfo.temperature.toUpperCase()} (${cap60Lbl}${cap10Lbl})`;
+      shLeft.append(shDot, shLbl);
+
+      const shPresetSeg = document.createElement('div');
+      shPresetSeg.style.display = 'inline-flex';
+      shPresetSeg.style.gap = '3px';
+      for (const [pVal, pLbl] of [['cautious', 'Cautious'], ['balanced', 'Balanced'], ['free', 'Free']]) {
+        const pb = document.createElement('button');
+        pb.type = 'button';
+        pb.className = state.shieldProfile === pVal ? 'btn sm primary' : 'btn sm';
+        pb.textContent = pLbl;
+        pb.style.padding = '2px 6px';
+        pb.style.fontSize = '10px';
+        pb.setAttribute('data-rebound-shield-preset', pVal);
+        pb.addEventListener('click', ev => {
+          ev.stopPropagation();
+          state.shieldProfile = pVal;
+          try { localStorage.setItem(`rebound_ac_shield_profile_v1:${adapter.id}`, pVal); } catch { /* ignore */ }
+          computeLocalAccountGuard(Date.now());
+          addLog('info', `Account Shield preset: ${pLbl}`, true);
+          render();
+        });
+        shPresetSeg.append(pb);
+      }
+      shieldTop.append(shLeft, shPresetSeg);
+      shieldBox.append(shieldTop);
+
+      if (shieldInfo.locked) {
+        const lockRow = document.createElement('div');
+        lockRow.className = 'row';
+        const lockTxt = document.createElement('span');
+        lockTxt.className = 'muted';
+        lockTxt.style.color = '#fca5a5';
+        lockTxt.textContent = state.accountGuard.lockReason || 'Critical account risk detected';
+        const bUnlock = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn sm',
+          textContent: 'Unlock',
+          title: 'Manually clear Account Shield lock after verifying account safety',
+        });
+        bUnlock.setAttribute('data-rebound-shield-unlock', '1');
+        bUnlock.addEventListener('click', () => unlockAccountGuardManual());
+        lockRow.append(lockTxt, bUnlock);
+        shieldBox.append(lockRow);
+      } else if ((shieldInfo.temperature === 'orange' || shieldInfo.temperature === 'red') && !state.safeMode) {
+        const escRow = document.createElement('div');
+        escRow.className = 'row';
+        const escTxt = document.createElement('span');
+        escTxt.className = 'muted';
+        escTxt.textContent = shieldInfo.throttle30m > 0
+          ? `${shieldInfo.throttle30m} anti-flood warning(s) in 30m`
+          : 'High message rate — Safe mode recommended';
+        const bGoSafe = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'btn sm primary',
+          textContent: 'Go Safe',
+          title: 'Switch to Safe mode (human click) to reduce ban risk',
+        });
+        bGoSafe.addEventListener('click', () => {
+          state.safeMode = true;
+          try { localStorage.setItem(`rebound_ac_safe_mode_v1:${adapter.id}`, '1'); } catch { /* ignore */ }
+          addLog('info', 'Account Shield: switched to Safe mode (human click)', true);
+          render();
+        });
+        escRow.append(escTxt, bGoSafe);
+        shieldBox.append(escRow);
+      }
+      ctrl.append(shieldBox);
 
       if (state.safePending) {
         const spBanner = document.createElement('div');
@@ -12911,6 +13858,7 @@
       }
       if (carryover.minDelaySec !== undefined) state.minDelaySec = carryover.minDelaySec;
       if (carryover.safeMode !== undefined) state.safeMode = carryover.safeMode;
+      if (carryover.shieldProfile !== undefined) state.shieldProfile = carryover.shieldProfile;
       if (carryover.jitterMaxSec !== undefined) state.jitterMaxSec = carryover.jitterMaxSec;
       if (carryover.hourlyCap !== undefined) state.hourlyCap = carryover.hourlyCap;
       if (carryover.enabled) {
@@ -12923,6 +13871,7 @@
     }
     consumePendingExternalConfig(null);
     render();
+    syncAccountGuardFromBridge(true).then(() => render()).catch(() => {});
     fetchGroundTruth().then(gt => { if (gt) render(); });
     if (adapter.supportsToolBridge) {
       refreshToolBridgeState().then(() => {
@@ -13173,6 +14122,15 @@
     detectAsyncProcessWaitCue,
     parseRateLimitBanner,
     parseFrequencyThrottle,
+    parseAccountLockUntilMs,
+    parseAccountRiskBanner,
+    detectAccountRiskInDoc,
+    ACCOUNT_SHIELD_PROFILES,
+    normalizeShieldProfile,
+    getAccountShieldPolicy,
+    computeBellJitterSec,
+    pruneWindowLog,
+    evaluateAccountShieldBudget,
     computeToolBridgePacingSec,
     evaluateStuckLiveWatchdog,
     SUPPORTED_QUOTA_PLATFORMS,

@@ -6644,6 +6644,171 @@ function freePort() {
           acSrc94.includes('maybeInterruptThoughtDrift('),
         JSON.stringify({ recRead, recWrite, liveThoughtInfo, specCandidates, driftHalluc, driftAmnesia, memNote })
       );
+
+      // #106: v3.59.1 enabling Auto manually at 98%-100% quota sends the 1-shot wrap-up prompt instead of immediately turning OFF
+      const at100Snap = {
+        isGenerating: false,
+        lastTurnText: '\u00c9tape termin\u00e9e, pr\u00eat pour la suite. [REBOUND_WAIT:5s]',
+        usageQuota: { pct: 100, source: 'gemini_5h', detail: '5h=100% (7d=48%)' },
+        contextPct: 100,
+        connectorHints: '@Rebound Mcp/video-of-trois',
+      };
+      const stEnableWrap100 = AC95.classifyTurnState(at100Snap, {
+        consecutiveCount: 0,
+        maxConsecutive: 50,
+        continueMode: 'until_done',
+        autoWrapUpEnabled: true,
+        autoWrapUpPct: 95,
+        sessionWrapUpSent: false,
+        justEnabled: true,
+      });
+      const stAfterWrap100 = AC95.classifyTurnState(at100Snap, {
+        consecutiveCount: 1,
+        maxConsecutive: 50,
+        continueMode: 'until_done',
+        autoWrapUpEnabled: true,
+        autoWrapUpPct: 95,
+        sessionWrapUpSent: true,
+        justEnabled: false,
+      });
+      const stUnattended100 = AC95.classifyTurnState(at100Snap, {
+        consecutiveCount: 1,
+        maxConsecutive: 50,
+        continueMode: 'until_done',
+        autoWrapUpEnabled: true,
+        autoWrapUpPct: 95,
+        sessionWrapUpSent: false,
+        justEnabled: false,
+      });
+      const wrapPrompt100 = AC95.buildContinuationPrompt(
+        at100Snap,
+        { maxConsecutive: 50, autoWrapUpEnabled: true, autoWrapUpPct: 95 },
+        1
+      );
+      ok(
+        'v3.59.1 enabling Auto at 98%-100% quota sends 1-shot wrap-up instead of silently turning OFF, then stops after wrap-up while unattended >=98% still hard-stops',
+        AC95.compareSemver(man97.version, '3.59.1') >= 0 &&
+          AC95.compareSemver(AC95.AUTOCONTINUE_VERSION, '3.59.1') >= 0 &&
+          stEnableWrap100.state === 'needs_wrap_up' &&
+          stEnableWrap100.action === 'send_prompt' &&
+          stEnableWrap100.isWrapUp === true &&
+          stEnableWrap100.reason.includes('quota_wrap_up_on_enable') &&
+          stAfterWrap100.state === 'wrap_up_done' &&
+          stAfterWrap100.action === 'stop' &&
+          stUnattended100.state === 'quota_exhausted' &&
+          stUnattended100.action === 'stop' &&
+          /Cl\u00f4ture auto de session.*100% >= 95%/i.test(wrapPrompt100) &&
+          wrapPrompt100.includes('@Rebound Mcp/video-of-trois'),
+        JSON.stringify({ stEnableWrap100, stAfterWrap100, stUnattended100, wrapPrompt100 })
+      );
+
+      // #107: v3.60.0 Account Shield (critical suspension/CAPTCHA hard-stop, platform pacing, bell jitter, shared guard & Safe Mode escalation)
+      const now107 = new Date(2026, 11, 25, 19, 40, 0).getTime();
+      const riskDsFr107 = AC95.parseAccountRiskBanner(
+        "En raison d'infraction aux politiques d'utilisation, votre compte a \u00e9t\u00e9 suspendu jusqu'au d\u00e9cembre 26, 2026 19:32. Si vous avez des questions, veuillez Nous contacter.",
+        now107
+      );
+      const riskCaptcha107 = AC95.parseAccountRiskBanner('Verify you are human - Cloudflare Turnstile security check', now107);
+      const riskUnusual107 = AC95.parseAccountRiskBanner('Unusual activity detected on your account. Please wait.', now107);
+      const riskNormal107 = AC95.parseAccountRiskBanner('All unit tests passed and build is clean.', now107);
+      const decRisk107 = AC95.classifyTurnState(
+        {
+          isGenerating: false,
+          hasRetryButton: true,
+          errorText: '',
+          lastTurnText: '',
+          accountRisk: riskDsFr107,
+        },
+        { nowMs: now107 }
+      );
+      const polDsBal107 = AC95.getAccountShieldPolicy('deepseek', 'balanced');
+      const polDsCaut107 = AC95.getAccountShieldPolicy('deepseek', 'cautious');
+      const polDsFree107 = AC95.getAccountShieldPolicy('deepseek', 'free');
+      const bellMid107 = AC95.computeBellJitterSec(3, 8, () => 0.5);
+      const paceDs107 = AC95.computeToolBridgePacingSec(
+        [{ valid: true, tool: 'read_file' }],
+        {
+          adapterId: 'deepseek',
+          shieldProfile: 'balanced',
+          payloadChars: 12288,
+          mergedResults: [{ ok: true, text: 'x'.repeat(12288) }],
+          lastActionAt: now107 - 2000,
+          nowMs: now107,
+          rng: () => 0.5,
+        }
+      );
+      const paceDsPoll107 = AC95.computeToolBridgePacingSec(
+        [{ valid: true, tool: 'job_status' }],
+        {
+          adapterId: 'deepseek',
+          shieldProfile: 'balanced',
+          mergedResults: [{ ok: true, text: 'job-1 [running]' }],
+          lastActionAt: now107 - 1000,
+          nowMs: now107,
+          toolPollStreak: 0,
+          rng: () => 0,
+        }
+      );
+      const budgetRed107 = AC95.evaluateAccountShieldBudget(
+        [now107 - 10000, now107 - 20000],
+        [now107 - 120000, now107 - 30000],
+        'deepseek',
+        'balanced',
+        now107
+      );
+      const budgetLockFree107 = AC95.evaluateAccountShieldBudget(
+        [],
+        [],
+        'deepseek',
+        'free',
+        now107,
+        { lockedUntilMs: now107 + 3600000, lockReason: 'account_suspended' }
+      );
+      const dsSuspNode107 = {
+        tagName: 'DIV',
+        children: [],
+        textContent: "En raison d'infraction aux politiques d'utilisation, votre compte a \u00e9t\u00e9 suspendu jusqu'au d\u00e9cembre 26, 2026 19:32.",
+        isConnected: true,
+        offsetParent: {},
+        getBoundingClientRect: () => ({ width: 520, height: 64 }),
+        closest: () => null,
+      };
+      const dsSuspDoc107 = {
+        querySelectorAll: sel => (String(sel) === 'main div' ? [dsSuspNode107] : []),
+      };
+      const domRisk107 = ds98.detectAccountRisk(dsSuspDoc107, now107);
+      const bgSrc107 = fs.readFileSync(path.join(__dirname, 'extensions', 'aistudio-bridge', 'background.js'), 'utf8');
+      const caSrc107 = fs.readFileSync(path.join(__dirname, 'extensions', 'aistudio-bridge', 'chat-agent.js'), 'utf8');
+      ok(
+        'v3.60.0 Account Shield detects suspension/CAPTCHA/unusual-activity banners (with unlock date), enforces platform-calibrated pacing/budgets/Safe escalation & shares guard across extension/Rust',
+        AC95.compareSemver(man97.version, '3.60.0') >= 0 &&
+          AC95.compareSemver(AC95.AUTOCONTINUE_VERSION, '3.60.0') >= 0 &&
+          Boolean(riskDsFr107 && riskDsFr107.critical && riskDsFr107.kind === 'account_suspended' && riskDsFr107.untilLabel === '2026-12-26 19:32' && riskDsFr107.lockedUntilMs > now107) &&
+          Boolean(riskCaptcha107 && riskCaptcha107.critical && riskCaptcha107.kind === 'captcha_challenge') &&
+          Boolean(riskUnusual107 && riskUnusual107.critical && riskUnusual107.kind === 'unusual_activity') &&
+          riskNormal107 === null &&
+          decRisk107.state === 'account_risk' &&
+          decRisk107.action === 'stop' &&
+          polDsBal107.maxConcurrentTabs === 1 &&
+          polDsBal107.cap10m === 12 &&
+          polDsBal107.cap60m === 45 &&
+          polDsBal107.minGapSec === 9 &&
+          polDsCaut107.minGapSec > polDsBal107.minGapSec &&
+          polDsFree107.cap60m === 0 &&
+          bellMid107 >= 3 && bellMid107 <= 8 &&
+          paceDs107.payloadDelaySec === 3 &&
+          paceDs107.waitSeconds >= 13 &&
+          paceDsPoll107.isActivePolling === true &&
+          paceDsPoll107.waitSeconds >= 22 &&
+          budgetRed107.temperature === 'red' &&
+          budgetRed107.escalateSafeMode === true &&
+          budgetLockFree107.locked === true &&
+          budgetLockFree107.allowed === false &&
+          Boolean(domRisk107 && domRisk107.kind === 'account_suspended') &&
+          bgSrc107.includes('ACCOUNT_GUARD_REPORT_RISK') &&
+          caSrc107.includes('MINIMIZE ROUND-TRIPS'),
+        JSON.stringify({ riskDsFr107, riskCaptcha107, decRisk107, paceDs107, paceDsPoll107, budgetRed107, budgetLockFree107, domRisk107 })
+      );
     }
   }
 

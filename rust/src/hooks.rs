@@ -1349,7 +1349,7 @@ pub async fn build_session_context_with_home(
         meta_lines.push(guidance.to_string());
     }
     if !meta_lines.is_empty() {
-        push_section("rebound-mcp auto-detected harness", &meta_lines.join("\n"), 2200);
+        push_section("rebound-mcp auto-detected harness", &meta_lines.join("\n"), 2800);
     }
 
     // 2. Claude conversation startup hooks (SessionStart + UserPromptSubmit)

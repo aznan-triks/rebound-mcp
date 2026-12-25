@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const BRIDGE_VERSION = '3.59.0';
+  const BRIDGE_VERSION = '3.60.0';
   function compareBridgeSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
     const pa = parse(a);
@@ -352,14 +352,22 @@
     if (notifiedAskTurnSigs.size > 60) {
       notifiedAskTurnSigs.delete(notifiedAskTurnSigs.values().next().value);
     }
-    sendBg({
+    const msg = {
       type: 'NOTIFY_AGENT_ASK',
       source: 'Google AI Studio',
       chatTitle: detectChatTitle(),
       turnKey: key,
       reason: reason || 'ask',
       snippet: String(snippet || '').trim().slice(0, 220),
-    }).catch(() => {});
+    };
+    // 3 retries (5s, 10s, 15s), then forget the key so a later pass can try again.
+    const send = left => sendBg(msg)
+      .then(r => { if (!r || r.ok === false || r.reason === 'extension_only') throw new Error('not sent'); })
+      .catch(() => {
+        if (left > 0) setTimeout(() => send(left - 1), 5000 * (4 - left));
+        else notifiedAskTurnSigs.delete(key);
+      });
+    send(3);
   }
   let activityLog = [];
   let lastInjection = { url: '', configKey: '', profileName: '', projects: [], action: '', verified: false, verifyNote: '', projectCount: 0, toolCount: 0 };

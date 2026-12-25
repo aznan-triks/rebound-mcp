@@ -1126,6 +1126,8 @@ pub fn is_third_party_automation_chromium_args(args: &[String]) -> bool {
             || low == "--test-type"
             || low.starts_with("--test-type=")
             || low == "--enable-automation"
+            || low == "--remote-debugging-pipe"
+            || low.contains("automationcontrolled")
     });
     if has_headless_or_test {
         return true;
@@ -1152,10 +1154,25 @@ pub fn is_third_party_automation_chromium_args(args: &[String]) -> bool {
     let automation_dir_markers = [
         "bladebro",
         "playwright",
+        "ms-playwright",
+        "playwright-mcp",
         "puppeteer",
         "selenium",
         "chromedriver",
         "chercheur-chrome",
+        "chrome-agent",
+        ".chrome-agent",
+        "antigravity",
+        "agent-browser",
+        "browser-use",
+        "browser_use",
+        "cua-driver",
+        "cua_driver",
+        "chrome-devtools-mcp",
+        "mcp-chrome",
+        "openclaw",
+        "stagehand",
+        "skyvern",
         "easymcp-",
         "rebound-qa",
         "rebound-ui-qa",

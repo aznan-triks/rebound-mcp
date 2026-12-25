@@ -284,6 +284,14 @@ pub(crate) fn handle_notify_agent_ask(msg: &Value, enabled_override: Option<bool
     } else {
         let title = if reason == "approval" {
             format!("Approval needed ({source})")
+        } else if reason == "account_suspended" {
+            format!("CRITICAL: Account suspended ({source})")
+        } else if reason == "captcha_challenge" {
+            format!("Human verification needed ({source})")
+        } else if reason == "unusual_activity" {
+            format!("Account warning: unusual activity ({source})")
+        } else if reason == "safe_escalation" {
+            format!("Account Shield escalated to Safe mode ({source})")
         } else {
             format!("Agent waiting for your input ({source})")
         };
@@ -905,6 +913,8 @@ pub use discovery::*;
 
 mod prefs;
 pub use prefs::*;
+pub mod account_guard;
+pub use account_guard::*;
 mod windows_cdp;
 pub use windows_cdp::*;
 
@@ -3985,6 +3995,11 @@ impl AiStudioManager {
         match kind {
             "GET_AUTOCONTINUE_GROUND_TRUTH" => handle_ground_truth_unlocked(client).await,
             "NOTIFY_AGENT_ASK" => handle_notify_agent_ask(&msg, None),
+            "ACCOUNT_GUARD_CHECK"
+            | "ACCOUNT_GUARD_STATUS"
+            | "ACCOUNT_GUARD_RECORD"
+            | "ACCOUNT_GUARD_REPORT_RISK"
+            | "ACCOUNT_GUARD_UNLOCK" => handle_account_guard_rpc(kind, &msg),
             "GET_AUTOCONTINUE_PROFILE_PREFS" => {
                 let req_key = msg.get("profileKey").and_then(|v| v.as_str()).unwrap_or("default");
                 let browser = msg.get("browser").and_then(|v| v.as_str()).unwrap_or("chrome");
@@ -4164,6 +4179,71 @@ impl AiStudioManager {
                 && st.connected
                 && slot.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         })
+    }
+
+    pub fn list_connected_cdp_browsers(&self) -> Vec<Value> {
+        let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keys: Vec<String> = map.keys().cloned().collect();
+        keys.sort();
+        let mut out = Vec::new();
+        for k in keys {
+            if let Some(slot) = map.get(&k) {
+                let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
+                let has_tx = slot.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                if st.connected && has_tx {
+                    let slot_port = if st.cdp_port > 0 { st.cdp_port } else { slot.cdp_port };
+                    out.push(json!({
+                        "key": slot.key,
+                        "browser": if st.browser.is_empty() { slot.family.clone() } else { st.browser.clone() },
+                        "family": slot.family,
+                        "port": slot_port,
+                        "pid": slot.pid,
+                        "attachedTabs": st.attached_tabs,
+                    }));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn resolve_connected_port(&self, port: Option<u16>, browser: Option<&str>) -> Option<u16> {
+        let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = port.filter(|&p| p > 0) {
+            let ok = map.values().any(|slot| {
+                let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
+                let slot_port = if st.cdp_port > 0 { st.cdp_port } else { slot.cdp_port };
+                slot_port == p
+                    && st.connected
+                    && slot.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            });
+            return if ok { Some(p) } else { None };
+        }
+        let pref_fam = browser
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            .map(normalize_browser_family)
+            .filter(|f| !f.is_empty() && f != "auto");
+        let mut keys: Vec<String> = map.keys().cloned().collect();
+        keys.sort();
+        for k in keys {
+            if let Some(slot) = map.get(&k) {
+                let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
+                let has_tx = slot.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                if !st.connected || !has_tx {
+                    continue;
+                }
+                if let Some(ref fam) = pref_fam {
+                    if slot.family != *fam && normalize_browser_family(&st.browser) != *fam {
+                        continue;
+                    }
+                }
+                let slot_port = if st.cdp_port > 0 { st.cdp_port } else { slot.cdp_port };
+                if slot_port > 0 {
+                    return Some(slot_port);
+                }
+            }
+        }
+        None
     }
 
     pub async fn send_raw_cdp_command(
@@ -7250,6 +7330,18 @@ async fn run_cdp_bridge_loop(
                                             handle_ground_truth_unlocked(gt_c).await
                                         } else if msg_kind == "NOTIFY_AGENT_ASK" {
                                             handle_notify_agent_ask(&msg, None)
+                                        } else if msg_kind.starts_with("ACCOUNT_GUARD_") {
+                                            let mut enriched = msg.clone();
+                                            if let Some(obj) = enriched.as_object_mut() {
+                                                let req_key = obj
+                                                    .get("profileKey")
+                                                    .and_then(|v| v.as_str())
+                                                    .unwrap_or("default")
+                                                    .to_string();
+                                                let resolved = resolve_cdp_profile_key(&ep_browser, &ep_profiles, &req_key);
+                                                obj.insert("profileKey".into(), json!(resolved));
+                                            }
+                                            handle_account_guard_rpc(msg_kind, &enriched)
                                         } else if msg_kind == "GET_AUTOCONTINUE_PROFILE_PREFS" {
                                             let req_key = msg.get("profileKey").and_then(|v| v.as_str()).unwrap_or("default");
                                             let resolved_key = resolve_cdp_profile_key(&ep_browser, &ep_profiles, req_key);
@@ -7345,6 +7437,174 @@ pub async fn run_cli(
     Ok(())
 }
 
+
+/// Standalone zero-popup CDP CLI multiplexer (`rebound-mcp cdp`).
+/// Routes every command through the running `rebound-mcp ui` single-owner CDP proxy
+/// (`/api/aistudio/cdp-command`) and NEVER opens a competing direct `DevToolsActivePort` WebSocket.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_cdp_cli(
+    browser: Option<String>,
+    cdp_port: Option<u16>,
+    list_browsers: bool,
+    list_targets: bool,
+    target_id: Option<String>,
+    eval: Option<String>,
+    method: Option<String>,
+    params_json: Option<String>,
+    session_id: Option<String>,
+    timeout_ms: u64,
+) -> Result<()> {
+    let (ui_port, token) = ws::load_live_ui_proxy_target().ok_or_else(|| {
+        anyhow!(
+            "rebound-mcp UI is not running. Start rebound-mcp UI and connect your browser first so CDP commands multiplex over the single approved bridge (zero approval modals)."
+        )
+    })?;
+    let eff_timeout_ms = timeout_ms.clamp(500, 30_000);
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(800))
+        .timeout(Duration::from_millis(eff_timeout_ms + 3000))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let url = loopback_url(ui_port, "/api/aistudio/cdp-command");
+    let browser_clean = browser
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(str::to_string);
+
+    let call_proxy = |body: Value| {
+        let http = http.clone();
+        let url = url.clone();
+        let token = token.clone();
+        async move {
+            let resp = http
+                .post(&url)
+                .header("X-Token", token.as_str())
+                .json(&body)
+                .send()
+                .await
+                .context("Failed to reach rebound-mcp UI CDP proxy")?;
+            let val: Value = resp
+                .json()
+                .await
+                .context("Invalid JSON returned by rebound-mcp UI CDP proxy")?;
+            if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                let err = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown UI CDP proxy error");
+                bail!("{err}");
+            }
+            Ok::<Value, anyhow::Error>(val)
+        }
+    };
+
+    if list_browsers {
+        let val = call_proxy(json!({ "listBrowsers": true })).await?;
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
+
+    let mut base_req = serde_json::Map::new();
+    if let Some(p) = cdp_port.filter(|&p| p > 0) {
+        base_req.insert("port".into(), json!(p));
+    }
+    if let Some(ref br) = browser_clean {
+        base_req.insert("browser".into(), json!(br));
+    }
+    base_req.insert("timeoutMs".into(), json!(eff_timeout_ms));
+
+    if list_targets {
+        let mut req = base_req.clone();
+        req.insert("method".into(), json!("Target.getTargets"));
+        req.insert("params".into(), json!({}));
+        let val = call_proxy(Value::Object(req)).await?;
+        println!("{}", serde_json::to_string_pretty(&val["result"])?);
+        return Ok(());
+    }
+
+    let mut attached_sid: Option<String> = None;
+    let effective_sid = if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        Some(sid)
+    } else if let Some(ref tid) = target_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mut req = base_req.clone();
+        req.insert("method".into(), json!("Target.attachToTarget"));
+        req.insert("params".into(), json!({ "targetId": tid, "flatten": true }));
+        let val = call_proxy(Value::Object(req)).await?;
+        let sid = val
+            .pointer("/result/sessionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if sid.is_empty() {
+            bail!("Target.attachToTarget did not return a sessionId for target '{tid}'");
+        }
+        attached_sid = Some(sid.clone());
+        Some(sid)
+    } else {
+        None
+    };
+
+    let outcome: Result<Value> = if let Some(expr) = eval {
+        let Some(ref sid) = effective_sid else {
+            bail!("--eval requires --target-id <id> (or --session-id <sid>). Run `rebound-mcp cdp --list-targets` first.");
+        };
+        let mut req = base_req.clone();
+        req.insert("sessionId".into(), json!(sid));
+        req.insert("method".into(), json!("Runtime.evaluate"));
+        req.insert(
+            "params".into(),
+            json!({
+                "expression": expr,
+                "returnByValue": true,
+                "awaitPromise": true
+            }),
+        );
+        let val = call_proxy(Value::Object(req)).await?;
+        if let Some(exc) = val.pointer("/result/exceptionDetails") {
+            let txt = exc
+                .pointer("/exception/description")
+                .or_else(|| exc.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("JS evaluation exception");
+            Err(anyhow!("CDP eval failed: {txt}"))
+        } else {
+            Ok(val
+                .pointer("/result/result/value")
+                .cloned()
+                .unwrap_or(Value::Null))
+        }
+    } else if let Some(m) = method.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        let params_val: Value = match params_json.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => serde_json::from_str(raw).context("Invalid JSON in --params")?,
+            None => json!({}),
+        };
+        let mut req = base_req.clone();
+        if let Some(ref sid) = effective_sid {
+            req.insert("sessionId".into(), json!(sid));
+        }
+        req.insert("method".into(), json!(m));
+        req.insert("params".into(), params_val);
+        let val = call_proxy(Value::Object(req)).await?;
+        Ok(val.get("result").cloned().unwrap_or_else(|| json!({})))
+    } else {
+        Err(anyhow!(
+            "Specify one action: --list-browsers, --list-targets, --eval <js> --target-id <id>, or --method <CDP.method> [--params <json>]"
+        ))
+    };
+
+    if let Some(sid) = attached_sid {
+        let mut det = base_req;
+        det.insert("method".into(), json!("Target.detachFromTarget"));
+        det.insert("params".into(), json!({ "sessionId": sid }));
+        let _ = call_proxy(Value::Object(det)).await;
+    }
+
+    let res = outcome?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests;

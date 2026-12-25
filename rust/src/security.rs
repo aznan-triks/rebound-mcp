@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
@@ -552,6 +552,205 @@ pub fn assert_command_respects_user_keyboard(command: &str) -> Result<()> {
     Ok(())
 }
 
+fn text_opens_direct_devtools_active_port(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    if !low.contains("devtoolsactiveport") {
+        return false;
+    }
+    static WS_CONNECT_RE: OnceLock<Regex> = OnceLock::new();
+    let ws_re = WS_CONNECT_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)",
+            r"(?:ws://|wss://)",
+            r"|(?:\bwebsocket\s*\.\s*create_connection\b)",
+            r"|(?:\bwebsockets\s*\.\s*connect\b)",
+            r"|(?:\bnew\s+websocket\s*\()",
+            r"|(?:\bconnect_over_cdp\b|\bconnectovercdp\b)",
+            r"|(?:\bcdpclient\s*\()",
+            r"|(?:\btarget\.(?:gettargets|attachtotarget|createtarget)\b)",
+            r"|(?:\bclientwebsocket\b)"
+        ))
+        .unwrap()
+    });
+    ws_re.is_match(text)
+}
+
+fn read_text_capped(path: &Path, max_bytes: usize) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > (max_bytes as u64) * 4 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let slice = &bytes[..bytes.len().min(max_bytes)];
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn collect_local_import_candidates(script_path: &Path, content: &str) -> Vec<PathBuf> {
+    let Some(parent) = script_path.parent() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let ext = script_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "py" {
+        static PY_IMP_RE: OnceLock<Regex> = OnceLock::new();
+        let re = PY_IMP_RE.get_or_init(|| {
+            Regex::new(r"(?m)^\s*(?:from\s+([A-Za-z_][A-Za-z0-9_]*)\s+import\b|import\s+([A-Za-z_][A-Za-z0-9_]*))").unwrap()
+        });
+        for cap in re.captures_iter(content) {
+            let mod_name = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()).unwrap_or("");
+            if !mod_name.is_empty() {
+                let cand = parent.join(format!("{mod_name}.py"));
+                if cand.is_file() {
+                    out.push(cand);
+                }
+            }
+        }
+    } else if matches!(ext.as_str(), "js" | "mjs" | "cjs" | "ts") {
+        static JS_IMP_RE: OnceLock<Regex> = OnceLock::new();
+        let re = JS_IMP_RE.get_or_init(|| {
+            Regex::new(r#"(?:require\s*\(\s*['"](\./[^'"]+)['"]\s*\)|from\s+['"](\./[^'"]+)['"])"#).unwrap()
+        });
+        for cap in re.captures_iter(content) {
+            let raw = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()).unwrap_or("");
+            if raw.is_empty() {
+                continue;
+            }
+            let base = parent.join(raw);
+            if base.is_file() {
+                out.push(base);
+                continue;
+            }
+            for suffix in ["js", "mjs", "cjs", "ts"] {
+                let with_ext = base.with_extension(suffix);
+                if with_ext.is_file() {
+                    out.push(with_ext);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Blocks shell commands or local scripts that open a direct WebSocket to Chrome/Brave/Edge
+/// `DevToolsActivePort` (every fresh handshake pops Chromium's "Allow remote debugging?" modal
+/// on the user's screen). Guides agents to `web_agent_sessions`, `browser_upload`, or the
+/// zero-popup `rebound-mcp cdp` multiplexer. Opt-out via `REBOUND_ALLOW_DIRECT_DEVTOOLS_CDP=1`.
+pub fn assert_command_respects_cdp_single_owner(command: &str, cwd: &Path) -> Result<()> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || is_dev_or_test_command(trimmed) {
+        return Ok(());
+    }
+    let env_bypass = std::env::var("REBOUND_ALLOW_DIRECT_DEVTOOLS_CDP")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if env_bypass
+        || trimmed
+            .to_ascii_uppercase()
+            .contains("REBOUND_ALLOW_DIRECT_DEVTOOLS_CDP=1")
+    {
+        return Ok(());
+    }
+
+    if text_opens_direct_devtools_active_port(trimmed) {
+        bail!(
+            "Blocked direct DevToolsActivePort WebSocket command: opening a raw WebSocket to Chrome/Brave/Edge DevToolsActivePort triggers Chromium's \"Allow remote debugging?\" modal on every call. Use web_agent_sessions, browser_upload, or `rebound-mcp cdp` (multiplexed through rebound-mcp's single already-approved bridge with zero popups) instead. Set REBOUND_ALLOW_DIRECT_DEVTOOLS_CDP=1 only if you explicitly intend to trigger a browser approval modal."
+        );
+    }
+
+    static INTERP_RE: OnceLock<Regex> = OnceLock::new();
+    let interp_re = INTERP_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s;&|(])(?:python3?|py|node|bun|deno|pwsh|powershell)(?:\.exe)?\b")
+            .unwrap()
+    });
+    if !interp_re.is_match(trimmed) {
+        return Ok(());
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    static SCRIPT_PATH_RE: OnceLock<Regex> = OnceLock::new();
+    let script_re = SCRIPT_PATH_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|[\s"'=])([^\s"'=;&|]+\.(?:py|js|mjs|cjs|ts|ps1))\b"#).unwrap()
+    });
+    for cap in script_re.captures_iter(trimmed) {
+        if let Some(m) = cap.get(1) {
+            let p = PathBuf::from(m.as_str());
+            let resolved = if p.is_absolute() { p } else { cwd.join(p) };
+            if resolved.is_file() {
+                roots.push(resolved);
+            }
+        }
+    }
+
+    // Also inspect `python -c "sys.path.insert(0, '<dir>'); import <mod>"` local module imports.
+    static SYSPATH_RE: OnceLock<Regex> = OnceLock::new();
+    let syspath_re = SYSPATH_RE.get_or_init(|| {
+        Regex::new(r#"sys\.path\.(?:insert\s*\(\s*\d+\s*,\s*|append\s*\(\s*)['"]([^'"]+)['"]"#)
+            .unwrap()
+    });
+    static INLINE_IMP_RE: OnceLock<Regex> = OnceLock::new();
+    let inline_imp_re = INLINE_IMP_RE.get_or_init(|| {
+        Regex::new(r"\b(?:from\s+([A-Za-z_][A-Za-z0-9_]*)\s+import|import\s+([A-Za-z_][A-Za-z0-9_]*))\b")
+            .unwrap()
+    });
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    for cap in syspath_re.captures_iter(trimmed) {
+        if let Some(m) = cap.get(1) {
+            let d = PathBuf::from(m.as_str());
+            let resolved = if d.is_absolute() { d } else { cwd.join(d) };
+            if resolved.is_dir() {
+                search_dirs.push(resolved);
+            }
+        }
+    }
+    if !search_dirs.is_empty() {
+        for cap in inline_imp_re.captures_iter(trimmed) {
+            let mod_name = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()).unwrap_or("");
+            if mod_name.is_empty() || matches!(mod_name, "sys" | "os" | "json" | "time" | "pathlib") {
+                continue;
+            }
+            for dir in &search_dirs {
+                let cand = dir.join(format!("{mod_name}.py"));
+                if cand.is_file() {
+                    roots.push(cand);
+                }
+            }
+        }
+    }
+
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut queue: Vec<(PathBuf, u8)> = roots.into_iter().take(4).map(|p| (p, 0)).collect();
+    while let Some((path, depth)) = queue.pop() {
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !visited.insert(canon) || visited.len() > 8 {
+            continue;
+        }
+        let Some(content) = read_text_capped(&path, 128 * 1024) else {
+            continue;
+        };
+        if text_opens_direct_devtools_active_port(&content) {
+            let label = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("script");
+            bail!(
+                "Blocked script '{label}' because it opens a direct WebSocket to Chrome/Brave/Edge DevToolsActivePort (which triggers Chromium's \"Allow remote debugging?\" modal on every call). Use web_agent_sessions, browser_upload, or `rebound-mcp cdp` (multiplexed through rebound-mcp's single already-approved bridge, zero popups) instead. Set REBOUND_ALLOW_DIRECT_DEVTOOLS_CDP=1 to bypass intentionally."
+            );
+        }
+        if depth == 0 {
+            for child in collect_local_import_candidates(&path, &content).into_iter().take(4) {
+                queue.push((child, 1));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub fn assert_command_allowed(rules: &RulesConfig, command: &str) -> Result<()> {
     if rules.protect_user_mouse {
         assert_command_respects_user_mouse(command)?;
@@ -801,6 +1000,65 @@ mod rules_tests {
         assert!(resolve_browser_upload_paths(&root, &rules, &["../outside.txt".into()], false).is_err());
         assert!(resolve_browser_upload_paths(&root, &rules, &["/etc/passwd".into()], false).is_err());
         assert!(resolve_browser_upload_paths(&root, &rules, &["data/missing.txt".into()], false).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cdp_single_owner_guard_blocks_direct_devtools_active_port_scripts_and_allows_safe_commands() {
+        let root = std::env::temp_dir().join(format!("easy-mcp-cdp-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(
+            root.join("scripts/aistudio_nb3_cdp.py"),
+            "import websocket\nws = f'ws://127.0.0.1:9224'\ndtap = 'DevToolsActivePort'\nwebsocket.create_connection(ws)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("scripts/aistudio_audit_cdp.py"),
+            "import aistudio_nb3_cdp as nb3\nprint('audit')\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("scripts/safe_helper.py"),
+            "print('hello world')\n",
+        )
+        .unwrap();
+
+        // Direct inline WebSocket to DevToolsActivePort is blocked
+        assert!(assert_command_respects_cdp_single_owner(
+            "python -c \"p=open('DevToolsActivePort').read(); import websocket; websocket.create_connection('ws://127.0.0.1:9224/x')\"",
+            &root
+        )
+        .is_err());
+        // Direct script calling DevToolsActivePort WebSocket is blocked
+        assert!(assert_command_respects_cdp_single_owner(
+            "python scripts/aistudio_nb3_cdp.py --inspect",
+            &root
+        )
+        .is_err());
+        // Wrapper script importing a sibling DevToolsActivePort helper is blocked
+        assert!(assert_command_respects_cdp_single_owner(
+            "python scripts/aistudio_audit_cdp.py inspect --target-id ABC",
+            &root
+        )
+        .is_err());
+        // Inline `python -c` adding scripts dir to sys.path and importing helper is blocked
+        assert!(assert_command_respects_cdp_single_owner(
+            "python -c \"import sys; sys.path.insert(0, 'scripts'); import aistudio_nb3_cdp as m; m.CDPClient()\"",
+            &root
+        )
+        .is_err());
+
+        // Safe scripts, plain reads, dev/test commands, and explicit opt-out remain allowed
+        assert!(assert_command_respects_cdp_single_owner("python scripts/safe_helper.py", &root).is_ok());
+        assert!(assert_command_respects_cdp_single_owner("rg DevToolsActivePort rust/src", &root).is_ok());
+        assert!(assert_command_respects_cdp_single_owner("cat DevToolsActivePort", &root).is_ok());
+        assert!(assert_command_respects_cdp_single_owner(
+            "REBOUND_ALLOW_DIRECT_DEVTOOLS_CDP=1 python scripts/aistudio_nb3_cdp.py",
+            &root
+        )
+        .is_ok());
 
         let _ = std::fs::remove_dir_all(&root);
     }

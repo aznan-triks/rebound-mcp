@@ -550,7 +550,7 @@
       `{"project":"${primaryName}","tool":"batch_read","arguments":{"calls":[{"tool":"list_directory","arguments":{}},{"tool":"read_file","arguments":{"path":"AGENTS.md"}}]}}`,
       '```',
       '</rebound_call>',
-      `Rules: 1) Always set "project" (${projNames.length > 1 ? projNames.map(n => `"${n}"`).join('|') : `"${primaryName}"`}). 2) Prefer batch_read for reads & edit_file/apply_patch/batch for writes; pass offset/limit on large files. 3) Read AGENTS.md first if present. 4) When completely done (no more tool calls), answer normally and end with [REBOUND_DONE] (or [REBOUND_ASK] if blocked on user input).`,
+      `Rules: 1) Always set "project" (${projNames.length > 1 ? projNames.map(n => `"${n}"`).join('|') : `"${primaryName}"`}). 2) MINIMIZE ROUND-TRIPS to stay under platform anti-flood limits: ALWAYS group multiple reads into ONE batch_read and multiple edits/commands into ONE batch (never read 1 file per turn or poll job_status in tight loops); pass offset/limit on large files. 3) Read AGENTS.md first if present. 4) When completely done (no more tool calls), answer normally and end with [REBOUND_DONE] (or [REBOUND_ASK] if blocked on user input).`,
     ];
 
     if (coreSpecs.length) {
@@ -817,7 +817,7 @@
     if (hadParseError) {
       bits.push('Use strict JSON inside ```json inside <rebound_call>...</rebound_call> (escape \\" and \\\\, no trailing commas).');
     } else if (turnNum > 0 && turnNum % 6 === 0) {
-      bits.push(`Protocol check: emit ONE <rebound_call> with strict JSON${primaryProject ? ` ("project":"${primaryProject}")` : ''} and stop immediately after </rebound_call>, or finish with [REBOUND_DONE].`);
+      bits.push(`Protocol check: group multiple reads/writes into ONE batch_read/batch <rebound_call> with strict JSON${primaryProject ? ` ("project":"${primaryProject}")` : ''} to minimize turn volume, stop immediately after </rebound_call>, or finish with [REBOUND_DONE].`);
     }
     if (contextPct >= 80) {
       bits.push(`Context ~${contextPct}% full: checkpoint progress in plan_manage / NEXT_SESSION.md and wrap up cleanly (user can run /handoff for a fresh chat).`);

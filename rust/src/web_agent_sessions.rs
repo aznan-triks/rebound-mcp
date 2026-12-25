@@ -1388,6 +1388,31 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     }}
   }} catch (e) {{ autoContinue = null; }}
 
+  let accountRisk = null;
+  try {{
+    const riskNodes = Array.from(document.querySelectorAll('[role="alert"], [role="dialog"], [role="alertdialog"], [class*="banner" i], [class*="warning" i], [class*="error" i], [class*="notice" i], [class*="suspend" i], [class*="captcha" i], iframe[src*="turnstile" i], iframe[src*="captcha" i], p, div'));
+    for (const el of riskNodes) {{
+      if (isOwnUi(el) || !isVisible(el)) continue;
+      if (el.tagName === 'IFRAME') {{
+        accountRisk = {{ kind: 'captcha_challenge', reason: 'CAPTCHA / Turnstile iframe detected', lockedUntilMs: 0, snippet: String(el.getAttribute('src') || 'captcha').slice(0, 140) }};
+        break;
+      }}
+      if (el.closest && el.closest('.ds-markdown, .font-claude-response, model-response, [data-message-author-role="assistant"], [data-message-author-role="user"]')) continue;
+      const raw = norm(el.innerText || el.textContent);
+      if (!raw || raw.length < 12 || raw.length > 360) continue;
+      const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+      if (/\b(?:votre\s+compte\s+a\s+ete\s+suspendu|compte\s+(?:suspendu|restreint|bloque|desactive)|infraction\s+aux?\s+politiques?\s+d['\u2019]utilisation|account\s+(?:has\s+been\s+)?(?:suspended|banned|disabled|restricted|locked|terminated)|violat(?:ed|ion\s+of)\s+(?:our\s+)?(?:usage\s+)?polic(?:y|ies)|terms\s+of\s+(?:use|service)\s+violation)\b/i.test(ascii) || /(?:\u8d26\u53f7\u5df2\u88ab(?:\u6682\u505c|\u5c01\u7981|\u9650\u5236)|\u8fdd\u53cd\u4f7f\u7528\u653f\u7b56)/.test(raw)) {{
+        accountRisk = {{ kind: 'account_suspended', reason: 'Account suspension / policy violation banner', lockedUntilMs: 0, snippet: raw.slice(0, 180) }};
+        break;
+      }}
+      if (/\b(?:verify\s+you\s+are\s+(?:a\s+)?human|human\s+verification|verifiez\s+que\s+vous\s+etes\s+(?:un\s+)?humain|complete\s+(?:the\s+)?(?:captcha|security\s+check)|cloudflare\s+turnstile|unusual\s+activity|activite\s+inhabituelle)\b/i.test(ascii)) {{
+        const isUnusual = /\b(?:unusual\s+activity|activite\s+inhabituelle)\b/i.test(ascii);
+        accountRisk = {{ kind: isUnusual ? 'unusual_activity' : 'captcha_challenge', reason: isUnusual ? 'Unusual activity warning' : 'Human verification / CAPTCHA', lockedUntilMs: 0, snippet: raw.slice(0, 180) }};
+        break;
+      }}
+    }}
+  }} catch (e) {{ accountRisk = null; }}
+
   const lastReply = assistantTexts.length ? assistantTexts[assistantTexts.length - 1] : '';
   const status = document.readyState !== 'complete'
     ? 'loading'
@@ -1405,6 +1430,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     model,
     effort,
     autoContinue,
+    accountRisk,
     messageCount: assistantTexts.length,
     lastReply: lastReply.slice(0, maxChars),
     preview: lastReply.slice(0, 280),
@@ -2916,6 +2942,27 @@ async fn try_execute_web_agent_sessions_via_extension(
                 let surface = surface_arg
                     .or_else(|| parent_tab_opt.as_ref().and_then(|t| t.surface))
                     .unwrap_or(WebSurfaceKind::GeminiWeb);
+                let guard_prof = parent_tab_opt
+                    .as_ref()
+                    .map(|t| format!("{}:{}", t.browser, t.browser_context_id))
+                    .unwrap_or_else(|| browser_name.clone());
+                let active_on_surface = flat_tabs
+                    .iter()
+                    .filter(|t| {
+                        t.surface == Some(surface)
+                            && t.browser.eq_ignore_ascii_case(&browser_name)
+                            && (parent_tab_opt
+                                .as_ref()
+                                .map(|p| p.browser_context_id.is_empty() || t.browser_context_id == p.browser_context_id)
+                                .unwrap_or(true))
+                    })
+                    .count();
+                crate::aistudio::check_account_guard_for_spawn_or_send(
+                    surface.as_str(),
+                    &guard_prof,
+                    active_on_surface,
+                    true,
+                )?;
                 let acct_prefix = args
                     .get("account_prefix")
                     .and_then(|v| v.as_str())
@@ -2979,13 +3026,17 @@ async fn try_execute_web_agent_sessions_via_extension(
                     .filter(|s| !s.is_empty());
                 let send_res = if let Some(p) = seed_prompt {
                     let effective_prompt = arm_chat_agent_spawn_prompt(surface, p, &ctx.project_name);
-                    send_ui_ext_command(
+                    let res = send_ui_ext_command(
                         Some(&cid),
                         json!({ "type": "EXT_SEND_PROMPT", "targetId": new_tid, "prompt": effective_prompt }),
                         budget.min(Duration::from_secs(12)).max(Duration::from_secs(3)),
                     )
                     .await
-                    .unwrap_or_else(|e| json!({ "ok": false, "pending": true, "error": e.to_string() }))
+                    .unwrap_or_else(|e| json!({ "ok": false, "pending": true, "error": e.to_string() }));
+                    if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                        crate::aistudio::record_global_account_action(surface.as_str(), &guard_prof);
+                    }
+                    res
                 } else {
                     Value::Null
                 };
@@ -3080,6 +3131,9 @@ async fn try_execute_web_agent_sessions_via_extension(
                 let tab = &flat_tabs[idx];
                 let tracked_child = registry().lock().unwrap().get(&tab.target_id);
                 verify_write_target_allowed(tab, tracked_child.as_ref(), force, "send")?;
+                let surf_str = tab.surface.map(|s| s.as_str()).unwrap_or("web");
+                let guard_prof = format!("{}:{}", tab.browser, tab.browser_context_id);
+                crate::aistudio::check_account_guard_for_spawn_or_send(surf_str, &guard_prof, 0, false)?;
                 let cid = &tab_client[idx];
                 let auto_res = if !auto_cfg.is_empty() {
                     send_ui_ext_command(
@@ -3098,6 +3152,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                     budget.min(Duration::from_secs(12)).max(Duration::from_secs(3)),
                 )
                 .await?;
+                crate::aistudio::record_global_account_action(surf_str, &guard_prof);
                 Ok(serde_json::to_string_pretty(&json!({
                     "ok": true,
                     "action": "send",
@@ -3281,16 +3336,43 @@ pub async fn execute_web_agent_sessions(
         return ext_res;
     }
 
-    let mut endpoints = resolve_cdp_endpoints(cdp_port).await?;
-    if let Some(bf) = browser_filter {
+    let tracked_cdp_port = if cdp_port.is_none()
+        && matches!(
+            action.as_str(),
+            "configure" | "send" | "status" | "read" | "close"
+        ) {
+        target_id.and_then(|tid| {
+            registry()
+                .lock()
+                .unwrap()
+                .get(tid)
+                .map(|c| c.cdp_port)
+                .filter(|&p| p > 0)
+        })
+    } else {
+        None
+    };
+    let mut endpoints = resolve_cdp_endpoints(cdp_port.or(tracked_cdp_port)).await?;
+    if let Some(bf) = browser_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
         let filtered: Vec<CdpEndpoint> = endpoints
             .iter()
             .filter(|ep| browser_matches_filter(&ep.browser, bf))
             .cloned()
             .collect();
-        if !filtered.is_empty() {
-            endpoints = filtered;
+        if filtered.is_empty() {
+            let avail: Vec<String> = endpoints
+                .iter()
+                .map(|ep| format!("{} (port {})", ep.browser, ep.port))
+                .collect();
+            bail!(
+                "No running CDP browser matched browser='{bf}' (available: {}). Refusing to fall back to another browser.",
+                if avail.is_empty() { "none".to_string() } else { avail.join(", ") }
+            );
         }
+        endpoints = filtered;
     }
     let mut browsers = connect_all_endpoints(&endpoints, step_timeout).await?;
 
@@ -3511,6 +3593,27 @@ pub async fn execute_web_agent_sessions(
                 let surface = surface_arg
                     .or_else(|| parent_tab_opt.as_ref().and_then(|t| t.surface))
                     .unwrap_or(WebSurfaceKind::GeminiWeb);
+                let guard_prof = parent_tab_opt
+                    .as_ref()
+                    .map(|t| format!("{}:{}", t.browser, t.browser_context_id))
+                    .unwrap_or_else(|| browsers[b_idx].ep.browser.clone());
+                let active_on_surface = flat_tabs
+                    .iter()
+                    .filter(|t| {
+                        t.surface == Some(surface)
+                            && t.browser.eq_ignore_ascii_case(&browsers[b_idx].ep.browser)
+                            && (parent_tab_opt
+                                .as_ref()
+                                .map(|p| p.browser_context_id.is_empty() || t.browser_context_id == p.browser_context_id)
+                                .unwrap_or(true))
+                    })
+                    .count();
+                crate::aistudio::check_account_guard_for_spawn_or_send(
+                    surface.as_str(),
+                    &guard_prof,
+                    active_on_surface,
+                    true,
+                )?;
                 let acct_prefix = args
                     .get("account_prefix")
                     .and_then(|v| v.as_str())
@@ -3716,7 +3819,12 @@ pub async fn execute_web_agent_sessions(
                                 )
                                 .await
                                 {
-                                    Ok(sr) => send_result = sr,
+                                    Ok(sr) => {
+                                        if sr.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                            crate::aistudio::record_global_account_action(surface.as_str(), &guard_prof);
+                                        }
+                                        send_result = sr;
+                                    }
                                     Err(e) => {
                                         send_result = json!({
                                             "ok": false,
@@ -3901,6 +4009,8 @@ pub async fn execute_web_agent_sessions(
                 verify_write_target_allowed(tab, tracked_child.as_ref(), force, "send")?;
                 let b_idx = tab_owner[idx];
                 let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
+                let guard_prof = format!("{}:{}", tab.browser, tab.browser_context_id);
+                crate::aistudio::check_account_guard_for_spawn_or_send(surf.as_str(), &guard_prof, 0, false)?;
                 let sid = attach_tab(&mut browsers[b_idx].cdp, &tab.target_id, step_timeout, true)
                     .await?;
 
@@ -3992,6 +4102,7 @@ pub async fn execute_web_agent_sessions(
                     step_timeout,
                 )
                 .await?;
+                crate::aistudio::record_global_account_action(surf.as_str(), &guard_prof);
                 let out = json!({
                     "ok": true,
                     "action": "send",
@@ -4033,6 +4144,21 @@ pub async fn execute_web_agent_sessions(
                     .cdp
                     .eval_json(&sid, &js_inspect_tab_script(surf, max_chars), step_timeout)
                     .await?;
+                if let Some(risk) = info.get("accountRisk").filter(|v| v.is_object()) {
+                    let kind = risk.get("kind").and_then(|v| v.as_str()).unwrap_or("account_suspended");
+                    let reason = risk.get("reason").and_then(|v| v.as_str()).unwrap_or("Account risk detected");
+                    let until_ms = risk.get("lockedUntilMs").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let snippet = risk.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
+                    let guard_prof = format!("{}:{}", tab.browser, tab.browser_context_id);
+                    let _ = crate::aistudio::report_global_account_risk(
+                        surf.as_str(),
+                        &guard_prof,
+                        kind,
+                        reason,
+                        until_ms,
+                        snippet,
+                    );
+                }
                 if let Some(obj) = info.as_object_mut() {
                     obj.insert("ok".into(), json!(true));
                     obj.insert("action".into(), json!(action));

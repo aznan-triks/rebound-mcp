@@ -861,6 +861,17 @@ async function handleMessage(msg, sender) {
       };
     }
 
+    case 'ACCOUNT_GUARD_CHECK':
+    case 'ACCOUNT_GUARD_STATUS':
+    case 'ACCOUNT_GUARD_RECORD':
+    case 'ACCOUNT_GUARD_REPORT_RISK':
+    case 'ACCOUNT_GUARD_UNLOCK': {
+      const enriched = Object.assign({}, msg, { browser: detectExtensionBrowserName() });
+      const rpcRes = await forwardExtensionRpc(enriched);
+      if (rpcRes && rpcRes.ok) return rpcRes;
+      return handleLocalAccountGuardFallback(msg.type, enriched);
+    }
+
     case 'NOTIFY_AGENT_ASK':
     case 'GET_AUTOCONTINUE_GROUND_TRUTH':
     case 'GET_AUTOCONTINUE_PROFILE_PREFS':
@@ -902,6 +913,151 @@ async function handleMessage(msg, sender) {
 }
 
 // ---- Automatic self-update & hot tab re-injection for unpacked Chrome/Brave installs ----
+
+const EXT_ACCOUNT_GUARD_KEY = 'rebound_ext_account_guard_v1';
+
+async function handleLocalAccountGuardFallback(type, msg) {
+  const surf = String(msg.surface || msg.adapter || 'web').toLowerCase();
+  const prof = String(msg.profileKey || msg.browser || 'default').toLowerCase();
+  const key = `${surf}:${prof}`;
+  const preset = ['cautious', 'balanced', 'free'].includes(String(msg.shieldProfile || '').toLowerCase())
+    ? String(msg.shieldProfile).toLowerCase()
+    : 'balanced';
+  const now = Date.now();
+  const baseMap = {
+    deepseek: { maxConcurrentTabs: 1, cap10m: 12, cap60m: 45, minGapSec: 9 },
+    qwen: { maxConcurrentTabs: 2, cap10m: 15, cap60m: 55, minGapSec: 7 },
+    claude: { maxConcurrentTabs: 2, cap10m: 20, cap60m: 70, minGapSec: 4 },
+    gemini: { maxConcurrentTabs: 3, cap10m: 25, cap60m: 90, minGapSec: 3 },
+  };
+  const b = baseMap[surf] || { maxConcurrentTabs: 2, cap10m: 20, cap60m: 70, minGapSec: 4 };
+  const policy = preset === 'free'
+    ? { maxConcurrentTabs: 3, cap10m: 0, cap60m: 0, minGapSec: 0 }
+    : preset === 'cautious'
+      ? { maxConcurrentTabs: 1, cap10m: Math.max(4, Math.floor(b.cap10m * 0.7)), cap60m: Math.max(15, Math.floor(b.cap60m * 0.7)), minGapSec: Math.max(b.minGapSec + 2, Math.floor(b.minGapSec * 1.4)) }
+      : b;
+  let store = {};
+  try {
+    const data = await chrome.storage.local.get([EXT_ACCOUNT_GUARD_KEY]);
+    if (data && data[EXT_ACCOUNT_GUARD_KEY] && typeof data[EXT_ACCOUNT_GUARD_KEY] === 'object') {
+      store = data[EXT_ACCOUNT_GUARD_KEY];
+    }
+  } catch { /* ignore */ }
+  const rec = Object.assign(
+    { actions: [], throttles: [], healthy: 0, lockedUntilMs: 0, lockKind: '', lockReason: '', lastRiskSnippet: '' },
+    store[key] || {}
+  );
+  rec.actions = (Array.isArray(rec.actions) ? rec.actions : []).filter(t => t > now - 3600000 && t <= now + 60000).sort((x, y) => x - y);
+  rec.throttles = (Array.isArray(rec.throttles) ? rec.throttles : []).filter(t => t > now - 1800000 && t <= now + 60000).sort((x, y) => x - y);
+  if (rec.lockedUntilMs > 0 && now >= rec.lockedUntilMs) {
+    rec.lockedUntilMs = 0;
+    rec.lockKind = '';
+    rec.lockReason = '';
+  }
+  let dirty = false;
+  if (type === 'ACCOUNT_GUARD_RECORD') {
+    rec.actions.push(now);
+    if (rec.throttles.length > 0) {
+      rec.healthy = Number(rec.healthy || 0) + 1;
+      if (rec.healthy >= 8) {
+        rec.throttles.shift();
+        rec.healthy = 0;
+      }
+    }
+    dirty = true;
+  } else if (type === 'ACCOUNT_GUARD_REPORT_RISK') {
+    const rk = String(msg.kind || msg.riskKind || 'frequency_throttle').toLowerCase();
+    rec.healthy = 0;
+    if (msg.snippet) rec.lastRiskSnippet = String(msg.snippet).slice(0, 220);
+    if (rk === 'account_suspended' || rk === 'policy_violation' || rk === 'captcha_challenge' || rk === 'unusual_activity') {
+      const defMs = rk === 'captcha_challenge' ? 900000 : rk === 'unusual_activity' ? 1800000 : 86400000;
+      const until = Number(msg.lockedUntilMs || 0) > now ? Number(msg.lockedUntilMs) : (now + defMs);
+      rec.lockedUntilMs = Math.max(rec.lockedUntilMs || 0, until);
+      rec.lockKind = rk === 'policy_violation' ? 'account_suspended' : rk;
+      rec.lockReason = String(msg.reason || 'Account risk lock active').slice(0, 180);
+    } else {
+      rec.throttles.push(now);
+    }
+    dirty = true;
+  } else if (type === 'ACCOUNT_GUARD_UNLOCK') {
+    rec.lockedUntilMs = 0;
+    rec.lockKind = '';
+    rec.lockReason = '';
+    rec.throttles = [];
+    rec.healthy = 0;
+    dirty = true;
+  }
+  if (dirty) {
+    store[key] = rec;
+    try { await chrome.storage.local.set({ [EXT_ACCOUNT_GUARD_KEY]: store }); } catch { /* ignore */ }
+  }
+  const count10m = rec.actions.filter(t => t > now - 600000).length;
+  const count60m = rec.actions.length;
+  const throttle30m = rec.throttles.length;
+  const lastActionMs = count60m ? rec.actions[count60m - 1] : 0;
+  const locked = rec.lockedUntilMs > now;
+  const lockRemainingSec = locked ? Math.ceil((rec.lockedUntilMs - now) / 1000) : 0;
+  let allowed = true;
+  let waitSeconds = 0;
+  let reason = '';
+  if (locked) {
+    allowed = false;
+    waitSeconds = lockRemainingSec;
+    reason = rec.lockReason || `account_locked (${rec.lockKind})`;
+  } else if (policy.cap10m > 0 && count10m >= policy.cap10m) {
+    allowed = false;
+    const oldest10 = rec.actions.find(t => t > now - 600000) || now;
+    waitSeconds = Math.max(5, Math.ceil((oldest10 + 600000 - now) / 1000));
+    reason = `shield_cap_10m (${count10m}/${policy.cap10m})`;
+  } else if (policy.cap60m > 0 && count60m >= policy.cap60m) {
+    allowed = false;
+    const oldest60 = rec.actions[0] || now;
+    waitSeconds = Math.max(5, Math.ceil((oldest60 + 3600000 - now) / 1000));
+    reason = `shield_cap_60m (${count60m}/${policy.cap60m})`;
+  } else if (policy.minGapSec > 0 && lastActionMs > 0) {
+    const remMs = (policy.minGapSec * 1000) - (now - lastActionMs);
+    if (remMs > 0) {
+      waitSeconds = Math.ceil(remMs / 1000);
+      reason = `shared_min_gap (${waitSeconds}s)`;
+    }
+  }
+  const temperature = locked
+    ? 'locked'
+    : (throttle30m >= 2 || (policy.cap10m > 0 && count10m >= policy.cap10m) || (policy.cap60m > 0 && count60m >= policy.cap60m))
+      ? 'red'
+      : (throttle30m === 1 || (policy.cap10m > 0 && count10m * 4 >= policy.cap10m * 3) || (policy.cap60m > 0 && count60m * 5 >= policy.cap60m * 4))
+        ? 'orange'
+        : ((policy.cap10m > 0 && count10m * 2 >= policy.cap10m) || (policy.cap60m > 0 && count60m * 2 >= policy.cap60m))
+          ? 'yellow'
+          : 'green';
+  return {
+    ok: true,
+    fallback: true,
+    accountKey: key,
+    surface: surf,
+    shieldProfile: preset,
+    allowed,
+    waitSeconds,
+    reason,
+    temperature,
+    locked,
+    lockKind: rec.lockKind,
+    lockReason: rec.lockReason,
+    lockedUntilMs: rec.lockedUntilMs,
+    lockRemainingSec,
+    lastRiskSnippet: rec.lastRiskSnippet,
+    count10m,
+    cap10m: policy.cap10m,
+    count60m,
+    cap60m: policy.cap60m,
+    throttle30m,
+    healthyTurnsSinceThrottle: rec.healthy,
+    lastActionMs,
+    maxConcurrentTabs: policy.maxConcurrentTabs,
+    escalateSafeMode: throttle30m >= 2 && preset !== 'free',
+    policy,
+  };
+}
 
 const AUTO_UPDATE_ALARM = 'rebound_ext_auto_update';
 const EXT_HEARTBEAT_ALARM = 'rebound_ext_heartbeat';

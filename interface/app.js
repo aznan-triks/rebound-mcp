@@ -6514,18 +6514,19 @@ function envoyerNotificationAlerte(key, title, body, opts = {}) {
   if (notifsEnvoyees.size > 120) notifsEnvoyees.delete(notifsEnvoyees.values().next().value);
   jouerCarillon(opts.kind || 'access');
   const critical = !!opts.critical;
-  if (!readOnlyAuthMode && (document.hidden || !document.hasFocus() || opts.forceOs)) {
-    api('notify', { title, body, critical }).catch(() => {});
-  }
-  if (!NATIVE_MODE && typeof Notification !== 'undefined' && (document.hidden || !document.hasFocus())) {
+  // Native window: the Rust tray monitor is the only OS notification emitter.
+  if (NATIVE_MODE) return;
+  const horsFocus = document.hidden || !document.hasFocus();
+  if (!horsFocus && !opts.forceOs) return;
+  // Browser mode: one channel only, the browser notification or else the server relay.
+  if (typeof Notification !== 'undefined') {
     if (Notification.permission === 'granted') {
-      try { new Notification(title, { body, tag: key }); } catch {}
+      try { new Notification(title, { body, tag: key }); return; } catch {}
     } else if (Notification.permission === 'default') {
-      Notification.requestPermission().then(p => {
-        if (p === 'granted') { try { new Notification(title, { body, tag: key }); } catch {} }
-      }).catch(() => {});
+      Notification.requestPermission().catch(() => {});
     }
   }
+  if (!readOnlyAuthMode) api('notify', { title, body, critical }).catch(() => {});
 }
 
 function totalPendingAccessMulti() {

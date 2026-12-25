@@ -198,6 +198,39 @@ enum Commands {
         #[arg(long)]
         auto_approve_prompt: bool,
     },
+    /// Multiplex raw CDP commands through rebound-mcp UI's single already-approved bridge (zero remote-debugging approval popups)
+    Cdp {
+        /// Target connected browser family (chrome | brave | edge | vivaldi | chromium)
+        #[arg(long)]
+        browser: Option<String>,
+        /// Optional explicit connected CDP port
+        #[arg(long)]
+        cdp_port: Option<u16>,
+        /// List browsers currently connected through rebound-mcp UI's shared CDP bridge
+        #[arg(long)]
+        list_browsers: bool,
+        /// List open page/worker targets in the connected browser (Target.getTargets)
+        #[arg(long)]
+        list_targets: bool,
+        /// Target page targetId (auto-attaches/detaches for --eval or --method)
+        #[arg(long)]
+        target_id: Option<String>,
+        /// JavaScript expression to evaluate on --target-id (returnByValue + awaitPromise)
+        #[arg(long)]
+        eval: Option<String>,
+        /// Raw CDP protocol method (e.g. Target.createTarget, Page.navigate, DOM.getDocument)
+        #[arg(long)]
+        method: Option<String>,
+        /// JSON params object for --method
+        #[arg(long)]
+        params: Option<String>,
+        /// Optional pre-attached CDP sessionId
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Command timeout in milliseconds (500..30000, default 15000)
+        #[arg(long, default_value_t = 15000)]
+        timeout_ms: u64,
+    },
     /// Check, download/verify, install, or roll back rebound-mcp releases from GitHub
     Update {
         /// Download, verify (SHA-256 + smoke test), and install the latest release
@@ -274,6 +307,7 @@ fn main() -> Result<()> {
         | Some(Commands::Doctor { .. })
         | Some(Commands::Init { .. })
         | Some(Commands::Aistudio { .. })
+        | Some(Commands::Cdp { .. })
         | Some(Commands::Update { .. }) => 2,
         Some(Commands::Serve { .. }) | Some(Commands::Sandbox { .. }) => 4,
     };
@@ -535,6 +569,32 @@ fn main() -> Result<()> {
             }) => {
                 let opt_aa = if auto_approve_prompt { Some(true) } else { None };
                 aistudio::run_cli(cdp_port, browser, launch, opt_aa).await
+            }
+            Some(Commands::Cdp {
+                browser,
+                cdp_port,
+                list_browsers,
+                list_targets,
+                target_id,
+                eval,
+                method,
+                params,
+                session_id,
+                timeout_ms,
+            }) => {
+                aistudio::run_cdp_cli(
+                    browser,
+                    cdp_port,
+                    list_browsers,
+                    list_targets,
+                    target_id,
+                    eval,
+                    method,
+                    params,
+                    session_id,
+                    timeout_ms,
+                )
+                .await
             }
             Some(Commands::Update {
                 install,

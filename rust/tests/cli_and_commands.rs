@@ -38,6 +38,7 @@ fn cli_all_subcommands_help_and_version_succeed() {
         &["doctor", "--help"],
         &["init", "--help"],
         &["aistudio", "--help"],
+        &["cdp", "--help"],
         &["update", "--help"],
     ];
 
