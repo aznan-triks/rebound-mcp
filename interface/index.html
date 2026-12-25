@@ -723,8 +723,14 @@
             <option value="2">2x</option>
             <option value="4">4x</option>
           </select>
+          <select id="tl-filtre" class="select-compact tl-speed" data-t-title="ui.studio.tl_filter_title" data-t-aria-label="ui.studio.tl_filter_title" title="Steps the arrows and auto-replay stop on" aria-label="Timeline filter">
+            <option value="" data-t="ui.studio.tl_filter_all">All steps</option>
+            <option value="ecrit" data-t="ui.studio.tl_filter_writes">Writes</option>
+            <option value="erreur" data-t="ui.studio.tl_filter_errors">Errors</option>
+          </select>
           <span class="tl-archive-badge" id="tl-archive-badge" hidden></span>
           <span class="tl-info" id="tl-info" data-t="ui.studio.timeline_idle">No steps yet</span>
+          <button type="button" class="mini-btn danger" id="tl-rewind" hidden data-t="ui.studio.tl_rewind" data-t-title="ui.studio.tl_rewind_title" title="Undo every file change made from this step on">↩ Undo from here</button>
           <button type="button" class="mini-btn tl-live" id="tl-live" aria-pressed="true" data-t="ui.studio.timeline_live" data-t-title="ui.studio.timeline_live_title" title="Jump back to live stream">● Live</button>
           <div class="tl-pop-anchor tl-sessions-anchor">
             <button type="button" class="mini-btn tl-sessions-btn" id="btn-sessions-archive" aria-haspopup="true" aria-expanded="false" data-t="ui.studio.sessions_btn" data-t-title="ui.studio.sessions_btn_title" title="Save or load past sessions">Sessions</button>

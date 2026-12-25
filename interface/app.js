@@ -2076,6 +2076,7 @@ let nbTours = 0, dernierTourTs = 0, tourCourantEl = null, tourCourantCount = 0;
 const historiqueScene = []; // chronological snapshots for timeline / replay scrubber
 let timelineIdx = -1;
 const multiTimeline = []; // unified chronological snapshots across all Studio Multi tiles
+let tlFiltre = ''; // '' | 'ecrit' | 'erreur': which steps the arrows and auto-replay stop on
 const MULTI_TIMELINE_MAX = 150;
 let multiTimelineIdx = -1;
 let multiLiveFollow = true;
@@ -3395,7 +3396,7 @@ $('#filmer-pause')?.addEventListener('click', () => {
 });
 
 // ---- Studio: live file tree, live typed code, scrolling terminal (data: /api/scene?pre=1; fallback: scene-logique.js) ----
-const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm, opType, opText, enrichirOpsDiffIntra, marquerPlagesHtml, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE } = window.SceneLogique;
+const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm, opType, opText, enrichirOpsDiffIntra, marquerPlagesHtml, peutAnimer, dureeCurseur, SEUILS_RATTRAPAGE, entreeLecture, allegerFrise, pasSuivant, annulablesDepuis } = window.SceneLogique;
 const FRAPPE_MS = 380, CONTEXTE = 40, TERMINAL_MAX = 80, FICHIERS_MAX = 25, FIL_MAX = 100, TIMELINE_MAX = 60, RATTRAPAGE = SEUILS_RATTRAPAGE.solo, RATTRAPAGE_MULTI = SEUILS_RATTRAPAGE.multi, MEM_BUDGET_TEXTE = 4 * 1024 * 1024;
 const pause = ms => new Promise(r => setTimeout(r, ms));
 // ---- Moteur d'animation Studio : une seule politique pour Solo et Multi ----
@@ -5011,8 +5012,8 @@ function majBarreTimeline() {
     btnPlay.setAttribute('aria-label', playTip);
     btnPlay.removeAttribute('title');
   }
-  if (btnPrev) btnPrev.disabled = !canScrub || curIdx <= 0;
-  if (btnNext) btnNext.disabled = !canScrub || curIdx >= total - 1;
+  if (btnPrev) btnPrev.disabled = !canScrub || pasSuivant(list, curIdx, -1, tlFiltre) < 0;
+  if (btnNext) btnNext.disabled = !canScrub || pasSuivant(list, curIdx, 1, tlFiltre) < 0;
   if (selSpeed) selSpeed.disabled = !canScrub;
   if (btnRecReplay) btnRecReplay.disabled = !canScrub || !!film;
 
@@ -5027,6 +5028,7 @@ function majBarreTimeline() {
 
   const mode = tlReplayActif ? 'playing' : (inArchive ? 'archive' : (isLast ? 'live' : 'replay'));
   bar.dataset.mode = mode;
+  majBoutonRewind();
   bar.classList.toggle('is-replay', mode !== 'live');
   bar.classList.toggle('is-playing', tlReplayActif);
   bar.classList.toggle('is-archive', inArchive);
@@ -5037,7 +5039,7 @@ function majBarreTimeline() {
     } else {
       const snap = list[curIdx];
       const prefix = isMulti && snap && snap.folder ? `[${snap.folder}] ` : '';
-      info.textContent = `${t('ui.studio.timeline_step', { cur: curIdx + 1, total })}${snap && snap.label ? ` · ${prefix}${snap.label}` : ''}`;
+      info.textContent = `${t('ui.studio.timeline_step', { cur: curIdx + 1, total })}${snap && snap.label ? ` · ${prefix}${snap.label}` : ''}${snap && snap.perdu ? ` · ${t('ui.studio.tl_content_lost')}` : ''}`;
     }
   }
   if (btnLive) {
@@ -5161,7 +5163,7 @@ async function rejouerEtapeAnimee(snap, gen) {
   const sid = snap.sessionId || '';
 
   if (snap.type === 'ecrit') {
-    const cibleEntree = snap.entree || (snap.chemin ? fichiersTouches.get(snap.chemin) : null);
+    const cibleEntree = snap.entree || null;
     if (!cibleEntree) return;
     const chemin = snap.chemin || cibleEntree.chemin;
     const nomCourt = chemin.split('/').pop();
@@ -5196,7 +5198,7 @@ async function rejouerEtapeAnimee(snap, gen) {
   }
 
   if (snap.type === 'lu') {
-    const cibleEntree = snap.entree || (snap.chemin ? fichiersTouches.get(snap.chemin) : null);
+    const cibleEntree = snap.entree || null;
     const chemin = snap.chemin || (cibleEntree && cibleEntree.chemin) || '';
     const nomCourt = chemin === '.' ? '.' : chemin.split('/').pop();
     const plageTxt = snap.debut ? `:${snap.debut}${snap.fin ? '-' + snap.fin : '+'}` : '';
@@ -5289,13 +5291,7 @@ function pousserTimelineMulti(st, snap) {
     multiTimeline.shift();
     if (multiTimelineIdx > 0) multiTimelineIdx -= 1;
   }
-  if (multiTimeline.length > 40) {
-    const old = multiTimeline[multiTimeline.length - 41];
-    if (old && old.entree) {
-      old.chemin = old.chemin || old.entree.chemin;
-      old.entree = null;
-    }
-  }
+  allegerFrise(multiTimeline, MEM_BUDGET_TEXTE);
   if (multiLiveFollow && !tlReplayActif) {
     multiTimelineIdx = multiTimeline.length - 1;
   }
@@ -5312,7 +5308,7 @@ function appliquerEtapeTimelineMulti(snap) {
     refs.root.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
   }
   if (snap.type === 'ecrit' || snap.type === 'lu') {
-    const entree = snap.entree || (snap.chemin ? st.files.get(snap.chemin) : null);
+    const entree = snap.entree || null;
     if (entree) {
       rendreCodeTuileMulti(refs, st, { entreeOverride: entree, pourLecture: snap.type === 'lu' });
     }
@@ -5381,7 +5377,7 @@ async function rejouerEtapeMultiAnimee(snap, gen) {
   if (!st || !refs || !refs.root.isConnected || !animerActif()) return;
   const vite = Number(tlReplayVitesse) >= 4;
   if (snap.type === 'ecrit') {
-    const entree = snap.entree || (snap.chemin ? st.files.get(snap.chemin) : null);
+    const entree = snap.entree || null;
     if (entree) {
       const nomCourt = (entree.chemin || '').split('/').pop();
       const lbl = !entree.existe ? t('ui.studio.cursor_delete', { file: nomCourt })
@@ -5399,7 +5395,7 @@ async function rejouerEtapeMultiAnimee(snap, gen) {
       }
     }
   } else if (snap.type === 'lu') {
-    const entree = snap.entree || (snap.chemin ? st.files.get(snap.chemin) : null);
+    const entree = snap.entree || null;
     const nomCourt = (snap.chemin || snap.label || '').split('/').pop();
     const lbl = t('ui.studio.cursor_read', { file: nomCourt });
     await deplacerCurseurTuile(refs, st, refs.code || refs.direct, lbl, { mode: 'read', vite, ratioX: 0.3 });
@@ -5417,6 +5413,7 @@ async function boucleReplay(gen, startIdx, onFinish = null, isMulti = false) {
   const list = isMulti ? multiTimeline : historiqueScene;
   for (let i = startIdx; i < list.length; i++) {
     if (!tlReplayActif || gen !== tlReplayGen || vueMultiActive !== isMulti) return;
+    if (tlFiltre && pasSuivant(list, i - 1, 1, tlFiltre) !== i) continue;
     if (isMulti) {
       multiTimelineIdx = i;
       multiLiveFollow = false;
@@ -5483,17 +5480,19 @@ function demarrerReplay(opts = {}) {
 }
 
 function pousserTimeline(snap) {
+  if (snap.entree) {
+    // Own copy: the live file cache trims and reuses its entries.
+    snap.entree = Object.assign({}, snap.entree);
+    if (snap.entree.changeId) snap.changeId = snap.entree.changeId;
+  }
   historiqueScene.push(snap);
   const maxSteps = archiveMode ? 500 : TIMELINE_MAX;
   if (historiqueScene.length > maxSteps) {
     historiqueScene.shift();
     if (timelineIdx > 0) timelineIdx -= 1;
   }
-  // Retain full diff snapshots on the latest 30 entries in live mode (keep all in archive mode)
-  if (!archiveMode && historiqueScene.length > 30) {
-    const old = historiqueScene[historiqueScene.length - 31];
-    if (old && old.entree) { old.chemin = old.entree.chemin; old.entree = null; }
-  }
+  // Step contents are kept within a memory budget (no limit in archive mode)
+  allegerFrise(historiqueScene, archiveMode ? Infinity : MEM_BUDGET_TEXTE);
   if (suivreDirect && !tlReplayActif && !archiveMode) {
     timelineIdx = historiqueScene.length - 1;
   }
@@ -5513,7 +5512,7 @@ function allerTimeline(idx, opts = {}) {
   suivreDirect = !archiveMode && isLast && !tlReplayActif;
   majBoutonSuivre();
   majBarreTimeline();
-  const cibleEntree = snap.entree || (snap.chemin ? fichiersTouches.get(snap.chemin) : null);
+  const cibleEntree = snap.entree || null;
   if (cibleEntree) afficherFichierEditeur(cibleEntree, false);
   else if (snap.type === 'cmd' && !voirTerminal) $('#toggle-terminal').click();
 }
@@ -5525,14 +5524,50 @@ if ($('#tl-speed')) $('#tl-speed').addEventListener('change', ev => {
   tlReplayVitesse = Number(ev.target.value) || 1;
 });
 if ($('#tl-range')) $('#tl-range').addEventListener('input', ev => allerTimeline(Number(ev.target.value)));
-if ($('#tl-prev')) $('#tl-prev').addEventListener('click', () => {
+function allerPasFiltre(sens) {
   const list = vueMultiActive ? multiTimeline : historiqueScene;
   const cur = vueMultiActive ? multiTimelineIdx : timelineIdx;
-  allerTimeline((cur < 0 ? list.length - 1 : cur) - 1);
+  const i = pasSuivant(list, cur < 0 ? list.length - 1 : cur, sens, tlFiltre);
+  if (i >= 0) allerTimeline(i);
+}
+if ($('#tl-prev')) $('#tl-prev').addEventListener('click', () => allerPasFiltre(-1));
+if ($('#tl-next')) $('#tl-next').addEventListener('click', () => allerPasFiltre(1));
+if ($('#tl-filtre')) $('#tl-filtre').addEventListener('change', ev => {
+  tlFiltre = ev.target.value;
+  majBarreTimeline();
 });
-if ($('#tl-next')) $('#tl-next').addEventListener('click', () => {
-  const cur = vueMultiActive ? multiTimelineIdx : timelineIdx;
-  allerTimeline((cur < 0 ? 0 : cur) + 1);
+// Active changes made at or after the first write from step `idx` on.
+function changementsDepuisPas(idx) {
+  const pas = historiqueScene.slice(Math.max(0, idx)).find(p => p.changeId);
+  if (!pas) return [];
+  const dernier = historiqueScene.reduce((m, p) => Math.max(m, p.changeId || 0), 0);
+  return annulablesDepuis((dernierMcp && dernierMcp.changements) || [], pas.changeId, dernier);
+}
+function majBoutonRewind() {
+  const btn = $('#tl-rewind');
+  if (!btn) return;
+  btn.hidden = !($('#studio-timeline')?.dataset.mode === 'replay' && !vueMultiActive && changementsDepuisPas(timelineIdx).length);
+}
+if ($('#tl-rewind')) $('#tl-rewind').addEventListener('click', async () => {
+  // The list may be a poll behind: read it again before choosing what to undo.
+  const frais = await fetchMcpLatest().catch(() => null);
+  if (frais) afficherMcp(frais);
+  const ids = changementsDepuisPas(timelineIdx);
+  if (!ids.length) return;
+  const btn = $('#tl-rewind');
+  confirmerAction(t('ui.studio.tl_rewind_confirm', { count: ids.length }), () => avecChargement(btn, async () => {
+    arreterReplay(false);
+    let faits = 0;
+    // Newest first; stop at the first refusal so nothing older is undone on top of it.
+    for (const id of ids) {
+      const r = await api('mcp-annuler', { id, port: instancePort }).catch(e => ({ ok: false, message: e.message }));
+      if (!r.ok) { toast(r.message, true); break; }
+      faits++;
+    }
+    if (faits === ids.length) toast(t('ui.studio.tl_rewind_done', { count: faits }));
+    await Promise.all([sonder(), sonderScene()]);
+    if (historiqueScene.length) allerTimeline(historiqueScene.length - 1);
+  }));
 });
 if ($('#tl-live')) $('#tl-live').addEventListener('click', () => {
   if (vueMultiActive) {
@@ -5794,6 +5829,7 @@ function quitterModeArchive() {
   }
   majListeChangements();
   if (buffered.length) {
+    if (backup.perdus) signalerPerte(backup.perdus);
     hydraterScene(buffered);
   }
   majBoutonSuivre();
@@ -6111,20 +6147,9 @@ function peuplerEntreesArbre(entrees) {
 }
 function creerOuMajEntreeLu(e) {
   let entreeLu = fichiersTouches.get(e.chemin);
-  const aContenu = e.contenu !== undefined || Array.isArray(e.lignesHtml)
-    || (e.ok !== false && (e.outil === 'read_file' || e.outil === 'read_files') && e.chemin && e.chemin !== '.' && !e.isDir);
-  if (!entreeLu && aContenu) {
-    const lh = Array.isArray(e.lignesHtml) ? e.lignesHtml : null;
-    entreeLu = {
-      chemin: e.chemin, outil: e.outil,
-      avant: null, apres: e.contenu ?? null,
-      ops: null, lignesHtml: lh,
-      winDebut: lh ? 1 : 0, winFin: lh ? lh.length : 0,
-      totalLignes: e.totalLignes || null,
-      hasPrev: false, hasMore: !!(lh && e.totalLignes && lh.length < e.totalLignes),
-      existe: true, erreur: '', raison: '', changeId: 0, sessionId: e.sessionId || '',
-      debut: e.debut || 0, fin: e.fin || 0, plus: 0, moins: 0, etat: 'r'
-    };
+  const neuve = entreeLu ? null : entreeLecture(e);
+  if (neuve) {
+    entreeLu = neuve;
     fichiersTouches.delete(e.chemin);
     fichiersTouches.set(e.chemin, entreeLu);
     elaguerMemoireFichiers();
@@ -6362,20 +6387,9 @@ function hydraterScene(events, opts = {}) {
       const nomCourt = e.chemin === '.' ? '.' : e.chemin.split('/').pop();
       const plageTxt = e.debut ? `:${e.debut}${e.fin ? '-' + e.fin : '+'}` : '';
       let entreeLu = fichiersTouches.get(e.chemin);
-      const aContenu = e.contenu !== undefined || Array.isArray(e.lignesHtml)
-        || (e.ok !== false && (e.outil === 'read_file' || e.outil === 'read_files') && e.chemin && e.chemin !== '.');
-      if (!entreeLu && aContenu) {
-        const lh = Array.isArray(e.lignesHtml) ? e.lignesHtml : null;
-        entreeLu = {
-          chemin: e.chemin, outil: e.outil,
-          avant: null, apres: e.contenu ?? null,
-          ops: null, lignesHtml: lh,
-          winDebut: lh ? 1 : 0, winFin: lh ? lh.length : 0,
-          totalLignes: e.totalLignes || null,
-          hasPrev: false, hasMore: !!(lh && e.totalLignes && lh.length < e.totalLignes),
-          existe: true, erreur: '', raison: '', changeId: 0, sessionId: e.sessionId || '',
-          debut: e.debut || 0, fin: e.fin || 0, plus: 0, moins: 0, etat: 'r'
-        };
+      const neuve = entreeLu ? null : entreeLecture(e);
+      if (neuve) {
+        entreeLu = neuve;
         fichiersTouches.delete(e.chemin);
         fichiersTouches.set(e.chemin, entreeLu);
         const idx = ordreOngletsEd.indexOf(e.chemin);
@@ -6831,6 +6845,12 @@ function afficherDemandesAcces(reqs) {
   }
 }
 
+// The server buffer overflowed before this window read it: say so instead of showing a partial view as complete.
+function signalerPerte(nb) {
+  const msg = t('ui.studio.lost_events', { count: nb });
+  toast(msg, true);
+  ajouterFil('⚠️', msg, '', null);
+}
 async function sonderScene() {
   const s = await api('scene' + mcpQuery(`depuis=${sceneDepuis}&pre=1${!racine || rafraichirArbre ? '&arbre=1' : ''}`));
   if (s.absent || s.erreur) { racine = null; sceneDepuis = 0; sceneVue = false; afficherDemandesAcces([]); return; }
@@ -6858,6 +6878,7 @@ async function sonderScene() {
   if (archiveMode) {
     if (s.evenements && s.evenements.length && archiveMode.liveBackup) {
       archiveMode.liveBackup.bufferedEvents.push(...s.evenements);
+      archiveMode.liveBackup.perdus = (archiveMode.liveBackup.perdus || 0) + (s.perdus || 0);
     }
     return;
   }
@@ -6867,6 +6888,7 @@ async function sonderScene() {
     if (s.evenements && s.evenements.length) hydraterScene(s.evenements);
     return;
   }
+  if (s.perdus) signalerPerte(s.perdus);
   attente.push(...s.evenements);
   if (!enJeu && attente.length) jouerScene();
 }
@@ -7483,21 +7505,12 @@ function ingererSceneMulti(st, s) {
   if (!evs.length) return false;
 
   let touched = false;
-  for (const e of evs.slice(-40)) {
+  for (const e of evs) {
     if (e.type === 'lu') {
-      const aContenu = e.contenu !== undefined || Array.isArray(e.lignesHtml)
-        || (e.ok !== false && (e.outil === 'read_file' || e.outil === 'read_files') && e.chemin && e.chemin !== '.');
       let entree = st.files.get(e.chemin);
-      if (!entree && aContenu) {
-        const lh = Array.isArray(e.lignesHtml) ? e.lignesHtml : null;
-        entree = {
-          chemin: e.chemin, outil: e.outil || 'read_file',
-          avant: null, apres: e.contenu ?? null,
-          ops: null, lignesHtml: lh,
-          winDebut: lh ? 1 : 0, winFin: lh ? lh.length : 0,
-          existe: true, erreur: '', raison: '', changeId: 0, plus: 0, moins: 0,
-          debut: e.debut || 0, fin: e.fin || 0, etat: 'r'
-        };
+      const neuve = entree ? null : entreeLecture(e);
+      if (neuve) {
+        entree = neuve;
         st.files.set(e.chemin, entree);
         const idx = st.tabOrder.indexOf(e.chemin);
         if (idx !== -1) st.tabOrder.splice(idx, 1);
@@ -7629,6 +7642,14 @@ function ingererSceneMulti(st, s) {
       });
       touched = true;
     }
+  }
+  // After the events, so the warning stays at the top of the capped feed
+  if (s.perdus && prevSeq > 0) {
+    const msg = t('ui.studio.lost_events', { count: s.perdus });
+    toast(`${nomDossier(st.dossier)} · ${msg}`, true);
+    st.feed.unshift({ ico: '⚠️', txt: msg, meta: '', chemin: '' });
+    if (st.feed.length > MULTI_FEED_MAX) st.feed.pop();
+    st.dirtyFeed = true;
   }
   if (touched && !wasSeen) {
     let latestTs = 0;
@@ -9894,6 +9915,7 @@ function majPiluleTunnel(m) {
 }
 function afficherMcp(m) {
   dernierMcp = m;
+  majBoutonRewind();
   if (m && m.readOnlyAuth) {
     readOnlyAuthMode = true;
     document.body.classList.add('embed-readonly');
