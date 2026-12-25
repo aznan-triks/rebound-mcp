@@ -4,6 +4,7 @@ let integrerMcpTab = 0;
 let integrerFmtTab = 0;
 let integrerSrvTab = 0;
 let integrerSelectedPort = 0;
+let _lastCtxInstancePort = 0;
 
 const integrerBuilderState = {
   mode: 'single',
@@ -25,9 +26,11 @@ const WEB_AI_CLIENTS = [
   { label: 'Claude.ai', url: 'https://claude.ai/settings/connectors' },
   { label: 'ChatGPT', url: 'https://chatgpt.com/#settings/Connectors' },
   { label: 'Gemini Web', url: 'https://gemini.google.com/app' },
-  { label: 'Grok', url: 'https://grok.com' },
-  { label: 'Mistral Le Chat', url: 'https://chat.mistral.ai' },
+  { label: 'Grok', url: 'https://grok.com/connectors' },
+  { label: 'Mistral Vibe', url: 'https://chat.mistral.ai' },
   { label: 'Perplexity', url: 'https://www.perplexity.ai' },
+  { label: 'DeepSeek', url: 'https://chat.deepseek.com' },
+  { label: 'Qwen', url: 'https://chat.qwen.ai' },
 ];
 
 const INTEGRER_WIDGET_DEFS = [
@@ -78,10 +81,34 @@ function makeDetailsCard(summaryText, open = false) {
   return { det, body };
 }
 
-const WEB_AI_META={'Claude.ai':{badge:'C',color:'#d97757',subKey:'ui.integrate.web_claude_sub'},'ChatGPT':{badge:'G',color:'#10a37f',subKey:'ui.integrate.web_chatgpt_sub'},'Gemini Web':{badge:'✦',color:'#38bdf8',subKey:'ui.integrate.web_gemini_sub',hasBridge:true},'Grok':{badge:'X',color:'#a1a1aa',subKey:'ui.integrate.web_grok_sub'},'Mistral Le Chat':{badge:'M',color:'#f59e0b',subKey:'ui.integrate.web_mistral_sub'},'Perplexity':{badge:'P',color:'#22d3ee',subKey:'ui.integrate.web_perplexity_sub'}};
+const WEB_AI_META = {
+  'Claude.ai': { badge: 'C', color: '#d97757', subKey: 'ui.integrate.web_claude_sub', hasBridge: true },
+  'ChatGPT': { badge: 'G', color: '#10a37f', subKey: 'ui.integrate.web_chatgpt_sub' },
+  'Gemini Web': { badge: '✦', color: '#38bdf8', subKey: 'ui.integrate.web_gemini_sub', hasBridge: true },
+  'Grok': { badge: 'X', color: '#a1a1aa', subKey: 'ui.integrate.web_grok_sub' },
+  'Mistral Vibe': { badge: 'M', color: '#f59e0b', subKey: 'ui.integrate.web_mistral_sub' },
+  'Perplexity': { badge: 'P', color: '#22d3ee', subKey: 'ui.integrate.web_perplexity_sub' },
+  'DeepSeek': { badge: 'D', color: '#6366f1', subKey: 'ui.integrate.web_deepseek_sub', hasBridge: true },
+  'Qwen': { badge: 'Q', color: '#a855f7', subKey: 'ui.integrate.web_qwen_sub', hasBridge: true },
+};
+function escHtmlAttr(val) {
+  return String(val == null ? '' : val)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+function classifyAttachedTab(url) {
+  const u = String(url || '');
+  if (/gemini\.google\.com/i.test(u)) return { cls: 'gemini', label: 'Gemini Web' };
+  if (/claude\.ai/i.test(u)) return { cls: 'claude', label: 'Claude.ai' };
+  if (/chat\.deepseek\.com/i.test(u)) return { cls: 'deepseek', label: 'DeepSeek' };
+  if (/chat\.qwen\.ai/i.test(u)) return { cls: 'qwen', label: 'Qwen' };
+  return { cls: 'aistudio', label: 'AI Studio' };
+}
 function makeStepHeader(num,title,desc=''){const head=Object.assign(document.createElement('div'),{className:'ais-step-head'});const badge=Object.assign(document.createElement('span'),{className:'ais-step-num',textContent:String(num),'aria-hidden':'true'});const txt=Object.assign(document.createElement('div'),{className:'ais-step-txt'});txt.append(Object.assign(document.createElement('strong'),{textContent:title}));if(desc)txt.append(Object.assign(document.createElement('p'),{className:'aide doux',textContent:desc}));head.append(badge,txt);return head;}
 const MAX_TURNS_PRESETS=[[8,'8'],[15,'15'],[25,'25'],[50,'50'],[100,'100'],[0,'∞']];
-function parseMaxTurnsValue(raw,fallback){const v=String(raw==null?'':raw).trim().toLowerCase();if(!v)return fallback;if(v==='∞'||v==='inf'||v==='infinity'||v==='unlimited'||v==='illimite'||v==='illimit\\u00e9')return 0;if(!/^\d+$/.test(v))return null;const n=Number(v);return Number.isFinite(n)?Math.max(0,Math.min(5000,Math.round(n))):null;}
+function parseMaxTurnsValue(raw,fallback){const v=String(raw==null?'':raw).trim().toLowerCase();if(!v)return fallback;if(v==='∞'||v==='inf'||v==='infinity'||v==='unlimited'||v==='illimite'||v==='illimit\u00e9')return 0;if(!/^\d+$/.test(v))return null;const n=Number(v);return Number.isFinite(n)?Math.max(0,Math.min(5000,Math.round(n))):null;}
 
 export async function rendrePanneauIntegrer(ctx) {
   const { $, api, t, toast, animerCopie, creerIconeProjet, nomDossier, JETON, instancePort, dernierMcp } = ctx;
@@ -90,7 +117,12 @@ export async function rendrePanneauIntegrer(ctx) {
   if (!cont) return;
   const renderSeq = ++_integrerRenderSeq;
 
-  const targetPort = integrerSelectedPort || instancePort || 0;
+  const ctxPort = Number(instancePort || 0);
+  if (ctxPort && ctxPort !== _lastCtxInstancePort) {
+    _lastCtxInstancePort = ctxPort;
+    integrerSelectedPort = ctxPort;
+  }
+  const targetPort = integrerSelectedPort || ctxPort || 0;
   let snips = null;
   try { snips = await api('snippets' + (targetPort ? '?port=' + targetPort : '')); }
   catch {
@@ -130,18 +162,23 @@ export async function rendrePanneauIntegrer(ctx) {
   const catRow = Object.assign(document.createElement('div'), { className: 'integrer-cat-tabs', role: 'tablist' });
   const catBody = Object.assign(document.createElement('div'), { className: 'integrer-body' });
 
-  const activeProjDir = (dernierMcp && dernierMcp.enMarche && dernierMcp.dossier) ? dernierMcp.dossier : '';
+  const activeProjDir = (snips && snips.folder) || ((dernierMcp && dernierMcp.enMarche && dernierMcp.dossier) ? dernierMcp.dossier : '');
   const allProjects = Array.isArray(snips.projects) ? snips.projects : [];
   const activeProjects = allProjects.filter(p => p && p.active && p.port);
+  if (integrerSelectedPort && activeProjects.length > 0 && !activeProjects.some(p => Number(p.port) === Number(integrerSelectedPort))) {
+    integrerSelectedPort = Number(activeProjects[0].port || 0);
+  }
 
   const projSwitchWrap = Object.assign(document.createElement('div'), { className: 'integrer-proj-switch' });
   if (activeProjects.length > 0) {
-    if (activeProjDir) projSwitchWrap.append(creerIconeProjet(activeProjDir, 'integrer-proj-ico', 16));
+    const curPort = Number(integrerSelectedPort || targetPort || (dernierMcp && dernierMcp.port) || activeProjects[0].port || 0);
+    const curProj = activeProjects.find(p => Number(p.port) === curPort) || activeProjects[0];
+    const iconDir = (curProj && curProj.folder) || activeProjDir;
+    if (iconDir) projSwitchWrap.append(creerIconeProjet(iconDir, 'integrer-proj-ico', 16));
     const pSel = Object.assign(document.createElement('select'), {
       className: 'select-compact',
       'aria-label': t('ui.integrate.project_label'),
     });
-    const curPort = Number(targetPort || (dernierMcp && dernierMcp.port) || activeProjects[0].port || 0);
     for (const p of activeProjects) {
       pSel.add(new Option(`${p.name} (:${p.port})`, String(p.port), Number(p.port) === curPort, Number(p.port) === curPort));
     }
@@ -330,7 +367,7 @@ export async function rendrePanneauIntegrer(ctx) {
       return card;
     };
     launchGrid.append(
-      mkLaunchCard('aistudio', '✦ AI Studio', 'ui.integrate.ais_card_aistudio_title', 'ui.integrate.ais_card_aistudio_desc', 'ui.integrate.ais_card_aistudio_pts', 'ui.integrate.ais_card_aistudio_cta', '', AIS_ORIGIN + '/prompts/new_chat'),
+      mkLaunchCard('aistudio', '✦ AI Studio', 'ui.integrate.ais_card_aistudio_title', 'ui.integrate.ais_card_aistudio_desc', 'ui.integrate.ais_card_aistudio_pts', 'ui.integrate.ais_card_aistudio_cta', 'chat', AIS_ORIGIN + '/prompts/new_chat'),
       mkLaunchCard('gemini', '◈ Gemini', 'ui.integrate.ais_card_gemini_title', 'ui.integrate.ais_card_gemini_desc', 'ui.integrate.ais_card_gemini_pts', 'ui.integrate.ais_card_gemini_cta', 'gemini', GEM_ORIGIN + '/app')
     );
     step2.append(launchGrid);
@@ -452,7 +489,10 @@ export async function rendrePanneauIntegrer(ctx) {
       mkSurfBtn('build', 'ui.integrate.aistudio_open_build', AIS_ORIGIN + '/apps'),
       mkSurfBtn('live', 'ui.integrate.aistudio_open_live', AIS_ORIGIN + '/live'),
       mkSurfBtn('speech', 'ui.integrate.aistudio_open_speech', AIS_ORIGIN + '/generate-speech'),
-      mkSurfBtn('agents', 'ui.integrate.aistudio_open_agents', AIS_ORIGIN + '/prompts/new_chat')
+      mkSurfBtn('agents', 'ui.integrate.aistudio_open_agents', AIS_ORIGIN + '/agent-dashboard'),
+      mkSurfBtn('claude', 'ui.integrate.aistudio_open_claude', 'https://claude.ai/new'),
+      mkSurfBtn('deepseek', 'ui.integrate.aistudio_open_deepseek', 'https://chat.deepseek.com/'),
+      mkSurfBtn('qwen', 'ui.integrate.aistudio_open_qwen', 'https://chat.qwen.ai/')
     );
     surfDet.body.append(surfBtnsRow);
 
@@ -611,9 +651,9 @@ export async function rendrePanneauIntegrer(ctx) {
       if (!tabs.length) { dWins.append(Object.assign(document.createElement('p'), { className: 'aide doux aistudio-win-note', textContent: t('ui.integrate.aistudio_no_tabs_hint') })); return; }
       const list = Object.assign(document.createElement('div'), { className: 'aistudio-tab-chips' });
       for (const tab of tabs) {
-        const isGemini = /gemini\.google\.com/i.test(String(tab.url || ''));
+        const surf = classifyAttachedTab(tab.url);
         const chip = Object.assign(document.createElement('span'), { className: 'aistudio-tab-chip' });
-        chip.append(Object.assign(document.createElement('span'), { className: 'aistudio-win-prof ' + (isGemini ? 'gemini' : 'aistudio'), textContent: (tab.browser ? tab.browser + ' · ' : '') + (isGemini ? 'Gemini Web' : 'AI Studio') }), Object.assign(document.createElement('span'), { className: 'aistudio-win-title', textContent: tab.title || (isGemini ? 'Gemini Web' : 'Google AI Studio') }));
+        chip.append(Object.assign(document.createElement('span'), { className: 'aistudio-win-prof ' + surf.cls, textContent: (tab.browser ? tab.browser + ' · ' : '') + surf.label }), Object.assign(document.createElement('span'), { className: 'aistudio-win-title', textContent: tab.title || surf.label }));
         list.append(chip);
       }
       dWins.append(list);
@@ -677,7 +717,7 @@ export async function rendrePanneauIntegrer(ctx) {
         const workers = Array.isArray(st.swarmWorkers) ? st.swarmWorkers : [];
         bSwarmStop.hidden = workers.length === 0; swList.hidden = workers.length === 0;
         if (workers.length) swList.textContent = workers.map(w => w.role + (w.branch ? ' [' + w.branch + ']' : '')).join(' · ');
-      } else { pwrTel.textContent = ''; pwrCtxTrack.hidden = true; }
+      } else { pwrTel.textContent = ''; pwrCtxTrack.hidden = true; bSwarmStop.hidden = true; swList.hidden = true; }
       const det = Array.isArray(st.detectedBrowsers) ? st.detectedBrowsers : [];
       const uniqDetNames = [...new Set(det.map(b => b.browser || 'Browser'))];
       const extList = Array.isArray(st.extensionClients) ? st.extensionClients : [];
@@ -706,12 +746,13 @@ export async function rendrePanneauIntegrer(ctx) {
       dErr.textContent = st.error || ''; dErr.hidden = !st.error;
     };
     const refreshDirect = async () => { try { paintStatus(await api('aistudio/status')); } catch { dState.textContent = t('ui.integrate.aistudio_status_idle'); } };
-    const savePrefsOnly = () => { api('action', { nom: 'aistudio-prefs', browser: bSel.value || 'auto', persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked, autoLinkBrowsers: currentAutoLink }).catch(() => {}); };
+    const savePrefsOnly = () => { api('action', { nom: 'aistudio-prefs', browser: bSel.value || 'auto', persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked, autoLinkBrowsers: currentAutoLink }).then(r => { if (r && r.status) paintStatus(r.status); }).catch(() => {}); };
     bSel.addEventListener('change', savePrefsOnly); bRefWins.addEventListener('click', () => refreshDirect()); pCb.addEventListener('change', savePrefsOnly); aaCb.addEventListener('change', savePrefsOnly);
-    const runDirectAction = async (nom) => {
+    const runDirectAction = async (nom, browserOverride = null) => {
       bAttach.disabled = true; bLaunch.disabled = true; bDisc.disabled = true; dErr.hidden = true;
       try {
-        const r = await api('action', { nom, browser: bSel.value || 'auto', autoOpen: false, persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked });
+        const browserArg = browserOverride !== null ? browserOverride : (bSel.value || 'auto');
+        const r = await api('action', { nom, browser: browserArg, autoOpen: false, persistent: !!pCb.checked, autoApproveCdpPrompt: !!aaCb.checked });
         if (r && r.status) paintStatus(r.status);
         if (r && r.ok) toast(nom === 'aistudio-disconnect' ? t('ui.integrate.aistudio_disconnected_toast') : t('ui.integrate.aistudio_connected_toast'));
         else { const errMsg = (r && (r.error || r.message)) || 'Connection failed'; dErr.textContent = errMsg; dErr.hidden = false; toast(errMsg, true); }
@@ -721,7 +762,10 @@ export async function rendrePanneauIntegrer(ctx) {
     bAttach.addEventListener('click', () => runDirectAction('aistudio-connect'));
     bLaunch.addEventListener('click', () => runDirectAction('aistudio-launch'));
     bDisc.addEventListener('click', () => {
-      confirmAction(t('ui.confirm.aistudio_disconnect', { target: bSel.value || 'all' }), () => runDirectAction('aistudio-disconnect'));
+      const selVal = bSel.value || 'auto';
+      const discTarget = selVal === 'auto' ? 'all' : selVal;
+      const selLabel = (bSel.selectedOptions && bSel.selectedOptions[0] && bSel.selectedOptions[0].textContent) || discTarget;
+      confirmAction(t('ui.confirm.aistudio_disconnect', { target: selLabel }), () => runDirectAction('aistudio-disconnect', discTarget));
     });
     refreshDirect();
 
@@ -918,6 +962,7 @@ export async function rendrePanneauIntegrer(ctx) {
       composeWrap.hidden = !isCompose;
 
       const sz = INTEGRER_SIZE_PRESETS[st.size] || INTEGRER_SIZE_PRESETS.card;
+      if (sizeSel.value !== st.size) sizeSel.value = st.size;
       const pubUrl = buildSnippetUrl(false);
       const prevUrl = buildSnippetUrl(true);
       previewFrame.style.width = sz.w;
@@ -927,18 +972,18 @@ export async function rendrePanneauIntegrer(ctx) {
 
       const tokVal = st.tokenMode === 'ro' ? (snips.readOnlyToken || 'YOUR_READONLY_TOKEN') : (st.tokenMode === 'session' ? JETON : '');
       const wcAttrs = [
-        `src="${baseOrigin}"`,
-        tokVal ? `token="${tokVal}"` : '',
-        isCompose ? `modules="${st.modules.join(',')}"` : `widget="${st.widget}"`,
-        st.project ? `project="${st.project}"` : '',
-        st.chrome ? `chrome="${st.chrome}"` : '',
+        `src="${escHtmlAttr(baseOrigin)}"`,
+        tokVal ? `token="${escHtmlAttr(tokVal)}"` : '',
+        isCompose ? `modules="${escHtmlAttr(st.modules.join(','))}"` : `widget="${escHtmlAttr(st.widget)}"`,
+        st.project ? `project="${escHtmlAttr(st.project)}"` : '',
+        st.chrome ? `chrome="${escHtmlAttr(st.chrome)}"` : '',
         st.bg === 'transparent' ? 'bg="transparent"' : '',
-        st.theme ? `theme="${st.theme}"` : '',
-        st.density ? `density="${st.density}"` : '',
+        st.theme ? `theme="${escHtmlAttr(st.theme)}"` : '',
+        st.density ? `density="${escHtmlAttr(st.density)}"` : '',
         st.readonly ? 'readonly' : '',
-        st.group ? `group="${st.group}"` : '',
+        st.group ? `group="${escHtmlAttr(st.group)}"` : '',
         st.autoResize ? 'auto-resize' : '',
-        `height="${sz.h}"`,
+        `height="${escHtmlAttr(sz.h)}"`,
       ].filter(Boolean).join(' ');
 
       const jsOpts = {
@@ -956,7 +1001,7 @@ export async function rendrePanneauIntegrer(ctx) {
         height: sz.h,
       };
 
-      const iframeSnippet = `<iframe src="${pubUrl}" style="width:${sz.w};height:${sz.h};border:0;border-radius:12px${st.bg === 'transparent' ? ';background:transparent' : ''}" allow="clipboard-write"></iframe>`;
+      const iframeSnippet = `<iframe src="${escHtmlAttr(pubUrl)}" style="width:${sz.w};height:${sz.h};border:0;border-radius:12px${st.bg === 'transparent' ? ';background:transparent' : ''}" allow="clipboard-write"></iframe>`;
       const wcSnippet = `<script src="${baseOrigin}/embed.js" defer></script>\n<rebound-widget ${wcAttrs}></rebound-widget>`;
       const jsSnippet = `<div id="rebound-slot"></div>\n<script src="${baseOrigin}/embed.js"></script>\n<script>\n  const ctrl = ReboundEmbed.mount('#rebound-slot', ${JSON.stringify(jsOpts, null, 2)});\n</script>`;
 
@@ -988,11 +1033,16 @@ export async function rendrePanneauIntegrer(ctx) {
   };
 
   // ---- TAB 3: Dashboards & Servers (Token + Collapsible Server Config + Focused Template Picker) ----
+  let serversNetOpen = false;
+  let serversRestartRequired = false;
   const renderServersPane = () => {
     const wrap = Object.assign(document.createElement('div'), { className: 'integrer-stack' });
     const portNum = snips.uiConfiguredPort || snips.uiPort || 9490;
     const roTok = snips.readOnlyToken || 'YOUR_READONLY_TOKEN';
-    const base = `http://127.0.0.1:${portNum}`;
+    const rawHost = String(snips.uiHost || '127.0.0.1').trim();
+    const effHost = (!rawHost || rawHost === '0.0.0.0' || rawHost === '::') ? '127.0.0.1' : rawHost;
+    const hostFmt = effHost.includes(':') && !effHost.startsWith('[') ? `[${effHost}]` : effHost;
+    const base = `http://${hostFmt}:${portNum}`;
 
     // 1. Read-only token manager
     const roBox = Object.assign(document.createElement('div'), { className: 'integrer-ro-box' });
@@ -1038,7 +1088,8 @@ export async function rendrePanneauIntegrer(ctx) {
     );
 
     // 2. Collapsible UI server / origins config
-    const netDet = makeDetailsCard(t('ui.integrate.net_section'), false);
+    const netDet = makeDetailsCard(t('ui.integrate.net_section'), serversNetOpen);
+    netDet.det.addEventListener('toggle', () => { serversNetOpen = netDet.det.open; });
     const netGrid = Object.assign(document.createElement('div'), { className: 'integrer-net-grid' });
     const mkInp = (lbl, val, ph = '', ty = 'text') => {
       const w = Object.assign(document.createElement('label'), { className: 'integrer-field' });
@@ -1054,11 +1105,12 @@ export async function rendrePanneauIntegrer(ctx) {
     const fHosts = mkInp(t('ui.integrate.net_allowed_hosts'), snips.allowedHosts || '', 'rebound.example.com');
     netGrid.append(fPort.wrap, fHost.wrap, fEmbed.wrap, fCors.wrap, fHosts.wrap);
     const bSaveNet = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.net_save') });
-    const restartHint = Object.assign(document.createElement('small'), { className: 'doux', hidden: true, textContent: t('ui.integrate.net_restart_hint') });
+    const restartHint = Object.assign(document.createElement('small'), { className: 'doux', hidden: !serversRestartRequired, textContent: t('ui.integrate.net_restart_hint') });
     bSaveNet.addEventListener('click', async () => {
+      const parsedPort = Number(fPort.inp.value === '' ? 0 : fPort.inp.value);
       const r = await api('action', {
         nom: 'sauver-embed-config',
-        port: Number(fPort.inp.value || 0),
+        port: Number.isFinite(parsedPort) ? parsedPort : -1,
         host: fHost.inp.value.trim() || '127.0.0.1',
         embedOrigins: fEmbed.inp.value,
         corsOrigins: fCors.inp.value,
@@ -1071,7 +1123,9 @@ export async function rendrePanneauIntegrer(ctx) {
         snips.embedOrigins = fEmbed.inp.value;
         snips.corsOrigins = fCors.inp.value;
         snips.allowedHosts = fHosts.inp.value;
-        restartHint.hidden = !r.restartRequired;
+        serversRestartRequired = Boolean(r.restartRequired);
+        serversNetOpen = true;
+        renderServersPane();
       }
     });
     const netFoot = Object.assign(document.createElement('div'), { className: 'integrer-ro-row' });
@@ -1118,7 +1172,7 @@ export async function rendrePanneauIntegrer(ctx) {
       },
       {
         titre: t('ui.integrate.srv_agent_watcher'),
-        val: `// ==UserScript==\n// @name         rebound-mcp Agent Site Blocker Watcher\n// @match        https://gemini.google.com/*\n// @match        https://claude.ai/*\n// @match        https://chatgpt.com/*\n// @grant        GM_notification\n// ==/UserScript==\n// Alerts you when the AI website asks for tool approval ("Allow" / "Autoriser") or hits a blocking error.\n(() => {\n  const RE_WAIT = /\\b(allow once|always allow|allow tool|autoriser|toujours autoriser|something went wrong|rate limit|try again|network error)\\b/i;\n  let lastSig = '';\n  const notify = (msg) => {\n    if (typeof GM_notification === 'function') { GM_notification({ title: 'rebound-mcp - Agent needs you', text: msg, timeout: 6000 }); return; }\n    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification('rebound-mcp - Agent needs you', { body: msg });\n  };\n  if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission();\n  setInterval(() => {\n    const btns = [...document.querySelectorAll('button, [role="alert"], [role="dialog"]')];\n    const hit = btns.find(el => el.offsetParent && RE_WAIT.test((el.textContent || '').trim()));\n    const sig = hit ? (hit.textContent || '').trim().slice(0, 80) : '';\n    if (sig && sig !== lastSig) { lastSig = sig; notify(sig); }\n    if (!sig) lastSig = '';\n  }, 2500);\n})();`,
+        val: `// ==UserScript==\n// @name         rebound-mcp Agent Site Blocker Watcher\n// @match        https://gemini.google.com/*\n// @match        https://aistudio.google.com/*\n// @match        https://claude.ai/*\n// @match        https://chatgpt.com/*\n// @match        https://chat.deepseek.com/*\n// @match        https://chat.qwen.ai/*\n// @grant        GM_notification\n// ==/UserScript==\n// Alerts you when the AI website asks for tool approval ("Allow" / "Autoriser") or hits a blocking error.\n(() => {\n  const RE_WAIT = /\\b(allow once|always allow|allow tool|autoriser|toujours autoriser|something went wrong|rate limit|try again|network error)\\b/i;\n  let lastSig = '';\n  const notify = (msg) => {\n    if (typeof GM_notification === 'function') { GM_notification({ title: 'rebound-mcp - Agent needs you', text: msg, timeout: 6000 }); return; }\n    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification('rebound-mcp - Agent needs you', { body: msg });\n  };\n  if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission();\n  setInterval(() => {\n    const btns = [...document.querySelectorAll('button, [role="alert"], [role="dialog"]')];\n    const hit = btns.find(el => el.offsetParent && RE_WAIT.test((el.textContent || '').trim()));\n    const sig = hit ? (hit.textContent || '').trim().slice(0, 80) : '';\n    if (sig && sig !== lastSig) { lastSig = sig; notify(sig); }\n    if (!sig) lastSig = '';\n  }, 2500);\n})();`,
       },
     ];
 

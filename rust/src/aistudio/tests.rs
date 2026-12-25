@@ -2580,3 +2580,46 @@ async fn cdp_bridge_rescans_new_profile_tabs_and_recovers_missing_execution_cont
 
     mgr.disconnect();
 }
+
+#[test]
+fn integration_surfaces_and_disconnect_auto_or_all_clear_state() {
+    assert_eq!(
+        build_aistudio_surface_url("chat", "/u/2", None),
+        format!("https://{AISTUDIO_HOST}/u/2/prompts/new_chat")
+    );
+    assert_eq!(
+        build_aistudio_surface_url("gemini", "/u/1", None),
+        format!("https://{GEMINI_WEB_HOST}/u/1/app")
+    );
+    assert_eq!(
+        build_aistudio_surface_url("claude", "/u/1", None),
+        format!("https://{CLAUDE_WEB_HOST}/new")
+    );
+    assert_eq!(
+        build_aistudio_surface_url("deepseek", "", None),
+        format!("https://{DEEPSEEK_WEB_HOST}/")
+    );
+    assert_eq!(
+        build_aistudio_surface_url("qwen", "", None),
+        format!("https://{QWEN_WEB_HOST}/")
+    );
+
+    let mgr = AiStudioManager::default();
+    let (_sid1, _rx1) = mgr.register_extension_stream("cli-auto-test", "Chrome", "3.58.3");
+    assert!(mgr.has_live_extension_for_family("auto"));
+
+    // Disconnecting with "auto" must actually disconnect all clients (previously matched nothing)
+    mgr.disconnect_browser("auto");
+    assert!(!mgr.has_live_extension_for_family("auto"));
+
+    let (_sid2, _rx2) = mgr.register_extension_stream("cli-all-test", "Brave", "3.58.3");
+    assert!(mgr.has_live_extension_for_family("brave"));
+    mgr.disconnect_browser("all");
+    assert!(!mgr.has_live_extension_for_family("brave"));
+
+    // Dropped SSE receiver must immediately report streamConnected=false (never stay stuck "Extension live")
+    let (_sid, rx) = mgr.register_extension_stream("cli-sse-drop", "Chrome", "3.58.3");
+    assert!(mgr.has_live_extension_stream(Some("cli-sse-drop")));
+    drop(rx);
+    assert!(!mgr.has_live_extension_stream(Some("cli-sse-drop")));
+}

@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.58.2';
+  const AUTOCONTINUE_VERSION = '3.58.3';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -1154,6 +1154,58 @@
       nextPollStreak: isActivePolling ? Math.min(pollStreak + 1, 6) : 0,
       reason,
     };
+  }
+
+  /**
+   * Pure watchdog preventing the vignette from staying stuck in "Live" (`generating` or `awaiting_response`)
+   * when a fallback spinner/aria-busy node leaks, a pending user turn stalls silently without streaming,
+   * or `lastActedTurnEl` never sees a follow-up assistant turn.
+   */
+  function evaluateStuckLiveWatchdog(snapshot, tracker, opts) {
+    const s = snapshot || {};
+    const t = tracker || {};
+    const o = opts || {};
+    const nowMs = Number.isFinite(Number(o.nowMs)) ? Number(o.nowMs) : Date.now();
+    const noStopStaleMs = Math.max(5000, Number(o.noStopStaleMs || 25000) || 25000);
+    const pendingUserStaleMs = Math.max(8000, Number(o.pendingUserStaleMs || 35000) || 35000);
+    const actedTurnStaleMs = Math.max(5000, Number(o.actedTurnStaleMs || 20000) || 20000);
+
+    const domSig = `${Number(s.turnCount || 0)}:${Number(s.userCount || 0)}:${Number(s.lastTurnLen || 0)}:${String(s.lastTurnHash || '')}:${s.hasStopButton ? 1 : 0}`;
+    const changed = domSig !== String(t.lastDomSig || '');
+    const sameMode = String(s.mode || '') === String(t.mode || '');
+    const sinceMs = (changed || !sameMode || !Number(t.sinceMs)) ? nowMs : Number(t.sinceMs);
+    const elapsedMs = Math.max(0, nowMs - sinceMs);
+    const nextTracker = {
+      mode: String(s.mode || ''),
+      lastDomSig: domSig,
+      sinceMs,
+    };
+
+    if (s.mode === 'generating' && !s.hasStopButton && elapsedMs >= noStopStaleMs) {
+      return {
+        action: 'clear_stale_generating',
+        reason: `stale_generating_no_stop (${Math.round(elapsedMs / 1000)}s)`,
+        elapsedMs,
+        tracker: { mode: '', lastDomSig: domSig, sinceMs: nowMs },
+      };
+    }
+    if (s.mode === 'pending_user' && !s.isGenerating && elapsedMs >= pendingUserStaleMs) {
+      return {
+        action: 'clear_stale_pending_user',
+        reason: `stale_pending_user_turn (${Math.round(elapsedMs / 1000)}s)`,
+        elapsedMs,
+        tracker: { mode: '', lastDomSig: domSig, sinceMs: nowMs },
+      };
+    }
+    if (s.mode === 'acted_turn' && !s.isGenerating && !s.pendingUserTurn && elapsedMs >= actedTurnStaleMs) {
+      return {
+        action: 'clear_stale_acted_turn',
+        reason: `stale_acted_turn (${Math.round(elapsedMs / 1000)}s)`,
+        elapsedMs,
+        tracker: { mode: '', lastDomSig: domSig, sinceMs: nowMs },
+      };
+    }
+    return { action: 'keep', reason: '', elapsedMs, tracker: nextTracker };
   }
 
   // ---- Native Usage / Quota Tracking (Gemini Web 5h/7d live + Claude.ai 90% banner) ----
@@ -5468,8 +5520,11 @@
     isGenerating(doc) {
       const root = doc || document;
       if (this.findStopButton(root)) return true;
-      const streaming = root.querySelector('[data-is-streaming="true"], .ds-loading');
-      if (streaming && !(streaming.closest && streaming.closest('#rebound-autocontinue-host')) && isVisible(streaming)) return true;
+      const streamingNodes = root.querySelectorAll('[data-is-streaming="true"], .ds-loading');
+      for (const streaming of streamingNodes) {
+        if (streaming.closest && streaming.closest('#rebound-autocontinue-host, nav, aside, [role="navigation"], [class*="sidebar" i], [class*="history" i]')) continue;
+        if (isVisible(streaming)) return true;
+      }
       return false;
     },
     findModelTurns(doc) {
@@ -5488,8 +5543,9 @@
         return direct.filter(el => !direct.some(other => other !== el && other.contains && other.contains(el)));
       }
       const fallback = [...root.querySelectorAll('.ds-message')].filter(el => {
-        if (el.closest && el.closest('#rebound-autocontinue-host')) return false;
-        return !(el.querySelector && el.querySelector('.ds-markdown, .ds-think-content, .ds-thinking-content'));
+        if (el.closest && el.closest('#rebound-autocontinue-host, [role="alert"], [role="status"]')) return false;
+        if (el.querySelector && el.querySelector('.ds-markdown, .ds-think-content, .ds-thinking-content, [role="alert"], [role="status"]')) return false;
+        return Boolean(String(el.textContent || '').trim());
       });
       return fallback.filter(el => !fallback.some(other => other !== el && other.contains && other.contains(el)));
     },
@@ -5904,8 +5960,11 @@
     isGenerating(doc) {
       const root = doc || document;
       if (this.findStopButton(root)) return true;
-      const streaming = root.querySelector('[data-is-streaming="true"], .qwen-chat-loading, .typing-indicator');
-      if (streaming && !(streaming.closest && streaming.closest('#rebound-autocontinue-host')) && isVisible(streaming)) return true;
+      const streamingNodes = root.querySelectorAll('[data-is-streaming="true"], .qwen-chat-loading, .typing-indicator');
+      for (const streaming of streamingNodes) {
+        if (streaming.closest && streaming.closest('#rebound-autocontinue-host, nav, aside, [role="navigation"], [class*="sidebar" i], [class*="history" i]')) continue;
+        if (isVisible(streaming)) return true;
+      }
       return false;
     },
     findModelTurns(doc) {
@@ -7743,10 +7802,35 @@
     let lastActedTurnEl = null;
     let lastActedTurnCount = 0;
     let lastActedTurnHash = '';
+    let liveWatchdog = { mode: '', lastDomSig: '', sinceMs: 0 };
+    let stalePendingUserSig = '';
+    let staleGeneratingSig = '';
+    function resetLiveWatchdog() {
+      liveWatchdog = { mode: '', lastDomSig: '', sinceMs: 0 };
+    }
+    function buildLiveDomProbe() {
+      const turnsNow = adapter.findModelTurns(document);
+      const usersNow = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document) : [];
+      const lastModel = turnsNow.length ? turnsNow[turnsNow.length - 1] : null;
+      const lastRaw = lastModel ? String(lastModel.textContent || '') : '';
+      const lastUser = usersNow.length ? usersNow[usersNow.length - 1] : null;
+      const lastUserRaw = lastUser ? String(lastUser.textContent || '').trim() : '';
+      return {
+        turnCount: turnsNow.length,
+        userCount: usersNow.length,
+        lastTurnLen: lastRaw.length,
+        lastTurnHash: lastRaw ? fnv1aHex(lastRaw.slice(-400)) : '',
+        userSig: `${usersNow.length}:${lastUserRaw ? fnv1aHex(lastUserRaw.slice(-240)) : ''}`,
+        hasStopButton: Boolean(typeof adapter.findStopButton === 'function' && adapter.findStopButton(document)),
+      };
+    }
     function markTurnActed(turnEl, turnCount, cleanText) {
       lastActedTurnEl = turnEl || null;
       lastActedTurnCount = Number(turnCount || 0);
       lastActedTurnHash = cleanText ? fnv1aHex(cleanText) : '';
+      resetLiveWatchdog();
+      stalePendingUserSig = '';
+      staleGeneratingSig = '';
     }
     function clearActedTurn() {
       lastActedTurnEl = null;
@@ -7797,6 +7881,9 @@
     function clearTimers() {
       pendingSettleDueAt = 0;
       pendingAllowDueAt = 0;
+      resetLiveWatchdog();
+      stalePendingUserSig = '';
+      staleGeneratingSig = '';
       clearDelayState();
       if (settleTimer) {
         clearTimeout(settleTimer);
@@ -8365,8 +8452,39 @@
         }
       }
 
-      const generating = adapter.isGenerating(document);
+      const rawGenerating = adapter.isGenerating(document);
+      let generating = rawGenerating;
+      const liveProbe = buildLiveDomProbe();
+      if (staleGeneratingSig && (liveProbe.hasStopButton || `${liveProbe.turnCount}:${liveProbe.lastTurnLen}:${liveProbe.lastTurnHash}` !== staleGeneratingSig)) {
+        staleGeneratingSig = '';
+      }
       if (generating) {
+        const curGenSig = `${liveProbe.turnCount}:${liveProbe.lastTurnLen}:${liveProbe.lastTurnHash}`;
+        if (!liveProbe.hasStopButton && staleGeneratingSig && staleGeneratingSig === curGenSig) {
+          generating = false;
+        } else {
+          const wdGen = evaluateStuckLiveWatchdog(
+            {
+              mode: 'generating',
+              isGenerating: true,
+              hasStopButton: liveProbe.hasStopButton,
+              turnCount: liveProbe.turnCount,
+              userCount: liveProbe.userCount,
+              lastTurnLen: liveProbe.lastTurnLen,
+              lastTurnHash: liveProbe.lastTurnHash,
+            },
+            liveWatchdog
+          );
+          liveWatchdog = wdGen.tracker;
+          if (wdGen.action === 'clear_stale_generating') {
+            staleGeneratingSig = curGenSig;
+            generating = false;
+            addLog('info', `Unstuck from Live: ${wdGen.reason}`, true);
+          }
+        }
+      }
+      if (generating) {
+        stalePendingUserSig = '';
         if (state.safePending) clearSafePending({ markSeen: state.safePending.buttonKind !== 'allow' });
         // Keep lastActedTurnEl intact across brief isGenerating() flickers until a genuinely new model turn mounts
         // (prevents false Auto-stopped: identical_response when streaming pauses/flickers before the new turn appears).
@@ -8407,7 +8525,44 @@
 
       const hasActiveRateLimitNow = Boolean(typeof adapter.detectRateLimit === 'function' && adapter.detectRateLimit(document));
       const hasActiveErrNow = Boolean(typeof adapter.detectErrorText === 'function' && adapter.detectErrorText(document));
-      if (!hasActiveRateLimitNow && !hasActiveErrNow && !waitedThrottleKey && typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document)) {
+      if (stalePendingUserSig && liveProbe.userSig !== stalePendingUserSig) {
+        stalePendingUserSig = '';
+      }
+      const rawPendingUser = Boolean(
+        !hasActiveRateLimitNow &&
+        !hasActiveErrNow &&
+        !waitedThrottleKey &&
+        typeof adapter.hasPendingUnansweredUserTurn === 'function' &&
+        adapter.hasPendingUnansweredUserTurn(document)
+      );
+      let pendingUserActive = rawPendingUser && !(stalePendingUserSig && stalePendingUserSig === liveProbe.userSig);
+      if (pendingUserActive) {
+        const wdPending = evaluateStuckLiveWatchdog(
+          {
+            mode: 'pending_user',
+            isGenerating: false,
+            hasStopButton: false,
+            turnCount: liveProbe.turnCount,
+            userCount: liveProbe.userCount,
+            lastTurnLen: liveProbe.lastTurnLen,
+            lastTurnHash: liveProbe.lastTurnHash,
+          },
+          liveWatchdog
+        );
+        liveWatchdog = wdPending.tracker;
+        if (wdPending.action === 'clear_stale_pending_user') {
+          stalePendingUserSig = liveProbe.userSig;
+          pendingUserActive = false;
+          clearActedTurn();
+          addLog('info', `Unstuck from Live: ${wdPending.reason}`, true);
+          if (state.status === 'awaiting_response' || state.status === 'generating') {
+            state.status = 'watching';
+            state.statusReason = 'No response started — watching';
+            render();
+          }
+        }
+      }
+      if (pendingUserActive) {
         if (state.safePending) clearSafePending({ markSeen: state.safePending.buttonKind !== 'allow' });
         pendingSettleDueAt = 0;
         state.idleDraftSince = 0;
@@ -8627,6 +8782,7 @@
         const cleanForActed = lastTurn === lastActedTurnEl ? adapter.extractTurnText(lastTurn) : '';
         if (!isSameActedTurn(lastTurn, turns.length, cleanForActed)) {
           clearActedTurn();
+          resetLiveWatchdog();
         } else if (
           !continueBtn &&
           !confirmBtn &&
@@ -8637,16 +8793,42 @@
           !hasArmedDraft &&
           !hasQueuedAttach
         ) {
-          if (cleanForActed) seenTurnKeys.add(makeTurnKey(lastTurn, lastIdx, cleanForActed));
-          lastProcessedEl = lastTurn;
-          lastProcessedRaw = rawText;
-          if (state.status === 'generating' || state.status === 'waiting') {
-            state.status = 'awaiting_response';
-            state.statusReason = 'Waiting for model response...';
-            render();
+          const wdActed = evaluateStuckLiveWatchdog(
+            {
+              mode: 'acted_turn',
+              isGenerating: false,
+              pendingUserTurn: false,
+              hasStopButton: false,
+              turnCount: liveProbe.turnCount,
+              userCount: liveProbe.userCount,
+              lastTurnLen: liveProbe.lastTurnLen,
+              lastTurnHash: liveProbe.lastTurnHash,
+            },
+            liveWatchdog
+          );
+          liveWatchdog = wdActed.tracker;
+          if (wdActed.action === 'clear_stale_acted_turn') {
+            clearActedTurn();
+            addLog('info', `Unstuck from Live: ${wdActed.reason}`, true);
+            if (state.status === 'awaiting_response' || state.status === 'generating' || state.status === 'waiting') {
+              state.status = 'watching';
+              state.statusReason = 'Watching for turn end';
+              render();
+            }
+          } else {
+            if (cleanForActed) seenTurnKeys.add(makeTurnKey(lastTurn, lastIdx, cleanForActed));
+            lastProcessedEl = lastTurn;
+            lastProcessedRaw = rawText;
+            if (state.status === 'generating' || state.status === 'waiting') {
+              state.status = 'awaiting_response';
+              state.statusReason = 'Waiting for model response...';
+              render();
+            }
+            return;
           }
-          return;
         }
+      } else if (liveWatchdog.mode) {
+        resetLiveWatchdog();
       }
 
       // O(1) idle skip when nothing changed and no continue/confirm/retry control, rate limit, busy MCP job, queued attachment, or armed draft is pending
@@ -8913,11 +9095,15 @@
         return;
       }
       if (adapter.isGenerating(document)) {
-        pendingSettleSig = '';
-        state.status = 'generating';
-        state.statusReason = 'Model responding...';
-        render();
-        return;
+        const probeAct = buildLiveDomProbe();
+        const genSigAct = `${probeAct.turnCount}:${probeAct.lastTurnLen}:${probeAct.lastTurnHash}`;
+        if (probeAct.hasStopButton || !staleGeneratingSig || staleGeneratingSig !== genSigAct) {
+          pendingSettleSig = '';
+          state.status = 'generating';
+          state.statusReason = 'Model responding...';
+          render();
+          return;
+        }
       }
 
       const turns = adapter.findModelTurns(document);
@@ -12606,6 +12792,7 @@
     parseRateLimitBanner,
     parseFrequencyThrottle,
     computeToolBridgePacingSec,
+    evaluateStuckLiveWatchdog,
     SUPPORTED_QUOTA_PLATFORMS,
     PROMPT_PRESET_STORAGE_KEY,
     normalizePromptPreset,

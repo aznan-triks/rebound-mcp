@@ -238,44 +238,71 @@ pub(super) async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, 
         .unwrap_or("127.0.0.1")
         .to_string();
     let running_ports: std::collections::HashSet<u16> =
-        state.list_instances().into_iter().map(|r| r.port).collect();
-    let perm_projects: Vec<Value> = load_permanent_instances()
+        live_instances.iter().map(|r| r.port).collect();
+    let mut seen_proj_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    let mut perm_projects: Vec<Value> = load_permanent_instances()
         .into_iter()
         .map(|p| {
+            seen_proj_ports.insert(p.port);
             let name = Path::new(&p.folder)
                 .file_name()
                 .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
                 .unwrap_or(&p.slug)
                 .to_string();
             json!({
                 "slug": p.slug,
                 "name": name,
+                "folder": p.folder,
                 "port": p.port,
                 "active": running_ports.contains(&p.port),
             })
         })
         .collect();
-    let claude_json = if mcp_url.is_empty() {
+    for rec in &live_instances {
+        if seen_proj_ports.insert(rec.port) {
+            let name = Path::new(&rec.project)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("project")
+                .to_string();
+            let slug = slugify_folder(&rec.project);
+            perm_projects.push(json!({
+                "slug": slug,
+                "name": name,
+                "folder": rec.project,
+                "port": rec.port,
+                "active": true,
+            }));
+        }
+    }
+    let desktop_url = if !mcp_url.is_empty() {
+        mcp_url.as_str()
+    } else {
+        local_mcp_url.as_str()
+    };
+    let claude_json = if desktop_url.is_empty() {
         String::new()
     } else {
         serde_json::to_string_pretty(&json!({
             "mcpServers": {
                 "rebound-mcp": {
                     "type": "http",
-                    "url": mcp_url
+                    "url": desktop_url
                 }
             }
         }))
         .unwrap_or_default()
     };
-    let vscode_json = if mcp_url.is_empty() {
+    let vscode_json = if desktop_url.is_empty() {
         String::new()
     } else {
         serde_json::to_string_pretty(&json!({
             "servers": {
                 "rebound-mcp": {
                     "type": "http",
-                    "url": mcp_url
+                    "url": desktop_url
                 }
             }
         }))

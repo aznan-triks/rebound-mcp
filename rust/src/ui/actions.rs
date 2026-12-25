@@ -592,6 +592,30 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
         }
         "sauver-embed-config" => {
             let mut cfg = load_config();
+            let prev_cfg_port = cfg
+                .get("ui")
+                .and_then(|u| u.get("port"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let prev_cfg_host = cfg
+                .get("ui")
+                .and_then(|u| u.get("host"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(state.bind_host.as_str())
+                .to_string();
+            if let Some(raw_port) = b.get("port") {
+                let valid = raw_port
+                    .as_u64()
+                    .map(|p| p == 0 || (1024..=65535).contains(&p))
+                    .unwrap_or(false);
+                if !valid {
+                    return Json(json!({
+                        "ok": false,
+                        "message": state.t("srv.err.embed_invalid_port", &[])
+                    }))
+                    .into_response();
+                }
+            }
             let ui_obj = cfg.entry("ui").or_insert_with(|| json!({}));
             let mut restart_required = false;
             if let Some(m) = ui_obj.as_object_mut() {
@@ -608,17 +632,17 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
                     m.insert("allowedHosts".into(), Value::Array(list));
                 }
                 if let Some(port_val) = b.get("port").and_then(|v| v.as_u64()) {
-                    if port_val == 0 || (1024..=65535).contains(&port_val) {
-                        if port_val as u16 != state.port {
-                            restart_required = true;
-                        }
-                        m.insert("port".into(), json!(port_val));
+                    if port_val != prev_cfg_port
+                        && !(port_val > 0 && port_val as u16 == state.port)
+                    {
+                        restart_required = true;
                     }
+                    m.insert("port".into(), json!(port_val));
                 }
                 if let Some(host_val) = b.get("host").and_then(|v| v.as_str()) {
                     let clean_h = host_val.trim();
                     if !clean_h.is_empty() && !clean_h.contains('\r') && !clean_h.contains('\n') {
-                        if clean_h != state.bind_host {
+                        if clean_h != prev_cfg_host && clean_h != state.bind_host {
                             restart_required = true;
                         }
                         m.insert("host".into(), json!(clean_h));
@@ -1673,7 +1697,16 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             Json(json!({ "ok": true, "status": state.aistudio.status_json().await })).into_response()
         }
         "aistudio-disconnect" => {
-            if let Some(target) = b.get("browser").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all")) {
+            if let Some(target) = b
+                .get("browser")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.eq_ignore_ascii_case("all")
+                        && !s.eq_ignore_ascii_case("auto")
+                })
+            {
                 state.aistudio.disconnect_browser(target);
             } else {
                 state.aistudio.disconnect_and_clear_persistent();
@@ -1704,6 +1737,7 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             } else {
                 crate::aistudio::sync_unpacked_extension_dir()
             };
+            crate::aistudio::sync_extension_bridge_config(state.port, &state.ext_token, &state.repo_root);
             open_folder_in_explorer(&ext_dir);
             Json(json!({ "ok": true, "dir": ext_dir.to_string_lossy() })).into_response()
         }

@@ -1280,6 +1280,80 @@ function killProc(p) {
       JSON.stringify(maxTurnsRes)
     );
 
+    // 5c. Integrations fixes: updated web AI clients (Mistral Vibe, grok.com/connectors, DeepSeek/Qwen),
+    // widget attribute escaping + ReboundEmbed.setWidget() mode switch, and server config validation
+    const intFixesRes = await cdp.evalJson(`(async () => {
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      const catBtns = [...document.querySelectorAll('#integrer-blocs .integrer-cat-btn')];
+      catBtns[0]?.click();
+      await wait(160);
+      const webCards = [...document.querySelectorAll('#integrer-blocs .integrer-web-card')];
+      const webLabels = webCards.map(c => c.querySelector('strong')?.textContent || '');
+      const grokHref = webCards.find(c => /grok/i.test(c.textContent || ''))?.querySelector('a')?.href || '';
+
+      // Switch to Widgets tab (index 2), test HTML attribute escaping in <rebound-widget>
+      catBtns[2]?.click();
+      await wait(180);
+      const advDet = document.querySelector('#integrer-blocs details.integrer-details');
+      if (advDet) advDet.open = true;
+      const grpInp = document.querySelector('#integrer-blocs .integrer-controls input[type="text"]');
+      let escapedAttrOk = false;
+      if (grpInp) {
+        grpInp.value = 'dev" x="1';
+        grpInp.dispatchEvent(new Event('input', { bubbles: true }));
+        await wait(80);
+        const codeTxt = document.querySelector('#integrer-blocs pre.integrer-pre')?.textContent || '';
+        escapedAttrOk = codeTxt.includes('group="dev&quot; x=&quot;1"');
+        grpInp.value = '';
+        grpInp.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+
+      // Test embed.js ReboundEmbed.mount().setWidget() switching between modules and single widget
+      let embedSwitchOk = false;
+      try {
+        await new Promise((resolve, reject) => {
+          if (window.ReboundEmbed) return resolve();
+          const s = document.createElement('script');
+          s.src = '/embed.js';
+          s.onload = resolve;
+          s.onerror = reject;
+          document.head.appendChild(s);
+        });
+        const slot = document.createElement('div');
+        slot.style.display = 'none';
+        document.body.appendChild(slot);
+        const ctrl = window.ReboundEmbed.mount(slot, { modules: 'kpis,activity', token: 'tok' });
+        ctrl.setWidget({ widget: 'terminal' });
+        const afterSingle = ctrl.url;
+        ctrl.setWidget({ modules: 'tree,editor' });
+        const afterCompose = ctrl.url;
+        ctrl.destroy();
+        slot.remove();
+        embedSwitchOk =
+          afterSingle.includes('widget=terminal') && !afterSingle.includes('modules=') &&
+          afterCompose.includes('modules=tree%2Ceditor') && !afterCompose.includes('widget=');
+      } catch {}
+
+      return {
+        hasMistralVibe: webLabels.includes('Mistral Vibe'),
+        hasDeepSeek: webLabels.includes('DeepSeek'),
+        hasQwen: webLabels.includes('Qwen'),
+        grokConnectorsOk: grokHref.includes('grok.com/connectors'),
+        escapedAttrOk,
+        embedSwitchOk,
+      };
+    })()`);
+    ok(
+      '5c. Integrations fixes: updated web AI clients, escaped widget attrs & ReboundEmbed.setWidget() switching',
+      intFixesRes.hasMistralVibe &&
+        intFixesRes.hasDeepSeek &&
+        intFixesRes.hasQwen &&
+        intFixesRes.grokConnectorsOk &&
+        intFixesRes.escapedAttrOk &&
+        intFixesRes.embedSwitchOk,
+      JSON.stringify(intFixesRes)
+    );
+
     // 6. Settings tab, Projects tab, Command Palette
     await cdp.evalJson(`(() => { document.querySelector('[data-onglet="reglages"]')?.click(); return true; })()`);
     const settingsRes = await waitFor(async () => {
@@ -1446,9 +1520,14 @@ function killProc(p) {
       document.querySelector('[data-onglet="reglages"]')?.click();
       await new Promise(r => setTimeout(r, 80));
       document.querySelector('[data-onglet="studio"]')?.click();
-      await new Promise(r => setTimeout(r, 500));
-      const panel = document.querySelector('.panneau:not([hidden])');
-      return { reduced: document.body.classList.contains('animations-reduites'), opacity: panel ? Number(getComputedStyle(panel).opacity) : 0 };
+      let opacity = 0;
+      for (let i = 0; i < 24; i++) {
+        await new Promise(r => setTimeout(r, 50));
+        const panel = document.querySelector('.panneau:not([hidden])');
+        opacity = panel ? Number(getComputedStyle(panel).opacity) : 0;
+        if (opacity >= 0.99) break;
+      }
+      return { reduced: document.body.classList.contains('animations-reduites'), opacity };
     })()`;
     await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
     const motionOff = await cdp.evalJson(motionState);

@@ -882,7 +882,10 @@ fn build_aistudio_surface_url(surface: &str, account_prefix: &str, model: Option
         "history" | "library" => format!("https://{AISTUDIO_HOST}{acct}/library"),
         "gallery" => format!("https://{AISTUDIO_HOST}{acct}/gallery"),
         "dashboard" | "usage" => format!("https://{AISTUDIO_HOST}{acct}/usage"),
-        "gemini" => format!("https://{GEMINI_WEB_HOST}{acct}/app"),
+        "gemini" | "gemini_web" => format!("https://{GEMINI_WEB_HOST}{acct}/app"),
+        "claude" | "claude_web" => format!("https://{CLAUDE_WEB_HOST}/new"),
+        "deepseek" | "deepseek_web" => format!("https://{DEEPSEEK_WEB_HOST}/"),
+        "qwen" | "qwen_web" => format!("https://{QWEN_WEB_HOST}/"),
         "compare" => match model_q {
             Some(mq) => format!("https://{AISTUDIO_HOST}{acct}/prompts/new_chat?compare=true&{mq}"),
             None => format!("https://{AISTUDIO_HOST}{acct}/prompts/new_chat?compare=true"),
@@ -3395,6 +3398,16 @@ struct ExtensionClientState {
     push_tx: Option<mpsc::UnboundedSender<Value>>,
 }
 
+impl ExtensionClientState {
+    fn has_live_stream(&self) -> bool {
+        self.push_tx.as_ref().is_some_and(|tx| !tx.is_closed())
+    }
+
+    fn is_alive(&self, now: Instant) -> bool {
+        self.has_live_stream() || now.duration_since(self.last_seen) < EXT_CLIENT_TTL
+    }
+}
+
 #[derive(Clone)]
 pub struct AiStudioManager {
     status: Arc<Mutex<AiStudioStatus>>,
@@ -3564,17 +3577,17 @@ impl AiStudioManager {
         if let Some(t) = raw {
             let bare = t.strip_prefix("ext:").unwrap_or(t);
             let fam = normalize_browser_family(bare);
-            if map.get(bare).is_some_and(|c| c.push_tx.is_some()) {
+            if map.get(bare).is_some_and(ExtensionClientState::has_live_stream) {
                 return true;
             }
             if !fam.is_empty()
                 && fam != "auto"
-                && map.values().any(|c| c.family == fam && c.push_tx.is_some())
+                && map.values().any(|c| c.family == fam && c.has_live_stream())
             {
                 return true;
             }
         }
-        map.values().any(|c| c.push_tx.is_some())
+        map.values().any(ExtensionClientState::has_live_stream)
     }
 
     pub fn has_live_extension_for_family(&self, family: &str) -> bool {
@@ -3582,7 +3595,7 @@ impl AiStudioManager {
         let now = Instant::now();
         let map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
         map.values().any(|c| {
-            (c.push_tx.is_some() || now.duration_since(c.last_seen) < EXT_CLIENT_TTL)
+            c.is_alive(now)
                 && (fam.is_empty() || fam == "auto" || c.family == fam)
         })
     }
@@ -3590,7 +3603,7 @@ impl AiStudioManager {
     pub fn list_extension_clients(&self) -> Vec<Value> {
         let now = Instant::now();
         let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, c| c.push_tx.is_some() || now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
+        map.retain(|_, c| c.is_alive(now));
         let mut keys: Vec<String> = map.keys().cloned().collect();
         keys.sort();
         keys.into_iter()
@@ -3601,7 +3614,7 @@ impl AiStudioManager {
                     "browser": c.browser,
                     "family": c.family,
                     "version": c.version,
-                    "streamConnected": c.push_tx.is_some(),
+                    "streamConnected": c.has_live_stream(),
                     "tabs": c.tabs.len(),
                 }))
             })
@@ -3689,21 +3702,21 @@ impl AiStudioManager {
                 if let Some((k, _)) = map
                     .iter()
                     .filter(|(_, c)| c.family == fam)
-                    .max_by_key(|(_, c)| (c.push_tx.is_some(), c.last_seen))
+                    .max_by_key(|(_, c)| (c.has_live_stream(), c.last_seen))
                 {
                     return Some(k.clone());
                 }
             }
         }
         map.iter()
-            .max_by_key(|(_, c)| (c.push_tx.is_some(), c.last_seen))
+            .max_by_key(|(_, c)| (c.has_live_stream(), c.last_seen))
             .map(|(k, _)| k.clone())
     }
 
     pub fn enqueue_extension_command(&self, preferred_browser: Option<&str>, cmd: Value) -> bool {
         let now = Instant::now();
         let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, c| c.push_tx.is_some() || now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
+        map.retain(|_, c| c.is_alive(now));
         let Some(k) = Self::pick_extension_client_key(&map, preferred_browser) else {
             return false;
         };
@@ -3743,7 +3756,7 @@ impl AiStudioManager {
         let sent_live = {
             let now = Instant::now();
             let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, c| c.push_tx.is_some() || now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
+            map.retain(|_, c| c.is_alive(now));
             let picked = Self::pick_extension_client_key(&map, target);
             match picked.and_then(|k| map.get_mut(&k)) {
                 Some(c) => {
@@ -3888,7 +3901,7 @@ impl AiStudioManager {
         let commands: Vec<Value> = {
             let now = Instant::now();
             let mut map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, c| c.push_tx.is_some() || now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
+            map.retain(|_, c| c.is_alive(now));
             let entry = map
                 .entry(client_id.clone())
                 .or_insert_with(|| ExtensionClientState {
@@ -4402,7 +4415,7 @@ impl AiStudioManager {
         {
             let now = Instant::now();
             let mut ext_map = self.ext_clients.lock().unwrap_or_else(|e| e.into_inner());
-            ext_map.retain(|_, c| c.push_tx.is_some() || now.duration_since(c.last_seen) < EXT_CLIENT_TTL);
+            ext_map.retain(|_, c| c.is_alive(now));
             let mut ext_keys: Vec<String> = ext_map.keys().cloned().collect();
             ext_keys.sort();
             let mut seen_urls: HashSet<String> = combined_tabs.iter().map(|t| t.url.clone()).collect();
@@ -4448,7 +4461,7 @@ impl AiStudioManager {
                         "browser": c.browser,
                         "family": c.family,
                         "version": c.version,
-                        "streamConnected": c.push_tx.is_some(),
+                        "streamConnected": c.has_live_stream(),
                         "tabs": c.tabs.len(),
                     }));
                 }
@@ -4914,7 +4927,8 @@ impl AiStudioManager {
 
     pub fn disconnect_browser(&self, target: &str) {
         let wanted = target.trim().to_ascii_lowercase();
-        if wanted.is_empty() {
+        if wanted.is_empty() || wanted == "all" || wanted == "auto" {
+            self.disconnect_and_clear_persistent();
             return;
         }
         let wanted_fam = normalize_browser_family(&wanted);

@@ -14167,6 +14167,7 @@ function appliquerModeEmbedModulaire() {
     ouvrirOnglet('studio', false);
     document.body.classList.add('widget-single', `widget-${URL_WIDGET}`);
     if (URL_WIDGET === 'calls') {
+      voirFil = true;
       ongletInspecteur = 'activite';
       window.setActiviteVue?.('appels', false);
       majDispositionStudio();
@@ -14180,9 +14181,11 @@ function appliquerModeEmbedModulaire() {
     if (URL_WIDGET !== 'studio') {
       document.body.classList.add('widget-single', `widget-${URL_WIDGET}`);
     }
-    if (URL_WIDGET === 'preview') ongletInspecteur = 'apercu';
-    else if (URL_WIDGET === 'activity') ongletInspecteur = 'activite';
-    else if (URL_WIDGET === 'changes') ongletInspecteur = 'changements';
+    if (URL_WIDGET === 'tree') voirArbre = true;
+    else if (URL_WIDGET === 'terminal') voirTerminal = true;
+    else if (URL_WIDGET === 'preview') { voirFil = true; ongletInspecteur = 'apercu'; }
+    else if (URL_WIDGET === 'activity') { voirFil = true; ongletInspecteur = 'activite'; }
+    else if (URL_WIDGET === 'changes') { voirFil = true; ongletInspecteur = 'changements'; }
     else if (URL_WIDGET === 'multi') {
       vueMultiPref = true;
       if (['grid', 'cols', 'rows'].includes(URL_LAYOUT)) vueMultiLayout = URL_LAYOUT;
