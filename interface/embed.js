@@ -141,30 +141,43 @@
     };
     registry.add(entry);
 
-    return {
+    let curOpts = { ...opts };
+    const ctrl = {
       iframe,
       url,
       setProject(projectOrPort) {
         const msg = typeof projectOrPort === 'number'
           ? { type: 'rebound:set-project', port: projectOrPort }
           : { type: 'rebound:set-project', project: String(projectOrPort || '') };
-        postToFrame(iframe, origin, msg);
+        postToFrame(iframe, entry.origin, msg);
       },
       openFile(filePath) {
-        postToFrame(iframe, origin, { type: 'rebound:open-file', path: String(filePath || '') });
+        postToFrame(iframe, entry.origin, { type: 'rebound:open-file', path: String(filePath || '') });
       },
       setTheme(theme) {
-        postToFrame(iframe, origin, { type: 'rebound:set-theme', theme: String(theme || '') });
+        postToFrame(iframe, entry.origin, { type: 'rebound:set-theme', theme: String(theme || '') });
       },
       setLang(lang) {
-        postToFrame(iframe, origin, { type: 'rebound:set-lang', lang: String(lang || '') });
+        postToFrame(iframe, entry.origin, { type: 'rebound:set-lang', lang: String(lang || '') });
       },
       setPanes(panes) {
-        postToFrame(iframe, origin, { type: 'rebound:set-panes', panes });
+        postToFrame(iframe, entry.origin, { type: 'rebound:set-panes', panes });
       },
-      setWidget(nextOpts) {
-        const merged = { ...opts, ...nextOpts };
-        const nextUrl = buildUrl(merged);
+      setWidget(nextOpts = {}) {
+        const patch = nextOpts && typeof nextOpts === 'object' ? { ...nextOpts } : {};
+        if (patch.widget && !patch.modules) patch.modules = '';
+        else if (patch.modules && !patch.widget) patch.widget = '';
+        curOpts = { ...curOpts, ...patch };
+        const nextUrl = buildUrl(curOpts);
+        try { entry.origin = new URL(nextUrl, location.href).origin; } catch {}
+        if (patch.group !== undefined) entry.group = patch.group ? String(patch.group).trim() : '';
+        if (patch.autoResize !== undefined) entry.autoResize = Boolean(patch.autoResize);
+        if (patch.minHeight !== undefined) entry.minHeight = Number(patch.minHeight || 0);
+        if (patch.maxHeight !== undefined) entry.maxHeight = Number(patch.maxHeight || 0);
+        if (patch.width !== undefined) iframe.style.width = patch.width || '100%';
+        if (patch.height !== undefined) iframe.style.height = patch.height || (curOpts.widget === 'live-strip' ? '56px' : '420px');
+        if (patch.bg !== undefined) iframe.style.background = curOpts.bg === 'transparent' ? 'transparent' : '';
+        ctrl.url = nextUrl;
         iframe.src = nextUrl;
       },
       destroy() {
@@ -172,6 +185,7 @@
         iframe.remove();
       },
     };
+    return ctrl;
   }
 
   async function fetchSummary(baseUrl, token, project) {

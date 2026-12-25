@@ -8845,6 +8845,18 @@ body.geo-portrait .map-lbl { display: none; }
   background: color-mix(in srgb, #38bdf8 18%, var(--carte-fond));
   border-color: color-mix(in srgb, #38bdf8 48%, var(--carte-bord));
 }
+.aistudio-win-prof.claude {
+  background: color-mix(in srgb, #d97757 18%, var(--carte-fond));
+  border-color: color-mix(in srgb, #d97757 48%, var(--carte-bord));
+}
+.aistudio-win-prof.deepseek {
+  background: color-mix(in srgb, #6366f1 18%, var(--carte-fond));
+  border-color: color-mix(in srgb, #6366f1 48%, var(--carte-bord));
+}
+.aistudio-win-prof.qwen {
+  background: color-mix(in srgb, #a855f7 18%, var(--carte-fond));
+  border-color: color-mix(in srgb, #a855f7 48%, var(--carte-bord));
+}
 .aistudio-power-box {
   margin-top: 8px;
   padding: 9px 10px;

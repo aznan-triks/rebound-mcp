@@ -446,14 +446,18 @@ pub(super) fn handle_ui_events(
 
 pub(super) fn handle_ui_embed_catalog(state: &UiState, scope: AuthScope) -> Response {
     let ro_tok = configured_read_only_token();
+    let live_instances = state.list_instances();
     let running_ports: std::collections::HashSet<u16> =
-        state.list_instances().into_iter().map(|r| r.port).collect();
-    let projects: Vec<Value> = load_permanent_instances()
+        live_instances.iter().map(|r| r.port).collect();
+    let mut seen_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    let mut projects: Vec<Value> = load_permanent_instances()
         .into_iter()
         .map(|p| {
+            seen_ports.insert(p.port);
             let name = Path::new(&p.folder)
                 .file_name()
                 .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
                 .unwrap_or(&p.slug)
                 .to_string();
             json!({
@@ -464,6 +468,22 @@ pub(super) fn handle_ui_embed_catalog(state: &UiState, scope: AuthScope) -> Resp
             })
         })
         .collect();
+    for rec in &live_instances {
+        if seen_ports.insert(rec.port) {
+            let name = Path::new(&rec.project)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("project")
+                .to_string();
+            projects.push(json!({
+                "slug": slugify_folder(&rec.project),
+                "name": name,
+                "port": rec.port,
+                "active": true,
+            }));
+        }
+    }
     let ui_base = format!("http://{}:{}", state.bind_host, state.port);
     Json(json!({
         "ok": true,

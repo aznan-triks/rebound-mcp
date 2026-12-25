@@ -893,6 +893,19 @@ pub(crate) fn is_interactive_browser_mcp_server(name: &str, cfg: &ExternalMcpSer
         || combined.contains("browsermcp")
 }
 
+fn is_http_session_expired_error(err: &anyhow::Error) -> bool {
+    let low = err.to_string().to_ascii_lowercase();
+    low.contains("http 404")
+        || low.contains("http 410")
+        || (low.contains("session")
+            && (low.contains("not found")
+                || low.contains("expired")
+                || low.contains("invalid")
+                || low.contains("unknown")
+                || low.contains("missing")
+                || low.contains("closed")))
+}
+
 impl ExternalMcpHub {
     async fn call_upstream(
         &self,
@@ -923,32 +936,51 @@ impl ExternalMcpHub {
                 st.session_id = None;
                 st.initialized = false;
             }
-            if !st.initialized {
-                let _ = http_rpc(
-                    &self.http,
-                    cfg,
-                    &mut st,
-                    "initialize",
-                    json!({
-                        "protocolVersion": PROTOCOL_VERSION,
-                        "capabilities": {},
-                        "clientInfo": { "name": "rebound-mcp-hub", "version": APP_VERSION }
-                    }),
-                    timeout,
-                )
-                .await?;
-                http_notify(
-                    &self.http,
-                    cfg,
-                    &st,
-                    "notifications/initialized",
-                    json!({}),
-                    timeout,
-                )
-                .await;
-                st.initialized = true;
+            let can_retry_after_reinit = matches!(
+                method,
+                "tools/list" | "resources/list" | "prompts/list" | "ping"
+            );
+            for attempt in 0..2 {
+                let was_initialized = st.initialized;
+                if !st.initialized {
+                    let _ = http_rpc(
+                        &self.http,
+                        cfg,
+                        &mut st,
+                        "initialize",
+                        json!({
+                            "protocolVersion": PROTOCOL_VERSION,
+                            "capabilities": {},
+                            "clientInfo": { "name": "rebound-mcp-hub", "version": APP_VERSION }
+                        }),
+                        timeout,
+                    )
+                    .await?;
+                    http_notify(
+                        &self.http,
+                        cfg,
+                        &st,
+                        "notifications/initialized",
+                        json!({}),
+                        timeout,
+                    )
+                    .await;
+                    st.initialized = true;
+                }
+                match http_rpc(&self.http, cfg, &mut st, method, params.clone(), timeout).await {
+                    Ok(v) => return Ok(v),
+                    Err(e) if was_initialized && is_http_session_expired_error(&e) => {
+                        st.initialized = false;
+                        st.session_id = None;
+                        if attempt == 0 && can_retry_after_reinit {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            return http_rpc(&self.http, cfg, &mut st, method, params, timeout).await;
+            unreachable!("HTTP upstream loop always returns on attempt 0 or 1");
         }
 
         if cfg.command.trim().is_empty() {
@@ -3035,5 +3067,155 @@ other_section:
             "http://localhost:8931/mcp",
         );
         assert!(is_interactive_browser_mcp_server("playwright", &hybrid_ext_http));
+    }
+
+    #[tokio::test]
+    async fn http_upstream_recovers_expired_session_on_readonly_list_without_replaying_tool_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(is_http_session_expired_error(&anyhow::anyhow!("External MCP HTTP 404 Not Found: session expired")));
+        assert!(is_http_session_expired_error(&anyhow::anyhow!("Session not found")));
+        assert!(!is_http_session_expired_error(&anyhow::anyhow!("External MCP HTTP 500: internal error")));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let list_count = Arc::new(AtomicUsize::new(0));
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let ic = Arc::clone(&init_count);
+        let lc = Arc::clone(&list_count);
+        let cc = Arc::clone(&call_count);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let ic = Arc::clone(&ic);
+                let lc = Arc::clone(&lc);
+                let cc = Arc::clone(&cc);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let v: Value = serde_json::from_str(body_str).unwrap_or_else(|_| json!({}));
+                    let method = v["method"].as_str().unwrap_or("");
+                    let id = v["id"].clone();
+                    let sid_hdr = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("mcp-session-id:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, val)| val.trim().to_string())
+                        .unwrap_or_default();
+
+                    let (status, out_sid, resp_body) = if method == "initialize" {
+                        let k = ic.fetch_add(1, Ordering::SeqCst) + 1;
+                        (
+                            "200 OK",
+                            Some(format!("sid-{k}")),
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": PROTOCOL_VERSION } }).to_string(),
+                        )
+                    } else if method == "notifications/initialized" {
+                        ("202 Accepted", None, String::new())
+                    } else if method == "tools/list" {
+                        let k = lc.fetch_add(1, Ordering::SeqCst) + 1;
+                        if k == 1 {
+                            // First tools/list succeeds with sid-1
+                            (
+                                "200 OK",
+                                None,
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [{ "name": "ping_tool", "description": "ok", "inputSchema": { "type": "object" } }] } }).to_string(),
+                            )
+                        } else if sid_hdr == "sid-1" {
+                            // Simulate server restart invalidating sid-1
+                            ("404 Not Found", None, "Session not found".to_string())
+                        } else {
+                            (
+                                "200 OK",
+                                None,
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [{ "name": "ping_tool_v2", "description": "reconnected", "inputSchema": { "type": "object" } }] } }).to_string(),
+                            )
+                        }
+                    } else if method == "tools/call" {
+                        cc.fetch_add(1, Ordering::SeqCst);
+                        // Simulate expired session on tools/call: hub must reset state but NEVER auto-replay tools/call
+                        ("404 Not Found", None, "Session expired".to_string())
+                    } else {
+                        ("200 OK", None, json!({ "jsonrpc": "2.0", "id": id, "result": {} }).to_string())
+                    };
+
+                    let mut raw_resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        resp_body.len()
+                    );
+                    if let Some(s) = out_sid {
+                        raw_resp.push_str(&format!("Mcp-Session-Id: {s}\r\n"));
+                    }
+                    raw_resp.push_str("\r\n");
+                    raw_resp.push_str(&resp_body);
+                    let _ = sock.write_all(raw_resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = ExternalMcpServerConfig {
+            enabled: true,
+            command: String::new(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            cwd: String::new(),
+            url: format!("http://127.0.0.1:{port}/mcp"),
+            headers: HashMap::new(),
+            policy: "auto".to_string(),
+            allow_tools: Vec::new(),
+            deny_tools: Vec::new(),
+            auto_tools: Vec::new(),
+            timeout_ms: 5_000,
+        };
+        let hub = ExternalMcpHub::default();
+        let root = std::env::temp_dir();
+
+        // 1. Initial tools/list establishes sid-1
+        let r1 = hub
+            .call_upstream("demo", &cfg, &root, "tools/list", json!({}), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(r1["tools"][0]["name"], "ping_tool");
+        assert_eq!(init_count.load(Ordering::SeqCst), 1);
+
+        // 2. Next tools/list hits 404 Session not found -> auto re-initializes (sid-2) and retries once
+        let r2 = hub
+            .call_upstream("demo", &cfg, &root, "tools/list", json!({}), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(r2["tools"][0]["name"], "ping_tool_v2");
+        assert_eq!(init_count.load(Ordering::SeqCst), 2);
+
+        // 3. tools/call hitting 404 must NOT replay the tool call, only reset session for next call
+        let call_err = hub
+            .call_upstream(
+                "demo",
+                &cfg,
+                &root,
+                "tools/call",
+                json!({ "name": "side_effect", "arguments": {} }),
+                Duration::from_secs(3),
+            )
+            .await;
+        assert!(call_err.is_err());
+        assert_eq!(call_count.load(Ordering::SeqCst), 1, "tools/call must never be auto-replayed");
+
+        // 4. Subsequent tools/list re-initializes cleanly (sid-3) because tools/call reset initialized=false
+        let r3 = hub
+            .call_upstream("demo", &cfg, &root, "tools/list", json!({}), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(r3["tools"][0]["name"], "ping_tool_v2");
+        assert_eq!(init_count.load(Ordering::SeqCst), 3);
+
+        server_task.abort();
     }
 }

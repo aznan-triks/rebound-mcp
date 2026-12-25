@@ -661,3 +661,102 @@ async fn ui_recordings_library_persists_supports_range_and_actions() {
     let list_after = ui.get_json("/api/films").await;
     assert_eq!(list_after["count"], 0);
 }
+
+#[tokio::test]
+async fn ui_integrations_snippets_embed_validation_and_disconnect_auto() {
+    let proj = TempDir::new("easymcp-int-proj");
+    proj.write("readme.txt", "ok\n");
+    let srv = TestServer::start_with("int-mcp", proj, ServerOptions::default()).await;
+    let ui = TestUiServer::start(&srv.home.path);
+
+    // 1. /api/snippets includes running ad-hoc instance in projects[] with folder & populates desktop snippets locally
+    let snips = ui.get_json(&format!("/api/snippets?port={}", srv.port)).await;
+    let local_url = snips["localMcpUrl"].as_str().unwrap_or("");
+    assert!(local_url.starts_with("http://127.0.0.1:"), "expected localMcpUrl, got {snips}");
+    assert!(
+        snips["claudeDesktop"].as_str().unwrap_or("").contains(local_url),
+        "claudeDesktop snippet must include local URL when no tunnel is set"
+    );
+    assert!(
+        snips["vscode"].as_str().unwrap_or("").contains(local_url),
+        "vscode snippet must include local URL when no tunnel is set"
+    );
+    let projects = snips["projects"].as_array().expect("projects array");
+    let live_entry = projects
+        .iter()
+        .find(|p| p["port"].as_u64() == Some(srv.port as u64))
+        .expect("ad-hoc live instance must appear in /api/snippets projects");
+    assert_eq!(live_entry["active"], Value::Bool(true));
+    assert!(
+        !live_entry["folder"].as_str().unwrap_or("").is_empty(),
+        "project entry should carry folder path"
+    );
+
+    // 2. /api/embed/catalog also lists live ad-hoc instance
+    let catalog = ui.get_json("/api/embed/catalog").await;
+    assert!(
+        catalog["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["port"].as_u64() == Some(srv.port as u64) && p["active"] == Value::Bool(true)),
+        "ad-hoc live instance must appear in /api/embed/catalog"
+    );
+
+    // 3. sauver-embed-config rejects invalid ports (1..1023 or >65535) instead of silently ignoring them
+    let bad_port = ui
+        .post_json(
+            "/api/action",
+            json!({
+                "nom": "sauver-embed-config",
+                "port": 80,
+                "host": "127.0.0.1",
+                "embedOrigins": "https://dash.example.com",
+                "corsOrigins": "",
+                "allowedHosts": ""
+            }),
+        )
+        .await;
+    assert_eq!(bad_port["ok"], Value::Bool(false), "port 80 must be rejected: {bad_port}");
+
+    // Saving with port=0 (unchanged default) must succeed with restartRequired=false
+    let good_cfg = ui
+        .post_json(
+            "/api/action",
+            json!({
+                "nom": "sauver-embed-config",
+                "port": 0,
+                "host": "127.0.0.1",
+                "embedOrigins": "https://dash.example.com",
+                "corsOrigins": "https://dash.example.com",
+                "allowedHosts": "rebound.example.com"
+            }),
+        )
+        .await;
+    assert_eq!(good_cfg["ok"], Value::Bool(true));
+    assert_eq!(good_cfg["restartRequired"], Value::Bool(false));
+
+    // Changing port to a new valid fixed port reports restartRequired=true
+    let fixed_port = ui
+        .post_json(
+            "/api/action",
+            json!({
+                "nom": "sauver-embed-config",
+                "port": 9495,
+                "host": "127.0.0.1"
+            }),
+        )
+        .await;
+    assert_eq!(fixed_port["ok"], Value::Bool(true));
+    assert_eq!(fixed_port["restartRequired"], Value::Bool(true));
+
+    // 4. aistudio-disconnect with browser="auto" cleanly disconnects
+    let disc = ui
+        .post_json(
+            "/api/action",
+            json!({ "nom": "aistudio-disconnect", "browser": "auto" }),
+        )
+        .await;
+    assert_eq!(disc["ok"], Value::Bool(true));
+    assert_eq!(disc["status"]["connected"], Value::Bool(false));
+}

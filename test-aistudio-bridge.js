@@ -6420,6 +6420,80 @@ function freePort() {
           dsDetectedThrottle103,
         })
       );
+
+      // #104: v3.58.3 stuck-in-"Live" watchdog + DeepSeek/Qwen sidebar loader & alert filters
+      const wdGenStart = AC95.evaluateStuckLiveWatchdog(
+        { mode: 'generating', isGenerating: true, hasStopButton: false, turnCount: 2, userCount: 2, lastTurnLen: 120, lastTurnHash: 'abc' },
+        { mode: '', lastDomSig: '', sinceMs: 0 },
+        { nowMs: 1000, noStopStaleMs: 25000 }
+      );
+      const wdGenStillWithStop = AC95.evaluateStuckLiveWatchdog(
+        { mode: 'generating', isGenerating: true, hasStopButton: true, turnCount: 2, userCount: 2, lastTurnLen: 120, lastTurnHash: 'abc' },
+        { mode: 'generating', lastDomSig: '2:2:120:abc:1', sinceMs: 1000 },
+        { nowMs: 90000, noStopStaleMs: 25000 }
+      );
+      const wdGenUnstuck = AC95.evaluateStuckLiveWatchdog(
+        { mode: 'generating', isGenerating: true, hasStopButton: false, turnCount: 2, userCount: 2, lastTurnLen: 120, lastTurnHash: 'abc' },
+        wdGenStart.tracker,
+        { nowMs: 27000, noStopStaleMs: 25000 }
+      );
+      const wdPendingStart = AC95.evaluateStuckLiveWatchdog(
+        { mode: 'pending_user', isGenerating: false, hasStopButton: false, turnCount: 1, userCount: 2, lastTurnLen: 80, lastTurnHash: 'xyz' },
+        { mode: '', lastDomSig: '', sinceMs: 0 },
+        { nowMs: 1000, pendingUserStaleMs: 35000 }
+      );
+      const wdPendingUnstuck = AC95.evaluateStuckLiveWatchdog(
+        { mode: 'pending_user', isGenerating: false, hasStopButton: false, turnCount: 1, userCount: 2, lastTurnLen: 80, lastTurnHash: 'xyz' },
+        wdPendingStart.tracker,
+        { nowMs: 37000, pendingUserStaleMs: 35000 }
+      );
+      const wdActedStart = AC95.evaluateStuckLiveWatchdog(
+        { mode: 'acted_turn', isGenerating: false, pendingUserTurn: false, hasStopButton: false, turnCount: 3, userCount: 3, lastTurnLen: 200, lastTurnHash: 'h3' },
+        { mode: '', lastDomSig: '', sinceMs: 0 },
+        { nowMs: 1000, actedTurnStaleMs: 20000 }
+      );
+      const wdActedUnstuck = AC95.evaluateStuckLiveWatchdog(
+        { mode: 'acted_turn', isGenerating: false, pendingUserTurn: false, hasStopButton: false, turnCount: 3, userCount: 3, lastTurnLen: 200, lastTurnHash: 'h3' },
+        wdActedStart.tracker,
+        { nowMs: 22000, actedTurnStaleMs: 20000 }
+      );
+      const dsSidebarSpinner = {
+        offsetParent: {},
+        getBoundingClientRect: () => ({ width: 20, height: 20 }),
+        closest: sel => (String(sel).includes('sidebar') || String(sel).includes('nav') ? {} : null),
+      };
+      const dsSidebarDoc = {
+        querySelector: () => null,
+        querySelectorAll: sel => (String(sel).includes('ds-loading') ? [dsSidebarSpinner] : []),
+      };
+      const qwSidebarDoc = {
+        querySelector: () => null,
+        querySelectorAll: sel => (String(sel).includes('qwen-chat-loading') ? [dsSidebarSpinner] : []),
+      };
+      const dsAlertMsg = {
+        textContent: 'Notice',
+        closest: sel => (String(sel).includes('alert') ? {} : null),
+        querySelector: () => null,
+      };
+      const dsEmptyMsg = { textContent: '   ', closest: () => null, querySelector: () => null };
+      const dsFallbackDoc = {
+        querySelectorAll: sel => (String(sel) === '.ds-message' ? [dsAlertMsg, dsEmptyMsg] : []),
+      };
+      ok(
+        'v3.58.3 unstucks vignette from Live (stale generating/pending_user/acted_turn watchdog) and ignores sidebar loaders & alert nodes on DeepSeek/Qwen',
+        AC95.compareSemver(man97.version, '3.58.3') >= 0 &&
+          AC95.compareSemver(AC95.AUTOCONTINUE_VERSION, '3.58.3') >= 0 &&
+          wdGenStart.action === 'keep' &&
+          wdGenStillWithStop.action === 'keep' &&
+          wdGenUnstuck.action === 'clear_stale_generating' &&
+          wdPendingUnstuck.action === 'clear_stale_pending_user' &&
+          wdActedUnstuck.action === 'clear_stale_acted_turn' &&
+          ds98.isGenerating(dsSidebarDoc) === false &&
+          qw98.isGenerating(qwSidebarDoc) === false &&
+          ds98.findUserTurns(dsFallbackDoc).length === 0 &&
+          acSrc94.includes('evaluateStuckLiveWatchdog('),
+        JSON.stringify({ wdGenStart, wdGenStillWithStop, wdGenUnstuck, wdPendingUnstuck, wdActedUnstuck })
+      );
     }
   }
 
