@@ -2642,3 +2642,83 @@ fn integration_surfaces_and_disconnect_auto_or_all_clear_state() {
     drop(rx);
     assert!(!mgr.has_live_extension_stream(Some("cli-sse-drop")));
 }
+
+#[tokio::test]
+async fn firefox_extension_sync_and_tampermonkey_userscript_bridge_work() {
+    let tmp = std::env::temp_dir().join(format!(
+        "rebound-ff-tm-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let written = sync_unpacked_firefox_extension_to(&tmp).expect("sync Firefox extension");
+    assert!(written >= 10, "expected all extension assets synced, got {written}");
+    let ff_manifest: Value =
+        serde_json::from_str(&fs::read_to_string(tmp.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(ff_manifest["manifest_version"].as_u64(), Some(3));
+    assert_eq!(
+        ff_manifest["browser_specific_settings"]["gecko"]["id"].as_str(),
+        Some("rebound-mcp-bridge@rebound-mcp.local")
+    );
+    let bg_scripts: Vec<&str> = ff_manifest["background"]["scripts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(bg_scripts, vec!["protocol.js", "background.js"]);
+    let perms: Vec<&str> = ff_manifest["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !perms.contains(&"contentSettings"),
+        "Firefox MV3 manifest must omit Chrome-only contentSettings permission"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+
+    // Browser family normalization for Gecko & Tampermonkey clients
+    assert_eq!(normalize_browser_family("Firefox"), "firefox");
+    assert_eq!(normalize_browser_family("Firefox (Tampermonkey)"), "firefox");
+    assert_eq!(normalize_browser_family("LibreWolf (Tampermonkey)"), "librewolf");
+    assert_eq!(normalize_browser_family("Waterfox"), "waterfox");
+    assert_eq!(normalize_browser_family("Zen (Tampermonkey)"), "zen");
+
+    // Standalone Tampermonkey userscript generation (CSP-safe, zero eval, full embedded bridge)
+    let script = build_tampermonkey_userscript(9490, "abc123def4567890abc123def4567890");
+    assert!(script.starts_with("// ==UserScript=="));
+    assert!(script.contains("// @grant        GM_xmlhttpRequest"));
+    assert!(script.contains("// @connect      127.0.0.1"));
+    assert!(script.contains("const DEFAULT_UI_PORT = 9490;"));
+    assert!(script.contains("\"abc123def4567890abc123def4567890\""));
+    assert!(script.contains("window.__reboundCdpSend = function"));
+    assert!(script.contains("/api/ext/rpc"));
+    assert!(script.contains("/api/ext/heartbeat"));
+    assert!(script.contains("ReboundProtocol"));
+    assert!(script.contains("ReboundChatAgent"));
+    assert!(script.contains("ReboundAiStudioPower"));
+    assert!(script.contains("ReboundAutoContinue"));
+    assert!(
+        !script.contains("eval("),
+        "Tampermonkey userscript must remain CSP/Trusted-Types safe with zero eval()"
+    );
+
+    // Extension/Tampermonkey RPC handler now serves full LocalMcpBridge state & SLEEP_MS
+    let mgr = AiStudioManager::default();
+    let client = reqwest::Client::new();
+    let state_res = mgr
+        .handle_extension_rpc(
+            client.clone(),
+            json!({ "type": "GET_STATE", "tabSessionId": "tm_tab_test" }),
+        )
+        .await;
+    assert_eq!(state_res["ok"].as_bool(), Some(true));
+    assert!(state_res["state"]["projects"].is_array());
+    let sleep_res = mgr
+        .handle_extension_rpc(client, json!({ "type": "SLEEP_MS", "ms": 0 }))
+        .await;
+    assert_eq!(sleep_res["ok"].as_bool(), Some(true));
+}

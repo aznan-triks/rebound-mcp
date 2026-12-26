@@ -1741,6 +1741,12 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             open_folder_in_explorer(&ext_dir);
             Json(json!({ "ok": true, "dir": ext_dir.to_string_lossy() })).into_response()
         }
+        "aistudio-open-firefox-ext-dir" => {
+            let ff_dir = crate::aistudio::sync_unpacked_firefox_extension_dir();
+            crate::aistudio::sync_extension_bridge_config(state.port, &state.ext_token, &state.repo_root);
+            open_folder_in_explorer(&ff_dir);
+            Json(json!({ "ok": true, "dir": ff_dir.to_string_lossy() })).into_response()
+        }
         "aistudio-open-surface" => {
             let surface = b.get("surface").and_then(|v| v.as_str()).unwrap_or("chat").trim();
             let prompt = b

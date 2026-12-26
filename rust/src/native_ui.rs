@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -14,6 +15,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{
     Icon as TrayIconImg, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
+use url::{Host, Url};
 use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
 #[cfg(target_os = "windows")]
 use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
@@ -223,13 +225,122 @@ fn format_tray_tooltip(lang: &str) -> String {
     )
 }
 
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn is_http_or_https_url(raw: &str) -> bool {
+    Url::parse(raw.trim())
+        .map(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
+        .unwrap_or(false)
+}
+
+fn is_loopback_http_url(raw: &str) -> bool {
+    Url::parse(raw.trim())
+        .map(|u| matches!(u.scheme(), "http" | "https") && is_loopback_host(&u))
+        .unwrap_or(false)
+}
+
+fn is_internal_webview_scheme(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    trimmed.is_empty()
+        || lower.starts_with("about:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("data:")
+        || lower.starts_with("javascript:")
+}
+
 fn is_local_ui_url(url: &str, port: u16) -> bool {
-    let local_ip = format!("http://127.0.0.1:{port}");
-    let local_host = format!("http://localhost:{port}");
-    url.starts_with(&local_ip)
-        || url.starts_with(&local_host)
-        || url.starts_with("about:")
-        || url.starts_with("blob:")
+    let trimmed = url.trim();
+    if is_internal_webview_scheme(trimmed) {
+        return true;
+    }
+    Url::parse(trimmed)
+        .map(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && is_loopback_host(&u)
+                && u.port_or_known_default() == Some(port)
+        })
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavigationDecision {
+    /// Load inside the native WebView (Studio UI, local preview/dev iframes, internal schemes).
+    AllowInWebView,
+    /// Block in the WebView and open in the user's external browser (non-loopback HTTP/HTTPS).
+    OpenExternally,
+    /// Block silently without spawning an external browser (unknown/unsafe schemes).
+    DenySilently,
+}
+
+/// Decides how a WebView navigation policy callback should be handled.
+/// On Linux (WebKitGTK) and macOS (WKWebView), wry's navigation handler fires for subframes
+/// (`<iframe>`) as well as main-frame navigations. Allowing loopback HTTP/HTTPS origins on any
+/// port keeps Studio preview iframes (`http://127.0.0.1:<ephemeral>/...` and local dev servers,
+/// matching the UI CSP `frame-src`) inside the WebView instead of spamming `xdg-open` windows.
+fn decide_navigation(raw_url: &str, ui_port: u16) -> NavigationDecision {
+    let trimmed = raw_url.trim();
+    if is_local_ui_url(trimmed, ui_port) || is_loopback_http_url(trimmed) {
+        return NavigationDecision::AllowInWebView;
+    }
+    if is_http_or_https_url(trimmed) {
+        NavigationDecision::OpenExternally
+    } else {
+        NavigationDecision::DenySilently
+    }
+}
+
+#[derive(Default)]
+struct ExternalOpenGuard {
+    recent: Vec<(String, Instant)>,
+}
+
+impl ExternalOpenGuard {
+    const DEDUP_WINDOW: Duration = Duration::from_millis(1500);
+    const BURST_WINDOW: Duration = Duration::from_secs(5);
+    const MAX_BURST_OPENS: usize = 3;
+
+    fn allow_at(&mut self, url: &str, now: Instant) -> bool {
+        let key = url.trim();
+        if key.is_empty() {
+            return false;
+        }
+        self.recent
+            .retain(|(_, ts)| now.saturating_duration_since(*ts) < Self::BURST_WINDOW);
+        if self
+            .recent
+            .iter()
+            .any(|(u, ts)| u == key && now.saturating_duration_since(*ts) < Self::DEDUP_WINDOW)
+        {
+            return false;
+        }
+        if self.recent.len() >= Self::MAX_BURST_OPENS {
+            return false;
+        }
+        self.recent.push((key.to_string(), now));
+        true
+    }
+}
+
+fn open_external_url_guarded(url: &str, guard: &Arc<Mutex<ExternalOpenGuard>>) {
+    let allowed = {
+        let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+        g.allow_at(url, Instant::now())
+    };
+    if allowed {
+        let _ = webbrowser::open(url);
+    } else {
+        crate::debug_log::info(
+            "native_ui",
+            format!("suppressed burst/duplicate external browser open for {url}"),
+        );
+    }
 }
 
 fn is_valid_window_size(width: u32, height: u32) -> bool {
@@ -272,6 +383,9 @@ fn create_webview<'a>(
     port: u16,
     proxy: EventLoopProxy<UserEvent>,
 ) -> Result<WebView> {
+    let open_guard_nav = Arc::new(Mutex::new(ExternalOpenGuard::default()));
+    let open_guard_new_win = Arc::clone(&open_guard_nav);
+
     let builder = WebViewBuilder::new_with_web_context(web_context)
         .with_url(url)
         .with_clipboard(true)
@@ -294,17 +408,17 @@ fn create_webview<'a>(
             }
             true
         })
-        .with_navigation_handler(move |nav_url| {
-            if is_local_ui_url(&nav_url, port) {
-                true
-            } else {
-                let _ = webbrowser::open(&nav_url);
+        .with_navigation_handler(move |nav_url| match decide_navigation(&nav_url, port) {
+            NavigationDecision::AllowInWebView => true,
+            NavigationDecision::OpenExternally => {
+                open_external_url_guarded(&nav_url, &open_guard_nav);
                 false
             }
+            NavigationDecision::DenySilently => false,
         })
         .with_new_window_req_handler(move |new_url, _features| {
-            if !new_url.is_empty() && !new_url.starts_with("about:") {
-                let _ = webbrowser::open(&new_url);
+            if is_http_or_https_url(&new_url) {
+                open_external_url_guarded(&new_url, &open_guard_new_win);
             }
             wry::NewWindowResponse::Deny
         });
@@ -967,7 +1081,81 @@ mod tests {
     fn local_ui_url_check_matches_only_local_origin() {
         assert!(is_local_ui_url("http://127.0.0.1:9494/?t=abc", 9494));
         assert!(is_local_ui_url("http://localhost:9494/studio", 9494));
+        assert!(is_local_ui_url("http://[::1]:9494/studio", 9494));
+        assert!(is_local_ui_url("about:blank", 9494));
+        assert!(is_local_ui_url("blob:http://127.0.0.1:9494/123", 9494));
+        assert!(is_local_ui_url("data:text/html,hi", 9494));
         assert!(!is_local_ui_url("https://example.com", 9494));
         assert!(!is_local_ui_url("http://127.0.0.1:9999/", 9494));
+        assert!(!is_local_ui_url("http://127.0.0.1:94940/", 9494));
+        assert!(!is_local_ui_url("http://localhost.evil.com:9494/", 9494));
+    }
+
+    #[test]
+    fn navigation_policy_keeps_loopback_preview_iframes_in_webview_and_blocks_spam() {
+        // Main UI origin
+        assert_eq!(
+            decide_navigation("http://127.0.0.1:9494/?t=abc&native=1", 9494),
+            NavigationDecision::AllowInWebView
+        );
+        // Studio preview iframe on ephemeral loopback port (Linux WebKitGTK subframe policy)
+        assert_eq!(
+            decide_navigation("http://127.0.0.1:41823/secret123/index.html?_t=1", 9494),
+            NavigationDecision::AllowInWebView
+        );
+        assert_eq!(
+            decide_navigation("http://localhost:5173/app", 9494),
+            NavigationDecision::AllowInWebView
+        );
+        assert_eq!(
+            decide_navigation("http://[::1]:3000/", 9494),
+            NavigationDecision::AllowInWebView
+        );
+        assert_eq!(decide_navigation("", 9494), NavigationDecision::AllowInWebView);
+        assert_eq!(
+            decide_navigation("about:blank", 9494),
+            NavigationDecision::AllowInWebView
+        );
+        assert_eq!(
+            decide_navigation("data:text/html,ok", 9494),
+            NavigationDecision::AllowInWebView
+        );
+
+        // External HTTP/HTTPS URLs open in the external browser (including spoofed loopback domains)
+        assert_eq!(
+            decide_navigation("https://github.com/aznan-triks/rebound-mcp", 9494),
+            NavigationDecision::OpenExternally
+        );
+        assert_eq!(
+            decide_navigation("http://localhost.evil.com:9494/", 9494),
+            NavigationDecision::OpenExternally
+        );
+        assert_eq!(
+            decide_navigation("https://127.0.0.1@evil.com/", 9494),
+            NavigationDecision::OpenExternally
+        );
+
+        // Non-HTTP(S) schemes must never spawn xdg-open / external browser
+        assert_eq!(
+            decide_navigation("file:///etc/passwd", 9494),
+            NavigationDecision::DenySilently
+        );
+        assert_eq!(
+            decide_navigation("not-a-valid-url", 9494),
+            NavigationDecision::DenySilently
+        );
+
+        // ExternalOpenGuard deduplicates identical URLs and caps rapid bursts
+        let mut guard = ExternalOpenGuard::default();
+        let t0 = Instant::now();
+        assert!(guard.allow_at("https://example.com/a", t0));
+        assert!(!guard.allow_at("https://example.com/a", t0 + Duration::from_millis(500)));
+        assert!(guard.allow_at("https://example.com/b", t0 + Duration::from_millis(200)));
+        assert!(guard.allow_at("https://example.com/c", t0 + Duration::from_millis(400)));
+        // 4th open within 5s burst window is suppressed
+        assert!(!guard.allow_at("https://example.com/d", t0 + Duration::from_millis(600)));
+        // Once the 5s window passes, opens are allowed again
+        assert!(guard.allow_at("https://example.com/d", t0 + Duration::from_secs(6)));
+        assert!(guard.allow_at("https://example.com/a", t0 + Duration::from_secs(6)));
     }
 }

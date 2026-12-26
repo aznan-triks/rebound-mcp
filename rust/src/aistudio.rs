@@ -24,6 +24,9 @@ const EMBED_CHAT_AGENT_JS: &str = include_str!("../../extensions/aistudio-bridge
 const EMBED_POWER_JS: &str = include_str!("../../extensions/aistudio-bridge/power.js");
 const EMBED_CONTENT_JS: &str = include_str!("../../extensions/aistudio-bridge/content.js");
 const EMBED_AUTOCONTINUE_JS: &str = include_str!("../../extensions/aistudio-bridge/autocontinue.js");
+const EMBED_OVERLAY_CSS: &str = include_str!("../../extensions/aistudio-bridge/overlay.css");
+const EMBED_FIREFOX_MANIFEST_JSON: &[u8] =
+    include_bytes!("../../extensions/aistudio-bridge/manifest.firefox.json");
 
 const EMBED_EXTENSION_FILES: &[(&str, &[u8])] = &[
     ("manifest.json", include_bytes!("../../extensions/aistudio-bridge/manifest.json")),
@@ -48,6 +51,13 @@ pub fn managed_extension_dir() -> PathBuf {
     easy_mcp_home().join("extension").join("aistudio-bridge")
 }
 
+/// Returns the managed Firefox MV3 unpacked extension directory inside
+/// `<easy_mcp_home>/extension/aistudio-bridge-firefox` (contains Gecko-compatible `manifest.json`
+/// with `background.scripts` and `browser_specific_settings.gecko`, no Chrome-only `contentSettings`).
+pub fn managed_firefox_extension_dir() -> PathBuf {
+    easy_mcp_home().join("extension").join("aistudio-bridge-firefox")
+}
+
 /// Idempotently writes all embedded extension files into `target_dir`, only rewriting files whose
 /// contents changed (preserving mtimes for unchanged files). Returns the number of files updated.
 pub fn sync_unpacked_extension_to(target_dir: &Path) -> Result<usize> {
@@ -63,6 +73,40 @@ pub fn sync_unpacked_extension_to(target_dir: &Path) -> Result<usize> {
         }
     }
     Ok(updated)
+}
+
+/// Idempotently writes the Firefox MV3 extension package (with `manifest.firefox.json` placed
+/// as `manifest.json`) into `target_dir`. Returns the number of files updated.
+pub fn sync_unpacked_firefox_extension_to(target_dir: &Path) -> Result<usize> {
+    fs::create_dir_all(target_dir)
+        .with_context(|| format!("failed to create Firefox extension dir {}", target_dir.display()))?;
+    let mut updated = 0usize;
+    for (name, raw_bytes) in EMBED_EXTENSION_FILES {
+        let bytes = if *name == "manifest.json" {
+            EMBED_FIREFOX_MANIFEST_JSON
+        } else {
+            *raw_bytes
+        };
+        let dest = target_dir.join(name);
+        let same = fs::read(&dest).map(|cur| cur.as_slice() == bytes).unwrap_or(false);
+        if !same {
+            crate::config::write_atomic(&dest, bytes, false)?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+/// Synchronizes the managed Firefox MV3 unpacked extension directory and returns its path.
+pub fn sync_unpacked_firefox_extension_dir() -> PathBuf {
+    let dir = managed_firefox_extension_dir();
+    if let Err(e) = sync_unpacked_firefox_extension_to(&dir) {
+        crate::debug_log::warn(
+            "aistudio.ext",
+            format!("failed to sync Firefox extension dir {}: {e}", dir.display()),
+        );
+    }
+    dir
 }
 
 /// Resolves all unpacked extension directories that should receive embedded asset sync
@@ -121,13 +165,14 @@ pub fn sync_unpacked_extension_dir() -> PathBuf {
             );
         }
     }
+    let _ = sync_unpacked_firefox_extension_dir();
     managed
 }
 
 /// Writes the ephemeral local extension bridge bootstrap file (`bridge-local.json`)
 /// containing the UI loopback port and a dedicated least-privilege `extToken` (never the UI admin token).
 /// The file is NOT listed in `manifest.json`'s `web_accessible_resources`, so only the extension's
-/// background service worker can read it via `chrome.runtime.getURL('bridge-local.json')`.
+/// background script/service worker can read it via `chrome.runtime.getURL('bridge-local.json')`.
 pub fn sync_extension_bridge_config(ui_port: u16, ext_token: &str, repo_root: &Path) {
     if ui_port == 0 || ext_token.trim().is_empty() {
         return;
@@ -140,7 +185,12 @@ pub fn sync_extension_bridge_config(ui_port: u16, ext_token: &str, repo_root: &P
     let Ok(bytes) = serde_json::to_vec_pretty(&payload) else {
         return;
     };
-    for dir in collect_extension_sync_dirs(Some(repo_root), true) {
+    let mut dirs = collect_extension_sync_dirs(Some(repo_root), true);
+    let ff_dir = managed_firefox_extension_dir();
+    if ff_dir.is_dir() {
+        dirs.push(ff_dir);
+    }
+    for dir in dirs {
         if dir.is_dir() {
             let _ = crate::config::write_atomic(&dir.join("bridge-local.json"), &bytes, false);
         }
@@ -149,9 +199,300 @@ pub fn sync_extension_bridge_config(ui_port: u16, ext_token: &str, repo_root: &P
 
 /// Removes runtime `bridge-local.json` bootstrap files on clean UI shutdown.
 pub fn clear_extension_bridge_config(repo_root: &Path) {
-    for dir in collect_extension_sync_dirs(Some(repo_root), true) {
+    let mut dirs = collect_extension_sync_dirs(Some(repo_root), true);
+    dirs.push(managed_firefox_extension_dir());
+    for dir in dirs {
         let _ = fs::remove_file(dir.join("bridge-local.json"));
     }
+}
+
+/// Builds a self-contained, CSP/Trusted-Types-safe Tampermonkey / Violentmonkey userscript
+/// (`rebound-mcp-bridge.user.js`) with zero `eval()` that connects Firefox, Chrome, Brave, Edge,
+/// Zen, LibreWolf, or Safari tabs directly to the local rebound-mcp bridge via `GM_xmlhttpRequest`.
+pub fn build_tampermonkey_userscript(ui_port: u16, ext_token: &str) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let token_json = serde_json::to_string(ext_token.trim()).unwrap_or_else(|_| "\"\"".to_string());
+    let css_json = serde_json::to_string(EMBED_OVERLAY_CSS).unwrap_or_else(|_| "\"\"".to_string());
+    let mut out = String::with_capacity(
+        EMBED_PROTOCOL_JS.len()
+            + EMBED_CHAT_AGENT_JS.len()
+            + EMBED_POWER_JS.len()
+            + EMBED_CONTENT_JS.len()
+            + EMBED_AUTOCONTINUE_JS.len()
+            + 8192,
+    );
+    out.push_str(&format!(
+        r#"// ==UserScript==
+// @name         rebound-mcp Browser Bridge (AI Studio, Gemini, Claude, DeepSeek & Qwen)
+// @namespace    https://github.com/aznan-triks/rebound-mcp
+// @version      {version}
+// @description  Connect Google AI Studio, Gemini Web, Claude.ai, DeepSeek, and Qwen to local rebound-mcp project folders (Full Auto, Auto-Continue, DeepThink 1-Shot, Account Shield) — works in Firefox, Chrome, Brave, Edge, Zen, LibreWolf, and Safari.
+// @match        https://aistudio.google.com/*
+// @match        https://gemini.google.com/*
+// @match        https://claude.ai/*
+// @match        https://chat.deepseek.com/*
+// @match        https://chat.qwen.ai/*
+// @run-at       document-idle
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_addStyle
+// @grant        GM_notification
+// @connect      127.0.0.1
+// @connect      localhost
+// ==/UserScript==
+
+(function () {{
+  'use strict';
+
+  const USERSCRIPT_VERSION = '{version}';
+  const DEFAULT_UI_PORT = {ui_port};
+  const DEFAULT_EXT_TOKEN = {token_json};
+  const OVERLAY_CSS = {css_json};
+
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  if (window.__reboundUserscriptBooted) return;
+  window.__reboundUserscriptBooted = true;
+  window.__reboundUserscriptMode = true;
+
+  function gmGet(key, fallback) {{
+    try {{
+      if (typeof GM_getValue === 'function') {{
+        const v = GM_getValue(key, fallback);
+        return v === undefined || v === null || v === '' ? fallback : v;
+      }}
+    }} catch {{ /* ignore */ }}
+    try {{
+      const raw = localStorage.getItem('rebound_tm_' + key);
+      return raw ? JSON.parse(raw) : fallback;
+    }} catch {{
+      return fallback;
+    }}
+  }}
+
+  function gmSet(key, val) {{
+    try {{
+      if (typeof GM_setValue === 'function') {{
+        GM_setValue(key, val);
+        return;
+      }}
+    }} catch {{ /* ignore */ }}
+    try {{
+      localStorage.setItem('rebound_tm_' + key, JSON.stringify(val));
+    }} catch {{ /* ignore */ }}
+  }}
+
+  // Refresh stored defaults whenever a freshly generated userscript with a newer port/token is installed.
+  let uiPort = Number(gmGet('uiPort', DEFAULT_UI_PORT)) || DEFAULT_UI_PORT;
+  let extToken = String(gmGet('extToken', DEFAULT_EXT_TOKEN) || DEFAULT_EXT_TOKEN).trim();
+  const lastInstalledPort = Number(gmGet('installedUiPort', 0)) || 0;
+  const lastInstalledToken = String(gmGet('installedExtToken', '') || '').trim();
+  if (DEFAULT_UI_PORT > 0 && DEFAULT_UI_PORT !== lastInstalledPort) {{
+    uiPort = DEFAULT_UI_PORT;
+    gmSet('uiPort', uiPort);
+    gmSet('installedUiPort', DEFAULT_UI_PORT);
+  }}
+  if (DEFAULT_EXT_TOKEN && DEFAULT_EXT_TOKEN !== lastInstalledToken) {{
+    extToken = DEFAULT_EXT_TOKEN;
+    gmSet('extToken', extToken);
+    gmSet('installedExtToken', DEFAULT_EXT_TOKEN);
+  }}
+
+  function getClientId() {{
+    let id = String(gmGet('clientId', '') || '').trim();
+    if (!id) {{
+      id = 'tm_' + Date.now().toString(36) + '_' + Math.random().toString(16).slice(2, 10);
+      gmSet('clientId', id);
+    }}
+    return id;
+  }}
+
+  function getTabSessionId() {{
+    try {{
+      let sid = sessionStorage.getItem('rebound_tm_tab_sid');
+      if (!sid) {{
+        sid = 'tm_tab_' + Date.now().toString(36) + '_' + Math.random().toString(16).slice(2, 8);
+        sessionStorage.setItem('rebound_tm_tab_sid', sid);
+      }}
+      return sid;
+    }} catch {{
+      return 'tm_tab_default';
+    }}
+  }}
+
+  function detectUserscriptBrowserName() {{
+    try {{
+      const ua = String((navigator && navigator.userAgent) || '');
+      if (/\bLibreWolf\//i.test(ua)) return 'LibreWolf (Tampermonkey)';
+      if (/\bWaterfox\//i.test(ua)) return 'Waterfox (Tampermonkey)';
+      if (/\bZen\//i.test(ua)) return 'Zen (Tampermonkey)';
+      if (/\bFirefox\//i.test(ua)) return 'Firefox (Tampermonkey)';
+      if (/\bEdg\//.test(ua)) return 'Edge (Tampermonkey)';
+      if (/\bVivaldi\//.test(ua)) return 'Vivaldi (Tampermonkey)';
+      if (/\bOPR\//.test(ua)) return 'Opera (Tampermonkey)';
+      if (/\bSafari\//.test(ua) && !/\bChrome\//.test(ua)) return 'Safari (Tampermonkey)';
+    }} catch {{ /* ignore */ }}
+    return 'Chrome (Tampermonkey)';
+  }}
+
+  function gmPostJson(path, payload, timeoutMs) {{
+    const port = Number(uiPort) || DEFAULT_UI_PORT;
+    const tok = String(extToken || DEFAULT_EXT_TOKEN).trim();
+    if (!port || !tok) {{
+      return Promise.resolve({{ ok: false, error: 'rebound-mcp UI port or bridge token is not configured.' }});
+    }}
+    const url = 'http://127.0.0.1:' + port + path;
+    const bodyStr = JSON.stringify(payload || {{}});
+    const limitMs = Math.max(2000, Number(timeoutMs) || 30000);
+    if (typeof GM_xmlhttpRequest === 'function') {{
+      return new Promise(resolve => {{
+        try {{
+          GM_xmlhttpRequest({{
+            method: 'POST',
+            url,
+            headers: {{
+              'Content-Type': 'application/json',
+              'X-Ext-Token': tok,
+            }},
+            data: bodyStr,
+            timeout: limitMs,
+            onload: resp => {{
+              try {{
+                const parsed = JSON.parse(resp.responseText || '{{}}');
+                resolve(parsed);
+              }} catch {{
+                resolve({{ ok: false, error: 'Invalid JSON from rebound-mcp (' + resp.status + ')' }});
+              }}
+            }},
+            onerror: () => resolve({{ ok: false, error: 'Cannot reach rebound-mcp on 127.0.0.1:' + port }}),
+            ontimeout: () => resolve({{ ok: false, error: 'rebound-mcp request timed out (' + limitMs + 'ms)' }}),
+          }});
+        }} catch (err) {{
+          resolve({{ ok: false, error: String(err && err.message ? err.message : err) }});
+        }}
+      }});
+    }}
+    return fetch(url, {{
+      method: 'POST',
+      headers: {{
+        'Content-Type': 'application/json',
+        'X-Ext-Token': tok,
+      }},
+      body: bodyStr,
+    }})
+      .then(r => r.json())
+      .catch(err => ({{ ok: false, error: String(err && err.message ? err.message : err) }}));
+  }}
+
+  if (typeof GM_registerMenuCommand === 'function') {{
+    try {{
+      GM_registerMenuCommand('rebound-mcp: Set UI Port (current: ' + uiPort + ')', () => {{
+        const val = prompt('rebound-mcp UI local port (127.0.0.1):', String(uiPort));
+        const n = parseInt(String(val || '').trim(), 10);
+        if (Number.isFinite(n) && n > 0 && n <= 65535) {{
+          uiPort = n;
+          gmSet('uiPort', uiPort);
+          alert('rebound-mcp UI port saved: ' + uiPort + '. Reload this tab if needed.');
+        }}
+      }});
+      GM_registerMenuCommand('rebound-mcp: Set Bridge Token', () => {{
+        const val = prompt('rebound-mcp bridge token (X-Ext-Token from rebound-mcp):', extToken);
+        const clean = String(val || '').trim();
+        if (clean.length >= 16) {{
+          extToken = clean;
+          gmSet('extToken', extToken);
+          alert('rebound-mcp bridge token saved.');
+        }}
+      }});
+      GM_registerMenuCommand('rebound-mcp: Test Connection', async () => {{
+        const r = await gmPostJson('/api/ext/rpc', {{ type: 'GET_STATE', tabSessionId: getTabSessionId() }}, 6000);
+        if (r && r.ok && r.state) {{
+          const count = Array.isArray(r.state.projects) ? r.state.projects.length : 0;
+          alert('Connected to rebound-mcp on 127.0.0.1:' + uiPort + ' (' + count + ' project(s)).');
+        }} else {{
+          alert('Connection failed on 127.0.0.1:' + uiPort + ': ' + ((r && r.error) || 'unknown error'));
+        }}
+      }});
+    }} catch {{ /* ignore menu registration errors */ }}
+  }}
+
+  // Install the unified bridge transport used by content.js and autocontinue.js (zero eval, full RPC).
+  window.__reboundCdpSend = function (msg) {{
+    const kind = String((msg && msg.type) || '');
+    if (kind === 'SLEEP_MS') {{
+      const waitMs = Math.max(0, Math.min(60000, Number(msg.ms || 0) || 0));
+      return new Promise(resolve => setTimeout(() => resolve({{ ok: true }}), waitMs));
+    }}
+    if (/^CDP_/.test(kind)) {{
+      return Promise.resolve({{ ok: false, error: 'CDP input is not available in Tampermonkey userscript mode.' }});
+    }}
+    const enriched = Object.assign({{}}, msg || {{}}, {{
+      tabSessionId: getTabSessionId(),
+      browser: detectUserscriptBrowserName(),
+    }});
+    const timeoutMs = kind === 'EXECUTE_CALLS' ? 210000 : 30000;
+    return gmPostJson('/api/ext/rpc', enriched, timeoutMs);
+  }};
+
+  function sendUserscriptHeartbeat() {{
+    const payload = {{
+      clientId: getClientId(),
+      browser: detectUserscriptBrowserName(),
+      version: USERSCRIPT_VERSION,
+      tabs: [{{
+        tabId: 1,
+        title: String(document.title || location.hostname || 'Tab').slice(0, 140),
+        url: String(location.href || ''),
+        active: !document.hidden,
+      }}],
+    }};
+    gmPostJson('/api/ext/heartbeat', payload, 5000).catch(() => {{}});
+  }}
+  sendUserscriptHeartbeat();
+  setInterval(sendUserscriptHeartbeat, 20000);
+
+  if (OVERLAY_CSS) {{
+    try {{
+      if (typeof GM_addStyle === 'function') {{
+        GM_addStyle(OVERLAY_CSS);
+      }} else {{
+        const st = document.createElement('style');
+        st.textContent = OVERLAY_CSS;
+        (document.head || document.documentElement).appendChild(st);
+      }}
+    }} catch {{ /* ignore */ }}
+  }}
+
+  function syncSandboxGlobals() {{
+    if (typeof globalThis !== 'undefined' && typeof window !== 'undefined' && globalThis !== window) {{
+      if (globalThis.ReboundProtocol && !window.ReboundProtocol) window.ReboundProtocol = globalThis.ReboundProtocol;
+      if (globalThis.ReboundChatAgent && !window.ReboundChatAgent) window.ReboundChatAgent = globalThis.ReboundChatAgent;
+      if (globalThis.ReboundAiStudioPower && !window.ReboundAiStudioPower) window.ReboundAiStudioPower = globalThis.ReboundAiStudioPower;
+      if (globalThis.ReboundAutoContinue && !window.ReboundAutoContinue) window.ReboundAutoContinue = globalThis.ReboundAutoContinue;
+    }}
+  }}
+
+  const host = String((location && location.hostname) || '').toLowerCase();
+  const isAiStudio = host === 'aistudio.google.com';
+  const isGeminiOrClaude = host === 'gemini.google.com' || host === 'claude.ai';
+  const isChatAgent = host === 'chat.deepseek.com' || host === 'chat.qwen.ai';
+
+  // ---- Embedded module: protocol.js (AI Studio + DeepSeek + Qwen) ----
+  if (isAiStudio || isChatAgent) {{
+"#
+    ));
+    out.push_str(EMBED_PROTOCOL_JS);
+    out.push_str("\n    syncSandboxGlobals();\n  }\n\n  // ---- Embedded module: power.js & content.js (Google AI Studio) ----\n  if (isAiStudio) {\n");
+    out.push_str(EMBED_POWER_JS);
+    out.push_str("\n    syncSandboxGlobals();\n");
+    out.push_str(EMBED_CONTENT_JS);
+    out.push_str("\n    syncSandboxGlobals();\n  }\n\n  // ---- Embedded module: chat-agent.js (DeepSeek & Qwen) ----\n  if (isChatAgent) {\n");
+    out.push_str(EMBED_CHAT_AGENT_JS);
+    out.push_str("\n    syncSandboxGlobals();\n  }\n\n  // ---- Embedded module: autocontinue.js (Gemini, Claude, DeepSeek & Qwen) ----\n  if (isGeminiOrClaude || isChatAgent) {\n");
+    out.push_str(EMBED_AUTOCONTINUE_JS);
+    out.push_str("\n    syncSandboxGlobals();\n  }\n})();\n");
+    out
 }
 
 const AISTUDIO_HOST: &str = "aistudio.google.com";
@@ -1976,6 +2317,143 @@ impl LocalMcpBridge {
                     "gitDiffStat": git_diff_stat,
                 })
             }
+            "BUILD_ONESHOT_PACK" => {
+                self.refresh_projects_if_stale(Duration::from_secs(5)).await;
+                let req_proj = msg.get("project").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let target = if !req_proj.is_empty() {
+                    self.resolve_project_id_for_tool(&req_proj, true)
+                        .ok()
+                        .and_then(|(pid, _)| self.projects.get(&pid).cloned())
+                } else {
+                    self.projects
+                        .values()
+                        .find(|p| p.enabled && p.connected && !p.folder.is_empty())
+                        .cloned()
+                };
+                let Some(proj) = target else {
+                    return json!({ "ok": false, "error": "No connected project found for 1-Shot pack." });
+                };
+                let (sid, _mode) = self.effective_session_id(cdp_sid, &proj.id);
+                let mut unique_paths: Vec<String> = Vec::new();
+                if let Some(arr) = msg.get("paths").and_then(|v| v.as_array()) {
+                    for raw in arr {
+                        let clean = raw
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .trim_start_matches('@')
+                            .to_string();
+                        if !clean.is_empty()
+                            && !unique_paths.iter().any(|p| p.eq_ignore_ascii_case(&clean))
+                            && unique_paths.len() < 8
+                        {
+                            unique_paths.push(clean);
+                        }
+                    }
+                }
+                let client = self.client.clone();
+                let url = proj.url.clone();
+                let folder = PathBuf::from(&proj.folder);
+                let seq = self.rpc_seq.clone();
+                let sid_plan = sid.clone();
+                let client_plan = client.clone();
+                let url_plan = url.clone();
+                let seq_plan = seq.clone();
+                let plan_fut = async move {
+                    let id = seq_plan.fetch_add(1, Ordering::Relaxed);
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "tools/call",
+                        "params": { "name": "plan_manage", "arguments": { "action": "get" } }
+                    });
+                    match mcp_post_with_client(&client_plan, &url_plan, payload, &sid_plan).await {
+                        Ok((_, v)) => extract_mcp_text(&v["result"]),
+                        Err(_) => String::new(),
+                    }
+                };
+                let git_fut = tokio::task::spawn_blocking(move || {
+                    let run_git = |args: &[&str]| -> String {
+                        let mut cmd = StdCommand::new("git");
+                        cmd.args(args)
+                            .current_dir(&folder)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null());
+                        #[cfg(target_os = "windows")]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            cmd.creation_flags(0x0800_0000);
+                        }
+                        cmd.output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                            .unwrap_or_default()
+                    };
+                    let diff_txt = run_git(&["diff"])
+                        .lines()
+                        .take(80)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (run_git(&["status", "--short", "--branch"]), diff_txt)
+                });
+                let files_fut = async move {
+                    let mut ok_files: Vec<Value> = Vec::new();
+                    let mut failed_files: Vec<Value> = Vec::new();
+                    for path in unique_paths {
+                        let id = seq.fetch_add(1, Ordering::Relaxed);
+                        let payload = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "read_file",
+                                "arguments": { "path": path, "offset": 1, "limit": 220 }
+                            }
+                        });
+                        match mcp_post_with_client(&client, &url, payload, &sid).await {
+                            Ok((_, v)) => {
+                                let is_err = v["result"]["isError"].as_bool().unwrap_or(false)
+                                    || v.get("error").is_some();
+                                let txt = extract_mcp_text(&v["result"]);
+                                if is_err || txt.is_empty() {
+                                    failed_files.push(json!({
+                                        "path": path,
+                                        "error": if txt.is_empty() { "read failed" } else { txt.as_str() }
+                                    }));
+                                } else {
+                                    ok_files.push(json!({
+                                        "path": path,
+                                        "ok": true,
+                                        "content": txt
+                                    }));
+                                }
+                            }
+                            Err(e) => {
+                                failed_files.push(json!({
+                                    "path": path,
+                                    "error": sanitize_mcp_error(&e.to_string())
+                                }));
+                            }
+                        }
+                    }
+                    (ok_files, failed_files)
+                };
+                let (plan_txt, git_res, (ok_files, failed_files)) =
+                    tokio::join!(plan_fut, git_fut, files_fut);
+                let (git_status, git_diff_stat) = git_res.unwrap_or_default();
+                json!({
+                    "ok": true,
+                    "project": proj.name,
+                    "folder": proj.folder,
+                    "plan": plan_txt,
+                    "gitStatus": git_status,
+                    "gitDiffStat": git_diff_stat,
+                    "files": ok_files,
+                    "failedFiles": failed_files,
+                })
+            }
             "OPEN_HANDOFF_TAB" => {
                 let prompt = msg["prompt"].as_str().unwrap_or("").to_string();
                 let auto_submit = msg
@@ -3425,6 +3903,7 @@ pub struct AiStudioManager {
     ext_clients: Arc<Mutex<HashMap<String, ExtensionClientState>>>,
     ext_pending_replies: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<Value>>>>>,
     ext_seq: Arc<AtomicU64>,
+    ext_mcp_bridge: Arc<tokio::sync::Mutex<LocalMcpBridge>>,
     watcher_stop: Arc<Mutex<Option<Arc<Notify>>>>,
     failed_backoff: Arc<Mutex<HashMap<String, Instant>>>,
     total_calls: Arc<AtomicU64>,
@@ -3433,25 +3912,34 @@ pub struct AiStudioManager {
 impl Default for AiStudioManager {
     fn default() -> Self {
         let prefs = load_aistudio_prefs();
-        Self {
-            status: Arc::new(Mutex::new(AiStudioStatus {
-                phase: "idle".to_string(),
-                selected_browser: prefs.browser,
-                persistent: prefs.persistent,
-                auto_approve_cdp_prompt: prefs.auto_approve_cdp_prompt,
-                telemetry: TelemetrySnapshot {
-                    context_window: 1_048_576,
-                    ..Default::default()
-                },
+        let total_calls = Arc::new(AtomicU64::new(0));
+        let status = Arc::new(Mutex::new(AiStudioStatus {
+            phase: "idle".to_string(),
+            selected_browser: prefs.browser,
+            persistent: prefs.persistent,
+            auto_approve_cdp_prompt: prefs.auto_approve_cdp_prompt,
+            telemetry: TelemetrySnapshot {
+                context_window: 1_048_576,
                 ..Default::default()
-            })),
+            },
+            ..Default::default()
+        }));
+        let ext_mcp_bridge = Arc::new(tokio::sync::Mutex::new(LocalMcpBridge::with_controls(
+            total_calls.clone(),
+            Some(status.clone()),
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+        )));
+        Self {
+            status,
             connections: Arc::new(Mutex::new(HashMap::new())),
             ext_clients: Arc::new(Mutex::new(HashMap::new())),
             ext_pending_replies: Arc::new(Mutex::new(HashMap::new())),
             ext_seq: Arc::new(AtomicU64::new(1)),
+            ext_mcp_bridge,
             watcher_stop: Arc::new(Mutex::new(None)),
             failed_backoff: Arc::new(Mutex::new(HashMap::new())),
-            total_calls: Arc::new(AtomicU64::new(0)),
+            total_calls,
         }
     }
 }
@@ -4164,6 +4652,43 @@ impl AiStudioManager {
                     Ok(v) => v,
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 }
+            }
+            "SLEEP_MS" => {
+                let wait_ms = msg.get("ms").and_then(|v| v.as_u64()).unwrap_or(0).min(60_000);
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
+                json!({ "ok": true })
+            }
+            "EXECUTE_CALLS" => {
+                let tab_sid = msg
+                    .get("tabSessionId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                execute_calls_concurrent(self.ext_mcp_bridge.clone(), tab_sid, msg).await
+            }
+            "GET_STATE"
+            | "CONNECT_ALL"
+            | "TOGGLE_PROJECT"
+            | "SET_SETTINGS"
+            | "SET_CHAT_TITLE"
+            | "UNDO_LAST"
+            | "GET_GEMINI_SCHEMA"
+            | "REPORT_TELEMETRY"
+            | "SYNC_BUILD_FILES"
+            | "LIST_PROJECT_FILES"
+            | "GET_HANDOFF_SNAPSHOT"
+            | "BUILD_ONESHOT_PACK" => {
+                let tab_sid = msg
+                    .get("tabSessionId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let mut bridge = self.ext_mcp_bridge.lock().await;
+                bridge.handle_ui_msg_for_tab(&tab_sid, &msg).await
             }
             _ => json!({ "ok": false, "error": format!("Unsupported extension RPC type: {kind}") }),
         }

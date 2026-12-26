@@ -295,6 +295,10 @@ export async function rendrePanneauIntegrer(ctx) {
   const renderAiStudioPane = () => {
     const linkFallbackMsg = (snips && snips.linkError) || t('ui.session.link_pending');
     const aiStudioHint = t('ui.integrate.aistudio_hint', { dir: (snips && snips.aiStudioExtDir) || 'extensions/aistudio-bridge' });
+    const aiStudioFirefoxHint = t('ui.integrate.ais_firefox_hint', { dir: (snips && snips.aiStudioFirefoxExtDir) || 'extension/aistudio-bridge-firefox' });
+    const userscriptBasePath = (snips && snips.userscriptPath) || '/api/userscript/rebound-mcp-bridge.user.js';
+    const userscriptInstallUrl = `${location.origin}${userscriptBasePath}${JETON ? `?t=${encodeURIComponent(JETON)}` : ''}`;
+    const userscriptDownloadUrl = `${location.origin}${userscriptBasePath}?download=1${JETON ? `&t=${encodeURIComponent(JETON)}` : ''}`;
     const aiStudioVal = (snips && (snips.aiStudioBundle || snips.localMcpUrl || snips.mcpUrl)) || '';
     const AIS_ORIGIN = 'https://' + 'aistudio.google.com';
     const GEM_ORIGIN = 'https://' + 'gemini.google.com';
@@ -320,6 +324,8 @@ export async function rendrePanneauIntegrer(ctx) {
     bSel.add(new Option(t('ui.integrate.aistudio_browser_auto'), 'auto'));
     const bRefWins = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: '↻', title: t('ui.integrate.aistudio_refresh_btn') });
     const bOpenExt = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.ais_open_ext_btn'), title: t('ui.integrate.ais_open_ext_title') });
+    const bOpenFirefoxExt = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.ais_open_firefox_btn'), title: t('ui.integrate.ais_open_firefox_title') });
+    const bInstallUserscript = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.ais_tampermonkey_btn'), title: t('ui.integrate.ais_tampermonkey_title') });
     const bAttach = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.ais_connect_btn') });
     const bLaunch = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.aistudio_launch_btn') });
     const bDisc = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn danger', hidden: true, textContent: t('ui.integrate.aistudio_disconnect_btn') });
@@ -329,7 +335,17 @@ export async function rendrePanneauIntegrer(ctx) {
         if (r && r.ok) toast(t('ui.integrate.ais_open_ext_ok'));
       } catch { /* ignore */ }
     });
-    heroActs.append(bOpenExt, bSel, bRefWins, bAttach, bLaunch, bDisc);
+    bOpenFirefoxExt.addEventListener('click', async () => {
+      try {
+        const r = await api('action', { nom: 'aistudio-open-firefox-ext-dir' });
+        if (r && r.ok) toast(t('ui.integrate.ais_open_firefox_ok'));
+      } catch { /* ignore */ }
+    });
+    bInstallUserscript.addEventListener('click', () => {
+      window.open(userscriptInstallUrl, '_blank', 'noopener');
+      toast(t('ui.integrate.ais_tampermonkey_opened'));
+    });
+    heroActs.append(bOpenExt, bOpenFirefoxExt, bInstallUserscript, bSel, bRefWins, bAttach, bLaunch, bDisc);
     heroMain.append(heroInfo, heroActs);
     const dWins = Object.assign(document.createElement('div'), { className: 'ais-attached-strip', hidden: true });
     const dErr = Object.assign(document.createElement('p'), { className: 'aide ais-err', hidden: true });
@@ -566,6 +582,10 @@ export async function rendrePanneauIntegrer(ctx) {
     const normalizeBrowserFamily = (name) => {
       const low = String(name || '').trim().toLowerCase();
       if (!low) return '';
+      if (low.includes('librewolf')) return 'librewolf';
+      if (low.includes('waterfox')) return 'waterfox';
+      if (low.includes('firefox') || low.includes('gecko')) return 'firefox';
+      if (low === 'zen' || low.includes('zen ')) return 'zen';
       if (low.includes('edge')) return 'edge';
       if (low.includes('brave')) return 'brave';
       if (low.includes('vivaldi')) return 'vivaldi';
@@ -775,7 +795,48 @@ export async function rendrePanneauIntegrer(ctx) {
     const eCopy = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.copy'), disabled: !aiStudioVal });
     const ePre = Object.assign(document.createElement('pre'), { className: 'integrer-pre', textContent: aiStudioVal || linkFallbackMsg });
     eCopy.addEventListener('click', () => { if (aiStudioVal) copyText(aiStudioVal, eCopy); });
-    eHead.append(eHint, eCopy); extDet.body.append(eHead, ePre);
+    eHead.append(eHint, eCopy);
+    const ffHead = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
+    const ffHint = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: aiStudioFirefoxHint });
+    const ffBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.ais_open_firefox_btn') });
+    ffBtn.addEventListener('click', async () => {
+      try {
+        const r = await api('action', { nom: 'aistudio-open-firefox-ext-dir' });
+        if (r && r.ok) toast(t('ui.integrate.ais_open_firefox_ok'));
+      } catch { /* ignore */ }
+    });
+    ffHead.append(ffHint, ffBtn);
+    const tmHead = Object.assign(document.createElement('div'), { className: 'integrer-entete' });
+    const tmHint = Object.assign(document.createElement('p'), { className: 'aide doux', textContent: t('ui.integrate.ais_tampermonkey_hint') });
+    const tmActs = Object.assign(document.createElement('div'), { className: 'ais-browser-acts' });
+    const tmInstall = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.integrate.ais_tampermonkey_install') });
+    tmInstall.addEventListener('click', () => {
+      window.open(userscriptInstallUrl, '_blank', 'noopener');
+      toast(t('ui.integrate.ais_tampermonkey_opened'));
+    });
+    const tmDl = Object.assign(document.createElement('a'), {
+      className: 'mini-btn',
+      href: userscriptDownloadUrl,
+      download: 'rebound-mcp-bridge.user.js',
+      textContent: t('ui.integrate.ais_tampermonkey_download'),
+    });
+    const tmCopy = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.integrate.ais_tampermonkey_copy') });
+    tmCopy.addEventListener('click', async () => {
+      tmCopy.disabled = true;
+      try {
+        const r = await fetch(userscriptBasePath, { headers: JETON ? { 'X-Token': JETON } : {} });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const code = await r.text();
+        await copyText(code, tmCopy);
+      } catch (e) {
+        toast((e && e.message) || 'Copy failed', true);
+      } finally {
+        tmCopy.disabled = false;
+      }
+    });
+    tmActs.append(tmInstall, tmDl, tmCopy);
+    tmHead.append(tmHint, tmActs);
+    extDet.body.append(eHead, ffHead, tmHead, ePre);
 
     advStack.append(surfDet.det, advDet.det, swarmDet.det, extDet.det);
     step4.append(advStack);

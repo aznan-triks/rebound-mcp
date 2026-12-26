@@ -485,7 +485,7 @@ async fn run_ui_server_inner(
     enrich_update_info(&mut initial_update, &just_updated_from_val);
     let stop = Arc::new(tokio::sync::Notify::new());
 
-    let ext_token = random_hex(24);
+    let ext_token = crate::config::load_or_create_ext_token();
     let state = UiState {
         port,
         bind_host: actual_bind_host,
@@ -875,6 +875,23 @@ fn is_extension_origin(origin: &str) -> bool {
         && !low.contains('\n')
 }
 
+fn is_supported_ai_site_origin(origin: &str) -> bool {
+    let low = origin.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "https://aistudio.google.com"
+            | "https://gemini.google.com"
+            | "https://claude.ai"
+            | "https://chat.deepseek.com"
+            | "https://chat.qwen.ai"
+            | "https://chatgpt.com"
+    )
+}
+
+fn is_allowed_bridge_origin(origin: &str) -> bool {
+    is_extension_origin(origin) || is_supported_ai_site_origin(origin)
+}
+
 struct ExtStreamGuard {
     mgr: crate::aistudio::AiStudioManager,
     client_id: String,
@@ -898,10 +915,10 @@ async fn handle_ui_extension_bridge(
     body: &Bytes,
 ) -> Response {
     if let Some(o) = req_origin {
-        if !is_extension_origin(o) {
+        if !is_allowed_bridge_origin(o) {
             return (
                 StatusCode::FORBIDDEN,
-                Json(json!({ "ok": false, "error": "extension origin required" })),
+                Json(json!({ "ok": false, "error": "extension or supported AI site origin required" })),
             )
                 .into_response();
         }
@@ -985,7 +1002,7 @@ async fn handle_ui_extension_bridge(
             .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
             .into_response();
         ui_security_headers(&mut resp, embed_origins);
-        if let Some(o) = req_origin.filter(|s| is_extension_origin(s)) {
+        if let Some(o) = req_origin.filter(|s| is_allowed_bridge_origin(s)) {
             if let Ok(v) = o.trim().parse() {
                 resp.headers_mut()
                     .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
@@ -1012,7 +1029,7 @@ async fn handle_ui_extension_bridge(
     };
     let mut resp = Json(out).into_response();
     ui_security_headers(&mut resp, embed_origins);
-    if let Some(o) = req_origin.filter(|s| is_extension_origin(s)) {
+    if let Some(o) = req_origin.filter(|s| is_allowed_bridge_origin(s)) {
         if let Ok(v) = o.trim().parse() {
             resp.headers_mut()
                 .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
@@ -1056,7 +1073,7 @@ async fn handle_ui_request(
             resp.headers_mut()
                 .insert(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS".parse().unwrap());
         } else if is_ext_route {
-            if let Some(o) = req_origin.filter(|s| is_extension_origin(s)) {
+            if let Some(o) = req_origin.filter(|s| is_allowed_bridge_origin(s)) {
                 if let Ok(v) = o.trim().parse() {
                     resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
                 }
@@ -1141,6 +1158,7 @@ async fn handle_ui_request(
                 | "/api/events"
                 | "/api/embed/catalog"
                 | "/api/film-fichier"
+                | "/api/userscript/rebound-mcp-bridge.user.js"
         );
     let Some(scope) = authenticate_ui_request(&state, &headers, &query, allow_query_token) else {
         let mut resp = (StatusCode::UNAUTHORIZED, Json(json!({ "erreur": "invalid token" }))).into_response();
@@ -1190,6 +1208,27 @@ async fn handle_ui_request(
         let mut resp = handle_ui_project_icon(&state, &query);
         ui_security_headers(&mut resp, &embed_origins);
         apply_ui_cors(&mut resp, req_origin, &cors_origins);
+        return resp;
+    }
+
+    if method == Method::GET && path == "/api/userscript/rebound-mcp-bridge.user.js" {
+        let script = crate::aistudio::build_tampermonkey_userscript(state.port, &state.ext_token);
+        let mut resp = (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            script,
+        )
+            .into_response();
+        if query.get("download").map(String::as_str) == Some("1") {
+            resp.headers_mut().insert(
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"rebound-mcp-bridge.user.js\"".parse().unwrap(),
+            );
+        }
+        ui_security_headers(&mut resp, &embed_origins);
         return resp;
     }
 

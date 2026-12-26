@@ -437,6 +437,10 @@ pub fn token_file() -> PathBuf {
     easy_mcp_home().join("token")
 }
 
+pub fn ext_token_file() -> PathBuf {
+    easy_mcp_home().join("ext-token")
+}
+
 pub fn recent_projects_file() -> PathBuf {
     easy_mcp_home().join("recent-projects.json")
 }
@@ -1040,6 +1044,21 @@ pub fn load_or_create_token(explicit: Option<&str>, rotate: bool) -> String {
             if trimmed.len() >= 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
                 return trimmed.to_string();
             }
+        }
+    }
+    let fresh = random_hex(24);
+    let _ = write_atomic(&path, format!("{fresh}\n").as_bytes(), true);
+    fresh
+}
+
+/// Loads or generates the persistent least-privilege bridge token shared with the unpacked
+/// Chrome/Firefox browser extension and Tampermonkey userscript (never the UI admin token).
+pub fn load_or_create_ext_token() -> String {
+    let path = ext_token_file();
+    if let Ok(saved) = fs::read_to_string(&path) {
+        let trimmed = saved.trim();
+        if trimmed.len() >= 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            return trimmed.to_string();
         }
     }
     let fresh = random_hex(24);

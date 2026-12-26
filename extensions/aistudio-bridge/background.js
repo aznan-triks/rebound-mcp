@@ -1,7 +1,9 @@
 /* global chrome, importScripts, ReboundProtocol */
 'use strict';
 
-importScripts('protocol.js');
+if (typeof importScripts === 'function') {
+  importScripts('protocol.js');
+}
 
 const DEFAULT_SETTINGS = {
   mode: 'full_auto', // 'full_auto' | 'read_auto' | 'manual'
@@ -1124,6 +1126,10 @@ function detectExtensionBrowserName() {
     if (typeof navigator !== 'undefined') {
       if (navigator.brave && typeof navigator.brave.isBrave === 'function') return 'Brave';
       const ua = String(navigator.userAgent || '');
+      if (/\bLibreWolf\//i.test(ua)) return 'LibreWolf';
+      if (/\bWaterfox\//i.test(ua)) return 'Waterfox';
+      if (/\bZen\//i.test(ua)) return 'Zen';
+      if (/\bFirefox\//i.test(ua)) return 'Firefox';
       if (/\bEdg\//.test(ua)) return 'Edge';
       if (/\bVivaldi\//.test(ua)) return 'Vivaldi';
       if (/\bOPR\//.test(ua)) return 'Opera';
@@ -1328,12 +1334,25 @@ async function execTypedTabScript(tabId, func, args, world) {
   if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') {
     throw new Error('chrome.scripting unavailable');
   }
-  const results = await chrome.scripting.executeScript({
+  const spec = {
     target: { tabId },
     func,
     args: Array.isArray(args) ? args : [],
-    world: world || 'ISOLATED',
-  });
+  };
+  if (world && world !== 'ISOLATED') {
+    spec.world = world;
+  }
+  let results;
+  try {
+    results = await chrome.scripting.executeScript(spec);
+  } catch (err) {
+    if (spec.world) {
+      delete spec.world;
+      results = await chrome.scripting.executeScript(spec);
+    } else {
+      throw err;
+    }
+  }
   return Array.isArray(results) && results.length ? results[0].result : null;
 }
 

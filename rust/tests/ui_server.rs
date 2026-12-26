@@ -759,4 +759,31 @@ async fn ui_integrations_snippets_embed_validation_and_disconnect_auto() {
         .await;
     assert_eq!(disc["ok"], Value::Bool(true));
     assert_eq!(disc["status"]["connected"], Value::Bool(false));
+
+    // 5. Firefox extension path & standalone Tampermonkey userscript endpoint
+    assert!(
+        snips["aiStudioFirefoxExtDir"]
+            .as_str()
+            .is_some_and(|s| s.contains("aistudio-bridge-firefox")),
+        "snippets must expose aiStudioFirefoxExtDir: {snips}"
+    );
+    assert_eq!(
+        snips["userscriptPath"].as_str(),
+        Some("/api/userscript/rebound-mcp-bridge.user.js")
+    );
+    let tm_resp = ui
+        .client
+        .get(format!(
+            "{}/api/userscript/rebound-mcp-bridge.user.js?t={}",
+            ui.base_url, ui.token
+        ))
+        .send()
+        .await
+        .expect("GET userscript failed");
+    assert_eq!(tm_resp.status().as_u16(), 200);
+    let tm_body = tm_resp.text().await.expect("read userscript body");
+    assert!(tm_body.starts_with("// ==UserScript=="));
+    assert!(tm_body.contains("// @grant        GM_xmlhttpRequest"));
+    assert!(tm_body.contains("window.__reboundCdpSend = function"));
+    assert!(!tm_body.contains("eval("));
 }

@@ -1,0 +1,111 @@
+{
+  "manifest_version": 3,
+  "name": "rebound-mcp for AI Studio, Gemini, Claude, DeepSeek & Qwen",
+  "version": "3.63.0",
+  "description": "Connect Google AI Studio, Gemini Web, Claude.ai, DeepSeek, and Qwen to local rebound-mcp folders (Chat-to-Agent bridge, Full Auto, Auto-Continue, live quota tracking).",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "rebound-mcp-bridge@rebound-mcp.local",
+      "strict_min_version": "128.0"
+    }
+  },
+  "permissions": [
+    "storage",
+    "clipboardWrite",
+    "alarms",
+    "scripting",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://*.ts.net/*",
+    "https://*.trycloudflare.com/*",
+    "https://aistudio.google.com/*",
+    "https://gemini.google.com/*",
+    "https://claude.ai/*",
+    "https://chat.deepseek.com/*",
+    "https://chat.qwen.ai/*",
+    "https://chatgpt.com/*",
+    "https://colab.research.google.com/*",
+    "https://drive.google.com/*"
+  ],
+  "background": {
+    "scripts": [
+      "protocol.js",
+      "background.js"
+    ]
+  },
+  "action": {
+    "default_title": "rebound-mcp for AI Studio, Gemini, Claude, DeepSeek & Qwen",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icon.png",
+      "48": "icon.png",
+      "128": "icon.png"
+    }
+  },
+  "icons": {
+    "16": "icon.png",
+    "48": "icon.png",
+    "128": "icon.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://aistudio.google.com/*"
+      ],
+      "js": [
+        "telemetry-main.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://aistudio.google.com/*"
+      ],
+      "js": [
+        "protocol.js",
+        "power.js",
+        "content.js"
+      ],
+      "css": [
+        "overlay.css"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "gemini-usage-main.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://claude.ai/*"
+      ],
+      "js": [
+        "autocontinue.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://chat.deepseek.com/*",
+        "https://chat.qwen.ai/*"
+      ],
+      "js": [
+        "protocol.js",
+        "chat-agent.js",
+        "autocontinue.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

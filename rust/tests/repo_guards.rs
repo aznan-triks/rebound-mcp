@@ -212,6 +212,20 @@ fn version_parity_across_manifests() {
         "version mismatch: rust/Cargo.toml={cargo_ver} vs extensions/aistudio-bridge/manifest.json={ext_ver}"
     );
 
+    let ff_manifest_path = root.join("extensions/aistudio-bridge/manifest.firefox.json");
+    let ff_manifest: Value = serde_json::from_str(
+        &fs::read_to_string(&ff_manifest_path)
+            .expect("failed to read Firefox extension manifest.firefox.json"),
+    )
+    .expect("invalid JSON in Firefox manifest.firefox.json");
+    let ff_ver = ff_manifest["version"]
+        .as_str()
+        .expect("version missing in extensions/aistudio-bridge/manifest.firefox.json");
+    assert_eq!(
+        cargo_ver, ff_ver,
+        "version mismatch: rust/Cargo.toml={cargo_ver} vs extensions/aistudio-bridge/manifest.firefox.json={ff_ver}"
+    );
+
     let publish_path = root.join("publish.json");
     if publish_path.exists() {
         let pub_json: Value = serde_json::from_str(

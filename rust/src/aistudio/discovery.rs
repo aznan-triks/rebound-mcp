@@ -44,6 +44,18 @@ pub fn normalize_browser_family(raw: &str) -> String {
     if low.is_empty() || low == "auto" {
         return "auto".to_string();
     }
+    if low.contains("librewolf") {
+        return "librewolf".to_string();
+    }
+    if low.contains("waterfox") {
+        return "waterfox".to_string();
+    }
+    if low.contains("firefox") || low.contains("gecko") {
+        return "firefox".to_string();
+    }
+    if low == "zen" || low.contains("zen browser") || low.contains("zen (") {
+        return "zen".to_string();
+    }
     if low.contains("brave") {
         return "brave".to_string();
     }

@@ -203,6 +203,9 @@ pub(super) async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, 
     }
     .to_string_lossy()
     .to_string();
+    let ai_studio_firefox_ext_dir = crate::aistudio::sync_unpacked_firefox_extension_dir()
+        .to_string_lossy()
+        .to_string();
     let local_or_mcp = if !local_mcp_url.is_empty() {
         local_mcp_url.as_str()
     } else {
@@ -341,6 +344,8 @@ pub(super) async fn handle_ui_snippets(state: &UiState, query: &HashMap<String, 
         "geminiCli": gemini_cli_json,
         "aiStudioBundle": ai_studio_bundle,
         "aiStudioExtDir": ai_studio_ext_dir,
+        "aiStudioFirefoxExtDir": ai_studio_firefox_ext_dir,
+        "userscriptPath": "/api/userscript/rebound-mcp-bridge.user.js",
         "claudeCodePermissions": claude_code_permissions,
         "embedUrl": ui_embed_url,
         "iframeHtml": iframe_html,

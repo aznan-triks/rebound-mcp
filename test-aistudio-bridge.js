@@ -6910,6 +6910,30 @@ function freePort() {
           acSrc109.includes('Pack 1-Shot'),
         JSON.stringify({ recBlockedDefault109: recBlockedDefault109.reason, recAllowedLocal109: recAllowedLocal109.reason, packLen: pack109.length })
       );
+
+      // 110. v3.63.0 Firefox MV3 extension & Tampermonkey integration
+      const ffManifest110 = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.firefox.json'), 'utf8'));
+      const chromeManifest110 = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8'));
+      const integrateSrc110 = fs.readFileSync(path.join(__dirname, 'interface', 'modules', 'integrate.js'), 'utf8');
+      ok(
+        'v3.63.0 provides Firefox MV3 manifest (Gecko background.scripts, no contentSettings), Firefox UA detection & Tampermonkey install UI',
+        ffManifest110.manifest_version === 3 &&
+          ffManifest110.version === chromeManifest110.version &&
+          ffManifest110.browser_specific_settings &&
+          ffManifest110.browser_specific_settings.gecko &&
+          ffManifest110.browser_specific_settings.gecko.id === 'rebound-mcp-bridge@rebound-mcp.local' &&
+          Array.isArray(ffManifest110.background && ffManifest110.background.scripts) &&
+          ffManifest110.background.scripts.includes('protocol.js') &&
+          ffManifest110.background.scripts.includes('background.js') &&
+          !ffManifest110.permissions.includes('contentSettings') &&
+          bgSrc109.includes("typeof importScripts === 'function'") &&
+          bgSrc109.includes("return 'Firefox'") &&
+          bgSrc109.includes("return 'LibreWolf'") &&
+          bgSrc109.includes("return 'Zen'") &&
+          integrateSrc110.includes('aistudio-open-firefox-ext-dir') &&
+          integrateSrc110.includes('/api/userscript/rebound-mcp-bridge.user.js'),
+        JSON.stringify({ ffVer: ffManifest110.version, bgScripts: ffManifest110.background && ffManifest110.background.scripts })
+      );
     }
   }
 

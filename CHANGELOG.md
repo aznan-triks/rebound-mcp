@@ -3,6 +3,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.63.0] - 2026-12-26 -- Fix Linux WebKitGTK Local-URL Browser Spam, Firefox MV3 Extension & Standalone Tampermonkey Userscript
+
+### Fixed
+
+**Plain** :
+- **Stopped external browser window spam on Linux launch**: on Linux (WebKitGTK), the native Studio window previously intercepted `<iframe>` loads (such as live Studio project previews on ephemeral `http://127.0.0.1:<port>/...` ports or local dev servers) as non-UI navigations and spawned an external browser window (`xdg-open`) on every load or refresh. Loopback HTTP/HTTPS frames (`127.0.0.1`, `localhost`, `[::1]`) now stay inside the native WebView (matching the UI CSP `frame-src`), only explicit external `http://`/`https://` links open in the system browser, and a short deduplication/burst guard prevents rapid duplicate browser spawns.
+
+### Added
+
+**Plain** :
+- **Firefox / Zen / LibreWolf MV3 Extension (`aistudio-bridge-firefox`)**: rebound-mcp now automatically generates and keeps synchronized a dedicated Firefox MV3 extension folder (`<data-dir>/extension/aistudio-bridge-firefox/`) with Gecko `browser_specific_settings`, event-page `background.scripts` (`protocol.js` + `background.js`), no Chrome-only `contentSettings` permission, and live Firefox/LibreWolf/Waterfox/Zen detection — accessible in one click via **Integrate -> Browser Bridge -> Firefox extension**.
+- **Standalone Tampermonkey / Violentmonkey Userscript (`rebound-mcp-bridge.user.js`)**: full browser bridge packaged as a single CSP/Trusted-Types-safe `.user.js` script (zero `eval()`, works permanently in Firefox, Zen, LibreWolf, Chrome, Brave, Edge, and Safari via `GM_xmlhttpRequest`) backed by a persistent least-privilege bridge token (`<data-dir>/ext-token`) and full `/api/ext/rpc` MCP support (`GET_STATE`, `EXECUTE_CALLS`, `BUILD_ONESHOT_PACK`, `LIST_PROJECT_FILES`, `GET_HANDOFF_SNAPSHOT`, `ACCOUNT_GUARD_*`, attachments). Install in 1 click, download, or copy directly from **Integrate -> Browser Bridge**.
+
+**Technical** :
+- `rust/src/native_ui.rs`: replaced naive prefix matching in `is_local_ui_url()` with parsed `url::Url` host/port checks (`is_loopback_host()`, `is_loopback_http_url()`, `is_http_or_https_url()`, `is_internal_webview_scheme()`), added `decide_navigation()` (`AllowInWebView` / `OpenExternally` / `DenySilently`), restricted `with_new_window_req_handler()` to `http`/`https` URLs, added `ExternalOpenGuard` (1.5 s per-URL dedup + 3 opens / 5 s burst cap) via `open_external_url_guarded()`, and added unit tests.
+- `extensions/aistudio-bridge/manifest.firefox.json`, `extensions/aistudio-bridge/background.js`: added Firefox MV3 Gecko manifest, guarded `importScripts('protocol.js')` for Firefox event pages, added `Firefox`/`LibreWolf`/`Waterfox`/`Zen` detection in `detectExtensionBrowserName()`, and added safe `world` fallback in `execTypedTabScript()`.
+- `rust/src/config.rs`, `rust/src/aistudio.rs`, `rust/src/aistudio/discovery.rs`, `rust/src/ui.rs`, `rust/src/ui/actions.rs`, `rust/src/ui/prefs_snippets.rs`: added persistent `load_or_create_ext_token()` (`ext-token`), `managed_firefox_extension_dir()` / `sync_unpacked_firefox_extension_to()` / `sync_unpacked_firefox_extension_dir()`, `build_tampermonkey_userscript()`, shared `ext_mcp_bridge` (`LocalMcpBridge`) + `BUILD_ONESHOT_PACK` in `handle_extension_rpc()`, `GET /api/userscript/rebound-mcp-bridge.user.js`, supported AI-site origin CORS check on `/api/ext/*` (still requiring valid `X-Ext-Token`), `aistudio-open-firefox-ext-dir` action, and `aiStudioFirefoxExtDir` / `userscriptPath` in `/api/snippets`.
+- `interface/modules/integrate.js`, `interface/textes.json`, `rust/tests/repo_guards.rs`, `rust/src/aistudio/tests.rs`, `test-aistudio-bridge.js`, `regressions.json`, `publish.json`, `rust/Cargo.toml`, `rust/Cargo.lock`, `extensions/aistudio-bridge/{manifest.json,manifest.firefox.json,content.js,autocontinue.js}`: wired Firefox & Tampermonkey UI controls with full FR/EN parity, bumped to `3.63.0`, and added Rust + bridge test `#110`.
+
 ## [3.62.0] - 2026-12-26 -- DeepThink 1-Shot Brain, Thought-Aware Local Execution & Zero-Reply Context Packs (No API Required)
 
 ### Added
