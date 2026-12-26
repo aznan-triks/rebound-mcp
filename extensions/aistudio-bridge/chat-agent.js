@@ -144,7 +144,8 @@
    * - Only recovers the LAST drafted <rebound_call> block (avoids earlier brainstormed drafts).
    * - Pure read-only calls can auto-run; ANY write/side-effect call ALWAYS requires explicit approval.
    */
-  function recoverCallsFromThought(replyText, thoughtText, protocol) {
+  function recoverCallsFromThought(replyText, thoughtText, protocol, opts) {
+    const o = opts || {};
     if (!protocol || typeof protocol.extractToolCalls !== 'function') {
       return { recovered: false, calls: [], allReadOnly: false, requiresApproval: false, source: '', reason: 'no_protocol' };
     }
@@ -158,7 +159,7 @@
       if (replyCalls.length > 0) {
         return { recovered: false, calls: [], allReadOnly: false, requiresApproval: false, source: '', reason: 'reply_has_calls' };
       }
-      if (/(?:^|\n)\s*\[REBOUND_(?:DONE|ASK)\]\s*$/i.test(reply)) {
+      if (!o.allowTerminalReply && /(?:^|\n)\s*\[REBOUND_(?:DONE|ASK)\]\s*$/i.test(reply)) {
         return { recovered: false, calls: [], allReadOnly: false, requiresApproval: false, source: '', reason: 'terminal_reply' };
       }
     }
@@ -461,6 +462,7 @@
   }
 
   const SLASH_COMMANDS = [
+    { cmd: '/pack', desc: 'Build 1-shot DeepThink context pack (apply locally, 0 auto-replies)' },
     { cmd: '/plan', desc: 'Insert current session plan (plan_manage)' },
     { cmd: '/diff', desc: 'Insert compact git diff summary' },
     { cmd: '/git', desc: 'Insert git status snapshot' },
@@ -540,18 +542,32 @@
     }
     secondaryNames.sort();
 
-    const lines = [
-      '<!-- REBOUND_MCP_START -->',
-      `${ARMED_MARKER_PREFIX}${projNames.join(',')}${ARMED_MARKER_SUFFIX}`,
-      `[rebound-mcp bridge active] Projects: ${projects.map(p => `${p.name}${p.folder ? ` (${p.folder})` : ''}`).join(' | ') || primaryName}`,
-      'IMPORTANT: rebound-mcp is a text bridge (NOT a native/internal function call). To run a local tool, WRITE ONE literal <rebound_call> block with strict JSON inside a ```json fence directly in your visible reply (never inside thoughts/reasoning, never via web search), then STOP immediately (never invent <rebound_results>):',
-      '<rebound_call>',
-      '```json',
-      `{"project":"${primaryName}","tool":"batch_read","arguments":{"calls":[{"tool":"list_directory","arguments":{}},{"tool":"read_file","arguments":{"path":"AGENTS.md"}}]}}`,
-      '```',
-      '</rebound_call>',
-      `Rules: 1) Always set "project" (${projNames.length > 1 ? projNames.map(n => `"${n}"`).join('|') : `"${primaryName}"`}). 2) MINIMIZE ROUND-TRIPS to stay under platform anti-flood limits: ALWAYS group multiple reads into ONE batch_read and multiple edits/commands into ONE batch (never read 1 file per turn or poll job_status in tight loops); pass offset/limit on large files. 3) Read AGENTS.md first if present. 4) When completely done (no more tool calls), answer normally and end with [REBOUND_DONE] (or [REBOUND_ASK] if blocked on user input).`,
-    ];
+    const isLocalOnly = String(o.mode || '').toLowerCase() === 'local_only';
+    const lines = isLocalOnly
+      ? [
+          '<!-- REBOUND_MCP_START -->',
+          `${ARMED_MARKER_PREFIX}${projNames.join(',')}${ARMED_MARKER_SUFFIX}`,
+          `[rebound-mcp Local 1-Shot mode — ZERO automated chat replies] Projects: ${projects.map(p => `${p.name}${p.folder ? ` (${p.folder})` : ''}`).join(' | ') || primaryName}`,
+          'IMPORTANT: Rebound Thought-Bridge reads BOTH your DeepThink/thinking trace and your final reply. Zero automated messages will be sent back to this chat (anti-ban 1-shot mode). Reason deeply in your thinking trace, and emit ONE self-contained <rebound_call> block (apply_patch, edit_file, write_files, batch, or execute_command) with strict JSON inside ```json directly in your thinking trace OR your final reply — the user will click "Apply Locally (0 reply)" to run it on disk without replying to this chat:',
+          '<rebound_call>',
+          '```json',
+          `{"project":"${primaryName}","tool":"apply_patch","arguments":{"patch":"..."}}`,
+          '```',
+          '</rebound_call>',
+          `Rules: 1) Always set "project" (${projNames.length > 1 ? projNames.map(n => `"${n}"`).join('|') : `"${primaryName}"`}). 2) Do NOT request multi-turn file-by-file reads; work from the provided context in one pass (put the <rebound_call> in your thinking trace if you want a clean human-only visible reply, or in your visible reply). 3) End your visible summary with [REBOUND_DONE].`,
+        ]
+      : [
+          '<!-- REBOUND_MCP_START -->',
+          `${ARMED_MARKER_PREFIX}${projNames.join(',')}${ARMED_MARKER_SUFFIX}`,
+          `[rebound-mcp bridge active] Projects: ${projects.map(p => `${p.name}${p.folder ? ` (${p.folder})` : ''}`).join(' | ') || primaryName}`,
+          'IMPORTANT: rebound-mcp is a text bridge (NOT a native/internal function call). To run a local tool in multi-turn mode, WRITE ONE literal <rebound_call> block with strict JSON inside a ```json fence directly in your visible reply (never inside thoughts/reasoning for normal loops, never via web search), then STOP immediately (never invent <rebound_results>). Thought-Bridge also reads your DeepThink/thinking trace live: it prefetches read-only <rebound_call> blocks while you think, can recover a forgotten <rebound_call> from your thinking trace (with approval on writes), and in Local 1-Shot mode lets you emit a <rebound_call> in your thinking trace or reply so the user can click "Apply Locally (0 reply)":',
+          '<rebound_call>',
+          '```json',
+          `{"project":"${primaryName}","tool":"batch_read","arguments":{"calls":[{"tool":"list_directory","arguments":{}},{"tool":"read_file","arguments":{"path":"AGENTS.md"}}]}}`,
+          '```',
+          '</rebound_call>',
+          `Rules: 1) Always set "project" (${projNames.length > 1 ? projNames.map(n => `"${n}"`).join('|') : `"${primaryName}"`}). 2) MINIMIZE ROUND-TRIPS to stay under platform anti-flood limits: ALWAYS group multiple reads into ONE batch_read and multiple edits/commands into ONE batch (never read 1 file per turn or poll job_status in tight loops); pass offset/limit on large files. 3) Read AGENTS.md first if present. 4) When completely done (no more tool calls), answer normally and end with [REBOUND_DONE] (or [REBOUND_ASK] if blocked on user input).`,
+        ];
 
     if (coreSpecs.length) {
       lines.push(`Core tools (*=req): ${coreSpecs.join('; ')}`);
@@ -867,6 +883,68 @@
     return parts.join('\n\n');
   }
 
+  /**
+   * Builds a 1-shot DeepThink context pack for zero-auto-reply local workflows (/pack).
+   * Explicitly informs DeepSeek/Qwen that Rebound reads BOTH its thinking trace and final reply,
+   * and that it can emit ONE <rebound_call> inside its thinking trace OR final reply for 1-click
+   * local execution ("Apply Locally (0 reply)") with zero automated messages sent back to the chat.
+   */
+  function buildOneShotPackPrompt(opts) {
+    const o = opts || {};
+    const project = String(o.project || 'project').trim() || 'project';
+    const folder = String(o.folder || '').trim();
+    const userTask = String(o.userTask || '').trim();
+    const plan = String(o.plan || '').trim();
+    const gitStatus = String(o.gitStatus || '').trim();
+    const gitDiffStat = String(o.gitDiffStat || '').trim();
+    const files = Array.isArray(o.files) ? o.files : [];
+    const maxChars = Math.max(2500, Math.min(24000, Number(o.maxChars || 13500) || 13500));
+
+    const header = [
+      '<!-- REBOUND_MCP_START -->',
+      `${ARMED_MARKER_PREFIX}${project}${ARMED_MARKER_SUFFIX}`,
+      `[Local 1-Shot DeepThink Pack — ZERO automated replies] Project: ${project}${folder ? ` (${folder})` : ''}`,
+      'Rebound Thought-Bridge reads BOTH your DeepThink/thinking trace and your final reply. No automated follow-up messages will be sent back to this chat.',
+      `Instructions: Analyze everything below in one pass. You may place ONE self-contained <rebound_call> (apply_patch, edit_file, write_files, batch, or execute_command with "project":"${project}") directly inside your thinking trace OR your final reply — Rebound will extract it so the user can click "Apply Locally (0 reply)" without sending anything back to the chat. End your visible summary with [REBOUND_DONE].`,
+      '<!-- REBOUND_MCP_END -->',
+    ].join('\n');
+
+    const sections = [header];
+    if (userTask) {
+      sections.push(`## Task\n${userTask}`);
+    }
+    if (plan && !/No active plan/i.test(plan)) {
+      sections.push(`## Plan\n${plan.slice(0, 1200)}`);
+    }
+    if (gitStatus) {
+      sections.push(`## Git status\n\`\`\`\n${gitStatus.slice(0, 1200)}\n\`\`\``);
+    }
+    if (gitDiffStat) {
+      sections.push(`## Git diff\n\`\`\`diff\n${gitDiffStat.slice(0, 2200)}\n\`\`\``);
+    }
+
+    let used = sections.join('\n\n').length;
+    if (files.length) {
+      const fileBlocks = [];
+      const remBudget = Math.max(800, maxChars - used - 200);
+      const perFile = Math.max(500, Math.min(4500, Math.floor(remBudget / files.length)));
+      for (const f of files) {
+        if (!f || !f.path || !f.content) continue;
+        const body = String(f.content);
+        const clipped = body.length > perFile ? `${body.slice(0, perFile)}\n... [truncated]` : body;
+        const block = `### ${f.path}\n\`\`\`\n${clipped}\n\`\`\``;
+        if (used + block.length > maxChars && fileBlocks.length > 0) break;
+        used += block.length + 2;
+        fileBlocks.push(block);
+      }
+      if (fileBlocks.length) {
+        sections.push(`## Bundled files (${fileBlocks.length})\n\n${fileBlocks.join('\n\n')}`);
+      }
+    }
+
+    return sections.join('\n\n');
+  }
+
   function savePendingHandoff(origin, payload) {
     try {
       if (typeof localStorage === 'undefined' || !origin) return false;
@@ -1126,6 +1204,7 @@
     const callStatuses = (ctx && ctx.callStatuses) || new Map(); // turnKey -> { status, results, ms }
     const pendingInfo = (ctx && ctx.pendingToolCalls) || null;
     const onApprove = (ctx && typeof ctx.onApprove === 'function') ? ctx.onApprove : null;
+    const onApplyLocal = (ctx && typeof ctx.onApplyLocal === 'function') ? ctx.onApplyLocal : null;
     const onReject = (ctx && typeof ctx.onReject === 'function') ? ctx.onReject : null;
     const confirmDestructive = !(ctx && ctx.confirmDestructive === false);
 
@@ -1309,17 +1388,20 @@
 
           const badge = rootDoc.createElement('span');
           badge.className = `rebound-tc-badge ${cardStatus}`;
-          const fromThoughtTag = (callsFromThought || c.fromThought) ? ' · thought' : '';
+          const fromThoughtTag = (callsFromThought || c.fromThought) ? ' \u00b7 thought' : '';
+          const localOnlyTag = (stInfo && stInfo.appliedLocally) ? ' (0 reply)' : '';
           badge.textContent = cardStatus === 'pending'
-            ? (pendingInfo && pendingInfo.fromThought
-              ? 'Approve (from thought)'
-              : (pendingInfo && pendingInfo.webToolsActive ? 'Approve (Web Search ON)' : 'Approval needed'))
+            ? (pendingInfo && pendingInfo.effectiveMode === 'local_only'
+              ? `Apply Locally (0 reply)${fromThoughtTag}`
+              : (pendingInfo && pendingInfo.fromThought
+                ? 'Approve (from thought)'
+                : (pendingInfo && pendingInfo.webToolsActive ? 'Approve (Web Search ON)' : 'Approval needed')))
             : cardStatus === 'running'
               ? `Running...${fromThoughtTag}`
               : cardStatus === 'ok'
-                ? `\u2713 ${perRes && typeof perRes.ms === 'number' ? `${perRes.ms}ms` : 'done'}${perRes && perRes.prefetched ? ' (prefetched)' : (perRes && perRes.cachedDelta ? ' (cache)' : '')}${fromThoughtTag}`
+                ? `\u2713 ${perRes && typeof perRes.ms === 'number' ? `${perRes.ms}ms` : 'done'}${localOnlyTag}${perRes && perRes.prefetched ? ' (prefetched)' : (perRes && perRes.cachedDelta ? ' (cache)' : '')}${fromThoughtTag}`
                 : cardStatus === 'error'
-                  ? `\u2717 error${fromThoughtTag}`
+                  ? `\u2717 error${localOnlyTag}${fromThoughtTag}`
                   : 'queued';
           head.append(left, badge);
           card.append(head);
@@ -1336,10 +1418,22 @@
           det.append(sum, pre);
           card.append(det);
 
-          if (isPending && cIdx === calls.length - 1 && (onApprove || onReject)) {
+          if (isPending && cIdx === calls.length - 1 && (onApprove || onApplyLocal || onReject)) {
             const act = rootDoc.createElement('div');
             act.className = 'rebound-tc-actions';
-            if (onApprove) {
+            const isLocalMode = Boolean(pendingInfo && pendingInfo.effectiveMode === 'local_only');
+            if (onApplyLocal && isLocalMode) {
+              const bLoc = rootDoc.createElement('button');
+              bLoc.type = 'button';
+              bLoc.className = 'rebound-tc-btn approve';
+              bLoc.textContent = calls.length > 1 ? `Apply Locally (${calls.length}, 0 reply)` : 'Apply Locally (0 reply)';
+              bLoc.addEventListener('click', ev => {
+                ev.stopPropagation();
+                onApplyLocal(pendingInfo);
+              });
+              act.append(bLoc);
+            }
+            if (onApprove && !isLocalMode) {
               const bApp = rootDoc.createElement('button');
               bApp.type = 'button';
               bApp.className = 'rebound-tc-btn approve';
@@ -1349,6 +1443,18 @@
                 onApprove(pendingInfo);
               });
               act.append(bApp);
+            }
+            if (onApplyLocal && !isLocalMode) {
+              const bLocAlt = rootDoc.createElement('button');
+              bLocAlt.type = 'button';
+              bLocAlt.className = 'rebound-tc-btn';
+              bLocAlt.textContent = 'Apply Locally (0 reply)';
+              bLocAlt.title = 'Run locally on disk without sending any <rebound_results> reply back to the chat';
+              bLocAlt.addEventListener('click', ev => {
+                ev.stopPropagation();
+                onApplyLocal(pendingInfo);
+              });
+              act.append(bLocAlt);
             }
             if (onReject) {
               const bRej = rootDoc.createElement('button');
@@ -1594,6 +1700,7 @@
     estimateConversationContext,
     buildAntiDriftReminder,
     buildHandoffPrompt,
+    buildOneShotPackPrompt,
     savePendingHandoff,
     consumePendingHandoff,
     fuzzyMatchFiles,

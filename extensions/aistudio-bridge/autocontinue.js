@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.61.0';
+  const AUTOCONTINUE_VERSION = '3.62.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -7445,11 +7445,11 @@
       toolBridgeMode: (() => {
         try {
           const saved = localStorage.getItem(`rebound_chat_mode_v1:${adapter.id}`);
-          return (saved === 'full_auto' || saved === 'read_auto' || saved === 'manual') ? saved : 'full_auto';
+          return (saved === 'full_auto' || saved === 'read_auto' || saved === 'manual' || saved === 'local_only') ? saved : 'full_auto';
         } catch {
           return 'full_auto';
         }
-      })(), // 'full_auto' | 'read_auto' | 'manual' (DeepSeek/Qwen <rebound_call> bridge)
+      })(), // 'full_auto' | 'read_auto' | 'manual' | 'local_only' (DeepSeek/Qwen <rebound_call> bridge)
       toolBridgeAllowWebWrites: (() => {
         try {
           const saved = localStorage.getItem(`rebound_chat_allow_web_writes_v1:${adapter.id}`);
@@ -8355,20 +8355,26 @@
           projects: selected,
           toolsByProject: state.toolBridgeToolsByProject,
           instructionsByProject: state.toolBridgeInstructionsByProject,
+          mode: state.toolBridgeMode || 'full_auto',
         });
       }
       return state.toolBridgeSystemPrompt || '';
     }
 
-    function approvePendingToolCalls(pInfo) {
+    function approvePendingToolCalls(pInfo, opts) {
       if (!pInfo || state.inFlight) return;
+      const localOnly = Boolean((opts && opts.localOnly) || pInfo.effectiveMode === 'local_only');
       state.inFlight = true;
-      runToolBridgeCalls(pInfo.calls, pInfo.turnKey, pInfo.lastTurn, pInfo.rawText, pInfo.webToolsActive, true, Boolean(pInfo.fromThought))
+      runToolBridgeCalls(pInfo.calls, pInfo.turnKey, pInfo.lastTurn, pInfo.rawText, pInfo.webToolsActive, true, Boolean(pInfo.fromThought), localOnly)
         .catch(() => {})
         .finally(() => {
           state.inFlight = false;
           render();
         });
+    }
+
+    function applyPendingToolCallsLocally(pInfo) {
+      return approvePendingToolCalls(pInfo, { localOnly: true });
     }
 
     function rejectPendingToolCalls(pInfo) {
@@ -8394,6 +8400,7 @@
             callStatuses: chatCallStatuses,
             pendingToolCalls: state.pendingToolCalls,
             onApprove: approvePendingToolCalls,
+            onApplyLocal: applyPendingToolCallsLocally,
             onReject: rejectPendingToolCalls,
             confirmDestructive: state.confirmDestructive !== false,
             getTurnKey: makeTurnKey,
@@ -8507,13 +8514,82 @@
       }
     }
 
+    async function runOneShotContextPack(composer, extraRaw) {
+      if (!adapter.supportsToolBridge || !CA || typeof CA.buildOneShotPackPrompt !== 'function') return false;
+      const comp = composer || adapter.findComposer(document);
+      if (!comp) {
+        addLog('stop', '/pack failed: composer not found', false);
+        return false;
+      }
+      if (!state.toolBridgeProjects.length && !state.toolBridgeExtInvalidated) {
+        await refreshToolBridgeState(false);
+      }
+      const selected = getSelectedToolBridgeProjects();
+      const primary = selected[0] ? selected[0].name : '';
+      const rawInput = String(extraRaw != null ? extraRaw : getEditableText(comp)).trim();
+      const paths = [];
+      const seenP = new Set();
+      const atRe = /@([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]{1,10})/g;
+      let am;
+      while ((am = atRe.exec(rawInput)) !== null) {
+        const p = am[1];
+        if (p && !seenP.has(p.toLowerCase())) {
+          seenP.add(p.toLowerCase());
+          paths.push(p);
+        }
+      }
+      const cleanedTokens = [];
+      for (const tok of rawInput.split(/\s+/).filter(Boolean)) {
+        if (/^@?[a-zA-Z0-9_./-]+\/[a-zA-Z0-9_./-]+\.[a-zA-Z0-9]{1,10}$/.test(tok) && paths.length < 8) {
+          const p = tok.replace(/^@+/, '');
+          if (!seenP.has(p.toLowerCase())) {
+            seenP.add(p.toLowerCase());
+            paths.push(p);
+            continue;
+          }
+        }
+        cleanedTokens.push(tok);
+      }
+      const userTask = cleanedTokens.join(' ').trim();
+      addLog('info', `Packing 1-shot DeepThink context${paths.length ? ` (${paths.length} file(s))` : ''}...`, true);
+      const pack = await sendToolBridgeMsg({
+        type: 'BUILD_ONESHOT_PACK',
+        project: primary,
+        paths,
+      }).catch(() => ({ ok: false }));
+      if (!(pack && pack.ok)) {
+        addLog('stop', `Pack 1-Shot failed: ${(pack && pack.error) || 'no connected project'}`, false);
+        return false;
+      }
+      state.toolBridgeMode = 'local_only';
+      try { localStorage.setItem(`rebound_chat_mode_v1:${adapter.id}`, 'local_only'); } catch { /* ignore */ }
+      const prompt = CA.buildOneShotPackPrompt({
+        project: pack.project || primary,
+        folder: pack.folder || '',
+        userTask,
+        plan: pack.plan || '',
+        gitStatus: pack.gitStatus || '',
+        gitDiffStat: pack.gitDiffStat || '',
+        files: pack.files || [],
+      });
+      setComposerValueNative(comp, prompt);
+      state.statusReason = '1-Shot pack ready — click Send manually (0 auto-replies)';
+      addLog('info', `Prepared 1-Shot DeepThink pack (${(pack.files || []).length} file(s), Local 1-Shot mode ON) — click Send`, true);
+      render();
+      return true;
+    }
+
     async function handleChatSlashCommand(composer, rawText) {
       if (!adapter.supportsToolBridge || !CA) return false;
       const trimmed = String(rawText || '').trim();
-      const cmdMatch = trimmed.match(/^\/(handoff|plan|diff|git|tools)\b(.*)$/i);
+      const cmdMatch = trimmed.match(/^\/(pack|handoff|plan|diff|git|tools)\b(.*)$/i);
       if (!cmdMatch) return false;
       const cmd = cmdMatch[1].toLowerCase();
       const extra = (cmdMatch[2] || '').trim();
+      if (cmd === 'pack') {
+        await runOneShotContextPack(composer, extra);
+        return true;
+      }
       if (cmd === 'handoff') {
         setComposerValueNative(composer, '');
         await runChatHandoff();
@@ -8630,7 +8706,7 @@
           const srvMode = resp.state.settings && resp.state.settings.mode;
           let hasLocalMode = false;
           try { hasLocalMode = Boolean(localStorage.getItem(`rebound_chat_mode_v1:${adapter.id}`)); } catch { /* ignore */ }
-          if (!hasLocalMode && (srvMode === 'full_auto' || srvMode === 'read_auto' || srvMode === 'manual')) {
+          if (!hasLocalMode && (srvMode === 'full_auto' || srvMode === 'read_auto' || srvMode === 'manual' || srvMode === 'local_only')) {
             state.toolBridgeMode = srvMode;
           }
           if (hasLocalMode || state.toolBridgeAllowWebWrites) {
@@ -8760,10 +8836,11 @@
       }
     }
 
-    async function runToolBridgeCalls(calls, turnKey, lastTurn, rawText, webToolsActive, userApproved, fromThought) {
+    async function runToolBridgeCalls(calls, turnKey, lastTurn, rawText, webToolsActive, userApproved, fromThought, localOnly) {
       const P = window.ReboundProtocol;
       if (!P) return false;
       const isFromThought = Boolean(fromThought || calls.some(c => c && c.fromThought));
+      const isLocalOnly = Boolean(localOnly || state.toolBridgeMode === 'local_only');
       state.pendingToolCalls = null;
       state.status = 'allowing';
       state.statusReason = isFromThought
@@ -8862,8 +8939,24 @@
 
       const elapsedMs = Date.now() - t0;
       const anyErr = mergedResults.some(r => r && !r.ok);
-      chatCallStatuses.set(turnKey, { status: anyErr ? 'error' : 'ok', calls, fromThought: isFromThought, results: mergedResults, ms: elapsedMs });
+      chatCallStatuses.set(turnKey, { status: anyErr ? 'error' : 'ok', calls, fromThought: isFromThought, appliedLocally: isLocalOnly, results: mergedResults, ms: elapsedMs });
       runChatDomEnhancement();
+
+      // Local 1-Shot mode: execute tools locally on disk and STOP with ZERO chat reply sent back.
+      if (isLocalOnly) {
+        seenToolTurnKeys.add(turnKey);
+        seenTurnKeys.add(turnKey);
+        lastProcessedEl = lastTurn;
+        lastProcessedRaw = lastTurn ? (lastTurn.textContent || '') : rawText;
+        const cleanActedLocal = lastTurn ? adapter.extractTurnText(lastTurn) : '';
+        markTurnActed(lastTurn, adapter.findModelTurns(document).length, cleanActedLocal);
+        const srcNoteLoc = isFromThought ? ' [thought]' : '';
+        state.status = 'done';
+        state.statusReason = `Applied ${calls.length} tool(s) locally (0 chat reply, ${elapsedMs}ms)`;
+        addLog('continue', `Applied ${calls.length} <rebound_call> locally${srcNoteLoc} (0 reply sent, ${elapsedMs}ms)`, !anyErr);
+        render();
+        return !anyErr;
+      }
 
       // Auto-attach images returned by MCP tools (especially useful on Qwen multimodal)
       let attachedImgs = 0;
@@ -10448,6 +10541,7 @@
         !seenToolTurnKeys.has(turnKey)
       ) {
         const P = window.ReboundProtocol;
+        const isLocalOnlyMode = state.toolBridgeMode === 'local_only';
         let toolCalls = cleanText ? P.extractToolCalls(cleanText) : [];
         let recoveredFromThought = false;
         let thoughtRequiresApproval = false;
@@ -10460,16 +10554,18 @@
         ) {
           const thoughtText = adapter.extractThoughtText(lastTurn, document);
           if (thoughtText) {
-            const rec = CA.recoverCallsFromThought(cleanText, thoughtText, P);
+            const rec = CA.recoverCallsFromThought(cleanText, thoughtText, P, { allowTerminalReply: isLocalOnlyMode });
             if (rec && rec.recovered && Array.isArray(rec.calls) && rec.calls.length > 0) {
               toolCalls = rec.calls;
               recoveredFromThought = true;
-              thoughtRequiresApproval = Boolean(rec.requiresApproval);
+              thoughtRequiresApproval = Boolean(rec.requiresApproval || isLocalOnlyMode);
               addLog(
                 'info',
-                thoughtRequiresApproval
-                  ? `Recovered ${toolCalls.length} write call(s) from thought — approval required`
-                  : `Recovered ${toolCalls.length} read-only call(s) from thought`,
+                isLocalOnlyMode
+                  ? `Extracted ${toolCalls.length} call(s) from DeepThink for 1-click local apply (0 reply)`
+                  : (thoughtRequiresApproval
+                    ? `Recovered ${toolCalls.length} write call(s) from thought — approval required`
+                    : `Recovered ${toolCalls.length} read-only call(s) from thought`),
                 true
               );
             }
@@ -10481,37 +10577,50 @@
           const allowWebWrites = Boolean(state.toolBridgeAllowWebWrites);
           const effectiveWebGuard = webToolsActive && !(allowWebWrites && rawMode === 'full_auto');
           const effectiveMode = state.safeMode ? 'manual' : ((effectiveWebGuard && rawMode !== 'manual') ? 'read_auto' : rawMode);
+          const resolvedMode = rawMode === 'local_only' ? 'local_only' : effectiveMode;
           const hasWrite = toolCalls.some(c => c.valid && typeof P.isWriteTool === 'function' && P.isWriteTool(c.tool));
-          if (thoughtRequiresApproval || effectiveMode === 'manual' || (effectiveMode === 'read_auto' && hasWrite)) {
+          if (resolvedMode === 'local_only' || thoughtRequiresApproval || resolvedMode === 'manual' || (resolvedMode === 'read_auto' && hasWrite)) {
             state.pendingToolCalls = {
               turnKey,
               calls: toolCalls,
               lastTurn,
               rawText,
               webToolsActive,
-              effectiveMode,
+              effectiveMode: resolvedMode,
               fromThought: recoveredFromThought,
             };
             state.status = 'done';
-            state.statusReason = recoveredFromThought
-              ? 'MCP approval needed (recovered from thought)'
-              : (effectiveWebGuard && rawMode !== 'read_auto'
-                ? 'MCP approval needed (web search active)'
-                : 'MCP approval needed: tool call');
+            state.statusReason = resolvedMode === 'local_only'
+              ? `Local 1-Shot ready${recoveredFromThought ? ' (from thought)' : ''} — click Apply Locally (0 reply)`
+              : (recoveredFromThought
+                ? 'MCP approval needed (recovered from thought)'
+                : (effectiveWebGuard && rawMode !== 'read_auto'
+                  ? 'MCP approval needed (web search active)'
+                  : 'MCP approval needed: tool call'));
             state.drawerOpen = true;
             addLog('ask', state.statusReason, true);
-            notifyAgentAskIfNeeded('approval', turnKey, `${toolCalls.length} tool call(s) awaiting approval${recoveredFromThought ? ' (from thought)' : ''}`);
+            notifyAgentAskIfNeeded('approval', turnKey, `${toolCalls.length} tool call(s) ready${resolvedMode === 'local_only' ? ' (Apply Locally, 0 reply)' : (recoveredFromThought ? ' (from thought)' : '')}`);
             runChatDomEnhancement();
             render();
             return;
           }
           state.inFlight = true;
           try {
-            await runToolBridgeCalls(toolCalls, turnKey, lastTurn, rawText, webToolsActive, false, recoveredFromThought);
+            await runToolBridgeCalls(toolCalls, turnKey, lastTurn, rawText, webToolsActive, false, recoveredFromThought, false);
           } finally {
             state.inFlight = false;
             render();
           }
+          return;
+        }
+        if (isLocalOnlyMode) {
+          // Local 1-Shot mode never sends automated continuation messages back to the chat.
+          lastProcessedEl = lastTurn;
+          lastProcessedRaw = rawText;
+          if (cleanText) seenTurnKeys.add(turnKey);
+          state.status = 'done';
+          state.statusReason = 'Local 1-Shot complete (0 auto-reply sent)';
+          render();
           return;
         }
       }
@@ -12687,6 +12796,13 @@
           const pLbl = document.createElement('span');
           pLbl.className = 'muted';
           pLbl.textContent = `${pInfo.calls.length} call(s) waiting${pInfo.fromThought ? ' (from thought)' : (pInfo.webToolsActive ? ' (web search ON)' : '')}`;
+          const bApplyLocal = Object.assign(document.createElement('button'), {
+            type: 'button',
+            className: 'btn sm' + (pInfo.effectiveMode === 'local_only' ? ' primary' : ''),
+            textContent: 'Apply Locally (0 reply)',
+            title: 'Run locally on disk without sending any <rebound_results> message back to this chat',
+          });
+          bApplyLocal.addEventListener('click', () => applyPendingToolCallsLocally(pInfo));
           const bApprove = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm primary', textContent: 'Approve & Run' });
           bApprove.addEventListener('click', () => approvePendingToolCalls(pInfo));
           const bAcceptAll = Object.assign(document.createElement('button'), {
@@ -12717,7 +12833,11 @@
               onConfirm: () => rejectPendingToolCalls(pInfo),
             });
           });
-          pRow.append(pLbl, bApprove, bAcceptAll, bReject);
+          if (pInfo.effectiveMode === 'local_only') {
+            pRow.append(pLbl, bApplyLocal, bReject);
+          } else {
+            pRow.append(pLbl, bApprove, bApplyLocal, bAcceptAll, bReject);
+          }
           tbBox.append(pRow);
         }
 
@@ -12725,7 +12845,7 @@
         tbModeRow.className = 'tb-mode-row';
         const tbModeSeg = document.createElement('div');
         tbModeSeg.className = 'seg-modes';
-        for (const [mVal, mLbl] of [['full_auto', 'Full Auto'], ['read_auto', 'Read Auto'], ['manual', 'Manual']]) {
+        for (const [mVal, mLbl] of [['full_auto', 'Full Auto'], ['read_auto', 'Read Auto'], ['manual', 'Manual'], ['local_only', 'Local 1-Shot']]) {
           const mb = document.createElement('button');
           mb.type = 'button';
           mb.className = 'seg-mode-btn' + (state.toolBridgeMode === mVal ? ' active' : '');
@@ -12823,6 +12943,10 @@
           }
           render();
         });
+        const bPack = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: 'Pack 1-Shot' });
+        bPack.title = 'Build 1-shot DeepThink context pack in composer (0 auto-replies; model can put <rebound_call> in thought or reply)';
+        bPack.disabled = state.toolBridgeExtInvalidated;
+        bPack.addEventListener('click', () => { runOneShotContextPack(null, null).catch(() => {}); });
         const bHandoff = Object.assign(document.createElement('button'), { type: 'button', className: 'btn sm', textContent: '/handoff' });
         bHandoff.title = 'Open a fresh armed chat with plan + git state';
         bHandoff.disabled = state.toolBridgeExtInvalidated;
@@ -12830,7 +12954,7 @@
         const bSyncTb = Object.assign(document.createElement('button'), {
           type: 'button',
           className: 'btn sm',
-          textContent: state.toolBridgeSyncing ? 'Syncing…' : 'Sync',
+          textContent: state.toolBridgeSyncing ? 'Syncing\u2026' : 'Sync',
         });
         bSyncTb.title = 'Refresh MCP projects and @file index';
         bSyncTb.disabled = state.toolBridgeSyncing;
@@ -12843,7 +12967,7 @@
         syncMeta.textContent = state.toolBridgeSyncing
           ? '...'
           : (state.toolBridgeLastSyncAt ? formatShortClock(state.toolBridgeLastSyncAt) : '');
-        tbActions.append(bInject, bHandoff, bSyncTb, syncMeta);
+        tbActions.append(bInject, bPack, bHandoff, bSyncTb, syncMeta);
         tbBox.append(tbActions);
 
         const ctxInfo = state.toolBridgeContext || { pct: 0, estTokens: 0, windowTokens: 128000, level: 'ok' };

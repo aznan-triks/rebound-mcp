@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,6 +12,7 @@ use crate::aistudio::ws::{
     probe_ui_ext_clients, send_ui_ext_command, CdpSessionClient as CdpClient,
 };
 use crate::aistudio::{discover_cdp_endpoints, probe_http_cdp_port, CdpEndpoint};
+use crate::config::RulesConfig;
 
 pub const MAX_CONCURRENT_CHILDREN: usize = 3;
 pub const MAX_SPAWN_DEPTH: u8 = 1;
@@ -131,7 +133,14 @@ pub fn parse_auto_continue_config(
         None
     };
 
-    let enabled = if let Some(b) = explicit_enabled {
+    let one_shot = args
+        .get("one_shot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let enabled = if one_shot {
+        Some(false)
+    } else if let Some(b) = explicit_enabled {
         Some(b)
     } else if is_spawn {
         if max_turns == Some(1) {
@@ -147,7 +156,9 @@ pub fn parse_auto_continue_config(
         None
     };
 
-    let eff_max_turns = if max_turns.is_some() {
+    let eff_max_turns = if one_shot {
+        Some(1)
+    } else if max_turns.is_some() {
         max_turns
     } else if is_spawn && enabled == Some(true) {
         Some(DEFAULT_CHILD_MAX_TURNS)
@@ -155,7 +166,9 @@ pub fn parse_auto_continue_config(
         None
     };
 
-    let eff_auto_allow = if explicit_auto_allow.is_some() {
+    let eff_auto_allow = if one_shot {
+        Some(false)
+    } else if explicit_auto_allow.is_some() {
         explicit_auto_allow
     } else if is_spawn && enabled == Some(true) {
         Some(true)
@@ -209,6 +222,9 @@ pub struct WebSessionContext {
     pub project_name: String,
     pub project_slug: String,
     pub client_name: String,
+    pub project_root: PathBuf,
+    pub rules: RulesConfig,
+    pub skip_jail: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -557,6 +573,62 @@ pub fn validate_and_normalize_prompt(prompt: &str) -> Result<(String, Option<Str
     Ok((collapsed, warn))
 }
 
+/// Reads and formats project-relative files into a compact inline context bundle for 1-shot
+/// DeepThink/reasoning consultations, strictly enforcing project jail and secret-file rules.
+pub fn build_bundle_context_block(
+    ctx: &WebSessionContext,
+    raw_paths: &[String],
+    max_bundle_chars: usize,
+) -> Result<(String, Vec<String>)> {
+    if raw_paths.is_empty() {
+        return Ok((String::new(), Vec::new()));
+    }
+    if ctx.project_root.as_os_str().is_empty() {
+        bail!("bundle_paths requires an active project root");
+    }
+    let resolved = crate::security::resolve_browser_upload_paths(
+        &ctx.project_root,
+        &ctx.rules,
+        raw_paths,
+        ctx.skip_jail,
+    )?;
+    let budget = max_bundle_chars.max(600);
+    let per_file_cap = (budget / resolved.len().max(1)).clamp(500, 5_000);
+    let mut blocks = Vec::new();
+    let mut bundled = Vec::new();
+    let mut used_chars = 0usize;
+
+    for (rel, abs) in resolved {
+        let bytes = std::fs::read(&abs).with_context(|| format!("Failed to read bundled file: {rel}"))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut snippet: String = text.chars().take(per_file_cap).collect();
+        let was_truncated = text.chars().count() > per_file_cap;
+        if was_truncated {
+            snippet.push_str("\n... [truncated]");
+        }
+        let block = format!("=== FILE: {rel} ===\n```\n{snippet}\n```");
+        let b_len = block.chars().count();
+        if used_chars + b_len > budget && !blocks.is_empty() {
+            break;
+        }
+        used_chars += b_len + 2;
+        bundled.push(rel);
+        blocks.push(block);
+    }
+
+    if blocks.is_empty() {
+        return Ok((String::new(), Vec::new()));
+    }
+    Ok((
+        format!(
+            "[Pre-bundled project context ({} file(s)) — no extra file reads needed]\n\n{}",
+            bundled.len(),
+            blocks.join("\n\n")
+        ),
+        bundled,
+    ))
+}
+
 /// Automatically arms spawned DeepSeek / Qwen workers with a compact inline `<rebound_call>`
 /// tool protocol preamble scoped to the caller's project so they can use local MCP tools
 /// on turn 1 without manual prompt injection.
@@ -568,7 +640,7 @@ pub fn arm_chat_agent_spawn_prompt(surface: WebSurfaceKind, prompt: &str, projec
     let proj = project_name.trim();
     let proj_label = if proj.is_empty() { "project" } else { proj };
     format!(
-        "<!-- REBOUND_MCP_START -->\n<!-- REBOUND_CHAT_ARMED:{proj_label} -->\n[rebound-mcp bridge active] Project: {proj_label}\nCall local tools by emitting ONE <rebound_call> block wrapping strict JSON inside a ```json fence, then STOP immediately (never invent <rebound_results>):\n<rebound_call>\n```json\n{{\"project\":\"{proj_label}\",\"tool\":\"batch_read\",\"arguments\":{{\"calls\":[{{\"tool\":\"list_directory\",\"arguments\":{{}}}}]}}}}\n```\n</rebound_call>\nCore tools (*=req): batch_read(calls*); read_file(path*,offset,limit); search_files(query*,path,glob); find_files(pattern*,path); list_directory(path); edit_file(path*,old_text,new_text,edits); write_file(path*,content*); apply_patch(patch*); execute_command(command*); git_status(); git_diff(path); plan_manage(action*); batch(calls*). Call tool \"rebound_help\" with {{\"query\":\"<name>\"}} for more tools.\nRules: Always include \"project\":\"{proj_label}\". Group reads into batch_read & edits into batch. Read AGENTS.md first if present. When done, reply normally and end with [REBOUND_DONE] (or [REBOUND_ASK] if blocked).\n<!-- REBOUND_MCP_END -->\n\n{clean}"
+        "<!-- REBOUND_MCP_START -->\n<!-- REBOUND_CHAT_ARMED:{proj_label} -->\n[rebound-mcp bridge active] Project: {proj_label}\nCall local tools by emitting ONE <rebound_call> block wrapping strict JSON inside a ```json fence, then STOP immediately (never invent <rebound_results>):\n<rebound_call>\n```json\n{{\"project\":\"{proj_label}\",\"tool\":\"batch_read\",\"arguments\":{{\"calls\":[{{\"tool\":\"list_directory\",\"arguments\":{{}}}}]}}}}\n```\n</rebound_call>\nThought-Bridge: Rebound reads your DeepThink/thinking trace live (it prefetches read-only <rebound_call> blocks drafted while thinking and can recover a forgotten call from thoughts with user approval on writes). Prefer visible reply for multi-turn calls.\nCore tools (*=req): batch_read(calls*); read_file(path*,offset,limit); search_files(query*,path,glob); find_files(pattern*,path); list_directory(path); edit_file(path*,old_text,new_text,edits); write_file(path*,content*); apply_patch(patch*); execute_command(command*); git_status(); git_diff(path); plan_manage(action*); batch(calls*). Call tool \"rebound_help\" with {{\"query\":\"<name>\"}} for more tools.\nRules: Always include \"project\":\"{proj_label}\". Group reads into batch_read & edits into batch. Read AGENTS.md first if present. When done, reply normally and end with [REBOUND_DONE] (or [REBOUND_ASK] if blocked).\n<!-- REBOUND_MCP_END -->\n\n{clean}"
     )
 }
 
@@ -577,21 +649,27 @@ pub fn arm_chat_agent_spawn_prompt(surface: WebSurfaceKind, prompt: &str, projec
 /// 2. Prepends a compact worker-autonomy banner so the child agent explicitly knows whether
 ///    Auto-Continue is active, its turn budget, and that hitting a per-turn tool-call cap
 ///    will be continued automatically (never emitting `[REBOUND_DONE]` on partial progress).
-/// 3. Arms DeepSeek / Qwen with the compact `<rebound_call>` bridge preamble without duplicating rules.
+/// 3. In 1-shot DeepThink mode (`one_shot` or `auto_continue=false` + `max_turns=1`), explicitly
+///    informs the model that Rebound reads BOTH its full thinking/reasoning trace (`lastThought`)
+///    and its final reply (`lastReply`) with zero automated follow-up turns, and avoids injecting
+///    multi-turn `<rebound_call>` ping-pong loops on DeepSeek/Qwen.
 pub fn prepare_spawn_worker_prompt(
     surface: WebSurfaceKind,
     prompt: &str,
     project_name: &str,
     role: &str,
     auto_cfg: &AutoContinueConfig,
+    one_shot: bool,
 ) -> Result<(String, Option<String>)> {
     let (clean, warn) = validate_and_normalize_prompt(prompt)?;
     let role_label = if role.trim().is_empty() { "worker" } else { role.trim() };
     let already_contextualized = clean.contains("[Rebound Worker")
         || clean.contains("<!-- REBOUND_WORKER_CTX -->");
+    let is_single_turn = one_shot
+        || (auto_cfg.enabled == Some(false) && auto_cfg.max_turns.unwrap_or(1) <= 1);
     let with_autonomy = if already_contextualized {
         clean
-    } else if auto_cfg.enabled == Some(true) {
+    } else if auto_cfg.enabled == Some(true) && !one_shot {
         let budget_label = match auto_cfg.max_turns {
             Some(0) => "unlimited".to_string(),
             Some(n) => format!("{n} turns"),
@@ -600,14 +678,27 @@ pub fn prepare_spawn_worker_prompt(
         format!(
             "[Rebound Worker ({role_label}) | Auto-Continue ON ({budget_label}): if you hit a per-turn tool-call limit, output a brief checkpoint WITHOUT [REBOUND_DONE]/[REBOUND_ASK] — you will be auto-continued automatically. Batch reads via batch_read & writes via batch. End with [REBOUND_DONE] only when completely done, [REBOUND_WAIT:30s] if waiting, or [REBOUND_ASK] if blocked.]\n\n{clean}"
         )
-    } else if auto_cfg.enabled == Some(false) {
+    } else if is_single_turn {
+        let proj = project_name.trim();
+        let proj_label = if proj.is_empty() { "project" } else { proj };
+        let thought_action_note = if surface.is_chat_agent_bridge() {
+            format!(
+                " Zero automated chat replies will be sent back to this tab. If you want local changes applied without a chat loop, you may emit ONE <rebound_call> (apply_patch/edit_file/write_files/batch for project \"{proj_label}\") inside your thinking trace OR final reply — Rebound's Thought-Bridge reads it so the user/orchestrator can execute it locally with 0 reply."
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "[Rebound Worker ({role_label}) | Single-turn (Auto-Continue OFF): complete in one response and end with [REBOUND_DONE].]\n\n{clean}"
+            "[Rebound Worker ({role_label}) | 1-Shot DeepThink Mode (Auto-Continue OFF, 1 turn): Rebound reads BOTH your full thinking/reasoning trace and your final reply. Use your thinking trace freely for deep analysis, edge cases, and trade-offs, then deliver your complete verdict/patch in one response and end with [REBOUND_DONE].{thought_action_note}]\n\n{clean}"
         )
     } else {
         clean
     };
-    let final_prompt = arm_chat_agent_spawn_prompt(surface, &with_autonomy, project_name);
+    let final_prompt = if is_single_turn && surface.is_chat_agent_bridge() {
+        with_autonomy
+    } else {
+        arm_chat_agent_spawn_prompt(surface, &with_autonomy, project_name)
+    };
     Ok((final_prompt, warn))
 }
 
@@ -1410,7 +1501,20 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
   let effort = '';
   let streaming = false;
   let assistantTexts = [];
+  let thoughtTexts = [];
   let accountLabel = '';
+  const collectThoughts = (selectors) => {{
+    for (const sel of selectors) {{
+      const els = Array.from(document.querySelectorAll(sel));
+      for (const el of els) {{
+        if (isOwnUi(el)) continue;
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll('button').forEach(x => x.remove());
+        const t = String(clone.innerText || clone.textContent || '').trim();
+        if (t && !thoughtTexts.includes(t)) thoughtTexts.push(t);
+      }}
+    }}
+  }};
 
   const acctNodes = Array.from(document.querySelectorAll('a[aria-label*="Google" i], button[aria-label*="Google" i], button[aria-label*="Account" i], button[aria-label*="Compte" i]'));
   for (const el of acctNodes) {{
@@ -1471,6 +1575,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
         if (t) assistantTexts.push(t);
       }}
     }}
+    collectThoughts(['model-thoughts', '.thoughts-container', '.thought-panel']);
   }} else if (surface === 'claude_web') {{
     const modelBtn = firstVisible(['[data-testid="model-selector-dropdown"]', 'button[aria-label*="model" i]']);
     if (modelBtn) model = norm(modelBtn.innerText || modelBtn.getAttribute('aria-label'));
@@ -1486,6 +1591,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
       const t = norm(n.innerText);
       if (t) assistantTexts.push(t);
     }}
+    collectThoughts(['[data-testid*="thinking" i]', '[class*="thinking-content" i]', '[class*="thought-content" i]']);
   }} else if (surface === 'ai_studio') {{
     const modelBtn = firstVisible(['[data-test-id="model-selector"]', '.model-selector-card', 'button[aria-label*="model" i]']);
     if (modelBtn) model = norm(modelBtn.innerText || modelBtn.getAttribute('aria-label'));
@@ -1498,6 +1604,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
       const t = norm(n.innerText);
       if (t) assistantTexts.push(t);
     }}
+    collectThoughts(['ms-thought-chunk', '[class*="thought-content" i]', '[class*="thinking-content" i]']);
   }} else if (surface === 'deepseek') {{
     model = 'DeepSeek';
     const dtBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => isVisible(b) && /deepthink|r1|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
@@ -1509,6 +1616,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     }}
     const stopBtn = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], [role="button"][aria-label*="Stop" i], [data-is-streaming="true"], .ds-loading');
     streaming = Boolean(stopBtn && isVisible(stopBtn));
+    collectThoughts(['.ds-think-content', '.ds-thinking-content', '[data-testid="think-content"]']);
     const nodes = Array.from(document.querySelectorAll('.ds-markdown, [data-message-author-role="assistant"]'));
     for (const n of nodes) {{
       const clone = n.cloneNode(true);
@@ -1528,6 +1636,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     }}
     const stopBtn = document.querySelector('.message-input-right-button-stop, button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], [data-is-streaming="true"]');
     streaming = Boolean(stopBtn && isVisible(stopBtn));
+    collectThoughts(['[class*="think-content"]', '[class*="thinking-content"]', '[data-testid="think-content"]']);
     const nodes = Array.from(document.querySelectorAll('.response-message-content.phase-answer, .response-message-content, [data-message-author-role="assistant"]'));
     for (const n of nodes) {{
       const clone = n.cloneNode(true);
@@ -1582,6 +1691,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
   }} catch (e) {{ accountRisk = null; }}
 
   const lastReply = assistantTexts.length ? assistantTexts[assistantTexts.length - 1] : '';
+  const lastThought = thoughtTexts.length ? thoughtTexts[thoughtTexts.length - 1] : '';
   const status = document.readyState !== 'complete'
     ? 'loading'
     : streaming
@@ -1602,6 +1712,9 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     messageCount: assistantTexts.length,
     lastReply: lastReply.slice(0, maxChars),
     preview: lastReply.slice(0, 280),
+    thoughtChars: lastThought.length,
+    lastThought: lastThought.slice(0, maxChars),
+    thoughtPreview: lastThought.slice(0, 280),
   }};
 }})()"#
     )
@@ -3178,18 +3291,42 @@ async fn try_execute_web_agent_sessions_via_extension(
                     .or_else(|| parent_tab_opt.as_ref().and_then(|t| t.surface))
                     .unwrap_or(WebSurfaceKind::GeminiWeb);
                 let role = args.get("role").and_then(|v| v.as_str()).unwrap_or("worker").trim().to_string();
+                let one_shot = args.get("one_shot").and_then(|v| v.as_bool()).unwrap_or(false);
+                let bundle_paths: Vec<String> = args
+                    .get("bundle_paths")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let seed_prompt = args
                     .get("prompt")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let mut bundled_files: Vec<String> = Vec::new();
                 let prepared_prompt = if let Some(p) = seed_prompt {
+                    let combined = if !bundle_paths.is_empty() {
+                        let avail = MAX_PROMPT_CHARS.saturating_sub(p.chars().count() + 900);
+                        let (bundle_block, files) = build_bundle_context_block(ctx, &bundle_paths, avail)?;
+                        bundled_files = files;
+                        if bundle_block.is_empty() {
+                            p.to_string()
+                        } else {
+                            format!("{p}\n\n{bundle_block}")
+                        }
+                    } else {
+                        p.to_string()
+                    };
                     Some(prepare_spawn_worker_prompt(
                         surface,
-                        p,
+                        &combined,
                         &ctx.project_name,
                         &role,
                         auto_cfg,
+                        one_shot,
                     )?)
                 } else {
                     None
@@ -3435,6 +3572,8 @@ async fn try_execute_web_agent_sessions_via_extension(
                     "promptSubmitted": prompt_submitted,
                     "promptChars": prompt_chars,
                     "promptWarning": prompt_warning,
+                    "oneShot": one_shot,
+                    "bundledFiles": bundled_files,
                     "configure": cfg_res,
                     "depth": depth + 1,
                     "send": send_res,
@@ -3682,6 +3821,10 @@ async fn try_execute_web_agent_sessions_via_extension(
                     ac_val.as_ref(),
                     risk_val.as_ref(),
                 );
+                let include_thought = args
+                    .get("include_thought")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(action == "read");
                 if let Some(obj) = info.as_object_mut() {
                     obj.insert("ok".into(), json!(true));
                     obj.insert("action".into(), json!(action));
@@ -3692,6 +3835,9 @@ async fn try_execute_web_agent_sessions_via_extension(
                     obj.insert("cdpPort".into(), json!(0));
                     obj.insert("surface".into(), json!(surf.as_str()));
                     obj.insert("workerState".into(), json!(worker_state));
+                    if !include_thought {
+                        obj.remove("lastThought");
+                    }
                     if !obj.contains_key("autoContinue") {
                         if let Some(ac) = ac_val {
                             obj.insert("autoContinue".into(), ac);
@@ -4098,18 +4244,45 @@ pub async fn execute_web_agent_sessions(
                     .unwrap_or("worker")
                     .trim()
                     .to_string();
+                let one_shot = args
+                    .get("one_shot")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let bundle_paths: Vec<String> = args
+                    .get("bundle_paths")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let seed_prompt = args
                     .get("prompt")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let mut bundled_files: Vec<String> = Vec::new();
                 let prepared_prompt = if let Some(p) = seed_prompt {
+                    let combined = if !bundle_paths.is_empty() {
+                        let avail = MAX_PROMPT_CHARS.saturating_sub(p.chars().count() + 900);
+                        let (bundle_block, files) = build_bundle_context_block(ctx, &bundle_paths, avail)?;
+                        bundled_files = files;
+                        if bundle_block.is_empty() {
+                            p.to_string()
+                        } else {
+                            format!("{p}\n\n{bundle_block}")
+                        }
+                    } else {
+                        p.to_string()
+                    };
                     Some(prepare_spawn_worker_prompt(
                         surface,
-                        p,
+                        &combined,
                         &ctx.project_name,
                         &role,
                         &auto_cfg,
+                        one_shot,
                     )?)
                 } else {
                     None
@@ -4388,6 +4561,8 @@ pub async fn execute_web_agent_sessions(
                     "promptSubmitted": prompt_submitted,
                     "promptChars": prompt_chars,
                     "promptWarning": prompt_warning,
+                    "oneShot": one_shot,
+                    "bundledFiles": bundled_files,
                     "configureAttempts": config_attempts,
                     "depth": depth + 1,
                     "configure": config_result,
@@ -4701,6 +4876,10 @@ pub async fn execute_web_agent_sessions(
                     ac_val.as_ref(),
                     risk_val.as_ref(),
                 );
+                let include_thought = args
+                    .get("include_thought")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(action == "read");
                 if let Some(obj) = info.as_object_mut() {
                     obj.insert("ok".into(), json!(true));
                     obj.insert("action".into(), json!(action));
@@ -4709,6 +4888,9 @@ pub async fn execute_web_agent_sessions(
                     obj.insert("browserContextId".into(), json!(tab.browser_context_id));
                     obj.insert("cdpPort".into(), json!(tab.cdp_port));
                     obj.insert("workerState".into(), json!(worker_state));
+                    if !include_thought {
+                        obj.remove("lastThought");
+                    }
                 }
                 Ok(serde_json::to_string_pretty(&info)?)
             }
@@ -4858,6 +5040,7 @@ mod tests {
             project_name: "rebound-mcp".into(),
             project_slug: "easy-mcp".into(),
             client_name: "Gemini Web".into(),
+            ..Default::default()
         };
         let mut wrong_profile_tab = mk_tab(
             "TAB_OTHER_PROFILE",
@@ -5592,6 +5775,7 @@ mod tests {
             "rebound-mcp",
             "reviewer",
             &cfg_auto,
+            false,
         )
         .unwrap();
         assert!(gem_prompt.contains("[Rebound Worker (reviewer) | Auto-Continue ON (12 turns)"));
@@ -5599,33 +5783,66 @@ mod tests {
         assert!(gem_prompt.contains("WITHOUT [REBOUND_DONE]/[REBOUND_ASK]"));
         assert!(gem_prompt.ends_with("Audit tests"));
 
-        // Single-turn spawn explicitly tells worker Auto-Continue is OFF.
-        let cfg_one = parse_auto_continue_config(&json!({ "prompt": "Summarize", "max_turns": 1 }), true, true).unwrap();
+        // Single-turn / 1-Shot DeepThink Brain spawn explicitly tells worker Auto-Continue is OFF AND that Rebound reads its thinking trace.
+        let cfg_one = parse_auto_continue_config(&json!({ "prompt": "Summarize", "one_shot": true }), true, true).unwrap();
+        assert_eq!(cfg_one.enabled, Some(false));
+        assert_eq!(cfg_one.max_turns, Some(1));
+        assert_eq!(cfg_one.auto_allow, Some(false));
         let (one_prompt, _) = prepare_spawn_worker_prompt(
-            WebSurfaceKind::ClaudeWeb,
-            "Summarize README",
+            WebSurfaceKind::DeepSeek,
+            "Analyze architecture",
             "rebound-mcp",
-            "summarizer",
+            "deepthink-brain",
             &cfg_one,
+            true,
         )
         .unwrap();
-        assert!(one_prompt.contains("Single-turn (Auto-Continue OFF)"));
+        assert!(one_prompt.contains("1-Shot DeepThink Mode (Auto-Continue OFF, 1 turn)"));
+        assert!(one_prompt.contains("Rebound reads BOTH your full thinking/reasoning trace and your final reply"));
+        assert!(one_prompt.contains("inside your thinking trace OR final reply"));
+        assert!(!one_prompt.contains("<!-- REBOUND_MCP_START -->"), "1-shot DeepSeek must not inject multi-turn batch_read loop preamble");
 
-        // DeepSeek / Qwen get BOTH the <rebound_call> arming AND worker autonomy banner without duplication.
+        // Multi-turn DeepSeek / Qwen get BOTH the <rebound_call> arming (with Thought-Bridge awareness) AND worker autonomy banner.
         let (ds_prompt, _) = prepare_spawn_worker_prompt(
             WebSurfaceKind::DeepSeek,
             "Check rust tests",
             "rebound-mcp",
             "auditor",
             &cfg_auto,
+            false,
         )
         .unwrap();
         assert!(ds_prompt.contains("<!-- REBOUND_MCP_START -->"));
+        assert!(ds_prompt.contains("Thought-Bridge: Rebound reads your DeepThink/thinking trace live"));
         assert!(ds_prompt.contains("[Rebound Worker (auditor) | Auto-Continue ON (12 turns)"));
 
-        // 3. js_inspect_tab_script defines isOwnUi so accountRisk detection never throws ReferenceError.
-        let insp = js_inspect_tab_script(WebSurfaceKind::GeminiWeb, 400);
+        // 3. js_inspect_tab_script defines isOwnUi & extracts lastThought/thoughtChars.
+        let insp = js_inspect_tab_script(WebSurfaceKind::DeepSeek, 400);
         assert!(insp.contains("const isOwnUi ="));
+        assert!(insp.contains("lastThought"));
+        assert!(insp.contains("thoughtChars"));
+        assert!(insp.contains(".ds-think-content"));
+
+        // 3b. build_bundle_context_block packs safe project files and rejects secret files.
+        let tmp = std::env::temp_dir().join(format!("rebound-bundle-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("sample.rs"), "fn hello() -> u32 { 42 }\n").unwrap();
+        std::fs::write(tmp.join(".env"), "SECRET=nope\n").unwrap();
+        let bctx = WebSessionContext {
+            project_name: "demo".into(),
+            project_root: tmp.clone(),
+            rules: RulesConfig::default(),
+            skip_jail: false,
+            ..Default::default()
+        };
+        let (bundle_txt, bundled_list) = build_bundle_context_block(&bctx, &["sample.rs".into()], 4000).unwrap();
+        assert_eq!(bundled_list, vec!["sample.rs".to_string()]);
+        assert!(bundle_txt.contains("=== FILE: sample.rs ==="));
+        assert!(bundle_txt.contains("fn hello() -> u32 { 42 }"));
+        let secret_err = build_bundle_context_block(&bctx, &[".env".into()], 4000);
+        assert!(secret_err.is_err(), "secret .env file must be rejected by bundle_paths");
+        let _ = std::fs::remove_dir_all(&tmp);
 
         // 4. classify_worker_state accurately distinguishes partial tool-call cap, auto_continuing, done, ask, account_risk.
         assert_eq!(

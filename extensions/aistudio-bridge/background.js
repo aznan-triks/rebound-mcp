@@ -861,6 +861,50 @@ async function handleMessage(msg, sender) {
       };
     }
 
+    case 'BUILD_ONESHOT_PACK': {
+      const { projects } = await loadStore();
+      const resolved = resolveTargetProject(projects, msg.project, true);
+      if (resolved.error) return { ok: false, error: resolved.error };
+      const proj = resolved.project;
+      const rawPaths = Array.isArray(msg.paths) ? msg.paths : [];
+      const uniquePaths = [];
+      const seenP = new Set();
+      for (const p of rawPaths) {
+        const clean = String(p || '').trim().replace(/^@+/, '');
+        if (clean && !seenP.has(clean.toLowerCase()) && uniquePaths.length < 8) {
+          seenP.add(clean.toLowerCase());
+          uniquePaths.push(clean);
+        }
+      }
+      const [planRes, statusRes, diffRes, fileResults] = await Promise.all([
+        callProjectTool(proj, 'plan_manage', { action: 'get' }, true).catch(() => ({ ok: false, text: '' })),
+        callProjectTool(proj, 'git_status', {}, true).catch(() => ({ ok: false, text: '' })),
+        callProjectTool(proj, 'git_diff', {}, true).catch(() => ({ ok: false, text: '' })),
+        Promise.all(
+          uniquePaths.map(async path => {
+            const r = await callProjectTool(proj, 'read_file', { path, offset: 1, limit: 220 }, true)
+              .catch(err => ({ ok: false, error: String(err && err.message ? err.message : err) }));
+            return {
+              path,
+              ok: Boolean(r && r.ok),
+              content: r && r.ok ? String(r.text || '') : '',
+              error: r && !r.ok ? String(r.error || 'read failed') : '',
+            };
+          })
+        ),
+      ]);
+      return {
+        ok: true,
+        project: proj.name,
+        folder: proj.folder || '',
+        plan: planRes && planRes.ok ? String(planRes.text || '') : '',
+        gitStatus: statusRes && statusRes.ok ? String(statusRes.text || '') : '',
+        gitDiffStat: diffRes && diffRes.ok ? String(diffRes.text || '').split(/\r?\n/).slice(0, 80).join('\n') : '',
+        files: fileResults.filter(f => f.ok && f.content),
+        failedFiles: fileResults.filter(f => !f.ok).map(f => ({ path: f.path, error: f.error })),
+      };
+    }
+
     case 'ACCOUNT_GUARD_CHECK':
     case 'ACCOUNT_GUARD_STATUS':
     case 'ACCOUNT_GUARD_RECORD':
@@ -2065,6 +2109,18 @@ async function handleExtensionBridgeCommand(cmd) {
       let effort = '';
       let streaming = false;
       const assistantTexts = [];
+      const thoughtTexts = [];
+      const collectThoughts = sels => {
+        for (const sel of sels) {
+          for (const el of Array.from(document.querySelectorAll(sel))) {
+            if (isOwnUi(el)) continue;
+            const clone = el.cloneNode(true);
+            clone.querySelectorAll('button').forEach(x => x.remove());
+            const t = String(clone.innerText || clone.textContent || '').trim();
+            if (t && !thoughtTexts.includes(t)) thoughtTexts.push(t);
+          }
+        }
+      };
 
       if (surf === 'gemini_web') {
         const isRef = el => /resync|refresh|reload/i.test(norm((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.className || '')));
@@ -2090,6 +2146,7 @@ async function handleExtensionBridgeCommand(cmd) {
             if (t && !/^Connecting to\b/i.test(t)) assistantTexts.push(t);
           }
         }
+        collectThoughts(['model-thoughts', '.thoughts-container', '.thought-panel']);
       } else if (surf === 'claude_web') {
         const mBtn = firstVis(['[data-testid="model-selector-dropdown"]', 'button[aria-label*="model" i]']);
         if (mBtn) model = norm(mBtn.innerText || mBtn.getAttribute('aria-label'));
@@ -2097,6 +2154,7 @@ async function handleExtensionBridgeCommand(cmd) {
         for (const n of Array.from(document.querySelectorAll('[data-is-streaming], .font-claude-response, .font-claude-message'))) {
           const t = norm(n.innerText); if (t) assistantTexts.push(t);
         }
+        collectThoughts(['[data-testid*="thinking" i]', '[class*="thinking-content" i]', '[class*="thought-content" i]']);
       } else if (surf === 'ai_studio') {
         const mBtn = firstVis(['[data-test-id="model-selector"]', '.model-selector-card', 'button[aria-label*="model" i]']);
         if (mBtn) model = norm(mBtn.innerText || mBtn.getAttribute('aria-label'));
@@ -2104,9 +2162,11 @@ async function handleExtensionBridgeCommand(cmd) {
         for (const n of Array.from(document.querySelectorAll('ms-chat-turn[data-turn-role="Model"], .model-prompt-container'))) {
           const t = norm(n.innerText); if (t) assistantTexts.push(t);
         }
+        collectThoughts(['ms-thought-chunk', '[class*="thought-content" i]', '[class*="thinking-content" i]']);
       } else if (surf === 'deepseek') {
         model = 'DeepSeek';
         streaming = Boolean(document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], [data-is-streaming="true"], .ds-loading'));
+        collectThoughts(['.ds-think-content', '.ds-thinking-content', '[data-testid="think-content"]']);
         for (const n of Array.from(document.querySelectorAll('.ds-markdown, [data-message-author-role="assistant"]'))) {
           const clone = n.cloneNode(true);
           clone.querySelectorAll('.ds-think-content, .ds-thinking-content, [data-testid="think-content"], button').forEach(x => x.remove());
@@ -2116,6 +2176,7 @@ async function handleExtensionBridgeCommand(cmd) {
         const mBtn = firstVis(['[class*="model-selector"] button', 'button[aria-label*="model" i]', '[class*="model-name"]']);
         model = mBtn ? norm(mBtn.innerText || mBtn.getAttribute('aria-label')) : 'Qwen';
         streaming = Boolean(document.querySelector('.message-input-right-button-stop, button[aria-label*="Stop" i], [data-is-streaming="true"]'));
+        collectThoughts(['[class*="think-content"]', '[class*="thinking-content"]', '[data-testid="think-content"]']);
         for (const n of Array.from(document.querySelectorAll('.response-message-content.phase-answer, .response-message-content, [data-message-author-role="assistant"]'))) {
           const clone = n.cloneNode(true);
           clone.querySelectorAll('.qwen-chat-thinking-status-card-title-text, [class*="thinking-status"], [class*="think-content"], button').forEach(x => x.remove());
@@ -2165,6 +2226,7 @@ async function handleExtensionBridgeCommand(cmd) {
       } catch { accountRisk = null; }
 
       const lastReply = assistantTexts.length ? assistantTexts[assistantTexts.length - 1] : '';
+      const lastThought = thoughtTexts.length ? thoughtTexts[thoughtTexts.length - 1] : '';
       const status = document.readyState !== 'complete' ? 'loading' : (streaming ? 'streaming' : (assistantTexts.length > 0 ? 'done' : 'idle'));
       return {
         title: String(document.title || ''),
@@ -2179,6 +2241,9 @@ async function handleExtensionBridgeCommand(cmd) {
         lastReply: lastReply.slice(-limit),
         lastResponse: lastReply.slice(-limit),
         preview: lastReply.slice(0, 280),
+        thoughtChars: lastThought.length,
+        lastThought: lastThought.slice(-limit),
+        thoughtPreview: lastThought.slice(0, 280),
         autoContinue,
         autoState: autoContinue,
         accountRisk,

@@ -6872,6 +6872,44 @@ function freePort() {
           bgSrc107.includes('https://chatgpt.com/*'),
         JSON.stringify({ stPartialCap108, lenFr: contCompactFr108.length, lenEn: contCompactEn108.length, stAmnesiaFirst108, stAmnesiaSecond108, anchoredLen: anchoredCont108.length, recHead: recoveryPrompt108.slice(0, 120) })
       );
+
+      // 109. v3.62.0 DeepThink 1-Shot Brain (lastThought, thought awareness, Local 1-Shot mode, /pack, Apply Locally 0 reply)
+      const acSrc109 = fs.readFileSync(path.join(EXT_DIR, 'autocontinue.js'), 'utf8');
+      const bgSrc109 = fs.readFileSync(path.join(EXT_DIR, 'background.js'), 'utf8');
+      const P109 = require(path.join(EXT_DIR, 'protocol.js'));
+      const thoughtCall109 = '<rebound_call>\n```json\n{"project":"demo","tool":"edit_file","arguments":{"path":"src/app.rs","old_text":"a","new_text":"b"}}\n```\n</rebound_call>';
+      const recBlockedDefault109 = CA95.recoverCallsFromThought('Summary ready.\n[REBOUND_DONE]', thoughtCall109, P109);
+      const recAllowedLocal109 = CA95.recoverCallsFromThought('Summary ready.\n[REBOUND_DONE]', thoughtCall109, P109, { allowTerminalReply: true });
+      const preLocal109 = CA95.buildCompactPreamble({ projects: [{ id: 'p1', name: 'demo', folder: 'D:/demo', connected: true }], toolsByProject: {}, mode: 'local_only' });
+      const preStd109 = CA95.buildCompactPreamble({ projects: [{ id: 'p1', name: 'demo', folder: 'D:/demo', connected: true }], toolsByProject: {}, mode: 'full_auto' });
+      const pack109 = CA95.buildOneShotPackPrompt({
+        project: 'demo',
+        folder: 'D:/demo',
+        userTask: 'Fix null pointer',
+        gitStatus: 'M src/app.rs',
+        files: [{ path: 'src/app.rs', content: 'fn main() {}' }],
+      });
+      ok(
+        'v3.62.0 enables DeepThink 1-Shot Brain (thought awareness, allowTerminalReply in local_only, /pack builder, Apply Locally 0 reply & EXT_READ_TAB lastThought)',
+        recBlockedDefault109.recovered === false &&
+          recAllowedLocal109.recovered === true &&
+          recAllowedLocal109.calls.length === 1 &&
+          recAllowedLocal109.calls[0].tool === 'edit_file' &&
+          preLocal109.includes('Local 1-Shot mode') &&
+          preLocal109.includes('reads BOTH your DeepThink/thinking trace and your final reply') &&
+          preLocal109.includes('Apply Locally (0 reply)') &&
+          preStd109.includes('Thought-Bridge also reads your DeepThink/thinking trace live') &&
+          pack109.includes('Local 1-Shot DeepThink Pack') &&
+          pack109.includes('### src/app.rs') &&
+          pack109.includes('directly inside your thinking trace OR your final reply') &&
+          Array.isArray(CA95.SLASH_COMMANDS) && CA95.SLASH_COMMANDS.some(c => c.cmd === '/pack') &&
+          bgSrc109.includes("case 'BUILD_ONESHOT_PACK':") &&
+          bgSrc109.includes('lastThought: lastThought.slice(-limit)') &&
+          acSrc109.includes("['local_only', 'Local 1-Shot']") &&
+          acSrc109.includes('Apply Locally (0 reply)') &&
+          acSrc109.includes('Pack 1-Shot'),
+        JSON.stringify({ recBlockedDefault109: recBlockedDefault109.reason, recAllowedLocal109: recAllowedLocal109.reason, packLen: pack109.length })
+      );
     }
   }
 

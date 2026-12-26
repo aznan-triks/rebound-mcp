@@ -3,6 +3,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.62.0] - 2026-12-26 -- DeepThink 1-Shot Brain, Thought-Aware Local Execution & Zero-Reply Context Packs (No API Required)
+
+### Added
+
+**Plain** :
+- **DeepThink 1-Shot Brain (`web_agent_sessions`)**: orchestrators can now consult DeepSeek, Qwen, Gemini Web, Claude.ai, or AI Studio in a single zero-follow-up turn using `one_shot: true` and `bundle_paths: [...]` (safely pre-bundling project files while enforcing jail and secret-file rules). `action='read'` now returns **both** the final reply (`lastReply`) and the model's full thinking/reasoning trace (`lastThought`, `thoughtChars`) across Extension and CDP transports, and the spawned worker is explicitly informed that Rebound reads its thinking trace and will send zero automated follow-up replies.
+- **Thought-aware Local 1-Shot mode & `/pack` in the DeepSeek/Qwen vignette**: added a **`Local 1-Shot`** mode, a **`Pack 1-Shot`** button (`/pack [files]`), and an **`Apply Locally (0 reply)`** action on tool cards. Rebound pre-packs `plan_manage`, `git status`, `git diff`, and selected `@file` files into the composer for manual sending, explicitly tells DeepSeek/Qwen that Rebound's Thought-Bridge reads its DeepThink trace (so it can even place a `<rebound_call>` patch inside its thinking trace while keeping a clean human reply ending in `[REBOUND_DONE]`), and applies the action locally on disk with **zero automated replies** sent back to the chat.
+
+**Technical** :
+- `rust/src/web_agent_sessions.rs`, `rust/src/tools.rs`, `rust/src/mcp.rs`: added `one_shot`, `bundle_paths`, `include_thought` parameters, `build_bundle_context_block()` (backed by `resolve_browser_upload_paths`), `lastThought`/`thoughtChars`/`thoughtPreview` extraction in `js_inspect_tab_script()`, 1-Shot DeepThink worker banner & Thought-Bridge awareness in `prepare_spawn_worker_prompt()`/`arm_chat_agent_spawn_prompt()`, and unit tests.
+- `extensions/aistudio-bridge/background.js`, `extensions/aistudio-bridge/chat-agent.js`, `extensions/aistudio-bridge/autocontinue.js`: added `BUILD_ONESHOT_PACK`, `lastThought`/`thoughtChars`/`thoughtPreview` in `EXT_READ_TAB`, `allowTerminalReply` option in `recoverCallsFromThought()`, `buildOneShotPackPrompt()`, `/pack` slash command, thought-aware `buildCompactPreamble({ mode: 'local_only' | ... })`, `local_only` (`Local 1-Shot`) mode, `Pack 1-Shot` button, and `Apply Locally (0 reply)` local execution path without composer reply.
+- `test-aistudio-bridge.js`, `regressions.json`, `publish.json`, `rust/Cargo.toml`, `extensions/aistudio-bridge/{manifest.json,content.js,autocontinue.js}`: bumped to `3.62.0` and added bridge test `#109`.
+
 ## [3.61.0] - 2026-12-26 -- Reliable Multi-Agent Invocation, Auto-Continue Worker Awareness & Prompt Length Guardrails
 
 ### Fixed
