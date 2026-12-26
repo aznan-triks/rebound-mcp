@@ -4047,6 +4047,57 @@ fn watcher_failure_backoff_secs(ep_source: &str, err_msg: &str) -> u64 {
     }
 }
 
+/// Decides whether the background auto-link watcher may attach to `ep_source`.
+/// Prompted `DevToolsActivePort` endpoints are NEVER background-attached (anti-modal rule).
+/// Promptless `--remote-debugging-port` (`http:<port>`) endpoints MAY still attach even when
+/// another profile of the same browser family runs the unpacked extension (because Chromium
+/// extensions are strictly per-profile and cannot inject into newly opened profiles).
+pub(crate) fn should_watcher_attach_endpoint(ep_source: &str, has_live_ext: bool) -> bool {
+    if !should_background_attach_cdp_endpoint(ep_source) {
+        return false;
+    }
+    ep_source.starts_with("http:") || !has_live_ext
+}
+
+/// Checks (purely from the kernel loopback listener list, zero TCP connects) whether any
+/// newly opened Chromium instance belonging to a wanted browser family is listening on a
+/// port/PID not yet attached or backed off.
+pub(crate) fn has_unattached_wanted_chromium_listener(
+    listeners: &[(u16, u32, String)],
+    skip_ports: &HashSet<u16>,
+    active_pids: &HashSet<u32>,
+    backoff_keys: &HashSet<String>,
+    prefs: &AiStudioPrefs,
+) -> bool {
+    let pref_fam = normalize_browser_family(&prefs.browser);
+    for (port, pid, label) in listeners {
+        if *port == 0 || skip_ports.contains(port) {
+            continue;
+        }
+        if *pid > 0 && active_pids.contains(pid) {
+            continue;
+        }
+        let key = if *pid > 0 {
+            format!("pid:{pid}")
+        } else {
+            format!("port:{port}")
+        };
+        if backoff_keys.contains(&key) {
+            continue;
+        }
+        let fam = normalize_browser_family(label);
+        let wanted = if !prefs.auto_link_browsers.is_empty() {
+            prefs.auto_link_browsers.iter().any(|b| b == &fam)
+        } else {
+            prefs.persistent && (pref_fam.is_empty() || pref_fam == "auto" || pref_fam == fam)
+        };
+        if wanted {
+            return true;
+        }
+    }
+    false
+}
+
 fn should_watcher_run_discovery(
     all_wanted_active: bool,
     has_backoff: bool,
@@ -4873,6 +4924,20 @@ impl AiStudioManager {
         ports
     }
 
+    fn active_cdp_pids(&self) -> HashSet<u32> {
+        let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pids = HashSet::new();
+        for slot in map.values() {
+            let st = slot.status.lock().unwrap_or_else(|e| e.into_inner());
+            if st.running || st.connected || st.phase == "connecting" || st.phase == "reconnecting" {
+                if let Some(pid) = slot.pid.filter(|&p| p > 0) {
+                    pids.insert(pid);
+                }
+            }
+        }
+        pids
+    }
+
     fn has_active_slot_for(&self, ep: &CdpEndpoint) -> bool {
         let ep_key = endpoint_identity_key(ep);
         let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
@@ -5449,33 +5514,48 @@ impl AiStudioManager {
                 // holds an active slot (eliminates loopback TCP TimeWait churn on 9224/50498/9222).
                 // When any slot disconnects, its family drops out and discovery resumes on the next tick.
                 let now_pre = Instant::now();
-                let has_backoff = mgr
+                let backoff_keys: HashSet<String> = mgr
                     .failed_backoff
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .values()
-                    .any(|until| *until > now_pre);
+                    .iter()
+                    .filter(|(_, until)| **until > now_pre)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let has_backoff = !backoff_keys.is_empty();
                 let all_wanted_active = mgr.all_wanted_browsers_have_active_slots(&prefs);
-                if !should_watcher_run_discovery(all_wanted_active, has_backoff, tick_count) {
+                let mut run_discovery = should_watcher_run_discovery(all_wanted_active, has_backoff, tick_count);
+                if !run_discovery && all_wanted_active && tick_count % 2 == 0 {
+                    // Pure OS socket-table check (zero TCP connects, zero TimeWait churn) to detect
+                    // a newly launched second Chromium profile/instance (e.g. custom --user-data-dir).
+                    let listeners = crate::platform::chromium_loopback_listeners();
+                    let active_ports = mgr.active_cdp_ports();
+                    let active_pids = mgr.active_cdp_pids();
+                    run_discovery = has_unattached_wanted_chromium_listener(
+                        &listeners,
+                        &active_ports,
+                        &active_pids,
+                        &backoff_keys,
+                        &prefs,
+                    );
+                }
+                if !run_discovery {
                     continue;
                 }
                 let skip_ports = mgr.active_cdp_ports();
                 let endpoints = discover_cdp_endpoints_excluding(None, &skip_ports).await;
                 let now = Instant::now();
                 for ep in endpoints {
-                    if !should_background_attach_cdp_endpoint(&ep.source) {
+                    let fam = normalize_browser_family(&ep.browser);
+                    if !should_watcher_attach_endpoint(&ep.source, mgr.has_live_extension_for_family(&fam)) {
                         continue;
                     }
-                    let fam = normalize_browser_family(&ep.browser);
                     let wanted = if !prefs.auto_link_browsers.is_empty() {
                         prefs.auto_link_browsers.iter().any(|b| b == &fam)
                     } else {
                         prefs.persistent && endpoint_matches_browser(&ep, &prefs.browser)
                     };
                     if !wanted {
-                        continue;
-                    }
-                    if mgr.has_live_extension_for_family(&fam) {
                         continue;
                     }
                     if ep
@@ -6515,7 +6595,7 @@ async fn run_cdp_bridge_loop(
                             "sessionId": sid,
                             "method": "Runtime.evaluate",
                             "params": {
-                                "expression": "(() => { if (window.__reboundCdpTick) window.__reboundCdpTick(); return Boolean(window.__reboundCdpShimInstalled && (window.ReboundAutoContinue || window.ReboundProtocol)); })()",
+                                "expression": "(() => { if (window.__reboundCdpTick) window.__reboundCdpTick(); if (window.ReboundAutoContinue && !window.__reboundAutoContinueMounted && document.readyState !== 'loading' && document.body) { try { window.ReboundAutoContinue.autoBoot(); } catch (e) {} } if (document.readyState === 'loading') { return Boolean(window.__reboundCdpShimInstalled && (window.ReboundAutoContinue || window.ReboundProtocol)); } return Boolean(window.__reboundCdpShimInstalled && (window.__reboundAutoContinueMounted || window.__reboundAiStudioBridgeLoaded)); })()",
                                 "returnByValue": true,
                                 "silent": true
                             }

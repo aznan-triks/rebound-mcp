@@ -764,27 +764,92 @@ pub async fn probe_root_well_known(client: &reqwest::Client, host: &str) -> bool
     matches!(probe_root_well_known_status(client, host).await, RootWellKnownProbe::Ok)
 }
 
+/// Formats a clear diagnostic when removing the root `/` Tailscale Funnel handler fails,
+/// surfacing the Linux operator command when `tailscaled` denies non-root serve config edits.
+pub(crate) fn format_tailscale_root_remove_error(raw_err: &str, is_linux: bool) -> String {
+    let trimmed = raw_err
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let lower = raw_err.to_ascii_lowercase();
+    if is_linux
+        && (lower.contains("access denied")
+            || lower.contains("serve config denied")
+            || lower.contains("permission denied")
+            || lower.contains("operator"))
+    {
+        return "Access denied by Tailscale daemon. Run once in terminal: sudo tailscale set --operator=$USER".to_string();
+    }
+    if !trimmed.is_empty() {
+        let short: String = trimmed.chars().take(180).collect();
+        return short;
+    }
+    "Tailscale kept the root / handler active on :443. Check 'tailscale funnel status' and 'tailscale serve status'.".to_string()
+}
+
+/// Removes only the root `/` Tailscale Funnel/Serve handler on `:443`
+/// without disturbing any `/<slug>` project routes, returning a clear diagnostic on failure.
+pub async fn remove_funnel_root_route_detailed() -> std::result::Result<(), String> {
+    if !tailscale_installed() {
+        return Err("Tailscale CLI not found.".to_string());
+    }
+    if query_root_funnel_proxy().await.is_none() {
+        return Ok(());
+    }
+    let _lock = FunnelLock::acquire_async().await;
+    let attempts: &[&[&str]] = &[
+        &["funnel", "--https=443", "--set-path=/", "off"],
+        &["serve", "--https=443", "--set-path=/", "off"],
+        &["funnel", "--yes", "--https=443", "--set-path=/", "off"],
+        &["serve", "--yes", "--https=443", "--set-path=/", "off"],
+    ];
+    let mut last_err = String::new();
+    for args in attempts {
+        match tokio::time::timeout(
+            Duration::from_secs(8),
+            tailscale_cmd_async().args(*args).output(),
+        )
+        .await
+        {
+            Ok(Ok(out)) => {
+                if !out.status.success() {
+                    let combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&out.stderr).trim(),
+                        String::from_utf8_lossy(&out.stdout).trim()
+                    );
+                    if !combined.trim().is_empty() && last_err.is_empty() {
+                        last_err = combined;
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                if last_err.is_empty() {
+                    last_err = e.to_string();
+                }
+            }
+            Err(_) => {
+                if last_err.is_empty() {
+                    last_err = "Tailscale CLI timed out.".to_string();
+                }
+            }
+        }
+        if query_root_funnel_proxy().await.is_none() {
+            return Ok(());
+        }
+    }
+    Err(format_tailscale_root_remove_error(
+        &last_err,
+        cfg!(target_os = "linux"),
+    ))
+}
+
 /// Removes only the root `/` Tailscale Funnel handler (`--https=443 --set-path=/ off`)
 /// without disturbing any `/<slug>` project routes.
 pub async fn remove_funnel_root_route() -> bool {
-    if !tailscale_installed() {
-        return false;
-    }
-    let _lock = FunnelLock::acquire_async().await;
-    let ok = tokio::time::timeout(
-        Duration::from_secs(6),
-        tailscale_cmd_async()
-            .args(["funnel", "--https=443", "--set-path=/", "off"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .is_some_and(|s| s.success());
-    drop(_lock);
-    ok && query_root_funnel_proxy().await.is_none()
+    remove_funnel_root_route_detailed().await.is_ok()
 }
 
 /// Waits up to `max_wait` for the Tailscale daemon to report `BackendState == "Running"` with a DNS name.
@@ -1666,6 +1731,13 @@ mod tests {
             }
         }"#;
         assert_eq!(parse_root_funnel_proxy_json(private_serve_only), None);
+
+        let linux_denied = format_tailscale_root_remove_error("Access denied: serve config denied", true);
+        assert!(linux_denied.contains("sudo tailscale set --operator=$USER"));
+        let win_denied = format_tailscale_root_remove_error("Access denied: serve config denied", false);
+        assert_eq!(win_denied, "Access denied: serve config denied");
+        let empty_err = format_tailscale_root_remove_error("", true);
+        assert!(empty_err.contains("tailscale serve status"));
     }
 
     #[test]

@@ -6934,6 +6934,96 @@ function freePort() {
           integrateSrc110.includes('/api/userscript/rebound-mcp-bridge.user.js'),
         JSON.stringify({ ffVer: ffManifest110.version, bgScripts: ffManifest110.background && ffManifest110.background.scripts })
       );
+
+      // 111. v3.63.1 new Chrome profile auto-boot & verify-tick self-remount
+      const aistudioRs111 = fs.readFileSync(path.join(__dirname, 'rust', 'src', 'aistudio.rs'), 'utf8');
+      ok(
+        'v3.63.1 autoBoot retries when readyState!=loading without document.body and CDP verify tick self-remounts unmounted profile tabs',
+        acSrc109.includes("else if (!document.body) {") &&
+          acSrc109.includes("setTimeout(() => autoBoot(), 150);") &&
+          aistudioRs111.includes("window.ReboundAutoContinue.autoBoot()") &&
+          aistudioRs111.includes("window.__reboundAutoContinueMounted || window.__reboundAiStudioBridgeLoaded") &&
+          aistudioRs111.includes("has_unattached_wanted_chromium_listener") &&
+          aistudioRs111.includes("should_watcher_attach_endpoint"),
+        'expected autoBoot retry and multi-profile watcher helpers'
+      );
+
+      // 112. v3.63.1 Gemini React/Base UI rate-limit banner ("01:03See usage" glued textContent, split spans, resetTime5h fallback & post-clear wrap-up)
+      const now0008 = new Date(2026, 11, 27, 0, 8, 55).getTime();
+      const rlGluedEn = AC95.parseRateLimitBanner('Limit reached · Resets at 01:03See usage', now0008);
+      const rlGluedPm = AC95.parseRateLimitBanner('Limit reachedResets at 9:03 PMSee usage', new Date(2026, 11, 26, 18, 30, 0).getTime());
+      const rlGluedFr = AC95.parseRateLimitBanner('Limite atteinte · R\u00e9initialisation \u00e0 01h03Voir l\u2019utilisation', now0008);
+      const reset5hSec112 = Math.floor(new Date(2026, 11, 27, 1, 3, 0).getTime() / 1000);
+      const stRlFallback5h = AC95.classifyTurnState(
+        {
+          isGenerating: false,
+          lastTurnText: 'job-9 est toujours en cours. [REBOUND_WAIT:45s]',
+          rateLimit: { limited: true, rawText: 'Limit reached', waitSeconds: 0, resetAtMs: 0, resetLabel: '' },
+          usageQuota: { pct: 100, source: 'gemini_5h', detail: '5h=100% (7d=43%)', resetTime5h: reset5hSec112 },
+          contextPct: 100,
+        },
+        { consecutiveCount: 3, maxConsecutive: 15, autoWrapUpEnabled: true, autoWrapUpPct: 90, sessionWrapUpSent: false, nowMs: now0008 }
+      );
+      const stAfterRlClear100 = AC95.classifyTurnState(
+        {
+          isGenerating: false,
+          lastTurnText: 'job-9 est toujours en cours. [REBOUND_WAIT:45s]',
+          rateLimit: null,
+          usageQuota: { pct: 100, source: 'gemini_5h', detail: '5h=100% (7d=43%)', resetTime5h: reset5hSec112 },
+          contextPct: 100,
+        },
+        { consecutiveCount: 3, maxConsecutive: 15, autoWrapUpEnabled: true, autoWrapUpPct: 90, sessionWrapUpSent: false, rateLimitCleared: true, nowMs: now0008 }
+      );
+      const makeMockEl112 = (tag, text, parent) => ({
+        tagName: tag,
+        textContent: text,
+        innerText: '',
+        parentElement: parent || null,
+        isConnected: true,
+        offsetWidth: 220,
+        offsetHeight: 28,
+        getBoundingClientRect: () => ({ width: 220, height: 28, top: 600, bottom: 628, left: 200, right: 420 }),
+        closest: () => null,
+        getAttribute: () => null,
+        contains: () => false,
+        querySelectorAll: () => [],
+      });
+      const outerCard112 = makeMockEl112('DIV', 'Limit reached · Resets at 01:03See usage Ask Gemini', null);
+      const bannerRow112 = makeMockEl112('DIV', 'Limit reached · Resets at 01:03See usage', outerCard112);
+      const leafLimit112 = makeMockEl112('SPAN', 'Limit reached', bannerRow112);
+      const leafReset112 = makeMockEl112('SPAN', 'Resets at 01:03', bannerRow112);
+      const formEl112 = makeMockEl112('FORM', 'Ask Gemini', outerCard112);
+      const compEl112 = makeMockEl112('DIV', 'Ask Gemini', formEl112);
+      compEl112.closest = sel => (String(sel).includes('form') ? formEl112 : null);
+      bannerRow112.querySelectorAll = () => [leafLimit112, leafReset112];
+      outerCard112.querySelectorAll = () => [leafLimit112, bannerRow112, leafReset112, formEl112, compEl112];
+      formEl112.previousElementSibling = bannerRow112;
+      const gemAdapter112 = AC95.getAdapterForHost('gemini.google.com');
+      const fakeGemDetected112 = gemAdapter112 ? gemAdapter112.detectRateLimit({
+        body: { tagName: 'BODY' },
+        querySelectorAll(sel) {
+          if (String(sel).includes('contenteditable') || String(sel).includes('textbox')) return [compEl112];
+          return [];
+        },
+      }, now0008) : null;
+      ok(
+        'v3.63.1 rate-limit banner parses glued DOM text ("01:03See usage"), climbs split spans, falls back to resetTime5h instead of stopping Auto OFF, and sends 1-shot wrap-up after banner clears',
+        Boolean(rlGluedEn && rlGluedEn.limited && rlGluedEn.resetLabel === '01:03' && rlGluedEn.waitSeconds > 3000) &&
+          Boolean(rlGluedPm && rlGluedPm.limited && rlGluedPm.resetLabel === '21:03' && rlGluedPm.waitSeconds > 9000) &&
+          Boolean(rlGluedFr && rlGluedFr.limited && rlGluedFr.resetLabel === '01:03' && rlGluedFr.waitSeconds > 3000) &&
+          Boolean(fakeGemDetected112 && fakeGemDetected112.limited && fakeGemDetected112.resetLabel === '01:03' && fakeGemDetected112.waitSeconds > 3000) &&
+          stRlFallback5h.state === 'rate_limit' &&
+          stRlFallback5h.action === 'wait_rate_limit' &&
+          stRlFallback5h.resetLabel === '01:03' &&
+          stRlFallback5h.delaySec > 3000 &&
+          stAfterRlClear100.state === 'needs_wrap_up' &&
+          stAfterRlClear100.action === 'send_prompt' &&
+          stAfterRlClear100.isWrapUp === true &&
+          acSrc109.includes('resetTime5h: state.geminiUsage.resetTime5h || null') &&
+          acSrc109.includes('state.rateLimitJustCleared = true') &&
+          acSrc109.includes('applyGeminiUsageSample(cached[geminiAcct.dataKey], cached[geminiAcct.fetchTimeKey])'),
+        JSON.stringify({ rlGluedEn, rlGluedPm, rlGluedFr, fakeGemDetected112, stRlFallback5h, stAfterRlClear100 })
+      );
     }
   }
 

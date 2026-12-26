@@ -42,7 +42,8 @@ use crate::tunnel::{
     bounce_tailscale_connection, cleanup_stale_funnel_lock, cycle_funnel_path, ensure_funnel_path,
     ensure_tailscale_running, parse_funnel_routes, probe_http_client_for_host,
     probe_public_funnel_route, probe_root_well_known_status, query_root_funnel_proxy,
-    remove_funnel_path, remove_funnel_root_route, resolve_public_funnel_ip, tailscale_bin,
+    remove_funnel_path, remove_funnel_root_route, remove_funnel_root_route_detailed,
+    resolve_public_funnel_ip, tailscale_bin,
     tailscale_dns_name, tailscale_snapshot, wait_for_tailscale_ready, RootWellKnownProbe,
 };
 use crate::updater::{

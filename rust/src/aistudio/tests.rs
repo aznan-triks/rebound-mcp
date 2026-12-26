@@ -2722,3 +2722,49 @@ async fn firefox_extension_sync_and_tampermonkey_userscript_bridge_work() {
         .await;
     assert_eq!(sleep_res["ok"].as_bool(), Some(true));
 }
+
+#[test]
+fn multi_profile_watcher_detects_new_chromium_instances_and_promptless_http_with_extension() {
+    // Prompted DevToolsActivePort stays blocked even with no extension;
+    // promptless http:<port> endpoints may attach even when another Chrome profile runs the extension.
+    assert!(!should_watcher_attach_endpoint("DevToolsActivePort", false));
+    assert!(!should_watcher_attach_endpoint("DevToolsActivePort", true));
+    assert!(should_watcher_attach_endpoint("http:9222", false));
+    assert!(should_watcher_attach_endpoint("http:9222", true));
+
+    let mut prefs = AiStudioPrefs::default();
+    prefs.persistent = true;
+    prefs.browser = "chrome".to_string();
+    prefs.auto_link_browsers = vec!["chrome".to_string()];
+
+    let skip_ports: HashSet<u16> = [9222].into_iter().collect();
+    let active_pids: HashSet<u32> = [1001].into_iter().collect();
+    let backoff: HashSet<String> = ["pid:3003".to_string()].into_iter().collect();
+
+    // Only already-attached or backed-off or unwanted browsers -> false
+    let only_known = vec![
+        (9222u16, 1001u32, "Chrome".to_string()),
+        (9225u16, 3003u32, "Chrome".to_string()),
+        (9226u16, 4004u32, "Brave".to_string()),
+    ];
+    assert!(!has_unattached_wanted_chromium_listener(
+        &only_known,
+        &skip_ports,
+        &active_pids,
+        &backoff,
+        &prefs,
+    ));
+
+    // A second Chrome profile instance opens on a new port/PID -> true
+    let with_new_profile = vec![
+        (9222u16, 1001u32, "Chrome".to_string()),
+        (9229u16, 2002u32, "Chrome".to_string()),
+    ];
+    assert!(has_unattached_wanted_chromium_listener(
+        &with_new_profile,
+        &skip_ports,
+        &active_pids,
+        &backoff,
+        &prefs,
+    ));
+}

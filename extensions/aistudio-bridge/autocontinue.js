@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.63.0';
+  const AUTOCONTINUE_VERSION = '3.63.1';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -1002,7 +1002,16 @@
     const raw = String(text || '').replace(/\s+/g, ' ').trim();
     if (!raw || raw.length > 320) return null;
     const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
-    const isLimit = /\b(?:limit\s+reached|usage\s+limit\s+reached|message\s+limit\s+reached|you(?:'ve|\s+have)\s+reached\s+(?:your|the)\s+(?:\w+\s+)?limit|limite\s+atteinte|vous\s+avez\s+atteint\s+(?:votre|la)\s+limite|quota\s+(?:atteint|exceeded|reached|epuise)|limite\s+d['’]utilisation|limite\s+de\s+messages)\b/i.test(ascii);
+    // DOM textContent often glues adjacent flex/link nodes without spaces (e.g. "Limit reached · Resets at 01:03See usage"
+    // or "Limit reachedResets at 01:03"). Split digit/word -> Capitalized UI label transitions while keeping units/meridiems intact.
+    const normAscii = ascii
+      .replace(/(\d)(?=[A-Za-z])/g, (m, d, off, str) => {
+        const next = str.slice(off + 1);
+        return (!/^(?:am|pm|h\d|hr|hrs|min|mins|sec|secs|s\b|m\b|h\b)/i.test(next) && /^[A-Z]/.test(next)) ? `${d} ` : d;
+      })
+      .replace(/([a-z])(?=[A-Z])/g, '$1 ')
+      .replace(/(^|[\s\d])(AM|PM)(?=[A-Z][a-z])/g, '$1$2 ');
+    const isLimit = /\b(?:limit\s+reached|usage\s+limit\s+reached|message\s+limit\s+reached|you(?:'ve|\s+have)\s+reached\s+(?:your|the)\s+(?:\w+\s+)?limit|limite\s+atteinte|vous\s+avez\s+atteint\s+(?:votre|la)\s+limite|quota\s+(?:atteint|exceeded|reached|epuise)|limite\s+d['’]utilisation|limite\s+de\s+messages)\b/i.test(normAscii);
     if (!isLimit) return null;
 
     const now = Number.isFinite(nowMs) ? Number(nowMs) : Date.now();
@@ -1012,7 +1021,7 @@
     let resetLabel = '';
 
     // Relative form: "Resets in 2 hours 15 minutes", "Reinitialisation dans 45 min"
-    const rel = ascii.match(/\b(?:resets?|available|try\s+again|reinitialis\w*|disponible|reprend\w*)\s+(?:in|dans)\s+(?:(\d+)\s*(?:h|hr|hrs|hour|hours|heure|heures)\s*)?(?:(\d+)\s*(?:m|min|mins|minute|minutes))?/i);
+    const rel = normAscii.match(/\b(?:resets?|available|try\s+again|reinitialis\w*|disponible|reprend\w*)\s+(?:in|dans)\s+(?:(\d+)\s*(?:h|hr|hrs|hour|hours|heure|heures)\s*)?(?:(\d+)\s*(?:m|min|mins|minute|minutes))?/i);
     if (rel && (rel[1] || rel[2])) {
       const hrs = Number(rel[1] || 0);
       const mins = Number(rel[2] || 0);
@@ -1027,7 +1036,7 @@
 
     // Absolute clock form: "Resets at 21:03", "Resets at 9:03 PM", "Reinitialisation a 21h03", "until 21:03"
     if (!waitSeconds) {
-      const abs = ascii.match(/\b(?:resets?|available|reinitialis\w*|disponible|jusqu['’]a|until|back)\s*(?:at|a|@)?\s*(\d{1,2})(?:[:h](\d{2}))?\s*(am|pm)?\b/i);
+      const abs = normAscii.match(/\b(?:resets?|available|reinitialis\w*|disponible|jusqu['’]a|until|back)\s*(?:at|a|@)?\s*(\d{1,2})(?:[:h](\d{2}))?\s*(am|pm)?\b/i);
       if (abs && (abs[2] != null || abs[3])) {
         let hh = Number(abs[1]);
         const mm = Number(abs[2] || 0);
@@ -2210,6 +2219,7 @@
     );
     const sessionWrapUpSent = Boolean(hist.sessionWrapUpSent);
     const justEnabled = Boolean(hist.justEnabled);
+    const rateLimitCleared = Boolean(hist.rateLimitCleared);
     const rateLimit = (snap.rateLimit && snap.rateLimit.limited)
       ? snap.rateLimit
       : parseRateLimitBanner(errText, hist.nowMs);
@@ -2218,15 +2228,32 @@
       if (decision.action === 'stop' || decision.action === 'wait' || decision.action === 'extract_media') {
         return decision;
       }
-      const waitSec = Number(rateLimit.waitSeconds || 0);
+      let waitSec = Number(rateLimit.waitSeconds || 0);
+      let resetAtMs = Number(rateLimit.resetAtMs || 0);
+      let resetLabel = String(rateLimit.resetLabel || '');
+      // Fallback to live Gemini 5h reset timestamp when the DOM rate-limit banner omits or truncates the clock time.
+      if (waitSec <= 0 && snap.usageQuota && snap.usageQuota.resetTime5h) {
+        const rawReset = Number(snap.usageQuota.resetTime5h);
+        if (Number.isFinite(rawReset) && rawReset > 0) {
+          const now = Number.isFinite(hist.nowMs) ? Number(hist.nowMs) : Date.now();
+          const targetMs = rawReset > 1e12 ? rawReset : rawReset * 1000;
+          const diffSec = Math.ceil((targetMs - now) / 1000);
+          if (diffSec > 0 && diffSec <= 86400) {
+            waitSec = Math.max(15, Math.min(86400, diffSec + 15));
+            resetAtMs = now + waitSec * 1000;
+            const d = new Date(targetMs);
+            resetLabel = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+          }
+        }
+      }
       if (waitSec > 0) {
         return {
           state: 'rate_limit',
           action: 'wait_rate_limit',
-          reason: rateLimit.resetLabel ? `rate_limit_reset (${rateLimit.resetLabel})` : `rate_limit_wait (${waitSec}s)`,
+          reason: resetLabel ? `rate_limit_reset (${resetLabel})` : `rate_limit_wait (${waitSec}s)`,
           delaySec: waitSec,
-          resetAtMs: Number(rateLimit.resetAtMs || 0),
-          resetLabel: String(rateLimit.resetLabel || ''),
+          resetAtMs,
+          resetLabel,
         };
       }
       return { state: 'rate_limit', action: 'stop', reason: 'rate_limit_reached' };
@@ -2341,14 +2368,15 @@
       return { state: 'idle', action: 'wait', reason: 'no_turn_text' };
     }
 
-    if (justEnabled && quotaEval.triggered && !sessionWrapUpSent) {
+    if ((justEnabled || rateLimitCleared) && quotaEval.triggered && !sessionWrapUpSent) {
+      const wrapReason = `${rateLimitCleared ? 'quota_wrap_up_after_rate_limit' : 'quota_wrap_up_on_enable'} (${quotaEval.source}=${quotaEval.pct}% >= ${quotaEval.threshold}%)`;
       if (rateLimit && rateLimit.limited) {
-        return gateRateLimit({ state: 'needs_wrap_up', action: 'send_prompt', reason: 'quota_wrap_up_on_enable (' + quotaEval.source + '=' + quotaEval.pct + '% >= ' + quotaEval.threshold + '%)', isWrapUp: true, quotaEval });
+        return gateRateLimit({ state: 'needs_wrap_up', action: 'send_prompt', reason: wrapReason, isWrapUp: true, quotaEval });
       }
-      // When the user explicitly enables Auto on a tab already at >=threshold (even 98%-100%),
-      // honor their intent by sending the 1-shot wrap-up prompt instead of silently turning OFF;
-      // sessionWrapUpSent then locks Auto OFF after the model finishes its wrap-up reply.
-      return { state: 'needs_wrap_up', action: 'send_prompt', reason: 'quota_wrap_up_on_enable (' + quotaEval.source + '=' + quotaEval.pct + '% >= ' + quotaEval.threshold + '%)', isWrapUp: true, quotaEval };
+      // When the user explicitly enables Auto (or clears a rate-limit banner, e.g. by switching models)
+      // on a tab already at >=threshold (even 98%-100%), honor their intent by sending the 1-shot wrap-up prompt
+      // instead of silently turning OFF; sessionWrapUpSent then locks Auto OFF after the wrap-up reply.
+      return { state: 'needs_wrap_up', action: 'send_prompt', reason: wrapReason, isWrapUp: true, quotaEval };
     }
 
     const withDelay = decision => {
@@ -4822,7 +4850,7 @@
     detectAccountRisk(doc, nowMs) {
       return detectAccountRiskInDoc(doc || document, 'model-response, user-query, message-content, .model-response-text, .response-content', nowMs);
     },
-    detectRateLimit(doc) {
+    detectRateLimit(doc, nowMs) {
       const root = doc || document;
       const modelTurns = this.findModelTurns(root);
       const userTurns = this.findUserTurns(root);
@@ -4833,20 +4861,61 @@
           userTurns.some(t => t && (t === el || (typeof t.contains === 'function' && t.contains(el))))
         )
       );
+      const containsTurn = el => Boolean(
+        el && (
+          modelTurns.some(t => t && (t === el || (typeof el.contains === 'function' && el.contains(t)))) ||
+          userTurns.some(t => t && (t === el || (typeof el.contains === 'function' && el.contains(t))))
+        )
+      );
       const tryEl = el => {
-        if (!el || inTurn(el) || !isVisible(el)) return null;
-        const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!el || inTurn(el) || containsTurn(el) || !isVisible(el)) return null;
+        const raw = (typeof el.innerText === 'string' && el.innerText.trim()) ? el.innerText : el.textContent;
+        const txt = String(raw || '').replace(/\s+/g, ' ').trim();
         if (!txt || txt.length > 320) return null;
-        return parseRateLimitBanner(txt) || parseFrequencyThrottle(txt);
+        return parseRateLimitBanner(txt, nowMs) || parseFrequencyThrottle(txt, { nowMs });
       };
-      // 1. Check compact elements near the composer (e.g. Gemini "Limit reached · Resets at 21:03")
+      let fallbackHit = null;
+      const considerEl = el => {
+        const hit = tryEl(el);
+        if (!hit) return null;
+        if (hit.waitSeconds > 0 || hit.isFrequencyThrottle) return hit;
+        // Partial match (e.g. inner <span>Limit reached</span>): climb up to 2 enclosing banner containers
+        // to capture the sibling reset clock ("Resets at HH:MM") before settling for a timeless fallback.
+        let p = el && el.parentElement;
+        for (let depth = 0; depth < 2 && p; depth += 1, p = p.parentElement) {
+          const parentHit = tryEl(p);
+          if (parentHit && (parentHit.waitSeconds > 0 || parentHit.isFrequencyThrottle)) {
+            return parentHit;
+          }
+        }
+        if (!fallbackHit) fallbackHit = hit;
+        return null;
+      };
+      // 1. Check compact elements near the composer (Angular AND React/Base UI where the banner sits above <form>)
       const composer = this.findComposer(root);
+      const composerZone = typeof this.findComposerZone === 'function' ? this.findComposerZone(root) : null;
       const wrap = composer && composer.closest
         ? composer.closest('input-container, .input-area-container, .input-area, .bottom-container, form, footer')
         : null;
-      if (wrap) {
-        for (const el of wrap.querySelectorAll('div, p, span, section, aside, [role="alert"], [role="status"]')) {
-          const hit = tryEl(el);
+      const scanRoots = [];
+      const addScanRoot = node => {
+        if (!node || typeof node.querySelectorAll !== 'function' || inTurn(node) || containsTurn(node)) return;
+        if (!scanRoots.includes(node)) scanRoots.push(node);
+      };
+      addScanRoot(composerZone);
+      addScanRoot(wrap);
+      if (composerZone && composerZone.previousElementSibling) addScanRoot(composerZone.previousElementSibling);
+      if (composerZone && composerZone.parentElement && composerZone.parentElement !== root.body) {
+        addScanRoot(composerZone.parentElement);
+      }
+      if (wrap && wrap.parentElement && wrap.parentElement !== root.body) {
+        addScanRoot(wrap.parentElement);
+      }
+      for (const sc of scanRoots) {
+        const selfHit = considerEl(sc);
+        if (selfHit) return selfHit;
+        for (const el of sc.querySelectorAll('div, p, span, section, aside, [role="alert"], [role="status"]')) {
+          const hit = considerEl(el);
           if (hit) return hit;
         }
       }
@@ -4863,15 +4932,16 @@
       ];
       for (const sel of bannerSelectors) {
         for (const el of root.querySelectorAll(sel)) {
-          const hit = tryEl(el);
+          const hit = considerEl(el);
           if (hit) return hit;
         }
       }
+      if (fallbackHit) return fallbackHit;
       const lastM = modelTurns.length ? modelTurns[modelTurns.length - 1] : null;
       if (lastM) {
         const lt = this.extractTurnText(lastM);
         if (lt && lt.length <= 260) {
-          const hit = parseFrequencyThrottle(lt);
+          const hit = parseFrequencyThrottle(lt, { nowMs });
           if (hit) return hit;
         }
       }
@@ -5744,9 +5814,25 @@
       );
       const tryEl = el => {
         if (!el || el.closest('#rebound-autocontinue-host') || isInsideTurn(el) || !isVisible(el)) return null;
-        const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+        const raw = (typeof el.innerText === 'string' && el.innerText.trim()) ? el.innerText : el.textContent;
+        const txt = String(raw || '').replace(/\s+/g, ' ').trim();
         if (!txt || txt.length > 320) return null;
         return parseRateLimitBanner(txt, nowMs) || parseFrequencyThrottle(txt, { nowMs });
+      };
+      let fallbackHit = null;
+      const considerEl = el => {
+        const hit = tryEl(el);
+        if (!hit) return null;
+        if (hit.waitSeconds > 0 || hit.isFrequencyThrottle) return hit;
+        let p = el && el.parentElement;
+        for (let depth = 0; depth < 2 && p; depth += 1, p = p.parentElement) {
+          const parentHit = tryEl(p);
+          if (parentHit && (parentHit.waitSeconds > 0 || parentHit.isFrequencyThrottle)) {
+            return parentHit;
+          }
+        }
+        if (!fallbackHit) fallbackHit = hit;
+        return null;
       };
       const selectors = [
         '[role="alert"]',
@@ -5765,10 +5851,11 @@
       ];
       for (const sel of selectors) {
         for (const el of root.querySelectorAll(sel)) {
-          const hit = tryEl(el);
+          const hit = considerEl(el);
           if (hit) return hit;
         }
       }
+      if (fallbackHit) return fallbackHit;
       const models = this.findModelTurns(root);
       const lastM = models.length ? models[models.length - 1] : null;
       if (lastM) {
@@ -7375,6 +7462,7 @@
       pendingUiConfirm: null,
       sessionWrapUpSent: false,
       justEnabled: false,
+      rateLimitJustCleared: false,
       customPrompt: '',
       consecutiveCount: 0,
       consecutiveRetries: 0,
@@ -7541,15 +7629,16 @@
       ? getGeminiAccountContext(typeof location !== 'undefined' ? location.pathname : '/')
       : null;
 
-    function applyGeminiUsageSample(limits) {
+    function applyGeminiUsageSample(limits, sampleUpdatedAtMs) {
       if (!limits) return;
+      const stampedMs = Number(sampleUpdatedAtMs);
       state.geminiUsage = {
         status: 'ok',
         pct5h: limits.pct5h != null ? limits.pct5h : (limits.ratio5h != null ? Math.round(limits.ratio5h * 100) : null),
         pct7d: limits.pct7d != null ? limits.pct7d : (limits.ratio7d != null ? Math.round(limits.ratio7d * 100) : null),
         resetTime5h: limits.resetTime5h || null,
         resetTime7d: limits.resetTime7d || null,
-        updatedAtMs: Date.now(),
+        updatedAtMs: Number.isFinite(stampedMs) && stampedMs > 0 ? stampedMs : Date.now(),
       };
       geminiUsageFailCount = 0;
       const pct5h = Number(state.geminiUsage.pct5h || 0);
@@ -7575,7 +7664,7 @@
       }
       if (!geminiUsageAtToken) return;
       const chromeStorage = typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local ? chrome.storage.local : null;
-      const cacheTtlMs = state.enabled ? 10000 : 25000;
+      const cacheTtlMs = state.enabled ? 6000 : 25000;
       if (!forceFetch && chromeStorage && typeof chromeStorage.get === 'function') {
         try {
           const cached = await new Promise(resolve => {
@@ -7583,7 +7672,7 @@
             if (ret && typeof ret.then === 'function') ret.then(resolve, () => resolve({}));
           });
           if (cached && cached[geminiAcct.fetchTimeKey] && (Date.now() - Number(cached[geminiAcct.fetchTimeKey]) < cacheTtlMs) && cached[geminiAcct.dataKey]) {
-            applyGeminiUsageSample(cached[geminiAcct.dataKey]);
+            applyGeminiUsageSample(cached[geminiAcct.dataKey], cached[geminiAcct.fetchTimeKey]);
             return;
           }
         } catch { /* ignore */ }
@@ -7594,7 +7683,7 @@
           if (rawLs) {
             const parsedLs = JSON.parse(rawLs);
             if (parsedLs && parsedLs.limits && parsedLs.updatedAtMs && (Date.now() - Number(parsedLs.updatedAtMs) < cacheTtlMs)) {
-              applyGeminiUsageSample(parsedLs.limits);
+              applyGeminiUsageSample(parsedLs.limits, parsedLs.updatedAtMs);
               return;
             }
           }
@@ -7741,7 +7830,12 @@
         // Only the rolling 5h session quota triggers wrap-up; 7d weekly quota is informational only.
         if (p5 != null) {
           const n5 = Number(p5 || 0);
-          return { pct: n5, source: 'gemini_5h', detail: `5h=${n5}% (7d=${p7 ?? '--'}%)` };
+          return {
+            pct: n5,
+            source: 'gemini_5h',
+            detail: `5h=${n5}% (7d=${p7 ?? '--'}%)`,
+            resetTime5h: state.geminiUsage.resetTime5h || null,
+          };
         }
       }
       return null;
@@ -9251,6 +9345,7 @@
     function stopNow(reason, isErr) {
       state.enabled = false;
       state.pausedByManualStop = false;
+      state.rateLimitJustCleared = false;
       state.inFlight = false;
       state.mcpBusySince = 0;
       state.status = 'stopped';
@@ -9313,6 +9408,7 @@
       state.idleDraftRemainingSec = 0;
       state.idleDraftPausedSig = '';
       state.sessionWrapUpSent = false;
+      state.rateLimitJustCleared = false;
       state.toolBridgeArmed = false;
       state.toolBridgeArmedProjects = [];
       state.toolBridgeArmedAtMs = 0;
@@ -9678,6 +9774,7 @@
         state.mcpBusySince = 0;
         state.sessionWrapUpSent = false;
         state.justEnabled = true;
+        state.rateLimitJustCleared = false;
         state.dismissedDraftSig = '';
         state.queuedDraftSig = '';
         state.queuedDraftAt = 0;
@@ -10096,6 +10193,7 @@
           const rlStillActive = adapter.detectRateLimit(document);
           if (!rlStillActive) {
             clearDelayState();
+            state.rateLimitJustCleared = true;
             addLog('info', 'Rate limit banner cleared — resuming', true);
             await actAfterSettle();
             return;
@@ -10650,8 +10748,8 @@
       }
       const isTypingDraft = Boolean(hasUserDraft && draftSettle.isTyping);
 
-      if (geminiAcct && (state.justEnabled || (Date.now() - Number(state.geminiUsage.updatedAtMs || 0) > 8000))) {
-        await Promise.race([pollGeminiUsage(false), bgSleep(1500)]).catch(() => {});
+      if (geminiAcct && (state.justEnabled || state.rateLimitJustCleared || (Date.now() - Number(state.geminiUsage.updatedAtMs || 0) > 8000))) {
+        await Promise.race([pollGeminiUsage(Boolean(state.justEnabled || state.rateLimitJustCleared)), bgSleep(1500)]).catch(() => {});
       }
       const usageQuota = getLiveUsageQuotaSnapshot(document);
       const modelDowngrade = typeof adapter.detectModelDowngrade === 'function' ? adapter.detectModelDowngrade(document) : null;
@@ -10726,6 +10824,7 @@
         autoWrapUpPct: state.autoWrapUpPct,
         sessionWrapUpSent: state.sessionWrapUpSent,
         justEnabled: Boolean(state.justEnabled),
+        rateLimitCleared: Boolean(state.rateLimitJustCleared),
         mcpBusyElapsedMs: state.mcpBusySince ? (Date.now() - state.mcpBusySince) : 0,
         sessionActivitySinceMs: state.sessionActivitySinceMs,
       });
@@ -10733,6 +10832,7 @@
       const effectiveDecision = decision;
       if (effectiveDecision.action !== 'wait' || effectiveDecision.reason === 'no_turn_text') {
         state.justEnabled = false;
+        state.rateLimitJustCleared = false;
       }
 
       if (effectiveDecision.action === 'wait') {
@@ -14399,8 +14499,10 @@
     if (typeof location === 'undefined' || typeof document === 'undefined') return false;
     const adapter = getAdapterForHost(location.hostname);
     if (!adapter) return false;
-    if (document.readyState === 'loading' || !document.body) {
+    if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', () => mountAutoContinueUI(adapter), { once: true });
+    } else if (!document.body) {
+      setTimeout(() => autoBoot(), 150);
     } else {
       mountAutoContinueUI(adapter);
     }

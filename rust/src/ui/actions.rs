@@ -776,22 +776,31 @@ pub(super) async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response 
             .into_response()
         }
         "nettoyer-route-racine" => {
-            let ok = remove_funnel_root_route().await;
-            if ok {
-                state.root_route_blocked_target.write().unwrap().clear();
-                refresh_funnel_routes(state).await;
-                append_supervisor_log("Removed dead Tailscale root Funnel route /");
-                Json(json!({
-                    "ok": true,
-                    "message": state.t("srv.act.root_route_removed", &[])
-                }))
-                .into_response()
-            } else {
-                Json(json!({
-                    "ok": false,
-                    "message": state.t("srv.err.root_route_remove_failed", &[])
-                }))
-                .into_response()
+            match remove_funnel_root_route_detailed().await {
+                Ok(()) => {
+                    state.root_route_blocked_target.write().unwrap().clear();
+                    refresh_funnel_routes(state).await;
+                    append_supervisor_log("Removed dead Tailscale root Funnel route /");
+                    Json(json!({
+                        "ok": true,
+                        "message": state.t("srv.act.root_route_removed", &[])
+                    }))
+                    .into_response()
+                }
+                Err(reason) => {
+                    append_supervisor_log(&format!(
+                        "Failed to remove Tailscale root Funnel route /: {reason}"
+                    ));
+                    Json(json!({
+                        "ok": false,
+                        "detail": reason,
+                        "message": format!(
+                            "{} ({reason})",
+                            state.t("srv.err.root_route_remove_failed", &[])
+                        )
+                    }))
+                    .into_response()
+                }
             }
         }
         "tester-tache" => {

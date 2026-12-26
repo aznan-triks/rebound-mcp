@@ -3,6 +3,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.63.1] - 2026-12-27 -- Reliable Tailscale Root Route Removal, Multi-Profile Chrome Auto-Integration & Gemini Rate-Limit Pause/Wrap-Up Fix
+
+### Fixed
+
+**Plain** :
+- **Reliable removal of blocking Tailscale root `/` routes (with clear Linux diagnostics)**: clicking **Remove dead root route /** now tries both `tailscale funnel --https=443 --set-path=/ off` and `tailscale serve --https=443 --set-path=/ off` (plus `--yes` fallbacks) without touching any `/<slug>` project route, and surfaces the exact Tailscale error — including the one-time Linux `sudo tailscale set --operator=$USER` fix when `tailscaled` denies non-root edits.
+- **Auto-integration of newly opened Chrome profiles**: the background auto-link watcher now checks the OS socket table (zero loopback TCP churn) to detect newly opened Chromium profile instances even when one Chrome slot is already connected, allows promptless `--remote-debugging-port` endpoints to attach across profiles even when another profile uses the unpacked extension (keeping prompted `DevToolsActivePort` blocked), and self-heals unmounted tabs in newly opened profiles after login/redirects via `autoBoot()` and the CDP verify tick.
+- **No more premature `Auto OFF` on Gemini Web `Limit reached · Resets at HH:MM` before session wrap-up**: glued React/Base UI banner text (e.g. `01:03See usage`) and split inner spans no longer drop the reset time to `0s`, `gateRateLimit` now falls back to the live Gemini `5h` reset timestamp (`resetTime5h`) to stay in `Limit HH:MM` pause instead of turning `Auto OFF`, clearing the banner (e.g. switching models) triggers the one-shot wrap-up message instead of hitting `quota_exhausted`, and cached `jSf9Qc` usage reads no longer overwrite `updatedAtMs` so live 90%–97% wrap-ups fire promptly.
+
+**Technical** :
+- `rust/src/tunnel.rs`, `rust/src/ui.rs`, `rust/src/ui/actions.rs`: added `format_tailscale_root_remove_error()` and `remove_funnel_root_route_detailed()` (scoped `--set-path=/` fallback across `funnel`/`serve` + `--yes`, capturing stderr and surfacing the Linux operator hint), wired into `"nettoyer-route-racine"` with unit tests.
+- `rust/src/aistudio.rs`, `extensions/aistudio-bridge/autocontinue.js`: added `should_watcher_attach_endpoint()`, `has_unattached_wanted_chromium_listener()`, and `active_cdp_pids()` in `ensure_auto_link_watcher()`; upgraded the CDP verify tick to require `__reboundAutoContinueMounted || __reboundAiStudioBridgeLoaded` once ready and invoke `ReboundAutoContinue.autoBoot()` when unmounted; fixed `autoBoot()` `!document.body` retry when `readyState !== 'loading'`.
+- `extensions/aistudio-bridge/autocontinue.js`: normalized glued DOM `textContent` boundaries in `parseRateLimitBanner()`; upgraded Gemini & Claude `detectRateLimit()` to scan `findComposerZone()` + immediate siblings/parents, prefer `innerText`, and climb up to 2 ancestor containers instead of returning early on `waitSeconds === 0` leaf matches; exposed `resetTime5h` in `getLiveUsageQuotaSnapshot()` as a fallback in `gateRateLimit()`; added `state.rateLimitJustCleared` -> `rateLimitCleared` one-shot wrap-up on banner clearance; preserved cached `sampleUpdatedAtMs` in `applyGeminiUsageSample()` and tightened active `cacheTtlMs` to `6000ms`.
+- `rust/src/aistudio/tests.rs`, `test-aistudio-bridge.js`, `regressions.json`, `publish.json`, `rust/Cargo.toml`, `rust/Cargo.lock`, `extensions/aistudio-bridge/{manifest.json,manifest.firefox.json,content.js,autocontinue.js}`: bumped to `3.63.1` and added Rust + bridge regression tests `#111` & `#112`.
+
 ## [3.63.0] - 2026-12-26 -- Fix Linux WebKitGTK Local-URL Browser Spam, Firefox MV3 Extension & Standalone Tampermonkey Userscript
 
 ### Fixed
