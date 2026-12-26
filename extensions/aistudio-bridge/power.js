@@ -705,8 +705,9 @@
       '',
       '## Swarm discipline',
       '1. Work strictly within your assigned scope and avoid editing files outside your task.',
-      '2. Run relevant checks/tests for your changes before finishing.',
-      '3. End your final message with a concise summary of changed files and verification results.'
+      '2. Auto-Continue is active: if you hit a per-turn tool-call cap, output a brief checkpoint WITHOUT [REBOUND_DONE] or [REBOUND_ASK] and you will be resumed automatically.',
+      '3. Run relevant checks/tests for your changes before finishing.',
+      '4. End your final message with a concise summary of changed files and verification results, followed by [REBOUND_DONE] (or [REBOUND_ASK] if blocked).'
     );
     return lines.join('\n');
   }

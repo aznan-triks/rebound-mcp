@@ -1067,6 +1067,7 @@ const EXT_SUPPORTED_TAB_PATTERNS = [
   'https://aistudio.google.com/*',
   'https://gemini.google.com/*',
   'https://claude.ai/*',
+  'https://chatgpt.com/*',
   'https://chat.deepseek.com/*',
   'https://chat.qwen.ai/*',
 ];
@@ -1320,7 +1321,7 @@ async function handleExtensionBridgeCommand(cmd) {
     const tid = created && typeof created.id === 'number' ? created.id : 0;
     const wid = created && typeof created.windowId === 'number' ? created.windowId : parentWinId;
     if (tid > 0 && cmd.waitLoadMs) {
-      const deadline = Date.now() + Math.min(12000, Math.max(500, Number(cmd.waitLoadMs) || 3000));
+      const deadline = Date.now() + Math.min(15000, Math.max(500, Number(cmd.waitLoadMs) || 3000));
       while (Date.now() < deadline) {
         try {
           const cur = await chrome.tabs.get(tid);
@@ -1387,12 +1388,138 @@ async function handleExtensionBridgeCommand(cmd) {
     return { ok: true, result: { clientId, browser, tabs } };
   }
 
+  if (type === 'EXT_WAIT_READY') {
+    const tabId = parseExtTabId(cmd.tabId || cmd.targetId);
+    if (tabId <= 0) return { ok: false, error: 'Invalid tabId' };
+    const surface = String(cmd.surface || 'gemini_web').toLowerCase();
+    const expectedHost = String(cmd.expectedHost || '').toLowerCase();
+    const maxWaitMs = Math.max(1500, Math.min(20000, Number(cmd.maxWaitMs || 12000) || 12000));
+    const waitForControls = Boolean(cmd.waitForControls);
+    const t0 = Date.now();
+    let composerSeenAt = 0;
+    const controlsGraceMs = 5500;
+    let last = { ready: false, urlMatched: false, composerReady: false, controlsReady: false, readyState: '' };
+    const probeOnce = async () => {
+      try {
+        return await execTypedTabScript(tabId, (surf, expHost) => {
+          const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+          const isVis = el => {
+            if (!el || !el.isConnected || !el.getBoundingClientRect) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 12 || r.height <= 12) return false;
+            const cs = getComputedStyle(el);
+            return cs.display !== 'none' && cs.visibility !== 'hidden';
+          };
+          const excluded = '#rebound-autocontinue-host, #rebound-aistudio-host, nav, aside, [role="dialog"], [role="alertdialog"]';
+          const isExcl = el => Boolean(el && el.closest && el.closest(excluded));
+          const href = String(location.href || '');
+          const urlMatched = !expHost || href.toLowerCase().includes(expHost);
+          const sels = [
+            'textarea.message-input-textarea',
+            'div.ql-editor[contenteditable="true"]',
+            '[data-lexical-editor="true"][contenteditable="true"]',
+            'div.ProseMirror[contenteditable="true"]',
+            '[role="textbox"][contenteditable="true"]',
+            'textarea#prompt-textarea',
+            'textarea[aria-label*="prompt" i]',
+            'textarea[placeholder]',
+            'textarea',
+          ];
+          let composerEl = null;
+          for (const sel of sels) {
+            const hits = Array.from(document.querySelectorAll(sel)).filter(el => isVis(el) && !isExcl(el));
+            if (hits.length) {
+              hits.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+              composerEl = hits[0];
+              break;
+            }
+          }
+          let controlsReady = false;
+          if (surf === 'gemini_web') {
+            controlsReady = Array.from(document.querySelectorAll('[data-test-id="bard-mode-menu-button"], button.gm-pill-btn, button[aria-label*="mode picker" i], button[aria-label*="model" i], .input-area-switch button')).some(el => isVis(el) && !isExcl(el));
+          } else if (surf === 'claude_web') {
+            controlsReady = Array.from(document.querySelectorAll('[data-testid="model-selector-dropdown"], button[aria-label*="model" i]')).some(el => isVis(el) && !isExcl(el))
+              || Array.from(document.querySelectorAll('button')).some(b => isVis(b) && !isExcl(b) && /extended|thinking|effort/i.test(norm(b.innerText || b.getAttribute('aria-label'))));
+          } else if (surf === 'ai_studio') {
+            controlsReady = Array.from(document.querySelectorAll('[data-test-id="model-selector"], .model-selector-card, button[aria-label*="model" i]')).some(el => isVis(el) && !isExcl(el));
+          } else if (surf === 'deepseek') {
+            controlsReady = Array.from(document.querySelectorAll('button, [role="button"]')).some(b => isVis(b) && !isExcl(b) && /deepthink|r1|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
+          } else if (surf === 'qwen') {
+            controlsReady = Array.from(document.querySelectorAll('[class*="model-selector"] button, button[aria-label*="model" i], [class*="model-selector"]')).some(el => isVis(el) && !isExcl(el))
+              || Array.from(document.querySelectorAll('button, [role="button"]')).some(b => isVis(b) && !isExcl(b) && /\bthinking\b|think|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
+          } else {
+            controlsReady = Array.from(document.querySelectorAll('[data-testid="model-switcher-dropdown-button"], button[aria-label*="Model" i]')).some(el => isVis(el) && !isExcl(el));
+          }
+          return {
+            urlMatched,
+            composerReady: Boolean(composerEl),
+            controlsReady,
+            readyState: String(document.readyState || ''),
+            url: href,
+          };
+        }, [surface, expectedHost], 'ISOLATED');
+      } catch {
+        return null;
+      }
+    };
+    while (Date.now() - t0 < maxWaitMs) {
+      const p = await probeOnce();
+      if (p) {
+        last = p;
+        if (p.urlMatched && p.composerReady) {
+          if (!composerSeenAt) composerSeenAt = Date.now();
+          const controlsOk = !waitForControls || p.controlsReady;
+          const docComplete = p.readyState === 'complete';
+          if ((docComplete && controlsOk) || (Date.now() - composerSeenAt >= controlsGraceMs)) {
+            await new Promise(r => setTimeout(r, 700));
+            const confirm = await probeOnce();
+            if (confirm && confirm.urlMatched && confirm.composerReady) {
+              return {
+                ok: true,
+                result: {
+                  ready: confirm.readyState === 'complete' || (Date.now() - composerSeenAt >= controlsGraceMs),
+                  urlMatched: confirm.urlMatched,
+                  composerReady: confirm.composerReady,
+                  controlsReady: confirm.controlsReady,
+                  readyState: confirm.readyState,
+                  elapsedMs: Date.now() - t0,
+                },
+              };
+            }
+            composerSeenAt = 0;
+          }
+        } else {
+          composerSeenAt = 0;
+        }
+      }
+      await new Promise(r => setTimeout(r, 300));
+    }
+    return {
+      ok: true,
+      result: {
+        ready: Boolean(last.urlMatched && last.composerReady && last.readyState === 'complete'),
+        urlMatched: Boolean(last.urlMatched),
+        composerReady: Boolean(last.composerReady),
+        controlsReady: Boolean(last.controlsReady),
+        readyState: String(last.readyState || ''),
+        elapsedMs: Date.now() - t0,
+      },
+    };
+  }
+
   if (type === 'EXT_PROBE_TAB') {
     const tabId = parseExtTabId(cmd.tabId || cmd.targetId);
     if (tabId <= 0) return { ok: false, error: 'Invalid tabId' };
     const needles = Array.isArray(cmd.needles) ? cmd.needles.map(s => String(s || '').toLowerCase()).filter(Boolean) : [];
     const data = await execTypedTabScript(tabId, (projNeedles) => {
       const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+      const isVis = el => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const cs = getComputedStyle(el);
+        return cs.display !== 'none' && cs.visibility !== 'hidden';
+      };
       let accountLabel = '';
       const acctNodes = Array.from(document.querySelectorAll(
         'a[aria-label*="Google" i], button[aria-label*="Google" i], button[aria-label*="Account" i], button[aria-label*="Compte" i], [data-testid="user-menu-button"]'
@@ -1401,10 +1528,15 @@ async function handleExtensionBridgeCommand(cmd) {
         const lbl = norm(el.getAttribute('aria-label') || el.innerText);
         if (/@/.test(lbl)) { accountLabel = lbl.slice(0, 120); break; }
       }
-      const stopBtn = document.querySelector(
-        'button[aria-label*="Stop" i], button[aria-label*="Arr\u00EAter" i], button[aria-label*="Arreter" i], button[data-testid="stop-button"]'
-      );
-      const streaming = Boolean(stopBtn && stopBtn.offsetParent !== null);
+      const isStopBtn = b => {
+        if (!isVis(b)) return false;
+        const lbl = norm((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
+        if (!lbl || /stop\s*sequence|add\s*stop|clear\s*stop|s[e\u00e9]quence.*arr[e\u00ea]t/i.test(lbl)) return false;
+        return /^(stop|cancel|arr\u00eater|annuler)(\s+(response|generating|generation|streaming|request|run|r\u00e9ponse|la\s+g\u00e9n\u00e9ration|la\s+r\u00e9ponse))?$/i.test(lbl)
+          || /\b(stop\s+(generating|response|streaming|run|execution)|cancel\s+(generation|request|run)|arr\u00eater\s+(la\s+g\u00e9n\u00e9ration|la\s+r\u00e9ponse))\b/i.test(lbl);
+      };
+      const streaming = Array.from(document.querySelectorAll('button, [role="button"]')).some(isStopBtn)
+        || Boolean(document.querySelector('.message-input-right-button-stop, [data-is-streaming="true"]'));
       let autoState = null;
       try {
         const raw = document.documentElement && document.documentElement.dataset && document.documentElement.dataset.reboundAcState;
@@ -1429,21 +1561,271 @@ async function handleExtensionBridgeCommand(cmd) {
   if (type === 'EXT_CONFIGURE_TAB') {
     const tabId = parseExtTabId(cmd.tabId || cmd.targetId);
     if (tabId <= 0) return { ok: false, error: 'Invalid tabId' };
-    const cfg = (cmd.config && typeof cmd.config === 'object') ? cmd.config : {};
-    const data = await execTypedTabScript(tabId, (payload) => {
-      try {
-        document.documentElement.dataset.reboundAcPendingConfig = JSON.stringify(payload || {});
-      } catch { /* ignore */ }
-      try {
-        document.dispatchEvent(new CustomEvent('rebound-autocontinue-configure', { detail: payload || {} }));
-      } catch { /* ignore */ }
-      let autoState = null;
-      try {
-        const raw = document.documentElement && document.documentElement.dataset && document.documentElement.dataset.reboundAcState;
-        if (raw) autoState = JSON.parse(raw);
-      } catch { /* ignore */ }
-      return { ok: true, autoState };
-    }, [cfg], 'ISOLATED');
+    const cfg = (cmd.config && typeof cmd.config === 'object') ? cmd.config : null;
+    const surface = String(cmd.surface || 'gemini_web').toLowerCase();
+    const wantModel = String(cmd.model || '').trim();
+    const wantEffort = String(cmd.effort || 'high').trim();
+    const doModelEffort = Boolean(cmd.configureModelEffort || wantModel);
+    const data = await execTypedTabScript(tabId, async (surf, modelName, effortName, runModelEffort, acPayload) => {
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+      const escapeRe = s => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const isVis = el => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const cs = getComputedStyle(el);
+        return cs.display !== 'none' && cs.visibility !== 'hidden';
+      };
+      const isOwnUi = el => Boolean(el && el.closest && el.closest('#rebound-autocontinue-host, #rebound-aistudio-host'));
+      const isNavLink = el => Boolean(el && el.closest && el.closest('nav, aside, a[href]'));
+      const firstVis = (sels, exclFn) => {
+        for (const sel of sels) {
+          for (const el of Array.from(document.querySelectorAll(sel))) {
+            if (!isVis(el) || isOwnUi(el)) continue;
+            if (exclFn && exclFn(el)) continue;
+            return el;
+          }
+        }
+        return null;
+      };
+      const scoreOpt = (lbl, needle) => {
+        const l = norm(lbl).toLowerCase();
+        const q = norm(needle).toLowerCase();
+        if (!l || !q) return 0;
+        if (l === q) return 1000;
+        if (new RegExp('\\b' + escapeRe(q) + '\\b', 'i').test(l)) return 800 - Math.min(200, Math.abs(l.length - q.length));
+        if (l.startsWith(q)) return 600 - Math.min(200, l.length);
+        if (l.includes(q)) return 400 - Math.min(200, l.length);
+        return 0;
+      };
+      const pickOpt = (needle, triggerEl) => {
+        const menuSels = [
+          '[role="menu"] [role="menuitem"]',
+          '[role="menu"] [role="menuitemradio"]',
+          '[role="listbox"] [role="option"]',
+          'mat-option',
+          '[data-radix-popper-content-wrapper] button',
+          '[data-radix-popper-content-wrapper] [role="menuitem"]',
+          '[class*="popover" i] [role="option"]',
+          '[class*="popover" i] button',
+          '[class*="dropdown" i] [role="option"]',
+          '[class*="dropdown" i] li',
+          '[class*="dropdown" i] button',
+          '[class*="menu" i] [role="option"]',
+        ];
+        const collect = (sels, skipNav) => {
+          const seen = new Set();
+          const hits = [];
+          for (const sel of sels) {
+            for (const el of Array.from(document.querySelectorAll(sel))) {
+              if (seen.has(el) || el === triggerEl || !isVis(el) || isOwnUi(el)) continue;
+              if (skipNav && isNavLink(el)) continue;
+              const lbl = norm(el.innerText || el.getAttribute('aria-label') || el.textContent);
+              const sc = scoreOpt(lbl, needle);
+              if (sc > 0) { seen.add(el); hits.push({ el, lbl, sc }); }
+            }
+          }
+          hits.sort((a, b) => b.sc - a.sc || a.lbl.length - b.lbl.length);
+          return hits;
+        };
+        let hits = collect(menuSels, false);
+        if (!hits.length) hits = collect(['[role="menuitem"]', '[role="menuitemradio"]', '[role="option"]'], true);
+        return hits.length ? hits[0] : null;
+      };
+      const waitClickOpt = async (needle, triggerEl, ms) => {
+        const deadline = Date.now() + (ms || 2000);
+        while (Date.now() < deadline) {
+          const hit = pickOpt(needle, triggerEl);
+          if (hit) { hit.el.click(); await sleep(420); return hit.lbl; }
+          await sleep(140);
+        }
+        return '';
+      };
+      const dismissMenu = () => {
+        try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })); } catch {}
+      };
+      const readToggleOn = btn => {
+        const pr = (btn.getAttribute('aria-pressed') || btn.getAttribute('data-state') || btn.getAttribute('aria-checked') || '').toLowerCase();
+        const cls = String(btn.className || '').toLowerCase();
+        return pr === 'true' || pr === 'on' || pr === 'checked' || /\b(selected|active|is-active|checked)\b/.test(cls);
+      };
+      const getModelTrigger = () => {
+        const isRef = el => /resync|refresh|reload/i.test(norm((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.className || '')));
+        if (surf === 'gemini_web') return firstVis(['[data-test-id="bard-mode-menu-button"]', 'button[aria-label*="mode picker" i]', 'button[aria-label*="model" i]', '.input-area-switch button'], isRef);
+        if (surf === 'claude_web') return firstVis(['[data-testid="model-selector-dropdown"]', 'button[aria-label*="model" i]']);
+        if (surf === 'ai_studio') return firstVis(['[data-test-id="model-selector"]', '.model-selector-card', 'button[aria-label*="model" i]']);
+        if (surf === 'deepseek') return null;
+        if (surf === 'qwen') return firstVis(['[class*="model-selector"] button', 'button[aria-label*="model" i]', '[class*="model-selector"]']);
+        return firstVis(['[data-testid="model-switcher-dropdown-button"]', 'button[aria-label*="Model" i]']);
+      };
+      const readLbl = el => el ? norm(el.innerText || el.getAttribute('aria-label') || el.textContent) : '';
+
+      const actions = [];
+      let modelApplied = !modelName;
+      let modelVerified = !modelName;
+      let observedModel = '';
+      let effortApplied = true;
+      let observedEffort = '';
+
+      if (runModelEffort) {
+        const maxAttempts = modelName ? 3 : 2;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          if (modelName && !modelApplied) {
+            if (surf === 'deepseek') {
+              modelApplied = true; modelVerified = true; observedModel = 'DeepSeek';
+              actions.push('deepseek_no_model_dropdown');
+            } else {
+              let doneDirect = false;
+              if (surf === 'gemini_web') {
+                const pills = Array.from(document.querySelectorAll('button.gm-pill-btn')).filter(el => isVis(el) && !isOwnUi(el));
+                const scored = pills
+                  .map(p => ({ el: p, lbl: norm((p.innerText || '') + ' ' + (p.getAttribute('title') || '')), sc: scoreOpt(norm((p.innerText || '') + ' ' + (p.getAttribute('title') || '')), modelName) }))
+                  .filter(x => x.sc > 0)
+                  .sort((a, b) => b.sc - a.sc);
+                if (scored.length) {
+                  const pill = scored[0].el;
+                  const already = pill.getAttribute('aria-pressed') === 'true' || /\bactive\b/.test(String(pill.className || ''));
+                  if (!already) { pill.click(); await sleep(380); actions.push('model_pill_clicked:' + norm(pill.innerText)); }
+                  else actions.push('model_pill_already_active:' + norm(pill.innerText));
+                  observedModel = norm(pill.innerText);
+                  modelApplied = true;
+                  modelVerified = true;
+                  doneDirect = true;
+                }
+              }
+              if (!doneDirect) {
+                const trig = getModelTrigger();
+                if (trig) {
+                  const cur = readLbl(trig);
+                  observedModel = cur;
+                  if (scoreOpt(cur, modelName) > 0) {
+                    modelApplied = true; modelVerified = true; actions.push('model_already_active:' + cur);
+                  } else {
+                    trig.click();
+                    const picked = await waitClickOpt(modelName, trig, 1800);
+                    if (picked) {
+                      const afterLbl = readLbl(getModelTrigger() || trig);
+                      observedModel = afterLbl || picked;
+                      modelApplied = true;
+                      modelVerified = scoreOpt(afterLbl, modelName) > 0;
+                      actions.push(modelVerified ? ('model_selected_verified:' + afterLbl) : ('model_selected:' + picked));
+                    } else {
+                      dismissMenu();
+                      await sleep(150);
+                      actions.push('model_option_not_found:' + modelName);
+                    }
+                  }
+                } else {
+                  actions.push('model_selector_not_found');
+                }
+              }
+            }
+          } else if (!modelName) {
+            const trig = getModelTrigger();
+            if (trig) observedModel = readLbl(trig);
+          }
+
+          const wantHigh = /^(high|max|xhigh)$/i.test(effortName);
+          const wantMaxExact = /^(max|xhigh)$/i.test(effortName);
+          if (surf === 'gemini_web') {
+            const badge = firstVis(['.gm-effort-badge']);
+            if (badge) {
+              const matchesWant = txt => {
+                const low = norm(txt).toLowerCase();
+                if (wantMaxExact) return /\b(max|xhigh)\b/.test(low);
+                if (effortName.toLowerCase() === 'high') return /\bhigh\b/.test(low) && !/\b(xhigh|max)\b/.test(low);
+                if (effortName.toLowerCase() === 'medium') return /\b(med|medium)\b/.test(low);
+                if (effortName.toLowerCase() === 'low') return /\blow\b/.test(low);
+                return low.includes(effortName.toLowerCase());
+              };
+              let cur = norm(badge.innerText || badge.getAttribute('aria-label'));
+              if (!matchesWant(cur)) {
+                let matched = false;
+                for (let step = 0; step < 6; step++) {
+                  badge.click(); await sleep(240);
+                  cur = norm(badge.innerText || badge.getAttribute('aria-label'));
+                  if (matchesWant(cur)) { matched = true; break; }
+                }
+                effortApplied = matched;
+              }
+              observedEffort = cur;
+            }
+          } else if (surf === 'claude_web') {
+            const extBtn = Array.from(document.querySelectorAll('button')).find(b => isVis(b) && !isOwnUi(b) && /extended|thinking|effort/i.test(norm(b.innerText || b.getAttribute('aria-label'))));
+            if (extBtn) {
+              let isOn = readToggleOn(extBtn);
+              if (wantHigh !== isOn) { extBtn.click(); await sleep(320); isOn = readToggleOn(extBtn); }
+              effortApplied = wantHigh === isOn;
+              observedEffort = isOn ? 'Extended thinking on' : 'Extended thinking off';
+            }
+          } else if (surf === 'deepseek') {
+            const dtBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => isVis(b) && !isOwnUi(b) && /deepthink|r1|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
+            if (dtBtn) {
+              let isOn = readToggleOn(dtBtn);
+              if (wantHigh !== isOn) { dtBtn.click(); await sleep(320); isOn = readToggleOn(dtBtn); }
+              effortApplied = wantHigh === isOn;
+              observedEffort = isOn ? 'DeepThink on' : 'DeepThink off';
+            }
+          } else if (surf === 'qwen') {
+            const qtBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => isVis(b) && !isOwnUi(b) && /\bthinking\b|think|raisonnement|\u6df1\u5ea6\u601d\u8003/i.test(norm((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || ''))));
+            if (qtBtn) {
+              let isOn = readToggleOn(qtBtn);
+              if (wantHigh !== isOn) { qtBtn.click(); await sleep(320); isOn = readToggleOn(qtBtn); }
+              effortApplied = wantHigh === isOn;
+              observedEffort = isOn ? 'Thinking on' : 'Thinking off';
+            }
+          } else if (surf === 'ai_studio') {
+            const thinkSel = firstVis(['[data-test-id="thinking-level-select"]', '[aria-label*="thinking" i]']);
+            if (thinkSel) {
+              thinkSel.click();
+              const picked = await waitClickOpt(effortName, thinkSel, 1400)
+                || (wantMaxExact && (await waitClickOpt('xhigh', thinkSel, 500) || await waitClickOpt('max', thinkSel, 500)))
+                || (wantHigh && await waitClickOpt('high', thinkSel, 500));
+              if (!picked) dismissMenu();
+              effortApplied = Boolean(picked);
+              observedEffort = readLbl(thinkSel) || picked;
+            }
+          }
+
+          if (modelApplied && effortApplied) break;
+          if (attempt + 1 < maxAttempts) await sleep(650);
+        }
+      }
+
+      let autoContinue = null;
+      if (acPayload && typeof acPayload === 'object' && Object.keys(acPayload).length) {
+        const docRoot = document.documentElement;
+        for (let acTry = 0; acTry < 3; acTry++) {
+          try { if (docRoot && docRoot.dataset) docRoot.dataset.reboundAcPendingConfig = JSON.stringify(acPayload); } catch {}
+          if (window.__reboundAutoContinueControl && typeof window.__reboundAutoContinueControl.configure === 'function') {
+            try {
+              autoContinue = window.__reboundAutoContinueControl.configure(acPayload);
+              if (docRoot && docRoot.dataset) delete docRoot.dataset.reboundAcPendingConfig;
+            } catch {}
+          } else {
+            try { document.dispatchEvent(new CustomEvent('rebound-autocontinue-configure', { detail: acPayload })); } catch {}
+          }
+          if (!autoContinue && docRoot && docRoot.dataset && docRoot.dataset.reboundAcState) {
+            try { autoContinue = JSON.parse(docRoot.dataset.reboundAcState); } catch {}
+          }
+          if (autoContinue && (acPayload.enabled === undefined || autoContinue.enabled === acPayload.enabled)) break;
+          await sleep(350);
+        }
+      }
+      const pendingQueued = Boolean(document.documentElement && document.documentElement.dataset && document.documentElement.dataset.reboundAcPendingConfig);
+      return {
+        ok: modelApplied && effortApplied,
+        modelApplied,
+        modelVerified,
+        observedModel,
+        effortApplied,
+        observedEffort,
+        actions,
+        autoContinue: autoContinue ? Object.assign({ ok: true, live: true, pending: pendingQueued }, autoContinue) : (acPayload ? { ok: true, live: false, pending: pendingQueued, requested: acPayload } : null),
+        autoState: autoContinue,
+      };
+    }, [surface, wantModel, wantEffort, doModelEffort, cfg], 'ISOLATED');
     return { ok: true, result: data || { ok: true } };
   }
 
@@ -1452,134 +1834,356 @@ async function handleExtensionBridgeCommand(cmd) {
     if (tabId <= 0) return { ok: false, error: 'Invalid tabId' };
     const promptText = String(cmd.prompt || '');
     if (!promptText.trim()) return { ok: false, error: 'Empty prompt' };
-    const data = await execTypedTabScript(tabId, async (text) => {
+    const surface = String(cmd.surface || 'gemini_web').toLowerCase();
+    const data = await execTypedTabScript(tabId, async (text, surf) => {
       const wait = ms => new Promise(r => setTimeout(r, ms));
+      const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
       const isVis = el => {
-        if (!el || !el.isConnected) return false;
-        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-        return Boolean(r && r.width > 12 && r.height > 12);
+        if (!el || !el.isConnected || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 12 || r.height <= 12) return false;
+        const cs = getComputedStyle(el);
+        return cs.display !== 'none' && cs.visibility !== 'hidden';
       };
+      const excluded = '#rebound-autocontinue-host, #rebound-aistudio-host, nav, aside, [role="dialog"], [role="alertdialog"]';
+      const isExcl = el => Boolean(el && el.closest && el.closest(excluded));
       const selectors = [
+        'textarea.message-input-textarea',
         'div[contenteditable="true"][data-lexical-editor="true"]',
         'div.ql-editor[contenteditable="true"]',
+        'div.ProseMirror[contenteditable="true"]',
         'div[contenteditable="true"][role="textbox"]',
-        'div[contenteditable="true"]',
         'textarea#prompt-textarea',
+        'textarea[aria-label*="prompt" i]',
         'textarea[placeholder]',
         'textarea',
       ];
+      const findComposer = () => {
+        for (const sel of selectors) {
+          const hits = Array.from(document.querySelectorAll(sel)).filter(el => isVis(el) && !isExcl(el));
+          if (hits.length) {
+            hits.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+            return hits[0];
+          }
+        }
+        return null;
+      };
       let comp = null;
       for (let attempt = 0; attempt < 25 && !comp; attempt++) {
-        for (const sel of selectors) {
-          const hits = Array.from(document.querySelectorAll(sel)).filter(isVis);
-          if (hits.length) { comp = hits[hits.length - 1]; break; }
-        }
+        comp = findComposer();
         if (!comp) await wait(200);
       }
-      if (!comp) return { ok: false, error: 'Composer not found on tab' };
-      comp.focus();
-      if (comp.tagName === 'TEXTAREA' || comp.tagName === 'INPUT') {
-        const proto = comp.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-        if (setter) setter.call(comp, text); else comp.value = text;
-        comp.dispatchEvent(new Event('input', { bubbles: true }));
-        comp.dispatchEvent(new Event('change', { bubbles: true }));
-      } else {
-        const sel = window.getSelection();
-        if (sel) {
-          const range = document.createRange();
-          range.selectNodeContents(comp);
-          sel.removeAllRanges();
-          sel.addRange(range);
+      if (!comp) return { ok: false, submitVerified: false, error: 'Composer not found on tab' };
+
+      const readComposer = el => norm(el.value !== undefined ? el.value : (el.innerText || el.textContent));
+      const expectedNeedle = norm(text).slice(0, 24);
+      const insertTextIntoComposer = async el => {
+        el.focus();
+        if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+          const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+          if (setter) setter.call(el, text); else el.value = text;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        } else {
+          const sel = window.getSelection();
+          if (sel) {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          try { document.execCommand('selectAll', false); } catch { /* ignore */ }
+          try { document.execCommand('delete', false); } catch { /* ignore */ }
+          await wait(30);
+          let pasted = false;
+          try {
+            const dt = new DataTransfer();
+            dt.setData('text/plain', text);
+            const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+            el.dispatchEvent(ev);
+            await wait(80);
+            if (readComposer(el).includes(expectedNeedle)) pasted = true;
+          } catch { /* ignore */ }
+          if (!pasted) {
+            try { document.execCommand('insertText', false, text); await wait(60); } catch { /* ignore */ }
+          }
+          if (!readComposer(el).includes(expectedNeedle)) {
+            el.textContent = text;
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+          }
         }
-        try { document.execCommand('selectAll', false); } catch { /* ignore */ }
-        try { document.execCommand('delete', false); } catch { /* ignore */ }
-        let pasted = false;
-        try {
-          const dt = new DataTransfer();
-          dt.setData('text/plain', text);
-          const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
-          comp.dispatchEvent(ev);
-          await wait(60);
-          if ((comp.innerText || comp.textContent || '').trim()) pasted = true;
-        } catch { /* ignore */ }
-        if (!pasted) {
-          try { document.execCommand('insertText', false, text); } catch { /* ignore */ }
-        }
-        if (!(comp.innerText || comp.textContent || '').trim()) {
-          comp.textContent = text;
-          comp.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
-        }
+      };
+
+      await insertTextIntoComposer(comp);
+      let textConfirmed = false;
+      for (let i = 0; i < 6; i++) {
+        if (readComposer(comp).includes(expectedNeedle)) { textConfirmed = true; break; }
+        await wait(120);
       }
-      await wait(160);
+      if (!textConfirmed) {
+        return { ok: false, submitVerified: false, textConfirmed: false, error: 'Prompt text was not confirmed in composer after insertion' };
+      }
+
+      const isExcludedControl = b => {
+        if (isExcl(b)) return true;
+        const label = norm((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+        return /dictat|microphone|voice|speech|\bmicro\b|voix|deepthink|\bsearch\b|recherch|attach|upload|joindre|\u6df1\u5ea6\u601d\u8003|\u8054\u7f51\u641c\u7d22/.test(label) || b.getAttribute('aria-pressed') !== null;
+      };
       const sendSelectors = [
+        '.message-input-right-button-send',
         'button[data-testid="send-button"]',
         'button[aria-label*="Send" i]',
         'button[aria-label*="Envoyer" i]',
         'button.send-button',
         'button[type="submit"]',
       ];
-      let sent = false;
-      for (const sel of sendSelectors) {
-        const btn = Array.from(document.querySelectorAll(sel)).find(b => isVis(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true');
-        if (btn) {
-          btn.click();
-          sent = true;
+      const clickSendOrEnter = async () => {
+        const deadline = Date.now() + 3200;
+        let sawDisabled = false;
+        while (Date.now() < deadline) {
+          for (const sel of sendSelectors) {
+            const btns = Array.from(document.querySelectorAll(sel));
+            for (const b of btns) {
+              if (!isVis(b) || isExcludedControl(b)) continue;
+              if (b.disabled || b.getAttribute('aria-disabled') === 'true') {
+                sawDisabled = true;
+                continue;
+              }
+              b.click();
+              return { triggered: true, method: 'click', selector: sel };
+            }
+          }
+          if (!sawDisabled && Date.now() + 1800 < deadline) {
+            await wait(200);
+            continue;
+          }
+          await wait(220);
+        }
+        if (sawDisabled) {
+          return { triggered: false, method: 'send_disabled', error: 'Send button remained disabled' };
+        }
+        const curComp = findComposer() || comp;
+        const form = curComp.closest && curComp.closest('form');
+        if (form && typeof form.requestSubmit === 'function') {
+          try { form.requestSubmit(); return { triggered: true, method: 'requestSubmit' }; } catch {}
+        }
+        curComp.focus();
+        curComp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        curComp.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        return { triggered: true, method: 'enter_key' };
+      };
+
+      const checkSubmitted = () => {
+        const curComp = findComposer();
+        const curText = curComp ? readComposer(curComp) : '';
+        const stillInComposer = expectedNeedle ? curText.includes(expectedNeedle) : curText.length > 0;
+        let streaming = false;
+        if (surf === 'deepseek') {
+          streaming = Boolean(document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], [data-is-streaming="true"], .ds-loading'));
+        } else if (surf === 'qwen') {
+          streaming = Boolean(document.querySelector('.message-input-right-button-stop, button[aria-label*="Stop" i], [data-is-streaming="true"]'));
+        } else {
+          const sb = document.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop generating" i], button[aria-label*="Stop response" i], button[aria-label*="Arr\u00eater" i]');
+          streaming = Boolean(sb && isVis(sb));
+        }
+        return { submitted: !stillInComposer || streaming, stillInComposer, streaming };
+      };
+
+      let attempts = 0;
+      let lastTrigger = await clickSendOrEnter();
+      if (!lastTrigger.triggered) {
+        return { ok: false, submitVerified: false, textConfirmed: true, attempts: 0, error: lastTrigger.error || 'Could not trigger send' };
+      }
+      attempts += 1;
+      let submitVerified = false;
+      for (let checkIdx = 0; checkIdx < 2; checkIdx++) {
+        await wait(650);
+        const st = checkSubmitted();
+        if (st.submitted) {
+          submitVerified = true;
           break;
         }
-      }
-      if (!sent) {
-        const form = comp.closest && comp.closest('form');
-        if (form && typeof form.requestSubmit === 'function') {
-          try { form.requestSubmit(); sent = true; } catch { /* ignore */ }
+        if (checkIdx === 0) {
+          attempts += 1;
+          lastTrigger = await clickSendOrEnter();
         }
       }
-      if (!sent) {
-        comp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-        sent = true;
-      }
-      return { ok: true, submitted: sent };
-    }, [promptText], 'ISOLATED');
-    if (data && data.ok === false) return { ok: false, error: data.error || 'Send prompt failed' };
-    return { ok: true, result: data || { ok: true } };
+      return {
+        ok: submitVerified,
+        submitted: submitVerified,
+        submitVerified,
+        textConfirmed: true,
+        method: lastTrigger.method || 'click',
+        attempts,
+        error: submitVerified ? '' : 'Prompt stayed in composer and streaming did not start after submit retry',
+      };
+    }, [promptText, surface], 'ISOLATED');
+    if (data && data.ok === false) return { ok: false, error: data.error || 'Send prompt failed', result: data };
+    return { ok: true, result: data || { ok: true, submitVerified: true } };
   }
 
   if (type === 'EXT_READ_TAB') {
     const tabId = parseExtTabId(cmd.tabId || cmd.targetId);
     if (tabId <= 0) return { ok: false, error: 'Invalid tabId' };
-    const maxChars = Math.max(500, Math.min(64000, Number(cmd.maxChars || 16000) || 16000));
-    const data = await execTypedTabScript(tabId, (limit) => {
-      const stopBtn = document.querySelector(
-        'button[aria-label*="Stop" i], button[aria-label*="Arr\u00EAter" i], button[aria-label*="Arreter" i], button[data-testid="stop-button"]'
-      );
-      const streaming = Boolean(stopBtn && stopBtn.offsetParent !== null);
-      const turnSelectors = [
-        'model-response .markdown, model-response message-content, [data-message-author-role="assistant"]',
-        '.font-claude-response, [data-testid*="assistant" i]',
-        '.ds-markdown',
-        'ms-chat-turn[data-turn-role="Model"], .model-prompt-container',
-      ];
-      let turns = [];
-      for (const sel of turnSelectors) {
-        const hits = Array.from(document.querySelectorAll(sel)).filter(el => (el.innerText || '').trim().length > 0);
-        if (hits.length) { turns = hits; break; }
+    const maxChars = Math.max(200, Math.min(64000, Number(cmd.maxChars || 16000) || 16000));
+    const surface = String(cmd.surface || 'gemini_web').toLowerCase();
+    const data = await execTypedTabScript(tabId, (limit, surf) => {
+      const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+      const isVis = el => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const cs = getComputedStyle(el);
+        return cs.display !== 'none' && cs.visibility !== 'hidden';
+      };
+      const isOwnUi = el => Boolean(el && el.closest && el.closest('#rebound-autocontinue-host, #rebound-aistudio-host'));
+      const isJunk = s => {
+        const low = norm(s).toLowerCase();
+        if (!low) return true;
+        if (/^(more_vert|more_horiz|refresh|sync|menu|close|expand_more|expand_less|keyboard_arrow_down|arrow_drop_down|settings|tune|add|mic|send|stop)$/.test(low)) return true;
+        return !/[a-z0-9]/i.test(low);
+      };
+      const firstVis = (sels, exclFn) => {
+        for (const sel of sels) {
+          for (const el of Array.from(document.querySelectorAll(sel))) {
+            if (!isVis(el) || isOwnUi(el)) continue;
+            if (exclFn && exclFn(el)) continue;
+            return el;
+          }
+        }
+        return null;
+      };
+      const isStopBtn = b => {
+        if (!isVis(b)) return false;
+        const lbl = norm((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
+        if (!lbl || /stop\s*sequence|add\s*stop|clear\s*stop|s[e\u00e9]quence.*arr[e\u00ea]t/i.test(lbl)) return false;
+        return /^(stop|cancel|arr\u00eater|annuler)(\s+(response|generating|generation|streaming|request|run|r\u00e9ponse|la\s+g\u00e9n\u00e9ration|la\s+r\u00e9ponse))?$/i.test(lbl)
+          || /\b(stop\s+(generating|response|streaming|run|execution)|cancel\s+(generation|request|run)|arr\u00eater\s+(la\s+g\u00e9n\u00e9ration|la\s+r\u00e9ponse))\b/i.test(lbl);
+      };
+      let model = '';
+      let effort = '';
+      let streaming = false;
+      const assistantTexts = [];
+
+      if (surf === 'gemini_web') {
+        const isRef = el => /resync|refresh|reload/i.test(norm((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.className || '')));
+        const mBtn = firstVis(['[data-test-id="bard-mode-menu-button"]', 'button.gm-pill-btn[aria-pressed="true"]', 'button.gm-pill-btn.active', 'button[aria-label*="mode picker" i]', 'button[aria-label*="model" i]', '.input-area-switch button'], isRef);
+        if (mBtn) {
+          const t = norm(mBtn.innerText); const a = norm(mBtn.getAttribute('aria-label'));
+          model = !isJunk(t) ? t : (!isJunk(a) ? a : '');
+        }
+        const eBadge = firstVis(['.gm-effort-badge', '#gemini-effort-slider-pill', '[data-effort]'], isRef);
+        if (eBadge) {
+          const raw = norm(eBadge.getAttribute('data-effort') || eBadge.innerText || eBadge.getAttribute('aria-label'));
+          if (!isJunk(raw)) {
+            const m = raw.match(/\b(xhigh|max|high|medium|low|extended|deep)\b/i);
+            effort = m ? m[1].toLowerCase() : raw;
+          }
+        }
+        streaming = Array.from(document.querySelectorAll('button')).some(isStopBtn);
+        const wrappers = Array.from(document.querySelectorAll('model-response'));
+        if (wrappers.length) {
+          for (const r of wrappers) {
+            const inner = r.querySelector('message-content') || r.querySelector('.markdown, .model-response-text');
+            let t = norm(inner ? inner.innerText : r.innerText).replace(/^Gemini said\s*/i, '').trim();
+            if (t && !/^Connecting to\b/i.test(t)) assistantTexts.push(t);
+          }
+        }
+      } else if (surf === 'claude_web') {
+        const mBtn = firstVis(['[data-testid="model-selector-dropdown"]', 'button[aria-label*="model" i]']);
+        if (mBtn) model = norm(mBtn.innerText || mBtn.getAttribute('aria-label'));
+        streaming = Boolean(document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], button[data-testid="stop-button"]'));
+        for (const n of Array.from(document.querySelectorAll('[data-is-streaming], .font-claude-response, .font-claude-message'))) {
+          const t = norm(n.innerText); if (t) assistantTexts.push(t);
+        }
+      } else if (surf === 'ai_studio') {
+        const mBtn = firstVis(['[data-test-id="model-selector"]', '.model-selector-card', 'button[aria-label*="model" i]']);
+        if (mBtn) model = norm(mBtn.innerText || mBtn.getAttribute('aria-label'));
+        streaming = Array.from(document.querySelectorAll('button')).some(isStopBtn);
+        for (const n of Array.from(document.querySelectorAll('ms-chat-turn[data-turn-role="Model"], .model-prompt-container'))) {
+          const t = norm(n.innerText); if (t) assistantTexts.push(t);
+        }
+      } else if (surf === 'deepseek') {
+        model = 'DeepSeek';
+        streaming = Boolean(document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i], [data-is-streaming="true"], .ds-loading'));
+        for (const n of Array.from(document.querySelectorAll('.ds-markdown, [data-message-author-role="assistant"]'))) {
+          const clone = n.cloneNode(true);
+          clone.querySelectorAll('.ds-think-content, .ds-thinking-content, [data-testid="think-content"], button').forEach(x => x.remove());
+          const t = norm(clone.innerText || clone.textContent); if (t) assistantTexts.push(t);
+        }
+      } else if (surf === 'qwen') {
+        const mBtn = firstVis(['[class*="model-selector"] button', 'button[aria-label*="model" i]', '[class*="model-name"]']);
+        model = mBtn ? norm(mBtn.innerText || mBtn.getAttribute('aria-label')) : 'Qwen';
+        streaming = Boolean(document.querySelector('.message-input-right-button-stop, button[aria-label*="Stop" i], [data-is-streaming="true"]'));
+        for (const n of Array.from(document.querySelectorAll('.response-message-content.phase-answer, .response-message-content, [data-message-author-role="assistant"]'))) {
+          const clone = n.cloneNode(true);
+          clone.querySelectorAll('.qwen-chat-thinking-status-card-title-text, [class*="thinking-status"], [class*="think-content"], button').forEach(x => x.remove());
+          const t = norm(clone.innerText || clone.textContent); if (t) assistantTexts.push(t);
+        }
+      } else {
+        const mBtn = firstVis(['[data-testid="model-switcher-dropdown-button"]', 'button[aria-label*="Model" i]']);
+        if (mBtn) model = norm(mBtn.innerText || mBtn.getAttribute('aria-label'));
+        streaming = Boolean(document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="Arr\u00eater" i]'));
+        for (const n of Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'))) {
+          const t = norm(n.innerText); if (t) assistantTexts.push(t);
+        }
       }
-      const lastEl = turns.length ? turns[turns.length - 1] : null;
-      const rawText = lastEl ? String(lastEl.innerText || '').trim() : String((document.body && document.body.innerText) || '').slice(-limit).trim();
-      let autoState = null;
+
+      let autoContinue = null;
       try {
-        const raw = document.documentElement && document.documentElement.dataset && document.documentElement.dataset.reboundAcState;
-        if (raw) autoState = JSON.parse(raw);
+        if (window.__reboundAutoContinueControl && typeof window.__reboundAutoContinueControl.getState === 'function') {
+          autoContinue = window.__reboundAutoContinueControl.getState();
+        } else if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.reboundAcState) {
+          autoContinue = JSON.parse(document.documentElement.dataset.reboundAcState);
+        }
       } catch { /* ignore */ }
+
+      let accountRisk = null;
+      try {
+        const riskNodes = Array.from(document.querySelectorAll('[role="alert"], [role="dialog"], [role="alertdialog"], [class*="banner" i], [class*="warning" i], [class*="error" i], [class*="notice" i], [class*="suspend" i], [class*="captcha" i], iframe[src*="turnstile" i], iframe[src*="captcha" i], p, div'));
+        for (const el of riskNodes) {
+          if (isOwnUi(el) || !isVis(el)) continue;
+          if (el.tagName === 'IFRAME') {
+            accountRisk = { kind: 'captcha_challenge', reason: 'CAPTCHA / Turnstile iframe detected', lockedUntilMs: 0, snippet: String(el.getAttribute('src') || 'captcha').slice(0, 140) };
+            break;
+          }
+          if (el.closest && el.closest('.ds-markdown, .font-claude-response, model-response, [data-message-author-role="assistant"], [data-message-author-role="user"]')) continue;
+          const raw = norm(el.innerText || el.textContent);
+          if (!raw || raw.length < 12 || raw.length > 360) continue;
+          const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+          if (/\b(?:votre\s+compte\s+a\s+ete\s+suspendu|compte\s+(?:suspendu|restreint|bloque|desactive)|infraction\s+aux?\s+politiques?\s+d['\u2019]utilisation|account\s+(?:has\s+been\s+)?(?:suspended|banned|disabled|restricted|locked|terminated)|violat(?:ed|ion\s+of)\s+(?:our\s+)?(?:usage\s+)?polic(?:y|ies)|terms\s+of\s+(?:use|service)\s+violation)\b/i.test(ascii) || /(?:\u8d26\u53f7\u5df2\u88ab(?:\u6682\u505c|\u5c01\u7981|\u9650\u5236)|\u8fdd\u53cd\u4f7f\u7528\u653f\u7b56)/.test(raw)) {
+            accountRisk = { kind: 'account_suspended', reason: 'Account suspension / policy violation banner', lockedUntilMs: 0, snippet: raw.slice(0, 180) };
+            break;
+          }
+          if (/\b(?:verify\s+you\s+are\s+(?:a\s+)?human|human\s+verification|verifiez\s+que\s+vous\s+etes\s+(?:un\s+)?humain|complete\s+(?:the\s+)?(?:captcha|security\s+check)|cloudflare\s+turnstile|unusual\s+activity|activite\s+inhabituelle)\b/i.test(ascii)) {
+            const isUnusual = /\b(?:unusual\s+activity|activite\s+inhabituelle)\b/i.test(ascii);
+            accountRisk = { kind: isUnusual ? 'unusual_activity' : 'captcha_challenge', reason: isUnusual ? 'Unusual activity warning' : 'Human verification / CAPTCHA', lockedUntilMs: 0, snippet: raw.slice(0, 180) };
+            break;
+          }
+        }
+      } catch { accountRisk = null; }
+
+      const lastReply = assistantTexts.length ? assistantTexts[assistantTexts.length - 1] : '';
+      const status = document.readyState !== 'complete' ? 'loading' : (streaming ? 'streaming' : (assistantTexts.length > 0 ? 'done' : 'idle'));
       return {
         title: String(document.title || ''),
         url: String(location.href || ''),
+        surface: surf,
+        status,
+        model,
+        effort,
         streaming,
-        turnCount: turns.length,
-        lastResponse: rawText.slice(-limit),
-        autoState,
+        messageCount: assistantTexts.length,
+        turnCount: assistantTexts.length,
+        lastReply: lastReply.slice(-limit),
+        lastResponse: lastReply.slice(-limit),
+        preview: lastReply.slice(0, 280),
+        autoContinue,
+        autoState: autoContinue,
+        accountRisk,
       };
-    }, [maxChars], 'ISOLATED');
+    }, [maxChars, surface], 'ISOLATED');
     return { ok: true, result: data || {} };
   }
 
