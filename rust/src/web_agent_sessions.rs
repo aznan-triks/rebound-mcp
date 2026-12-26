@@ -16,6 +16,10 @@ pub const MAX_CONCURRENT_CHILDREN: usize = 3;
 pub const MAX_SPAWN_DEPTH: u8 = 1;
 pub const DEFAULT_EFFORT: &str = "high";
 pub const DEFAULT_CHILD_MAX_TURNS: u32 = 8;
+pub const MAX_PROMPT_CHARS: usize = 16_000;
+pub const SOFT_PROMPT_WARN_CHARS: usize = 6_000;
+pub const CHUNK_INSERT_THRESHOLD_CHARS: usize = 3_500;
+const CHUNK_INSERT_SIZE_CHARS: usize = 3_000;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -515,6 +519,44 @@ pub fn build_new_chat_url(
     }
 }
 
+/// Validates and normalizes an outgoing prompt before injecting it into a web chat composer.
+/// Enforces a hard upper bound (`MAX_PROMPT_CHARS`) to avoid freezing/truncating rich web editors
+/// (Lexical, Quill, ProseMirror) and returns an optional conciseness warning above `SOFT_PROMPT_WARN_CHARS`.
+pub fn validate_and_normalize_prompt(prompt: &str) -> Result<(String, Option<String>)> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        bail!("Prompt is empty.");
+    }
+    let normalized = trimmed.replace("\r\n", "\n");
+    let mut collapsed = String::with_capacity(normalized.len());
+    let mut consecutive_newlines = 0usize;
+    for ch in normalized.chars() {
+        if ch == '\n' {
+            consecutive_newlines += 1;
+            if consecutive_newlines <= 3 {
+                collapsed.push(ch);
+            }
+        } else {
+            consecutive_newlines = 0;
+            collapsed.push(ch);
+        }
+    }
+    let char_len = collapsed.chars().count();
+    if char_len > MAX_PROMPT_CHARS {
+        bail!(
+            "Prompt too long ({char_len} chars, max {MAX_PROMPT_CHARS}). Keep delegated prompts concise: pass file paths/line ranges or write bulky context to a project file and instruct the worker to read it via batch_read."
+        );
+    }
+    let warn = if char_len > SOFT_PROMPT_WARN_CHARS {
+        Some(format!(
+            "Prompt is fairly long ({char_len} chars; recommended <= {SOFT_PROMPT_WARN_CHARS}). Prefer passing file paths and goals rather than pasting large blocks."
+        ))
+    } else {
+        None
+    };
+    Ok((collapsed, warn))
+}
+
 /// Automatically arms spawned DeepSeek / Qwen workers with a compact inline `<rebound_call>`
 /// tool protocol preamble scoped to the caller's project so they can use local MCP tools
 /// on turn 1 without manual prompt injection.
@@ -526,8 +568,133 @@ pub fn arm_chat_agent_spawn_prompt(surface: WebSurfaceKind, prompt: &str, projec
     let proj = project_name.trim();
     let proj_label = if proj.is_empty() { "project" } else { proj };
     format!(
-        "<!-- REBOUND_MCP_START -->\n<!-- REBOUND_CHAT_ARMED:{proj_label} -->\n[rebound-mcp bridge active] Project: {proj_label}\nCall local tools by emitting ONE <rebound_call> block wrapping strict JSON inside a ```json fence, then STOP immediately (never invent <rebound_results>):\n<rebound_call>\n```json\n{{\"project\":\"{proj_label}\",\"tool\":\"batch_read\",\"arguments\":{{\"calls\":[{{\"tool\":\"list_directory\",\"arguments\":{{}}}}]}}}}\n```\n</rebound_call>\nCore tools (*=req): batch_read(calls*); read_file(path*,offset,limit); search_files(query*,path,glob); find_files(pattern*,path); list_directory(path); edit_file(path*,old_text,new_text,edits); write_file(path*,content*); apply_patch(patch*); execute_command(command*); git_status(); git_diff(path); plan_manage(action*); batch(calls*). Call tool \"rebound_help\" with {{\"query\":\"<name>\"}} for more tools.\nRules: Always include \"project\":\"{proj_label}\". Read AGENTS.md first if present. When done, reply normally and end with [REBOUND_DONE] (or [REBOUND_ASK] if blocked).\n<!-- REBOUND_MCP_END -->\n\n{clean}"
+        "<!-- REBOUND_MCP_START -->\n<!-- REBOUND_CHAT_ARMED:{proj_label} -->\n[rebound-mcp bridge active] Project: {proj_label}\nCall local tools by emitting ONE <rebound_call> block wrapping strict JSON inside a ```json fence, then STOP immediately (never invent <rebound_results>):\n<rebound_call>\n```json\n{{\"project\":\"{proj_label}\",\"tool\":\"batch_read\",\"arguments\":{{\"calls\":[{{\"tool\":\"list_directory\",\"arguments\":{{}}}}]}}}}\n```\n</rebound_call>\nCore tools (*=req): batch_read(calls*); read_file(path*,offset,limit); search_files(query*,path,glob); find_files(pattern*,path); list_directory(path); edit_file(path*,old_text,new_text,edits); write_file(path*,content*); apply_patch(patch*); execute_command(command*); git_status(); git_diff(path); plan_manage(action*); batch(calls*). Call tool \"rebound_help\" with {{\"query\":\"<name>\"}} for more tools.\nRules: Always include \"project\":\"{proj_label}\". Group reads into batch_read & edits into batch. Read AGENTS.md first if present. When done, reply normally and end with [REBOUND_DONE] (or [REBOUND_ASK] if blocked).\n<!-- REBOUND_MCP_END -->\n\n{clean}"
     )
+}
+
+/// Prepares the initial prompt for a spawned worker across ALL supported surfaces:
+/// 1. Enforces prompt length bounds (`validate_and_normalize_prompt`).
+/// 2. Prepends a compact worker-autonomy banner so the child agent explicitly knows whether
+///    Auto-Continue is active, its turn budget, and that hitting a per-turn tool-call cap
+///    will be continued automatically (never emitting `[REBOUND_DONE]` on partial progress).
+/// 3. Arms DeepSeek / Qwen with the compact `<rebound_call>` bridge preamble without duplicating rules.
+pub fn prepare_spawn_worker_prompt(
+    surface: WebSurfaceKind,
+    prompt: &str,
+    project_name: &str,
+    role: &str,
+    auto_cfg: &AutoContinueConfig,
+) -> Result<(String, Option<String>)> {
+    let (clean, warn) = validate_and_normalize_prompt(prompt)?;
+    let role_label = if role.trim().is_empty() { "worker" } else { role.trim() };
+    let already_contextualized = clean.contains("[Rebound Worker")
+        || clean.contains("<!-- REBOUND_WORKER_CTX -->");
+    let with_autonomy = if already_contextualized {
+        clean
+    } else if auto_cfg.enabled == Some(true) {
+        let budget_label = match auto_cfg.max_turns {
+            Some(0) => "unlimited".to_string(),
+            Some(n) => format!("{n} turns"),
+            None => format!("{DEFAULT_CHILD_MAX_TURNS} turns"),
+        };
+        format!(
+            "[Rebound Worker ({role_label}) | Auto-Continue ON ({budget_label}): if you hit a per-turn tool-call limit, output a brief checkpoint WITHOUT [REBOUND_DONE]/[REBOUND_ASK] — you will be auto-continued automatically. Batch reads via batch_read & writes via batch. End with [REBOUND_DONE] only when completely done, [REBOUND_WAIT:30s] if waiting, or [REBOUND_ASK] if blocked.]\n\n{clean}"
+        )
+    } else if auto_cfg.enabled == Some(false) {
+        format!(
+            "[Rebound Worker ({role_label}) | Single-turn (Auto-Continue OFF): complete in one response and end with [REBOUND_DONE].]\n\n{clean}"
+        )
+    } else {
+        clean
+    };
+    let final_prompt = arm_chat_agent_spawn_prompt(surface, &with_autonomy, project_name);
+    Ok((final_prompt, warn))
+}
+
+/// Computes a high-signal `workerState` summary for `status` and `read` responses so orchestrators
+/// can reliably tell whether a worker is still streaming, auto-continuing after a partial tool-call
+/// cap, waiting for user input, blocked on account risk, or genuinely finished.
+pub fn classify_worker_state(
+    status: &str,
+    streaming: bool,
+    last_reply: &str,
+    auto_continue: Option<&Value>,
+    account_risk: Option<&Value>,
+) -> &'static str {
+    if account_risk.is_some_and(|v| v.is_object()) {
+        return "account_risk";
+    }
+    if streaming || status == "streaming" {
+        return "streaming";
+    }
+    if status == "loading" {
+        return "loading";
+    }
+    let trimmed = last_reply.trim();
+    let tail_chars: String = trimmed
+        .chars()
+        .rev()
+        .take(240)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let tail_low = tail_chars.to_ascii_lowercase();
+    let ends_done = tail_low.ends_with("[rebound_done]")
+        || tail_low.ends_with("[rebound_done].")
+        || tail_low.ends_with("**[rebound_done]**");
+    let ends_ask = tail_low.ends_with("[rebound_ask]")
+        || tail_low.ends_with("[rebound_ask].")
+        || tail_low.ends_with("**[rebound_ask]**");
+    if ends_ask {
+        return "needs_user_input";
+    }
+    if ends_done {
+        return "done";
+    }
+
+    let full_low = trimmed.to_ascii_lowercase();
+    let looks_partial_cap = full_low.contains("plafond d'appels")
+        || full_low.contains("plafond d’appels")
+        || full_low.contains("limite d'appels")
+        || full_low.contains("limite d’appels")
+        || full_low.contains("tool-call limit")
+        || full_low.contains("tool call limit")
+        || full_low.contains("partiel (");
+
+    if let Some(ac) = auto_continue.and_then(|v| v.as_object()) {
+        let ac_enabled = ac.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ac_status = ac.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let ac_reason = ac.get("statusReason").and_then(|v| v.as_str()).unwrap_or("");
+        if ac_reason.contains("needs_user_input") || ac_reason.contains("Waiting for your answer") {
+            return "needs_user_input";
+        }
+        if matches!(ac_status, "done" | "wrap_up_done") && !looks_partial_cap {
+            return "done";
+        }
+        if ac_enabled
+            && matches!(
+                ac_status,
+                "waiting" | "cooldown" | "allowing" | "mcp_busy" | "awaiting_response" | "generating" | "running"
+            )
+        {
+            return "auto_continuing";
+        }
+        if looks_partial_cap {
+            return if ac_enabled { "auto_continuing" } else { "partial_tool_limit" };
+        }
+        if matches!(ac_status, "stopped" | "limit_reached" | "stagnated" | "quota_exhausted" | "model_downgraded") {
+            return "stopped";
+        }
+    }
+    if looks_partial_cap {
+        return "partial_tool_limit";
+    }
+    if trimmed.is_empty() {
+        "idle"
+    } else {
+        "ready"
+    }
 }
 
 /// Hard safety invariant: if both parent and spawned child expose a Chromium `browserContextId`,
@@ -1213,6 +1380,7 @@ fn js_inspect_tab_script(surface: WebSurfaceKind, max_chars: usize) -> String {
     const cs = getComputedStyle(el);
     return cs.display !== 'none' && cs.visibility !== 'hidden';
   }};
+  const isOwnUi = (el) => Boolean(el && el.closest && el.closest('#rebound-autocontinue-host, #rebound-aistudio-host'));
   const isJunk = (s) => {{
     const low = norm(s).toLowerCase();
     if (!low) return true;
@@ -1872,8 +2040,28 @@ fn js_focus_composer_script() -> &'static str {
     const matches = Array.from(document.querySelectorAll(sel)).filter(el => isVisible(el) && !(el.closest && el.closest(excluded)));
     if (matches.length) {
       matches.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
-      matches[0].focus();
-      return { ok: true, selector: sel, tag: matches[0].tagName };
+      const target = matches[0];
+      target.focus();
+      try {
+        if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
+          if (target.value) {
+            const proto = target.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            if (setter) setter.call(target, ''); else target.value = '';
+            target.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+        } else if ((target.innerText || target.textContent || '').trim()) {
+          const selection = window.getSelection && window.getSelection();
+          if (selection) {
+            const range = document.createRange();
+            range.selectNodeContents(target);
+            selection.removeAllRanges();
+            selection.addRange(range);
+          }
+          try { document.execCommand('delete', false); } catch (e) {}
+        }
+      } catch (e) {}
+      return { ok: true, selector: sel, tag: target.tagName };
     }
   }
   return { ok: false, error: 'Composer input not found or not visible' };
@@ -2207,13 +2395,45 @@ async fn send_prompt_to_tab(
         bail!("Cannot inject prompt: {focus_err}");
     }
 
-    cdp.send_cmd(
-        Some(session_id),
-        "Input.insertText",
-        json!({ "text": prompt }),
-        timeout,
-    )
-    .await?;
+    let char_count = prompt.chars().count();
+    if char_count <= CHUNK_INSERT_THRESHOLD_CHARS {
+        cdp.send_cmd(
+            Some(session_id),
+            "Input.insertText",
+            json!({ "text": prompt }),
+            timeout,
+        )
+        .await?;
+    } else {
+        let mut chunk = String::with_capacity(CHUNK_INSERT_SIZE_CHARS);
+        let mut chunk_chars = 0usize;
+        for ch in prompt.chars() {
+            chunk.push(ch);
+            chunk_chars += 1;
+            if chunk_chars >= CHUNK_INSERT_SIZE_CHARS {
+                cdp.send_cmd(
+                    Some(session_id),
+                    "Input.insertText",
+                    json!({ "text": chunk }),
+                    timeout,
+                )
+                .await?;
+                chunk.clear();
+                chunk_chars = 0;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        if !chunk.is_empty() {
+            cdp.send_cmd(
+                Some(session_id),
+                "Input.insertText",
+                json!({ "text": chunk }),
+                timeout,
+            )
+            .await?;
+        }
+    }
+    let _ = char_count;
 
     // Wait patiently for React/Angular state sync and Send button activation.
     let submit_start = Instant::now();
@@ -2283,6 +2503,12 @@ async fn send_prompt_to_tab(
     if let Some(obj) = sub.as_object_mut() {
         obj.insert("submitVerified".into(), json!(submit_verified));
         obj.insert("attempts".into(), json!(trigger_attempts));
+        obj.insert("ok".into(), json!(submit_verified));
+    }
+    if !submit_verified {
+        bail!(
+            "Prompt was inserted into composer but submission was NOT verified after {trigger_attempts} attempt(s) (composer did not clear and streaming did not start)."
+        );
     }
     Ok(sub)
 }
@@ -2646,7 +2872,9 @@ async fn try_execute_web_agent_sessions_via_extension(
     title: Option<&str>,
     surface_arg: Option<WebSurfaceKind>,
     model_arg: Option<&str>,
+    effort_explicit: Option<&str>,
     effort_arg: &str,
+    require_max_effort: bool,
     auto_cfg: &AutoContinueConfig,
     budget: Duration,
 ) -> Option<Result<String>> {
@@ -2935,6 +3163,13 @@ async fn try_execute_web_agent_sessions_via_extension(
                     false,
                 )
                 .ok();
+                check_spawn_parent_ambiguity(
+                    &flat_tabs,
+                    &spawned_ids,
+                    explicit_parent,
+                    browser_filter,
+                    browser_context_id,
+                )?;
                 let (cid, browser_name, parent_tab_opt) = match parent_idx {
                     Some(i) => (tab_client[i].clone(), flat_tabs[i].browser.clone(), Some(flat_tabs[i].clone())),
                     None => (matched_clients[0].0.clone(), matched_clients[0].1.clone(), None),
@@ -2942,6 +3177,23 @@ async fn try_execute_web_agent_sessions_via_extension(
                 let surface = surface_arg
                     .or_else(|| parent_tab_opt.as_ref().and_then(|t| t.surface))
                     .unwrap_or(WebSurfaceKind::GeminiWeb);
+                let role = args.get("role").and_then(|v| v.as_str()).unwrap_or("worker").trim().to_string();
+                let seed_prompt = args
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let prepared_prompt = if let Some(p) = seed_prompt {
+                    Some(prepare_spawn_worker_prompt(
+                        surface,
+                        p,
+                        &ctx.project_name,
+                        &role,
+                        auto_cfg,
+                    )?)
+                } else {
+                    None
+                };
                 let guard_prof = parent_tab_opt
                     .as_ref()
                     .map(|t| format!("{}:{}", t.browser, t.browser_context_id))
@@ -2951,6 +3203,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                     .filter(|t| {
                         t.surface == Some(surface)
                             && t.browser.eq_ignore_ascii_case(&browser_name)
+                            && (spawned_ids.contains(&t.target_id) || t.streaming == Some(true))
                             && (parent_tab_opt
                                 .as_ref()
                                 .map(|p| p.browser_context_id.is_empty() || t.browser_context_id == p.browser_context_id)
@@ -2972,6 +3225,8 @@ async fn try_execute_web_agent_sessions_via_extension(
                     .or_else(|| parent_tab_opt.as_ref().map(|t| extract_google_account_prefix(&t.url)))
                     .unwrap_or_default();
                 let new_url = build_new_chat_url(surface, &acct_prefix, model_arg);
+                let spawn_t0 = Instant::now();
+                let rem_ext = || budget.saturating_sub(spawn_t0.elapsed());
                 let opened = send_ui_ext_command(
                     Some(&cid),
                     json!({
@@ -2979,9 +3234,9 @@ async fn try_execute_web_agent_sessions_via_extension(
                         "url": new_url,
                         "active": false,
                         "parentTargetId": parent_tab_opt.as_ref().map(|t| t.target_id.as_str()).unwrap_or(""),
-                        "waitLoadMs": 3500,
+                        "waitLoadMs": 7000,
                     }),
-                    budget.min(Duration::from_secs(12)).max(Duration::from_secs(3)),
+                    budget.min(Duration::from_secs(14)).max(Duration::from_secs(4)),
                 )
                 .await?;
                 let new_tid = opened.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -2989,7 +3244,6 @@ async fn try_execute_web_agent_sessions_via_extension(
                 if new_tid.is_empty() {
                     bail!("Extension did not return targetId for spawned tab.");
                 }
-                let role = args.get("role").and_then(|v| v.as_str()).unwrap_or("worker").trim().to_string();
                 let parent_tid_str = parent_tab_opt.as_ref().map(|t| t.target_id.clone()).unwrap_or_default();
                 let parent_ctx_str = parent_tab_opt.as_ref().map(|t| t.browser_context_id.clone()).unwrap_or_default();
                 registry().lock().unwrap().register(SpawnedChild {
@@ -3008,10 +3262,60 @@ async fn try_execute_web_agent_sessions_via_extension(
                     role: role.clone(),
                     created_at_ms: now_ms(),
                 });
-                let auto_res = if !auto_cfg.is_empty() {
+
+                let wait_ms = rem_ext()
+                    .mul_f32(0.45)
+                    .min(Duration::from_secs(16))
+                    .max(Duration::from_secs(4))
+                    .as_millis() as u64;
+                let ready_res = send_ui_ext_command(
+                    Some(&cid),
+                    json!({
+                        "type": "EXT_WAIT_READY",
+                        "targetId": new_tid,
+                        "surface": surface.as_str(),
+                        "expectedHost": surface_expected_host(surface),
+                        "maxWaitMs": wait_ms,
+                        "waitForControls": model_arg.is_some() || effort_explicit.is_some() || require_max_effort,
+                    }),
+                    Duration::from_millis(wait_ms + 3000).min(Duration::from_secs(20)),
+                )
+                .await
+                .unwrap_or_else(|e| json!({ "ready": false, "composerReady": false, "error": e.to_string() }));
+                let composer_ready = ready_res
+                    .get("composerReady")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let cfg_res = if composer_ready
+                    && (model_arg.is_some() || effort_explicit.is_some() || require_max_effort || !auto_cfg.is_empty())
+                {
+                    let cfg_timeout = rem_ext().min(Duration::from_secs(12)).max(Duration::from_secs(4));
                     send_ui_ext_command(
                         Some(&cid),
-                        json!({ "type": "EXT_CONFIGURE_TAB", "targetId": new_tid, "config": auto_cfg.to_js_payload() }),
+                        json!({
+                            "type": "EXT_CONFIGURE_TAB",
+                            "targetId": new_tid,
+                            "surface": surface.as_str(),
+                            "model": model_arg.unwrap_or(""),
+                            "effort": effort_arg,
+                            "configureModelEffort": model_arg.is_some() || effort_explicit.is_some() || require_max_effort,
+                            "config": if auto_cfg.is_empty() { Value::Null } else { auto_cfg.to_js_payload() },
+                        }),
+                        cfg_timeout,
+                    )
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+                } else if !auto_cfg.is_empty() {
+                    send_ui_ext_command(
+                        Some(&cid),
+                        json!({
+                            "type": "EXT_CONFIGURE_TAB",
+                            "targetId": new_tid,
+                            "surface": surface.as_str(),
+                            "configureModelEffort": false,
+                            "config": auto_cfg.to_js_payload(),
+                        }),
                         step_timeout,
                     )
                     .await
@@ -3019,29 +3323,93 @@ async fn try_execute_web_agent_sessions_via_extension(
                 } else {
                     Value::Null
                 };
-                let seed_prompt = args
-                    .get("prompt")
+                let auto_res = cfg_res
+                    .get("autoContinue")
+                    .cloned()
+                    .filter(|v| !v.is_null())
+                    .unwrap_or_else(|| cfg_res.clone());
+                let model_applied_out = model_arg.is_none()
+                    || surface == WebSurfaceKind::DeepSeek
+                    || cfg_res.get("modelApplied").and_then(|v| v.as_bool()) == Some(true);
+                let model_verified_out = model_arg.is_none()
+                    || surface == WebSurfaceKind::DeepSeek
+                    || cfg_res.get("modelVerified").and_then(|v| v.as_bool()) == Some(true);
+                let observed_effort = cfg_res
+                    .get("observedEffort")
                     .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let send_res = if let Some(p) = seed_prompt {
-                    let effective_prompt = arm_chat_agent_spawn_prompt(surface, p, &ctx.project_name);
-                    let res = send_ui_ext_command(
-                        Some(&cid),
-                        json!({ "type": "EXT_SEND_PROMPT", "targetId": new_tid, "prompt": effective_prompt }),
-                        budget.min(Duration::from_secs(12)).max(Duration::from_secs(3)),
-                    )
-                    .await
-                    .unwrap_or_else(|e| json!({ "ok": false, "pending": true, "error": e.to_string() }));
-                    if res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                        crate::aistudio::record_global_account_action(surface.as_str(), &guard_prof);
+                    .unwrap_or("");
+                let effort_blocked = require_max_effort
+                    && !observed_effort.is_empty()
+                    && !is_junk_ui_token(observed_effort)
+                    && !is_high_effort_label(observed_effort);
+
+                let mut prompt_warning: Option<String> = None;
+                let mut prompt_chars: usize = 0;
+                let send_res = if let Some((effective_prompt, warn)) = prepared_prompt {
+                    prompt_warning = warn;
+                    prompt_chars = effective_prompt.chars().count();
+                    if !composer_ready {
+                        json!({
+                            "ok": false,
+                            "submitVerified": false,
+                            "pending": true,
+                            "pageNotReady": true,
+                            "note": format!(
+                                "Tab '{new_tid}' opened in same profile but composer did not finish loading within {}ms. Wait briefly and call web_agent_sessions(action='send', target_id='{new_tid}', prompt=...).",
+                                ready_res.get("elapsedMs").and_then(|v| v.as_u64()).unwrap_or(wait_ms)
+                            )
+                        })
+                    } else if !model_applied_out {
+                        let obs_model = cfg_res.get("observedModel").and_then(|v| v.as_str()).unwrap_or("");
+                        json!({
+                            "ok": false,
+                            "submitVerified": false,
+                            "pending": true,
+                            "modelGuardBlocked": true,
+                            "requestedModel": model_arg.unwrap_or(""),
+                            "observedModel": obs_model,
+                            "note": format!(
+                                "Model guard held prompt on '{new_tid}': requested model '{}' was not confirmed (observed: '{obs_model}'). Call configure/send with target_id='{new_tid}' or omit 'model'.",
+                                model_arg.unwrap_or("")
+                            )
+                        })
+                    } else if effort_blocked {
+                        json!({
+                            "ok": false,
+                            "submitVerified": false,
+                            "effortGuardBlocked": true,
+                            "observedEffort": observed_effort,
+                            "note": format!(
+                                "Effort guard held prompt on '{new_tid}': observed effort '{observed_effort}' is below high/max. Pass effort='medium'/'low' or require_max_effort=false."
+                            )
+                        })
+                    } else {
+                        let send_timeout = rem_ext().min(Duration::from_secs(14)).max(Duration::from_secs(4));
+                        let res = send_ui_ext_command(
+                            Some(&cid),
+                            json!({
+                                "type": "EXT_SEND_PROMPT",
+                                "targetId": new_tid,
+                                "surface": surface.as_str(),
+                                "prompt": effective_prompt,
+                            }),
+                            send_timeout,
+                        )
+                        .await
+                        .unwrap_or_else(|e| json!({ "ok": false, "submitVerified": false, "pending": true, "error": e.to_string() }));
+                        if res.get("submitVerified").and_then(|v| v.as_bool()) == Some(true) {
+                            crate::aistudio::record_global_account_action(surface.as_str(), &guard_prof);
+                        }
+                        res
                     }
-                    res
                 } else {
                     Value::Null
                 };
+                let prompt_submitted = seed_prompt.is_some()
+                    && send_res.get("submitVerified").and_then(|v| v.as_bool()) == Some(true);
+                let spawn_ok = seed_prompt.is_none() || prompt_submitted;
                 Ok(serde_json::to_string_pretty(&json!({
-                    "ok": true,
+                    "ok": spawn_ok,
                     "action": "spawn",
                     "transport": "extension",
                     "targetId": new_tid,
@@ -3057,8 +3425,17 @@ async fn try_execute_web_agent_sessions_via_extension(
                     "role": role,
                     "requestedModel": model_arg.unwrap_or(""),
                     "requestedEffort": effort_arg,
+                    "requireMaxEffort": require_max_effort,
                     "requestedAutoContinue": auto_cfg,
                     "autoContinue": auto_res,
+                    "composerReady": composer_ready,
+                    "pageReady": ready_res,
+                    "modelApplied": model_applied_out,
+                    "modelVerified": model_verified_out,
+                    "promptSubmitted": prompt_submitted,
+                    "promptChars": prompt_chars,
+                    "promptWarning": prompt_warning,
+                    "configure": cfg_res,
                     "depth": depth + 1,
                     "send": send_res,
                 }))?)
@@ -3080,43 +3457,73 @@ async fn try_execute_web_agent_sessions_via_extension(
                 let tracked_child = registry().lock().unwrap().get(&tab.target_id);
                 verify_write_target_allowed(tab, tracked_child.as_ref(), force, "configure")?;
                 let cid = &tab_client[idx];
-                let auto_res = if !auto_cfg.is_empty() {
-                    send_ui_ext_command(
-                        Some(cid),
-                        json!({ "type": "EXT_CONFIGURE_TAB", "targetId": tab.target_id, "config": auto_cfg.to_js_payload() }),
-                        step_timeout,
-                    )
-                    .await?
-                } else {
-                    json!({ "ok": true })
-                };
+                let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
+                let want_model_effort = model_arg.is_some() || effort_explicit.is_some() || auto_cfg.is_empty();
+                let cfg_res = send_ui_ext_command(
+                    Some(cid),
+                    json!({
+                        "type": "EXT_CONFIGURE_TAB",
+                        "targetId": tab.target_id,
+                        "surface": surf.as_str(),
+                        "model": model_arg.unwrap_or(""),
+                        "effort": effort_arg,
+                        "configureModelEffort": want_model_effort,
+                        "config": if auto_cfg.is_empty() { Value::Null } else { auto_cfg.to_js_payload() },
+                    }),
+                    budget.min(Duration::from_secs(12)).max(Duration::from_secs(4)),
+                )
+                .await?;
+                let model_ok = model_arg.is_none()
+                    || surf == WebSurfaceKind::DeepSeek
+                    || cfg_res.get("modelApplied").and_then(|v| v.as_bool()) == Some(true);
+                let observed_effort = cfg_res
+                    .get("observedEffort")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let effort_ok = !require_max_effort
+                    || (model_arg.is_none() && effort_explicit.is_none() && !auto_cfg.is_empty())
+                    || observed_effort.is_empty()
+                    || is_junk_ui_token(observed_effort)
+                    || is_high_effort_label(observed_effort);
+                let auto_res = cfg_res
+                    .get("autoContinue")
+                    .cloned()
+                    .filter(|v| !v.is_null())
+                    .unwrap_or_else(|| cfg_res.clone());
                 registry().lock().unwrap().update_config(
                     &tab.target_id,
                     model_arg,
-                    args.get("effort").and_then(|v| v.as_str()),
+                    effort_explicit.map(|_| effort_arg),
                     if auto_cfg.is_empty() { None } else { Some(auto_cfg) },
                 );
                 Ok(serde_json::to_string_pretty(&json!({
-                    "ok": true,
+                    "ok": model_ok && effort_ok,
                     "action": "configure",
                     "transport": "extension",
                     "targetId": tab.target_id,
                     "browser": tab.browser,
                     "browserContextId": tab.browser_context_id,
                     "cdpPort": 0,
-                    "surface": tab.surface.map(|s| s.as_str()).unwrap_or(""),
+                    "surface": surf.as_str(),
+                    "requestedModel": model_arg.unwrap_or(""),
+                    "requestedEffort": effort_explicit.unwrap_or(""),
+                    "requireMaxEffort": require_max_effort,
+                    "modelApplied": model_ok,
+                    "effortGuardPassed": effort_ok,
                     "requestedAutoContinue": auto_cfg,
                     "autoContinue": auto_res,
+                    "details": cfg_res,
                 }))?)
             }
             "send" => {
                 let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-                let prompt = args
+                let raw_prompt = args
                     .get("prompt")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("Missing 'prompt' for action='send'")?;
+                let (prompt, prompt_warning) = validate_and_normalize_prompt(raw_prompt)?;
                 let idx = select_tab_index_with_policy(
                     &flat_tabs,
                     target_id,
@@ -3131,27 +3538,63 @@ async fn try_execute_web_agent_sessions_via_extension(
                 let tab = &flat_tabs[idx];
                 let tracked_child = registry().lock().unwrap().get(&tab.target_id);
                 verify_write_target_allowed(tab, tracked_child.as_ref(), force, "send")?;
-                let surf_str = tab.surface.map(|s| s.as_str()).unwrap_or("web");
+                let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
+                let surf_str = surf.as_str();
                 let guard_prof = format!("{}:{}", tab.browser, tab.browser_context_id);
                 crate::aistudio::check_account_guard_for_spawn_or_send(surf_str, &guard_prof, 0, false)?;
                 let cid = &tab_client[idx];
-                let auto_res = if !auto_cfg.is_empty() {
-                    send_ui_ext_command(
+                let auto_res = if model_arg.is_some() || effort_explicit.is_some() || !auto_cfg.is_empty() {
+                    let cfg_res = send_ui_ext_command(
                         Some(cid),
-                        json!({ "type": "EXT_CONFIGURE_TAB", "targetId": tab.target_id, "config": auto_cfg.to_js_payload() }),
+                        json!({
+                            "type": "EXT_CONFIGURE_TAB",
+                            "targetId": tab.target_id,
+                            "surface": surf_str,
+                            "model": model_arg.unwrap_or(""),
+                            "effort": effort_arg,
+                            "configureModelEffort": model_arg.is_some() || effort_explicit.is_some(),
+                            "config": if auto_cfg.is_empty() { Value::Null } else { auto_cfg.to_js_payload() },
+                        }),
                         step_timeout,
                     )
                     .await
-                    .unwrap_or(Value::Null)
+                    .unwrap_or(Value::Null);
+                    if let Some(m) = model_arg {
+                        let model_ok = surf == WebSurfaceKind::DeepSeek
+                            || cfg_res.get("modelApplied").and_then(|v| v.as_bool()) == Some(true);
+                        if !model_ok {
+                            bail!(
+                                "Model guard refused send on target '{}': requested model '{m}' was not confirmed.",
+                                tab.target_id
+                            );
+                        }
+                    }
+                    cfg_res
                 } else {
                     Value::Null
                 };
                 let sent = send_ui_ext_command(
                     Some(cid),
-                    json!({ "type": "EXT_SEND_PROMPT", "targetId": tab.target_id, "prompt": prompt }),
-                    budget.min(Duration::from_secs(12)).max(Duration::from_secs(3)),
+                    json!({
+                        "type": "EXT_SEND_PROMPT",
+                        "targetId": tab.target_id,
+                        "surface": surf_str,
+                        "prompt": prompt,
+                    }),
+                    budget.min(Duration::from_secs(14)).max(Duration::from_secs(4)),
                 )
                 .await?;
+                if sent.get("submitVerified").and_then(|v| v.as_bool()) != Some(true) {
+                    let reason = sent
+                        .get("error")
+                        .or_else(|| sent.get("reason"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("composer did not clear and streaming did not start");
+                    bail!(
+                        "Prompt submission was NOT verified on target '{}': {reason}",
+                        tab.target_id
+                    );
+                }
                 crate::aistudio::record_global_account_action(surf_str, &guard_prof);
                 Ok(serde_json::to_string_pretty(&json!({
                     "ok": true,
@@ -3161,8 +3604,10 @@ async fn try_execute_web_agent_sessions_via_extension(
                     "browser": tab.browser,
                     "browserContextId": tab.browser_context_id,
                     "cdpPort": 0,
-                    "surface": tab.surface.map(|s| s.as_str()).unwrap_or(""),
+                    "surface": surf_str,
+                    "promptSubmitted": true,
                     "promptChars": prompt.chars().count(),
+                    "promptWarning": prompt_warning,
                     "autoContinue": auto_res,
                     "submit": sent,
                 }))?)
@@ -3181,6 +3626,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                 )?;
                 let tab = &flat_tabs[idx];
                 let cid = &tab_client[idx];
+                let surf = tab.surface.unwrap_or(WebSurfaceKind::GeminiWeb);
                 let max_chars = args
                     .get("max_chars")
                     .and_then(|v| v.as_u64())
@@ -3188,10 +3634,54 @@ async fn try_execute_web_agent_sessions_via_extension(
                     .unwrap_or(if action == "read" { 16_000 } else { 400 });
                 let mut info = send_ui_ext_command(
                     Some(cid),
-                    json!({ "type": "EXT_READ_TAB", "targetId": tab.target_id, "maxChars": max_chars }),
+                    json!({
+                        "type": "EXT_READ_TAB",
+                        "targetId": tab.target_id,
+                        "surface": surf.as_str(),
+                        "maxChars": max_chars,
+                    }),
                     step_timeout,
                 )
                 .await?;
+                if let Some(risk) = info.get("accountRisk").filter(|v| v.is_object()) {
+                    let kind = risk.get("kind").and_then(|v| v.as_str()).unwrap_or("account_suspended");
+                    let reason = risk.get("reason").and_then(|v| v.as_str()).unwrap_or("Account risk detected");
+                    let until_ms = risk.get("lockedUntilMs").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let snippet = risk.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
+                    let guard_prof = format!("{}:{}", tab.browser, tab.browser_context_id);
+                    let _ = crate::aistudio::report_global_account_risk(
+                        surf.as_str(),
+                        &guard_prof,
+                        kind,
+                        reason,
+                        until_ms,
+                        snippet,
+                    );
+                }
+                let streaming = info.get("streaming").and_then(|v| v.as_bool()).unwrap_or(false);
+                let status_str = info
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(if streaming { "streaming" } else { "done" })
+                    .to_string();
+                let reply_str = info
+                    .get("lastReply")
+                    .or_else(|| info.get("lastResponse"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ac_val = info
+                    .get("autoContinue")
+                    .or_else(|| info.get("autoState"))
+                    .cloned();
+                let risk_val = info.get("accountRisk").cloned();
+                let worker_state = classify_worker_state(
+                    &status_str,
+                    streaming,
+                    &reply_str,
+                    ac_val.as_ref(),
+                    risk_val.as_ref(),
+                );
                 if let Some(obj) = info.as_object_mut() {
                     obj.insert("ok".into(), json!(true));
                     obj.insert("action".into(), json!(action));
@@ -3200,6 +3690,13 @@ async fn try_execute_web_agent_sessions_via_extension(
                     obj.insert("browser".into(), json!(tab.browser));
                     obj.insert("browserContextId".into(), json!(tab.browser_context_id));
                     obj.insert("cdpPort".into(), json!(0));
+                    obj.insert("surface".into(), json!(surf.as_str()));
+                    obj.insert("workerState".into(), json!(worker_state));
+                    if !obj.contains_key("autoContinue") {
+                        if let Some(ac) = ac_val {
+                            obj.insert("autoContinue".into(), ac);
+                        }
+                    }
                 }
                 Ok(serde_json::to_string_pretty(&info)?)
             }
@@ -3327,7 +3824,9 @@ pub async fn execute_web_agent_sessions(
         title,
         surface_arg,
         model_arg,
+        effort_explicit,
         &effort_arg,
+        require_max_effort,
         &auto_cfg,
         budget,
     )
@@ -3593,6 +4092,28 @@ pub async fn execute_web_agent_sessions(
                 let surface = surface_arg
                     .or_else(|| parent_tab_opt.as_ref().and_then(|t| t.surface))
                     .unwrap_or(WebSurfaceKind::GeminiWeb);
+                let role = args
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("worker")
+                    .trim()
+                    .to_string();
+                let seed_prompt = args
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let prepared_prompt = if let Some(p) = seed_prompt {
+                    Some(prepare_spawn_worker_prompt(
+                        surface,
+                        p,
+                        &ctx.project_name,
+                        &role,
+                        &auto_cfg,
+                    )?)
+                } else {
+                    None
+                };
                 let guard_prof = parent_tab_opt
                     .as_ref()
                     .map(|t| format!("{}:{}", t.browser, t.browser_context_id))
@@ -3602,6 +4123,7 @@ pub async fn execute_web_agent_sessions(
                     .filter(|t| {
                         t.surface == Some(surface)
                             && t.browser.eq_ignore_ascii_case(&browsers[b_idx].ep.browser)
+                            && (spawned_ids.contains(&t.target_id) || t.streaming == Some(true))
                             && (parent_tab_opt
                                 .as_ref()
                                 .map(|p| p.browser_context_id.is_empty() || t.browser_context_id == p.browser_context_id)
@@ -3638,12 +4160,6 @@ pub async fn execute_web_agent_sessions(
                 )
                 .await?;
 
-                let role = args
-                    .get("role")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("worker")
-                    .trim()
-                    .to_string();
                 let parent_tid_str = parent_tab_opt
                     .as_ref()
                     .map(|t| t.target_id.clone())
@@ -3673,16 +4189,12 @@ pub async fn execute_web_agent_sessions(
                     created_at_ms: now_ms(),
                 });
 
-                let seed_prompt = args
-                    .get("prompt")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-
                 let mut config_result = Value::Null;
                 let mut config_attempts: u32 = 0;
                 let mut auto_continue_result = Value::Null;
                 let mut send_result = Value::Null;
+                let mut prompt_warning: Option<String> = None;
+                let mut prompt_chars: usize = 0;
                 let mut ready_report = TabReadyReport {
                     ready: false,
                     url_matched: false,
@@ -3750,7 +4262,9 @@ pub async fn execute_web_agent_sessions(
                         }
                     }
 
-                    if let Some(p) = seed_prompt {
+                    if let Some((effective_prompt, warn)) = prepared_prompt {
+                        prompt_warning = warn;
+                        prompt_chars = effective_prompt.chars().count();
                         let model_applied = model_arg.is_none()
                             || surface == WebSurfaceKind::DeepSeek
                             || config_result.get("modelApplied").and_then(|v| v.as_bool()) == Some(true);
@@ -3809,7 +4323,6 @@ pub async fn execute_web_agent_sessions(
                                     "note": format!("Effort guard held prompt on '{new_tid}' because observed effort '{low_eff}' is below high/max. Call configure/send or pass effort='medium'/'low' or require_max_effort=false.")
                                 });
                             } else {
-                                let effective_prompt = arm_chat_agent_spawn_prompt(surface, p, &ctx.project_name);
                                 match send_prompt_to_tab(
                                     &mut browsers[b_idx].cdp,
                                     &sid,
@@ -3820,7 +4333,7 @@ pub async fn execute_web_agent_sessions(
                                 .await
                                 {
                                     Ok(sr) => {
-                                        if sr.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                        if sr.get("submitVerified").and_then(|v| v.as_bool()) == Some(true) {
                                             crate::aistudio::record_global_account_action(surface.as_str(), &guard_prof);
                                         }
                                         send_result = sr;
@@ -3845,8 +4358,11 @@ pub async fn execute_web_agent_sessions(
                     || surface == WebSurfaceKind::DeepSeek
                     || config_result.get("modelVerified").and_then(|v| v.as_bool()) == Some(true);
                 let composer_ready = ready_report.composer_ready;
+                let prompt_submitted = seed_prompt.is_some()
+                    && send_result.get("submitVerified").and_then(|v| v.as_bool()) == Some(true);
+                let spawn_ok = seed_prompt.is_none() || prompt_submitted;
                 let out = json!({
-                    "ok": true,
+                    "ok": spawn_ok,
                     "action": "spawn",
                     "targetId": new_tid,
                     "parentTargetId": parent_tid_str,
@@ -3869,6 +4385,9 @@ pub async fn execute_web_agent_sessions(
                     "pageReady": ready_report,
                     "modelApplied": model_applied_out,
                     "modelVerified": model_verified_out,
+                    "promptSubmitted": prompt_submitted,
+                    "promptChars": prompt_chars,
+                    "promptWarning": prompt_warning,
                     "configureAttempts": config_attempts,
                     "depth": depth + 1,
                     "configure": config_result,
@@ -3987,12 +4506,13 @@ pub async fn execute_web_agent_sessions(
 
             "send" => {
                 let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-                let prompt = args
+                let raw_prompt = args
                     .get("prompt")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("Missing 'prompt' for action='send'")?;
+                let (prompt, prompt_warning) = validate_and_normalize_prompt(raw_prompt)?;
                 let idx = select_tab_index_with_policy(
                     &flat_tabs,
                     target_id,
@@ -4098,7 +4618,7 @@ pub async fn execute_web_agent_sessions(
                     &mut browsers[b_idx].cdp,
                     &sid,
                     surf,
-                    prompt,
+                    &prompt,
                     step_timeout,
                 )
                 .await?;
@@ -4111,7 +4631,9 @@ pub async fn execute_web_agent_sessions(
                     "browserContextId": tab.browser_context_id,
                     "cdpPort": tab.cdp_port,
                     "surface": surf.as_str(),
+                    "promptSubmitted": true,
                     "promptChars": prompt.chars().count(),
+                    "promptWarning": prompt_warning,
                     "autoContinue": auto_res,
                     "submit": sent,
                 });
@@ -4159,6 +4681,26 @@ pub async fn execute_web_agent_sessions(
                         snippet,
                     );
                 }
+                let status_str = info
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("idle")
+                    .to_string();
+                let streaming = status_str == "streaming";
+                let reply_str = info
+                    .get("lastReply")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ac_val = info.get("autoContinue").cloned();
+                let risk_val = info.get("accountRisk").cloned();
+                let worker_state = classify_worker_state(
+                    &status_str,
+                    streaming,
+                    &reply_str,
+                    ac_val.as_ref(),
+                    risk_val.as_ref(),
+                );
                 if let Some(obj) = info.as_object_mut() {
                     obj.insert("ok".into(), json!(true));
                     obj.insert("action".into(), json!(action));
@@ -4166,6 +4708,7 @@ pub async fn execute_web_agent_sessions(
                     obj.insert("browser".into(), json!(tab.browser));
                     obj.insert("browserContextId".into(), json!(tab.browser_context_id));
                     obj.insert("cdpPort".into(), json!(tab.cdp_port));
+                    obj.insert("workerState".into(), json!(worker_state));
                 }
                 Ok(serde_json::to_string_pretty(&info)?)
             }
@@ -5023,5 +5566,87 @@ mod tests {
         assert_eq!(sent["submitVerified"], json!(true));
         assert_eq!(sent["attempts"], json!(1));
         cdp.close().await;
+    }
+
+    #[test]
+    fn worker_autonomy_banner_prompt_bounds_and_worker_state_classification() {
+        // 1. Prompt length validation rejects oversized prompts (> MAX_PROMPT_CHARS), warns above SOFT_PROMPT_WARN_CHARS, collapses excessive blank lines.
+        let oversized = "a".repeat(MAX_PROMPT_CHARS + 1);
+        let err = validate_and_normalize_prompt(&oversized).expect_err("oversized prompt must be rejected");
+        assert!(err.to_string().contains("Prompt too long"));
+
+        let medium_long = "b".repeat(SOFT_PROMPT_WARN_CHARS + 50);
+        let (norm_long, warn_long) = validate_and_normalize_prompt(&medium_long).unwrap();
+        assert_eq!(norm_long.chars().count(), SOFT_PROMPT_WARN_CHARS + 50);
+        assert!(warn_long.is_some());
+
+        let (norm_blank, warn_short) = validate_and_normalize_prompt("Line 1\r\n\r\n\r\n\r\n\r\nLine 2").unwrap();
+        assert_eq!(norm_blank, "Line 1\n\n\nLine 2");
+        assert!(warn_short.is_none());
+
+        // 2. Spawned workers on ALL surfaces explicitly learn Auto-Continue status & tool-call cap behavior.
+        let cfg_auto = parse_auto_continue_config(&json!({ "prompt": "Audit", "max_turns": 12 }), true, true).unwrap();
+        let (gem_prompt, _) = prepare_spawn_worker_prompt(
+            WebSurfaceKind::GeminiWeb,
+            "Audit tests",
+            "rebound-mcp",
+            "reviewer",
+            &cfg_auto,
+        )
+        .unwrap();
+        assert!(gem_prompt.contains("[Rebound Worker (reviewer) | Auto-Continue ON (12 turns)"));
+        assert!(gem_prompt.contains("per-turn tool-call limit"));
+        assert!(gem_prompt.contains("WITHOUT [REBOUND_DONE]/[REBOUND_ASK]"));
+        assert!(gem_prompt.ends_with("Audit tests"));
+
+        // Single-turn spawn explicitly tells worker Auto-Continue is OFF.
+        let cfg_one = parse_auto_continue_config(&json!({ "prompt": "Summarize", "max_turns": 1 }), true, true).unwrap();
+        let (one_prompt, _) = prepare_spawn_worker_prompt(
+            WebSurfaceKind::ClaudeWeb,
+            "Summarize README",
+            "rebound-mcp",
+            "summarizer",
+            &cfg_one,
+        )
+        .unwrap();
+        assert!(one_prompt.contains("Single-turn (Auto-Continue OFF)"));
+
+        // DeepSeek / Qwen get BOTH the <rebound_call> arming AND worker autonomy banner without duplication.
+        let (ds_prompt, _) = prepare_spawn_worker_prompt(
+            WebSurfaceKind::DeepSeek,
+            "Check rust tests",
+            "rebound-mcp",
+            "auditor",
+            &cfg_auto,
+        )
+        .unwrap();
+        assert!(ds_prompt.contains("<!-- REBOUND_MCP_START -->"));
+        assert!(ds_prompt.contains("[Rebound Worker (auditor) | Auto-Continue ON (12 turns)"));
+
+        // 3. js_inspect_tab_script defines isOwnUi so accountRisk detection never throws ReferenceError.
+        let insp = js_inspect_tab_script(WebSurfaceKind::GeminiWeb, 400);
+        assert!(insp.contains("const isOwnUi ="));
+
+        // 4. classify_worker_state accurately distinguishes partial tool-call cap, auto_continuing, done, ask, account_risk.
+        assert_eq!(
+            classify_worker_state("done", false, "PARTIEL (plafond d'appels outils atteint)", Some(&json!({ "enabled": true, "status": "waiting" })), None),
+            "auto_continuing"
+        );
+        assert_eq!(
+            classify_worker_state("done", false, "PARTIEL (plafond d'appels outils atteint)", Some(&json!({ "enabled": false, "status": "idle" })), None),
+            "partial_tool_limit"
+        );
+        assert_eq!(
+            classify_worker_state("done", false, "All tests pass.\n[REBOUND_DONE]", Some(&json!({ "enabled": true, "status": "done" })), None),
+            "done"
+        );
+        assert_eq!(
+            classify_worker_state("done", false, "Need API token.\n[REBOUND_ASK]", None, None),
+            "needs_user_input"
+        );
+        assert_eq!(
+            classify_worker_state("done", false, "Suspended", None, Some(&json!({ "kind": "account_suspended" }))),
+            "account_risk"
+        );
     }
 }

@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.60.0';
+  const AUTOCONTINUE_VERSION = '3.61.0';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -432,8 +432,10 @@
     const tail = raw.slice(-2600);
     const ascii = tail.normalize ? tail.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : tail;
     const patterns = [
-      /\blimite d['’]appels(?:\s+d['’]outils)?\b/i,
-      /\btool[\s-]*call limit\b/i,
+      /\b(?:limite|plafond|quota)\s+d['’]appels(?:\s+(?:d['’])?outils?)?\b/i,
+      /\bpartiel\s*\([^)\n]{0,80}(?:plafond|limite|appels?|outils?|tool|budget|cap)[^)\n]*\)/i,
+      /\b(?:tool[\s-]*call|tool)\s+(?:limit|cap|budget)\b/i,
+      /\b(?:max(?:imum)?\s+(?:number\s+of\s+)?tool[\s-]*calls?|plafond\s+d['’]outils?\s+atteint)\b/i,
       /\bturn limit\b/i,
       /\benvoie\s*[\u00ab"']?\s*continue\s*[\u00bb"']?/i,
       /\bdis\s*[\u00ab"']?\s*continue\s*[\u00bb"']?/i,
@@ -931,6 +933,11 @@
     const raw = String(text || '');
     if (!raw.trim()) return false;
     if (hasExplicitDoneTag(raw)) return true;
+    // Never mistake a partial tool-call cap report ("PARTIEL (plafond d'appels outils atteint)") for completion.
+    const rawAscii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    if (/\b(?:partiel\s*\([^)\n]{0,80}(?:plafond|limite|appels?|outils?|tool|cap)|(?:plafond|limite)\s+d['’]appels(?:\s+(?:d['’])?outils?)?\s+atteint|tool[\s-]*call\s+(?:limit|cap)\s+reached)\b/i.test(rawAscii)) {
+      return false;
+    }
     const stripped = stripQuotedProtocolTags(raw)
       .replace(/[\u00ab"'][^\u00bb"'\n]{1,120}[\u00bb"']/g, ' ');
     const tail = stripped.slice(-900);
@@ -2421,6 +2428,23 @@
       : { projectPaths: [], capturePaths: [], ids: [], labels: [] };
 
     // Deterministic protocol tags always take precedence over heuristic continue cues & confirm buttons.
+    // Exception: if the model suddenly claims there is no prior context / active task ("amnesia")
+    // despite earlier turns in this conversation, attempt ONE single-shot context recovery before stopping.
+    const isAmnesiaReply = isContextAmnesiaReply(text);
+    const hasPriorContext = Boolean(
+      hist.hasPriorContext ||
+      Number(snap.turnCount || 0) >= 2 ||
+      (Array.isArray(hist.previousTexts) && hist.previousTexts.some(t => t && !isContextAmnesiaReply(t)))
+    );
+    const amnesiaRecoveries = Number(hist.amnesiaRecoveryCount || 0);
+    if (isAmnesiaReply && hasPriorContext && amnesiaRecoveries < 1) {
+      return withDelay({
+        state: 'needs_context_recovery',
+        action: 'send_prompt',
+        reason: 'context_amnesia_recovery',
+        isContextRecovery: true,
+      });
+    }
     if (explicitAskTag) {
       return { state: 'done', action: 'stop', reason: 'needs_user_input' };
     }
@@ -2883,6 +2907,122 @@
     return `${HARNESS_COMMAND}${scope} — Call use_skill(name="rebound-harness") first, then trace Claude's real conversation startup hierarchy (global ~/.claude, ancestor workspace, project CLAUDE.md/.claude/rules, per-project MEMORY.md, SessionStart/UserPromptSubmit/PreToolUse/PostToolUse hooks, plugins, .mcp.json) to audit and synchronize the Rebound harness without duplicating inherited layers or overwriting user rules.`;
   }
 
+  function isContextAmnesiaReply(text) {
+    const raw = String(text || '').trim();
+    if (!raw || raw.length > 1600) return false;
+    const ascii = raw.normalize ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : raw;
+    const patterns = [
+      /\b(?:aucun|pas\s+de)\s+contexte(?:\s+ni\s+(?:de\s+)?tache)?(?:\s+en\s+cours)?\b/i,
+      /\b(?:aucune|pas\s+de)\s+tache\s+en\s+cours\b/i,
+      /\b(?:aucun|pas\s+d['\u2019])\s*historique\s+d['\u2019]execution\b/i,
+      /\b(?:aucun|pas\s+d['\u2019])\s*historique\b[^.\n]{0,60}\b(?:session|conversation|poursuivre|accessible)\b/i,
+      /\bindiquez-moi\s+l['\u2019]objectif\s+initial\b/i,
+      /\b(?:no|don['\u2019]t\s+have\s+any|do\s+not\s+have\s+any)\s+(?:prior\s+)?context\b[^.\n]{0,60}\b(?:session|conversation|task|history|continue)\b/i,
+      /\bno\s+(?:active|ongoing|current)\s+task\b[^.\n]{0,60}\b(?:session|conversation|history|continue)\b/i,
+      /\bno\s+(?:conversation|execution)\s+history\b/i,
+      /\bplease\s+(?:provide|share)\s+the\s+initial\s+(?:goal|objective|task)\b/i,
+    ];
+    return patterns.some(re => re.test(ascii));
+  }
+
+  function extractRemainingStepsSummary(text, maxChars) {
+    const limit = Math.max(80, Number(maxChars || 220));
+    const raw = String(text || '').trim();
+    if (!raw || raw.length < 24) return '';
+    const tail = raw.slice(-2200);
+    const lines = tail.split(/\r?\n/).map(l => l.trim());
+    const headingRe = /^(?:#{1,4}\s*|\*{1,2})?(?:reste\s+a\s+(?:executer|faire|traiter|terminer|effectuer)|prochaines?\s+etapes?|etapes?\s+restantes?|suite\s+a\s+(?:executer|faire)|a\s+faire\s+(?:ensuite|des\s+le\s+tour\s+suivant)|remaining(?:\s+steps?|\s+tasks?|\s+work)?|next\s+steps?|left\s+to\s+do|pending\s+steps?)\b/i;
+    const cleanLine = line => String(line || '')
+      .replace(/^\s*(?:[-*+\u2022]|\d+[.)])\s*/, '')
+      .replace(/^\[[ xX]?\]\s*/, '')
+      .replace(/\*\*|__|`/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    let startIdx = -1;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const ascii = lines[i].normalize ? lines[i].normalize('NFD').replace(/[\u0300-\u036f]/g, '') : lines[i];
+      if (headingRe.test(ascii)) {
+        startIdx = i + 1;
+        break;
+      }
+    }
+    const items = [];
+    const isMetaFooter = line => /^\((?:en\s+attente\s+de\s+relance|waiting\s+for\s+(?:auto-?)?continue)/i.test(
+      line.normalize ? line.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : line
+    );
+    if (startIdx >= 0) {
+      for (let i = startIdx; i < lines.length && items.length < 4; i += 1) {
+        const l = lines[i];
+        if (!l) continue;
+        if (isMetaFooter(l)) break;
+        if (/^#{1,4}\s+/.test(l)) break;
+        const c = cleanLine(l);
+        if (c.length >= 6) items.push(c);
+      }
+    } else if (hasExplicitContinueCue(tail)) {
+      const numbered = [];
+      for (let i = lines.length - 1; i >= 0 && numbered.length < 4; i -= 1) {
+        const l = lines[i];
+        if (!l || isMetaFooter(l)) continue;
+        if (/^\d+[.)]\s+\S/.test(l)) {
+          const c = cleanLine(l);
+          if (c.length >= 6) numbered.unshift(c);
+        } else if (numbered.length > 0) {
+          break;
+        }
+      }
+      if (numbered.length >= 2) items.push(...numbered);
+    }
+    if (!items.length) return '';
+    const joined = items.map((it, idx) => `${idx + 1}. ${it}`).join(' ; ');
+    if (joined.length <= limit) return joined;
+    return joined.slice(0, limit - 3).replace(/[\s,;.:-]+$/, '') + '...';
+  }
+
+  function buildContextRecoveryPrompt(snapshot, config, nextIndex) {
+    const stepNum = Number(nextIndex || 1);
+    const snap = snapshot || {};
+    const gt = snap.groundTruth || null;
+    const explicitMcps = extractExplicitConnectorNames(snap.connectorHints || (config && config.connectorHints) || '');
+    let mcpMention = explicitMcps.length ? ('@Rebound Mcp/' + explicitMcps[0]) : '';
+    if (!mcpMention && gt) {
+      if (gt.serverName && String(gt.serverName).trim()) mcpMention = '@Rebound Mcp/' + String(gt.serverName).trim();
+      else if (Array.isArray(gt.servers) && gt.servers.length === 1 && gt.servers[0] && gt.servers[0].name) {
+        mcpMention = '@Rebound Mcp/' + String(gt.servers[0].name).trim();
+      }
+    }
+    const sample = `${snap.lastTurnText || ''}\n${snap.previousSubstantiveReply || ''}\n${snap.initialUserPrompt || ''}`;
+    const isFrench = /\b(etapes?|suite|termines?|terminee?s?|verification|fichiers?|continuer|reprendre|contexte|tache|objectif|session|mission|reste)\b/i.test(
+      sample.normalize ? sample.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : sample
+    );
+    const rawMission = String(snap.initialUserPrompt || '')
+      .replace(/^You said\s+/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const missionExcerpt = rawMission.length > 320 ? (rawMission.slice(0, 317).trim() + '...') : rawMission;
+    const prevReply = String(snap.previousSubstantiveReply || '').trim();
+    const prevSteps = extractRemainingStepsSummary(prevReply, 420);
+    const prevFallback = !prevSteps && prevReply
+      ? prevReply.replace(/\s+/g, ' ').slice(-420).trim()
+      : '';
+    const prefix = mcpMention ? `${mcpMention} ` : '';
+    const parts = [];
+    if (isFrench) {
+      parts.push(`${prefix}Reprise avec rappel de contexte (relance auto #${stepNum}) : le contexte existe bien dans cette session, ne redemande pas l'objectif.`);
+      if (missionExcerpt) parts.push(`Mission initiale : ${missionExcerpt}`);
+      if (prevSteps) parts.push(`\u00c9tapes restantes annonc\u00e9es au tour pr\u00e9c\u00e9dent : ${prevSteps}`);
+      else if (prevFallback) parts.push(`Dernier point d'\u00e9tape : ...${prevFallback}`);
+      parts.push('Ex\u00e9cute imm\u00e9diatement les \u00e9tapes restantes, puis termine par [REBOUND_DONE] (ou [REBOUND_WAIT:30s] si un processus tourne).');
+    } else {
+      parts.push(`${prefix}Context recovery resume (auto-continue #${stepNum}): prior session context exists, do not ask for the objective again.`);
+      if (missionExcerpt) parts.push(`Initial mission: ${missionExcerpt}`);
+      if (prevSteps) parts.push(`Remaining steps from previous turn: ${prevSteps}`);
+      else if (prevFallback) parts.push(`Latest checkpoint: ...${prevFallback}`);
+      parts.push('Execute the remaining steps immediately, then end with [REBOUND_DONE] (or [REBOUND_WAIT:30s] if a process is running).');
+    }
+    return parts.join('\n\n');
+  }
+
   function buildContinuationPrompt(snapshot, config, nextIndex) {
     const custom = String((config && config.customPrompt) || '').trim();
     const preset = String((config && config.promptPreset) || DEFAULT_CONFIG.promptPreset).toLowerCase();
@@ -2940,6 +3080,10 @@
           : `Auto session wrap-up (${quotaPct}% >= ${wrapThreshold}% \u2014 turn ${stepNum}/${maxCons}, anti-model-degradation): cleanly finish or checkpoint the current step without starting new work, update NEXT_SESSION.md and plan_manage with exact remaining steps, run verification/commit if ready, then ${nextPromptEn}`);
     }
 
+    if ((config && config.isContextRecovery) || (snapshot && snapshot.isContextRecovery)) {
+      return buildContextRecoveryPrompt(snapshot, config, stepNum);
+    }
+
     if (custom) return custom;
 
     if (hasUnclosedCodeFence(text)) {
@@ -2947,23 +3091,28 @@
         ? 'Continue exactement l\u00e0 o\u00f9 tu t\u2019es arr\u00eat\u00e9 pour terminer le bloc et poursuivre les \u00e9tapes restantes. D\u00e8s que tout est fini, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).'
         : 'Continue right where you left off to finish the truncated block and complete the remaining steps. Once everything is finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).';
     }
-    const stepHintFr = nextStep ? ` Prochaine \u00e9tape du plan : \u00ab ${nextStep} \u00bb.` : '';
-    const stepHintEn = nextStep ? ` Next plan step: "${nextStep}".` : '';
+    const inferredSteps = nextStep ? '' : extractRemainingStepsSummary(text, 220);
+    const stepHintFr = nextStep
+      ? ` Prochaine \u00e9tape : \u00ab ${nextStep} \u00bb.`
+      : (inferredSteps ? ` Reste : ${inferredSteps}.` : '');
+    const stepHintEn = nextStep
+      ? ` Next step: "${nextStep}".`
+      : (inferredSteps ? ` Remaining: ${inferredSteps}.` : '');
     const isToolBridgeArmed = Boolean(config && config.toolBridgeArmed);
     const bridgeHintFr = isToolBridgeArmed
-      ? ' Pour ex\u00e9cuter un outil local, \u00e9cris directement le bloc litt\u00e9ral <rebound_call>```json ... ```</rebound_call> dans ta r\u00e9ponse visible (pas en outil interne ni dans les pens\u00e9es), puis arr\u00eate-toi.'
+      ? ' Outils locaux : \u00e9cris un bloc litt\u00e9ral <rebound_call>```json ... ```</rebound_call> dans la r\u00e9ponse visible puis arr\u00eate-toi.'
       : '';
     const bridgeHintEn = isToolBridgeArmed
-      ? ' To run a local tool, write the literal <rebound_call>```json ... ```</rebound_call> block directly in your visible reply (not as an internal tool call or inside thoughts), then stop immediately.'
+      ? ' Local tools: write a literal <rebound_call>```json ... ```</rebound_call> block in your visible reply and stop.'
       : '';
     if (preset === 'dev') {
       return isFrench
-        ? `Continue (relance auto #${stepNum}) : termine les \u00e9tapes restantes en cours (tests, v\u00e9rification, commit/livraison si pr\u00e9vu) sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait.${stepHintFr}${bridgeHintFr} Si un processus externe est encore en cours, termine par [REBOUND_WAIT:30s] (ou dur\u00e9e adapt\u00e9e). D\u00e8s que la t\u00e2che est compl\u00e8tement termin\u00e9e, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).`
-        : `Continue (auto-continue #${stepNum}): complete the remaining steps in progress (tests, verification, commit/release if applicable) without repeating completed work.${stepHintEn}${bridgeHintEn} If an async process is still running, end with [REBOUND_WAIT:30s] (or appropriate duration). Once the task is fully finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).`;
+        ? `Continue (relance auto #${stepNum}) : termine les \u00e9tapes restantes (tests, v\u00e9rification, commit/livraison si pr\u00e9vu) sans r\u00e9p\u00e9ter le fait.${stepHintFr}${bridgeHintFr} Sinon [REBOUND_WAIT:30s] si un processus tourne, [REBOUND_DONE] une fois fini, ou [REBOUND_ASK] si bloqu\u00e9.`
+        : `Continue (auto-continue #${stepNum}): finish remaining steps (tests, verification, commit/release if applicable) without repeating done work.${stepHintEn}${bridgeHintEn} End with [REBOUND_WAIT:30s] if waiting, [REBOUND_DONE] when finished, or [REBOUND_ASK] if blocked.`;
     }
     return isFrench
-      ? `Continue (relance auto #${stepNum}) : poursuis exactement o\u00f9 tu t\u2019es arr\u00eat\u00e9 et termine les \u00e9tapes restantes sans r\u00e9p\u00e9ter ce qui est d\u00e9j\u00e0 fait.${stepHintFr}${bridgeHintFr} Si une g\u00e9n\u00e9ration ou t\u00e2che est encore en cours, termine par [REBOUND_WAIT:30s]. D\u00e8s que tout est termin\u00e9, termine par [REBOUND_DONE] (ou [REBOUND_ASK] si tu attends un choix humain).`
-      : `Continue (auto-continue #${stepNum}): pick up right where you left off and complete the remaining steps without repeating completed work.${stepHintEn}${bridgeHintEn} If a generation or async task is still running, end with [REBOUND_WAIT:30s]. Once everything is finished, end with [REBOUND_DONE] (or [REBOUND_ASK] if waiting for human input).`;
+      ? `Continue (relance auto #${stepNum}) : reprends o\u00f9 tu t\u2019es arr\u00eat\u00e9 sans r\u00e9p\u00e9ter le fait.${stepHintFr}${bridgeHintFr} Termine par [REBOUND_WAIT:30s] si une t\u00e2che tourne, [REBOUND_DONE] quand fini, ou [REBOUND_ASK] si bloqu\u00e9.`
+      : `Continue (auto-continue #${stepNum}): pick up where you left off without repeating done work.${stepHintEn}${bridgeHintEn} End with [REBOUND_WAIT:30s] if still running, [REBOUND_DONE] when finished, or [REBOUND_ASK] if blocked.`;
   }
 
   function isSingleStaleAutoContinueChunk(chunk, basePrompt, lastSubmittedPrompt, extraStaleList) {
@@ -2981,6 +3130,7 @@
       if (!norm) return true;
       if (comparePool.includes(norm)) return true;
       if (/^continue\s*\((?:relance auto|auto-continue)\s*#\d+\)/i.test(cand)) return true;
+      if (/^(?:reprise avec rappel de contexte|context recovery resume)\s*\((?:relance auto|auto-continue)\s*#\d+\)/i.test(cand)) return true;
       if (/^(?:cl[\u00f4o]ture auto de session|auto session wrap-up)(?=\s|$|[.,:;!?(])/i.test(cand)) return true;
       if (/^(?:continue exactement l[\u00e0a] o[\u00f9u] tu t['\u2019]es arr[\u00eae]t[\u00e9e]|continue right where you left off)(?=\s|$|[.,:;!?])/i.test(cand)) return true;
       if (/^rebound auto (?:a joint directement|a enregistr[\u00e9e]|directly attached|saved)(?=\s|$|[.,:;!?])/i.test(cand)) return true;
@@ -3054,8 +3204,8 @@
           sample.normalize ? sample.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : sample
         );
     const footer = isFrench
-      ? '[Auto-Continue actif : poursuis jusqu\u2019\u00e0 compl\u00e9tion sans t\u2019arr\u00eater ; termine par [REBOUND_DONE] quand tout est fini, [REBOUND_WAIT:30s] si une t\u00e2che tourne encore, ou [REBOUND_ASK] si un choix humain est requis.]'
-      : '[Auto-Continue active: work through to completion without stopping early; end with [REBOUND_DONE] when finished, [REBOUND_WAIT:30s] if a task is still running, or [REBOUND_ASK] if human input is needed.]';
+      ? '[Auto-Continue actif : relance auto en cas de plafond d\u2019outils ; termine par [REBOUND_DONE] une fois fini, [REBOUND_WAIT:30s] si en cours, ou [REBOUND_ASK] si bloqu\u00e9.]'
+      : '[Auto-Continue active: auto-resumes on tool-call cap; end with [REBOUND_DONE] when finished, [REBOUND_WAIT:30s] if running, or [REBOUND_ASK] if blocked.]';
     return { text: `${user}\n\n${footer}`, merged: true, reason: 'merged_footer' };
   }
 
@@ -7228,6 +7378,7 @@
       customPrompt: '',
       consecutiveCount: 0,
       consecutiveRetries: 0,
+      amnesiaRecoveryCount: 0,
       consecutiveSubmitFails: 0,
       allowCount: 0,
       asyncWaitStreak: 0,
@@ -9052,6 +9203,7 @@
       state.boundConversationUrl = curUrl;
       state.consecutiveCount = 0;
       state.consecutiveRetries = 0;
+      state.amnesiaRecoveryCount = 0;
       state.allowCount = 0;
       state.asyncWaitStreak = 0;
       state.freqThrottleStreak = 0;
@@ -9377,6 +9529,7 @@
         state.lastUserSubmittedText = submittedFinalText;
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
+        state.amnesiaRecoveryCount = 0;
         state.consecutiveSubmitFails = 0;
         state.allowCount = 0;
         state.asyncWaitStreak = 0;
@@ -9423,6 +9576,7 @@
       if (want) {
         state.consecutiveCount = 0;
         state.consecutiveRetries = 0;
+        state.amnesiaRecoveryCount = 0;
         state.consecutiveSubmitFails = 0;
         state.allowCount = 0;
         state.asyncWaitStreak = 0;
@@ -10394,6 +10548,25 @@
       const modelDowngrade = typeof adapter.detectModelDowngrade === 'function' ? adapter.detectModelDowngrade(document) : null;
       const chatTitleNow = typeof adapter.detectConversationTitle === 'function' ? adapter.detectConversationTitle(document) : '';
       const connectorHintsNow = typeof adapter.detectConnectorHints === 'function' ? adapter.detectConnectorHints(document) : '';
+      const userTurnsNow = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document) : [];
+      const initialUserPromptNow = userTurnsNow.length ? String(userTurnsNow[0].innerText || userTurnsNow[0].textContent || '').trim().slice(0, 1200) : '';
+      let previousSubstantiveReplyNow = '';
+      for (let ti = turns.length - 2; ti >= 0; ti -= 1) {
+        const candidatePrev = String(adapter.extractTurnText(turns[ti]) || '').trim();
+        if (candidatePrev && !isContextAmnesiaReply(candidatePrev)) {
+          previousSubstantiveReplyNow = candidatePrev;
+          break;
+        }
+      }
+      if (!previousSubstantiveReplyNow && Array.isArray(state.previousTexts)) {
+        for (let pi = state.previousTexts.length - 1; pi >= 0; pi -= 1) {
+          const candidatePrev = String(state.previousTexts[pi] || '').trim();
+          if (candidatePrev && !isContextAmnesiaReply(candidatePrev)) {
+            previousSubstantiveReplyNow = candidatePrev;
+            break;
+          }
+        }
+      }
       const snapshot = {
         isGenerating: false,
         pendingUserTurn: typeof adapter.hasPendingUnansweredUserTurn === 'function' && adapter.hasPendingUnansweredUserTurn(document),
@@ -10412,6 +10585,9 @@
         contextPct: usageQuota ? usageQuota.pct : 0,
         chatTitle: chatTitleNow,
         connectorHints: connectorHintsNow,
+        initialUserPrompt: initialUserPromptNow,
+        previousSubstantiveReply: previousSubstantiveReplyNow,
+        turnCount: turns.length,
         lastTurnText: cleanText,
         groundTruth,
       };
@@ -10419,6 +10595,8 @@
         previousTexts: state.previousTexts,
         consecutiveCount: state.consecutiveCount,
         consecutiveRetries: state.consecutiveRetries,
+        amnesiaRecoveryCount: Number(state.amnesiaRecoveryCount || 0),
+        hasPriorContext: Boolean(turns.length >= 2 || previousSubstantiveReplyNow || initialUserPromptNow),
         maxConsecutive: state.maxConsecutive,
         maxRetries: state.maxRetries,
         continueMode: state.continueMode,
@@ -10717,7 +10895,11 @@
               return;
             }
             const nextNum = state.consecutiveCount + 1;
-            const basePrompt = buildContinuationPrompt(snapshot, state, nextNum);
+            const basePrompt = buildContinuationPrompt(
+              snapshot,
+              Object.assign({}, state, { isContextRecovery: Boolean(effectiveDecision.isContextRecovery) }),
+              nextNum
+            );
             const insRes = insertDraftIntoComposer(comp, basePrompt, { doc: document, win: window });
             if (!insRes || !insRes.ok) {
               state.status = 'waiting';
@@ -11110,7 +11292,12 @@
         }
         if (effectiveDecision.action === 'send_prompt') {
           const nextNum = state.consecutiveCount + 1;
-          const basePrompt = buildContinuationPrompt(snapshot, state, nextNum);
+          const isCtxRecovery = Boolean(effectiveDecision.isContextRecovery);
+          const basePrompt = buildContinuationPrompt(
+            snapshot,
+            Object.assign({}, state, { isContextRecovery: isCtxRecovery }),
+            nextNum
+          );
           // Duplicate-send guard: if the latest visible user turn already contains this exact prompt
           // and no real assistant answer followed (e.g. Gemini MCP reconnect/render race), wait instead of re-sending.
           const userTurnsBefore = typeof adapter.findUserTurns === 'function' ? adapter.findUserTurns(document) : [];
@@ -11178,12 +11365,15 @@
           state.composerDraftArmed = false;
           state.consecutiveCount = nextNum;
           state.consecutiveRetries = 0;
+          state.amnesiaRecoveryCount = isCtxRecovery ? (Number(state.amnesiaRecoveryCount || 0) + 1) : 0;
           state.allowCount = 0;
           state.lastActionAt = Date.now();
           recordHourlyAction();
           if (cleanText) {
-            state.previousTexts.push(cleanText);
-            if (state.previousTexts.length > 6) state.previousTexts.shift();
+            if (!isContextAmnesiaReply(cleanText)) {
+              state.previousTexts.push(cleanText);
+              if (state.previousTexts.length > 6) state.previousTexts.shift();
+            }
             seenTurnKeys.add(turnKey);
           }
           lastProcessedEl = lastTurn;
@@ -14165,6 +14355,9 @@
     hasExplicitAskTag,
     extractAskSnippet,
     classifyTurnState,
+    isContextAmnesiaReply,
+    extractRemainingStepsSummary,
+    buildContextRecoveryPrompt,
     HARNESS_COMMAND,
     buildHarnessCommandPrompt,
     buildContinuationPrompt,

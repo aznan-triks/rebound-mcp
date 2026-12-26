@@ -6809,6 +6809,69 @@ function freePort() {
           caSrc107.includes('MINIMIZE ROUND-TRIPS'),
         JSON.stringify({ riskDsFr107, riskCaptcha107, decRisk107, paceDs107, paceDsPoll107, budgetRed107, budgetLockFree107, domRisk107 })
       );
+
+      // 108. v3.61.0 Worker Auto-Continue awareness, partial tool-call cap detection, compact prompts, context-anchored follow-ups, amnesia recovery & verified extension invocation
+      const partialCapText108 = "PARTIEL (plafond d'appels outils atteint) -- 2 fichiers modifi\u00e9s, tests restants.";
+      const stPartialCap108 = AC95.classifyTurnState(
+        { isGenerating: false, lastTurnText: partialCapText108 },
+        { consecutiveCount: 1, maxConsecutive: 10, continueMode: 'cues_only' }
+      );
+      const contCompactFr108 = AC95.buildContinuationPrompt({ lastTurnText: '\u00c9tape 1 termin\u00e9e.' }, { promptPreset: 'dev' }, 2);
+      const contCompactEn108 = AC95.buildContinuationPrompt({ lastTurnText: 'Step 1 done.' }, { promptPreset: 'general' }, 2);
+      const swarmPrompt108 = PWR.buildSwarmWorkerPrompt({ role: 'Worker-2', project: 'demo', task: 'Fix tests' }, 'Ship');
+      const turnWithRemaining108 = [
+        "Point d'\u00e9tape interm\u00e9diaire -- limite d'appels d'outils atteinte.",
+        'Reste \u00e0 ex\u00e9cuter d\u00e8s le tour suivant :',
+        '1. Lire visuellement les 14 planches 10 ips via read_file.',
+        '2. \u00c9couter les 7 .wav via read_file.',
+        '3. R\u00e9diger RAPPORT-QA-V20.md puis \u00e9mettre [REBOUND_DONE].',
+        '(En attente de relance pour poursuivre.)',
+      ].join('\n');
+      const anchoredCont108 = AC95.buildContinuationPrompt({ lastTurnText: turnWithRemaining108 }, { promptPreset: 'dev' }, 1);
+      const amnesiaReply108 = "Aucun contexte ni t\u00e2che en cours n'est pr\u00e9sent dans cette session : il n'y a aucun historique d'ex\u00e9cution.\n\n[REBOUND_ASK]";
+      const stAmnesiaFirst108 = AC95.classifyTurnState(
+        { isGenerating: false, lastTurnText: amnesiaReply108, turnCount: 2 },
+        { consecutiveCount: 1, maxConsecutive: 12, continueMode: 'until_done', amnesiaRecoveryCount: 0, hasPriorContext: true }
+      );
+      const stAmnesiaSecond108 = AC95.classifyTurnState(
+        { isGenerating: false, lastTurnText: amnesiaReply108, turnCount: 3 },
+        { consecutiveCount: 2, maxConsecutive: 12, continueMode: 'until_done', amnesiaRecoveryCount: 1, hasPriorContext: true }
+      );
+      const recoveryPrompt108 = AC95.buildContinuationPrompt(
+        {
+          lastTurnText: amnesiaReply108,
+          connectorHints: '@Rebound Mcp/video-of-trois',
+          initialUserPrompt: 'You said @Rebound Mcp/video-of-trois Execute QA Bench V20 mission until [REBOUND_DONE].',
+          previousSubstantiveReply: turnWithRemaining108,
+        },
+        { promptPreset: 'dev', isContextRecovery: true },
+        2
+      );
+      ok(
+        'v3.61.0 catches PARTIEL tool-call cap, anchors remaining steps, recovers once from model context amnesia, keeps continuation prompts compact & verifies extension EXT_WAIT_READY/EXT_SEND_PROMPT',
+        AC95.hasExplicitContinueCue(partialCapText108) === true &&
+          AC95.hasExplicitCompletionCue(partialCapText108) === false &&
+          stPartialCap108.action === 'send_prompt' &&
+          contCompactFr108.length < 280 &&
+          contCompactEn108.length < 260 &&
+          anchoredCont108.includes('Lire visuellement les 14 planches 10 ips') &&
+          AC95.isContextAmnesiaReply(amnesiaReply108) === true &&
+          stAmnesiaFirst108.action === 'send_prompt' &&
+          stAmnesiaFirst108.isContextRecovery === true &&
+          stAmnesiaFirst108.reason === 'context_amnesia_recovery' &&
+          stAmnesiaSecond108.action === 'stop' &&
+          stAmnesiaSecond108.reason === 'needs_user_input' &&
+          recoveryPrompt108.startsWith('@Rebound Mcp/video-of-trois Reprise avec rappel de contexte') &&
+          recoveryPrompt108.includes('Lire visuellement les 14 planches 10 ips') &&
+          AC95.isStaleAutoContinueText(recoveryPrompt108, '', '', []) === true &&
+          swarmPrompt108.includes('Auto-Continue is active') &&
+          swarmPrompt108.includes('per-turn tool-call cap') &&
+          bgSrc107.includes("type === 'EXT_WAIT_READY'") &&
+          bgSrc107.includes('submitVerified') &&
+          bgSrc107.includes('textConfirmed') &&
+          bgSrc107.includes('https://chatgpt.com/*'),
+        JSON.stringify({ stPartialCap108, lenFr: contCompactFr108.length, lenEn: contCompactEn108.length, stAmnesiaFirst108, stAmnesiaSecond108, anchoredLen: anchoredCont108.length, recHead: recoveryPrompt108.slice(0, 120) })
+      );
     }
   }
 
