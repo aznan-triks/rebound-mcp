@@ -1486,29 +1486,53 @@ pub fn confirm_yes_no(title: &str, message: &str) -> bool {
     }
 }
 
-/// Escapes XML special characters for Windows Toast notification templates.
+/// Notification text is untrusted (AI replies, MCP reasons): one line, no character that breaks a toast.
+pub fn notification_text(s: &str, max: usize) -> String {
+    s.trim()
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .filter(|&c| !c.is_control() && !matches!(c, '\u{fffe}' | '\u{ffff}'))
+        .take(max)
+        .collect()
+}
+
+/// Constant script: title and body arrive as environment variables, never as script text,
+/// because PowerShell also closes a quoted string on typographic apostrophes.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub fn escape_toast_xml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            '\r' | '\n' => out.push(' '),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
+const WINDOWS_TOAST_SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; \
+    try { \
+      [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null; \
+      [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] | Out-Null; \
+      $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+      $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\"/><text id=\"2\"/></binding></visual></toast>'); \
+      $text = $xml.GetElementsByTagName('text'); \
+      $text.Item(0).AppendChild($xml.CreateTextNode($env:REBOUND_NOTIF_TITLE)) | Out-Null; \
+      $text.Item(1).AppendChild($xml.CreateTextNode($env:REBOUND_NOTIF_BODY)) | Out-Null; \
+      $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+      $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'; \
+      [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast); \
+    } catch { \
+      Add-Type -AssemblyName System.Windows.Forms, System.Drawing; \
+      $ni = New-Object System.Windows.Forms.NotifyIcon; \
+      $ni.Icon = [System.Drawing.SystemIcons]::Information; \
+      $ni.Visible = $true; \
+      $ni.ShowBalloonTip(5000, $env:REBOUND_NOTIF_TITLE, $env:REBOUND_NOTIF_BODY, [System.Windows.Forms.ToolTipIcon]::Warning); \
+      Start-Sleep -Seconds 5; \
+      $ni.Dispose(); \
+    }";
+
+/// Unix keeps a finished child as a zombie until someone waits for it.
+#[cfg(unix)]
+fn reap(child: std::io::Result<std::process::Child>) {
+    if let Ok(mut child) = child {
+        std::thread::spawn(move || child.wait());
     }
-    out
 }
 
 /// Sends a non-blocking native OS desktop notification (Windows Toast/Balloon, macOS Notification Center, Linux notify-send).
 pub fn send_os_notification(title: &str, body: &str) {
-    let clean_title: String = title.trim().chars().take(120).collect();
-    let clean_body: String = body.trim().chars().take(280).collect();
+    let clean_title = notification_text(title, 120);
+    let clean_body = notification_text(body, 280);
     if clean_title.is_empty() && clean_body.is_empty() {
         return;
     }
@@ -1519,32 +1543,10 @@ pub fn send_os_notification(title: &str, body: &str) {
         if !has_interactive_desktop() {
             return;
         }
-        let xml_title = escape_toast_xml(&clean_title).replace('\'', "''");
-        let xml_body = escape_toast_xml(&clean_body).replace('\'', "''");
-        let ps_title = clean_title.replace('\'', "''").replace(['\r', '\n'], " ");
-        let ps_body = clean_body.replace('\'', "''").replace(['\r', '\n'], " ");
-        let script = format!(
-            "$ErrorActionPreference='SilentlyContinue'; \
-             try {{ \
-               [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null; \
-               [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] | Out-Null; \
-               $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-               $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{xml_title}</text><text id=\"2\">{xml_body}</text></binding></visual></toast>'); \
-               $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-               $appId = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe'; \
-               [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast); \
-             }} catch {{ \
-               Add-Type -AssemblyName System.Windows.Forms, System.Drawing; \
-               $ni = New-Object System.Windows.Forms.NotifyIcon; \
-               $ni.Icon = [System.Drawing.SystemIcons]::Information; \
-               $ni.Visible = $true; \
-               $ni.ShowBalloonTip(5000, '{ps_title}', '{ps_body}', [System.Windows.Forms.ToolTipIcon]::Warning); \
-               Start-Sleep -Seconds 5; \
-               $ni.Dispose(); \
-             }}"
-        );
         let _ = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", WINDOWS_TOAST_SCRIPT])
+            .env("REBOUND_NOTIF_TITLE", &clean_title)
+            .env("REBOUND_NOTIF_BODY", &clean_body)
             .creation_flags(0x0800_0000)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1560,12 +1562,12 @@ pub fn send_os_notification(title: &str, body: &str) {
             esc(&clean_body),
             esc(&clean_title)
         );
-        let _ = Command::new("osascript")
+        reap(Command::new("osascript")
             .args(["-e", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn());
     }
 
     #[cfg(target_os = "linux")]
@@ -1574,12 +1576,12 @@ pub fn send_os_notification(title: &str, body: &str) {
             return;
         }
         if command_exists("notify-send") {
-            let _ = Command::new("notify-send")
-                .args(["--app-name=rebound-mcp", "--urgency=normal", &clean_title, &clean_body])
+            reap(Command::new("notify-send")
+                .args(["--app-name=rebound-mcp", "--urgency=normal", "--", &clean_title, &clean_body])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn());
         }
     }
 }
@@ -1856,11 +1858,10 @@ mod tests {
     }
 
     #[test]
-    fn escape_toast_xml_sanitizes_markup_and_control_chars() {
-        assert_eq!(
-            escape_toast_xml("Allow <cmd> & \"args\" 'ok'\nnext\x07"),
-            "Allow &lt;cmd&gt; &amp; &quot;args&quot; &apos;ok&apos; next"
-        );
+    fn notification_text_is_one_clean_line_and_never_enters_the_script() {
+        assert_eq!(notification_text(" J\u{2019}attends\r\n<ok>\x07 ", 99), "J\u{2019}attends  <ok>");
+        assert_eq!(notification_text("abcdef", 3), "abc");
+        assert!(WINDOWS_TOAST_SCRIPT.contains("CreateTextNode($env:REBOUND_NOTIF_BODY)"));
     }
 
     #[test]

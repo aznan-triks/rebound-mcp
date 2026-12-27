@@ -3,6 +3,30 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.63.3] - 2026-12-27 -- Notification Security Fix & Reliable Account-Risk Alerts
+
+### Security
+
+**Plain** :
+- **A notification can no longer run commands on your Windows PC**: the text of a notification (which can come from an AI reply) was pasted into a PowerShell script, so a crafted typographic apostrophe could execute code. Please update.
+
+**Technical** :
+- `rust/src/platform.rs`: the toast script is now a constant; title and body are passed as environment variables and inserted with `CreateTextNode`. `notify-send` arguments follow `--`.
+
+### Fixed
+
+**Plain** :
+- **Notifications containing a typographic apostrophe are no longer lost** (common in French).
+- **Account-risk alerts have their own title, still fire when Ask-mode notifications are off, and fire again if the risk comes back**.
+- **A run of failing tool calls raises one alert instead of one per new failure**.
+- Linux and macOS no longer leave a zombie process behind each notification.
+
+**Technical** :
+- `rust/src/aistudio.rs`, `rust/src/aistudio/prefs.rs`, `rust/src/ui.rs`, `interface/textes.json`: risk reasons obey only the master switch and map to four new titles.
+- `extensions/aistudio-bridge/autocontinue.js`: page-evaluation risk keys are cleared once the banner is gone.
+- `rust/src/ui/tray_alerts.rs`, `interface/app.js`: alert collection split into small functions; error streaks keyed by session; access-request alerts shared by the solo and multi views.
+- Tests added in `rust/src/ui/tests.rs`, `rust/src/aistudio/tests.rs` and `rust/src/platform.rs`.
+
 ## [3.63.2] - 2026-12-27 -- Gemini Web Worker MCP Connector Auto-Binding & Atomic Long-Prompt Integrity
 
 ### Fixed

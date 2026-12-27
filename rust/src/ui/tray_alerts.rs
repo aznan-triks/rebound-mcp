@@ -175,8 +175,168 @@ pub(super) fn evaluate_session_idle_alerts(
     out
 }
 
+fn text_of<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn items<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+}
+
+fn first_text<'a>(v: &'a Value, keys: [&str; 2]) -> Option<&'a str> {
+    keys.into_iter().map(|k| text_of(v, k)).find(|s| !s.is_empty())
+}
+
+/// Session id -> display name, from the `sessions` list of a scene or dashboard payload.
+fn session_names(payload: &Value) -> HashMap<&str, &str> {
+    items(payload, "sessions")
+        .iter()
+        .filter_map(|s| Some((s.get("id")?.as_str()?, first_text(s, ["displayName", "label"])?)))
+        .collect()
+}
+
+/// Prefixes `body` with the agent that owns `item`, when known.
+fn with_agent(item: &Value, names: &HashMap<&str, &str>, body: String) -> String {
+    let agent = first_text(item, ["sessionDisplay", "sessionLabel"])
+        .or_else(|| names.get(text_of(item, "sessionId")).copied());
+    match agent {
+        Some(agent) => format!("{agent} — {body}"),
+        None => body,
+    }
+}
+
+fn project_alert(lang: &str, title_key: &str, proj: &str, key: String, body: String, critical: bool) -> BackgroundAlert {
+    let title = translate_ui_text(lang, title_key, &[("project", proj.to_string())]);
+    BackgroundAlert { key, title, body, critical }
+}
+
+/// Pending MCP authorization requests (request_access, run_task, ext_call).
+pub(super) fn access_alerts(proj: &str, port: u16, scene: &Value, lang: &str) -> Vec<BackgroundAlert> {
+    let names = session_names(scene);
+    items(scene, "accessRequests")
+        .iter()
+        .filter(|req| text_of(req, "status") == "pending")
+        .map(|req| {
+            let kind = req.get("kind").and_then(Value::as_str).unwrap_or("access");
+            let mut detail = format!("[{kind}] {}", text_of(req, "target"));
+            let reason = text_of(req, "reason");
+            if !reason.is_empty() {
+                detail = format!("{detail} - {reason}");
+            }
+            let key = format!("access:{port}:{}", text_of(req, "id"));
+            project_alert(lang, "nat.rs.notif_access_title", proj, key, with_agent(req, &names, detail), true)
+        })
+        .collect()
+}
+
+/// Active calls running longer than their tool normally does.
+fn stuck_call_alerts(proj: &str, port: u16, dash: &Value, lang: &str) -> Vec<BackgroundAlert> {
+    let names = session_names(dash);
+    let now = chrono::Utc::now();
+    let mut out = Vec::new();
+    for call in items(dash, "activeCalls") {
+        let ms = call.get("ms").and_then(Value::as_u64).filter(|&m| m > 0).unwrap_or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(text_of(call, "debut"))
+                .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_milliseconds().max(0) as u64)
+                .unwrap_or(0)
+        });
+        let tool = call.get("tool").and_then(Value::as_str).unwrap_or("tool");
+        let threshold_ms = match tool {
+            "execute_command" | "interact_job" | "run_task" | "git_push" | "batch" | "ext_call" | "start_job" => 180_000,
+            _ => 90_000,
+        };
+        if ms < threshold_ms {
+            continue;
+        }
+        let id = call.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let target = call.get("cible").or_else(|| call.get("target")).and_then(Value::as_str).unwrap_or("");
+        let body = translate_ui_text(
+            lang,
+            "nat.rs.notif_stuck_body",
+            &[
+                ("tool", tool.to_string()),
+                ("target", target.chars().take(80).collect()),
+                ("sec", (ms / 1000).to_string()),
+            ],
+        );
+        let key = format!("stuck:{port}:{id}:{tool}");
+        out.push(project_alert(lang, "nat.rs.notif_stuck_title", proj, key, with_agent(call, &names, body), false));
+    }
+    out
+}
+
+/// Four or more consecutive failures in one session, the latest within two minutes.
+fn error_streak_alerts(proj: &str, port: u16, dash: &Value, lang: &str) -> Vec<BackgroundAlert> {
+    let names = session_names(dash);
+    // `recentCalls` is newest first.
+    let mut by_session: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for call in items(dash, "recentCalls") {
+        by_session.entry(text_of(call, "sessionId")).or_default().push(call);
+    }
+    let mut out = Vec::new();
+    for (sid, calls) in by_session {
+        let streak = calls
+            .iter()
+            .take(6)
+            .take_while(|c| c.get("ok").and_then(Value::as_bool) == Some(false))
+            .count();
+        let recent = chrono::DateTime::parse_from_rfc3339(text_of(calls[0], "ts"))
+            .is_ok_and(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds() <= 120);
+        if streak < 4 || !recent {
+            continue;
+        }
+        let body = translate_ui_text(
+            lang,
+            "ui.notif.repeated_errors",
+            &[
+                ("agent", names.get(sid).copied().unwrap_or("Agent").to_string()),
+                ("count", streak.to_string()),
+                ("tool", calls[0].get("tool").and_then(Value::as_str).unwrap_or("tool").to_string()),
+            ],
+        );
+        // Keyed by session, not by call: one alert per streak, not one per new failure.
+        let key = format!("errstreak:{port}:{sid}");
+        out.push(project_alert(lang, "nat.rs.notif_blocked_title", proj, key, body, true));
+    }
+    out
+}
+
+/// Everything blocking that one instance dashboard reports: tunnel, stuck calls, error streaks, idle agents.
+pub(super) fn dashboard_alerts(proj: &str, port: u16, dash: &Value, idle_alert_min: u64, lang: &str) -> Vec<BackgroundAlert> {
+    let mut out = Vec::new();
+    let tunnel_error = text_of(dash, "tunnelError").trim();
+    if !tunnel_error.is_empty() {
+        let key = format!("tunnel:{port}:{tunnel_error}");
+        out.push(project_alert(lang, "nat.rs.notif_blocked_title", proj, key, tunnel_error.to_string(), true));
+    }
+    out.extend(stuck_call_alerts(proj, port, dash, lang));
+    out.extend(error_streak_alerts(proj, port, dash, lang));
+    out.extend(evaluate_session_idle_alerts(
+        proj,
+        port,
+        items(dash, "sessions"),
+        items(dash, "activeCalls"),
+        idle_alert_min,
+        lang,
+    ));
+    out
+}
+
+async fn admin_get_json(client: &reqwest::Client, inst: &AdminRecord, path: &str) -> Option<Value> {
+    client
+        .get(format!("http://127.0.0.1:{}{path}", inst.port))
+        .header("X-Easy-Mcp-Admin", &inst.admin)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()
+}
+
 /// Inspects all running MCP instances for pending authorization requests or blocking conditions
 /// (works even when the native window is hidden in the system tray).
+/// Returns the pending request count (for the tray tooltip) and the alerts the user wants to see.
 pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>) {
     let running = list_running_instances();
     if running.is_empty() {
@@ -201,272 +361,16 @@ pub async fn poll_background_alerts(lang: &str) -> (usize, Vec<BackgroundAlert>)
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("rebound-mcp")
-            .to_string();
-
-        // 1. Check pending MCP authorization requests (request_access, run_task, ext_call)
-        let scene_url = format!("http://127.0.0.1:{}/api/scene?depuis=999999999&arbre=0", inst.port);
-        if let Ok(resp) = client
-            .get(&scene_url)
-            .header("X-Easy-Mcp-Admin", &inst.admin)
-            .send()
-            .await
-        {
-            if let Ok(val) = resp.json::<Value>().await {
-                let mut sess_disp_map: HashMap<String, String> = HashMap::new();
-                if let Some(sessions) = val.get("sessions").and_then(|v| v.as_array()) {
-                    for s in sessions {
-                        if let Some(sid) = s.get("id").and_then(|v| v.as_str()) {
-                            let disp = s
-                                .get("displayName")
-                                .and_then(|v| v.as_str())
-                                .filter(|x| !x.is_empty())
-                                .or_else(|| s.get("label").and_then(|v| v.as_str()))
-                                .unwrap_or("");
-                            if !disp.is_empty() {
-                                sess_disp_map.insert(sid.to_string(), disp.to_string());
-                            }
-                        }
-                    }
-                }
-                if let Some(arr) = val.get("accessRequests").and_then(|v| v.as_array()) {
-                    for req in arr {
-                        if req.get("status").and_then(|v| v.as_str()) != Some("pending") {
-                            continue;
-                        }
-                        pending_total += 1;
-                        if !ask_notifs_enabled {
-                            continue;
-                        }
-                        let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        let kind = req.get("kind").and_then(|v| v.as_str()).unwrap_or("access");
-                        let target = req.get("target").and_then(|v| v.as_str()).unwrap_or("");
-                        let reason = req.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-                        let sid = req.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
-                        let agent = req
-                            .get("sessionDisplay")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| {
-                                req.get("sessionLabel")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|s| !s.is_empty())
-                            })
-                            .map(str::to_string)
-                            .or_else(|| sess_disp_map.get(sid).cloned())
-                            .unwrap_or_default();
-                        let title = translate_ui_text(
-                            lang,
-                            "nat.rs.notif_access_title",
-                            &[("project", proj.clone())],
-                        );
-                        let detail = if reason.is_empty() {
-                            format!("[{kind}] {target}")
-                        } else {
-                            format!("[{kind}] {target} - {reason}")
-                        };
-                        let body = if agent.is_empty() {
-                            detail
-                        } else {
-                            format!("{agent} — {detail}")
-                        };
-                        alerts.push(BackgroundAlert {
-                            key: format!("access:{}:{id}", inst.port),
-                            title,
-                            body,
-                            critical: true,
-                        });
-                    }
-                }
+            .unwrap_or("rebound-mcp");
+        if let Some(scene) = admin_get_json(client, &inst, "/api/scene?depuis=999999999&arbre=0").await {
+            let pending = access_alerts(proj, inst.port, &scene, lang);
+            pending_total += pending.len();
+            if ask_notifs_enabled {
+                alerts.extend(pending);
             }
         }
-
-        // 2. Check tunnel errors, long-blocked active calls (> 35s), or per-session error streaks
-        let dash_url = format!("http://127.0.0.1:{}/api/dashboard", inst.port);
-        if let Ok(resp) = client
-            .get(&dash_url)
-            .header("X-Easy-Mcp-Admin", &inst.admin)
-            .send()
-            .await
-        {
-            if let Ok(val) = resp.json::<Value>().await {
-                let mut sess_disp_map: HashMap<String, String> = HashMap::new();
-                if let Some(sessions) = val.get("sessions").and_then(|v| v.as_array()) {
-                    for s in sessions {
-                        if let Some(sid) = s.get("id").and_then(|v| v.as_str()) {
-                            let disp = s
-                                .get("displayName")
-                                .and_then(|v| v.as_str())
-                                .filter(|x| !x.is_empty())
-                                .or_else(|| s.get("label").and_then(|v| v.as_str()))
-                                .unwrap_or("");
-                            if !disp.is_empty() {
-                                sess_disp_map.insert(sid.to_string(), disp.to_string());
-                            }
-                        }
-                    }
-                }
-                if let Some(err) = val.get("tunnelError").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-                    let title = translate_ui_text(
-                        lang,
-                        "nat.rs.notif_blocked_title",
-                        &[("project", proj.clone())],
-                    );
-                    alerts.push(BackgroundAlert {
-                        key: format!("tunnel:{}:{}", inst.port, err.trim()),
-                        title,
-                        body: err.trim().to_string(),
-                        critical: true,
-                    });
-                }
-                if let Some(active) = val.get("activeCalls").and_then(|v| v.as_array()) {
-                    let now_utc = chrono::Utc::now();
-                    for call in active {
-                        let ms = call
-                            .get("ms")
-                            .and_then(|v| v.as_u64())
-                            .filter(|&m| m > 0)
-                            .unwrap_or_else(|| {
-                                call.get("debut")
-                                    .and_then(|v| v.as_str())
-                                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                                    .map(|dt| (now_utc - dt.with_timezone(&chrono::Utc)).num_milliseconds().max(0) as u64)
-                                    .unwrap_or(0)
-                            });
-                        let tool = call.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
-                        let stuck_threshold_ms = match tool {
-                            "execute_command" | "interact_job" | "run_task" | "git_push" | "batch" | "ext_call" | "start_job" => 180_000,
-                            _ => 90_000,
-                        };
-                        if ms >= stuck_threshold_ms {
-                            let id = call.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let target = call
-                                .get("cible")
-                                .or_else(|| call.get("target"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let sid = call.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
-                            let agent = call
-                                .get("sessionDisplay")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .or_else(|| {
-                                    call.get("sessionLabel")
-                                        .and_then(|v| v.as_str())
-                                        .filter(|s| !s.is_empty())
-                                })
-                                .map(str::to_string)
-                                .or_else(|| sess_disp_map.get(sid).cloned())
-                                .unwrap_or_default();
-                            let title = translate_ui_text(
-                                lang,
-                                "nat.rs.notif_stuck_title",
-                                &[("project", proj.clone())],
-                            );
-                            let base_body = translate_ui_text(
-                                lang,
-                                "nat.rs.notif_stuck_body",
-                                &[
-                                    ("tool", tool.to_string()),
-                                    ("target", target.chars().take(80).collect()),
-                                    ("sec", (ms / 1000).to_string()),
-                                ],
-                            );
-                            let body = if agent.is_empty() {
-                                base_body
-                            } else {
-                                format!("{agent} — {base_body}")
-                            };
-                            alerts.push(BackgroundAlert {
-                                key: format!("stuck:{}:{id}:{tool}", inst.port),
-                                title,
-                                body,
-                                critical: false,
-                            });
-                        }
-                    }
-                }
-                if let Some(recent) = val.get("recentCalls").and_then(|v| v.as_array()) {
-                    let mut by_sess: HashMap<String, Vec<&Value>> = HashMap::new();
-                    for c in recent {
-                        let sid = c
-                            .get("sessionId")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        by_sess.entry(sid).or_default().push(c);
-                    }
-                    for (sid, calls) in by_sess {
-                        let mut streak = 0usize;
-                        for c in calls.iter().take(6) {
-                            if c.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                                streak += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        let top_recent = calls
-                            .first()
-                            .and_then(|c| c.get("ts").and_then(|v| v.as_str()))
-                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                            .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds() <= 120)
-                            .unwrap_or(false);
-                        if streak >= 4 && top_recent {
-                            let top = calls[0];
-                            let top_id = top
-                                .get("id")
-                                .and_then(|v| v.as_u64())
-                                .map(|n| n.to_string())
-                                .unwrap_or_default();
-                            let tool = top.get("tool").and_then(|v| v.as_str()).unwrap_or("tool");
-                            let agent = sess_disp_map
-                                .get(&sid)
-                                .cloned()
-                                .unwrap_or_else(|| "Agent".to_string());
-                            let title = translate_ui_text(
-                                lang,
-                                "nat.rs.notif_blocked_title",
-                                &[("project", proj.clone())],
-                            );
-                            let base_body = translate_ui_text(
-                                lang,
-                                "ui.notif.repeated_errors",
-                                &[
-                                    ("agent", agent.clone()),
-                                    ("count", streak.to_string()),
-                                    ("tool", tool.to_string()),
-                                ],
-                            );
-                            alerts.push(BackgroundAlert {
-                                key: format!("errstreak:{}:{sid}:{top_id}", inst.port),
-                                title,
-                                body: base_body,
-                                critical: true,
-                            });
-                        }
-                    }
-                }
-                if idle_alert_min > 0 {
-                    let sess_slice = val
-                        .get("sessions")
-                        .and_then(|v| v.as_array())
-                        .map(|v| v.as_slice())
-                        .unwrap_or(&[]);
-                    let active_slice = val
-                        .get("activeCalls")
-                        .and_then(|v| v.as_array())
-                        .map(|v| v.as_slice())
-                        .unwrap_or(&[]);
-                    alerts.extend(evaluate_session_idle_alerts(
-                        &proj,
-                        inst.port,
-                        sess_slice,
-                        active_slice,
-                        idle_alert_min,
-                        lang,
-                    ));
-                }
-            }
+        if let Some(dash) = admin_get_json(client, &inst, "/api/dashboard").await {
+            alerts.extend(dashboard_alerts(proj, inst.port, &dash, idle_alert_min, lang));
         }
     }
     if !notifs_enabled {

@@ -2768,3 +2768,12 @@ fn multi_profile_watcher_detects_new_chromium_instances_and_promptless_http_with
         &prefs,
     ));
 }
+
+#[test]
+fn muting_ask_mode_keeps_account_risk_alerts() {
+    let prefs = |v: serde_json::Value| v.as_object().cloned().unwrap();
+    let ask_off = prefs(json!({ "notifOnAgentAsk": false }));
+    assert!(!agent_notif_enabled_for(&ask_off, "ask"));
+    assert!(agent_notif_enabled_for(&ask_off, "account_suspended"));
+    assert!(!agent_notif_enabled_for(&prefs(json!({ "notifSound": false })), "account_suspended"));
+}

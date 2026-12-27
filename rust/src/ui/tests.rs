@@ -467,3 +467,43 @@ fn confirm_destructive_pref_defaults_on_and_is_preserved_by_filter() {
     let filtered_on = filter_ui_prefs(on);
     assert!(parse_confirm_destructive(&filtered_on));
 }
+
+#[test]
+fn tray_alerts_cover_access_tunnel_stuck_and_error_streak() {
+    let scene = json!({
+        "sessions": [{"id": "s1", "label": "Gem"}],
+        "accessRequests": [
+            {"id": "r1", "status": "pending", "kind": "run", "target": "x", "sessionId": "s1"},
+            {"id": "r2", "status": "granted"}
+        ]
+    });
+    let access = super::tray_alerts::access_alerts("proj", 1, &scene, "en");
+    assert_eq!(access.len(), 1);
+    assert_eq!((access[0].key.as_str(), access[0].body.as_str()), ("access:1:r1", "Gem — [run] x"));
+
+    let failed = json!({"id": 9, "ts": chrono::Utc::now().to_rfc3339(), "tool": "grep", "ok": false});
+    let dash = json!({
+        "tunnelError": " down ",
+        "activeCalls": [
+            {"id": 1, "tool": "read_file", "ms": 95_000},
+            {"id": 2, "tool": "batch", "ms": 95_000}
+        ],
+        "recentCalls": [failed.clone(), failed.clone(), failed.clone(), failed]
+    });
+    let keys: Vec<String> = super::tray_alerts::dashboard_alerts("proj", 1, &dash, 0, "en")
+        .into_iter()
+        .map(|a| a.key)
+        .collect();
+    assert_eq!(keys, ["tunnel:1:down", "stuck:1:1:read_file", "errstreak:1:"]);
+}
+
+#[test]
+fn account_risk_alerts_keep_their_own_title_in_both_languages() {
+    for reason in ["approval", "account_suspended", "captcha_challenge", "unusual_activity", "safe_escalation"] {
+        for lang in ["fr", "en"] {
+            let key = ask_title_key(reason);
+            assert_ne!(key, ask_title_key("ask"), "{reason}");
+            assert_ne!(translate_ui_text(lang, key, &[]), key, "{lang} {key}");
+        }
+    }
+}

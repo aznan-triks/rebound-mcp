@@ -600,7 +600,17 @@ pub(crate) fn parse_agent_ask_notif_from_ui_prefs(prefs: &serde_json::Map<String
     master && ask
 }
 
-pub fn is_agent_ask_notif_enabled() -> bool {
+/// Account-risk alerts only obey the master switch: muting "Ask mode" must not hide a suspension.
+pub(crate) fn agent_notif_enabled_for(prefs: &serde_json::Map<String, Value>, reason: &str) -> bool {
+    match reason {
+        "account_suspended" | "captcha_challenge" | "unusual_activity" | "safe_escalation" => {
+            prefs.get("notifSound").and_then(|v| v.as_bool()).unwrap_or(true)
+        }
+        _ => parse_agent_ask_notif_from_ui_prefs(prefs),
+    }
+}
+
+pub fn is_agent_ask_notif_enabled(reason: &str) -> bool {
     let path = easy_mcp_home().join("interface.json");
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
@@ -612,5 +622,5 @@ pub fn is_agent_ask_notif_enabled() -> bool {
     else {
         return true;
     };
-    parse_agent_ask_notif_from_ui_prefs(&obj)
+    agent_notif_enabled_for(&obj, reason)
 }

@@ -313,6 +313,17 @@ const NO_WINDOW_EXIT_SECS: u64 = 45;
 
 pub use crate::supervisor::list_running_instances;
 
+fn ask_title_key(reason: &str) -> &'static str {
+    match reason {
+        "approval" => "nat.rs.notif_ask_approval_title",
+        "account_suspended" => "nat.rs.notif_risk_suspended_title",
+        "captcha_challenge" => "nat.rs.notif_risk_captcha_title",
+        "unusual_activity" => "nat.rs.notif_risk_unusual_title",
+        "safe_escalation" => "nat.rs.notif_risk_safe_title",
+        _ => "nat.rs.notif_ask_title",
+    }
+}
+
 pub fn translate_ui_text(lang: &str, key: &str, vars: &[(&str, String)]) -> String {
     static TEXTES_CACHE: OnceLock<Value> = OnceLock::new();
     let textes = TEXTES_CACHE
@@ -568,12 +579,7 @@ async fn run_ui_server_inner(
     {
         let st_ask = state.clone();
         crate::aistudio::set_ask_notifier(move |ev| {
-            let title_key = if ev.reason == "approval" {
-                "nat.rs.notif_ask_approval_title"
-            } else {
-                "nat.rs.notif_ask_title"
-            };
-            let title = st_ask.t(title_key, &[("source", ev.source.clone())]);
+            let title = st_ask.t(ask_title_key(&ev.reason), &[("source", ev.source.clone())]);
             let body = if !ev.chat_title.is_empty() && !ev.snippet.is_empty() {
                 format!("{} — {}", ev.chat_title, ev.snippet)
             } else if !ev.snippet.is_empty() {

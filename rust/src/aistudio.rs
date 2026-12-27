@@ -538,8 +538,16 @@ fn ask_notif_dedup() -> &'static Mutex<HashMap<String, Instant>> {
 }
 
 pub(crate) fn handle_notify_agent_ask(msg: &Value, enabled_override: Option<bool>) -> Value {
-    let enabled = enabled_override.unwrap_or_else(is_agent_ask_notif_enabled);
-    if !enabled {
+    let reason = msg
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ask")
+        .chars()
+        .take(32)
+        .collect::<String>();
+    if !enabled_override.unwrap_or_else(|| is_agent_ask_notif_enabled(&reason)) {
         return json!({ "ok": true, "sent": false, "reason": "disabled" });
     }
     let source = msg
@@ -558,15 +566,6 @@ pub(crate) fn handle_notify_agent_ask(msg: &Value, enabled_override: Option<bool
         .unwrap_or("")
         .chars()
         .take(96)
-        .collect::<String>();
-    let reason = msg
-        .get("reason")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("ask")
-        .chars()
-        .take(32)
         .collect::<String>();
     let snippet = msg
         .get("snippet")
@@ -623,29 +622,9 @@ pub(crate) fn handle_notify_agent_ask(msg: &Value, enabled_override: Option<bool
     if let Some(handler) = cb {
         handler(ev);
     } else {
-        let title = if reason == "approval" {
-            format!("Approval needed ({source})")
-        } else if reason == "account_suspended" {
-            format!("CRITICAL: Account suspended ({source})")
-        } else if reason == "captcha_challenge" {
-            format!("Human verification needed ({source})")
-        } else if reason == "unusual_activity" {
-            format!("Account warning: unusual activity ({source})")
-        } else if reason == "safe_escalation" {
-            format!("Account Shield escalated to Safe mode ({source})")
-        } else {
-            format!("Agent waiting for your input ({source})")
-        };
-        let body = if !chat_title.is_empty() && !snippet.is_empty() {
-            format!("{chat_title} - {snippet}")
-        } else if !snippet.is_empty() {
-            snippet
-        } else if !chat_title.is_empty() {
-            chat_title
-        } else {
-            "An agent paused in Ask mode and is waiting for your reply.".to_string()
-        };
-        crate::platform::send_os_notification(&title, &body);
+        // Only reachable before the UI has registered its translated handler.
+        let body = if snippet.is_empty() { &chat_title } else { &snippet };
+        crate::platform::send_os_notification(&format!("rebound-mcp ({source})"), body);
     }
     json!({ "ok": true, "sent": true })
 }

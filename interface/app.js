@@ -6480,7 +6480,6 @@ let blockingAlertsCount = 0;
 let audioCtxNotif = null;
 const notifsEnvoyees = new Set();
 const alertesBloqueIgnorees = new Set();
-const burstParSession = new Map();
 
 function jouerCarillon(kind = 'access') {
   if (!notifsActives || EMBED_MODE) return;
@@ -6527,6 +6526,26 @@ function envoyerNotificationAlerte(key, title, body, opts = {}) {
     }
   }
   if (!readOnlyAuthMode) api('notify', { title, body, critical }).catch(() => {});
+}
+
+// Same key from the solo and multi views: one request alerts once.
+function notifierDemandesAcces(port, projet, demandes, sessions) {
+  const actives = new Set();
+  for (const r of demandes) {
+    const cle = `access:${port}:${r.id}`;
+    actives.add(cle);
+    if (!notifAgentAsk) continue;
+    const agent = libelleSessionAlerte(r.sessionId || '', r, sessions);
+    envoyerNotificationAlerte(
+      cle,
+      t('ui.notif.access_title', { project: projet }),
+      t('ui.notif.access_body', { agent, kind: r.kind, target: r.target }),
+      { kind: 'access', critical: true }
+    );
+  }
+  for (const k of [...notifsEnvoyees]) {
+    if (k.startsWith(`access:${port}:`) && !actives.has(k)) notifsEnvoyees.delete(k);
+  }
 }
 
 function totalPendingAccessMulti() {
@@ -6639,6 +6658,7 @@ function evaluerAlertesBlocage(m) {
           action: 'seance',
           notifTitle: t('ui.notif.blocked_title', { project: `${proj} · ${agent}` }),
           critical: true,
+          notifKey: `errstreak:${portKey}:${sid}`,
         });
       }
     }
@@ -6691,14 +6711,14 @@ function evaluerAlertesBlocage(m) {
   blockingAlertsCount = alertes.length;
   majTitreFenetre();
 
-  const activeKeys = new Set(alertes.map(a => a.key));
+  const activeKeys = new Set(alertes.map(a => a.notifKey || a.key));
   for (const k of [...notifsEnvoyees]) {
-    if ((k.startsWith('tunnel:') || k.startsWith('stuck:') || k.startsWith('sitewait:') || k.startsWith('idle:')) && !activeKeys.has(k)) {
+    if ((k.startsWith('tunnel:') || k.startsWith('stuck:') || k.startsWith('idle:') || k.startsWith('errstreak:')) && !activeKeys.has(k)) {
       notifsEnvoyees.delete(k);
     }
   }
   for (const a of alertes) {
-    envoyerNotificationAlerte(a.key, a.notifTitle, a.msg, { kind: 'blocked', critical: a.critical });
+    envoyerNotificationAlerte(a.notifKey || a.key, a.notifTitle, a.msg, { kind: 'blocked', critical: a.critical });
   }
 
   const sig = alertes.map(a => `${a.key}:${a.msg}`).join('|') + '|' + langue;
@@ -6749,25 +6769,9 @@ function afficherDemandesAcces(reqs) {
   const pending = (reqs || []).filter(r => r && r.status === 'pending');
   pendingAccessCount = pending.length;
   majTitreFenetre();
-  const activeAccessKeys = new Set();
   const projName = nomDossier((dernierMcp && dernierMcp.dossier) || '');
   const sessList = (dernierMcp && Array.isArray(dernierMcp.sessions)) ? dernierMcp.sessions : [];
-  for (const r of pending) {
-    const nKey = `access:${instancePort || 0}:${r.id}`;
-    const agent = libelleSessionAlerte(r.sessionId || '', r, sessList);
-    activeAccessKeys.add(nKey);
-    if (notifAgentAsk) {
-      envoyerNotificationAlerte(
-        nKey,
-        t('ui.notif.access_title', { project: projName }),
-        t('ui.notif.access_body', { agent, kind: r.kind, target: r.target }),
-        { kind: 'access', critical: true }
-      );
-    }
-  }
-  for (const k of [...notifsEnvoyees]) {
-    if (k.startsWith(`access:${instancePort || 0}:`) && !activeAccessKeys.has(k)) notifsEnvoyees.delete(k);
-  }
+  notifierDemandesAcces(instancePort || 0, projName, pending, sessList);
   const projDir = (dernierMcp && dernierMcp.dossier) || '';
   const sig = pending.map(r => `${r.id}:${r.kind}:${r.target}:${r.sessionDisplay || r.sessionId || ''}`).join('|') + '|' + projDir + '|' + langue;
   if (sig === dernierSigAcces) return;
@@ -7464,25 +7468,8 @@ function ingererSceneMulti(st, s) {
     st.dirtyAccess = true;
     majTitreFenetre();
   }
-  const activeMultiKeys = new Set();
-  const projNameMulti = nomDossier(st.dossier);
   const multiSessList = Array.isArray(s.sessions) ? s.sessions : ((st.mcp && Array.isArray(st.mcp.sessions)) ? st.mcp.sessions : []);
-  for (const r of reqs) {
-    const nKey = `access:${st.port}:${r.id}`;
-    const agent = libelleSessionAlerte(r.sessionId || '', r, multiSessList);
-    activeMultiKeys.add(nKey);
-    if (notifAgentAsk) {
-      envoyerNotificationAlerte(
-        nKey,
-        t('ui.notif.access_title', { project: projNameMulti }),
-        t('ui.notif.access_body', { agent, kind: r.kind, target: r.target }),
-        { kind: 'access', critical: true }
-      );
-    }
-  }
-  for (const k of [...notifsEnvoyees]) {
-    if (k.startsWith(`access:${st.port}:`) && !activeMultiKeys.has(k)) notifsEnvoyees.delete(k);
-  }
+  notifierDemandesAcces(st.port, nomDossier(st.dossier), reqs, multiSessList);
   if (st.tabOrder.length > 4) {
     for (let i = 4; i < st.tabOrder.length; i++) {
       const stalePath = st.tabOrder[i];

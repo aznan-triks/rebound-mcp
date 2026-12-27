@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const AUTOCONTINUE_VERSION = '3.63.2';
+  const AUTOCONTINUE_VERSION = '3.63.3';
 
   function compareSemver(a, b) {
     const parse = v => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
@@ -9841,6 +9841,8 @@
           handleCriticalAccountRisk(earlyRisk, 'eval');
           return;
         }
+        // Banner gone: the next one of the same kind must notify again.
+        for (const k of notifiedAskTurnKeys) if (k.endsWith(':eval')) notifiedAskTurnKeys.delete(k);
       }
       if (state.accountGuard && state.accountGuard.locked && Number(state.accountGuard.lockedUntilMs || 0) > Date.now()) {
         stopNow(`Account Shield locked: ${state.accountGuard.lockReason || 'account safety lock'}`, true);
