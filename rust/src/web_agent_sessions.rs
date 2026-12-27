@@ -20,8 +20,6 @@ pub const DEFAULT_EFFORT: &str = "high";
 pub const DEFAULT_CHILD_MAX_TURNS: u32 = 8;
 pub const MAX_PROMPT_CHARS: usize = 16_000;
 pub const SOFT_PROMPT_WARN_CHARS: usize = 6_000;
-pub const CHUNK_INSERT_THRESHOLD_CHARS: usize = 3_500;
-const CHUNK_INSERT_SIZE_CHARS: usize = 3_000;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -302,6 +300,7 @@ pub struct CdpTab {
     pub visible: Option<bool>,
     pub has_focus: Option<bool>,
     pub mentions_project: bool,
+    pub mcp_connector: String,
     pub match_score: i32,
 }
 
@@ -700,6 +699,167 @@ pub fn prepare_spawn_worker_prompt(
         arm_chat_agent_spawn_prompt(surface, &with_autonomy, project_name)
     };
     Ok((final_prompt, warn))
+}
+
+/// Normalizes a raw Gemini Web MCP connector name (e.g. `"Rebound Mcp/video-of-trois"`,
+/// `"@Rebound Mcp/easy-mcp"`, `"Connecting to Rebound Mcp/easy-mcp"`) into an `@...` mention
+/// that Gemini Web's Quill inline-chip parser turns into an active `custom_mcp__...` tool chip.
+pub fn normalize_gemini_mcp_mention(raw: &str) -> Option<String> {
+    let mut s = raw.trim().replace('\u{FEFF}', "");
+    s = s.trim_start_matches('@').trim().to_string();
+    for prefix in ["connecting to ", "connect\u{00e9} \u{00e0} ", "connecte a "] {
+        if s.to_ascii_lowercase().starts_with(prefix) {
+            s = s[prefix.len()..].trim().to_string();
+        }
+    }
+    let clean = s
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'))
+        .trim();
+    if clean.is_empty() {
+        return None;
+    }
+    Some(format!("@{clean}"))
+}
+
+/// Builds an ordered, deduplicated list of `@Rebound Mcp/<name>` mention candidates for a
+/// spawned Gemini Web worker: prefers the exact connector chip observed on the parent tab,
+/// then falls back to `project_slug`, `project_name`, and the known `rebound-mcp` <-> `easy-mcp` alias.
+pub fn build_gemini_mcp_mention_candidates(
+    parent_connector: Option<&str>,
+    project_slug: &str,
+    project_name: &str,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_mention = |raw: &str| {
+        if let Some(m) = normalize_gemini_mcp_mention(raw) {
+            let key = m.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(m);
+            }
+        }
+    };
+
+    if let Some(pc) = parent_connector.map(str::trim).filter(|s| !s.is_empty()) {
+        push_mention(pc);
+    }
+    let slug = project_slug.trim();
+    if !slug.is_empty() {
+        push_mention(&format!("Rebound Mcp/{slug}"));
+    }
+    let pname = project_name.trim();
+    if !pname.is_empty() && !pname.eq_ignore_ascii_case(slug) {
+        push_mention(&format!("Rebound Mcp/{pname}"));
+    }
+    if slug.eq_ignore_ascii_case("rebound-mcp") || pname.eq_ignore_ascii_case("rebound-mcp") {
+        push_mention("Rebound Mcp/easy-mcp");
+    } else if slug.eq_ignore_ascii_case("easy-mcp") || pname.eq_ignore_ascii_case("easy-mcp") {
+        push_mention("Rebound Mcp/rebound-mcp");
+    }
+    out
+}
+
+/// Returns true if `prompt` already starts with a Gemini Web MCP `@mention` (such as
+/// `@Rebound Mcp/<project>`), avoiding duplicate connector mentions.
+pub fn prompt_has_leading_gemini_mcp_mention(prompt: &str) -> bool {
+    let trimmed = prompt.trim_start();
+    if !trimmed.starts_with('@') {
+        return false;
+    }
+    let head_low: String = trimmed.chars().take(64).collect::<String>().to_ascii_lowercase();
+    head_low.starts_with("@rebound mcp/")
+        || head_low.starts_with("@rebound-mcp/")
+        || head_low.starts_with("@easy-mcp/")
+}
+
+/// Strips a leading Gemini Web `@Rebound Mcp/<name>` mention from `prompt` so text-integrity
+/// anchors verify the actual prompt body even after Quill converts `@Rebound Mcp/...` into an
+/// inline chip (which strips `@` and wraps the chip text in `\uFEFF`).
+pub fn strip_leading_gemini_mcp_mention(prompt: &str) -> &str {
+    let trimmed = prompt.trim_start();
+    let b = trimmed.as_bytes();
+    let prefix_len = if b.len() >= 13
+        && (b[..13].eq_ignore_ascii_case(b"@rebound mcp/")
+            || b[..13].eq_ignore_ascii_case(b"@rebound-mcp/"))
+    {
+        13
+    } else if b.len() >= 10 && b[..10].eq_ignore_ascii_case(b"@easy-mcp/") {
+        10
+    } else {
+        return trimmed;
+    };
+    let rest = &trimmed[prefix_len..];
+    let name_end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        .unwrap_or(rest.len());
+    rest[name_end..].trim_start()
+}
+
+/// Prepends the Gemini Web MCP `@mention` to `prompt` unless `one_shot` is true or the prompt
+/// already carries a leading connector mention.
+#[cfg(test)]
+pub fn prepend_gemini_mcp_mention(
+    surface: WebSurfaceKind,
+    prompt: &str,
+    connector_mention: Option<&str>,
+    one_shot: bool,
+) -> String {
+    if surface != WebSurfaceKind::GeminiWeb || one_shot || prompt_has_leading_gemini_mcp_mention(prompt) {
+        return prompt.to_string();
+    }
+    if let Some(m) = connector_mention.and_then(normalize_gemini_mcp_mention) {
+        format!("{m} {prompt}")
+    } else {
+        prompt.to_string()
+    }
+}
+
+pub fn is_blank_gemini_new_chat_url(url: &str) -> bool {
+    let base = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/');
+    base.to_ascii_lowercase().ends_with("/app")
+}
+
+/// Extracts `(head_anchor, tail_anchor, min_expected_len)` from the normalized prompt body
+/// (ignoring any leading Gemini `@Rebound Mcp/...` chip) so pre-submit checks detect truncation
+/// or mid-prompt cursor-jump scrambling (head + tail + trailing order + length).
+pub fn extract_prompt_verify_anchors(prompt: &str) -> (String, String, usize) {
+    let body = strip_leading_gemini_mcp_mention(prompt);
+    let mut norm = String::with_capacity(body.len());
+    let mut prev_ws = true;
+    for ch in body.chars() {
+        if matches!(ch, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws {
+                norm.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            norm.push(ch);
+            prev_ws = false;
+        }
+    }
+    let norm = norm.trim();
+    let total = norm.chars().count();
+    let head: String = norm.chars().take(36).collect();
+    let tail: String = if total > 48 {
+        norm.chars()
+            .rev()
+            .take(36)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect()
+    } else {
+        String::new()
+    };
+    let min_len = (total * 85) / 100;
+    (head, tail, min_len)
 }
 
 /// Computes a high-signal `workerState` summary for `status` and `read` responses so orchestrators
@@ -1217,6 +1377,7 @@ async fn list_page_tabs(
                 visible: None,
                 has_focus: None,
                 mentions_project: false,
+                mcp_connector: String::new(),
                 match_score: 0,
             });
         }
@@ -1332,12 +1493,49 @@ fn js_caller_probe_script(surface: WebSurfaceKind, project_needles: &[String]) -
   }}
   const titleLow = String(document.title || '').toLowerCase();
   const mentionsProject = needles.some(n => tailText.includes(n) || titleLow.includes(n));
+  let mcpConnector = '';
+  if (surface === 'gemini_web') {{
+    const normChip = (s) => String(s || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').replace(/^@+/, '').trim();
+    const expandNeedles = new Set(needles);
+    if (expandNeedles.has('rebound-mcp')) expandNeedles.add('easy-mcp');
+    if (expandNeedles.has('easy-mcp')) expandNeedles.add('rebound-mcp');
+    const needleArr = Array.from(expandNeedles);
+    const chipCandidates = [];
+    for (const el of Array.from(document.querySelectorAll('[data-at-mention-chip]'))) {{
+      const name = normChip(el.getAttribute('data-doc-chip-title') || el.textContent);
+      if (!name) continue;
+      const tool = String(el.getAttribute('data-mention-tool-name') || '').trim();
+      const low = name.toLowerCase();
+      let score = 0;
+      if (tool.startsWith('custom_mcp__')) score += 40;
+      if (/^rebound[- ]mcp\//i.test(name)) score += 30;
+      if (needleArr.some(n => low.includes(n))) score += 50;
+      chipCandidates.push({{ name, score }});
+    }}
+    chipCandidates.sort((a, b) => b.score - a.score);
+    if (chipCandidates.length && chipCandidates[0].score >= 30) {{
+      mcpConnector = chipCandidates[0].name;
+    }} else {{
+      const rawText = String((document.body && document.body.innerText) || '').slice(0, 12000);
+      const re = /(?:@Rebound[- ]Mcp\/|Connecting to Rebound Mcp\/|\bRebound Mcp\/)([A-Za-z0-9_.-]+)/gi;
+      const found = [];
+      let m;
+      while ((m = re.exec(rawText)) !== null) {{
+        const slug = String(m[1] || '').replace(/\.+$/, '').trim();
+        if (slug) found.push(slug);
+      }}
+      const matched = found.find(s => needleArr.some(n => s.toLowerCase() === n));
+      if (matched) mcpConnector = 'Rebound Mcp/' + matched;
+      else if (found.length) mcpConnector = 'Rebound Mcp/' + found[0];
+    }}
+  }}
   return {{
     accountLabel,
     streaming,
     visible: document.visibilityState === 'visible',
     hasFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : false,
-    mentionsProject
+    mentionsProject,
+    mcpConnector
   }};
 }})()"#
     )
@@ -2163,7 +2361,7 @@ fn js_focus_composer_script() -> &'static str {
             if (setter) setter.call(target, ''); else target.value = '';
             target.dispatchEvent(new Event('input', { bubbles: true }));
           }
-        } else if ((target.innerText || target.textContent || '').trim()) {
+        } else if ((target.innerText || target.textContent || '').replace(/[\u200B-\u200D\uFEFF\s]/g, '') || target.querySelector('[data-at-mention-chip]')) {
           const selection = window.getSelection && window.getSelection();
           if (selection) {
             const range = document.createRange();
@@ -2171,6 +2369,7 @@ fn js_focus_composer_script() -> &'static str {
             selection.removeAllRanges();
             selection.addRange(range);
           }
+          try { document.execCommand('selectAll', false); } catch (e) {}
           try { document.execCommand('delete', false); } catch (e) {}
         }
       } catch (e) {}
@@ -2181,12 +2380,71 @@ fn js_focus_composer_script() -> &'static str {
 })()"#
 }
 
-fn js_submit_composer_script(expected_prefix: &str) -> String {
-    let prefix: String = expected_prefix.chars().take(48).collect();
+fn js_check_composer_chip_script(expected_prompt: &str) -> String {
+    let (head_anchor, tail_anchor, min_expected_len) = extract_prompt_verify_anchors(expected_prompt);
     format!(
         r#"(function() {{
-  const expected = {prefix:?};
-  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const headAnchor = {head_anchor:?};
+  const tailAnchor = {tail_anchor:?};
+  const minExpectedLen = {min_expected_len};
+  const norm = (s) => String(s || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
+  const isVisible = (el) => {{
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== 'none' && cs.visibility !== 'hidden';
+  }};
+  const excluded = '#rebound-autocontinue-host, nav, aside, [role="dialog"], [role="alertdialog"]';
+  const composerSelectors = [
+    'div.ql-editor[contenteditable="true"]',
+    '[data-lexical-editor="true"][contenteditable="true"]',
+    'div.ProseMirror[contenteditable="true"]',
+    '[role="textbox"][contenteditable="true"]',
+    'textarea'
+  ];
+  let composer = null;
+  for (const sel of composerSelectors) {{
+    const matches = Array.from(document.querySelectorAll(sel)).filter(el => isVisible(el) && !(el.closest && el.closest(excluded)));
+    if (matches.length) {{
+      matches.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+      composer = matches[0];
+      break;
+    }}
+  }}
+  if (!composer) return {{ ok: false, mentionChips: 0, textIntact: false }};
+  const curText = norm(composer.value !== undefined ? composer.value : (composer.innerText || composer.textContent));
+  const chips = Array.from(composer.querySelectorAll('[data-at-mention-chip]')).map(el => ({{
+    name: norm(el.getAttribute('data-doc-chip-title') || el.textContent),
+    tool: String(el.getAttribute('data-mention-tool-name') || '')
+  }}));
+  const headOk = !headAnchor || curText.includes(headAnchor);
+  const tailOk = !tailAnchor || curText.includes(tailAnchor);
+  const tailOrderOk = !tailAnchor || curText.endsWith(tailAnchor) || (curText.lastIndexOf(tailAnchor) >= Math.max(0, curText.length - tailAnchor.length - 8));
+  const lenOk = minExpectedLen <= 0 || curText.length >= minExpectedLen;
+  return {{
+    ok: true,
+    mentionChips: chips.length,
+    chips,
+    textIntact: headOk && tailOk && tailOrderOk && lenOk,
+    headOk,
+    tailOk,
+    tailOrderOk,
+    lenOk,
+    observedLen: curText.length
+  }};
+}})()"#
+    )
+}
+
+fn js_submit_composer_script(expected_prompt: &str) -> String {
+    let (head_anchor, tail_anchor, min_expected_len) = extract_prompt_verify_anchors(expected_prompt);
+    format!(
+        r#"(function() {{
+  const headAnchor = {head_anchor:?};
+  const tailAnchor = {tail_anchor:?};
+  const minExpectedLen = {min_expected_len};
+  const norm = (s) => String(s || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
   const isVisible = (el) => {{
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
@@ -2215,10 +2473,31 @@ fn js_submit_composer_script(expected_prefix: &str) -> String {
   if (!composer) {{
     return {{ ok: false, status: 'composer_missing', textConfirmed: false, reason: 'Composer not found before submit' }};
   }}
-  const curText = norm(composer.value !== undefined ? composer.value : composer.innerText);
-  const textConfirmed = expected ? curText.includes(norm(expected).slice(0, 24)) : curText.length > 0;
+  const curText = norm(composer.value !== undefined ? composer.value : (composer.innerText || composer.textContent));
+  const mentionChips = composer.querySelectorAll ? composer.querySelectorAll('[data-at-mention-chip]').length : 0;
+  const headOk = !headAnchor || curText.includes(headAnchor);
+  const tailOk = !tailAnchor || curText.includes(tailAnchor);
+  const tailOrderOk = !tailAnchor || curText.endsWith(tailAnchor) || (curText.lastIndexOf(tailAnchor) >= Math.max(0, curText.length - tailAnchor.length - 8));
+  const lenOk = minExpectedLen <= 0 || curText.length >= minExpectedLen;
+  const textConfirmed = headOk && tailOk && tailOrderOk && lenOk;
   if (!textConfirmed) {{
-    return {{ ok: false, status: 'text_mismatch', textConfirmed: false, reason: 'Prompt text not confirmed in composer before submit' }};
+    return {{
+      ok: false,
+      status: 'text_mismatch',
+      textConfirmed: false,
+      headOk,
+      tailOk,
+      tailOrderOk,
+      lenOk,
+      observedLen: curText.length,
+      expectedMinLen: minExpectedLen,
+      mentionChips,
+      reason: !headOk
+        ? 'Prompt head not confirmed in composer before submit'
+        : (!tailOk || !tailOrderOk)
+          ? 'Prompt tail missing or scrambled in composer before submit'
+          : 'Prompt length truncated in composer before submit'
+    }};
   }}
   const isExcludedControl = (b) => {{
     if (b.closest && b.closest(excluded)) return true;
@@ -2243,25 +2522,26 @@ fn js_submit_composer_script(expected_prefix: &str) -> String {
         continue;
       }}
       b.click();
-      return {{ ok: true, status: 'clicked', method: 'click', textConfirmed: true, selector: sel }};
+      return {{ ok: true, status: 'clicked', method: 'click', textConfirmed: true, mentionChips, selector: sel }};
     }}
   }}
   if (sawDisabledSend) {{
-    return {{ ok: false, status: 'send_disabled', textConfirmed: true, reason: 'Send button is still disabled while page initializes' }};
+    return {{ ok: false, status: 'send_disabled', textConfirmed: true, mentionChips, reason: 'Send button is still disabled while page initializes' }};
   }}
-  return {{ ok: true, status: 'need_enter', method: 'need_enter', textConfirmed: true }};
+  return {{ ok: true, status: 'need_enter', method: 'need_enter', textConfirmed: true, mentionChips }};
 }})()"#
     )
 }
 
-fn js_verify_submitted_script(surface: WebSurfaceKind, expected_prefix: &str) -> String {
+fn js_verify_submitted_script(surface: WebSurfaceKind, expected_prompt: &str) -> String {
     let surf = surface.as_str();
-    let prefix: String = expected_prefix.chars().take(24).collect();
+    let (head_anchor, _, _) = extract_prompt_verify_anchors(expected_prompt);
+    let prefix: String = head_anchor.chars().take(24).collect();
     format!(
         r#"(function() {{
   const surface = {surf:?};
   const prefix = {prefix:?};
-  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const norm = (s) => String(s || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
   const isVisible = (el) => {{
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
@@ -2474,13 +2754,12 @@ async fn send_enter_key(cdp: &mut CdpClient, session_id: &str) {
         .await;
 }
 
-async fn send_prompt_to_tab(
+async fn focus_and_insert_atomic(
     cdp: &mut CdpClient,
     session_id: &str,
-    surface: WebSurfaceKind,
     prompt: &str,
     timeout: Duration,
-) -> Result<Value> {
+) -> Result<()> {
     let mut focused = false;
     let mut focus_err = String::from("composer not found");
     for attempt in 0..3 {
@@ -2508,52 +2787,97 @@ async fn send_prompt_to_tab(
         bail!("Cannot inject prompt: {focus_err}");
     }
 
-    let char_count = prompt.chars().count();
-    if char_count <= CHUNK_INSERT_THRESHOLD_CHARS {
-        cdp.send_cmd(
-            Some(session_id),
-            "Input.insertText",
-            json!({ "text": prompt }),
-            timeout,
-        )
-        .await?;
-    } else {
-        let mut chunk = String::with_capacity(CHUNK_INSERT_SIZE_CHARS);
-        let mut chunk_chars = 0usize;
-        for ch in prompt.chars() {
-            chunk.push(ch);
-            chunk_chars += 1;
-            if chunk_chars >= CHUNK_INSERT_SIZE_CHARS {
-                cdp.send_cmd(
-                    Some(session_id),
-                    "Input.insertText",
-                    json!({ "text": chunk }),
-                    timeout,
-                )
-                .await?;
-                chunk.clear();
-                chunk_chars = 0;
-                tokio::time::sleep(Duration::from_millis(25)).await;
+    // Single atomic Input.insertText avoids mid-prompt caret jumps in rich editors
+    // (Gemini Web Quill inline-chips/linkification, Lexical, ProseMirror) that scramble text
+    // when long prompts are split into multiple chunks.
+    cdp.send_cmd(
+        Some(session_id),
+        "Input.insertText",
+        json!({ "text": prompt }),
+        timeout,
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+async fn send_prompt_to_tab(
+    cdp: &mut CdpClient,
+    session_id: &str,
+    surface: WebSurfaceKind,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    send_prompt_to_tab_with_connectors(cdp, session_id, surface, prompt, &[], timeout).await
+}
+
+async fn send_prompt_to_tab_with_connectors(
+    cdp: &mut CdpClient,
+    session_id: &str,
+    surface: WebSurfaceKind,
+    prompt: &str,
+    connector_candidates: &[String],
+    timeout: Duration,
+) -> Result<Value> {
+    let mut chosen_prompt = prompt.to_string();
+    let mut chosen_connector: Option<String> = None;
+    let mut connector_chip_verified: Option<bool> = None;
+
+    if surface == WebSurfaceKind::GeminiWeb
+        && !connector_candidates.is_empty()
+        && !prompt_has_leading_gemini_mcp_mention(prompt)
+    {
+        let mut matched_chip = false;
+        let check_js = js_check_composer_chip_script(prompt);
+        for (idx, cand) in connector_candidates.iter().enumerate() {
+            let candidate_prompt = format!("{cand} {prompt}");
+            focus_and_insert_atomic(cdp, session_id, &candidate_prompt, timeout).await?;
+            // Give Gemini Web's Quill inline-chip parser a brief moment to resolve @Rebound Mcp/...
+            let mut chips = 0u64;
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                if let Ok(chk) = cdp
+                    .eval_json(session_id, &check_js, timeout.min(Duration::from_secs(2)))
+                    .await
+                {
+                    chips = chk.get("mentionChips").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if chips > 0 {
+                        break;
+                    }
+                }
+            }
+            if chips > 0 {
+                chosen_prompt = candidate_prompt;
+                chosen_connector = Some(cand.clone());
+                connector_chip_verified = Some(true);
+                matched_chip = true;
+                break;
+            }
+            if idx == 0 {
+                chosen_prompt = candidate_prompt;
+                chosen_connector = Some(cand.clone());
             }
         }
-        if !chunk.is_empty() {
-            cdp.send_cmd(
-                Some(session_id),
-                "Input.insertText",
-                json!({ "text": chunk }),
-                timeout,
-            )
-            .await?;
+        if !matched_chip {
+            connector_chip_verified = Some(false);
+            // If we tried fallback aliases and none matched, restore the primary candidate cleanly.
+            if connector_candidates.len() > 1 {
+                focus_and_insert_atomic(cdp, session_id, &chosen_prompt, timeout).await?;
+                tokio::time::sleep(Duration::from_millis(180)).await;
+            }
         }
+    } else {
+        focus_and_insert_atomic(cdp, session_id, &chosen_prompt, timeout).await?;
     }
-    let _ = char_count;
 
-    // Wait patiently for React/Angular state sync and Send button activation.
+    // Wait patiently for React/Angular state sync, full text integrity (head + tail + length),
+    // and Send button activation. Retry atomic insertion once if the composer text was scrambled/truncated.
     let submit_start = Instant::now();
-    let max_submit_wait = Duration::from_millis(3500);
-    let submit_js = js_submit_composer_script(prompt);
+    let max_submit_wait = Duration::from_millis(4000);
+    let submit_js = js_submit_composer_script(&chosen_prompt);
     let mut sub = json!({ "ok": false, "reason": "submit timed out" });
     let mut trigger_attempts: u32 = 0;
+    let mut reinsert_done = false;
 
     while submit_start.elapsed() < max_submit_wait {
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -2568,6 +2892,11 @@ async fn send_prompt_to_tab(
                 trigger_attempts += 1;
                 send_enter_key(cdp, session_id).await;
                 break;
+            }
+            if status == "text_mismatch" && !reinsert_done && submit_start.elapsed() >= Duration::from_millis(750) {
+                reinsert_done = true;
+                let _ = focus_and_insert_atomic(cdp, session_id, &chosen_prompt, timeout).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
             // If text_mismatch or send_disabled or composer_missing, keep polling briefly for hydration.
         }
@@ -2588,7 +2917,7 @@ async fn send_prompt_to_tab(
     }
 
     // Verify submission actually took effect (composer cleared or streaming started); retry once if needed.
-    let verify_js = js_verify_submitted_script(surface, prompt);
+    let verify_js = js_verify_submitted_script(surface, &chosen_prompt);
     let mut submit_verified = false;
     for check_idx in 0..2 {
         tokio::time::sleep(Duration::from_millis(600)).await;
@@ -2617,6 +2946,18 @@ async fn send_prompt_to_tab(
         obj.insert("submitVerified".into(), json!(submit_verified));
         obj.insert("attempts".into(), json!(trigger_attempts));
         obj.insert("ok".into(), json!(submit_verified));
+        if let Some(ref cm) = chosen_connector {
+            obj.insert("connectorMention".into(), json!(cm));
+        }
+        if let Some(cv) = connector_chip_verified {
+            obj.insert("connectorChipVerified".into(), json!(cv));
+            if !cv {
+                obj.insert(
+                    "connectorWarning".into(),
+                    json!("Gemini Web did not convert the @Rebound Mcp/... mention into an active MCP connector chip; verify that the connector is installed in this Google account."),
+                );
+            }
+        }
     }
     if !submit_verified {
         bail!(
@@ -2952,6 +3293,9 @@ async fn probe_web_tabs(
                             .get("mentionsProject")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        if let Some(mc) = val.get("mcpConnector").and_then(|v| v.as_str()) {
+                            tab.mcp_connector = mc.trim().to_string();
+                        }
                     }
                 }
             }
@@ -3086,6 +3430,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                 visible: None,
                 has_focus: t.get("active").and_then(|v| v.as_bool()),
                 mentions_project: false,
+                mcp_connector: String::new(),
                 match_score: 0,
             });
             tab_client.push(cid.clone());
@@ -3138,6 +3483,9 @@ async fn try_execute_web_agent_sessions_via_extension(
                     .get("mentionsProject")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                if let Some(mc) = info.get("mcpConnector").and_then(|v| v.as_str()) {
+                    tab.mcp_connector = mc.trim().to_string();
+                }
             }
         }
     }
@@ -3168,6 +3516,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                                 "accountLabel": t.account_label,
                                 "streaming": t.streaming,
                                 "mentionsProject": t.mentions_project,
+                                "mcpConnector": t.mcp_connector,
                                 "matchScore": t.match_score,
                                 "title": t.title,
                                 "url": t.url,
@@ -3361,6 +3710,46 @@ async fn try_execute_web_agent_sessions_via_extension(
                     .map(String::from)
                     .or_else(|| parent_tab_opt.as_ref().map(|t| extract_google_account_prefix(&t.url)))
                     .unwrap_or_default();
+                let mut parent_connector = parent_tab_opt
+                    .as_ref()
+                    .map(|t| t.mcp_connector.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if surface == WebSurfaceKind::GeminiWeb
+                    && !one_shot
+                    && seed_prompt.is_some()
+                    && parent_connector.is_none()
+                {
+                    if let Some(ref pt) = parent_tab_opt {
+                        if pt.surface == Some(WebSurfaceKind::GeminiWeb) {
+                            if let Ok(pinfo) = send_ui_ext_command(
+                                Some(&cid),
+                                json!({ "type": "EXT_PROBE_TAB", "targetId": pt.target_id, "needles": needles }),
+                                step_timeout.min(Duration::from_millis(1800)),
+                            )
+                            .await
+                            {
+                                parent_connector = pinfo
+                                    .get("mcpConnector")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(String::from);
+                            }
+                        }
+                    }
+                }
+                let connector_candidates = if surface == WebSurfaceKind::GeminiWeb
+                    && !one_shot
+                    && seed_prompt.is_some()
+                {
+                    build_gemini_mcp_mention_candidates(
+                        parent_connector.as_deref(),
+                        &ctx.project_slug,
+                        &ctx.project_name,
+                    )
+                } else {
+                    Vec::new()
+                };
                 let new_url = build_new_chat_url(surface, &acct_prefix, model_arg);
                 let spawn_t0 = Instant::now();
                 let rem_ext = || budget.saturating_sub(spawn_t0.elapsed());
@@ -3522,6 +3911,11 @@ async fn try_execute_web_agent_sessions_via_extension(
                         })
                     } else {
                         let send_timeout = rem_ext().min(Duration::from_secs(14)).max(Duration::from_secs(4));
+                        let ext_connectors: Vec<String> = if prompt_has_leading_gemini_mcp_mention(&effective_prompt) {
+                            Vec::new()
+                        } else {
+                            connector_candidates.clone()
+                        };
                         let res = send_ui_ext_command(
                             Some(&cid),
                             json!({
@@ -3529,6 +3923,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                                 "targetId": new_tid,
                                 "surface": surface.as_str(),
                                 "prompt": effective_prompt,
+                                "connectorCandidates": ext_connectors,
                             }),
                             send_timeout,
                         )
@@ -3544,6 +3939,13 @@ async fn try_execute_web_agent_sessions_via_extension(
                 };
                 let prompt_submitted = seed_prompt.is_some()
                     && send_res.get("submitVerified").and_then(|v| v.as_bool()) == Some(true);
+                let connector_mention_out = send_res
+                    .get("connectorMention")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let connector_chip_verified_out = send_res
+                    .get("connectorChipVerified")
+                    .and_then(|v| v.as_bool());
                 let spawn_ok = seed_prompt.is_none() || prompt_submitted;
                 Ok(serde_json::to_string_pretty(&json!({
                     "ok": spawn_ok,
@@ -3572,6 +3974,8 @@ async fn try_execute_web_agent_sessions_via_extension(
                     "promptSubmitted": prompt_submitted,
                     "promptChars": prompt_chars,
                     "promptWarning": prompt_warning,
+                    "connectorMention": connector_mention_out,
+                    "connectorChipVerified": connector_chip_verified_out,
                     "oneShot": one_shot,
                     "bundledFiles": bundled_files,
                     "configure": cfg_res,
@@ -3712,6 +4116,14 @@ async fn try_execute_web_agent_sessions_via_extension(
                 } else {
                     Value::Null
                 };
+                let send_connectors: Vec<String> = if surf == WebSurfaceKind::GeminiWeb
+                    && is_blank_gemini_new_chat_url(&tab.url)
+                    && !prompt_has_leading_gemini_mcp_mention(&prompt)
+                {
+                    build_gemini_mcp_mention_candidates(None, &ctx.project_slug, &ctx.project_name)
+                } else {
+                    Vec::new()
+                };
                 let sent = send_ui_ext_command(
                     Some(cid),
                     json!({
@@ -3719,6 +4131,7 @@ async fn try_execute_web_agent_sessions_via_extension(
                         "targetId": tab.target_id,
                         "surface": surf_str,
                         "prompt": prompt,
+                        "connectorCandidates": send_connectors,
                     }),
                     budget.min(Duration::from_secs(14)).max(Duration::from_secs(4)),
                 )
@@ -4065,6 +4478,7 @@ pub async fn execute_web_agent_sessions(
                                 "accountLabel": t.account_label,
                                 "streaming": t.streaming,
                                 "mentionsProject": t.mentions_project,
+                                "mcpConnector": t.mcp_connector,
                                 "matchScore": t.match_score,
                                 "title": t.title,
                                 "url": t.url,
@@ -4322,6 +4736,55 @@ pub async fn execute_web_agent_sessions(
                     })
                     .unwrap_or_default();
 
+                let mut parent_connector = parent_tab_opt
+                    .as_ref()
+                    .map(|t| t.mcp_connector.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if surface == WebSurfaceKind::GeminiWeb
+                    && !one_shot
+                    && seed_prompt.is_some()
+                    && parent_connector.is_none()
+                {
+                    if let Some(ref pt) = parent_tab_opt {
+                        if pt.surface == Some(WebSurfaceKind::GeminiWeb) {
+                            let mut p_needles = Vec::new();
+                            if !ctx.project_slug.is_empty() {
+                                p_needles.push(ctx.project_slug.clone());
+                            }
+                            if !ctx.project_name.is_empty() && ctx.project_name != ctx.project_slug {
+                                p_needles.push(ctx.project_name.clone());
+                            }
+                            let p_timeout = step_timeout.min(Duration::from_secs(2));
+                            if let Ok(psid) = attach_tab(&mut browsers[b_idx].cdp, &pt.target_id, p_timeout, false).await {
+                                if let Ok(pval) = browsers[b_idx]
+                                    .cdp
+                                    .eval_json(&psid, &js_caller_probe_script(WebSurfaceKind::GeminiWeb, &p_needles), p_timeout)
+                                    .await
+                                {
+                                    parent_connector = pval
+                                        .get("mcpConnector")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(String::from);
+                                }
+                            }
+                        }
+                    }
+                }
+                let connector_candidates = if surface == WebSurfaceKind::GeminiWeb
+                    && !one_shot
+                    && seed_prompt.is_some()
+                {
+                    build_gemini_mcp_mention_candidates(
+                        parent_connector.as_deref(),
+                        &ctx.project_slug,
+                        &ctx.project_name,
+                    )
+                } else {
+                    Vec::new()
+                };
+
                 let new_url = build_new_chat_url(surface, &acct_prefix, model_arg);
                 let ep_clone = browsers[b_idx].ep.clone();
                 let (new_tid, child_ctx, spawn_method) = spawn_tab_in_parent_profile(
@@ -4496,11 +4959,12 @@ pub async fn execute_web_agent_sessions(
                                     "note": format!("Effort guard held prompt on '{new_tid}' because observed effort '{low_eff}' is below high/max. Call configure/send or pass effort='medium'/'low' or require_max_effort=false.")
                                 });
                             } else {
-                                match send_prompt_to_tab(
+                                match send_prompt_to_tab_with_connectors(
                                     &mut browsers[b_idx].cdp,
                                     &sid,
                                     surface,
                                     &effective_prompt,
+                                    &connector_candidates,
                                     step_timeout,
                                 )
                                 .await
@@ -4533,6 +4997,13 @@ pub async fn execute_web_agent_sessions(
                 let composer_ready = ready_report.composer_ready;
                 let prompt_submitted = seed_prompt.is_some()
                     && send_result.get("submitVerified").and_then(|v| v.as_bool()) == Some(true);
+                let connector_mention_out = send_result
+                    .get("connectorMention")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let connector_chip_verified_out = send_result
+                    .get("connectorChipVerified")
+                    .and_then(|v| v.as_bool());
                 let spawn_ok = seed_prompt.is_none() || prompt_submitted;
                 let out = json!({
                     "ok": spawn_ok,
@@ -4561,6 +5032,8 @@ pub async fn execute_web_agent_sessions(
                     "promptSubmitted": prompt_submitted,
                     "promptChars": prompt_chars,
                     "promptWarning": prompt_warning,
+                    "connectorMention": connector_mention_out,
+                    "connectorChipVerified": connector_chip_verified_out,
                     "oneShot": one_shot,
                     "bundledFiles": bundled_files,
                     "configureAttempts": config_attempts,
@@ -4789,11 +5262,20 @@ pub async fn execute_web_agent_sessions(
                     );
                 }
 
-                let sent = send_prompt_to_tab(
+                let send_connectors: Vec<String> = if surf == WebSurfaceKind::GeminiWeb
+                    && is_blank_gemini_new_chat_url(&tab.url)
+                    && !prompt_has_leading_gemini_mcp_mention(&prompt)
+                {
+                    build_gemini_mcp_mention_candidates(None, &ctx.project_slug, &ctx.project_name)
+                } else {
+                    Vec::new()
+                };
+                let sent = send_prompt_to_tab_with_connectors(
                     &mut browsers[b_idx].cdp,
                     &sid,
                     surf,
                     &prompt,
+                    &send_connectors,
                     step_timeout,
                 )
                 .await?;
@@ -4964,6 +5446,7 @@ mod tests {
             visible: None,
             has_focus: None,
             mentions_project: false,
+            mcp_connector: String::new(),
             match_score: 0,
         }
     }
@@ -5865,5 +6348,196 @@ mod tests {
             classify_worker_state("done", false, "Suspended", None, Some(&json!({ "kind": "account_suspended" }))),
             "account_risk"
         );
+    }
+
+    #[tokio::test]
+    async fn gemini_web_spawn_binds_mcp_connector_chip_and_inserts_long_prompt_atomically() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Connector mention normalization, candidate ordering, leading-mention stripping & anchor checks.
+        assert_eq!(
+            normalize_gemini_mcp_mention("Connecting to Rebound Mcp/video-of-trois.").as_deref(),
+            Some("@Rebound Mcp/video-of-trois")
+        );
+        let cands = build_gemini_mcp_mention_candidates(
+            Some("Rebound Mcp/video-of-trois"),
+            "video-of-trois",
+            "video-of-trois",
+        );
+        assert_eq!(cands, vec!["@Rebound Mcp/video-of-trois".to_string()]);
+        let alias_cands = build_gemini_mcp_mention_candidates(None, "rebound-mcp", "rebound-mcp");
+        assert_eq!(
+            alias_cands,
+            vec![
+                "@Rebound Mcp/rebound-mcp".to_string(),
+                "@Rebound Mcp/easy-mcp".to_string()
+            ]
+        );
+        assert!(prompt_has_leading_gemini_mcp_mention("@Rebound Mcp/video-of-trois [Rebound Worker]"));
+        assert!(!prompt_has_leading_gemini_mcp_mention("[Rebound Worker (x)] Do work"));
+        assert_eq!(
+            strip_leading_gemini_mcp_mention("@Rebound Mcp/video-of-trois [Rebound Worker] Hello"),
+            "[Rebound Worker] Hello"
+        );
+        assert!(is_blank_gemini_new_chat_url("https://gemini.google.com/app"));
+        assert!(is_blank_gemini_new_chat_url("https://gemini.google.com/u/2/app/"));
+        assert!(!is_blank_gemini_new_chat_url("https://gemini.google.com/app/1680aaa689cec599"));
+
+        let long_body = format!(
+            "[Rebound Worker (v23-audio) | Auto-Continue ON (12 turns)] {}\nFINAL_TAIL_MARKER_999 [REBOUND_DONE]",
+            "Audio pipeline segment check with path TikTok-of-Trois/previs/s1e01_mer_ouverte/audio/raw/L01_cap_quatre.wav and metrics. ".repeat(42)
+        );
+        assert!(long_body.chars().count() > 4500);
+        let prefixed = prepend_gemini_mcp_mention(
+            WebSurfaceKind::GeminiWeb,
+            &long_body,
+            Some("Rebound Mcp/easy-mcp"),
+            false,
+        );
+        assert!(prefixed.starts_with("@Rebound Mcp/easy-mcp [Rebound Worker"));
+        let one_shot_unchanged = prepend_gemini_mcp_mention(
+            WebSurfaceKind::GeminiWeb,
+            &long_body,
+            Some("Rebound Mcp/easy-mcp"),
+            true,
+        );
+        assert_eq!(one_shot_unchanged, long_body);
+
+        let (head, tail, min_len) = extract_prompt_verify_anchors(&prefixed);
+        assert!(head.starts_with("[Rebound Worker (v23-audio)"));
+        assert!(tail.ends_with("FINAL_TAIL_MARKER_999 [REBOUND_DONE]"));
+        assert!(min_len > 3500);
+
+        // 2. Generated JS scripts probe mcpConnector and verify head + tail + tail order + min length.
+        let probe = js_caller_probe_script(WebSurfaceKind::GeminiWeb, &["video-of-trois".into()]);
+        assert!(probe.contains("data-at-mention-chip") && probe.contains("mcpConnector"));
+        let submit = js_submit_composer_script(&prefixed);
+        assert!(submit.contains("headAnchor") && submit.contains("tailAnchor") && submit.contains("tailOrderOk") && submit.contains("mentionChips"));
+
+        // 3. Mock CDP server: verifies atomic single-call Input.insertText (even > 4500 chars) and
+        //    automatic fallback from unmatched alias (@Rebound Mcp/rebound-mcp -> 0 chips) to matched
+        //    connector (@Rebound Mcp/easy-mcp -> 1 chip) before verified submit.
+        async fn read_ws_client_text(stream: &mut tokio::net::TcpStream) -> Option<String> {
+            let mut h = [0u8; 2];
+            stream.read_exact(&mut h).await.ok()?;
+            let masked = (h[1] & 0x80) != 0;
+            let mut len = (h[1] & 0x7f) as usize;
+            if len == 126 {
+                let mut b = [0u8; 2];
+                stream.read_exact(&mut b).await.ok()?;
+                len = u16::from_be_bytes(b) as usize;
+            } else if len == 127 {
+                let mut b = [0u8; 8];
+                stream.read_exact(&mut b).await.ok()?;
+                len = u64::from_be_bytes(b) as usize;
+            }
+            let mut mask = [0u8; 4];
+            if masked {
+                stream.read_exact(&mut mask).await.ok()?;
+            }
+            let mut payload = vec![0u8; len];
+            stream.read_exact(&mut payload).await.ok()?;
+            if masked {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= mask[i & 3];
+                }
+            }
+            String::from_utf8(payload).ok()
+        }
+        async fn write_ws_server_text(stream: &mut tokio::net::TcpStream, text: &str) -> std::io::Result<()> {
+            let bytes = text.as_bytes();
+            let mut frame = Vec::with_capacity(10 + bytes.len());
+            frame.push(0x81);
+            if bytes.len() < 126 {
+                frame.push(bytes.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(bytes);
+            stream.write_all(&frame).await?;
+            stream.flush().await
+        }
+
+        let inserted_texts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let inserted_srv = Arc::clone(&inserted_texts);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else { return; };
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap_or(0);
+            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock-accept\r\n\r\n";
+            if stream.write_all(resp.as_bytes()).await.is_err() { return; }
+
+            let mut last_text = String::new();
+            loop {
+                let Some(frame) = read_ws_client_text(&mut stream).await else { break; };
+                let Ok(v) = serde_json::from_str::<Value>(&frame) else { continue; };
+                let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
+                let reply = match method {
+                    "Input.insertText" => {
+                        let t = v.pointer("/params/text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        last_text = t.clone();
+                        inserted_srv.lock().unwrap().push(t);
+                        json!({ "id": id, "result": {} })
+                    }
+                    "Runtime.evaluate" => {
+                        let expr = v.pointer("/params/expression").and_then(|x| x.as_str()).unwrap_or("");
+                        let val = if expr.contains("Composer input not found") {
+                            json!({ "ok": true, "selector": "div.ql-editor[contenteditable=\"true\"]", "tag": "DIV" })
+                        } else if expr.contains("textIntact") {
+                            let matched_chip = last_text.starts_with("@Rebound Mcp/easy-mcp ");
+                            json!({ "ok": true, "mentionChips": if matched_chip { 1 } else { 0 }, "textIntact": true })
+                        } else if expr.contains("sawDisabledSend") {
+                            json!({ "ok": true, "status": "clicked", "method": "click", "textConfirmed": true, "mentionChips": 1, "selector": "button.send-button" })
+                        } else if expr.contains("stillInComposer") {
+                            json!({ "submitted": true, "stillInComposer": false, "streaming": true })
+                        } else {
+                            json!({ "ok": true })
+                        };
+                        json!({ "id": id, "result": { "result": { "value": val } } })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                if write_ws_server_text(&mut stream, &serde_json::to_string(&reply).unwrap()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let ep = CdpEndpoint {
+            browser: "Chrome".into(),
+            port,
+            ws_path: "/devtools/browser/test".into(),
+            source: "test".into(),
+            pid: None,
+            profiles: Vec::new(),
+            window_titles: Vec::new(),
+        };
+        let mut cdp = CdpClient::connect_for_endpoint(&ep).await.unwrap();
+        let sent = send_prompt_to_tab_with_connectors(
+            &mut cdp,
+            "S1",
+            WebSurfaceKind::GeminiWeb,
+            &long_body,
+            &alias_cands,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        cdp.close().await;
+
+        assert_eq!(sent["submitVerified"], json!(true));
+        assert_eq!(sent["connectorMention"], json!("@Rebound Mcp/easy-mcp"));
+        assert_eq!(sent["connectorChipVerified"], json!(true));
+        let inserts = inserted_texts.lock().unwrap();
+        assert_eq!(inserts.len(), 2, "each candidate must be inserted in ONE atomic Input.insertText call (never chunked)");
+        assert!(inserts[0].starts_with("@Rebound Mcp/rebound-mcp "));
+        assert!(inserts[1].starts_with("@Rebound Mcp/easy-mcp "));
+        assert!(inserts[1].ends_with("FINAL_TAIL_MARKER_999 [REBOUND_DONE]"));
     }
 }

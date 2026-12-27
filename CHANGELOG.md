@@ -3,6 +3,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.63.2] - 2026-12-27 -- Gemini Web Worker MCP Connector Auto-Binding & Atomic Long-Prompt Integrity
+
+### Fixed
+
+**Plain** :
+- **Spawned Gemini Web workers now automatically attach the project's `@Rebound Mcp/<project>` connector**: when `web_agent_sessions` spawns a parallel Gemini Web worker (or sends the first prompt to a blank `/app` tab), it now inspects the parent Gemini tab's active `[data-at-mention-chip]` connector (falling back to the project slug, name, and known aliases) and prepends `@Rebound Mcp/<name>` (except in 1-shot tool-free mode) while verifying that Gemini's Quill editor actually converts the mention into an active MCP connector chip before submitting.
+- **No more scrambled long prompts on Gemini Web (`> 3,500` chars)**: replaced chunked `Input.insertText` splits (which triggered mid-prompt caret jumps in Gemini's Quill inline-chip/linkification editor and scrambled the end of long prompts) with a single atomic insertion, and upgraded pre-submit verification across both CDP and Extension transports to check prompt head, prompt tail, tail ordering, and minimum length (retrying once on mismatch instead of sending corrupted text).
+
+**Technical** :
+- `rust/src/web_agent_sessions.rs`: added `normalize_gemini_mcp_mention()`, `build_gemini_mcp_mention_candidates()`, `prompt_has_leading_gemini_mcp_mention()`, `strip_leading_gemini_mcp_mention()`, `is_blank_gemini_new_chat_url()`, `extract_prompt_verify_anchors()`, `js_check_composer_chip_script()`, `focus_and_insert_atomic()`, and `send_prompt_to_tab_with_connectors()`; extracted `mcpConnector` from `[data-at-mention-chip]` in `js_caller_probe_script()` and `CdpTab`; wired `connectorCandidates`, `connectorMention`, and `connectorChipVerified` into both extension and CDP `spawn`/`send` paths; upgraded `js_submit_composer_script()` and `js_verify_submitted_script()` to strip zero-width/BOM chip markers (`\u200B-\u200D\uFEFF`) and verify head + tail + tail order + >= 85% length; added unit + mock CDP test `gemini_web_spawn_binds_mcp_connector_chip_and_inserts_long_prompt_atomically`.
+- `extensions/aistudio-bridge/background.js`: added `mcpConnector` detection to `EXT_PROBE_TAB`; upgraded `EXT_SEND_PROMPT` to bind `connectorCandidates` on Gemini Web (polling for `[data-at-mention-chip]` and falling back across candidates), wait for async Quill `paste` hydration, verify head + tail + tail ordering + length via `verifyTextIntegrity()`, and return `connectorMention`/`connectorChipVerified`.
+- `test-aistudio-bridge.js`, `regressions.json`, `publish.json`, `rust/Cargo.toml`, `rust/Cargo.lock`, `extensions/aistudio-bridge/{manifest.json,manifest.firefox.json,content.js,autocontinue.js}`: bumped to `3.63.2` and added bridge test `#113`.
+
 ## [3.63.1] - 2026-12-27 -- Reliable Tailscale Root Route Removal, Multi-Profile Chrome Auto-Integration & Gemini Rate-Limit Pause/Wrap-Up Fix
 
 ### Fixed

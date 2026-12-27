@@ -1607,6 +1607,42 @@ async function handleExtensionBridgeCommand(cmd) {
       } catch { /* ignore */ }
       const bodySample = String((document.title || '') + ' ' + ((document.body && document.body.innerText) || '').slice(-4000)).toLowerCase();
       const mentionsProject = Array.isArray(projNeedles) && projNeedles.some(n => n && bodySample.includes(n));
+      let mcpConnector = '';
+      if (/gemini\.google\.com/i.test(String(location.hostname || ''))) {
+        const normChip = s => String(s || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').replace(/^@+/, '').trim();
+        const expandNeedles = new Set((Array.isArray(projNeedles) ? projNeedles : []).map(x => String(x || '').toLowerCase()).filter(Boolean));
+        if (expandNeedles.has('rebound-mcp')) expandNeedles.add('easy-mcp');
+        if (expandNeedles.has('easy-mcp')) expandNeedles.add('rebound-mcp');
+        const needleArr = Array.from(expandNeedles);
+        const chipCandidates = [];
+        for (const el of Array.from(document.querySelectorAll('[data-at-mention-chip]'))) {
+          const name = normChip(el.getAttribute('data-doc-chip-title') || el.textContent);
+          if (!name) continue;
+          const tool = String(el.getAttribute('data-mention-tool-name') || '').trim();
+          const low = name.toLowerCase();
+          let score = 0;
+          if (tool.startsWith('custom_mcp__')) score += 40;
+          if (/^rebound[- ]mcp\//i.test(name)) score += 30;
+          if (needleArr.some(n => low.includes(n))) score += 50;
+          chipCandidates.push({ name, score });
+        }
+        chipCandidates.sort((a, b) => b.score - a.score);
+        if (chipCandidates.length && chipCandidates[0].score >= 30) {
+          mcpConnector = chipCandidates[0].name;
+        } else {
+          const rawText = String((document.body && document.body.innerText) || '').slice(0, 12000);
+          const re = /(?:@Rebound[- ]Mcp\/|Connecting to Rebound Mcp\/|\bRebound Mcp\/)([A-Za-z0-9_.-]+)/gi;
+          const found = [];
+          let m;
+          while ((m = re.exec(rawText)) !== null) {
+            const slug = String(m[1] || '').replace(/\.+$/, '').trim();
+            if (slug) found.push(slug);
+          }
+          const matched = found.find(s => needleArr.some(n => s.toLowerCase() === n));
+          if (matched) mcpConnector = 'Rebound Mcp/' + matched;
+          else if (found.length) mcpConnector = 'Rebound Mcp/' + found[0];
+        }
+      }
       return {
         title: String(document.title || ''),
         url: String(location.href || ''),
@@ -1615,6 +1651,7 @@ async function handleExtensionBridgeCommand(cmd) {
         hasFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : false,
         streaming,
         mentionsProject,
+        mcpConnector,
         autoState,
       };
     }, [needles], 'ISOLATED');
@@ -1898,9 +1935,13 @@ async function handleExtensionBridgeCommand(cmd) {
     const promptText = String(cmd.prompt || '');
     if (!promptText.trim()) return { ok: false, error: 'Empty prompt' };
     const surface = String(cmd.surface || 'gemini_web').toLowerCase();
-    const data = await execTypedTabScript(tabId, async (text, surf) => {
+    const connectorCandidates = Array.isArray(cmd.connectorCandidates)
+      ? cmd.connectorCandidates.map(x => String(x || '').trim()).filter(Boolean)
+      : [];
+    const data = await execTypedTabScript(tabId, async (text, surf, connCands) => {
       const wait = ms => new Promise(r => setTimeout(r, ms));
-      const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+      const norm = s => String(s || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
+      const stripLeadingMcp = s => String(s || '').trimStart().replace(/^@(?:Rebound[- ]Mcp|easy-mcp)\/[A-Za-z0-9_.-]+\s*/i, '');
       const isVis = el => {
         if (!el || !el.isConnected || !el.getBoundingClientRect) return false;
         const r = el.getBoundingClientRect();
@@ -1939,13 +1980,24 @@ async function handleExtensionBridgeCommand(cmd) {
       if (!comp) return { ok: false, submitVerified: false, error: 'Composer not found on tab' };
 
       const readComposer = el => norm(el.value !== undefined ? el.value : (el.innerText || el.textContent));
-      const expectedNeedle = norm(text).slice(0, 24);
-      const insertTextIntoComposer = async el => {
+      const bodyNorm = norm(stripLeadingMcp(text));
+      const headAnchor = bodyNorm.slice(0, 36);
+      const tailAnchor = bodyNorm.length > 48 ? bodyNorm.slice(-36) : '';
+      const minExpectedLen = Math.floor(bodyNorm.length * 0.85);
+      const verifyTextIntegrity = el => {
+        const cur = readComposer(el);
+        const headOk = !headAnchor || cur.includes(headAnchor);
+        const tailOk = !tailAnchor || cur.includes(tailAnchor);
+        const tailOrderOk = !tailAnchor || cur.endsWith(tailAnchor) || (cur.lastIndexOf(tailAnchor) >= Math.max(0, cur.length - tailAnchor.length - 8));
+        const lenOk = minExpectedLen <= 0 || cur.length >= minExpectedLen;
+        return { intact: headOk && tailOk && tailOrderOk && lenOk, headOk, tailOk, tailOrderOk, lenOk, observedLen: cur.length };
+      };
+      const insertTextIntoComposer = async (el, val) => {
         el.focus();
         if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
           const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
           const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-          if (setter) setter.call(el, text); else el.value = text;
+          if (setter) setter.call(el, val); else el.value = val;
           el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
         } else {
@@ -1958,34 +2010,93 @@ async function handleExtensionBridgeCommand(cmd) {
           }
           try { document.execCommand('selectAll', false); } catch { /* ignore */ }
           try { document.execCommand('delete', false); } catch { /* ignore */ }
-          await wait(30);
+          await wait(40);
           let pasted = false;
           try {
             const dt = new DataTransfer();
-            dt.setData('text/plain', text);
+            dt.setData('text/plain', val);
             const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
             el.dispatchEvent(ev);
-            await wait(80);
-            if (readComposer(el).includes(expectedNeedle)) pasted = true;
+            for (let w = 0; w < 6; w++) {
+              await wait(80);
+              if (verifyTextIntegrity(el).intact) { pasted = true; break; }
+            }
           } catch { /* ignore */ }
           if (!pasted) {
-            try { document.execCommand('insertText', false, text); await wait(60); } catch { /* ignore */ }
+            try { document.execCommand('selectAll', false); document.execCommand('delete', false); } catch { /* ignore */ }
+            await wait(30);
+            try { document.execCommand('insertText', false, val); await wait(90); } catch { /* ignore */ }
           }
-          if (!readComposer(el).includes(expectedNeedle)) {
-            el.textContent = text;
-            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+          if (!verifyTextIntegrity(el).intact) {
+            el.textContent = val;
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: val, inputType: 'insertText' }));
           }
         }
       };
 
-      await insertTextIntoComposer(comp);
-      let textConfirmed = false;
-      for (let i = 0; i < 6; i++) {
-        if (readComposer(comp).includes(expectedNeedle)) { textConfirmed = true; break; }
-        await wait(120);
+      let chosenText = text;
+      let connectorMention = '';
+      let connectorChipVerified = null;
+      const alreadyHasMcp = /^@(?:Rebound[- ]Mcp|easy-mcp)\//i.test(text.trimStart());
+      if (surf === 'gemini_web' && Array.isArray(connCands) && connCands.length && !alreadyHasMcp) {
+        let matched = false;
+        for (let idx = 0; idx < connCands.length; idx++) {
+          const cand = connCands[idx];
+          const candText = `${cand} ${text}`;
+          await insertTextIntoComposer(comp, candText);
+          let chips = 0;
+          for (let w = 0; w < 4; w++) {
+            await wait(160);
+            chips = comp.querySelectorAll ? comp.querySelectorAll('[data-at-mention-chip]').length : 0;
+            if (chips > 0) break;
+          }
+          if (chips > 0) {
+            chosenText = candText;
+            connectorMention = cand;
+            connectorChipVerified = true;
+            matched = true;
+            break;
+          }
+          if (idx === 0) {
+            chosenText = candText;
+            connectorMention = cand;
+          }
+        }
+        if (!matched) {
+          connectorChipVerified = false;
+          if (connCands.length > 1) {
+            await insertTextIntoComposer(comp, chosenText);
+            await wait(160);
+          }
+        }
+      } else {
+        await insertTextIntoComposer(comp, chosenText);
       }
-      if (!textConfirmed) {
-        return { ok: false, submitVerified: false, textConfirmed: false, error: 'Prompt text was not confirmed in composer after insertion' };
+
+      let integrity = verifyTextIntegrity(comp);
+      for (let i = 0; i < 6 && !integrity.intact; i++) {
+        await wait(120);
+        integrity = verifyTextIntegrity(comp);
+      }
+      if (!integrity.intact) {
+        await insertTextIntoComposer(comp, chosenText);
+        for (let i = 0; i < 5 && !integrity.intact; i++) {
+          await wait(120);
+          integrity = verifyTextIntegrity(comp);
+        }
+      }
+      if (!integrity.intact) {
+        return {
+          ok: false,
+          submitVerified: false,
+          textConfirmed: false,
+          integrity,
+          error: !integrity.headOk
+            ? 'Prompt head was not confirmed in composer after insertion'
+            : (!integrity.tailOk || !integrity.tailOrderOk)
+              ? 'Prompt tail missing or scrambled in composer after insertion'
+              : 'Prompt length truncated in composer after insertion',
+        };
       }
 
       const isExcludedControl = b => {
@@ -2037,6 +2148,7 @@ async function handleExtensionBridgeCommand(cmd) {
         return { triggered: true, method: 'enter_key' };
       };
 
+      const expectedNeedle = headAnchor.slice(0, 24);
       const checkSubmitted = () => {
         const curComp = findComposer();
         const curText = curComp ? readComposer(curComp) : '';
@@ -2072,7 +2184,7 @@ async function handleExtensionBridgeCommand(cmd) {
           lastTrigger = await clickSendOrEnter();
         }
       }
-      return {
+      const outRes = {
         ok: submitVerified,
         submitted: submitVerified,
         submitVerified,
@@ -2081,7 +2193,15 @@ async function handleExtensionBridgeCommand(cmd) {
         attempts,
         error: submitVerified ? '' : 'Prompt stayed in composer and streaming did not start after submit retry',
       };
-    }, [promptText, surface], 'ISOLATED');
+      if (connectorMention) outRes.connectorMention = connectorMention;
+      if (connectorChipVerified !== null) {
+        outRes.connectorChipVerified = connectorChipVerified;
+        if (!connectorChipVerified) {
+          outRes.connectorWarning = 'Gemini Web did not convert the @Rebound Mcp/... mention into an active MCP connector chip; verify that the connector is installed in this Google account.';
+        }
+      }
+      return outRes;
+    }, [promptText, surface, connectorCandidates], 'ISOLATED');
     if (data && data.ok === false) return { ok: false, error: data.error || 'Send prompt failed', result: data };
     return { ok: true, result: data || { ok: true, submitVerified: true } };
   }

@@ -7024,6 +7024,20 @@ function freePort() {
           acSrc109.includes('applyGeminiUsageSample(cached[geminiAcct.dataKey], cached[geminiAcct.fetchTimeKey])'),
         JSON.stringify({ rlGluedEn, rlGluedPm, rlGluedFr, fakeGemDetected112, stRlFallback5h, stAfterRlClear100 })
       );
+
+      // 113. v3.63.2 Gemini Web worker MCP connector binding + full head/tail/length prompt integrity in background.js
+      const bgSrc113 = fs.readFileSync(path.join(__dirname, 'extensions', 'aistudio-bridge', 'background.js'), 'utf8');
+      ok(
+        'v3.63.2 background.js EXT_PROBE_TAB extracts Gemini mcpConnector chips and EXT_SEND_PROMPT binds @Rebound Mcp/... chip + verifies head/tail/length integrity',
+        bgSrc113.includes('mcpConnector') &&
+          bgSrc113.includes('[data-at-mention-chip]') &&
+          bgSrc113.includes('connectorCandidates') &&
+          bgSrc113.includes('connectorChipVerified') &&
+          bgSrc113.includes('verifyTextIntegrity') &&
+          bgSrc113.includes('tailOrderOk') &&
+          bgSrc113.includes('minExpectedLen'),
+        'missing Gemini Web MCP connector chip or prompt integrity checks in background.js'
+      );
     }
   }
 
