@@ -609,19 +609,23 @@ export async function rendrePanneauIntegrer(ctx) {
         seenFam.add(fam);
         const liveHit = det.find(d => normalizeBrowserFamily(d.browser) === fam);
         const connHit = conns.find(c => normalizeBrowserFamily(c.family || c.browser) === fam && (c.connected || c.running));
-        rows.push({ name: b.name || fam, fam, ready: Boolean(liveHit), port: (connHit && connHit.cdpPort) || (liveHit ? liveHit.port : 0), connected: Boolean(connHit && connHit.connected), connTabs: connHit ? Number(connHit.attachedTabs || 0) : 0, connKey: connHit ? connHit.key : '', inspectUrl: inspectUrlForBrowser(fam) });
+        rows.push({ name: b.name || fam, fam, ready: Boolean(liveHit), source: liveHit ? String(liveHit.source || '') : '', port: (connHit && connHit.cdpPort) || (liveHit ? liveHit.port : 0), connected: Boolean(connHit && connHit.connected), connTabs: connHit ? Number(connHit.attachedTabs || 0) : 0, connKey: connHit ? connHit.key : '', inspectUrl: inspectUrlForBrowser(fam) });
       }
       for (const d of det) {
         const fam = normalizeBrowserFamily(d.browser);
         if (fam && seenFam.has(fam)) continue;
         if (fam) seenFam.add(fam);
         const connHit = conns.find(c => normalizeBrowserFamily(c.family || c.browser) === fam && (c.connected || c.running));
-        rows.push({ name: d.browser || 'Browser', fam: fam || 'chrome', ready: true, port: d.port || 0, connected: Boolean(connHit && connHit.connected), connTabs: connHit ? Number(connHit.attachedTabs || 0) : 0, connKey: connHit ? connHit.key : '', inspectUrl: inspectUrlForBrowser(fam || 'chrome') });
+        rows.push({ name: d.browser || 'Browser', fam: fam || 'chrome', ready: true, source: String(d.source || ''), port: d.port || 0, connected: Boolean(connHit && connHit.connected), connTabs: connHit ? Number(connHit.attachedTabs || 0) : 0, connKey: connHit ? connHit.key : '', inspectUrl: inspectUrlForBrowser(fam || 'chrome') });
       }
       dDiag.replaceChildren();
       if (!rows.length) { dDiag.append(Object.assign(document.createElement('p'), { className: 'aide doux aistudio-win-note', textContent: t('ui.integrate.aistudio_diag_none') })); return; }
       let hasInactive = false;
+      let needsAutoApproveHint = false;
       for (const row of rows) {
+        if (autoLinkSet.has(row.fam) && row.ready && !row.connected && row.source === 'DevToolsActivePort' && !st.autoApproveCdpPrompt) {
+          needsAutoApproveHint = true;
+        }
         const line = Object.assign(document.createElement('div'), { className: 'ais-browser-row' });
         const left = Object.assign(document.createElement('div'), { className: 'aistudio-win-info' });
         left.append(Object.assign(document.createElement('span'), { className: 'ais-dot ' + (row.connected ? 'on' : row.ready ? 'ready' : 'idle') }), Object.assign(document.createElement('strong'), { className: 'aistudio-win-title', textContent: row.name }), Object.assign(document.createElement('span'), { className: 'aistudio-cdp-pill ' + (row.connected || row.ready ? 'ready' : 'off'), textContent: row.connected ? t('ui.integrate.aistudio_browser_linked', { tabs: String(row.connTabs) }) : row.ready ? t('ui.integrate.aistudio_cdp_ready') : t('ui.integrate.aistudio_cdp_off') }));
@@ -661,6 +665,7 @@ export async function rendrePanneauIntegrer(ctx) {
         }
         line.append(left, right); dDiag.append(line);
       }
+      if (needsAutoApproveHint) dDiag.append(Object.assign(document.createElement('p'), { className: 'aide doux aistudio-win-note', textContent: t('ui.integrate.ais_autolink_needs_autoapprove') }));
       if (hasInactive) dDiag.append(Object.assign(document.createElement('p'), { className: 'aide doux aistudio-win-note', textContent: t('ui.integrate.ais_browser_activate_hint') }));
     };
 

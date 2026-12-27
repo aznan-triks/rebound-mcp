@@ -3842,6 +3842,7 @@ impl StopSignal {
 struct BrowserConnSlot {
     key: String,
     family: String,
+    source: String,
     cdp_port: u16,
     pid: Option<u32>,
     stop: Arc<StopSignal>,
@@ -4027,15 +4028,36 @@ fn watcher_failure_backoff_secs(ep_source: &str, err_msg: &str) -> u64 {
 }
 
 /// Decides whether the background auto-link watcher may attach to `ep_source`.
-/// Prompted `DevToolsActivePort` endpoints are NEVER background-attached (anti-modal rule).
-/// Promptless `--remote-debugging-port` (`http:<port>`) endpoints MAY still attach even when
-/// another profile of the same browser family runs the unpacked extension (because Chromium
-/// extensions are strictly per-profile and cannot inject into newly opened profiles).
-pub(crate) fn should_watcher_attach_endpoint(ep_source: &str, has_live_ext: bool) -> bool {
-    if !should_background_attach_cdp_endpoint(ep_source) {
-        return false;
+/// - Promptless `--remote-debugging-port` (`http:<port>`) endpoints MAY still attach even when
+///   another profile of the same browser family runs the unpacked extension (because Chromium
+///   extensions are strictly per-profile and cannot inject into newly opened profiles).
+/// - Prompted `DevToolsActivePort` (`chrome://inspect/#remote-debugging`) endpoints stay blocked
+///   by default (anti-modal rule) and are ONLY permitted in the background watcher when the user
+///   explicitly opted into BOTH per-browser Auto-link (`autoLinkBrowsers`) AND auto-approving the
+///   CDP prompt (`autoApproveCdpPrompt`), and no unpacked extension is already serving that family.
+///   Combined with 24h per-PID backoff on failure, drop, or manual Unlink, this allows at most one
+///   automatic background attach per browser PID (zero modal spam).
+pub(crate) fn should_watcher_attach_endpoint(
+    ep_source: &str,
+    has_live_ext: bool,
+    explicitly_auto_linked: bool,
+    auto_approve_cdp_prompt: bool,
+) -> bool {
+    if should_background_attach_cdp_endpoint(ep_source) {
+        return ep_source.starts_with("http:") || !has_live_ext;
     }
-    ep_source.starts_with("http:") || !has_live_ext
+    explicitly_auto_linked && auto_approve_cdp_prompt && !has_live_ext
+}
+
+/// Target browser selector used by `start_persistent_background()` so explicitly checked
+/// `autoLinkBrowsers` (e.g. Chrome + Brave) are all considered at startup instead of being
+/// narrowed down to whichever single browser was last stored in `prefs.browser`.
+pub(crate) fn startup_connect_browser_target(prefs: &AiStudioPrefs) -> &str {
+    if !prefs.auto_link_browsers.is_empty() {
+        "auto"
+    } else {
+        prefs.browser.as_str()
+    }
 }
 
 /// Checks (purely from the kernel loopback listener list, zero TCP connects) whether any
@@ -5432,7 +5454,19 @@ impl AiStudioManager {
         auto_link_browsers: Option<&[String]>,
         start_watcher: bool,
     ) -> AiStudioPrefs {
+        let prev = load_aistudio_prefs();
         let saved = save_aistudio_prefs(browser, persistent, auto_approve_cdp_prompt, auto_link_browsers);
+        let newly_enabled_auto_approve = !prev.auto_approve_cdp_prompt && saved.auto_approve_cdp_prompt;
+        let added_auto_link = saved
+            .auto_link_browsers
+            .iter()
+            .any(|b| !prev.auto_link_browsers.contains(b));
+        if newly_enabled_auto_approve || added_auto_link {
+            self.failed_backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
         {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
             st.selected_browser = saved.browser.clone();
@@ -5526,11 +5560,17 @@ impl AiStudioManager {
                 let now = Instant::now();
                 for ep in endpoints {
                     let fam = normalize_browser_family(&ep.browser);
-                    if !should_watcher_attach_endpoint(&ep.source, mgr.has_live_extension_for_family(&fam)) {
+                    let explicitly_auto_linked = prefs.auto_link_browsers.iter().any(|b| b == &fam);
+                    if !should_watcher_attach_endpoint(
+                        &ep.source,
+                        mgr.has_live_extension_for_family(&fam),
+                        explicitly_auto_linked,
+                        prefs.auto_approve_cdp_prompt,
+                    ) {
                         continue;
                     }
                     let wanted = if !prefs.auto_link_browsers.is_empty() {
-                        prefs.auto_link_browsers.iter().any(|b| b == &fam)
+                        explicitly_auto_linked
                     } else {
                         prefs.persistent && endpoint_matches_browser(&ep, &prefs.browser)
                     };
@@ -5609,10 +5649,15 @@ impl AiStudioManager {
         for k in keys {
             if let Some(slot) = map.remove(&k) {
                 slot.stop.cancel();
+                let backoff_secs = if slot.source == "DevToolsActivePort" {
+                    86_400
+                } else {
+                    60
+                };
                 self.failed_backoff
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(k, Instant::now() + Duration::from_secs(60));
+                    .insert(k, Instant::now() + Duration::from_secs(backoff_secs));
             }
         }
         drop(map);
@@ -5660,15 +5705,19 @@ impl AiStudioManager {
         }
         let mgr = self.clone();
         tokio::spawn(async move {
-            // Startup auto-connect ONLY attaches promptless `--remote-debugging-port` endpoints
-            // (never prompted `DevToolsActivePort`) so restarting rebound-mcp NEVER spams approval modals.
+            // Startup immediate pass ONLY attaches promptless `--remote-debugging-port` endpoints
+            // (never prompted `DevToolsActivePort`) so any unpacked browser extension has time to
+            // reconnect its SSE stream before `ensure_auto_link_watcher()` evaluates opt-in
+            // `DevToolsActivePort` auto-link browsers 2s later.
+            let startup_target = startup_connect_browser_target(&prefs).to_string();
             let _ = mgr
                 .connect_auto_inner(
                     None,
-                    Some(&prefs.browser),
+                    Some(&startup_target),
                     false,
                     prefs.persistent,
                     Some(prefs.auto_approve_cdp_prompt),
+                    false,
                     false,
                 )
                 .await;
@@ -5694,6 +5743,7 @@ impl AiStudioManager {
             persistent,
             auto_approve_cdp_prompt,
             true,
+            true,
         )
         .await
     }
@@ -5706,20 +5756,27 @@ impl AiStudioManager {
         persistent: bool,
         auto_approve_cdp_prompt: Option<bool>,
         allow_prompted_devtools: bool,
+        save_prefs: bool,
     ) -> Result<Value> {
         let pref_str = preferred_browser
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("auto");
-        let saved = self.update_prefs_inner(
-            Some(pref_str),
-            Some(persistent),
-            auto_approve_cdp_prompt,
-            None,
-            false,
-        );
+        let saved = if save_prefs {
+            self.update_prefs_inner(
+                Some(pref_str),
+                Some(persistent),
+                auto_approve_cdp_prompt,
+                None,
+                false,
+            )
+        } else {
+            load_aistudio_prefs()
+        };
         let auto_approve = saved.auto_approve_cdp_prompt;
-        self.failed_backoff.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if save_prefs {
+            self.failed_backoff.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
 
         let explicit_port_target = preferred_port.is_some()
             || pref_str.to_ascii_lowercase().starts_with("port:");
@@ -5742,7 +5799,7 @@ impl AiStudioManager {
                     .filter(|ep| saved.auto_link_browsers.contains(&normalize_browser_family(&ep.browser)))
                     .cloned()
                     .collect();
-                if !filtered.is_empty() {
+                if !filtered.is_empty() || !save_prefs {
                     filtered
                 } else {
                     all_endpoints
@@ -5929,6 +5986,7 @@ impl AiStudioManager {
                 BrowserConnSlot {
                     key: key.clone(),
                     family: family.clone(),
+                    source: ep.source.clone(),
                     cdp_port: ep.port,
                     pid: ep.pid,
                     stop: stop.clone(),

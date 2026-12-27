@@ -510,6 +510,7 @@ fn auto_link_watcher_skips_discovery_when_all_wanted_browsers_connected() {
             BrowserConnSlot {
                 key: "pid:1234".to_string(),
                 family: "chrome".to_string(),
+                source: "http:9224".to_string(),
                 cdp_port: 9224,
                 pid: Some(1234),
                 stop: Arc::new(StopSignal::default()),
@@ -1696,6 +1697,7 @@ async fn per_tab_session_settings_active_account_prefix_and_plan_updated_at_ms()
         BrowserConnSlot {
             key: "port:9229".to_string(),
             family: "chrome".to_string(),
+            source: "http:9229".to_string(),
             cdp_port: 9229,
             pid: None,
             stop: Arc::new(StopSignal::default()),
@@ -2725,12 +2727,16 @@ async fn firefox_extension_sync_and_tampermonkey_userscript_bridge_work() {
 
 #[test]
 fn multi_profile_watcher_detects_new_chromium_instances_and_promptless_http_with_extension() {
-    // Prompted DevToolsActivePort stays blocked even with no extension;
+    // Prompted DevToolsActivePort stays blocked unless BOTH per-browser Auto-link AND
+    // auto-approve are enabled (and no live extension serves that browser family);
     // promptless http:<port> endpoints may attach even when another Chrome profile runs the extension.
-    assert!(!should_watcher_attach_endpoint("DevToolsActivePort", false));
-    assert!(!should_watcher_attach_endpoint("DevToolsActivePort", true));
-    assert!(should_watcher_attach_endpoint("http:9222", false));
-    assert!(should_watcher_attach_endpoint("http:9222", true));
+    assert!(!should_watcher_attach_endpoint("DevToolsActivePort", false, false, false));
+    assert!(!should_watcher_attach_endpoint("DevToolsActivePort", false, true, false));
+    assert!(!should_watcher_attach_endpoint("DevToolsActivePort", false, false, true));
+    assert!(!should_watcher_attach_endpoint("DevToolsActivePort", true, true, true));
+    assert!(should_watcher_attach_endpoint("DevToolsActivePort", false, true, true));
+    assert!(should_watcher_attach_endpoint("http:9222", false, false, false));
+    assert!(should_watcher_attach_endpoint("http:9222", true, false, false));
 
     let mut prefs = AiStudioPrefs::default();
     prefs.persistent = true;
@@ -2776,4 +2782,86 @@ fn muting_ask_mode_keeps_account_risk_alerts() {
     assert!(!agent_notif_enabled_for(&ask_off, "ask"));
     assert!(agent_notif_enabled_for(&ask_off, "account_suspended"));
     assert!(!agent_notif_enabled_for(&prefs(json!({ "notifSound": false })), "account_suspended"));
+}
+
+#[test]
+fn auto_link_devtools_active_port_requires_opt_in_and_respects_manual_unlink_backoff() {
+    // 1. Startup target must use "auto" when autoLinkBrowsers is populated so all checked
+    //    browsers (not only the last selected `prefs.browser`) are considered.
+    let mut prefs = AiStudioPrefs::default();
+    prefs.browser = "brave".to_string();
+    prefs.auto_link_browsers = vec!["chrome".to_string(), "brave".to_string()];
+    assert_eq!(startup_connect_browser_target(&prefs), "auto");
+    prefs.auto_link_browsers.clear();
+    assert_eq!(startup_connect_browser_target(&prefs), "brave");
+
+    // 2. Manual Unlink (`disconnect_browser`) on a DevToolsActivePort slot must impose a 24h
+    //    per-PID backoff so the watcher never re-attaches (and re-prompts) the unlinked PID,
+    //    whereas a promptless HTTP slot keeps the short 60s cooldown.
+    let mgr = AiStudioManager::default();
+    {
+        let mut map = mgr.connections.lock().unwrap();
+        map.insert(
+            "pid:14416".to_string(),
+            BrowserConnSlot {
+                key: "pid:14416".to_string(),
+                family: "chrome".to_string(),
+                source: "DevToolsActivePort".to_string(),
+                cdp_port: 9224,
+                pid: Some(14416),
+                stop: Arc::new(StopSignal::default()),
+                done: Arc::new(Notify::new()),
+                status: Arc::new(Mutex::new(AiStudioStatus {
+                    running: true,
+                    connected: true,
+                    phase: "connected".to_string(),
+                    ..Default::default()
+                })),
+                ctrl_tx: Arc::new(Mutex::new(None)),
+            },
+        );
+        map.insert(
+            "pid:22222".to_string(),
+            BrowserConnSlot {
+                key: "pid:22222".to_string(),
+                family: "brave".to_string(),
+                source: "http:9229".to_string(),
+                cdp_port: 9229,
+                pid: Some(22222),
+                stop: Arc::new(StopSignal::default()),
+                done: Arc::new(Notify::new()),
+                status: Arc::new(Mutex::new(AiStudioStatus {
+                    running: true,
+                    connected: true,
+                    phase: "connected".to_string(),
+                    ..Default::default()
+                })),
+                ctrl_tx: Arc::new(Mutex::new(None)),
+            },
+        );
+    }
+
+    mgr.disconnect_browser("chrome");
+    mgr.disconnect_browser("brave");
+
+    let now = Instant::now();
+    let backoff = mgr.failed_backoff.lock().unwrap();
+    let chrome_rem = backoff
+        .get("pid:14416")
+        .expect("DevToolsActivePort unlink must record backoff")
+        .saturating_duration_since(now)
+        .as_secs();
+    let brave_rem = backoff
+        .get("pid:22222")
+        .expect("HTTP unlink must record short backoff")
+        .saturating_duration_since(now)
+        .as_secs();
+    assert!(
+        chrome_rem > 3600,
+        "DevToolsActivePort manual unlink backoff must be 24h (got {chrome_rem}s)"
+    );
+    assert!(
+        brave_rem <= 60,
+        "HTTP manual unlink backoff must stay <= 60s (got {brave_rem}s)"
+    );
 }

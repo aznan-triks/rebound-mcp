@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.63.4] - 2026-12-27 -- Reliable Auto-Link for chrome://inspect Browsers
+
+### Fixed
+
+**Plain** :
+- **Checking Auto-link on Chrome/Brave now actually links browsers using `chrome://inspect/#remote-debugging`**: when both per-browser **Auto** and **Auto-approve popup** are enabled (and no unpacked extension is active for that browser), rebound-mcp now links automatically on startup or when a new browser opens — at most once per browser process so clicking **Unlink** or dismissing a dialog never spams popups.
+- **Startup auto-link checks every browser you ticked** instead of only whichever browser was last selected.
+- **Clear UI hint**: if **Auto** is ticked on a `chrome://inspect` browser while **Auto-approve popup** is off, Integrate explains how to enable zero-click auto-linking.
+
+**Technical** :
+- `rust/src/aistudio.rs`, `rust/src/aistudio/tests.rs`: updated `should_watcher_attach_endpoint()` to permit opt-in `DevToolsActivePort` background attach when `explicitly_auto_linked && auto_approve_cdp_prompt && !has_live_ext`; stored `source` on `BrowserConnSlot` so `disconnect_browser()` applies 24h per-PID backoff on `DevToolsActivePort` (60s on `http:`); added `startup_connect_browser_target()` and `save_prefs` gating in `connect_auto_inner()` so `start_persistent_background()` checks all `autoLinkBrowsers` without overwriting `prefs.browser`; cleared `failed_backoff` in `update_prefs_inner()` when `autoApproveCdpPrompt` is newly enabled or a browser is added to `autoLinkBrowsers`.
+- `interface/modules/integrate.js`, `interface/textes.json`: tracked `source` in `renderBrowserDiag()` and added `ui.integrate.ais_autolink_needs_autoapprove`.
+- Added unit tests `auto_link_devtools_active_port_requires_opt_in_and_respects_manual_unlink_backoff` and expanded `multi_profile_watcher_detects_new_chromium_instances_and_promptless_http_with_extension`.
+
 ## [3.63.3] - 2026-12-27 -- Notification Security Fix & Reliable Account-Risk Alerts
 
 ### Security
