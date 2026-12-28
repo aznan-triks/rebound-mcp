@@ -63,10 +63,10 @@ jobs:
           ./rust/target/release/easy-mcp sandbox check-bwrap || true
 
   macos:
-    name: macOS (arm64)
+    name: macOS (x64)
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.base_ref == 'main')
-    runs-on: macos-15
-    timeout-minutes: 20
+    runs-on: macos-15-intel
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

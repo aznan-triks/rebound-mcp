@@ -149,7 +149,9 @@ jobs:
 
   build-macos:
     name: Build macOS arm64 + x64
-    runs-on: macos-15
+    # Intel runner: hosted arm64 macOS jobs were never assigned a machine (cancelled after 15 min).
+    # It cross-builds the arm64 binary too.
+    runs-on: macos-15-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4

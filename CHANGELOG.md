@@ -3,6 +3,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.63.5] - 2026-12-28 -- macOS Binaries Are Back
+
+### Fixed
+
+**Plain** :
+- **macOS downloads are published again** (Apple Silicon and Intel). The releases since 3.58.1 shipped without them.
+
+**Technical** :
+- `.github/workflows/release.yml`, `.github/workflows/ci.yml`: macOS jobs run on `macos-15-intel`, which cross-builds arm64; hosted arm64 jobs were never assigned a runner. CI timeout raised to 45 minutes.
+- `rust/src/virtual_mouse.rs`: Windows-only key chord helpers no longer fail `-D warnings` builds on Linux and macOS.
+- `test-ui-browser.js`: tooltip and changelog checks no longer depend on window focus or refresh timing.
+
 ## [3.63.4] - 2026-12-27 -- Reliable Auto-Link for chrome://inspect Browsers
 
 ### Fixed

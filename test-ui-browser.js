@@ -1588,6 +1588,9 @@ function killProc(p) {
         releases,
       };
       if (typeof window.majAffichageUpdate === 'function') window.majAffichageUpdate(fakeUpd);
+      // A server refresh landing mid-test would replace the fake releases with the real ones.
+      const majReelle = window.majAffichageUpdate;
+      window.majAffichageUpdate = () => {};
 
       const updTechDefaultUnchecked = document.querySelector('#upd-notes-tech')?.checked === false;
       const modalTechDefaultUnchecked = document.querySelector('#changelog-tech')?.checked === false;
@@ -1642,6 +1645,7 @@ function killProc(p) {
 
       document.querySelector('#changelog-fermer')?.click();
       await new Promise(r => setTimeout(r, 60));
+      window.majAffichageUpdate = majReelle;
       return {
         updTechDefaultUnchecked,
         modalTechDefaultUnchecked,
@@ -1772,6 +1776,8 @@ function killProc(p) {
       { name: 'ultrawide', width: 2560, height: 1080 },
     ];
     const vpReport = [];
+    // Headless windows lack system focus on CI runners, so focus() would fire no focusin (tooltips).
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
     await cdp.evalJson(`(() => { document.querySelector('[data-onglet="studio"]')?.click(); return true; })()`);
     await sleep(150);
     for (const vp of viewports) {
@@ -1845,6 +1851,7 @@ function killProc(p) {
       })()`);
       vpReport.push({ ...vp, ...check });
     }
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false });
     await cdp.send('Emulation.clearDeviceMetricsOverride');
     ok(
       '6c. Universal responsive multi-viewport (small/square/portrait/standard/large/ultrawide): zero overflow, anchored Solo<->Multi, centered/contained SVG icons & tooltips',

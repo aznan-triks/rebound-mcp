@@ -88,6 +88,7 @@ pub fn map_key_name_to_vk(key: &str) -> Option<u32> {
 }
 
 /// A parsed keyboard chord such as `ctrl+shift+t`: modifiers plus exactly one main key.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyChord {
     pub ctrl: bool,
@@ -98,6 +99,7 @@ pub struct KeyChord {
     pub key: String,
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 impl KeyChord {
     pub fn has_modifiers(&self) -> bool {
         self.ctrl || self.shift || self.alt || self.win
@@ -134,6 +136,7 @@ impl KeyChord {
 
 /// Parses `ctrl+a`, `Ctrl+Shift+T`, `alt+f4`, or a localized menu accelerator such as
 /// `Ctrl+Maj+N` (French) or `Strg+S` (German).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn parse_key_chord(spec: &str) -> Result<KeyChord> {
     let spec = spec.trim();
     if spec.is_empty() {
@@ -164,6 +167,7 @@ pub fn parse_key_chord(spec: &str) -> Result<KeyChord> {
 }
 
 /// Reads the shortcut shown after the tab in a menu item label (`Select &All\tCtrl+A`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn menu_accelerator_chord(item_text: &str) -> Option<KeyChord> {
     let (_, acc) = item_text.split_once('\t')?;
     parse_key_chord(acc).ok()
@@ -171,6 +175,7 @@ pub fn menu_accelerator_chord(item_text: &str) -> Option<KeyChord> {
 
 /// Documented Edit/RichEdit messages equivalent to the common Ctrl shortcuts. They act on the
 /// control directly, so they work in the background without any modifier key state.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn edit_message_for_chord(chord: &KeyChord) -> Option<(u32, usize, isize, &'static str)> {
     if !chord.ctrl || chord.shift || chord.alt || chord.win {
         return None;
@@ -186,6 +191,7 @@ pub fn edit_message_for_chord(chord: &KeyChord) -> Option<(u32, usize, isize, &'
 }
 
 /// Classic Win32 text controls that understand the messages of `edit_message_for_chord`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn is_edit_window_class(class_name: &str) -> bool {
     let low = class_name.to_ascii_lowercase();
     low == "edit" || low.starts_with("richedit")
