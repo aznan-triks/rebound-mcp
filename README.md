@@ -102,7 +102,7 @@ Linux build dependencies: `pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-
 - [Agent guide](LLM-GUIDE.md) (CLI and `config.json`)
 - [AI Studio and Gemini bridge](extensions/aistudio-bridge/README.md)
 - [Sandbox testing](GUIDE-AGENT-bac-a-sable.md) (French)
-- Guide rapide Windows : [français](LISEZ-MOI.txt) · [English](README-WINDOWS.txt)
+- Windows quick guide: [French](LISEZ-MOI.txt) · [English](README-WINDOWS.txt)
 
 ## Credits
 
