@@ -12,7 +12,7 @@
 
 [Install](#install) · [Connect your AI](#connect-your-ai) · [Features](#features) · [Safety](#safety) · [Docs](#docs)
 
-<img src="medias/showcase-demo.webp" alt="An AI editing app.ts, shown live as a diff in the Studio" width="900">
+<img src="medias/showcase-demo.webp" alt="An AI reads a file, adds a test, fixes a bug, then the fix is undone in one click" width="900">
 
 </div>
 
@@ -57,13 +57,17 @@ Custom connectors depend on your AI provider's plan and region.
 - **Long work:** background jobs, declared tasks, persistent plans, skills.
 - **Beyond the folder:** proxy other MCP servers, upload files to browser tabs, run other web AIs as helpers, and drive windows with a separate virtual mouse (Windows).
 
-| Studio | Several projects |
-| :---: | :---: |
-| ![Studio showing a live diff](medias/showcase-studio.png) | ![Two projects side by side](medias/showcase-multi.png) |
-| **Integrate** | **Setup guide** |
-| ![Connection link and client snippets](medias/showcase-integrate.png) | ![Connection step of the setup guide](medias/showcase-guide.png) |
-| **AI Studio and Gemini bridge** | |
-| ![Browser bridge settings](medias/showcase-aistudio.png) | |
+### Live Studio
+
+![A one-line bug fix shown as a diff](medias/showcase-studio.png)
+
+### Several projects side by side
+
+![Two projects, each with its own live diff](medias/showcase-multi.png)
+
+### One link for every AI
+
+![The MCP link and the list of supported AI apps](medias/showcase-integrate.png)
 
 ## Safety
 
