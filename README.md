@@ -1,119 +1,109 @@
+<div align="center">
+
+<img src="medias/icone/icone-1024.png" alt="" width="96">
+
 # rebound-mcp
 
-**Give any web or desktop AI direct access to a local folder — safely, in 30 seconds, with or without Docker.**
+**Let Claude, ChatGPT, Gemini or your editor work in a folder on your computer, and watch every change live.**
 
-Works with **Claude Desktop**, **Antigravity**, **Claude.ai**, **Claude Code**, **ChatGPT**, **Grok**, **Gemini Web**, **Google AI Studio**, **Mistral Le Chat**, **Perplexity**, **Cursor**, **VS Code**, **Codex**, and **Gemini CLI**.  
-Bilingual app (English / French, auto-detected). Hardened Rust fork of [mrkaylabs/easy-mcp](https://github.com/mrkaylabs/easy-mcp) (MIT).
+[![Latest release](https://img.shields.io/github/v/release/aznan-triks/rebound-mcp)](https://github.com/aznan-triks/rebound-mcp/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Windows · macOS · Linux](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-lightgrey)
 
-<p align="center">
-  <img src="medias/showcase-demo.webp" alt="rebound-mcp Live Studio editing app.ts in real time" width="900">
-  <br>
-  <sub>Real live capture: AI edits a local file over MCP with instant diff highlighting and 1-click Undo (<a href="medias/showcase-demo.gif">GIF</a> · <a href="medias/showcase-demo.webm">WebM</a> · <a href="medias/showcase-demo.mp4">MP4</a>).</sub>
-</p>
+[Install](#install) · [Connect your AI](#connect-your-ai) · [Features](#features) · [Safety](#safety) · [Docs](#docs)
 
----
+<img src="medias/showcase-demo.webp" alt="An AI editing app.ts, shown live as a diff in the Studio" width="900">
 
-## Install (30 seconds)
+</div>
 
-- **Windows:** download [`rebound-mcp-windows-x64.exe`](https://github.com/aznan-triks/rebound-mcp/releases/latest) and double-click it (or run `INSTALLER.cmd`).
-- **macOS & Linux:**
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/aznan-triks/rebound-mcp/main/install.sh | sh
-  ```
-  *Debian/Ubuntu runtime libs:* `sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0`
+rebound-mcp is a local [MCP](https://modelcontextprotocol.io) server with a desktop app. Point it at a folder, paste one link into your AI, and it can read and edit the files there. It is a single native binary (Rust), in English or French, with no Docker or Node.js required.
 
-> **Do not run `npx easy-mcp`** — that npm package is upstream `easy-mcp` without rebound-mcp's Studio UI or safety features.
+## Install
 
----
+**Windows:** download [`rebound-mcp-windows-x64.exe`](https://github.com/aznan-triks/rebound-mcp/releases/latest/download/rebound-mcp-windows-x64.exe) and run it. The binary is not code-signed, so SmartScreen may warn you; you can check it against [`SHA256SUMS.txt`](https://github.com/aznan-triks/rebound-mcp/releases/latest/download/SHA256SUMS.txt).
 
-## Quick Connect (pick your setup)
-
-| You use… | How to connect in 2 clicks |
-| :--- | :--- |
-| **Claude Desktop / Antigravity / Cursor / VS Code** | Pick **Local only (`127.0.0.1`)** in the Setup Guide → open **Integrate → MCP Clients** → copy the JSON snippet into `claude_desktop_config.json`, `mcp_config.json` (Antigravity), or `.cursor/mcp.json`. Zero tunnel needed. |
-| **Claude.ai / ChatGPT / Gemini Web / Grok / Le Chat** | Pick **Cloudflare** (zero account, instant) or **Tailscale Funnel** (permanent URL) → click **Copy MCP link** → paste it into your AI's MCP connector with **Auth: None**. |
-| **Tailscale Funnel (permanent links)** | 1) Install & sign in to [Tailscale](https://tailscale.com/download) · 2) Enable HTTPS + Funnel in [Tailscale DNS](https://login.tailscale.com/admin/dns) · 3) Click **Check Tailscale Funnel** in Step 3 of the Setup Guide. |
-| **Google AI Studio & Gemini Web** | Open **Integrate → Google AI Studio & Gemini Web** → click **Attach** (zero extension, automatic multi-file downloads, Auto-Continue). |
-
----
-
-## Tour (real screenshots)
-
-| Live Studio (Solo & 1-click Undo) | Multi-Project Studio (`Ctrl+M`) |
-| :---: | :---: |
-| ![Studio Solo](medias/showcase-studio.png) | ![Multi-Project Studio](medias/showcase-multi.png) |
-
-| Clean Integrate Hub (Web AIs, Claude Desktop, Antigravity, CLI) | 4-Step Setup Guide (Direct, Docker, Cloudflare, Tailscale) |
-| :---: | :---: |
-| ![Integrate Tab](medias/showcase-integrate.png) | ![Setup Guide](medias/showcase-guide.png) |
-
----
-
-## Why use rebound-mcp
-
-- **Safe by default:** strict folder jail, `.env`/keys blocked automatically, host shell off by default, and **1-click Undo** for every file change.
-- **No Docker required:** Direct mode works out of the box on any PC; optional Docker, Podman, `nerdctl`, or lightweight `bubblewrap` sandboxes when you want container isolation.
-- **Built for real workflows:** parallel reads (`batch_read`), `tail`-style negative offsets, fast `files_only` search, multimodal files (images, audio, video, PDF), LSP `code_intel`, Git worktrees, and an external MCP hub.
-- **Smooth on low-spec PCs:** native Rust single binary, layout-isolated live feeds, and Reduced Motion mode that disables GPU-heavy blurs automatically.
-
----
-
-<details>
-<summary><strong>AI Agent 1-Prompt Setup, CLI, Build from Source, Docs &amp; Tests</strong></summary>
-
-### Install with an AI Agent (1 prompt)
-
-Paste into Claude Code, Codex, Gemini CLI, or Cursor:
-
-> Read `LLM-GUIDE.md` in `aznan-triks/rebound-mcp`. Run `rebound-mcp doctor --json`, then `rebound-mcp init --engine auto --tunnel cloudflare --trust undoable --tray true --shortcut --add-project "<folder>" --mark-onboarded --json`.
-
-### CLI commands
+**macOS and Linux:**
 
 ```bash
-rebound-mcp                       # Native Studio UI (or: rebound-mcp ui --web / --no-browser --port 9490)
-rebound-mcp doctor [--json]       # Check engines, tunnels, shortcut, OCR, ffmpeg
-rebound-mcp init --engine auto --tunnel cloudflare --trust undoable --shortcut --add-project /path
-rebound-mcp serve /path --cloudflare | --funnel [--path-slug slug] | --no-tunnel
-rebound-mcp aistudio [--browser chrome] [--launch] [--auto-approve-prompt]
-rebound-mcp sandbox start | stop | rotate-key | check-wsl | setup-wsl | check-bwrap
+curl -fsSL https://raw.githubusercontent.com/aznan-triks/rebound-mcp/main/install.sh | sh
 ```
 
-Global flags: `--config-dir <dir>` and `--debug`.
+On Debian/Ubuntu the app also needs `libwebkit2gtk-4.1-0` and `libgtk-3-0`.
 
-### Build from source (100% Rust, no Node.js required to run)
+> `npx easy-mcp` installs the upstream project, not rebound-mcp.
+
+## Connect your AI
+
+1. Run `rebound-mcp` and follow the 4-step setup guide.
+2. Add your folder and start it.
+3. Copy the link from the **Integrate** tab into your AI.
+
+| Your AI | How it connects |
+| :--- | :--- |
+| Claude.ai, Claude Desktop, ChatGPT, Grok, Le Chat, Perplexity, Gemini web | Add the link as a custom connector, authentication **None**. Needs a tunnel. |
+| Claude Code, Cursor, VS Code, Codex, Gemini CLI | Copy the snippet from **Integrate**. Works locally on `127.0.0.1`. |
+| Google AI Studio | **Integrate → Google AI Studio & Gemini Web**, a browser bridge with no extension or API key. |
+
+Custom connectors depend on your AI provider's plan and region.
+
+**Tunnels:** Cloudflare needs no account. [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) gives you a permanent address.
+
+## Features
+
+- **Live Studio:** diffs, activity feed and terminal, one project or several side by side.
+- **Undo:** revert file changes made by the AI in one click.
+- **Files:** parallel reads, fast search, atomic patches, images, audio, video and PDF.
+- **Code:** Git status, diff, commit, push and worktrees; LSP diagnostics and references.
+- **Long work:** background jobs, declared tasks, persistent plans, skills.
+- **Beyond the folder:** proxy other MCP servers, upload files to browser tabs, run other web AIs as helpers, and drive windows with a separate virtual mouse (Windows).
+
+| Studio | Several projects |
+| :---: | :---: |
+| ![Studio showing a live diff](medias/showcase-studio.png) | ![Two projects side by side](medias/showcase-multi.png) |
+| **Integrate** | **Setup guide** |
+| ![Connection link and client snippets](medias/showcase-integrate.png) | ![Connection step of the setup guide](medias/showcase-guide.png) |
+| **AI Studio and Gemini bridge** | |
+| ![Browser bridge settings](medias/showcase-aistudio.png) | |
+
+## Safety
+
+You are giving an AI access to your machine. Know what protects you, and what does not.
+
+- File access is limited to the folders you add. `.env` files and keys are blocked.
+- The host shell is **off** by default.
+- The default direct mode is **not a sandbox**. For isolation, use Docker, Podman, nerdctl or bubblewrap (WSL2 on Windows).
+- Undo covers file edits, not side effects of commands, pushes or external tools.
+- Browser and window control reach outside the folder. Review approval requests before accepting them.
+- **The MCP link is a password.** Never share it; use **Rotate key** if it leaks.
+
+## Command line
 
 ```bash
-# Debian/Ubuntu build deps:
-# sudo apt-get install -y pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev bubblewrap
+rebound-mcp                               # open the app
+rebound-mcp doctor                        # check engines, tunnels and configuration
+rebound-mcp serve /path/to/project --cloudflare
+rebound-mcp update                        # check and install new releases
+rebound-mcp --help
+```
+
+To have a coding agent do the setup, ask it to follow [`LLM-GUIDE.md`](LLM-GUIDE.md).
+
+## Build from source
+
+```bash
 cd rust && cargo build --release
 ```
 
-### Tests
+Linux build dependencies: `pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev`.
 
-```bash
-cargo test --manifest-path rust/Cargo.toml
-node test-scene.js && node test-aistudio-bridge.js && node test-parcours.js && node test-ui-browser.js
-```
+## Docs
 
-Windows PowerShell: `pwsh -File reglages/test-donnees.ps1` · Docker sandbox: `pwsh -File bac-a-sable/tester.ps1`.
+- [Changelog](CHANGELOG.md)
+- [Agent guide](LLM-GUIDE.md) (CLI and `config.json`)
+- [AI Studio and Gemini bridge](extensions/aistudio-bridge/README.md)
+- [Sandbox testing](GUIDE-AGENT-bac-a-sable.md) (French)
+- Guide rapide Windows : [français](LISEZ-MOI.txt) · [English](README-WINDOWS.txt)
 
-### Documentation map
+## Credits
 
-| File | What's inside |
-| :--- | :--- |
-| [LLM-GUIDE.md](LLM-GUIDE.md) | Full CLI, `config.json` schema, and agent operating rules |
-| [llms.txt](llms.txt) | Compact LLM index |
-| [LISEZ-MOI.txt](LISEZ-MOI.txt) / [README-WINDOWS.txt](README-WINDOWS.txt) | 1-page Windows quick guides (FR / EN) |
-| [GUIDE-AGENT-bac-a-sable.md](GUIDE-AGENT-bac-a-sable.md) | Sandbox testing (Docker / WSL2) and optional Drive sync |
-| [extensions/aistudio-bridge/README.md](extensions/aistudio-bridge/README.md) | Google AI Studio & Gemini Web bridge |
-| [CHANGELOG.md](CHANGELOG.md) | Full release history |
-
-</details>
-
----
-
-## Safety & Credits
-
-- **Treat your MCP link like a password:** rotate it anytime via **Rotate key** or `rebound-mcp serve --rotate-token`.
-- **Keep host shell off** unless running trusted tests; prefer `run_task` or a sandbox engine.
-- **License:** MIT ([LICENSE](LICENSE)) — built on **Easy MCP** (`mrkaylabs/easy-mcp`, Copyright (c) 2026 **Anh Phong**).
+A fork of [Easy MCP](https://github.com/mrkaylabs/easy-mcp) by **Anh Phong**, under the [MIT license](LICENSE).
