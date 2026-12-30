@@ -114,13 +114,18 @@ impl Drop for BrowserGuard {
     }
 }
 
+fn proj_log_path(profile: &TempDir) -> PathBuf {
+    profile.path.join("browser-stderr.log")
+}
+
 async fn wait_for_cdp_ready(port: u16, expected_url_part: &str) -> bool {
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_millis(500))
         .build()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(12);
+    // A cold first launch on a CI runner can take far longer than on a developer machine.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if let Ok(resp) = client
             .get(format!("http://127.0.0.1:{port}/json/list"))
@@ -266,6 +271,7 @@ async fn browser_upload_real_chromium_cdp_static_dynamic_and_security() {
     let profile_dir = TempDir::new("chromium-cdp-upload-profile");
     let page_url = format!("http://127.0.0.1:{http_port}/upload-test");
 
+    let browser_log = proj_log_path(&profile_dir);
     let child = Command::new(&chrome_bin)
         .arg("--headless=new")
         // CI Linux runners forbid the Chromium sandbox; this only loads our local test page.
@@ -279,7 +285,7 @@ async fn browser_upload_real_chromium_cdp_static_dynamic_and_security() {
         .arg(&page_url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(&browser_log).expect("browser log"))
         .spawn()
         .expect("failed to spawn headless Chromium");
     let _browser = BrowserGuard {
@@ -289,8 +295,9 @@ async fn browser_upload_real_chromium_cdp_static_dynamic_and_security() {
 
     assert!(
         wait_for_cdp_ready(cdp_port, "/upload-test").await,
-        "Headless Chromium ({}) did not load test page on CDP port {cdp_port}",
-        chrome_bin.display()
+        "Headless Chromium ({}) did not load test page on CDP port {cdp_port}. Browser stderr:\n{}",
+        chrome_bin.display(),
+        std::fs::read_to_string(&browser_log).unwrap_or_default()
     );
 
     // 2a. Static <input type="file"> upload via DOM.setFileInputFiles
