@@ -3,6 +3,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.63.6] - 2026-12-30 -- Hooks See What Is Being Written
+
+### Fixed
+
+**Plain** :
+- **Your project hooks now see the text an AI is about to write**, not just the file name. Checks that look for a secret, a banned word or a known mistake work with web AIs as they already do in Claude Code.
+
+**Technical** :
+- `rust/src/tools.rs`: `PreToolUse` input carries `content` for `write_file`, `write_files` and patch creations, and `old_string` / `new_string` for `edit_file` and `apply_patch`, plus an `edits` array when one call holds several edits.
+- `rust/src/hooks.rs`: sending the input now counts toward the hook timeout, so a hook that never reads a long text cannot hang the call.
+- `rust/tests/mcp_security_git.rs`: every write tool is refused by a hook that reads the text, and nothing lands on disk.
+
 ## [3.63.5] - 2026-12-28 -- macOS Binaries Are Back
 
 ### Fixed

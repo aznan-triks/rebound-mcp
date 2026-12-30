@@ -1713,6 +1713,38 @@ fn path_for_hook(p: &Path) -> String {
     display_path(p).replace('\\', "/")
 }
 
+/// What a guard receives before a file is written: Claude Code's field names, so one that reads the text works unchanged here.
+fn write_input_for_hook(abs: &Path, content: &str) -> Value {
+    json!({ "file_path": path_for_hook(abs), "content": content })
+}
+
+/// Same for edits. Several edits in one call: `edits` keeps them apart, `old_string` / `new_string` join them for guards that read only those.
+fn edit_input_for_hook(abs: &Path, edits: &[(String, String)]) -> Value {
+    let join = |side: fn(&(String, String)) -> &str| edits.iter().map(side).collect::<Vec<_>>().join("\n");
+    let mut input = json!({ "file_path": path_for_hook(abs), "old_string": join(|e| &e.0), "new_string": join(|e| &e.1) });
+    if edits.len() > 1 {
+        input["edits"] = edits.iter().map(|(old, new)| json!({ "old_string": old, "new_string": new })).collect();
+    }
+    input
+}
+
+/// `edit_file` arguments as (old, new) pairs; malformed ones are reported later, when the edit itself is read.
+fn edits_from_args(args: &Value) -> Vec<(String, String)> {
+    let text = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    match args.get("edits").and_then(|v| v.as_array()) {
+        Some(arr) => arr.iter().map(|e| (text(e, "old_text"), text(e, "new_text"))).collect(),
+        None => vec![(text(args, "old_text"), text(args, "new_text"))],
+    }
+}
+
+/// A patch as (old, new) pairs, one per hunk, context lines on both sides.
+fn edits_from_patch(fp: &crate::harness::FilePatch) -> Vec<(String, String)> {
+    let side = |h: &crate::harness::DiffHunk, skip: char| {
+        h.lines.iter().filter(|(sign, _)| *sign != skip).map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n")
+    };
+    fp.hunks.iter().map(|h| (side(h, '+'), side(h, '-'))).collect()
+}
+
 fn with_hook_note(text: String, note: String) -> String {
     if note.is_empty() {
         text
@@ -2038,7 +2070,7 @@ async fn execute_single_tool(
             let hook_note = run_pre_tool_hook(
                 &rules,
                 "Write",
-                json!({ "file_path": path_for_hook(&abs) }),
+                write_input_for_hook(&abs, content),
                 &root,
                 session_id,
             )
@@ -2094,11 +2126,11 @@ async fn execute_single_tool(
                 pairs.push((p.to_string(), abs, content.to_string()));
             }
             let mut notes = Vec::new();
-            for (_, abs, _) in &pairs {
+            for (_, abs, content) in &pairs {
                 let n = run_pre_tool_hook(
                     &rules,
                     "Write",
-                    json!({ "file_path": path_for_hook(abs) }),
+                    write_input_for_hook(abs, content),
                     &root,
                     session_id,
                 )
@@ -2148,7 +2180,7 @@ async fn execute_single_tool(
             let hook_note = run_pre_tool_hook(
                 &rules,
                 "Edit",
-                json!({ "file_path": path_for_hook(&abs) }),
+                edit_input_for_hook(&abs, &edits_from_args(args)),
                 &root,
                 session_id,
             )
@@ -2257,10 +2289,19 @@ async fn execute_single_tool(
                 assert_not_git_internal(&root, &abs, disable_shell)?;
                 let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
                 assert_write_allowed_with_overrides(ctx, &rules, &rel, &abs, target_rel)?;
+                let edits = edits_from_patch(fp);
+                let (tool, input) = if is_delete {
+                    ("Write", json!({ "file_path": path_for_hook(&abs) }))
+                } else if is_create {
+                    let content: Vec<&str> = edits.iter().map(|(_, new)| new.as_str()).collect();
+                    ("Write", write_input_for_hook(&abs, &content.join("\n")))
+                } else {
+                    ("Edit", edit_input_for_hook(&abs, &edits))
+                };
                 let h = run_pre_tool_hook(
                     &rules,
-                    if is_create || is_delete { "Write" } else { "Edit" },
-                    json!({ "file_path": path_for_hook(&abs) }),
+                    tool,
+                    input,
                     &root,
                     session_id,
                 )

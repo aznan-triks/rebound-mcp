@@ -65,7 +65,8 @@ fn write_pretool_hook_script(dir: &Path) -> String {
 $j = $raw | ConvertFrom-Json
 $fp = if ($j.tool_input -and $j.tool_input.file_path) { [string]$j.tool_input.file_path } else { "" }
 $cmd = if ($j.tool_input -and $j.tool_input.command) { [string]$j.tool_input.command } else { "" }
-if ($fp -like "*hook-deny.txt*" -or $cmd -like "*hook-denied-cmd*") {
+$neuf = @([string]$j.tool_input.content, [string]$j.tool_input.new_string) -join "`n"
+if ($fp -like "*hook-deny.txt*" -or $cmd -like "*hook-denied-cmd*" -or $neuf -like "*hook-denied-text*") {
   Write-Output '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"hook denied"}}'
 } elseif ($j.tool_name -eq "Read") {
   Write-Output '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"hook ctx"}}'
@@ -82,7 +83,7 @@ if ($fp -like "*hook-deny.txt*" -or $cmd -like "*hook-denied-cmd*") {
             &p,
             r#"#!/bin/sh
 INPUT=$(cat)
-if printf '%s' "$INPUT" | grep -Eq 'hook-deny\.txt|hook-denied-cmd'; then
+if printf '%s' "$INPUT" | grep -Eq 'hook-deny\.txt|hook-denied-cmd|"(content|new_string)":"[^"]*hook-denied-text'; then
   printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"hook denied"}}\n'
 elif printf '%s' "$INPUT" | grep -q '"tool_name":"Read"'; then
   printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"hook ctx"}}\n'
@@ -92,6 +93,43 @@ fi
         .expect("failed to write hook.sh");
         format!("sh \"{}\"", p.display())
     }
+}
+
+/// A guard that reads the text being written must see it from every write tool, under Claude Code's own field names.
+#[tokio::test]
+async fn pretool_hook_sees_the_text_of_every_write() {
+    let proj = TempDir::new("easymcp-hook-texte");
+    proj.write("a.txt", "one\ntwo\n");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "EASY_MCP_RULES".to_string(),
+        json!({ "preToolHook": write_pretool_hook_script(&proj.path) }).to_string(),
+    );
+    let root = proj.path.clone();
+    let srv = TestServer::start_with("hook-texte", proj, ServerOptions { extra_env: env, ..Default::default() }).await;
+
+    let patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+hook-denied-text\n";
+    let creation = "--- /dev/null\n+++ b/neuf.txt\n@@ -0,0 +1 @@\n+hook-denied-text\n";
+    for (tool, args) in [
+        ("write_file", json!({ "path": "neuf.txt", "content": "x hook-denied-text\n" })),
+        ("write_files", json!({ "files": [{ "path": "ok.txt", "content": "x" }, { "path": "neuf.txt", "content": "hook-denied-text" }] })),
+        ("edit_file", json!({ "path": "a.txt", "old_text": "two", "new_text": "hook-denied-text" })),
+        ("edit_file", json!({ "path": "a.txt", "edits": [{ "old_text": "one", "new_text": "1" }, { "old_text": "two", "new_text": "hook-denied-text" }] })),
+        ("apply_patch", json!({ "patch": patch })),
+        ("apply_patch", json!({ "patch": creation })),
+    ] {
+        let out = srv.call_tool(tool, args.clone(), None).await;
+        assert!(out.contains("hook denied"), "{tool} {args}: {out}");
+    }
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one\ntwo\n");
+    assert!(!root.join("neuf.txt").exists() && !root.join("ok.txt").exists());
+
+    // Taking the text out is not writing it, and a long text reaches the guard whole.
+    let long = format!("{}\nhook-denied-text\n", "ligne\n".repeat(60_000));
+    assert!(srv.call_tool("write_file", json!({ "path": "neuf.txt", "content": long }), None).await.contains("hook denied"));
+    fs::write(root.join("a.txt"), "hook-denied-text\n").unwrap();
+    let out = srv.call_tool("edit_file", json!({ "path": "a.txt", "old_text": "hook-denied-text", "new_text": "clean" }), None).await;
+    assert!(out.contains("Edited a.txt"), "{out}");
 }
 
 #[tokio::test]

@@ -630,13 +630,17 @@ async fn run_single_pre_hook(
     if let Some(tp) = transcript_path {
         payload["transcript_path"] = Value::String(path_for_hook(tp));
     }
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload.to_string().as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
+    // The text of a write can outgrow the pipe: a guard that never reads it must hit the timeout, not hang the call.
+    let answer = async {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.to_string().as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        child.wait_with_output().await
+    };
 
     let timeout = Duration::from_secs(hook.timeout_secs.clamp(1, 30));
-    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    let out = match tokio::time::timeout(timeout, answer).await {
         Ok(res) => res?,
         Err(_) => bail!("preToolHook timed out after {} s", timeout.as_secs()),
     };
