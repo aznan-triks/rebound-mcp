@@ -268,6 +268,8 @@ async fn browser_upload_real_chromium_cdp_static_dynamic_and_security() {
 
     let child = Command::new(&chrome_bin)
         .arg("--headless=new")
+        // CI Linux runners forbid the Chromium sandbox; this only loads our local test page.
+        .args(cfg!(target_os = "linux").then_some("--no-sandbox"))
         .arg("--disable-gpu")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")

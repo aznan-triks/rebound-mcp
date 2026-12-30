@@ -26,7 +26,7 @@ A. Standard MCP connector (Claude.ai, Grok, ChatGPT, Gemini Web, Le Chat, Cursor
    1. In the "Projects" tab, start your folder and wait for the green tunnel pill:
       - Cloudflare: zero account (new URL on each restart).
       - Tailscale Funnel: free account, permanent URL per project (first DNS setup: up to 10 min).
-      - Local (127.0.0.1): for Claude Desktop, Cursor, or VS Code.
+      - Local (127.0.0.1): for Claude Code, Cursor, or VS Code.
    2. Click "Copy MCP link" (verified live) or "Integrate" for ready-made JSON snippets.
    3. Paste the URL into your AI connector with Authentication = None.
    Gemini Web note: eligible personal account (18+, English at myaccount.google.com/language,
