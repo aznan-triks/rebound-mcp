@@ -26,7 +26,7 @@ A. Connecteur MCP classique (Claude.ai, Grok, ChatGPT, Gemini Web, Le Chat, Curs
    1. Dans l'onglet « Projets », démarre ton dossier et attends le voyant tunnel vert :
       - Cloudflare : zéro compte (lien renouvelé à chaque lancement).
       - Tailscale Funnel : compte gratuit, lien fixe permanent par projet (1re propagation : jusqu'à 10 min).
-      - Local (127.0.0.1) : pour Claude Code, Cursor ou VS Code.
+      - Local (127.0.0.1) : pour Claude Desktop, Cursor ou VS Code.
    2. Clique « Copier le lien MCP » (le lien est vérifié actif) ou « Intégrer » pour les JSON prêts.
    3. Colle le lien dans ton IA avec Authentification = Aucune.
    Note Gemini Web : compte personnel 18+, langue anglaise (myaccount.google.com/language) et

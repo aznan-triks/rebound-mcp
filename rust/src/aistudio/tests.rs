@@ -2865,3 +2865,95 @@ fn auto_link_devtools_active_port_requires_opt_in_and_respects_manual_unlink_bac
         "HTTP manual unlink backoff must stay <= 60s (got {brave_rem}s)"
     );
 }
+
+#[tokio::test]
+async fn strict_extension_targeting_and_http_cdp_browser_label_preservation() {
+    // 1. resolve_http_cdp_browser_label never lets Chromium's generic "Chrome" /json/version
+    //    overwrite the actual Brave/Edge/Vivaldi process or specific hint label.
+    assert_eq!(
+        resolve_http_cdp_browser_label("Chromium", Some("Brave"), Some("Chrome")),
+        "Brave"
+    );
+    assert_eq!(
+        resolve_http_cdp_browser_label("Brave", None, Some("Chrome")),
+        "Brave"
+    );
+    assert_eq!(
+        resolve_http_cdp_browser_label("Chromium", None, Some("Chrome")),
+        "Chrome"
+    );
+
+    // 2. has_live_extension_stream and send_extension_command / enqueue_extension_command MUST
+    //    fail closed when an explicit browser family or clientId is requested and only another
+    //    browser's extension is connected.
+    let mgr = AiStudioManager::default();
+    let (_sid, _rx_chrome) = mgr.register_extension_stream("ext-chrome-only", "Chrome", "3.63.7");
+    assert!(mgr.has_live_extension_stream(Some("chrome")));
+    assert!(mgr.has_live_extension_stream(Some("auto")));
+    assert!(mgr.has_live_extension_stream(None));
+    assert!(
+        !mgr.has_live_extension_stream(Some("brave")),
+        "explicit Brave stream check must NOT match Chrome extension"
+    );
+    assert!(
+        !mgr.has_live_extension_stream(Some("ext-missing-id")),
+        "explicit missing clientId must NOT match Chrome extension"
+    );
+    assert!(
+        !mgr.enqueue_extension_command(Some("brave"), json!({ "type": "OPEN_TAB" })),
+        "enqueue_extension_command(Some('brave')) must refuse Chrome fallback"
+    );
+    let err = mgr
+        .send_extension_command(
+            Some("brave"),
+            json!({ "type": "EXT_LIST_TABS" }),
+            Duration::from_millis(600),
+        )
+        .await
+        .expect_err("send_extension_command(Some('brave')) must fail closed");
+    assert!(err.to_string().contains("No connected"));
+
+    // 3. open_surface_tab must honor selected_browser="brave" via its live CDP slot even when
+    //    Chrome has an active extension stream.
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<CdpControlCmd>();
+    {
+        mgr.status.lock().unwrap().selected_browser = "brave".to_string();
+        let mut conns = mgr.connections.lock().unwrap();
+        conns.insert(
+            "pid:7777".to_string(),
+            BrowserConnSlot {
+                key: "pid:7777".to_string(),
+                family: "brave".to_string(),
+                source: "http:50498".to_string(),
+                cdp_port: 50498,
+                pid: Some(7777),
+                stop: Arc::new(StopSignal::default()),
+                done: Arc::new(Notify::new()),
+                status: Arc::new(Mutex::new(AiStudioStatus {
+                    running: true,
+                    connected: true,
+                    phase: "connected".to_string(),
+                    browser: "Brave".to_string(),
+                    cdp_port: 50498,
+                    ..Default::default()
+                })),
+                ctrl_tx: Arc::new(Mutex::new(Some(ctrl_tx))),
+            },
+        );
+    }
+
+    let responder = tokio::spawn(async move {
+        if let Some(CdpControlCmd::OpenTab(req)) = ctrl_rx.recv().await {
+            if let Some(reply) = req.reply {
+                let _ = reply.send(Ok(json!({ "ok": true, "transport": "cdp", "browser": "Brave" })));
+            }
+        }
+    });
+    let opened = mgr
+        .open_surface_tab("gemini", None)
+        .await
+        .expect("open_surface_tab must route to Brave CDP slot");
+    responder.await.unwrap();
+    assert_eq!(opened["transport"], json!("cdp"));
+    assert_eq!(opened["browser"], json!("Brave"));
+}

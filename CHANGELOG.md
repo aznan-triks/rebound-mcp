@@ -3,6 +3,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.63.7] - 2026-12-30 -- Accurate Browser Targeting for Multi-Browser Sessions
+
+### Fixed
+
+**Plain** :
+- **Spawning parallel AI sessions no longer opens in the wrong browser** when Chrome, Brave, Edge, or another browser are open side by side. Asking your active chat to invoke a different AI service (e.g. Claude or DeepSeek from Gemini) stays in your current browser and profile instead of silently falling back to Chrome.
+- **Browsers using Direct CDP are no longer hidden** when another browser has the Rebound extension connected: tab discovery (`detect_surface`, `list`, `browser_upload`) now sees both together and picks the browser you are actually working in.
+- **Brave, Edge, and Vivaldi keep their real browser name** instead of being mislabeled as Chrome over HTTP CDP or inside the MV3 extension service worker.
+
+**Technical** :
+- `rust/src/web_agent_sessions.rs`: added `resolve_spawn_parent_index()` so `spawn` no longer filters the parent tab by the child's target `surface` and fails closed on missing `parent_target_id` or multi-browser ambiguity instead of falling back to `browsers[0]` / `matched_clients[0]`; added hybrid Extension + CDP discovery and deduplication (`collect_extension_tabs_snapshot()`, `merge_extension_and_cdp_tabs()`); fixed `check_spawn_parent_ambiguity()` to track per-browser identity via `tab_browser_identity_key()` across both `ext:<clientId>` and `cdp:<port>`; weighted `mcp_connector` (`classify_mcp_connector_for_project()`) and `foreground_browser` in `score_parent_tab_candidate()`.
+- `rust/src/aistudio.rs`, `rust/src/aistudio/discovery.rs`, `rust/src/platform.rs`, `rust/src/tools.rs`, `rust/src/browser_upload.rs`, `extensions/aistudio-bridge/background.js`: made `has_live_extension_stream()` and `pick_extension_client_key()` fail closed on explicit non-`"auto"` targets; honored `selected_browser` strictly across extension and CDP (`pick_active_ctrl_tx_strict()`) in `open_surface_tab()`; preserved real process/hint browser labels in `resolve_http_cdp_browser_label()` / `probe_http_cdp_port()`; added Windows `foreground_browser_info()`; merged CDP tabs into `browser_upload` extension `list_tabs`; checked `navigator.userAgentData.brands` in `detectExtensionBrowserName()`.
+- `rust/src/web_agent_sessions.rs`, `rust/src/aistudio/tests.rs`: added unit regression tests `browser_targeting_fixes_cross_surface_spawn_extension_ambiguity_connector_scoring_and_hybrid_merge` and `strict_extension_targeting_and_http_cdp_browser_label_preservation`.
+
 ## [3.63.6] - 2026-12-30 -- Hooks See What Is Being Written
 
 ### Fixed

@@ -1125,6 +1125,13 @@ function detectExtensionBrowserName() {
   try {
     if (typeof navigator !== 'undefined') {
       if (navigator.brave && typeof navigator.brave.isBrave === 'function') return 'Brave';
+      const brands = navigator.userAgentData && Array.isArray(navigator.userAgentData.brands)
+        ? navigator.userAgentData.brands.map(b => String((b && b.brand) || '')).join(' ')
+        : '';
+      if (/\bBrave\b/i.test(brands)) return 'Brave';
+      if (/\bMicrosoft Edge\b|\bEdge\b/i.test(brands)) return 'Edge';
+      if (/\bVivaldi\b/i.test(brands)) return 'Vivaldi';
+      if (/\bOpera\b/i.test(brands)) return 'Opera';
       const ua = String(navigator.userAgent || '');
       if (/\bLibreWolf\//i.test(ua)) return 'LibreWolf';
       if (/\bWaterfox\//i.test(ua)) return 'Waterfox';

@@ -241,6 +241,37 @@ pub(super) async fn probe_http_ws_path(client: &reqwest::Client, port: u16) -> O
     Some(parsed.path().to_string())
 }
 
+/// Resolves the canonical browser label for an HTTP CDP endpoint without letting
+/// Chromium's generic `/json/version` `"Browser": "Chrome/..."` string overwrite
+/// the actual browser process (`Brave`, `Edge`, `Vivaldi`, etc.) or specific hint label.
+pub fn resolve_http_cdp_browser_label(
+    hint_label: &str,
+    proc_label: Option<&str>,
+    json_browser: Option<&str>,
+) -> String {
+    if let Some(pl) = proc_label.map(str::trim).filter(|s| !s.is_empty()) {
+        return pl.to_string();
+    }
+    let hint_trim = hint_label.trim();
+    let hint_fam = normalize_browser_family(hint_trim);
+    let hint_is_specific = !hint_trim.is_empty()
+        && !matches!(
+            hint_fam.as_str(),
+            "" | "auto" | "chromium" | "custom" | "explicit cdp" | "ai studio window"
+        );
+    if hint_is_specific {
+        return hint_trim.to_string();
+    }
+    if let Some(jb) = json_browser.map(str::trim).filter(|s| !s.is_empty()) {
+        return jb.to_string();
+    }
+    if !hint_trim.is_empty() {
+        hint_trim.to_string()
+    } else {
+        "Chromium".to_string()
+    }
+}
+
 pub async fn probe_http_cdp_port(client: &reqwest::Client, port: u16, label: &str) -> Option<CdpEndpoint> {
     let url = loopback_url(port, "/json/version");
     let resp = client
@@ -270,18 +301,23 @@ pub async fn probe_http_cdp_port(client: &reqwest::Client, port: u16, label: &st
             }
         }
     }
-    let browser = val
+    let resolved_port = parsed.port().unwrap_or(port);
+    let pid = listening_pid(resolved_port);
+    let proc_label = pid
+        .and_then(crate::platform::process_name_for_pid)
+        .and_then(|pn| crate::platform::chromium_browser_label_from_proc_name(&pn));
+    let json_browser = val
         .get("Browser")
         .and_then(|v| v.as_str())
-        .map(|s| s.split('/').next().unwrap_or(label).to_string())
-        .unwrap_or_else(|| label.to_string());
-    let resolved_port = parsed.port().unwrap_or(port);
+        .map(|s| s.split('/').next().unwrap_or(label).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let browser = resolve_http_cdp_browser_label(label, proc_label, json_browser.as_deref());
     Some(CdpEndpoint {
         browser,
         port: resolved_port,
         ws_path: parsed.path().to_string(),
         source: format!("http:{port}"),
-        pid: listening_pid(resolved_port),
+        pid,
         profiles: Vec::new(),
         window_titles: Vec::new(),
     })

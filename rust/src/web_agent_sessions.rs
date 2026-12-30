@@ -220,6 +220,7 @@ pub struct WebSessionContext {
     pub project_name: String,
     pub project_slug: String,
     pub client_name: String,
+    pub foreground_browser: String,
     pub project_root: PathBuf,
     pub rules: RulesConfig,
     pub skip_jail: bool,
@@ -1005,6 +1006,143 @@ pub fn verify_write_target_allowed(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectorProjectMatch {
+    None,
+    CurrentProject,
+    OtherProject,
+}
+
+/// Classifies an extracted Gemini MCP connector chip (e.g. `"Rebound Mcp/easy-mcp"` vs
+/// `"Rebound Mcp/jeux-mobiles"`) against the current project slug/name.
+pub fn classify_mcp_connector_for_project(
+    mcp_connector: &str,
+    project_slug: &str,
+    project_name: &str,
+) -> ConnectorProjectMatch {
+    let raw = mcp_connector.trim().trim_start_matches('@').trim();
+    if raw.is_empty() {
+        return ConnectorProjectMatch::None;
+    }
+    let slug_part = raw
+        .rsplit_once('/')
+        .map(|(_, rhs)| rhs.trim())
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    if slug_part.is_empty() {
+        return ConnectorProjectMatch::None;
+    }
+    let mut expected: HashSet<String> = HashSet::new();
+    for cand in [project_slug, project_name] {
+        let low = cand.trim().to_ascii_lowercase();
+        if !low.is_empty() {
+            expected.insert(low.clone());
+            if low == "rebound-mcp" {
+                expected.insert("easy-mcp".to_string());
+            } else if low == "easy-mcp" {
+                expected.insert("rebound-mcp".to_string());
+            }
+        }
+    }
+    if expected.is_empty() {
+        return ConnectorProjectMatch::None;
+    }
+    if expected.contains(&slug_part) {
+        ConnectorProjectMatch::CurrentProject
+    } else {
+        ConnectorProjectMatch::OtherProject
+    }
+}
+
+/// Returns a stable per-browser identity key across both Extension (`ext:<clientId>`) and CDP
+/// (`cdp:<port>`) tabs so cross-browser disambiguation never collapses extension tabs on `cdp_port=0`.
+pub fn tab_browser_identity_key(tab: &CdpTab) -> String {
+    if let Some(cid) = ext_client_id_from_target(&tab.target_id) {
+        return format!("ext:{cid}");
+    }
+    if tab.cdp_port > 0 {
+        return format!("cdp:{}", tab.cdp_port);
+    }
+    let fam = normalize_browser_family(&tab.browser);
+    format!(
+        "br:{}",
+        if fam.is_empty() || fam == "auto" {
+            "unknown"
+        } else {
+            fam.as_str()
+        }
+    )
+}
+
+fn normalize_url_for_dedup(raw: &str) -> String {
+    let trimmed = raw.trim().split('#').next().unwrap_or("").trim();
+    trimmed.trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn is_generic_surface_landing_url(norm_url: &str) -> bool {
+    norm_url.ends_with("/app")
+        || norm_url.ends_with("/new")
+        || norm_url.ends_with("/prompts/new_chat")
+        || norm_url == format!("{HTTPS_SCHEME}://{CHATGPT_HOST}")
+        || norm_url == format!("{HTTPS_SCHEME}://{DEEPSEEK_HOST}")
+        || norm_url == format!("{HTTPS_SCHEME}://{QWEN_HOST}")
+}
+
+/// Merges live browser-extension tabs with CDP-discovered tabs so an extension loaded in one
+/// browser or Chrome profile never hides open tabs in another browser (e.g. Brave) or another
+/// Chrome profile. When both transports see the exact same tab, the extension copy wins.
+pub fn merge_extension_and_cdp_tabs(ext_tabs: Vec<CdpTab>, cdp_tabs: Vec<CdpTab>) -> Vec<CdpTab> {
+    let mut consumed_ext = vec![false; ext_tabs.len()];
+    let mut merged = ext_tabs;
+    for cdp_tab in cdp_tabs {
+        let c_fam = normalize_browser_family(&cdp_tab.browser);
+        let c_url = normalize_url_for_dedup(&cdp_tab.url);
+        let c_title = cdp_tab.title.trim().to_ascii_lowercase();
+        let generic = is_generic_surface_landing_url(&c_url);
+
+        let dup_idx = merged
+            .iter()
+            .take(consumed_ext.len())
+            .enumerate()
+            .position(|(i, ext_tab)| {
+                if consumed_ext[i] {
+                    return false;
+                }
+                let e_fam = normalize_browser_family(&ext_tab.browser);
+                if e_fam != c_fam {
+                    return false;
+                }
+                let e_url = normalize_url_for_dedup(&ext_tab.url);
+                if e_url != c_url {
+                    return false;
+                }
+                if generic {
+                    let e_title = ext_tab.title.trim().to_ascii_lowercase();
+                    e_title == c_title
+                } else {
+                    true
+                }
+            });
+
+        if let Some(i) = dup_idx {
+            consumed_ext[i] = true;
+            // Enrich extension copy with CDP account/connector info if extension probe missed it.
+            if merged[i].account_label.is_empty() && !cdp_tab.account_label.is_empty() {
+                merged[i].account_label = cdp_tab.account_label;
+            }
+            if merged[i].mcp_connector.is_empty() && !cdp_tab.mcp_connector.is_empty() {
+                merged[i].mcp_connector = cdp_tab.mcp_connector;
+            }
+            if !merged[i].mentions_project && cdp_tab.mentions_project {
+                merged[i].mentions_project = true;
+            }
+            continue;
+        }
+        merged.push(cdp_tab);
+    }
+    merged
+}
+
 /// Refuses guessing a parent tab for `spawn` when multiple browsers or profiles have open AI tabs
 /// and no explicit `parent_target_id` / `browser_context_id` was provided.
 /// Cross-browser auto-selection requires a unique `mentions_project` winner with a clear score margin.
@@ -1031,10 +1169,11 @@ pub fn check_spawn_parent_ambiguity(
     if scored_ai.len() <= 1 {
         return Ok(());
     }
-    let distinct_browsers: HashSet<u16> = scored_ai.iter().map(|t| t.cdp_port).collect();
-    let distinct_profiles: HashSet<(u16, &str)> = scored_ai
+    let distinct_browsers: HashSet<String> =
+        scored_ai.iter().map(|t| tab_browser_identity_key(t)).collect();
+    let distinct_profiles: HashSet<(String, &str)> = scored_ai
         .iter()
-        .map(|t| (t.cdp_port, t.browser_context_id.as_str()))
+        .map(|t| (tab_browser_identity_key(t), t.browser_context_id.as_str()))
         .collect();
 
     let format_candidates = |list: &[&CdpTab]| -> String {
@@ -1042,13 +1181,14 @@ pub fn check_spawn_parent_ambiguity(
             .take(10)
             .map(|t| {
                 format!(
-                    "  - \"{}\" ({}) [browser={}, cdp_port={}, browser_context_id={}, account=\"{}\", mentions_project={}, score={}, target_id={}]",
+                    "  - \"{}\" ({}) [browser={}, cdp_port={}, browser_context_id={}, account=\"{}\", connector=\"{}\", mentions_project={}, score={}, target_id={}]",
                     t.title,
                     t.url,
                     t.browser,
                     t.cdp_port,
                     t.browser_context_id,
                     t.account_label,
+                    t.mcp_connector,
                     t.mentions_project,
                     t.match_score,
                     t.target_id
@@ -1085,6 +1225,65 @@ pub fn check_spawn_parent_ambiguity(
         );
     }
     Ok(())
+}
+
+/// Resolves the parent tab index for `action='spawn'` without ever filtering the parent by the
+/// child's requested `surface`, and failing closed on missing explicit `parent_target_id` or
+/// multi-browser ambiguity instead of silently falling back to browser 0.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_spawn_parent_index(
+    flat_tabs: &[CdpTab],
+    spawned_ids: &HashSet<String>,
+    explicit_parent: Option<&str>,
+    browser_filter: Option<&str>,
+    browser_context_id: Option<&str>,
+    url_contains: Option<&str>,
+    title: Option<&str>,
+    browser_count: usize,
+) -> Result<Option<usize>> {
+    if let Some(pid) = explicit_parent.map(str::trim).filter(|s| !s.is_empty()) {
+        let idx = select_tab_index_with_policy(
+            flat_tabs,
+            Some(pid),
+            browser_filter,
+            browser_context_id,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )?;
+        return Ok(Some(idx));
+    }
+
+    check_spawn_parent_ambiguity(
+        flat_tabs,
+        spawned_ids,
+        None,
+        browser_filter,
+        browser_context_id,
+    )?;
+
+    let parent_idx = select_tab_index_with_policy(
+        flat_tabs,
+        None,
+        browser_filter,
+        browser_context_id,
+        url_contains,
+        title,
+        None,
+        Some(spawned_ids),
+        false,
+    )
+    .ok();
+
+    if parent_idx.is_none() && browser_count > 1 && browser_filter.is_none() {
+        bail!(
+            "Refused to guess which browser to open the child chat in ({browser_count} browsers are open and no parent AI tab matched). Call web_agent_sessions(action='detect_surface') first and pass parent_target_id or browser='<name>'."
+        );
+    }
+
+    Ok(parent_idx)
 }
 
 fn token_overlap_score(haystack: &str, needle: &str) -> i32 {
@@ -1131,6 +1330,19 @@ pub fn score_parent_tab_candidate(
     }
     if tab.mentions_project {
         score += 70;
+    }
+    match classify_mcp_connector_for_project(
+        &tab.mcp_connector,
+        &ctx.project_slug,
+        &ctx.project_name,
+    ) {
+        ConnectorProjectMatch::CurrentProject => score += 85,
+        ConnectorProjectMatch::OtherProject => score -= 65,
+        ConnectorProjectMatch::None => {}
+    }
+    let fg_fam = normalize_browser_family(&ctx.foreground_browser);
+    if !fg_fam.is_empty() && fg_fam != "auto" && normalize_browser_family(&tab.browser) == fg_fam {
+        score += 15;
     }
     if tab.streaming == Some(true) {
         score += 35;
@@ -3295,6 +3507,14 @@ async fn probe_web_tabs(
                             .unwrap_or(false);
                         if let Some(mc) = val.get("mcpConnector").and_then(|v| v.as_str()) {
                             tab.mcp_connector = mc.trim().to_string();
+                            if classify_mcp_connector_for_project(
+                                &tab.mcp_connector,
+                                &ctx.project_slug,
+                                &ctx.project_name,
+                            ) == ConnectorProjectMatch::CurrentProject
+                            {
+                                tab.mentions_project = true;
+                            }
                         }
                     }
                 }
@@ -3485,6 +3705,14 @@ async fn try_execute_web_agent_sessions_via_extension(
                     .unwrap_or(false);
                 if let Some(mc) = info.get("mcpConnector").and_then(|v| v.as_str()) {
                     tab.mcp_connector = mc.trim().to_string();
+                    if classify_mcp_connector_for_project(
+                        &tab.mcp_connector,
+                        &ctx.project_slug,
+                        &ctx.project_name,
+                    ) == ConnectorProjectMatch::CurrentProject
+                    {
+                        tab.mentions_project = true;
+                    }
                 }
             }
         }
@@ -3613,24 +3841,15 @@ async fn try_execute_web_agent_sessions_via_extension(
                 let depth = args.get("parent_depth").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
                 registry().lock().unwrap().can_spawn(depth)?;
                 let explicit_parent = parent_target_id.or(target_id);
-                let parent_idx = select_tab_index_with_policy(
-                    &flat_tabs,
-                    explicit_parent,
-                    browser_filter,
-                    browser_context_id,
-                    url_contains,
-                    title,
-                    surface_arg,
-                    if explicit_parent.is_some() { None } else { Some(&spawned_ids) },
-                    false,
-                )
-                .ok();
-                check_spawn_parent_ambiguity(
+                let parent_idx = resolve_spawn_parent_index(
                     &flat_tabs,
                     &spawned_ids,
                     explicit_parent,
                     browser_filter,
                     browser_context_id,
+                    url_contains,
+                    title,
+                    matched_clients.len(),
                 )?;
                 let (cid, browser_name, parent_tab_opt) = match parent_idx {
                     Some(i) => (tab_client[i].clone(), flat_tabs[i].browser.clone(), Some(flat_tabs[i].clone())),
@@ -4294,6 +4513,136 @@ async fn try_execute_web_agent_sessions_via_extension(
     Some(result)
 }
 
+async fn collect_extension_tabs_snapshot(
+    ctx: &WebSessionContext,
+    browser_filter: Option<&str>,
+    need_dom_probe: bool,
+    step_timeout: Duration,
+) -> Option<(Vec<CdpTab>, Vec<String>, Vec<Value>)> {
+    let live_clients = probe_ui_ext_clients().await?;
+    let mut matched_clients: Vec<(String, String)> = Vec::new();
+    for c in &live_clients {
+        let cid = c.get("clientId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let browser = c.get("browser").and_then(|v| v.as_str()).unwrap_or("Chrome").to_string();
+        if cid.is_empty() {
+            continue;
+        }
+        if let Some(bf) = browser_filter {
+            if !browser_matches_filter(&browser, bf) {
+                continue;
+            }
+        }
+        matched_clients.push((cid, browser));
+    }
+    if matched_clients.is_empty() {
+        return None;
+    }
+
+    let mut flat_tabs: Vec<CdpTab> = Vec::new();
+    let mut tab_client: Vec<String> = Vec::new();
+    let mut scanned: Vec<Value> = Vec::new();
+    for (cid, browser) in &matched_clients {
+        let list_res = match send_ui_ext_command(
+            Some(cid),
+            json!({ "type": "EXT_LIST_TABS", "supportedOnly": true }),
+            step_timeout,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let tabs_arr = list_res
+            .get("tabs")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        scanned.push(json!({
+            "browser": browser,
+            "clientId": cid,
+            "transport": "extension",
+            "pageCount": tabs_arr.len(),
+        }));
+        for t in tabs_arr {
+            let tid = t.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if tid.is_empty() || url.is_empty() {
+                continue;
+            }
+            flat_tabs.push(CdpTab {
+                target_id: tid,
+                browser_context_id: t
+                    .get("browserContextId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                title: t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                url: url.clone(),
+                surface: detect_surface_kind(&url),
+                cdp_port: 0,
+                browser: t
+                    .get("browser")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(browser.as_str())
+                    .to_string(),
+                account_label: String::new(),
+                streaming: None,
+                visible: None,
+                has_focus: t.get("active").and_then(|v| v.as_bool()),
+                mentions_project: false,
+                mcp_connector: String::new(),
+                match_score: 0,
+            });
+            tab_client.push(cid.clone());
+        }
+    }
+    if scanned.is_empty() {
+        return None;
+    }
+
+    let mut needles = Vec::new();
+    if !ctx.project_slug.is_empty() {
+        needles.push(ctx.project_slug.clone());
+    }
+    if !ctx.project_name.is_empty() && ctx.project_name != ctx.project_slug {
+        needles.push(ctx.project_name.clone());
+    }
+    if need_dom_probe {
+        for (i, tab) in flat_tabs.iter_mut().take(16).enumerate() {
+            if let Ok(info) = send_ui_ext_command(
+                Some(&tab_client[i]),
+                json!({ "type": "EXT_PROBE_TAB", "targetId": tab.target_id, "needles": needles }),
+                step_timeout.min(Duration::from_millis(1800)),
+            )
+            .await
+            {
+                if let Some(lbl) = info.get("accountLabel").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    tab.account_label = lbl.to_string();
+                }
+                tab.streaming = info.get("streaming").and_then(|v| v.as_bool());
+                tab.visible = info.get("visible").and_then(|v| v.as_bool());
+                tab.has_focus = info.get("hasFocus").and_then(|v| v.as_bool());
+                tab.mentions_project = info
+                    .get("mentionsProject")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Some(mc) = info.get("mcpConnector").and_then(|v| v.as_str()) {
+                    tab.mcp_connector = mc.trim().to_string();
+                    if classify_mcp_connector_for_project(
+                        &tab.mcp_connector,
+                        &ctx.project_slug,
+                        &ctx.project_name,
+                    ) == ConnectorProjectMatch::CurrentProject
+                    {
+                        tab.mentions_project = true;
+                    }
+                }
+            }
+        }
+    }
+    Some((flat_tabs, tab_client, scanned))
+}
+
 pub async fn execute_web_agent_sessions(
     args: &Value,
     ctx: &WebSessionContext,
@@ -4369,29 +4718,55 @@ pub async fn execute_web_agent_sessions(
     let auto_cfg = parse_auto_continue_config(args, action == "spawn", has_prompt_arg)?;
     let step_timeout = budget.min(Duration::from_secs(8)).max(Duration::from_secs(2));
 
-    // Extension-first real-time transport (zero DevToolsActivePort, zero approval modal).
-    if let Some(ext_res) = try_execute_web_agent_sessions_via_extension(
-        args,
-        ctx,
-        &action,
-        cdp_port,
-        target_id,
-        parent_target_id,
-        browser_filter,
-        browser_context_id,
-        url_contains,
-        title,
-        surface_arg,
-        model_arg,
-        effort_explicit,
-        &effort_arg,
-        require_max_effort,
-        &auto_cfg,
-        budget,
-    )
-    .await
-    {
-        return ext_res;
+    let explicit_ext_tid = target_id.is_some_and(|t| t.starts_with("ext:"))
+        || parent_target_id.is_some_and(|t| t.starts_with("ext:"));
+    let explicit_cdp_tid = target_id.is_some_and(|t| !t.starts_with("ext:"))
+        || parent_target_id.is_some_and(|t| !t.starts_with("ext:"));
+    let mut resolved_cdp_parent_tid: Option<String> = None;
+
+    // Fast-path extension-only execution when targeting an explicit `ext:` tab or single-tab actions.
+    // For discovery (`detect_surface`/`list`) and unpinned `spawn`, we combine live Extension AND CDP
+    // browsers so an extension in one browser (e.g. Chrome) never hides an active CDP browser (e.g. Brave).
+    let needs_hybrid_scan = cdp_port.is_none()
+        && !explicit_ext_tid
+        && !explicit_cdp_tid
+        && matches!(action.as_str(), "detect_surface" | "list" | "spawn");
+
+    if !needs_hybrid_scan {
+        if let Some(ext_res) = try_execute_web_agent_sessions_via_extension(
+            args,
+            ctx,
+            &action,
+            cdp_port,
+            target_id,
+            parent_target_id,
+            browser_filter,
+            browser_context_id,
+            url_contains,
+            title,
+            surface_arg,
+            model_arg,
+            effort_explicit,
+            &effort_arg,
+            require_max_effort,
+            &auto_cfg,
+            budget,
+        )
+        .await
+        {
+            return ext_res;
+        }
+    }
+
+    let mut ext_snapshot: Option<(Vec<CdpTab>, Vec<String>, Vec<Value>)> = None;
+    if needs_hybrid_scan {
+        ext_snapshot = collect_extension_tabs_snapshot(
+            ctx,
+            browser_filter,
+            true,
+            step_timeout.min(Duration::from_secs(5)),
+        )
+        .await;
     }
 
     let tracked_cdp_port = if cdp_port.is_none()
@@ -4410,7 +4785,17 @@ pub async fn execute_web_agent_sessions(
     } else {
         None
     };
-    let mut endpoints = resolve_cdp_endpoints(cdp_port.or(tracked_cdp_port)).await?;
+    let cdp_endpoints_res = resolve_cdp_endpoints(cdp_port.or(tracked_cdp_port)).await;
+    let mut endpoints = match cdp_endpoints_res {
+        Ok(eps) => eps,
+        Err(e) => {
+            if ext_snapshot.is_some() {
+                Vec::new()
+            } else {
+                return Err(e);
+            }
+        }
+    };
     if let Some(bf) = browser_filter
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
@@ -4420,7 +4805,7 @@ pub async fn execute_web_agent_sessions(
             .filter(|ep| browser_matches_filter(&ep.browser, bf))
             .cloned()
             .collect();
-        if filtered.is_empty() {
+        if filtered.is_empty() && ext_snapshot.is_none() {
             let avail: Vec<String> = endpoints
                 .iter()
                 .map(|ep| format!("{} (port {})", ep.browser, ep.port))
@@ -4432,13 +4817,71 @@ pub async fn execute_web_agent_sessions(
         }
         endpoints = filtered;
     }
-    let mut browsers = connect_all_endpoints(&endpoints, step_timeout).await?;
 
-    let all_open_ids: HashSet<String> = browsers
+    let mut browsers = if endpoints.is_empty() {
+        Vec::new()
+    } else {
+        match connect_all_endpoints(&endpoints, step_timeout).await {
+            Ok(b) => b,
+            Err(e) => {
+                if ext_snapshot.is_some() {
+                    Vec::new()
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    };
+
+    if browsers.is_empty() {
+        if ext_snapshot.is_some() {
+            if let Some(ext_res) = try_execute_web_agent_sessions_via_extension(
+                args,
+                ctx,
+                &action,
+                cdp_port,
+                target_id,
+                parent_target_id,
+                browser_filter,
+                browser_context_id,
+                url_contains,
+                title,
+                surface_arg,
+                model_arg,
+                effort_explicit,
+                &effort_arg,
+                require_max_effort,
+                &auto_cfg,
+                budget,
+            )
+            .await
+            {
+                return ext_res;
+            }
+        }
+        bail!("Failed to connect to any Chromium browser (extension or CDP).");
+    }
+
+    // Prune closed spawned children against BOTH extension and CDP open tabs so neither transport
+    // accidentally evicts live children owned by the other.
+    let mut all_open_ids: HashSet<String> = browsers
         .iter()
         .flat_map(|b| b.tabs.iter().map(|t| t.target_id.clone()))
         .collect();
-    registry().lock().unwrap().prune_closed(&all_open_ids);
+    if let Some((ref etabs, _, _)) = ext_snapshot {
+        for t in etabs {
+            all_open_ids.insert(t.target_id.clone());
+        }
+    } else {
+        for c in registry().lock().unwrap().list() {
+            if c.target_id.starts_with("ext:") {
+                all_open_ids.insert(c.target_id);
+            }
+        }
+    }
+    if browser_filter.is_none() && cdp_port.is_none() && tracked_cdp_port.is_none() {
+        registry().lock().unwrap().prune_closed(&all_open_ids);
+    }
     let spawned_ids = registry().lock().unwrap().id_set();
 
     let need_dom_probe = matches!(action.as_str(), "detect_surface" | "list")
@@ -4446,6 +4889,256 @@ pub async fn execute_web_agent_sessions(
         || (target_id.is_none() && matches!(action.as_str(), "configure" | "send" | "status" | "read"));
 
     probe_web_tabs(&mut browsers, ctx, &spawned_ids, step_timeout, need_dom_probe).await;
+
+    // Hybrid Extension + CDP dispatch when BOTH transports have live browsers.
+    if let Some((mut ext_tabs, ext_clients, ext_scanned)) = ext_snapshot {
+        let mut cdp_tabs_flat: Vec<CdpTab> = Vec::new();
+        for b in &browsers {
+            cdp_tabs_flat.extend(b.tabs.iter().cloned());
+        }
+        let mut merged_tabs = merge_extension_and_cdp_tabs(
+            std::mem::take(&mut ext_tabs),
+            cdp_tabs_flat,
+        );
+        for tab in merged_tabs.iter_mut() {
+            let is_child = spawned_ids.contains(&tab.target_id);
+            tab.match_score = score_parent_tab_candidate(tab, ctx, is_child);
+        }
+
+        if matches!(action.as_str(), "detect_surface" | "list") {
+            let mut web_tabs: Vec<(i32, Value)> = merged_tabs
+                .iter()
+                .filter(|t| t.surface.is_some())
+                .map(|t| {
+                    let acct = extract_google_account_prefix(&t.url);
+                    let is_child = spawned_ids.contains(&t.target_id);
+                    let transport = if t.target_id.starts_with("ext:") { "extension" } else { "cdp" };
+                    (
+                        t.match_score,
+                        json!({
+                            "targetId": t.target_id,
+                            "browserContextId": t.browser_context_id,
+                            "browser": t.browser,
+                            "cdpPort": t.cdp_port,
+                            "transport": transport,
+                            "surface": t.surface.map(|s| s.as_str()).unwrap_or(""),
+                            "accountPrefix": acct,
+                            "accountLabel": t.account_label,
+                            "streaming": t.streaming,
+                            "mentionsProject": t.mentions_project,
+                            "mcpConnector": t.mcp_connector,
+                            "matchScore": t.match_score,
+                            "title": t.title,
+                            "url": t.url,
+                            "isSpawnedChild": is_child,
+                        }),
+                    )
+                })
+                .collect();
+            web_tabs.sort_by(|a, b| b.0.cmp(&a.0));
+            let web_tabs_json: Vec<Value> = web_tabs.into_iter().map(|(_, v)| v).collect();
+
+            let recommended_idx = select_tab_index_with_policy(
+                &merged_tabs,
+                parent_target_id.or(target_id),
+                browser_filter,
+                browser_context_id,
+                url_contains,
+                title,
+                surface_arg,
+                Some(&spawned_ids),
+                false,
+            )
+            .ok()
+            .or_else(|| {
+                select_tab_index_with_policy(
+                    &merged_tabs,
+                    target_id,
+                    browser_filter,
+                    browser_context_id,
+                    url_contains,
+                    title,
+                    surface_arg,
+                    None,
+                    false,
+                )
+                .ok()
+            });
+
+            let mut active_inspection = Value::Null;
+            let mut rec_tid = String::new();
+            let mut rec_ctx = String::new();
+            let mut rec_port: u16 = 0;
+            let mut rec_browser = String::new();
+            let mut rec_transport = "hybrid";
+
+            if let Some(idx) = recommended_idx {
+                let tab = &merged_tabs[idx];
+                rec_tid = tab.target_id.clone();
+                rec_ctx = tab.browser_context_id.clone();
+                rec_port = tab.cdp_port;
+                rec_browser = tab.browser.clone();
+                if tab.target_id.starts_with("ext:") {
+                    rec_transport = "extension";
+                    if action == "detect_surface" {
+                        if let Some(surf) = tab.surface {
+                            if let Some(cid) = ext_client_id_from_target(&tab.target_id) {
+                                if let Ok(info) = send_ui_ext_command(
+                                    Some(&cid),
+                                    json!({
+                                        "type": "EXT_READ_TAB",
+                                        "targetId": tab.target_id,
+                                        "surface": surf.as_str(),
+                                        "maxChars": 280,
+                                    }),
+                                    step_timeout,
+                                )
+                                .await
+                                {
+                                    active_inspection = info;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    rec_transport = "cdp";
+                    if action == "detect_surface" {
+                        if let Some(surf) = tab.surface {
+                            if let Some(b_idx) = browsers
+                                .iter()
+                                .position(|b| b.ep.port == tab.cdp_port && b.tabs.iter().any(|bt| bt.target_id == tab.target_id))
+                            {
+                                if let Ok(sid) = attach_tab(&mut browsers[b_idx].cdp, &tab.target_id, step_timeout, false).await {
+                                    if let Ok(info) = browsers[b_idx]
+                                        .cdp
+                                        .eval_json(&sid, &js_inspect_tab_script(surf, 280), step_timeout)
+                                        .await
+                                    {
+                                        active_inspection = info;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut scanned = ext_scanned;
+            for b in &browsers {
+                scanned.push(json!({
+                    "browser": b.ep.browser,
+                    "cdpPort": b.ep.port,
+                    "transport": "cdp",
+                    "pageCount": b.tabs.len(),
+                }));
+            }
+
+            let children: Vec<Value> = registry()
+                .lock()
+                .unwrap()
+                .list()
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "targetId": c.target_id,
+                        "browserContextId": c.browser_context_id,
+                        "parentTargetId": c.parent_target_id,
+                        "surface": c.surface.as_str(),
+                        "role": c.role,
+                        "model": c.model,
+                        "effort": c.effort,
+                        "autoContinue": c.auto_continue,
+                        "maxTurns": c.max_turns,
+                        "depth": c.depth,
+                        "cdpPort": c.cdp_port,
+                        "parentSession": c.parent_session,
+                        "url": c.url,
+                    })
+                })
+                .collect();
+
+            close_all_browsers(browsers).await;
+            return Ok(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "action": action,
+                "transport": rec_transport,
+                "browser": rec_browser,
+                "cdpPort": rec_port,
+                "browsersScanned": scanned,
+                "recommendedParentTargetId": rec_tid,
+                "recommendedBrowserContextId": rec_ctx,
+                "webOrchestrationAvailable": !web_tabs_json.is_empty(),
+                "limits": {
+                    "maxConcurrentChildren": MAX_CONCURRENT_CHILDREN,
+                    "maxDepth": MAX_SPAWN_DEPTH,
+                    "defaultEffort": DEFAULT_EFFORT,
+                    "defaultChildMaxTurns": DEFAULT_CHILD_MAX_TURNS,
+                },
+                "workflowHint": "Pass parent_target_id=recommendedParentTargetId on spawn, and exact target_id on configure/send/status/read/close so child chats always open in YOUR exact browser & profile.",
+                "activeTab": active_inspection,
+                "openWebAiTabs": web_tabs_json,
+                "spawnedChildren": children,
+            }))?);
+        }
+
+        if action == "spawn" {
+            let distinct_browser_keys: HashSet<String> = merged_tabs
+                .iter()
+                .map(tab_browser_identity_key)
+                .collect();
+            let total_browsers = distinct_browser_keys
+                .len()
+                .max(ext_clients.iter().collect::<HashSet<_>>().len() + browsers.len());
+            let picked_res = resolve_spawn_parent_index(
+                &merged_tabs,
+                &spawned_ids,
+                None,
+                browser_filter,
+                browser_context_id,
+                url_contains,
+                title,
+                total_browsers,
+            );
+            match picked_res {
+                Err(e) => {
+                    close_all_browsers(browsers).await;
+                    return Err(e);
+                }
+                Ok(Some(idx)) => {
+                    let chosen_tid = merged_tabs[idx].target_id.clone();
+                    if chosen_tid.starts_with("ext:") {
+                        close_all_browsers(browsers).await;
+                        if let Some(ext_res) = try_execute_web_agent_sessions_via_extension(
+                            args,
+                            ctx,
+                            &action,
+                            cdp_port,
+                            target_id,
+                            Some(&chosen_tid),
+                            browser_filter,
+                            browser_context_id,
+                            url_contains,
+                            title,
+                            surface_arg,
+                            model_arg,
+                            effort_explicit,
+                            &effort_arg,
+                            require_max_effort,
+                            &auto_cfg,
+                            budget,
+                        )
+                        .await
+                        {
+                            return ext_res;
+                        }
+                        bail!("Selected extension parent tab '{chosen_tid}' is no longer available.");
+                    }
+                    resolved_cdp_parent_tid = Some(chosen_tid);
+                }
+                Ok(None) => {}
+            }
+        }
+    }
 
     // Flatten tabs with index back to owning browser
     let mut flat_tabs: Vec<CdpTab> = Vec::new();
@@ -4618,30 +5311,19 @@ pub async fn execute_web_agent_sessions(
                 let depth = args.get("parent_depth").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
                 registry().lock().unwrap().can_spawn(depth)?;
 
-                let explicit_parent = parent_target_id.or(target_id);
-                let parent_idx = select_tab_index_with_policy(
-                    &flat_tabs,
-                    explicit_parent,
-                    browser_filter,
-                    browser_context_id,
-                    url_contains,
-                    title,
-                    surface_arg,
-                    if explicit_parent.is_some() {
-                        None
-                    } else {
-                        Some(&spawned_ids)
-                    },
-                    false,
-                )
-                .ok();
-
-                check_spawn_parent_ambiguity(
+                let explicit_parent = resolved_cdp_parent_tid
+                    .as_deref()
+                    .or(parent_target_id)
+                    .or(target_id);
+                let parent_idx = resolve_spawn_parent_index(
                     &flat_tabs,
                     &spawned_ids,
                     explicit_parent,
                     browser_filter,
                     browser_context_id,
+                    url_contains,
+                    title,
+                    browsers.len(),
                 )?;
 
                 let (b_idx, parent_tab_opt) = match parent_idx {
@@ -6539,5 +7221,166 @@ mod tests {
         assert!(inserts[0].starts_with("@Rebound Mcp/rebound-mcp "));
         assert!(inserts[1].starts_with("@Rebound Mcp/easy-mcp "));
         assert!(inserts[1].ends_with("FINAL_TAIL_MARKER_999 [REBOUND_DONE]"));
+    }
+
+    #[test]
+    fn browser_targeting_fixes_cross_surface_spawn_extension_ambiguity_connector_scoring_and_hybrid_merge() {
+        // 1. Extension tabs have cdp_port=0: check_spawn_parent_ambiguity MUST still detect
+        //    two distinct extension browsers (ext:chrome vs ext:brave) and fail closed.
+        let mut ext_chrome = mk_tab(
+            "ext:cli_chrome:11",
+            "win:1",
+            "Gemini",
+            "https://gemini.google.com/app/aaa",
+            0,
+        );
+        ext_chrome.browser = "Chrome".into();
+        ext_chrome.match_score = 95;
+
+        let mut ext_brave = mk_tab(
+            "ext:cli_brave:22",
+            "win:1",
+            "Gemini",
+            "https://gemini.google.com/app/bbb",
+            0,
+        );
+        ext_brave.browser = "Brave".into();
+        ext_brave.match_score = 60;
+
+        let empty_spawned = HashSet::new();
+        let err_ext = check_spawn_parent_ambiguity(
+            &[ext_chrome.clone(), ext_brave.clone()],
+            &empty_spawned,
+            None,
+            None,
+            None,
+        )
+        .expect_err("two extension browsers on cdp_port=0 must trigger cross-browser ambiguity guard");
+        assert!(err_ext.to_string().contains("cross-browser spawn"));
+        assert_ne!(
+            tab_browser_identity_key(&ext_chrome),
+            tab_browser_identity_key(&ext_brave)
+        );
+
+        // 2. resolve_spawn_parent_index NEVER filters the parent by child surface and NEVER
+        //    silently falls back to browser 0 when an explicit parent_target_id is missing or
+        //    multiple browsers are open with no matching parent.
+        let mut brave_gemini = mk_tab(
+            "BRAVE_GEM_1",
+            "CTX_BRAVE",
+            "Rebound easy-mcp",
+            "https://gemini.google.com/app/brave1",
+            50498,
+        );
+        brave_gemini.browser = "Brave".into();
+        brave_gemini.mentions_project = true;
+        brave_gemini.mcp_connector = "Rebound Mcp/easy-mcp".into();
+        brave_gemini.match_score = 210;
+
+        let mut chrome_other = mk_tab(
+            "CHROME_OTHER_1",
+            "CTX_CHROME",
+            "Jeux Mobiles",
+            "https://gemini.google.com/app/chrome1",
+            9224,
+        );
+        chrome_other.browser = "Chrome".into();
+        chrome_other.mcp_connector = "Rebound Mcp/jeux-mobiles".into();
+        chrome_other.match_score = 35;
+
+        let multi_tabs = vec![chrome_other.clone(), brave_gemini.clone()];
+        // Spawning a Claude child while working in Brave Gemini must keep Brave as parent.
+        let picked = resolve_spawn_parent_index(
+            &multi_tabs,
+            &empty_spawned,
+            Some("BRAVE_GEM_1"),
+            None,
+            None,
+            None,
+            None,
+            2,
+        )
+        .expect("explicit Brave parent must succeed even when child surface differs")
+        .expect("expected parent index");
+        assert_eq!(multi_tabs[picked].target_id, "BRAVE_GEM_1");
+        assert_eq!(multi_tabs[picked].browser, "Brave");
+
+        // Stale explicit parent_target_id MUST error instead of falling back to Chrome (index 0).
+        let stale_err = resolve_spawn_parent_index(
+            &multi_tabs,
+            &empty_spawned,
+            Some("STALE_NONEXISTENT_ID"),
+            None,
+            None,
+            None,
+            None,
+            2,
+        )
+        .expect_err("stale parent_target_id must fail closed");
+        assert!(stale_err.to_string().contains("STALE_NONEXISTENT_ID"));
+
+        // Zero AI tabs across 2 open browsers without browser filter MUST fail closed (no browser[0] guess).
+        let non_ai_tabs = vec![
+            mk_tab("C1", "CTX1", "Docs", "https://example.com", 9224),
+            mk_tab("B1", "CTX2", "Docs", "https://example.org", 50498),
+        ];
+        let no_ai_err = resolve_spawn_parent_index(
+            &non_ai_tabs,
+            &empty_spawned,
+            None,
+            None,
+            None,
+            None,
+            None,
+            2,
+        )
+        .expect_err("multi-browser spawn with no matched parent must refuse guessing browser 0");
+        assert!(no_ai_err.to_string().contains("Refused to guess which browser"));
+
+        // 3. mcp_connector + foreground_browser scoring strongly prefers the active project's tab
+        //    and penalizes tabs explicitly connected to another project.
+        let ctx = WebSessionContext {
+            project_name: "rebound-mcp".into(),
+            project_slug: "easy-mcp".into(),
+            client_name: "Gemini Web".into(),
+            foreground_browser: "Brave".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_mcp_connector_for_project("Rebound Mcp/easy-mcp", "easy-mcp", "rebound-mcp"),
+            ConnectorProjectMatch::CurrentProject
+        );
+        assert_eq!(
+            classify_mcp_connector_for_project("Rebound Mcp/jeux-mobiles", "easy-mcp", "rebound-mcp"),
+            ConnectorProjectMatch::OtherProject
+        );
+        let s_brave = score_parent_tab_candidate(&brave_gemini, &ctx, false);
+        let s_chrome = score_parent_tab_candidate(&chrome_other, &ctx, false);
+        assert!(
+            s_brave - s_chrome >= 150,
+            "current-project connector + foreground Brave ({s_brave}) must decisively outscore other-project Chrome ({s_chrome})"
+        );
+
+        // 4. Hybrid merge preserves Brave CDP tabs alongside Chrome extension tabs and deduplicates
+        //    the same Chrome tab seen via both transports (keeping the extension copy).
+        let mut cdp_chrome_dup = mk_tab(
+            "CDP_CHROME_AAA",
+            "CTX_CHROME",
+            "Gemini",
+            "https://gemini.google.com/app/aaa",
+            9224,
+        );
+        cdp_chrome_dup.browser = "Chrome".into();
+        cdp_chrome_dup.mcp_connector = "Rebound Mcp/easy-mcp".into();
+
+        let merged = merge_extension_and_cdp_tabs(
+            vec![ext_chrome.clone()],
+            vec![cdp_chrome_dup, brave_gemini.clone()],
+        );
+        assert_eq!(merged.len(), 2, "duplicate Chrome tab must collapse while Brave CDP tab survives");
+        assert_eq!(merged[0].target_id, "ext:cli_chrome:11");
+        assert_eq!(merged[0].mcp_connector, "Rebound Mcp/easy-mcp");
+        assert_eq!(merged[1].target_id, "BRAVE_GEM_1");
+        assert_eq!(merged[1].browser, "Brave");
     }
 }

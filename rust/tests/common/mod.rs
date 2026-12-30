@@ -145,8 +145,7 @@ impl TestServer {
 
         let child = cmd.spawn().expect("failed to spawn easy-mcp binary");
         let client = Client::builder()
-            // Cold CI runners can take well over 15 s to start the first hook or shell.
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(15))
             .build()
             .expect("failed to build reqwest client");
 

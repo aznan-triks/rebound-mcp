@@ -1176,7 +1176,7 @@ async fn try_execute_browser_upload_via_extension(
             }
         }
 
-        let tabs_json: Vec<Value> = matched_indices
+        let mut tabs_json: Vec<Value> = matched_indices
             .iter()
             .map(|&idx| {
                 let t = &flat_tabs[idx];
@@ -1195,14 +1195,111 @@ async fn try_execute_browser_upload_via_extension(
                 })
             })
             .collect();
+        let mut combined_scanned = scanned;
+        let mut transport_label = "extension";
+        if !explicit_ext_tid {
+            if let Ok(mut cdp_eps) = resolve_cdp_endpoints(None).await {
+                if let Some(bf) = opts
+                    .browser
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                {
+                    cdp_eps.retain(|ep| browser_matches_filter(&ep.browser, bf));
+                }
+                if !cdp_eps.is_empty() {
+                    if let Ok(mut cdp_browsers) = connect_all_upload_endpoints(&cdp_eps, step_timeout).await {
+                        let ext_keys: std::collections::HashSet<(String, String)> = flat_tabs
+                            .iter()
+                            .map(|t| {
+                                (
+                                    normalize_browser_family(&t.browser),
+                                    t.url.trim().split('#').next().unwrap_or("").trim_end_matches('/').to_ascii_lowercase(),
+                                )
+                            })
+                            .collect();
+                        let mut cdp_added = false;
+                        for b in cdp_browsers.iter_mut() {
+                            combined_scanned.push(json!({
+                                "browser": b.ep.browser,
+                                "cdpPort": b.ep.port,
+                                "transport": "cdp",
+                                "pageCount": b.tabs.len(),
+                            }));
+                            for t in b.tabs.iter_mut() {
+                                if opts.target_id.is_none()
+                                    && opts.url_contains.is_none()
+                                    && opts.title.is_none()
+                                    && is_internal_browser_url(&t.url)
+                                {
+                                    continue;
+                                }
+                                if let Some(ref b_f) = opts.browser {
+                                    if !browser_matches_filter(&t.browser, b_f) {
+                                        continue;
+                                    }
+                                }
+                                if let Some(ref ctx) = opts.browser_context_id {
+                                    if t.browser_context_id != *ctx {
+                                        continue;
+                                    }
+                                }
+                                if let Some(ref acct) = opts.account_prefix {
+                                    if !account_prefix_matches(&t.url, &t.account_prefix, acct) {
+                                        continue;
+                                    }
+                                }
+                                if let Some(ref uq) = opts.url_contains {
+                                    if !t.url.to_ascii_lowercase().contains(&uq.to_ascii_lowercase()) {
+                                        continue;
+                                    }
+                                }
+                                if let Some(ref tq) = opts.title {
+                                    if !t.title.to_ascii_lowercase().contains(&tq.to_ascii_lowercase()) {
+                                        continue;
+                                    }
+                                }
+                                let key = (
+                                    normalize_browser_family(&t.browser),
+                                    t.url.trim().split('#').next().unwrap_or("").trim_end_matches('/').to_ascii_lowercase(),
+                                );
+                                if ext_keys.contains(&key) {
+                                    continue;
+                                }
+                                cdp_added = true;
+                                tabs_json.push(json!({
+                                    "targetId": t.target_id,
+                                    "browser": t.browser,
+                                    "cdpPort": t.cdp_port,
+                                    "transport": "cdp",
+                                    "browserContextId": t.browser_context_id,
+                                    "accountPrefix": t.account_prefix,
+                                    "accountLabel": t.account_label,
+                                    "visible": t.visible,
+                                    "hasFocus": t.has_focus,
+                                    "title": t.title,
+                                    "url": t.url,
+                                }));
+                            }
+                        }
+                        if cdp_added {
+                            transport_label = "hybrid";
+                        }
+                        for b in cdp_browsers {
+                            b.cdp.close().await;
+                        }
+                    }
+                }
+            }
+        }
         return Some(Ok(serde_json::to_string_pretty(&json!({
             "ok": true,
             "action": "list_tabs",
-            "transport": "extension",
-            "browsersScanned": scanned,
+            "transport": transport_label,
+            "browsersScanned": combined_scanned,
             "count": tabs_json.len(),
             "tabs": tabs_json,
-            "hint": "Pass the exact target_id when calling browser_upload (real-time browser extension transport — zero CDP, zero approval modal)."
+            "hint": "Pass the exact target_id when calling browser_upload so files are never sent to the wrong browser or profile."
         })).unwrap_or_default()));
     }
 
@@ -1237,6 +1334,9 @@ async fn try_execute_browser_upload_via_extension(
         rel_paths.push(rel.clone());
     }
 
+    if !explicit_ext_tid && filter_matching_tabs(&flat_tabs, opts).is_empty() {
+        return None;
+    }
     let picked_tab = match select_matching_tab_strict(&flat_tabs, opts) {
         Ok(t) => t.clone(),
         Err(e) => return Some(Err(e)),

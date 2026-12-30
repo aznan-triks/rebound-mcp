@@ -4136,6 +4136,8 @@ impl AiStudioManager {
             {
                 return true;
             }
+            // Explicit non-"auto" clientId or browser family: never fall back to another browser.
+            return false;
         }
         map.values().any(ExtensionClientState::has_live_stream)
     }
@@ -4257,6 +4259,8 @@ impl AiStudioManager {
                     return Some(k.clone());
                 }
             }
+            // Explicit target (clientId or browser family) did not match: refuse silent cross-browser hijack.
+            return None;
         }
         map.iter()
             .max_by_key(|(_, c)| (c.has_live_stream(), c.last_seen))
@@ -4882,6 +4886,26 @@ impl AiStudioManager {
         }
     }
 
+    fn pick_active_ctrl_tx_strict(&self, family: &str) -> Option<mpsc::UnboundedSender<CdpControlCmd>> {
+        let fam = normalize_browser_family(family);
+        if fam.is_empty() || fam == "auto" {
+            return None;
+        }
+        let map = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keys: Vec<String> = map.keys().cloned().collect();
+        keys.sort();
+        for k in keys {
+            if let Some(slot) = map.get(&k) {
+                if slot.family == fam {
+                    if let Some(tx) = slot.ctrl_tx.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                        return Some(tx);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn pick_active_ctrl_tx(&self, preferred_browser: Option<&str>) -> Option<mpsc::UnboundedSender<CdpControlCmd>> {
         let pref_fam = preferred_browser
             .map(normalize_browser_family)
@@ -5281,40 +5305,71 @@ impl AiStudioManager {
         let selected = self.status.lock().unwrap_or_else(|e| e.into_inner()).selected_browser.clone();
         let acct_prefix = self.active_google_account_prefix(Some(&selected));
         let url = build_aistudio_surface_url(surface, &acct_prefix, None);
-        if self.has_live_extension_for_family(&selected) || self.has_live_extension_for_family("auto") {
-            if self.has_live_extension_stream(Some(&selected)) {
-                let cmd = json!({
-                    "type": "EXT_OPEN_TAB",
-                    "url": url,
-                    "active": true,
-                    "seedPrompt": seed_prompt,
-                });
-                if let Ok(res) = self
-                    .send_extension_command(Some(&selected), cmd, Duration::from_secs(4))
-                    .await
-                {
-                    return Ok(json!({
-                        "ok": true,
-                        "transport": "extension",
-                        "url": url,
-                        "targetId": res.get("targetId").cloned().unwrap_or(Value::Null),
-                    }));
+        let sel_fam = normalize_browser_family(&selected);
+        let has_specific_selection = !sel_fam.is_empty() && sel_fam != "auto";
+
+        // 1. If the user selected a specific browser, honor it strictly across extension OR CDP
+        //    before ever falling back to another connected browser.
+        let try_ext_for = |target: Option<String>| {
+            let url_c = url.clone();
+            let seed_c = seed_prompt.clone();
+            async move {
+                let t_ref = target.as_deref();
+                if self.has_live_extension_stream(t_ref) {
+                    let cmd = json!({
+                        "type": "EXT_OPEN_TAB",
+                        "url": url_c,
+                        "active": true,
+                        "seedPrompt": seed_c,
+                    });
+                    if let Ok(res) = self
+                        .send_extension_command(t_ref, cmd, Duration::from_secs(4))
+                        .await
+                    {
+                        return Some(json!({
+                            "ok": true,
+                            "transport": "extension",
+                            "url": url_c,
+                            "targetId": res.get("targetId").cloned().unwrap_or(Value::Null),
+                        }));
+                    }
+                }
+                if self.enqueue_extension_command(
+                    t_ref,
+                    json!({
+                        "type": "OPEN_TAB",
+                        "url": url_c,
+                        "active": true,
+                        "seedPrompt": seed_c,
+                    }),
+                ) {
+                    return Some(json!({ "ok": true, "transport": "extension", "url": url_c }));
+                }
+                None
+            }
+        };
+
+        let selected_cdp_tx = if has_specific_selection {
+            if self.has_live_extension_for_family(&selected) {
+                if let Some(ok_val) = try_ext_for(Some(selected.clone())).await {
+                    return Ok(ok_val);
                 }
             }
-            if self.enqueue_extension_command(
-                Some(&selected),
-                json!({
-                    "type": "OPEN_TAB",
-                    "url": url,
-                    "active": true,
-                    "seedPrompt": seed_prompt,
-                }),
-            ) {
-                return Ok(json!({ "ok": true, "transport": "extension", "url": url }));
+            self.pick_active_ctrl_tx_strict(&sel_fam)
+        } else {
+            None
+        };
+
+        // 2. When no specific browser was selected (or it has neither extension nor CDP connected),
+        //    allow fallback to any live extension client.
+        if selected_cdp_tx.is_none() && self.has_live_extension_for_family("auto") {
+            if let Some(ok_val) = try_ext_for(None).await {
+                return Ok(ok_val);
             }
         }
-        let tx = self
-            .pick_active_ctrl_tx(Some(&selected))
+
+        let tx = selected_cdp_tx
+            .or_else(|| self.pick_active_ctrl_tx(Some(&selected)))
             .ok_or_else(|| anyhow!("Connect the browser extension or Direct CDP bridge first before opening AI Studio tabs."))?;
         let (rtx, rrx) = tokio::sync::oneshot::channel();
         let prefs = load_aistudio_prefs();

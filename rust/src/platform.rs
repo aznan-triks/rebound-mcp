@@ -1089,6 +1089,41 @@ pub fn chromium_browser_label_from_proc_name(name: &str) -> Option<&'static str>
     }
 }
 
+/// Returns `(pid, browser_label)` if the current OS foreground window belongs to a known browser.
+pub fn foreground_browser_info() -> Option<(u32, &'static str)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 {
+            return None;
+        }
+        let pname = process_name_for_pid(pid)?;
+        let label = chromium_browser_label_from_proc_name(&pname).or_else(|| match pname.as_str() {
+            "firefox" => Some("Firefox"),
+            "librewolf" => Some("LibreWolf"),
+            "waterfox" => Some("Waterfox"),
+            "zen" => Some("Zen"),
+            "opera" => Some("Opera"),
+            _ => None,
+        })?;
+        Some((pid, label))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// Parses `--user-data-dir=<path>` or `--user-data-dir <path>` from a process command line.
 pub fn parse_user_data_dir_from_args(args: &[String]) -> Option<std::path::PathBuf> {
     let mut iter = args.iter();

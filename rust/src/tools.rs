@@ -3953,6 +3953,9 @@ async fn execute_single_tool(
                 project_name,
                 project_slug,
                 client_name,
+                foreground_browser: crate::platform::foreground_browser_info()
+                    .map(|(_, label)| label.to_string())
+                    .unwrap_or_default(),
                 project_root: root.clone(),
                 rules: (*rules).clone(),
                 skip_jail,
