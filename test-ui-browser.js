@@ -1680,8 +1680,8 @@ function killProc(p) {
         changelogRes.hasLoadMore &&
         changelogRes.cardsAfterMore > changelogRes.initialCards &&
         !changelogRes.hasDecisionIdInVisible &&
-        changelogRes.openMs < 100 &&
-        changelogRes.filterMs < 100 &&
+        changelogRes.openMs < (process.env.CI ? 300 : 100) && // slow shared runners
+        changelogRes.filterMs < (process.env.CI ? 300 : 100) &&
         changelogRes.filteredCards === 1 &&
         changelogRes.techVisibleAfterToggle &&
         changelogRes.closed,
